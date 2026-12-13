@@ -208,6 +208,7 @@ fn a_session_grant_covers_later_calls() {
             note: None,
             patterns: None,
             model: None,
+            secret: None,
         })
         .await;
         assert_eq!(reqs.len(), 1, "the second call is covered by the session grant");
@@ -277,6 +278,7 @@ fn a_wider_answer_covers_a_neighbouring_file() {
             note: None,
             patterns: Some(vec![answer.clone()]),
             model: None,
+            secret: None,
         })
         .await;
         assert_eq!(reqs.len(), 1, "the second file is covered by the directory grant");
@@ -318,6 +320,7 @@ fn a_granted_directory_covers_grep_too() {
             note: None,
             patterns: Some(vec![format!("{dir}/*")]),
             model: None,
+            secret: None,
         })
         .await;
         assert_eq!(reqs.len(), 1, "the grant covers grep of the same directory");
@@ -356,6 +359,7 @@ fn a_write_grant_covers_editing_the_same_file() {
             note: None,
             patterns: None,
             model: None,
+            secret: None,
         })
         .await;
         assert_eq!(reqs.len(), 1, "the write's grant covers editing that file");
@@ -369,7 +373,7 @@ fn set_cwd_call(id: &str, path: &std::path::Path) -> Block {
 }
 
 fn allow_once() -> ApprovalDecision {
-    ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None }
+    ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None, secret: None }
 }
 
 #[test]
@@ -505,5 +509,80 @@ fn a_deny_rule_never_prompts() {
         let reqs = turn_answered(&mut a, rx, "go", |_| panic!("no prompt expected")).await;
         assert!(reqs.is_empty());
         assert_eq!(tool_texts(&a), ["Not run: permission rule \"git push *\" = \"deny\" for bash (this session)."]);
+    });
+}
+
+#[test]
+fn bash_secret_runs_once_redacts_output_and_does_not_persist() {
+    run(async {
+        let token = "ghp_oneTimeSecretValue98765";
+        let secret_call = Block::ToolCall {
+            id: "t1".into(),
+            name: "bash".into(),
+            arguments: json!({
+                "command": "printf 'len=%d val=%s' \"${#GH_TEST_TOKEN}\" \"$GH_TEST_TOKEN\"",
+                "secret": {"label": "GitHub token", "env": "GH_TEST_TOKEN"},
+            }),
+        };
+        let followup = bash_call("t2", "printf 'after=%s' \"${GH_TEST_TOKEN:-unset}\"");
+        let script = vec![
+            Ok(assistant(vec![secret_call], StopReason::ToolUse)),
+            Ok(assistant(vec![followup], StopReason::ToolUse)),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ];
+        let (mut a, rx) = agent_run(
+            script,
+            Configs::default(),
+            RunConfig { permission_mode: Some(PermissionMode::Yolo), ..Default::default() },
+        );
+        let reqs = turn_answered(&mut a, rx, "go", move |req| {
+            let s = req.secret.as_ref().expect("secret request present");
+            assert_eq!(s.label, "GitHub token");
+            assert_eq!(s.env, "GH_TEST_TOKEN");
+            assert!(req.grant.is_none());
+            ApprovalDecision::Allow {
+                scope: ApprovalScope::Once,
+                note: None,
+                patterns: None,
+                model: None,
+                secret: Some(mu_common::secret::Secret::new(token.into())),
+            }
+        })
+        .await;
+        assert_eq!(reqs.len(), 1, "only the secret call prompted");
+        let texts = tool_texts(&a);
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains(&format!("len={}", token.len())), "{}", texts[0]);
+        assert!(texts[0].contains("[REDACTED:GH_TEST_TOKEN]"), "{}", texts[0]);
+        assert!(!texts[0].contains(token), "secret must be redacted from tool output: {}", texts[0]);
+        assert!(texts[1].contains("after=unset"), "secret must not persist to next bash call: {}", texts[1]);
+    });
+}
+
+#[test]
+fn bash_secret_refuses_when_client_returns_allow_without_secret() {
+    run(async {
+        let secret_call = Block::ToolCall {
+            id: "t1".into(),
+            name: "bash".into(),
+            arguments: json!({
+                "command": "echo should-not-run",
+                "secret": {"label": "API token", "env": "API_TOKEN"},
+            }),
+        };
+        let script = vec![
+            Ok(assistant(vec![secret_call], StopReason::ToolUse)),
+            Ok(assistant(vec![Block::text("ok")], StopReason::Stop)),
+        ];
+        let (mut a, rx) = agent_run(
+            script,
+            Configs::default(),
+            RunConfig { permission_mode: Some(PermissionMode::Yolo), ..Default::default() },
+        );
+        let _ = turn_answered(&mut a, rx, "go", |_| allow_once()).await;
+        let texts = tool_texts(&a);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("cannot prompt for a command secret"), "{}", texts[0]);
+        assert!(!texts[0].contains("should-not-run"), "{}", texts[0]);
     });
 }

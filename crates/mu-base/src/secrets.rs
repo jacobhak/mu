@@ -19,6 +19,7 @@ pub enum Source {
     DotEnv,
     Shape,
     Stored,
+    Prompted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -78,6 +79,76 @@ pub fn register_exported(vars: impl Iterator<Item = (String, String)>) {
 
 fn exported() -> Vec<Known> {
     EXPORTED.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// Exact byte matching before decoding, terminal cleanup, truncation or spooling. The matcher
+/// belongs to the command; a withheld prefix is represented by its length, not another copy.
+pub struct PromptedRedactor {
+    secret: mu_common::secret::Secret,
+    hit: Hit,
+    replacement: String,
+    emitted: bool,
+    prefix: Vec<usize>,
+    pending: usize,
+}
+
+impl PromptedRedactor {
+    pub fn new(label: String, secret: mu_common::secret::Secret) -> Option<Self> {
+        let bytes = secret.expose().as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        // For each prefix, record its longest proper suffix that is also a prefix (KMP).
+        let mut prefix = vec![0; bytes.len()];
+        let mut n = 0;
+        for i in 1..bytes.len() {
+            while n > 0 && bytes[i] != bytes[n] {
+                n = prefix[n - 1];
+            }
+            if bytes[i] == bytes[n] {
+                n += 1;
+            }
+            prefix[i] = n;
+        }
+        let hit = Hit { label, source: Source::Prompted };
+        Some(Self { secret, replacement: hit.placeholder(), hit, emitted: false, prefix, pending: 0 })
+    }
+
+    pub fn push(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut output = Vec::with_capacity(input.len());
+        for &b in input {
+            let secret = self.secret.expose().as_bytes();
+            while self.pending > 0 && b != secret[self.pending] {
+                let keep = self.prefix[self.pending - 1];
+                output.extend_from_slice(&secret[..self.pending - keep]);
+                self.pending = keep;
+            }
+            if b == secret[self.pending] {
+                self.pending += 1;
+                if self.pending == secret.len() {
+                    self.pending = 0;
+                    output.extend_from_slice(self.replacement());
+                }
+            } else {
+                output.push(b);
+            }
+        }
+        output
+    }
+
+    pub fn finish(&mut self) -> &[u8] {
+        // EOF, cancellation and abandoned drains can all leave a secret partly read.
+        if std::mem::take(&mut self.pending) == 0 { b"" } else { self.replacement() }
+    }
+
+    fn replacement(&mut self) -> &[u8] {
+        if !std::mem::replace(&mut self.emitted, true)
+            && let Ok(mut e) = EMITTED.lock()
+        {
+            e.insert(self.hit.clone());
+        }
+        self.replacement.as_bytes()
+    }
 }
 
 /// Redacts `value` (a provider key) from now on as `[REDACTED:<label>]`. Values under 8 bytes are
@@ -190,6 +261,7 @@ pub fn feedback(hits: &[Hit]) -> String {
             Source::DotEnv => format!("{} (from a .env file)", h.placeholder()),
             Source::Shape => format!("{} (recognised key format)", h.placeholder()),
             Source::Stored => format!("{} (an API key stored by mu)", h.placeholder()),
+            Source::Prompted => format!("{} (supplied for one command only)", h.placeholder()),
         })
         .collect();
     let mut s = format!(
@@ -655,5 +727,27 @@ mod tests {
         ]);
         assert!(f.contains("[REDACTED:MODAL_TOKEN] (environment variable)"), "{f}");
         assert!(f.contains("\"$MODAL_TOKEN\""), "{f}");
+    }
+
+    #[test]
+    fn prompted_secret_matches_short_values_and_exact_whitespace_across_reads() {
+        let secret = " é\n\t ";
+        let mut r =
+            PromptedRedactor::new("EXACT_TEST_SECRET".into(), mu_common::secret::Secret::new(secret.into())).unwrap();
+        assert_eq!(r.push(b"out \xc3").as_slice(), b"out");
+        assert!(r.push(b"\xa9\n\t").is_empty());
+        assert_eq!(r.push(b"  end").as_slice(), b"[REDACTED:EXACT_TEST_SECRET] end");
+        assert!(r.finish().is_empty());
+        drop(r);
+        assert_eq!(redact_keys(secret), secret, "the prompted value never enters the general redactor");
+        assert!(guard("bash", &serde_json::json!({"command": "[REDACTED:EXACT_TEST_SECRET]"})).is_err());
+    }
+
+    #[test]
+    fn prompted_secret_withholds_a_partial_match_even_if_the_read_ends() {
+        let mut r = PromptedRedactor::new("PIN".into(), mu_common::secret::Secret::new("abab".into())).unwrap();
+        assert_eq!(r.push(b"aa").as_slice(), b"a");
+        assert_eq!(r.push(b"bab-aba").as_slice(), b"[REDACTED:PIN]-");
+        assert_eq!(r.finish(), b"[REDACTED:PIN]");
     }
 }

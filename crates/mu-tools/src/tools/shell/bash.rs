@@ -3,7 +3,9 @@ use crate::tools::spill::{Collected, Collector};
 use crate::tools::subagent::BackgroundResult;
 use crate::tools::{ToolCtx, Tools};
 use mu_base::events::AgentEvent;
+use mu_base::secrets::PromptedRedactor;
 use mu_base::tool::{BashMeta, ToolMeta, ToolOutput};
+use mu_common::secret::Secret;
 use omp_shell::{
     cancel::{AbortReason, CancelToken},
     shell::ShellRunOptions,
@@ -18,6 +20,12 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct SecretArg {
+    pub label: String,
+    pub env: String,
+}
+
 #[derive(Deserialize)]
 pub struct Args {
     command: String,
@@ -30,6 +38,43 @@ pub struct Args {
     r#async: bool,
     /// Regex; with `async`, output lines that match reach the model while the job runs.
     notify: Option<String>,
+    /// One-time credential requested from the user and passed only to this command's environment.
+    secret: Option<SecretArg>,
+}
+
+const RESERVED_SECRET_ENVS: &[&str] =
+    &["PATH", "HOME", "SHELL", "PWD", "OLDPWD", "SHLVL", "_", "IFS", "ENV", "BASH_ENV", "PROMPT_COMMAND", "CDPATH"];
+
+const RESERVED_SECRET_PREFIXES: &[&str] = &["LD_", "DYLD_", "MU_", "PI_"];
+
+/// Validates a `bash` `secret` argument and returns `(label, env)` trimmed.
+pub(crate) fn validate_secret_arg(secret: &SecretArg) -> Result<(String, String), String> {
+    let label = secret.label.trim();
+    if label.is_empty() {
+        return Err("secret.label must not be empty.".into());
+    }
+    if label.chars().count() > 120 {
+        return Err("secret.label must be at most 120 characters.".into());
+    }
+    let env = secret.env.trim();
+    if env.is_empty() || env.len() > 128 {
+        return Err("secret.env must be a non-empty environment variable name (at most 128 bytes).".into());
+    }
+    let mut bytes = env.bytes();
+    let first_ok = bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+    let rest_ok = bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !first_ok || !rest_ok {
+        return Err(format!("secret.env `{env}` is not a valid environment variable name."));
+    }
+    if RESERVED_SECRET_ENVS.contains(&env) || RESERVED_SECRET_PREFIXES.iter().any(|p| env.starts_with(p)) {
+        return Err(format!("secret.env `{env}` is reserved and cannot be used for a command secret."));
+    }
+    Ok((label.to_string(), env.to_string()))
+}
+
+pub(crate) fn parse_secret_arg(v: &serde_json::Value) -> Result<(String, String), String> {
+    let arg: SecretArg = serde_json::from_value(v.clone()).map_err(|e| format!("invalid secret argument: {e}"))?;
+    validate_secret_arg(&arg)
 }
 
 /// The command's timeout, parsed once for both execution paths.
@@ -338,7 +383,7 @@ impl Drop for ForegroundJobGuard {
 impl Tools {
     /// Where a bash call starts: mirrors `bash_interruptible`, `bash_pty`, `bash_plain` and
     /// `start_bash_job`, so the gate resolves relative words from the directory the command runs in.
-    pub(crate) fn bash_dir(&self, cwd: Option<&str>, pty: bool, asynchronous: bool) -> PathBuf {
+    pub fn bash_dir(&self, cwd: Option<&str>, pty: bool, asynchronous: bool) -> PathBuf {
         if let Some(c) = cwd {
             return self.abs(c);
         }
@@ -359,19 +404,44 @@ impl Tools {
     }
 
     pub async fn bash(&self, a: Args, ctx: &ToolCtx) -> ToolOutput {
+        let extra_secret = if let Some(spec) = &a.secret {
+            // Terminal output processing can change the bytes before mu can redact them.
+            if a.pty {
+                return ToolOutput::err("Not run: command secrets cannot be used with pty.");
+            }
+            let (_, env) = match validate_secret_arg(spec) {
+                Ok(pair) => pair,
+                Err(e) => return ToolOutput::err(e),
+            };
+            let Some((provided_env, value)) = ctx.command_secret.as_ref() else {
+                return ToolOutput::err("Not run: secret requested but none was provided.");
+            };
+            if provided_env != &env {
+                return ToolOutput::err("Not run: provided secret does not match requested environment variable.");
+            }
+            if value.is_empty() {
+                return ToolOutput::err("Not run: no secret was entered.");
+            }
+            if value.expose().contains('\0') {
+                return ToolOutput::err("Not run: a command secret cannot contain NUL.");
+            }
+            Some((env, value.clone()))
+        } else {
+            None
+        };
         self.sync_shell_cwd().await;
         if let Some(jobs) = &self.jobs
             && a.r#async
             && !a.pty
         {
-            return self.bash_background(a, jobs, &ctx.call_id).await;
+            return self.bash_background(a, jobs, &ctx.call_id, extra_secret).await;
         }
         if !a.pty
             && !a.r#async
             && let Some(jobs) = &self.jobs
             && let Some(interrupt) = &ctx.wait_interrupt
         {
-            return self.bash_interruptible(a, jobs, ctx, interrupt).await;
+            return self.bash_interruptible(a, jobs, ctx, interrupt, extra_secret).await;
         }
         let fallback = a.pty;
         if a.pty
@@ -379,12 +449,17 @@ impl Tools {
         {
             return out;
         }
-        self.baseline_shell_env().await;
-        let mut out = self.bash_plain(a, ctx).await;
-        if let Some(note) = self.after_foreground().await {
-            out.text.push_str("\n\n");
-            out.text.push_str(&note);
-        }
+        let mut out = if let Some(secret_env) = extra_secret {
+            self.bash_isolated(a, ctx, secret_env).await
+        } else {
+            self.baseline_shell_env().await;
+            let mut out = self.bash_plain(a, ctx).await;
+            if let Some(note) = self.after_foreground().await {
+                out.text.push_str("\n\n");
+                out.text.push_str(&note);
+            }
+            out
+        };
         if fallback {
             out.text.push_str("\n\n[pty unavailable without the terminal UI; ran without a terminal]");
         }
@@ -393,13 +468,20 @@ impl Tools {
 
     /// `async`: the command runs as a tracked job; its result arrives as a system notice. The job
     /// starts from the persistent shell's cwd and exported environment as of launch.
-    async fn bash_background(&self, a: Args, jobs: &Rc<JobsHandle>, call: &str) -> ToolOutput {
+    async fn bash_background(
+        &self,
+        a: Args,
+        jobs: &Rc<JobsHandle>,
+        call: &str,
+        command_secret: Option<(String, Secret)>,
+    ) -> ToolOutput {
         let notify = match a.notify.as_deref().filter(|p| !p.is_empty()).map(regex::Regex::new).transpose() {
             Ok(re) => re,
             Err(e) => return ToolOutput::err(format!("notify: invalid regex: {e}")),
         };
         let watching = notify.is_some();
-        let (id, note, _sink) = match self.start_bash_job(a, jobs, None, None, None, notify, call).await {
+        let (id, note, _sink) = match self.start_bash_job(a, jobs, None, None, None, notify, call, command_secret).await
+        {
             Ok(started) => started,
             Err(e) => return ToolOutput::err(e),
         };
@@ -420,6 +502,7 @@ impl Tools {
         jobs: &Rc<JobsHandle>,
         ctx: &ToolCtx,
         interrupt: &CancellationToken,
+        command_secret: Option<(String, Secret)>,
     ) -> ToolOutput {
         let (id, note, sink) = match self
             .start_bash_job(
@@ -430,6 +513,7 @@ impl Tools {
                 Some(ctx.call_id.clone()),
                 None,
                 &ctx.call_id,
+                command_secret,
             )
             .await
         {
@@ -494,6 +578,7 @@ impl Tools {
         waiting: Option<String>,
         notify: Option<regex::Regex>,
         call: &str,
+        command_secret: Option<(String, Secret)>,
     ) -> Result<(String, String, crate::jobs::OutputSink), String> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err("Command cancelled before launch.".into());
@@ -519,12 +604,17 @@ impl Tools {
                 command,
                 cwd,
                 env,
+                command_secret,
                 timeout,
                 cancel,
                 move || Tools::next_artifact_in(&artifact_dir),
                 move |raw, clean| {
-                    sink.push(raw);
-                    sink.lines(clean);
+                    if !raw.is_empty() {
+                        sink.push(raw);
+                    }
+                    if !clean.is_empty() {
+                        sink.lines(clean);
+                    }
                 },
                 pgid,
             )
@@ -614,7 +704,8 @@ impl Tools {
         let cwd = a.cwd.as_ref().map(|c| self.abs(c)).unwrap_or_else(|| self.cwd.clone());
         let limits = Limits::new(a.timeout);
         let secs = limits.secs;
-        let pty = match mu_base::pty::spawn(&a.command, &cwd, cols, rows, &self.session_env()) {
+        let env = self.session_env();
+        let pty = match mu_base::pty::spawn(&a.command, &cwd, cols, rows, &env) {
             Ok(p) => p,
             Err(e) => return Some(ToolOutput::err(format!("PTY error: {e}"))),
         };
@@ -655,6 +746,38 @@ impl Tools {
         Some(finish(run.collector.finish(), end))
     }
 
+    /// Runs a one-shot command with a user-supplied secret in an isolated subprocess, so the
+    /// credential never enters or outlives the persistent shell.
+    async fn bash_isolated(&self, a: Args, ctx: &ToolCtx, command_secret: (String, Secret)) -> ToolOutput {
+        let (snap_cwd, vars) = self.shell_snapshot(true).await.unwrap_or_else(|| (self.cwd.clone(), process_env()));
+        let cwd = a.cwd.as_ref().map(|c| self.abs(c)).unwrap_or(snap_cwd);
+        let env = job_env(vars, &cwd, self.session_env());
+        let artifact_dir = self.artifact_dir();
+        let events = ctx.events.clone();
+        let call_id = ctx.call_id.clone();
+        let out_cwd = cwd.clone();
+        let res = run_background(
+            a.command,
+            cwd,
+            env,
+            Some(command_secret),
+            a.timeout,
+            ctx.cancel.clone(),
+            move || Tools::next_artifact_in(&artifact_dir),
+            move |_raw, clean| {
+                if !clean.is_empty() {
+                    let chunk = mu_base::secrets::redact(clean, &out_cwd).text;
+                    let _ = events.send(AgentEvent::ToolOutput { id: call_id.clone(), chunk });
+                }
+            },
+            Arc::new(AtomicU32::new(0)),
+        )
+        .await;
+        let mut out = if res.ok { ToolOutput::ok(res.text) } else { ToolOutput::err(res.text) };
+        out.meta = res.meta.map(ToolMeta::Bash);
+        out
+    }
+
     async fn bash_plain(&self, a: Args, ctx: &ToolCtx) -> ToolOutput {
         let run_cwd = a.cwd.as_ref().map(|c| self.abs(c)).unwrap_or_else(|| self.cwd.clone());
         let limits = Limits::new(a.timeout);
@@ -688,7 +811,8 @@ impl Tools {
             let clean = cleaner.push(&s);
             if !clean.is_empty() {
                 c.push(&clean, &|| self.next_artifact());
-                let _ = ctx.events.send(AgentEvent::ToolOutput { id: ctx.call_id.clone(), chunk: clean });
+                let shown = mu_base::secrets::redact(&clean, &run_cwd).text;
+                let _ = ctx.events.send(AgentEvent::ToolOutput { id: ctx.call_id.clone(), chunk: shown });
             }
         };
         // Not "until the channel closes": a hung shell keeps its end open for good.
@@ -702,7 +826,8 @@ impl Tools {
         let rest = cleaner.finish();
         if !rest.is_empty() {
             c.push(&rest, &|| self.next_artifact());
-            let _ = ctx.events.send(AgentEvent::ToolOutput { id: ctx.call_id.clone(), chunk: rest });
+            let shown = mu_base::secrets::redact(&rest, &run_cwd).text;
+            let _ = ctx.events.send(AgentEvent::ToolOutput { id: ctx.call_id.clone(), chunk: shown });
         }
         let output = c.finish();
         let res = match res {
@@ -910,10 +1035,11 @@ async fn read_or_pending<R: AsyncRead + Unpin>(r: &mut Option<R>, buf: &mut [u8]
 /// environment and the foreground run's output limits and timeout. Cancel, timeout and the end of
 /// the command all kill the group, so nothing the command started outlives the job.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_background(
+async fn run_background(
     command: String,
     cwd: PathBuf,
     env: Vec<(String, String)>,
+    command_secret: Option<(String, Secret)>,
     timeout: Option<f64>,
     cancel: CancellationToken,
     alloc: impl Fn() -> (u32, PathBuf),
@@ -932,7 +1058,33 @@ pub async fn run_background(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = match mu_base::process::spawn_grouped(&mut cmd, false) {
+    let mut redactor = None;
+    if let Some((name, value)) = command_secret {
+        cmd.env(&name, value.expose());
+        let Some(filter) = PromptedRedactor::new(name, value) else {
+            return BackgroundResult {
+                ok: false,
+                text: "Not run: no secret was entered.".into(),
+                note: "did not start".into(),
+                meta: None,
+            };
+        };
+        redactor = Some(filter);
+        // Match one ordered byte stream, including values printed partly to each descriptor.
+        cmd.stderr(Stdio::null());
+        // SAFETY: dup2 only touches the child descriptors installed by Command before pre_exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = mu_base::process::spawn_grouped(&mut cmd, false);
+    drop(cmd); // Command has its own environment copy; don't keep it during the run.
+    let mut child = match child {
         Ok(c) => c,
         Err(e) => {
             return BackgroundResult {
@@ -968,7 +1120,13 @@ pub async fn run_background(
         tokio::select! {
             r = read_or_pending(&mut stdout, &mut obuf) => match r {
                 Ok(n) if n > 0 => {
-                    let (raw, clean) = out_stream.push(&obuf[..n]);
+                    let (raw, clean) = if let Some(filter) = &mut redactor {
+                        let safe = filter.push(&obuf[..n]);
+                        obuf[..n].fill(0);
+                        out_stream.push(&safe)
+                    } else {
+                        out_stream.push(&obuf[..n])
+                    };
                     on_output(&raw, &clean);
                     collector.push(&clean, &alloc);
                     drain.iter_mut().for_each(Drain::touch);
@@ -1019,8 +1177,17 @@ pub async fn run_background(
         }
         None => mu_base::process::terminate_group(pid).await,
     }
-    collector.push(&out_stream.finish().1, &alloc);
-    collector.push(&err_stream.finish().1, &alloc);
+    if let Some(mut filter) = redactor {
+        let (raw, clean) = out_stream.push(filter.finish());
+        on_output(&raw, &clean);
+        collector.push(&clean, &alloc);
+        let (raw, clean) = out_stream.finish();
+        on_output(&raw, &clean);
+        collector.push(&clean, &alloc);
+    } else {
+        collector.push(&out_stream.finish().1, &alloc);
+        collector.push(&err_stream.finish().1, &alloc);
+    }
     let code = exit_code(status);
     let end = RunEnd {
         wall: start.elapsed().as_secs_f64(),
@@ -1060,11 +1227,33 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test(flavor = "current_thread")]
+    async fn prompted_secret_is_refused_before_opening_a_pty() {
+        let tools = Tools::for_test();
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ToolCtx { events, command_secret: Some(("ONCE".into(), Secret::new("42".into()))), ..ctx() };
+        let command = json!({"command": "printf '%s' \"$ONCE\"", "pty": true,
+                             "secret": {"env": "ONCE", "label": "PIN"}});
+        let out = tokio::select! {
+            out = tools.call("bash", &command, &ctx) => out,
+            _ = rx.recv() => panic!("a secret command sent an event before refusing PTY"),
+        };
+        assert!(out.is_error && out.text.contains("cannot be used with pty"), "{}", out.text);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn pty_falls_back_without_ui() {
         let tools = Tools::for_test();
         let (events, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
-        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let out = tools.call("bash", &json!({"command":"echo hi","pty":true}), &ctx).await;
         assert!(out.text.contains("hi"), "{}", out.text);
         assert!(out.text.contains("[pty unavailable without the terminal UI; ran without a terminal]"));
@@ -1094,8 +1283,14 @@ mod tests {
                     }
                 });
                 let cancel = CancellationToken::new();
-                let ctx =
-                    ToolCtx { events, cancel: cancel.clone(), call_id: "c".into(), mode: None, wait_interrupt: None };
+                let ctx = ToolCtx {
+                    events,
+                    cancel: cancel.clone(),
+                    call_id: "c".into(),
+                    mode: None,
+                    wait_interrupt: None,
+                    command_secret: None,
+                };
                 let cmd = json!({"command": command, "pty": true, "timeout": 60});
                 let driver = async {
                     mu_testutil::wait_until("the command to be seen waiting", || !flags.borrow().is_empty()).await;
@@ -1154,6 +1349,7 @@ mod tests {
                     call_id: "c".into(),
                     mode: None,
                     wait_interrupt: None,
+                    command_secret: None,
                 };
                 let out = tools.call("bash", &json!({"command": "sleep 3; echo done", "pty": true}), &ctx).await;
                 assert!(out.text.contains("done"), "{}", out.text);
@@ -1168,7 +1364,14 @@ mod tests {
         let tools = Tools::for_test();
         let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let ctx = ToolCtx { events, cancel: cancel.clone(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: cancel.clone(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let stop = cancel.clone();
         let call = async { tools.call("bash", &json!({"command":"echo hi","pty":true}), &ctx).await };
         let parked = async {
@@ -1191,6 +1394,7 @@ mod tests {
             std::env::temp_dir(),
             std::env::vars().collect(),
             None,
+            None,
             CancellationToken::new(),
             || (0, std::env::temp_dir()),
             |s, _| seen.borrow_mut().push_str(s),
@@ -1210,6 +1414,7 @@ mod tests {
             r"printf '\033[31mred\033[0m\n10%%\r100%%\n'; printf 'err\033[1m!\033[0m' >&2".into(),
             std::env::temp_dir(),
             std::env::vars().collect(),
+            None,
             None,
             CancellationToken::new(),
             || (0, std::env::temp_dir()),
@@ -1245,6 +1450,7 @@ mod tests {
             command,
             std::env::temp_dir(),
             std::env::vars().collect(),
+            None,
             None,
             cancel.clone(),
             || (0, std::env::temp_dir()),
@@ -1282,6 +1488,7 @@ mod tests {
             ),
             std::env::temp_dir(),
             std::env::vars().collect(),
+            None,
             Some(30.0),
             CancellationToken::new(),
             || (0, std::env::temp_dir()),
@@ -1330,6 +1537,7 @@ mod tests {
             ),
             std::env::temp_dir(),
             std::env::vars().collect(),
+            None,
             Some(60.0),
             CancellationToken::new(),
             || (0, std::env::temp_dir()),
@@ -1380,7 +1588,7 @@ mod tests {
                 })
             };
             let ctx =
-                ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+                ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None, command_secret: None };
             let first = std::env::temp_dir().join(format!("mu-pty-desc-{}", uuid::Uuid::new_v4()));
             let out = tools.call("bash", &cmd(&first), &ctx).await;
             assert!(!out.is_error, "{}", out.text.chars().take(200).collect::<String>());
@@ -1406,7 +1614,14 @@ mod tests {
     async fn session_env_reaches_commands() {
         let tools = Tools::for_test();
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let cmd = json!({"command": "echo \"[$PI_SESSION_ID|$PI_SESSION_FILE]\""});
         let out = tools.call("bash", &cmd, &ctx).await;
         assert!(out.text.contains("[|]"), "{}", out.text);
@@ -1421,7 +1636,14 @@ mod tests {
     async fn a_command_that_exports_a_variable_is_told_it_persists() {
         let tools = Tools::for_test();
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let run = |c: &str| {
             let tools = &tools;
             let ctx = &ctx;
@@ -1453,7 +1675,14 @@ mod tests {
     async fn a_file_tool_notes_a_relative_path_after_the_shell_moved() {
         let tools = Tools::for_test();
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let glob = json!({"pattern": "*.mu-no-such-ext", "path": "."});
         let out = tools.call("glob", &glob, &ctx).await;
         assert!(!out.text.contains("[mu:"), "no shell call yet: {}", out.text);
@@ -1506,7 +1735,14 @@ mod tests {
     async fn finished_background_job_is_reaped_and_keeps_its_status() {
         let tools = Tools::for_test();
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let out = tools.call("bash", &json!({"command": "/bin/sh -c 'sleep 0.3; exit 7' & echo $!"}), &ctx).await;
         let pid: i32 = out.text.trim().parse().unwrap_or_else(|_| panic!("no pid: {}", out.text));
         let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1559,8 +1795,14 @@ mod tests {
                     }
                 }
             });
-            let ctx =
-                ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+            let ctx = ToolCtx {
+                events,
+                cancel: Default::default(),
+                call_id: "c".into(),
+                mode: None,
+                wait_interrupt: None,
+                command_secret: None,
+            };
             // Blocked on the queued input, the command would end only at its 20 s timeout, an error.
             let out =
                 tools.call("bash", &json!({"command":"sleep 0.3; echo done","pty":true,"timeout":20}), &ctx).await;
@@ -1574,7 +1816,14 @@ mod tests {
     async fn result_carries_structured_facts_and_the_same_text() {
         let tools = Tools::for_test();
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let out = tools.call("bash", &json!({"command": "echo hi; exit 3"}), &ctx).await;
         let Some(ToolMeta::Bash(m)) = &out.meta else { panic!("no meta: {:?}", out.text) };
         assert_eq!(m.exit_code, Some(3));
@@ -1662,11 +1911,63 @@ mod tests {
 
     fn ctx() -> ToolCtx {
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None }
+        ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        }
     }
 
     async fn finished(jobs: &crate::jobs::JobsHandle) -> Vec<crate::jobs::Done> {
         jobs.finished().await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prompted_job_protects_live_output_matches_status_and_spill() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut tools = Tools::for_test();
+                tools.set_session(&uuid::Uuid::new_v4().to_string(), None);
+                let (wake, _) = tokio::sync::mpsc::unbounded_channel();
+                let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let jobs = JobsHandle::new(wake, events);
+                tools.jobs = Some(jobs.clone());
+                let secret = " 73\n\t ";
+                let ctx = ToolCtx { command_secret: Some(("ONCE".into(), Secret::new(secret.into()))), ..ctx() };
+                let cmd = json!({
+                    "command": "printf '%080000d\\n' 0; printf 'READY='; printf '%s' \"${ONCE%???}\"; \
+                                printf '%s\\n' \"${ONCE#???}\" >&2; exec /bin/sleep 600",
+                    "async": true, "notify": "^READY=", "secret": {"env": "ONCE", "label": "PIN"}
+                });
+                let out = tools.call("bash", &cmd, &ctx).await;
+                assert!(!out.is_error, "{}", out.text);
+                mu_testutil::wait_until("the redacted job match", || jobs.has_matches()).await;
+                assert_eq!(jobs.take_matches()[0].lines, ["READY=[REDACTED:ONCE]"]);
+                assert!(jobs.status(Some("bg_1"), 2).unwrap().contains("READY=[REDACTED:ONCE]"));
+                jobs.kill(None);
+                let done = finished(&jobs).await;
+                assert_eq!(done.len(), 1);
+                assert!(done[0].text.contains("READY=[REDACTED:ONCE]"));
+                assert!(!done[0].text.contains(secret));
+                let mut saw_redacted_tail = false;
+                while let Ok(event) = rx.try_recv() {
+                    if let AgentEvent::JobOutput { tail, .. } = event {
+                        assert!(!tail.contains("READY= 73"), "a prefix escaped to live output");
+                        saw_redacted_tail |= tail.contains("READY=[REDACTED:ONCE]");
+                    }
+                }
+                assert!(saw_redacted_tail);
+                let id = done[0].meta.as_ref().and_then(|m| m.artifact).expect("output spilled");
+                let path = tools.artifact_dir().join(format!("{id}.log"));
+                let artifact = std::fs::read_to_string(&path).unwrap();
+                assert!(artifact.contains("READY=[REDACTED:ONCE]"));
+                assert!(!artifact.contains(secret));
+                std::fs::remove_dir_all(tools.artifact_dir()).unwrap();
+            })
+            .await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1977,7 +2278,17 @@ mod tests {
         cancel: CancellationToken,
     ) -> (ToolCtx, crate::jobs::ActiveWait) {
         let wait = jobs.begin_wait();
-        (ToolCtx { events, cancel, call_id: "c".into(), mode: None, wait_interrupt: Some(wait.token()) }, wait)
+        (
+            ToolCtx {
+                events,
+                cancel,
+                call_id: "c".into(),
+                mode: None,
+                wait_interrupt: Some(wait.token()),
+                command_secret: None,
+            },
+            wait,
+        )
     }
 
     fn tmp(name: &str) -> PathBuf {

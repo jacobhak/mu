@@ -213,6 +213,24 @@ pub struct ApprovalRequest {
     /// Models the call may run on instead of its default; empty when it has no such choice.
     #[serde(default)]
     pub models: Vec<ModelChoice>,
+    /// When set, approving this call requires the user to enter a one-time secret for this command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<Box<SecretRequest>>,
+}
+
+/// A one-time secret requested alongside a command approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRequest {
+    /// Human-readable name for the credential (e.g. "GitHub token").
+    pub label: String,
+    /// Environment variable name passed to the command (e.g. "GH_TOKEN").
+    pub env: String,
+    /// Working directory where the command will run, for display.
+    #[serde(default)]
+    pub cwd: String,
+    /// Host where the command will run, for display.
+    #[serde(default)]
+    pub host: String,
 }
 
 /// A model an approval may switch the call to, shown as one more way to say yes.
@@ -258,6 +276,9 @@ pub enum ApprovalDecision {
         /// The `ModelChoice::selector` the answer picked; `None` for the call's own model.
         #[serde(default)]
         model: Option<String>,
+        /// One-time secret entered for a `SecretRequest`; zeroized on drop, never logged or saved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret: Option<mu_common::secret::Secret>,
     },
     Deny {
         note: Option<String>,

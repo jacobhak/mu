@@ -88,7 +88,12 @@ impl Lay for Select {
                 cursor = (out.len() + cur.0, cur.1);
                 out.extend(lines);
                 if hint {
-                    out.push(line::styled(text_hint(km), |_| dim()));
+                    let text = if self.text.masked {
+                        self.hint.as_ref().map_or_else(|| text_hint(km), |h| hint_text(h, km))
+                    } else {
+                        text_hint(km)
+                    };
+                    out.push(line::styled(text, |_| dim()));
                 }
             }
             Mode::Note => {
@@ -215,7 +220,12 @@ impl Lay for Select {
             }
             return rows;
         }
-        let ctx = words(&self.context, None, Attrs::default(), width.saturating_sub(2).max(1));
+        let ctx_width = width.saturating_sub(2).max(1);
+        let ctx = if self.text.masked {
+            self.context.split('\n').flat_map(|src| line::wrap(&line::plain(src), ctx_width)).collect()
+        } else {
+            words(&self.context, None, Attrs::default(), ctx_width)
+        };
         let max_scroll = ctx.len().saturating_sub(ctx_cap);
         self.context_scroll_max.set(max_scroll);
         let start = self.context_scroll.get().min(max_scroll);
@@ -325,7 +335,13 @@ impl Lay for Select {
 
     /// The free row's label: its own label, or the answer typed so far.
     fn free_label(&self) -> String {
-        if self.text.is_blank() { self.free.clone().unwrap_or_default() } else { self.text.text().replace('\n', " ") }
+        if self.text.is_blank() {
+            self.free.clone().unwrap_or_default()
+        } else if self.text.masked {
+            "•".repeat(self.text.text().chars().count())
+        } else {
+            self.text.text().replace('\n', " ")
+        }
     }
 
     fn row_line(&self, row: Row, selected: bool, width: usize) -> Line {

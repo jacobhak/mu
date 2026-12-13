@@ -778,6 +778,7 @@ mod tests {
                 wider: Vec::new(),
             }),
             models: Vec::new(),
+            secret: None,
         };
         let widths = ApproveState::widths(&req(&["*"]));
         assert_eq!(widths, [("every call of mcp__x__y".to_string(), vec!["*".to_string()])]);

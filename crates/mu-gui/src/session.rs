@@ -2200,6 +2200,7 @@ impl SessionView {
             Some(Dock::Approve(_)) => "approve",
             Some(Dock::Review(_)) => "review",
             Some(Dock::Secret(_)) => "secret",
+            Some(Dock::CommandSecret(_)) => "command_secret",
             Some(Dock::Connection(..)) => "connection",
         }
     }

@@ -46,6 +46,8 @@ pub struct ToolCtx {
     pub call_id: String,
     /// The active mode, if one is on. The agent owns the mode state and hands it in per call.
     pub mode: Option<ModeDef>,
+    /// One-time `(env_name, secret_value)` supplied by the user for this command only.
+    pub command_secret: Option<(String, mu_common::secret::Secret)>,
 }
 
 /// The per-session state the tools share: the todo list, the session's ids and file, and its skills.
@@ -213,7 +215,8 @@ impl Tools {
                 "cwd":{"type":"string","description":"Working directory for this command"},
                 "async":{"type":"boolean","description":async_desc},
                 "notify":{"type":"string","description":"With `async`: a regex (Rust syntax). Each output line that matches reaches you as a system notice while the job runs: it wakes an idle session and ends a blocked `wait`. Lines matching within 200 ms arrive together. Use it to learn that a server is ready or a watcher hit an error without polling; the job's result still arrives when it ends."},
-                "pty":{"type":"boolean","description":"Run in a terminal the user can type into (passwords, sudo, prompts, confirmations). Fresh login shell, not the persistent one. Use only when the command needs user input."}},"required":["command"]}),
+                "secret":{"type":"object","description":"Request a one-time secret from the user via a native masked prompt, passed to this command only as environment variable `env` and redacted from output. Prefer this over `pty` whenever a command can take a token, API key, or password through an environment variable.","properties":{"label":{"type":"string","description":"Short human-readable name for the credential (e.g. `GitHub token`)"},"env":{"type":"string","description":"Environment variable name to pass the secret in (e.g. `GH_TOKEN`)"}},"required":["label","env"]},
+                "pty":{"type":"boolean","description":"Run in a terminal the user can type into (interactive prompts, sudo, ssh, confirmations). Fresh login shell, not the persistent one. Use only when the command needs interactive terminal input; prefer `secret` for environment-variable credentials."}},"required":["command"]}),
         )
     }
 
@@ -690,7 +693,14 @@ mod table_tests {
         // Every built-in dispatches (bad arguments are an argument error, never "Unknown tool").
         let t = Tools::for_test();
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ToolCtx { events, cancel: Default::default(), wait_interrupt: None, call_id: "c".into(), mode: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            wait_interrupt: None,
+            call_id: "c".into(),
+            mode: None,
+            command_secret: None,
+        };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for b in BUILTINS {
             let out = rt.block_on(t.call(b.name, &json!({"__nonsense": true}), &ctx));

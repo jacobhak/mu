@@ -801,7 +801,14 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
 
     fn ctx() -> ToolCtx {
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None }
+        ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        }
     }
 
     #[test]
@@ -964,7 +971,14 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
     async fn bad_output_schema_is_rejected_before_spawning() {
         let t = Tools::for_test();
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None };
+        let ctx = ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        };
         let a: Args = serde_json::from_value(
             json!({"tasks":[{"task":"x","solutionSpace":"one fix: given","outputSchema":{"type":"bogus"}}]}),
         )
@@ -981,7 +995,14 @@ mod scheduling_tests {
 
     fn ctx() -> ToolCtx {
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        ToolCtx { events, cancel: Default::default(), call_id: "c".into(), mode: None, wait_interrupt: None }
+        ToolCtx {
+            events,
+            cancel: Default::default(),
+            call_id: "c".into(),
+            mode: None,
+            wait_interrupt: None,
+            command_secret: None,
+        }
     }
 
     fn args(tasks: Value) -> Args {
@@ -1129,6 +1150,7 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
                 note: None,
                 patterns: None,
                 model: None,
+                secret: None,
             });
             rx
         };

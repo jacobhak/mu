@@ -72,6 +72,10 @@ impl SessionView {
                 let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                 s.text.push_str(&clean);
             }
+            Some(Dock::CommandSecret(s)) => {
+                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                s.text.push_str(&clean);
+            }
             _ => return false,
         }
         cx.notify();
@@ -301,6 +305,53 @@ impl SessionView {
                         s.text.push_str(c.encode_utf8(&mut [0; 4]));
                     }
                     self.dialogs.shown = Some(Dock::Secret(s));
+                }
+            },
+            Dock::CommandSecret(s) if keys::is(&key, Prim::PageUp) || keys::is(&key, Prim::PageDown) => {
+                let height = f32::from(self.dock_scroll.bounds().size.height);
+                self.scroll_dock(if keys::is(&key, Prim::PageUp) { height * 0.9 } else { -height * 0.9 });
+                self.dialogs.shown = Some(Dock::CommandSecret(s));
+            }
+            Dock::CommandSecret(mut s) => match s.buttons.key(&key, 2, true) {
+                Some(ButtonKey::Moved) => {
+                    self.dialogs.shown = Some(Dock::CommandSecret(s));
+                }
+                Some(ButtonKey::Activate(1)) => {
+                    if s.text.is_empty() {
+                        self.dialogs.shown = Some(Dock::CommandSecret(s));
+                    } else {
+                        let crate::views::dock::CommandSecretState { text, mut reply, .. } = *s;
+                        let decision = mu_base::permissions::ApprovalDecision::Allow {
+                            scope: mu_base::permissions::ApprovalScope::Once,
+                            note: None,
+                            patterns: None,
+                            model: None,
+                            secret: Some(mu_common::secret::Secret::new(text.expose_for_send().to_string())),
+                        };
+                        if let Some(tx) = reply.take() {
+                            // The agent gave up waiting (its receiver is gone) when this fails.
+                            ux::gone::reply(tx.send(decision));
+                        }
+                    }
+                }
+                Some(ButtonKey::Activate(0) | ButtonKey::Cancel) => {
+                    let crate::views::dock::CommandSecretState { mut reply, .. } = *s;
+                    if let Some(tx) = reply.take() {
+                        // The agent gave up waiting (its receiver is gone) when this fails.
+                        ux::gone::reply(tx.send(mu_base::permissions::ApprovalDecision::Deny { note: None }));
+                    }
+                }
+                Some(ButtonKey::Activate(_)) | None => {
+                    if keys::is(&key, Prim::Backspace) {
+                        s.text.pop();
+                    } else if keys::text_edit(&key) == Some(keys::Text::KillWord) {
+                        s.text.delete_word();
+                    } else if keys::text_edit(&key) == Some(keys::Text::KillLine) {
+                        s.text.clear();
+                    } else if let Some(c) = keys::typed(&key) {
+                        s.text.push_str(c.encode_utf8(&mut [0; 4]));
+                    }
+                    self.dialogs.shown = Some(Dock::CommandSecret(s));
                 }
             },
             Dock::Connection(c, focus) => {

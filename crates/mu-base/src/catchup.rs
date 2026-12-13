@@ -455,6 +455,7 @@ mod tests {
                 from: None,
                 grant: None,
                 models: Vec::new(),
+                secret: None,
             },
             reply,
         });
@@ -482,7 +483,13 @@ mod tests {
 
         // The request is answered once, whoever answers it.
         assert_eq!(c.parked(), 1);
-        let allow = ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None };
+        let allow = ApprovalDecision::Allow {
+            scope: ApprovalScope::Once,
+            note: None,
+            patterns: None,
+            model: None,
+            secret: None,
+        };
         assert!(c.command(WireCommand::Approval { id: 1, decision: allow }).is_none());
         assert!(matches!(rx.await.unwrap(), ApprovalDecision::Allow { .. }));
         assert_eq!(c.parked(), 0);
@@ -500,6 +507,7 @@ mod tests {
             from: None,
             grant: None,
             models: Vec::new(),
+            secret: None,
         };
         (AgentEvent::Approve { request, reply }, rx)
     }
@@ -520,7 +528,13 @@ mod tests {
         start(&mut c, "e1");
         let (ev, mut rx) = approval("bash: ls");
         c.event(ev);
-        let allow = || ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None };
+        let allow = || ApprovalDecision::Allow {
+            scope: ApprovalScope::Once,
+            note: None,
+            patterns: None,
+            model: None,
+            secret: None,
+        };
         let (cmd, line) = c.command_from(WireCommand::Approval { id: 1, decision: allow() }, "devbox");
         assert!(cmd.is_none());
         assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Allow { .. })));
@@ -641,6 +655,7 @@ mod tests {
                 from: None,
                 grant: None,
                 models: Vec::new(),
+                secret: None,
             },
             reply,
         });
@@ -668,7 +683,13 @@ mod tests {
         );
         assert!(!shown_reply.is_closed());
         // Answered elsewhere: the next catch-up no longer lists it.
-        let allow = ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None };
+        let allow = ApprovalDecision::Allow {
+            scope: ApprovalScope::Once,
+            note: None,
+            patterns: None,
+            model: None,
+            secret: None,
+        };
         c.command(WireCommand::Approval { id: 1, decision: allow });
         feed(c.catch_up(vec![]));
         tokio::task::yield_now().await;

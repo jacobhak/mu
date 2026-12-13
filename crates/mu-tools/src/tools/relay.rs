@@ -1162,8 +1162,13 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
                     rx
                 }
             };
-            let yes =
-                answer(ApprovalDecision::Allow { scope: ApprovalScope::Once, note: None, patterns: None, model: None });
+            let yes = answer(ApprovalDecision::Allow {
+                scope: ApprovalScope::Once,
+                note: None,
+                patterns: None,
+                model: None,
+                secret: None,
+            });
             rig.run.handle_with(1, search_call(), Some(&yes));
             let (_, end) = rig.until_end(1).await;
             let Reply::Done(d) = end else { panic!("{end:?}") };
@@ -1275,6 +1280,7 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
                 wait_interrupt: None,
                 call_id: "c".into(),
                 mode: None,
+                command_secret: None,
             };
             let out = tools.call("web_search", &serde_json::json!({"query": "x"}), &ctx).await;
             assert!(!out.is_error && out.text.contains("https://a.example/p"), "{}", out.text);

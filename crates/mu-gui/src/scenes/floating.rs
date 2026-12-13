@@ -115,6 +115,7 @@ fn approval(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         from: None,
         grant: None,
         models: Vec::new(),
+        secret: None,
     };
     let (tx, _rx) = oneshot::channel();
     let mut dialogs = Dialogs::default();

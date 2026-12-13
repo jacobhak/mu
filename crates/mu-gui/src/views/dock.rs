@@ -4,7 +4,7 @@
 //! session's queue follows.
 
 use mu_base::events::ActionChoice;
-use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest, SecretRequest};
 use mu_base::wire::WireMismatch;
 use mu_front::approve::ApproveState;
 use mu_front::ask::AskState;
@@ -32,8 +32,25 @@ pub enum Dock {
     Review(Box<ReviewDock>),
     /// The passphrase for a locked agent's state.
     Secret(Box<SecretState>),
+    /// One-time command secret entry (`bash` with `secret`).
+    CommandSecret(Box<CommandSecretState>),
     /// The connection's state, in the dock's place, and which of its buttons is active.
     Connection(ConnState, ButtonFocus),
+}
+
+/// A one-time credential requested alongside a `bash` command. `text` is drawn as bullets only.
+pub struct CommandSecretState {
+    pub req: ApprovalRequest,
+    pub secret: SecretRequest,
+    pub text: Secret,
+    pub buttons: ButtonFocus,
+    pub reply: Option<oneshot::Sender<ApprovalDecision>>,
+}
+
+impl CommandSecretState {
+    pub fn new(req: ApprovalRequest, secret: SecretRequest, reply: oneshot::Sender<ApprovalDecision>) -> Self {
+        Self { req, secret, text: Secret::default(), buttons: ButtonFocus::default(), reply: Some(reply) }
+    }
 }
 
 /// A document review: the review, its document parsed once, and the reply that its choice answers.
@@ -189,21 +206,27 @@ impl Dialog for Dock {
             Dock::Approve(a) => a.reply_closed(),
             Dock::Review(r) => r.reply.as_ref().is_some_and(|r| r.is_closed()),
             Dock::Secret(s) => s.ask.reply.is_closed(),
+            Dock::CommandSecret(s) => s.reply.as_ref().is_none_or(oneshot::Sender::is_closed),
             Dock::Connection(..) => false,
         }
     }
 
     fn approval(request: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision>) -> Self {
-        Dock::Approve(Box::new(ApproveState::new(request, reply)))
+        if let Some(secret) = request.secret.as_deref().cloned() {
+            Dock::CommandSecret(Box::new(CommandSecretState::new(request, secret, reply)))
+        } else {
+            Dock::Approve(Box::new(ApproveState::new(request, reply)))
+        }
     }
 
     fn is_approval(&self) -> bool {
-        matches!(self, Dock::Approve(_))
+        matches!(self, Dock::Approve(_) | Dock::CommandSecret(_))
     }
 
     fn into_pending(self) -> Option<Pending> {
         match self {
             Dock::Approve(a) => a.into_pending(),
+            Dock::CommandSecret(mut s) => s.reply.take().map(|r| (s.req, r)),
             _ => None,
         }
     }
@@ -225,7 +248,7 @@ pub fn typing(d: &Dock) -> bool {
         Dock::Ask(a) => a.select().is_typing(),
         Dock::Approve(a) => a.select().is_typing(),
         Dock::Review(r) => r.review.editing,
-        Dock::Secret(_) => true,
+        Dock::Secret(_) | Dock::CommandSecret(_) => true,
         Dock::Connection(..) => false,
     }
 }
@@ -290,6 +313,7 @@ pub fn hints(d: &Dock, km: &Keymap) -> Vec<(String, String)> {
         Dock::Approve(a) => select_hints(a.select(), km),
         Dock::Review(r) => resolve(&r.review.help(), km),
         Dock::Secret(_) => button_hints(&["Leave Locked"], Some("Unlock")),
+        Dock::CommandSecret(_) => button_hints(&["Cancel"], Some("Run Once")),
         Dock::Connection(s @ ConnState::WireMismatch { can_update, .. }, _) => {
             let (_, primary) = s.buttons();
             let retry = (chord("R"), "Retry".to_string());
@@ -375,6 +399,7 @@ mod tests {
                 wider: vec![GrantWidth { label: "git push".into(), patterns: vec!["git push *".into()] }],
             }),
             models,
+            secret: None,
         }
     }
 
