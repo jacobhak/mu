@@ -274,7 +274,12 @@ impl Render for SessionView {
         .or_else(|| self.child_line().map(|(line, mode)| floating::editing(&c, &line, mode, Some(act))));
         // A wire mismatch: its banner under the header, and the transcript dimmed beneath it.
         let banner = request::banner(&c, &self.dialogs, Some(&press));
-        let still = ViewCtx { dimmed: self.dimmed || banner.is_some(), ..c };
+        // GPUI applies opacity per primitive, which would let text show through the todo panel.
+        if self.dimmed || banner.is_some() {
+            let backdrop = if self.dimmed { c.t.sunk } else { c.t.window };
+            transcript_area =
+                transcript_area.child(div().absolute().inset_0().bg(backdrop.opacity(1.0 - crate::views::DIM_OPACITY)));
+        }
         let floating = dim(&c, div().child(render_composer(&c, self.composer.read(cx), &self.agent)));
         let body = div()
             .relative()
@@ -292,7 +297,7 @@ impl Render for SessionView {
                     .min_w_0()
                     .child(self.artifact_element())
                     .into_any_element(),
-                None => dim(&still, transcript_area).into_any_element(),
+                None => transcript_area.into_any_element(),
             })
             .children(dock.map(|d| {
                 div()
