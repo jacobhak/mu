@@ -252,6 +252,7 @@ pub struct SessionView {
     cwd: PathBuf,
     agent: AgentView,
     child_usage: std::collections::HashMap<String, events::UsageRead>,
+    tree_spend: Option<Task<()>>,
     dialogs: Dialogs<Dock>,
     /// The connection's state while it is not live; `None` when it is.
     conn: Option<ConnState>,
@@ -370,6 +371,7 @@ impl SessionView {
             cwd: crate::launch::start_dir(),
             agent,
             child_usage: Default::default(),
+            tree_spend: None,
             dialogs: Dialogs::default(),
             conn: Some(ConnState::Attaching { host: host_name, messages: None }),
             ended: false,
@@ -457,6 +459,7 @@ impl SessionView {
         status.permissions = settings.permissions;
         self.conn = None;
         self.child_usage.clear();
+        self.tree_spend = None;
         self.host = host;
         self.draft = Some(Draft {
             settings,
@@ -925,6 +928,7 @@ impl SessionView {
     /// Enters the restarting state while the shell spawns the replacement agent.
     pub fn begin_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.child_usage.clear();
+        self.tree_spend = None;
         self.session = None;
         self.drain_task = None;
         self.ended = false;
@@ -1034,6 +1038,7 @@ impl SessionView {
         self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });
         let mut output = session.take_output();
         self.child_usage.clear();
+        self.tree_spend = None;
         self.host = Some(session.host());
         self.session = Some(session);
         self.drain_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -2262,6 +2267,7 @@ impl SessionView {
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
+            self.follow_spend(window, cx);
             self.animate(window, cx);
         }
     }

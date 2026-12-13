@@ -114,6 +114,22 @@ fn subagent_on_host() -> mu_base::events::SubagentStatus {
     }
 }
 
+// The session footer polls independently of the transcript's usage reads.
+fn next_usage_call(
+    calls: &mut tokio::sync::mpsc::UnboundedReceiver<crate::bridge::SessionIn>,
+) -> crate::bridge::SessionIn {
+    use crate::bridge::SessionIn;
+    use mu_front::host::sessions::{Spend, TREE_COST};
+    loop {
+        match calls.try_recv().expect("usage read") {
+            SessionIn::HostCall { name, reply, .. } if name == TREE_COST => {
+                let _ = reply.send(Ok(json!(Spend::default())));
+            }
+            call => return call,
+        }
+    }
+}
+
 #[gpui::test]
 fn a_subagents_host_usage_updates_while_running_and_is_read_again_at_finish(cx: &mut TestAppContext) {
     use crate::bridge::SessionIn;
@@ -128,7 +144,7 @@ fn a_subagents_host_usage_updates_while_running_and_is_read_again_at_finish(cx: 
     let path = row.session.clone().unwrap();
 
     let mut next_read = |offset, caught_up| {
-        let SessionIn::HostCall { name, args, reply } = calls.try_recv().expect("host read") else {
+        let SessionIn::HostCall { name, args, reply } = next_usage_call(&mut calls) else {
             panic!("expected a host call");
         };
         assert_eq!(name, TAIL_READ);
@@ -222,13 +238,13 @@ fn a_finished_subagent_can_still_show_cost_when_the_usage_read_fails(cx: &mut Te
     let path = row.session.clone().unwrap();
     event(vcx, &view, AgentEvent::Jobs(vec![row]));
     vcx.run_until_parked();
-    let SessionIn::HostCall { name, reply, .. } = calls.try_recv().expect("usage read") else {
+    let SessionIn::HostCall { name, reply, .. } = next_usage_call(&mut calls) else {
         panic!("expected a host call");
     };
     assert_eq!(name, TAIL_READ);
     reply.send(Err("tail unavailable".into())).unwrap();
     vcx.run_until_parked();
-    let SessionIn::HostCall { name, args, reply } = calls.try_recv().expect("cost fallback") else {
+    let SessionIn::HostCall { name, args, reply } = next_usage_call(&mut calls) else {
         panic!("expected a host call");
     };
     assert_eq!(name, SESSION_COST);
