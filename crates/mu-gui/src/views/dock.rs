@@ -134,6 +134,7 @@ impl ConnState {
                 format!("Attaching to {host} and catching up on {}", crate::ux::copy::count(*n, "message", "messages"))
             }
             ConnState::Attaching { host, messages: None } => format!("Attaching to {host}"),
+            ConnState::Reconnecting { host, secs: 0, .. } => format!("Connection to {host} lost · reconnecting…"),
             ConnState::Reconnecting { host, secs, .. } => {
                 format!("Connection to {host} lost · reconnecting in {secs}s")
             }

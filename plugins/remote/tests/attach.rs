@@ -431,7 +431,9 @@ fn rows_list_the_agents_of_a_trusted_remote_with_host_hint_and_attach() {
 
     std::fs::write(far.dir.join("down"), "").unwrap();
     let o = far.mr().arg("rows").output().unwrap();
-    assert!(o.status.success() && o.stdout.is_empty(), "an unreachable remote adds no rows");
+    assert!(o.status.success());
+    let failure: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(failure, serde_json::json!({"remote": "far", "list_failed": true}));
 }
 
 /// An SSH ed25519 identity on disk the way `ssh-keygen` leaves it: the private key and `<private>.pub`.

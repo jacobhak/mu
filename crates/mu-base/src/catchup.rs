@@ -4,11 +4,12 @@
 //! into this, and never drops a reply handle (a dropped approval would deny the call and end the turn).
 //! On attach `Catchup::catch_up` yields the lines that bring a client level: the stored history up to
 //! the turn in progress, that turn's events, the latest status, jobs, queue and todo, every request
-//! still waiting for an answer, then `CaughtUp`.
+//! still waiting for an answer, then `CaughtUp` and any model retry still in backoff.
 
 use crate::events::{AgentEvent, Command, answers_line, decision_line};
-use crate::wire::{AgentAdapter, WireCommand, WireEvent, event_line};
+use crate::wire::{AgentAdapter, AgentLine, WireCommand, WireEvent, event_line, from_line};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// The turn log is bounded: past either limit whole blocks are dropped from the front.
 const MAX_EVENTS: usize = 20_000;
@@ -86,6 +87,8 @@ pub struct Catchup {
     /// The turn in progress: each event's line and whether a log may be cut after it.
     turn: Vec<(bool, String)>,
     turn_bytes: usize,
+    /// The retry's index in the turn log and when its backoff expires.
+    retry: Option<(usize, Instant)>,
     cut: bool,
     /// `Some(leaf)` while a turn runs: the session entry it began after.
     base: Option<Option<String>>,
@@ -106,6 +109,31 @@ impl Catchup {
         let state = state_of(&ev);
         let mark = if let AgentEvent::TurnMark { leaf } = &ev { Some(leaf.clone()) } else { None };
         let ends = matches!(ev, AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed);
+        if ends
+            || matches!(
+                ev,
+                AgentEvent::TurnMark { .. }
+                    | AgentEvent::TurnStart
+                    | AgentEvent::Text(_)
+                    | AgentEvent::Thinking(_)
+                    | AgentEvent::ToolCallStart { .. }
+                    | AgentEvent::ToolCallDelta { .. }
+                    | AgentEvent::ToolStart { .. }
+                    | AgentEvent::Failover { .. }
+                    | AgentEvent::FailoverEnd { .. }
+                    | AgentEvent::Error(_)
+                    | AgentEvent::Exit
+            )
+        {
+            self.retry = None;
+        }
+        let retry = match &ev {
+            AgentEvent::Retry { delay, .. } => {
+                self.retry = None;
+                Instant::now().checked_add(*delay)
+            }
+            _ => None,
+        };
         let waits = match &ev {
             AgentEvent::Approve { request, .. } => Some((Wait::Approval, request.title.clone())),
             AgentEvent::Ask { questions, .. } => {
@@ -140,6 +168,9 @@ impl Catchup {
                     self.base = Some(leaf);
                 } else if self.base.is_some() {
                     self.log(boundary, line.clone());
+                    if let Some(until) = retry {
+                        self.retry = self.turn.len().checked_sub(1).map(|i| (i, until));
+                    }
                     if ends {
                         self.turn.clear();
                         self.turn_bytes = 0;
@@ -165,6 +196,7 @@ impl Catchup {
             let upto = self.turn.iter().position(|(b, _)| *b).map_or(self.turn.len(), |i| i + 1);
             let gone: usize = self.turn.drain(..upto).map(|(_, l)| l.len()).sum();
             self.turn_bytes -= gone;
+            self.retry = self.retry.and_then(|(i, until)| i.checked_sub(upto).map(|i| (i, until)));
         }
     }
 
@@ -232,16 +264,39 @@ impl Catchup {
     /// `catch_up` for a client that `observer`s (it only watches): a terminal waits for the controller, so it
     /// is not sent to one.
     pub fn catch_up_as(&self, history: Vec<String>, observer: bool) -> Vec<String> {
+        self.catch_up_as_at(history, observer, Instant::now())
+    }
+
+    fn catch_up_as_at(&self, history: Vec<String>, observer: bool, now: Instant) -> Vec<String> {
+        let retry = self.retry.and_then(|(i, until)| {
+            let left = until.saturating_duration_since(now);
+            if left.is_zero() {
+                return None;
+            }
+            let Ok(AgentLine::Event(WireEvent::Event(AgentEvent::Retry { attempt, max_attempts, reason, .. }))) =
+                from_line(&self.turn[i].1)
+            else {
+                return None;
+            };
+            Some((i, event_line(WireEvent::Event(AgentEvent::Retry { attempt, max_attempts, delay: left, reason }))))
+        });
         let mut out = history;
         if self.cut {
             out.push(event_line(WireEvent::Event(AgentEvent::Notice(TRUNCATED.into()))));
         }
-        out.extend(self.turn.iter().map(|(_, l)| l.clone()));
+        let live_retry = retry.as_ref().map(|(i, _)| *i);
+        for (i, (_, line)) in self.turn.iter().enumerate() {
+            if Some(i) != live_retry {
+                out.push(line.clone());
+            }
+        }
         out.extend(self.last.values().cloned());
         let shown: Vec<(&u64, &Request)> = self.requests.iter().filter(|(_, r)| !(observer && r.pty)).collect();
         out.push(event_line(WireEvent::Pending { ids: shown.iter().map(|(id, _)| **id).collect() }));
         out.extend(shown.iter().map(|(_, r)| r.line.clone()));
         out.push(event_line(WireEvent::CaughtUp));
+        // Only the active retry crosses the live boundary; historical notices keep their original delay.
+        out.extend(retry.map(|(_, line)| line));
         out
     }
 
@@ -273,6 +328,7 @@ mod tests {
     use crate::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
     use crate::tool::ToolOutput;
     use crate::wire::{AgentLine, ClientAdapter, Incoming, from_line};
+    use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
 
     fn text(t: &str) -> AgentEvent {
@@ -315,6 +371,34 @@ mod tests {
     fn start(c: &mut Catchup, leaf: &str) {
         c.event(AgentEvent::TurnMark { leaf: Some(leaf.into()) });
         c.event(AgentEvent::TurnStart);
+    }
+
+    #[test]
+    fn catchup_sends_only_the_remaining_retry_wait_as_live() {
+        let mut c = Catchup::new();
+        start(&mut c, "e1");
+        let delay = Duration::from_secs(30);
+        let original = c.event(AgentEvent::Retry { attempt: 2, max_attempts: 3, delay, reason: "429".into() });
+        let until = c.retry.unwrap().1;
+        let left = Duration::from_secs(7);
+        let caught_up = event_line(WireEvent::CaughtUp);
+
+        let live = c.catch_up_as_at(Vec::new(), false, until - left);
+        assert!(!live.contains(&original));
+        assert_eq!(live[live.len() - 2], caught_up);
+        assert!(matches!(
+            from_line(live.last().unwrap()).unwrap(),
+            AgentLine::Event(WireEvent::Event(AgentEvent::Retry { attempt: 2, delay, .. })) if delay == left
+        ));
+
+        let expired = c.catch_up_as_at(Vec::new(), false, until);
+        assert!(expired.contains(&original));
+        assert_eq!(expired.last(), Some(&caught_up));
+
+        c.event(text("resumed"));
+        let resumed = c.catch_up_as_at(Vec::new(), false, until - left);
+        assert!(resumed.contains(&original));
+        assert_eq!(resumed.last(), Some(&caught_up));
     }
 
     /// What a client shows after reading these lines.

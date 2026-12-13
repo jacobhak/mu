@@ -18,8 +18,8 @@ use mu_base::events::{AgentEvent, Command};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
 use mu_base::wire::{
-    AgentLine, ClientLine, Decoded, History, MIN_WIRE, Role, WIRE, WireCommand, WireEvent, decode_line, event_line,
-    hello_range, negotiate_wire, to_line,
+    AgentLine, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand, WireEvent, decode_line,
+    event_line, hello_range, negotiate_wire, to_line,
 };
 use mu_common::paths;
 use mu_common::rpc::{Framed, Line};
@@ -129,6 +129,9 @@ struct Server {
     socket: Option<PathBuf>,
     listener: Option<UnixListener>,
     conns: Vec<Conn>,
+    /// Highest enqueued message ID per hello client, retained even after its connections close.
+    accepted_messages: HashMap<String, u64>,
+    process_token: String,
     /// The terminal that hosts the session, when one does: it controls the session, and no connection takes it.
     hosted: Option<ClientInfo>,
     /// Open tunnels, by id: where the client's lines for each go.
@@ -256,6 +259,8 @@ impl Server {
             socket: None,
             listener: None,
             conns: Vec::new(),
+            accepted_messages: HashMap::new(),
+            process_token: uuid::Uuid::new_v4().to_string(),
             hosted: None,
             tunnels: HashMap::new(),
             config,
@@ -623,12 +628,10 @@ impl Server {
             writer,
             written,
         };
-        let greeting = AgentLine::Hello {
-            wire: hello.wire,
-            min_wire: Some(MIN_WIRE),
-            version: env!("MU_VERSION").into(),
-            host: serde_json::to_value(self.host.info()).unwrap_or_default(),
-        };
+        let mut host = serde_json::to_value(self.host.info()).unwrap_or_default();
+        host["process_token"] = serde_json::Value::String(self.process_token.clone());
+        let greeting =
+            AgentLine::Hello { wire: hello.wire, min_wire: Some(MIN_WIRE), version: env!("MU_VERSION").into(), host };
         let _ = conn.writer.send(to_line(&greeting));
         let control = conn.role == Role::Control;
         let controller = if control { None } else { self.controller_info() };
@@ -689,6 +692,31 @@ impl Server {
                 if let Some(line) = answered {
                     self.broadcast(&line);
                 }
+            }
+            ClientLine::Message { id, command } => {
+                if conn.wire < RECEIPT_WIRE {
+                    return;
+                }
+                let accepted = if role != Role::Control
+                    || conn.who.is_empty()
+                    || !matches!(
+                        command,
+                        Command::Prompt(_) | Command::FollowUp(_) | Command::Steer(_) | Command::Interrupt(_)
+                    ) {
+                    false
+                } else if self.accepted_messages.get(&conn.who).is_some_and(|&last| id <= last) {
+                    true
+                } else {
+                    // Convert inline images just as for a bare command. Only advance after enqueue succeeds.
+                    let (command, _) = self.catchup.command_from(WireCommand::Command(command), &host);
+                    if command.is_some_and(|c| self.cmd.send(c).is_ok()) {
+                        self.accepted_messages.insert(conn.who.clone(), id);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let _ = writer.send(to_line(&AgentLine::Receipt { id, accepted }));
             }
             ClientLine::Detach => self.drop_conn(conn_id),
             ClientLine::Host { id, call, args } if call == "take" => {

@@ -1,6 +1,7 @@
 //! `mu host --stdio`: the real binary as a host process, a private `MU_HOME`, and a scripted client speaking the
 //! agent's wire lines over its stdin and stdout. It answers host calls and holds no session.
-use mu_base::wire::WIRE;
+use mu_base::events::Command as AgentCommand;
+use mu_base::wire::{ClientLine, WIRE};
 use mu_front::host::usage::{USAGE, USAGE_WIRE, UsageArgs, UsageRange, UsageReply};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -143,6 +144,24 @@ fn a_host_only_connection_answers_host_calls_and_creates_no_session_or_owner_rec
     assert_eq!(files(&run), 0, "no owner record");
     let listed = mu(&home, &cwd).args(["agent", "list", "--json"]).output().unwrap();
     assert!(String::from_utf8_lossy(&listed.stdout).trim().is_empty(), "not an agent: {listed:?}");
+}
+
+#[test]
+fn host_only_streams_ignore_reliable_messages() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let mut host = HostProc::start(&home, &cwd);
+    assert_eq!(host.hello(true)["hello"]["wire"], WIRE);
+    let message = ClientLine::Message { id: 1, command: AgentCommand::Prompt("no session here".into()) };
+    host.send(serde_json::to_value(message).unwrap());
+    host.send(json!({"host": {"id": 1, "call": "completions", "args": null}}));
+    loop {
+        let line = host.next().expect("host call reply after the ignored message");
+        assert!(line.get("receipt").is_none(), "a host-only stream has no session queue: {line}");
+        if line["hostReply"]["id"] == 1 {
+            assert!(line["hostReply"]["result"]["Ok"]["entries"].is_array(), "{line}");
+            break;
+        }
+    }
 }
 
 #[test]

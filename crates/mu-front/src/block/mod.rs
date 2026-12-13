@@ -245,15 +245,12 @@ pub enum Block {
         jobs: bool,
         notify: bool,
     },
-    /// The agent is retrying a failed request after `delay`. `until` is the end of a wait long
-    /// enough to count down; it is not kept across a wire or a stored history.
+    /// The backoff announced when a model request failed.
     Retry {
         attempt: u32,
         max: u32,
         reason: String,
         delay: Duration,
-        #[serde(skip)]
-        until: Option<Instant>,
     },
     Compaction(Compaction),
     /// The session's todo list, one entry that is updated in place and never closes. The terminal

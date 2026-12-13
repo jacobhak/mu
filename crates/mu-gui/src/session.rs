@@ -257,6 +257,7 @@ pub struct SessionView {
     dialogs: Dialogs<Dock>,
     /// The connection's state while it is not live; `None` when it is.
     conn: Option<ConnState>,
+    reconnect_at: Option<Instant>,
     /// The bridge has ended: nothing more is sent.
     ended: bool,
     /// The tile's remote offers an update from here: what a wire mismatch with it can be mended by.
@@ -375,6 +376,7 @@ impl SessionView {
             tree_spend: None,
             dialogs: Dialogs::default(),
             conn: Some(ConnState::Attaching { host: host_name, messages: None }),
+            reconnect_at: None,
             ended: false,
             updatable: false,
             restartable: false,
@@ -2260,7 +2262,9 @@ impl SessionView {
                 };
                 cx.background_executor().timer(every).await;
                 let more = this.update_in(cx, |this, _, cx| {
-                    this.agent.tick(Instant::now());
+                    let now = Instant::now();
+                    this.agent.tick(now);
+                    this.tick_reconnect(now);
                     this.sync_units();
                     let more = this.pace() != Pace::Still;
                     this.animating = more;
@@ -2275,13 +2279,27 @@ impl SessionView {
         self.timer = Some(task);
     }
 
+    fn tick_reconnect(&mut self, now: Instant) {
+        let (Some(until), Some(ConnState::Reconnecting { secs, .. })) = (self.reconnect_at, &mut self.conn) else {
+            return;
+        };
+        let left = until.saturating_duration_since(now).as_secs_f64().ceil() as u64;
+        if *secs != left {
+            *secs = left;
+            self.settle_dialogs();
+        }
+    }
+
     /// How fast the frame loop must run now.
     pub(crate) fn pace(&self) -> Pace {
         if !self.visible {
             Pace::Still
         } else if self.agent.revealing() {
             Pace::Reveal
-        } else if self.agent.busy() || self.agent.retry_wait.is_some() {
+        } else if self.agent.busy()
+            || self.agent.retry_wait.is_some()
+            || matches!(self.conn, Some(ConnState::Reconnecting { secs: 1.., .. }))
+        {
             Pace::Clock
         } else {
             Pace::Still
@@ -2292,6 +2310,9 @@ impl SessionView {
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
+            if visible {
+                self.tick_reconnect(Instant::now());
+            }
             self.follow_spend(window, cx);
             self.animate(window, cx);
         }
@@ -2355,6 +2376,9 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Parses a reconnect notice: either the initial `attach::RECONNECT_NOTICE` (`connection lost; reconnecting in Ns`)
 /// or a failed retry (`reconnecting failed (attempt K): <why>; trying again in Ns`).
 pub(super) fn reconnect_info(text: &str) -> Option<ReconnectInfo> {
+    if matches!(text, "dropping the connection; reconnecting now…" | "reconnecting now…") {
+        return Some(ReconnectInfo { secs: 0, attempts: 0, gone: false });
+    }
     if let Some(rest) = text.strip_prefix(mu_front::attach::RECONNECT_NOTICE) {
         let secs = parse_u64(rest.split('s').next()?)?;
         return Some(ReconnectInfo { secs, attempts: 0, gone: false });

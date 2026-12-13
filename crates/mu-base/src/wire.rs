@@ -54,10 +54,14 @@ use tokio::sync::{mpsc, oneshot};
 /// 30: `StatusSnapshot` carries the session's GitHub `repo` and its linked PRs (`pr_links`).
 /// 31: connection records in `Role` and live session rows may include their handshake `client_id`.
 /// 32: `usage` returns profile statistics (including unpriced replies) and subscription limits.
+/// 33: `Message` and `Receipt` acknowledge ordered user input across reconnects to a running agent.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 32;
+pub const WIRE: u32 = 33;
+
+/// The first wire that supports `ClientLine::Message` and `AgentLine::Receipt` on agent connections.
+pub const RECEIPT_WIRE: u32 = 33;
 
 /// The oldest wire this build still speaks (see `WIRE`).
 pub const MIN_WIRE: u32 = 26;
@@ -268,6 +272,12 @@ pub enum ClientLine {
         history: History,
     },
     Command(WireCommand),
+    /// Ordered user input (`Prompt`, `FollowUp`, `Steer`, or `Interrupt`). The hello's nonempty `client`
+    /// identifies the sequence across connections to the running agent.
+    Message {
+        id: u64,
+        command: Command,
+    },
     /// A request for host state; answered by an `AgentLine::HostReply` with the same id.
     Host {
         id: u64,
@@ -308,6 +318,11 @@ pub enum AgentLine {
         host: serde_json::Value,
     },
     Event(WireEvent),
+    /// Whether the running agent enqueued this message or already accepted its ID.
+    Receipt {
+        id: u64,
+        accepted: bool,
+    },
     /// Another client has the session, since `since` (unix seconds): the agent closes the connection
     /// after this line. A hello with `take` takes the session.
     Busy {

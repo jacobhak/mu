@@ -156,7 +156,9 @@ impl Node {
                 _ => false,
             };
         let p = if terminal { None } else { present(&e.block) };
-        let mut node = Self::new(What::Entry(id, e.generation));
+        // The retry notice can wrap differently as the clock advances.
+        let left = v.retry_countdown().filter(|(block, _)| *block == id).map(|(_, left)| left);
+        let mut node = Self::new(What::Entry(id, e.generation, left));
         node.row = Some(row);
         node.own.push(id);
         node.required = required;

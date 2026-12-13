@@ -66,6 +66,12 @@ Closing a tile detaches it from the agent. If it was the last tile showing an ag
 
 An agent the app started carries `--owner gui:<pid>` in its owner record. If the app dies between starting an agent and recording it, the next start adopts every agent whose owner pid is gone, so quitting stops it. An agent whose tile cannot attach is stopped at once rather than left running.
 
+When `mu-remote` reports a failed listing, the sidebar keeps that host’s last known agents until a successful listing replaces them. A successful empty listing clears them.
+
+Retry waits count down. When the connection timer ends, the dock says “reconnecting…” while the app waits for the host to answer.
+
+With wire 33 or later, the app keeps messages in memory until the agent confirms receipt. When the same agent reconnects, it retries unconfirmed messages in order. The agent recognizes retries even when two messages have identical text. If the agent restarted or the app cannot verify its identity, the app returns pending input to the composer for review. A receipt means the agent accepted the message, not that it finished the turn. Closing the tile discards its pending sends. Older agents do not confirm receipt.
+
 If two consecutive complete agent listings omit a tile's agent, the tile marks it exited and stops retrying. A live tile reconnects if two consecutive polls list the agent but can rule out the tile's client ID. A hostname is not a client ID. Failed or incomplete listings do not establish absence; see the [source contract](remote-contracts.md#d-session-sources-contract-2) for remote evidence. Polls requested before the app first observed the tile's connection state do not count.
 
 An agent that has [`[agent] idle_stop`](config.md) set ends itself after that long with no turn, no waiting request and no connection. While the app watches an agent (see below) that agent has a connection, so it does not idle-stop.

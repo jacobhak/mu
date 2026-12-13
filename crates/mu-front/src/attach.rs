@@ -15,6 +15,8 @@ use crate::host::{HostInfo, Tunnel, TunnelIn};
 use crate::unlock::{self, Calls, Terminal};
 use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command};
 use mu_base::live::ClientInfo;
+use mu_base::message::UserInput;
+use mu_base::wire::RECEIPT_WIRE;
 use mu_base::wire::{
     AgentLine, ClientAdapter, ClientLine, Decoded, History, Incoming, MIN_WIRE, Role, WIRE, WireCommand, WireMismatch,
     decode_line, hello_range, negotiate_wire, to_line,
@@ -154,6 +156,7 @@ pub struct Conn {
     pub history: History,
     /// The wire negotiated with the agent.
     pub wire: u32,
+    process_token: Option<String>,
     /// The connection that controls the session, as the agent last said.
     pub controller: Option<ClientInfo>,
 }
@@ -212,13 +215,14 @@ pub async fn connect(
             return Err(ended(&mut child, stderr_task, &seen, none).await);
         }
     };
-    let (info, wire) = match serde_json::from_value::<AgentLine>(value) {
+    let (info, wire, process_token) = match serde_json::from_value::<AgentLine>(value) {
         Ok(AgentLine::Hello { wire, min_wire, host, .. }) => {
             let (agent_min, agent_max) = hello_range(wire, min_wire);
             let wire = negotiate_wire(agent_min, agent_max, MIN_WIRE, WIRE).map_err(Refused::Wire)?;
+            let process_token = host["process_token"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
             let info = serde_json::from_value::<HostInfo>(host)
                 .map_err(|e| format!("the agent's host facts are unreadable: {e}"))?;
-            (info, wire)
+            (info, wire, process_token)
         }
         Ok(AgentLine::Busy { host, since }) => return Err(Refused::Busy { host, since }),
         Ok(AgentLine::Error(e)) => return Err(e.into()),
@@ -275,6 +279,7 @@ pub async fn connect(
             role: join.role,
             history: join.history,
             wire,
+            process_token,
             controller: None,
         },
         info,
@@ -337,8 +342,104 @@ async fn next_line(backlog: &mut VecDeque<AgentLine>, lines: &mut UnboundedRecei
 /// How long the stream is read for after its command has exited.
 const STREAM_END: Duration = Duration::from_secs(2);
 
+struct Message {
+    make: fn(UserInput) -> Command,
+    input: UserInput,
+}
+
+impl Message {
+    fn split(c: Command) -> Result<Self, Command> {
+        let (make, input): (fn(UserInput) -> Command, _) = match c {
+            Command::Prompt(i) => (Command::Prompt, i),
+            Command::Steer(i) => (Command::Steer, i),
+            Command::Interrupt(i) => (Command::Interrupt, i),
+            Command::FollowUp(i) => (Command::FollowUp, i),
+            other => return Err(other),
+        };
+        Ok(Self { make, input })
+    }
+
+    fn line(&self, id: u64, adapter: &ClientAdapter) -> ClientLine {
+        let WireCommand::Command(command) = adapter.command((self.make)(self.input.clone())) else { unreachable!() };
+        ClientLine::Message { id, command }
+    }
+}
+
+/// One sequence per client, not per connection. Only user input can be retried.
+#[derive(Default)]
+struct Outbox {
+    process_token: Option<String>,
+    last: u64,
+    waiting: std::collections::BTreeMap<u64, Message>,
+}
+
+impl Outbox {
+    fn push(&mut self, message: Message) -> u64 {
+        self.last += 1;
+        self.waiting.insert(self.last, message);
+        self.last
+    }
+
+    fn offline(&mut self, c: Command, events: &UnboundedSender<AgentEvent>) {
+        let notice = if let Ok(message) = Message::split(c) {
+            self.push(message);
+            "Message queued until reconnect"
+        } else {
+            "not connected: waiting to reconnect"
+        };
+        let _ = events.send(AgentEvent::Notice(notice.into()));
+    }
+
+    fn send(&mut self, c: Command, conn: &Conn, w: &Wires) -> bool {
+        let line = match Message::split(c) {
+            Ok(m) if conn.wire >= RECEIPT_WIRE => {
+                let id = self.push(m);
+                self.waiting[&id].line(id, &w.adapter)
+            }
+            Ok(m) => ClientLine::Command(w.adapter.command((m.make)(m.input))),
+            Err(c) => ClientLine::Command(w.adapter.command(c)),
+        };
+        conn.out.send(line).is_ok()
+    }
+
+    fn resend(&mut self, conn: &Conn, w: &Wires) -> bool {
+        // The receipt ledger only lasts as long as the server that advertised this token.
+        if self.process_token.is_none() || self.process_token != conn.process_token {
+            self.restore(&w.events);
+            self.process_token.clone_from(&conn.process_token);
+        }
+        if conn.role != Role::Control || conn.wire < RECEIPT_WIRE {
+            self.restore(&w.events);
+            return true;
+        }
+        self.waiting.iter().all(|(&id, m)| conn.out.send(m.line(id, &w.adapter)).is_ok())
+    }
+
+    fn receipt(&mut self, id: u64, accepted: bool, events: &UnboundedSender<AgentEvent>) {
+        if let Some(m) = self.waiting.remove(&id)
+            && !accepted
+        {
+            let _ = events.send(AgentEvent::Notice("The agent refused the message".into()));
+            let _ = events.send(AgentEvent::QueuePopped(m.input));
+        }
+    }
+
+    fn restore(&mut self, events: &UnboundedSender<AgentEvent>) {
+        if !self.waiting.is_empty() {
+            let inputs = std::mem::take(&mut self.waiting).into_values().map(|m| m.input).collect();
+            let _ = events
+                .send(AgentEvent::Notice("Delivery not confirmed: check the conversation before resending".into()));
+            let _ = events.send(AgentEvent::QueuedDropped(inputs));
+        }
+    }
+}
+
 /// Serves one connection until it ends.
 pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
+    connected(conn, w, &mut Outbox::default()).await
+}
+
+async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
     let _ = w.events.send(AgentEvent::Replay(true));
     loop {
         tokio::select! {
@@ -372,6 +473,7 @@ pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
                     // A request dropped by `Pending` closes its dialog once the aborted task has run.
                     Incoming::Skip => tokio::task::yield_now().await,
                 },
+                Some(AgentLine::Receipt { id, accepted }) => outbox.receipt(id, accepted, &w.events),
                 Some(AgentLine::HostReply { id, result }) => w.host.reply(id, result),
                 Some(AgentLine::Pushed { name, data }) => w.host.push(name, data),
                 Some(AgentLine::TunnelLine { id, line }) => w.host.tunnel_line(id, line),
@@ -393,12 +495,15 @@ pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
                         return End::Take { take: false, next: Some(c) };
                     };
                     if !ask_pick(&w.events, &mut w.commands, take_control_question(&controller), TAKE_CONTROL).await {
+                        if let Ok(m) = Message::split(c) {
+                            let _ = w.events.send(AgentEvent::QueuePopped(m.input));
+                        }
                         continue;
                     }
                     return End::Take { take: true, next: Some(c) };
                 }
                 Some(c) => {
-                    if conn.out.send(ClientLine::Command(w.adapter.command(c))).is_err() {
+                    if !outbox.send(c, conn, w) {
                         return End::Lost;
                     }
                 }
@@ -445,6 +550,7 @@ pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
                             }
                             Incoming::Demoted(_) | Incoming::Skip => {}
                         },
+                        AgentLine::Receipt { id, accepted } => outbox.receipt(id, accepted, &w.events),
                         AgentLine::HostReply { id, result } => w.host.reply(id, result),
                         AgentLine::Pushed { name, data } => w.host.push(name, data),
                         AgentLine::Error(e) => {
@@ -693,8 +799,11 @@ async fn ask_pick(
             a = &mut answer => return picked(a, label),
             c = commands.recv() => match c {
                 None | Some(Command::Exit) => return false,
-                Some(_) => {
+                Some(c) => {
                     let _ = events.send(AgentEvent::Notice("answer the question above first".into()));
+                    if let Ok(m) = Message::split(c) {
+                        let _ = events.send(AgentEvent::QueuePopped(m.input));
+                    }
                 }
             },
         }
@@ -704,6 +813,19 @@ async fn ask_pick(
 /// Keeps the UI connected: the first connection is made already, later ones after a pause. A `Busy`
 /// answer ends the retrying until the user decides.
 pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: UnboundedSender<String>) {
+    let mut outbox = Outbox::default();
+    run_connections(link, who, first, &mut w, notices, &mut outbox).await;
+    outbox.restore(&w.events);
+}
+
+async fn run_connections(
+    link: Link,
+    who: Who,
+    first: Conn,
+    w: &mut Wires,
+    notices: UnboundedSender<String>,
+    outbox: &mut Outbox,
+) {
     let mut role = first.role;
     let history = first.history;
     let mut next = Some(first);
@@ -741,9 +863,7 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                                         return;
                                     }
                                     Some(Command::Cancel) => {}
-                                    Some(_) => {
-                                        let _ = w.events.send(AgentEvent::Notice("not connected: waiting to reconnect".into()));
-                                    }
+                                    Some(c) => outbox.offline(c, &w.events),
                                 },
                                 wish = w.host.wished() => match wish {
                                     Wish::Detach => {
@@ -762,22 +882,19 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                     now = false;
                     attempts += 1;
                     let join = Join { reconnect: true, take, role, attend: true, host_only: false, history };
-                    let result =
-                        match connect_unless_quit(&link, &notices, &who, join, &mut w.commands, &w.events, &w.host)
-                            .await
-                        {
-                            Attempt::Done(r) => *r,
-                            Attempt::Quit => {
-                                let _ = w.events.send(AgentEvent::Exit);
-                                return;
-                            }
-                            Attempt::Again => {
-                                let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
-                                pause = FIRST_PAUSE;
-                                now = true;
-                                continue;
-                            }
-                        };
+                    let result = match connect_unless_quit(&link, &notices, &who, join, w, outbox).await {
+                        Attempt::Done(r) => *r,
+                        Attempt::Quit => {
+                            let _ = w.events.send(AgentEvent::Exit);
+                            return;
+                        }
+                        Attempt::Again => {
+                            let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
+                            pause = FIRST_PAUSE;
+                            now = true;
+                            continue;
+                        }
+                    };
                     match result {
                         Ok((mut c, _)) => {
                             match &w.secrets {
@@ -815,12 +932,17 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                 }
             }
         };
-        if let Some(c) = pending.take() {
-            let _ = conn.out.send(ClientLine::Command(w.adapter.command(c)));
+        if !outbox.resend(&conn, w) {
+            continue;
+        }
+        if let Some(c) = pending.take()
+            && !outbox.send(c, &conn, w)
+        {
+            continue;
         }
         w.host.forget_wish();
         w.host.connect(conn.out.clone());
-        let end = session(&mut conn, &mut w).await;
+        let end = connected(&mut conn, w, outbox).await;
         w.host.disconnect();
         role = conn.role;
         match end {
@@ -838,7 +960,15 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
                 role = Role::Control;
                 take = taking;
                 now = true;
-                pending = next;
+                pending = match next.map(Message::split) {
+                    Some(Ok(message)) if conn.wire >= RECEIPT_WIRE => {
+                        outbox.push(message);
+                        None
+                    }
+                    Some(Ok(m)) => Some((m.make)(m.input)),
+                    Some(Err(c)) => Some(c),
+                    None => None,
+                };
             }
         }
     }
@@ -859,10 +989,10 @@ async fn connect_unless_quit(
     notices: &UnboundedSender<String>,
     who: &Who,
     join: Join,
-    commands: &mut UnboundedReceiver<Command>,
-    events: &UnboundedSender<AgentEvent>,
-    host: &RemoteHost,
+    w: &mut Wires,
+    outbox: &mut Outbox,
 ) -> Attempt {
+    let Wires { commands, events, host, .. } = w;
     let attempt = connect(link, notices, who, join);
     tokio::pin!(attempt);
     loop {
@@ -871,9 +1001,7 @@ async fn connect_unless_quit(
             c = commands.recv() => match c {
                 None | Some(Command::Exit) => return Attempt::Quit,
                 Some(Command::Cancel) => {}
-                Some(_) => {
-                    let _ = events.send(AgentEvent::Notice("not connected: waiting to reconnect".into()));
-                }
+                Some(c) => outbox.offline(c, events),
             },
             wish = host.wished() => return match wish {
                 Wish::Reconnect => Attempt::Again,
@@ -966,6 +1094,14 @@ mod tests {
         Link::new(&home(), format!("read _l; printf '%s\\n' '{}'; {then}", to_line(answer)), None)
     }
 
+    fn process_hello(token: &str) -> AgentLine {
+        let mut answer = hello(WIRE);
+        if let AgentLine::Hello { host, .. } = &mut answer {
+            host["process_token"] = json!(token);
+        }
+        answer
+    }
+
     fn notice_line(text: &str) -> AgentLine {
         AgentLine::Event(WireEvent::Event(AgentEvent::Notice(text.into())))
     }
@@ -1047,6 +1183,7 @@ mod tests {
             role: Role::Control,
             history: History::All,
             wire: WIRE,
+            process_token: Some("first".into()),
             controller: None,
         };
         let host = RemoteHost::new(HostInfo::default());
@@ -1107,9 +1244,7 @@ mod tests {
             assert_eq!(questions[0].options[1].label, "Cancel", "confirm n picks Cancel");
             assert_eq!(questions[0].recommended, Some(1), "Cancel is preselected");
             reply.send(Some(vec![Answer::Options(vec!["Cancel".into()])])).unwrap();
-            // Cancelled: the session stays with the observer, and the next prompt asks again. Let the session
-            // take the answer first: a command read before that is refused as a question still waiting.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::QueuePopped(i) if i.text == "hi"));
             rig.commands.send(Command::Prompt("again".into())).unwrap();
             let (_, reply) = asked(&mut rig.events).await;
             reply.send(Some(vec![Answer::Options(vec![TAKE_CONTROL.into()])])).unwrap();
@@ -1490,6 +1625,72 @@ mod tests {
             rig.commands.send(Command::Exit).unwrap();
             assert!(matches!(within(rig.events.recv()).await, AgentEvent::Exit));
             driven.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn reconnect_retries_only_unconfirmed_messages_and_sends_offline_input_in_order() {
+        local(async {
+            let file = Scratch::new("messages");
+            let status = to_line(&AgentLine::HostReply { id: u64::MAX - 1, result: Err("unsupported".into()) });
+            let exit = to_line(&AgentLine::Event(WireEvent::Event(AgentEvent::Exit)));
+            let script = format!(
+                "read _status; printf '%s\\n' '{status}'; for i in 1 2 3; do IFS= read -r line || exit; printf '%s\\n' \"$line\" >> '{}'; done; printf '%s\\n' '{exit}'",
+                file.0.display()
+            );
+            let (conn, w, mut rig) = rig();
+            let (notices, _kept) = unbounded_channel();
+            let driven =
+                tokio::task::spawn_local(drive(link(&process_hello("first"), &script), who(), conn, w, notices));
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
+            for id in 1..=2 {
+                rig.commands.send(Command::Prompt("same".into())).unwrap();
+                assert!(matches!(within(rig.sent.recv()).await, ClientLine::Message { id: got, .. } if got == id));
+            }
+            rig.lines.send(AgentLine::Receipt { id: 1, accepted: true }).unwrap();
+            drop(rig.lines);
+            assert!(notice(&mut rig.events).await.starts_with(RECONNECT_NOTICE));
+            for cmd in [Command::Steer("next".into()), Command::FollowUp("last".into())] {
+                rig.commands.send(cmd).unwrap();
+                assert_eq!(notice(&mut rig.events).await, "Message queued until reconnect");
+            }
+            within_long(driven).await;
+            let lines = std::fs::read_to_string(&file.0).unwrap();
+            let messages: Vec<_> = lines.lines().map(|l| from_line::<ClientLine>(l).unwrap()).collect();
+            assert!(
+                matches!(&messages[..], [ClientLine::Message { id: 2, command: Command::Prompt(a) }, ClientLine::Message { id: 3, command: Command::Steer(b) }, ClientLine::Message { id: 4, command: Command::FollowUp(c) }] if a.text == "same" && b.text == "next" && c.text == "last")
+            );
+        });
+    }
+
+    #[test]
+    fn reconnect_to_a_replacement_restores_unconfirmed_input_without_retrying_it() {
+        local(async {
+            let file = Scratch::new("replacement-messages");
+            let status = to_line(&AgentLine::HostReply { id: u64::MAX - 1, result: Err("unsupported".into()) });
+            let receipt = to_line(&AgentLine::Receipt { id: 2, accepted: true });
+            let exit = to_line(&AgentLine::Event(WireEvent::Event(AgentEvent::Exit)));
+            let script = format!(
+                "read _status; printf '%s\\n' '{status}'; IFS= read -r line || exit; printf '%s\\n' \"$line\" > '{}'; printf '%s\\n' '{receipt}' '{exit}'",
+                file.0.display()
+            );
+            let (conn, w, mut rig) = rig();
+            let (notices, _kept) = unbounded_channel();
+            let replacement = link(&process_hello("replacement"), &script);
+            let driven = tokio::task::spawn_local(drive(replacement, who(), conn, w, notices));
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
+            rig.commands.send(Command::Prompt("uncertain".into())).unwrap();
+            assert!(matches!(within(rig.sent.recv()).await, ClientLine::Message { id: 1, .. }));
+            drop(rig.lines);
+            assert!(notice(&mut rig.events).await.starts_with(RECONNECT_NOTICE));
+            assert!(notice(&mut rig.events).await.starts_with("Delivery not confirmed"));
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::QueuedDropped(inputs)
+                if inputs.len() == 1 && inputs[0].text == "uncertain"));
+            rig.commands.send(Command::Prompt("new input".into())).unwrap();
+            within_long(driven).await;
+            let line = std::fs::read_to_string(&file.0).unwrap();
+            assert!(matches!(from_line::<ClientLine>(line.trim()).unwrap(),
+                ClientLine::Message { id: 2, command: Command::Prompt(input) } if input.text == "new input"));
         });
     }
 

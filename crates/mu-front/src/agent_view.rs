@@ -26,14 +26,18 @@ use mu_common::paths::Home;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
 
 /// Bash commands kept for `/copy`.
 const BASH_CMDS_MAX: usize = 50;
 
-/// A retry wait at least this long counts down in the viewport; a shorter one only gets the notice.
-const RETRY_COUNTDOWN_FROM: std::time::Duration = std::time::Duration::from_secs(10);
+/// A model retry and the most recent sample of its remaining wait.
+pub struct RetryWait {
+    block: BlockId,
+    until: Instant,
+    left: Duration,
+}
 
 /// The arguments of a streaming call as they arrive.
 struct StreamingArgs {
@@ -223,8 +227,8 @@ pub struct AgentView {
     compaction: Option<BlockId>,
     /// The todo list's entry.
     todo_entry: Option<BlockId>,
-    /// A retry wait long enough to count down in the viewport: its end and the attempt that failed.
-    pub retry_wait: Option<(Instant, u32, u32)>,
+    /// The active model request backoff, separate from the historical retry notice.
+    pub retry_wait: Option<RetryWait>,
     pub turn_started: Option<Instant>,
     /// The fold of blocks opened from now on (Ctrl+O); each block folds on its own after that.
     pub default_fold: Fold,
@@ -362,6 +366,7 @@ impl AgentView {
     /// Whether the screen needs redrawing on a timer: something is running or streaming.
     pub fn busy(&self) -> bool {
         self.running
+            || self.retry_wait.is_some()
             || self.compacting
             || self.stream.thinking_active()
             || !self.open_calls.is_empty()
@@ -692,10 +697,21 @@ impl AgentView {
         self.stream.revealing()
     }
 
-    /// Reveals the smooth-streamed text that `now` is due (`Stream::tick`).
+    /// The active retry's block and time left, rounded up so a pending wait never shows zero.
+    pub fn retry_countdown(&self) -> Option<(BlockId, Duration)> {
+        self.retry_wait.as_ref().map(|wait| {
+            let secs = wait.left.as_secs().saturating_add(u64::from(wait.left.subsec_nanos() > 0));
+            (wait.block, Duration::from_secs(secs))
+        })
+    }
+
+    /// Advances the retry clock and reveals the smooth-streamed text that `now` is due.
     pub fn tick(&mut self, now: Instant) {
-        if self.retry_wait.is_some_and(|(until, ..)| until <= now) {
-            self.retry_wait = None;
+        if let Some(wait) = &mut self.retry_wait {
+            wait.left = wait.left.min(wait.until.saturating_duration_since(now));
+            if wait.left.is_zero() {
+                self.retry_wait = None;
+            }
         }
         self.stream.tick(now);
         self.drain();
@@ -778,8 +794,25 @@ impl AgentView {
 
     /// Applies one agent event.
     pub fn on_event(&mut self, e: AgentEvent) -> Vec<Effect> {
+        self.on_event_at(e, Instant::now())
+    }
+
+    /// Applies one agent event received at `now`, the clock also used by `tick`.
+    pub fn on_event_at(&mut self, e: AgentEvent, now: Instant) -> Vec<Effect> {
         #[cfg(test)]
         let e = if mu_base::wire::loopback_on() { mu_base::wire::roundtrip_event(e) } else { e };
+        if matches!(
+            e,
+            AgentEvent::TurnStart
+                | AgentEvent::Text(_)
+                | AgentEvent::Thinking(_)
+                | AgentEvent::ToolCallDelta { .. }
+                | AgentEvent::ToolStart { .. }
+                | AgentEvent::Error(_)
+                | AgentEvent::Exit
+        ) {
+            self.retry_wait = None;
+        }
         if !matches!(
             e,
             AgentEvent::Text(_)
@@ -827,7 +860,7 @@ impl AgentView {
             AgentEvent::Earlier { upto } => self.earlier = Some(upto),
             AgentEvent::TurnStart => {
                 self.running = true;
-                self.turn_started = Some(Instant::now());
+                self.turn_started = Some(now);
                 self.bell.on_turn_start();
             }
             AgentEvent::Woken { jobs, notify } => {
@@ -882,7 +915,7 @@ impl AgentView {
                             c.builtin = builtin;
                             c.kind = ToolKind::from_call(&c.name, builtin, &c.args);
                             c.state = CallState::Running;
-                            c.started = Instant::now();
+                            c.started = now;
                         }
                         self.touch(i);
                     }
@@ -933,9 +966,13 @@ impl AgentView {
                 self.reply_text.clear();
                 self.stream.reset_stream();
                 self.remove_open_calls(true);
-                let until = (delay >= RETRY_COUNTDOWN_FROM).then(|| Instant::now() + delay);
-                self.push_block(Block::Retry { attempt, max: max_attempts, reason, delay, until });
-                self.retry_wait = until.map(|u| (u, attempt, max_attempts));
+                let block = self.push_block(Block::Retry { attempt, max: max_attempts, reason, delay });
+                // Catch-up sends a pending backoff after CaughtUp; retries within replay are historical.
+                self.retry_wait = if self.catching_up || delay.is_zero() {
+                    None
+                } else {
+                    now.checked_add(delay).map(|until| RetryWait { block, until, left: delay })
+                };
             }
             AgentEvent::Failover { from, to, attempt, total } => {
                 self.stream.end_turn();
@@ -1811,22 +1848,70 @@ mod tests {
     }
 
     #[test]
-    fn a_long_retry_wait_counts_down_until_the_turn_ends() {
+    fn retry_countdown_tracks_short_and_replacement_waits() {
         let mut v = view();
-        let retry = |attempt, secs| AgentEvent::Retry {
-            attempt,
-            max_attempts: 3,
-            delay: Duration::from_secs(secs),
-            reason: "429".into(),
-        };
-        v.on_event(retry(1, 3600));
-        assert!(pending(&v).contains("retrying in 1h"));
-        assert!(matches!(v.retry_wait, Some((_, 1, 3))));
-        v.on_event(AgentEvent::TurnEnd { aborted: true });
-        assert!(v.retry_wait.is_none());
-        // A short wait only gets the notice.
-        v.on_event(retry(1, 4));
-        assert!(v.retry_wait.is_none());
+        let now = Instant::now();
+        let retry = |attempt, delay| AgentEvent::Retry { attempt, max_attempts: 3, delay, reason: "429".into() };
+        let seconds = Duration::from_secs;
+        v.on_event_at(retry(1, seconds(4)), now);
+        assert_eq!(v.retry_countdown(), Some((id(0), seconds(4))));
+        v.tick(now + Duration::from_millis(1500));
+        assert_eq!(v.retry_countdown(), Some((id(0), seconds(3))));
+        v.tick(now + Duration::from_millis(3999));
+        assert_eq!(v.retry_countdown(), Some((id(0), seconds(1))));
+        v.tick(now + seconds(4));
+        assert_eq!(v.retry_countdown(), None);
+        assert!(pending(&v).contains("retrying in 4s"));
+
+        v.on_event_at(retry(2, seconds(60)), now + seconds(4));
+        v.on_event_at(retry(3, Duration::from_millis(250)), now + seconds(5));
+        assert_eq!(v.retry_countdown(), Some((id(2), seconds(1))));
+        v.on_event_at(AgentEvent::TurnEnd { aborted: true }, now + seconds(5));
+        assert_eq!(v.retry_countdown(), None);
+    }
+
+    #[test]
+    fn reattach_restores_only_the_active_model_retry_countdown() {
+        use mu_base::catchup::Catchup;
+        use mu_base::wire::{AgentLine, WireEvent, from_line};
+
+        let mut catchup = Catchup::new();
+        catchup.event(AgentEvent::TurnMark { leaf: None });
+        catchup.event(AgentEvent::TurnStart);
+        for attempt in 1..=2 {
+            catchup.event(AgentEvent::Retry {
+                attempt,
+                max_attempts: 3,
+                delay: Duration::from_secs(300),
+                reason: "429".into(),
+            });
+        }
+
+        let mut v = view();
+        let now = Instant::now();
+        v.on_event_at(AgentEvent::Replay(true), now);
+        for line in catchup.catch_up(Vec::new()) {
+            match from_line(&line).unwrap() {
+                AgentLine::Event(WireEvent::Event(event)) => {
+                    v.on_event_at(event, now);
+                    if v.catching_up {
+                        assert_eq!(v.retry_countdown(), None);
+                    }
+                }
+                AgentLine::Event(WireEvent::CaughtUp) => {
+                    v.on_event_at(AgentEvent::Replay(false), now);
+                }
+                AgentLine::Event(WireEvent::Pending { .. }) => {}
+                _ => panic!("unexpected catch-up line: {line}"),
+            }
+        }
+        let (block, _) = v.retry_countdown().expect("still waiting on the second attempt");
+        let entry = v.entries().last().unwrap();
+        assert_eq!(entry.id, block);
+        assert!(matches!(entry.block, Block::Retry { attempt: 2, .. }));
+        assert!(pending(&v).contains("[attempt 1/3]"));
+        v.tick(now + Duration::from_secs(300));
+        assert_eq!(v.retry_countdown(), None);
     }
 
     #[test]
