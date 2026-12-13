@@ -802,7 +802,7 @@ fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnH
         .when(is_recent && !first, |d| d.mt_auto().border_t_1().border_color(t.separator).pt(pt(metrics::PARA_GAP)))
         .when(!is_recent || first, |d| d.pt(pt(if first { metrics::GRID } else { metrics::PARA_GAP })))
         .pb(pt(metrics::GRID))
-        .child(icon(lead_icon, ty::SUBHEADLINE, icon_color))
+        .child(icon(lead_icon, ty::SUBHEADLINE, icon_color).still())
         .child(press::truncated(("agent-head-label", at), div().child(label.to_string()), label.to_string()))
         .child(div().flex_1())
         .when(show_count, |d| d.child(small(t).text_color(t.tertiary).child(count.to_string())))
@@ -1063,9 +1063,10 @@ fn status(t: &Theme, r: &Row, on_selection: bool) -> Div {
     let slot = small(t).flex().flex_none().items_center().gap(pt(metrics::GRID)).whitespace_nowrap();
     let ink = |c: Hsla| if on_selection { t.on_selection } else { c };
     match r.state {
-        Running => {
-            slot.text_color(ink(t.accent)).child(icon(Icon::Loader, ty::SUBHEADLINE, ink(t.accent))).child("Working")
-        }
+        Running => slot
+            .text_color(ink(t.accent))
+            .child(icon(Icon::Loader, ty::SUBHEADLINE, ink(t.accent)).still())
+            .child("Working"),
         NeedsYou => slot.text_color(ink(t.warn)).child("Needs you"),
         _ => tabular(slot.text_color(ink(t.secondary)).child(facts(&r.ran, &r.cost))),
     }

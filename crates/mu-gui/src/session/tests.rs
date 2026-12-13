@@ -1415,6 +1415,39 @@ fn the_frame_loop_runs_only_while_something_moves(cx: &mut TestAppContext) {
     view.update_in(vcx, |v, window, cx| v.set_visible(false, window, cx));
     view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Still, "a tile that is not on screen"));
     view.update_in(vcx, |v, window, cx| v.set_visible(true, window, cx));
+    view.update_in(vcx, |v, window, cx| v.set_window_active(false, window, cx));
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Still, "an inactive window ticks nothing"));
+    view.update_in(vcx, |v, window, cx| v.set_window_active(true, window, cx));
+    view.read_with(vcx, |v, _| assert_eq!(v.pace(), Pace::Clock, "returning focus resumes the clock"));
+}
+
+#[gpui::test]
+fn idle_sessions_read_tree_spend_once_without_polling(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
+    use mu_front::host::sessions::{Spend, TREE_COST};
+
+    let (view, vcx) = setup(cx);
+    let (tx, mut calls) = unbounded_channel();
+    view.update(vcx, |v, _| v.host = Some(HostProxy::new(tx)));
+    event(
+        vcx,
+        &view,
+        AgentEvent::Status(mu_base::events::StatusSnapshot {
+            session_path: Some("/tmp/idle-session.jsonl".into()),
+            ..Default::default()
+        }),
+    );
+    vcx.run_until_parked();
+    let SessionIn::HostCall { name, reply, .. } = calls.try_recv().expect("initial tree_cost read") else {
+        panic!("expected a host call");
+    };
+    assert_eq!(name, TREE_COST);
+    reply.send(Ok(json!(Spend::default()))).unwrap();
+    vcx.run_until_parked();
+
+    vcx.executor().advance_clock(mu_front::limits::CHILD_USAGE_POLL * 3);
+    vcx.run_until_parked();
+    assert!(calls.try_recv().is_err(), "an idle session with no running subagents must not keep polling tree_cost");
 }
 
 #[gpui::test]
