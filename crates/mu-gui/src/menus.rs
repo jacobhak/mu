@@ -1,5 +1,4 @@
-//! The menu bar (the owner's decision: the HIG set plus a Session menu). macOS shows it as the real menu bar
-//! (`set_menus`); elsewhere there is no menu button until its menu is built (Phase 6).
+//! Native menu definitions for macOS and action labels shared with the command palette.
 //!
 //! An item fires the keymap action of its `(context, name)` (`keys::Run`), so the key it shows is the keymap's
 //! own, with the user's `[keys]` overrides. The Edit items are the text engine's standard actions, and the
@@ -10,6 +9,7 @@ use crate::keys::Run;
 use crate::ux::copy::term;
 use gpui::{Action, App, Global, Menu as NativeMenu, MenuItem as NativeItem, OsAction};
 use gpui_component::input;
+use mu_front::keymap::Action as KeyAction;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
@@ -39,6 +39,13 @@ pub struct Marks {
     pub right_bar: bool,
     pub thinking: bool,
     pub expanded: bool,
+    pub methods: Option<Methods>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Methods {
+    pub selected: Option<mu_github::MergeMethod>,
+    pub allowed: [bool; 3],
 }
 
 impl Marks {
@@ -174,11 +181,84 @@ const fn k(ctx: &'static str, name: &'static str) -> Target {
     Target::Key(ctx, name)
 }
 
+const fn key_action(action: KeyAction) -> Target {
+    let bind = action.bind();
+    k(bind.ctx, bind.name)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Menu {
     pub title: &'static str,
     pub items: &'static [Item],
 }
+
+pub(crate) const PR_ITEMS: &[Item] = &[
+    i("Show Pull Request", k("window", "show_pr")),
+    i("Back to Session Pull Request", k("pr", "back")),
+    i("Show Pull Request Files", key_action(KeyAction::PrFiles)),
+    s("Merge Pull Request", k("pr", "merge")),
+    i("Merge Options", k("pr", "merge_options")),
+    i("Squash and Merge", k("pr", "method_squash")),
+    i("Create a Merge Commit", k("pr", "method_merge")),
+    i("Rebase and Merge", k("pr", "method_rebase")),
+    i("Edit Merge Commit Title", k("pr", "commit_title")),
+    i("Edit Merge Commit Message", k("pr", "commit_message")),
+    i("Toggle Auto-Merge", k("pr", "auto_merge")),
+    i("Delete Branch After Merge", k("pr", "delete_after")),
+    i("Delete Branch…", k("pr", "delete_branch")),
+    i("Update Branch", k("pr", "update_branch")),
+    i("Reopen Pull Request", k("pr", "reopen")),
+    i("Convert to Draft", k("pr", "draft")),
+    i("Edit Pull Request…", k("pr", "edit")),
+    i("Merge Stack", k("pr", "merge_stack")),
+    i("Close Pull Request", k("pr", "close")),
+    i("Mark Pull Request Ready for Review", k("pr", "ready")),
+    i("Re-run Failed Checks", k("pr", "rerun")),
+    i("Send Selected Check, Comment or Thread to Agent", k("pr", "send")),
+    i("Rebase Stack", k("pr", "rebase_stack")),
+    s("Open Pull Request or Selected Link", k("pr", "open")),
+    i("Refresh Pull Request", k("pr", "refresh")),
+    i("Copy Pull Request URL", k("pr", "copy_url")),
+    i("Toggle Selected Fold", k("pr", "toggle_passing")),
+    i("Activate Selected Pull Request Control", k("pr", "activate")),
+    s("Write Conversation Comment", k("pr", "conversation")),
+    i("Reply to Selected Review Thread", k("pr", "reply")),
+    i("Resolve or Reopen Selected Review Thread", k("pr", "resolve")),
+    i("Send Unresolved Review Threads to Agent", k("pr", "send_review")),
+    i("Dismiss Selected Review", k("pr", "dismiss_review")),
+    i("Post Pull Request Comment", k("pr_write", "post")),
+    i("Cancel Pull Request Comment", k("pr_write", "cancel")),
+];
+
+pub(crate) const PR_DIFF_ITEMS: &[Item] = &[
+    i("Load Diff", key_action(KeyAction::PrDiffSelect)),
+    i("Switch Between Files and Diff", key_action(KeyAction::PrDiffFocus)),
+    i("Move Up in PR Diff", key_action(KeyAction::PrDiffUp)),
+    i("Move Down in PR Diff", key_action(KeyAction::PrDiffDown)),
+    s("Mark PR File Viewed or Unviewed", key_action(KeyAction::PrDiffViewed)),
+    i("Cycle PR Diff Scope", key_action(KeyAction::PrDiffScope)),
+    i("Previous Commit", key_action(KeyAction::PrDiffPrevCommit)),
+    i("Next Commit", key_action(KeyAction::PrDiffNextCommit)),
+    s("Next Review Thread", key_action(KeyAction::PrDiffNextThread)),
+    i("Previous Review Thread", key_action(KeyAction::PrDiffPrevThread)),
+    i("Fold or Unfold in PR Diff", key_action(KeyAction::PrDiffFold)),
+    s("Open PR File on GitHub", key_action(KeyAction::PrDiffOpen)),
+    i("Close PR Diff", key_action(KeyAction::PrDiffClose)),
+    s("Comment on Selected Lines", key_action(KeyAction::PrDiffComment)),
+    i("Toggle Diff Range Selection", key_action(KeyAction::PrDiffRange)),
+    i("Extend Diff Selection Up", key_action(KeyAction::PrDiffRangeUp)),
+    i("Extend Diff Selection Down", key_action(KeyAction::PrDiffRangeDown)),
+    i("Reply to Diff Thread", key_action(KeyAction::PrDiffReply)),
+    i("Resolve or Reopen Diff Thread", key_action(KeyAction::PrDiffResolve)),
+    s("Write Review Summary", key_action(KeyAction::PrDiffReview)),
+    i("Choose Approve", key_action(KeyAction::PrDiffApprove)),
+    i("Choose Request Changes", key_action(KeyAction::PrDiffRequestChanges)),
+    i("Choose Comment", key_action(KeyAction::PrDiffReviewComment)),
+    i("Post Draft or Submit Review", key_action(KeyAction::PrDiffWrite)),
+    i("Cancel Review Editor", key_action(KeyAction::PrDiffCancelWrite)),
+    i("Delete Pending Comment", key_action(KeyAction::PrDiffDeleteComment)),
+    i("Discard Pending Review", key_action(KeyAction::PrDiffDiscard)),
+];
 
 pub const MENUS: &[Menu] = &[
     Menu {
@@ -224,7 +304,9 @@ pub const MENUS: &[Menu] = &[
             s("Toggle Left Sidebar", k("window", "toggle_left_bar")).checked(Check::LeftBar),
             i("Focus Left Sidebar", k("window", "focus_left_bar")),
             i("Toggle Right Sidebar", k("window", "toggle_right_bar")).checked(Check::RightBar),
+            i("Focus Right Sidebar", k("window", "focus_right_bar")),
             s("Open View…", k("window", "open_view")),
+            i("Pull Requests", k("window", "show_pull_requests")),
             i("Pin View to Session", k("window", "pin_view")),
             i("Zoom Tile", k("window", "zoom")),
             s("Zoom In", k("window", "zoom_in")),
@@ -249,6 +331,8 @@ pub const MENUS: &[Menu] = &[
             s("Jump to Next Request", k("window", "next_request")),
         ],
     },
+    Menu { title: "Pull Request", items: PR_ITEMS },
+    Menu { title: "PR Diff", items: PR_DIFF_ITEMS },
     Menu {
         title: "Window",
         items: &[
@@ -305,6 +389,34 @@ pub fn slash_text(name: &str) -> Option<String> {
 }
 
 fn native_item(item: &Item, marks: &Marks) -> Vec<NativeItem> {
+    use mu_github::MergeMethod;
+    const METHODS: [(&str, MergeMethod); 3] = [
+        ("method_squash", MergeMethod::Squash),
+        ("method_merge", MergeMethod::Merge),
+        ("method_rebase", MergeMethod::Rebase),
+    ];
+    if let Target::Key("pr", name) = item.target {
+        if name == "method_squash" {
+            let items = METHODS.into_iter().enumerate().filter_map(|(idx, (name, method))| {
+                if marks.methods.is_some_and(|m| !m.allowed[idx]) {
+                    return None;
+                }
+                let item = PR_ITEMS.iter().find(|item| matches!(item.target, Target::Key("pr", n) if n == name))?;
+                let (action, os_action) = action_of(item.target);
+                Some(NativeItem::Action {
+                    name: item.label.into(),
+                    action,
+                    os_action,
+                    checked: marks.methods.is_some_and(|m| m.selected == Some(method)),
+                    disabled: false,
+                })
+            });
+            return vec![NativeItem::Submenu(NativeMenu::new("Merge Method").items(items))];
+        }
+        if name.starts_with("method_") {
+            return Vec::new();
+        }
+    }
     let mut out = vec![];
     if item.separator {
         out.push(NativeItem::Separator);

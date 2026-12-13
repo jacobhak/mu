@@ -1052,7 +1052,7 @@ mod tests {
         let mut w = Vec::new();
         let text = "[notify]\nrequest = true\njob_done = true\n[bell]\nturn_end = false\nattention = false\n";
         let n = notify_switches(&text.parse().unwrap(), MuBell { turn_end: false, attention: false }, &mut w);
-        assert_eq!(n, MuNotify { request: true, turn_end: true, turn_failed: false, job_done: true, locked: false });
+        assert_eq!(n, MuNotify { job_done: true, ..MuNotify::default() });
         assert_eq!(w.len(), 1, "[bell] is named as ignored: {w:?}");
         assert!(w[0].contains("[bell] is ignored"));
 
@@ -1070,6 +1070,16 @@ mod tests {
             [NotifyKind::Request, NotifyKind::TurnEnd, NotifyKind::TurnFailed, NotifyKind::JobDone, NotifyKind::Locked];
         assert_eq!(kinds.map(|k| MuNotify::default().wants(k)), [true, true, false, false, false]);
         assert_eq!(kinds.map(|k| n.wants(k)), [true, true, true, false, true]);
+    }
+
+    #[test]
+    fn pr_notify_switches_have_independent_defaults_and_overrides() {
+        let kinds = [NotifyKind::PrChecksFailed, NotifyKind::PrReview, NotifyKind::PrMerged];
+        let defaults = MuNotify::from_bell(MuBell { turn_end: false, attention: false });
+        assert_eq!(kinds.map(|kind| defaults.wants(kind)), [true, true, false]);
+        let config =
+            toml::from_str::<MuNotify>("pr_checks_failed = false\npr_review = false\npr_merged = true").unwrap();
+        assert_eq!(kinds.map(|kind| config.wants(kind)), [false, false, true]);
     }
 
     #[test]

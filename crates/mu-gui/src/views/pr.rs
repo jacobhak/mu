@@ -8,6 +8,7 @@ use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Div, Hsla, Window, div};
 use mu_front::github::{ChecksRollup, IssueState, PrState, RefKind, ReviewDecision, SessionPrs};
+use mu_front::keymap::WINDOW_SHOW_PR;
 use std::rc::Rc;
 
 pub fn pr_colour(t: &Theme, s: PrState) -> Hsla {
@@ -275,12 +276,9 @@ pub fn bar_badge(t: &Theme, m: &PrMark, compact: bool, open: Option<Open>) -> An
     let id = ("pr-badge", 0usize);
     let frag: AnyElement = match open {
         Some(open) => press::tip(
-            press::pressable_link(
-                id,
-                frag,
-                press::KeyRoute::Nav("the palette's Pull request view opens the same panel"),
-                move |_, window, cx| open(window, cx),
-            ),
+            press::pressable_link(id, frag, press::KeyRoute::Bind(&WINDOW_SHOW_PR), move |_, window, cx| {
+                open(window, cx)
+            }),
             m.tip(),
         )
         .into_any_element(),
@@ -297,6 +295,414 @@ fn badge_row(t: &Theme) -> Div {
         .items_center()
         .gap(pt(metrics::GRID))
         .child(div().flex_none().text_color(t.tertiary).child("·"))
+}
+
+pub(crate) mod pulls {
+    use super::*;
+    use crate::pane::Pane;
+    use crate::ux::{self, Note, copy, note_line};
+    use crate::views::{button, card, meta, row, row_fg, small, ui};
+    use gpui::{Context, Entity, EventEmitter, Render, ScrollHandle, StyleRefinement, Task};
+    use mu_front::github::{Availability, PrService};
+    use mu_front::keymap;
+    use mu_front::limits::PR_SEARCH_INTERVAL;
+    use mu_github::PrSummary;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    #[derive(Clone)]
+    pub(crate) enum Event {
+        Open(Box<PrSummary>),
+        Results,
+    }
+
+    impl EventEmitter<Event> for Pulls {}
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Row {
+        pub pr: PrSummary,
+        pub owner: Option<String>,
+    }
+
+    pub(crate) struct Pulls {
+        t: Theme,
+        source: Option<(Arc<PrService>, Availability)>,
+        visible: bool,
+        rows: [Vec<Row>; 2],
+        filter: usize,
+        at: [usize; 2],
+        note: Option<Note>,
+        loaded: bool,
+        loading: bool,
+        focused: bool,
+        scroll: ScrollHandle,
+        pane: Entity<Pane<Self>>,
+        task: Option<Task<()>>,
+    }
+
+    impl Pulls {
+        pub fn new(t: Theme, cx: &mut Context<Self>) -> Self {
+            Self {
+                t,
+                source: None,
+                visible: false,
+                rows: Default::default(),
+                filter: 0,
+                at: [0; 2],
+                note: None,
+                loaded: false,
+                loading: false,
+                focused: false,
+                scroll: ScrollHandle::new(),
+                pane: Pane::new("pull-requests", &cx.entity(), Self::draw, cx),
+                task: None,
+            }
+        }
+
+        pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
+            self.t = t;
+            cx.notify();
+        }
+
+        pub fn focus(&mut self, focused: bool, cx: &mut Context<Self>) {
+            if self.focused != focused {
+                self.focused = focused;
+                cx.notify();
+            }
+        }
+
+        pub fn source(&mut self, service: Arc<PrService>, visible: bool, cx: &mut Context<Self>) {
+            let available = service.available();
+            let same = self.source.as_ref().is_some_and(|(a, _)| Arc::ptr_eq(a, &service));
+            if same && self.visible == visible && self.source.as_ref().is_some_and(|(_, a)| *a == available) {
+                return;
+            }
+            if !same {
+                self.rows = Default::default();
+                self.at = [0; 2];
+                self.loaded = false;
+                self.note = None;
+            }
+            self.source = Some((service, available));
+            self.visible = visible;
+            self.task = None;
+            self.loading = false;
+            if visible {
+                self.refresh(cx);
+            }
+        }
+
+        fn refresh(&mut self, cx: &mut Context<Self>) {
+            let Some((service, availability)) = &self.source else { return };
+            if !self.visible || self.loading {
+                return;
+            }
+            self.task = None;
+            if *availability == Availability::Disabled {
+                self.note = Some(Note::info("GitHub integration is disabled for this profile"));
+                cx.notify();
+                return;
+            }
+            let Some(rx) = service.search_open_prs() else {
+                let note = Note::info("Connect a GitHub token to see pull requests");
+                if self.note.as_ref() != Some(&note) {
+                    self.note = Some(note);
+                    cx.notify();
+                }
+                self.schedule(cx);
+                return;
+            };
+            self.loading = true;
+            if !self.loaded {
+                cx.notify();
+            }
+            self.task = Some(cx.spawn(async move |this, cx| {
+                let result = rx.await;
+                ux::gone::update(&this, cx, move |this, cx| {
+                    this.loading = false;
+                    let old_note = this.note.take();
+                    let first_load = !this.loaded;
+                    match result {
+                        Ok(Ok(prs)) => {
+                            this.loaded = true;
+                            this.replace(prs, cx);
+                        }
+                        Ok(Err(err)) => this.note = Some(Note::error(copy::sentence(&err.to_string()).into_owned())),
+                        Err(err) => this.note = Some(ux::Note::error(format!("GitHub search did not return: {err}"))),
+                    }
+                    if first_load || this.note != old_note {
+                        cx.notify();
+                    }
+                    this.schedule(cx);
+                });
+            }));
+        }
+
+        fn schedule(&mut self, cx: &mut Context<Self>) {
+            let timer = cx.background_executor().timer(PR_SEARCH_INTERVAL);
+            self.task = Some(cx.spawn(async move |this, cx| {
+                timer.await;
+                ux::gone::update(&this, cx, |this, cx| this.refresh(cx));
+            }));
+        }
+
+        pub(crate) fn replace(&mut self, prs: [Vec<PrSummary>; 2], cx: &mut Context<Self>) {
+            let mut changed = false;
+            for (i, prs) in prs.into_iter().enumerate() {
+                let old = &self.rows[i];
+                if old.iter().map(|r| &r.pr).eq(prs.iter()) {
+                    continue;
+                }
+                let same = |a: &PrSummary, b: &PrSummary| a.number == b.number && a.repo.same_as(&b.repo);
+                let previous = old.get(self.at[i]);
+                self.at[i] = previous
+                    .and_then(|r| prs.iter().position(|p| same(p, &r.pr)))
+                    .unwrap_or(self.at[i].min(prs.len().saturating_sub(1)));
+                self.rows[i] = prs
+                    .into_iter()
+                    .map(|pr| {
+                        let owner = old.iter().find(|r| same(&pr, &r.pr)).and_then(|r| r.owner.clone());
+                        Row { pr, owner }
+                    })
+                    .collect();
+                changed = true;
+            }
+            if changed {
+                cx.emit(Event::Results);
+                cx.notify();
+            }
+        }
+
+        pub fn rows(&self) -> &[Vec<Row>; 2] {
+            &self.rows
+        }
+
+        pub fn owners(&mut self, owners: [Vec<Option<String>>; 2], cx: &mut Context<Self>) {
+            let mut changed = false;
+            for (rows, names) in self.rows.iter_mut().zip(owners) {
+                for (row, name) in rows.iter_mut().zip(names) {
+                    if row.owner != name {
+                        row.owner = name;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                cx.notify();
+            }
+        }
+
+        pub(crate) fn selected(&self) -> Option<&PrSummary> {
+            self.rows[self.filter].get(self.at[self.filter]).map(|r| &r.pr)
+        }
+
+        fn filter(&mut self, filter: usize, cx: &mut Context<Self>) {
+            if filter != self.filter {
+                self.filter = filter;
+                self.scroll.set_offset(gpui::Point::default());
+                self.scroll.scroll_to_item(self.at[filter]);
+                cx.notify();
+            }
+        }
+
+        pub fn key(&mut self, name: &str, cx: &mut Context<Self>) {
+            let i = self.filter;
+            match name {
+                "review_requested" => self.filter(0, cx),
+                "my_prs" => self.filter(1, cx),
+                "next" => self.filter(1 - i, cx),
+                "up" | "down" => {
+                    let at = &mut self.at[i];
+                    let next = if name == "up" {
+                        at.saturating_sub(1)
+                    } else {
+                        (*at + 1).min(self.rows[i].len().saturating_sub(1))
+                    };
+                    if next != *at {
+                        *at = next;
+                        self.scroll.scroll_to_item(next);
+                        cx.notify();
+                    }
+                }
+                "refresh" => self.refresh(cx),
+                "open" => {
+                    if let Some(pr) = self.selected() {
+                        cx.emit(Event::Open(Box::new(pr.clone())));
+                    }
+                }
+                "browser" => {
+                    if let Some(p) = self.selected()
+                        && p.url.starts_with("https://")
+                    {
+                        cx.open_url(&p.url);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn draw(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+            let weak = cx.weak_entity();
+            let press: Press = Rc::new(move |action, _, cx| {
+                ux::gone::update(&weak, cx, |this, cx| match action {
+                    Pick::Filter(filter) => this.filter(filter, cx),
+                    Pick::Open(at) => {
+                        this.at[this.filter] = at;
+                        this.key("open", cx);
+                        cx.notify();
+                    }
+                });
+            });
+            let note = self
+                .note
+                .clone()
+                .or_else(|| (!self.loaded && self.loading).then(|| Note::info("Reading pull requests from GitHub")));
+            list(
+                &self.t,
+                &self.rows,
+                (self.filter, self.at[self.filter]),
+                self.focused,
+                note.as_ref(),
+                Some((&self.scroll, &press)),
+                SystemTime::now(),
+            )
+        }
+    }
+
+    impl Render for Pulls {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Pane::element(&self.pane, StyleRefinement::default().size_full()).into_any_element()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Pick {
+        Filter(usize),
+        Open(usize),
+    }
+    type Press = Rc<dyn Fn(Pick, &mut Window, &mut App)>;
+
+    fn list(
+        t: &Theme,
+        groups: &[Vec<Row>; 2],
+        (filter, at): (usize, usize),
+        focused: bool,
+        note: Option<&Note>,
+        controls: Option<(&ScrollHandle, &Press)>,
+        now: SystemTime,
+    ) -> AnyElement {
+        let (scroll, press) = controls.unzip();
+        let filters = ["Review requested", "My open PRs"].into_iter().enumerate().map(|(i, label)| {
+            // gate: allow(raw-button) filter tabs use the list's Tab and number keys
+            let control = button(t, format!("{label} · {}", groups[i].len()), i == filter);
+            let Some(run) = press.cloned() else { return control.into_any_element() };
+            let bind = if i == 0 { &keymap::PR_LIST_REVIEW } else { &keymap::PR_LIST_MINE };
+            press::pressable_fill(
+                press::item_id("pull-filter", i),
+                control,
+                None,
+                press::KeyRoute::Bind(bind),
+                move |_, window, cx| run(Pick::Filter(i), window, cx),
+            )
+            .into_any_element()
+        });
+        let rows = groups[filter].iter().enumerate().map(|(i, r)| {
+            let p = &r.pr;
+            let selected = i == at;
+            let fg = |ink| row_fg(t, selected, focused, ink);
+            let mut detail = format!("{}/{} #{} · {}", p.repo.owner, p.repo.name, p.number, pr_word(p.state));
+            match copy::relative_age(&p.updated_at, now) {
+                Ok(age) => detail += &format!(" · {age}"),
+                Err(_invalid_timestamp) => detail += " · Update time unavailable",
+            }
+            if let Some(owner) = &r.owner {
+                detail += &format!(" · Session: {owner}");
+            }
+            let (check_icon, checks) = match p.checks {
+                ChecksRollup::Passing => (Icon::CircleCheck, "Passed"),
+                ChecksRollup::Failing => (Icon::CircleX, "Failed"),
+                ChecksRollup::Pending => (Icon::Clock, "Running"),
+                ChecksRollup::None => (Icon::CircleDashed, "No checks"),
+            };
+            let (review_icon, review) = match p.review {
+                ReviewDecision::Approved => (Icon::Check, "Approved"),
+                ReviewDecision::ChangesRequested => (Icon::CircleAlert, "Changes requested"),
+                _ if filter == 0 => (Icon::UserRound, "Review requested"),
+                ReviewDecision::ReviewRequired => (Icon::CircleDashed, "Review required"),
+                ReviewDecision::None => (Icon::CircleDashed, "No review yet"),
+            };
+            let status = |glyph, label, colour| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(pt(metrics::GRID))
+                    .child(icon(glyph, ty::SUBHEADLINE, fg(colour)))
+                    .child(small(t).text_color(fg(t.secondary)).child(label))
+            };
+            let el = row(t, selected, focused)
+                .py(pt(metrics::STACK))
+                .child(icon(pr_icon(p.state), ty::BODY, fg(pr_colour(t, p.state))))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(press::truncated(
+                            press::item_id("pull-title", i),
+                            ui(t).text_color(fg(t.label)).child(p.title.clone()),
+                            p.title.clone(),
+                        ))
+                        .child(press::truncated(
+                            press::item_id("pull-detail", i),
+                            small(t).text_color(fg(t.secondary)).child(detail.clone()),
+                            detail,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(status(check_icon, checks, checks_colour(t, p.checks)))
+                        .child(status(review_icon, review, review_colour(t, p.review))),
+                );
+            let Some(run) = press.cloned() else { return el.into_any_element() };
+            press::pressable_fill(
+                press::item_id("pull-row", i),
+                el,
+                Some(t.fill_faint),
+                press::KeyRoute::Bind(&keymap::PR_LIST_OPEN),
+                move |_, window, cx| run(Pick::Open(i), window, cx),
+            )
+            .into_any_element()
+        });
+        let body = card(t).flex().flex_col().min_h_0().p(pt(metrics::GRID)).children(rows);
+        let body = if let Some(scroll) = scroll {
+            body.id("pull-requests-rows").overflow_y_scroll().track_scroll(scroll).into_any_element()
+        } else {
+            body.into_any_element()
+        };
+        let title = crate::views::text(t, ty::TITLE3).child("Pull requests");
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(pt(metrics::PAD))
+            .p(pt(metrics::PAD))
+            .child(title)
+            .child(meta(t).child("Across all sessions and repositories"))
+            .child(div().flex().gap(pt(metrics::STACK)).children(filters))
+            .children(note.map(|n| note_line(t, n)))
+            .when(!groups[filter].is_empty(), |d| d.child(body))
+            .child(meta(t).child("↑ ↓ Move   ·   Enter Open PR   ·   O GitHub   ·   Tab Change filter"))
+            .into_any_element()
+    }
+
+    #[cfg(feature = "shots")]
+    pub(crate) fn scene(t: &Theme, groups: &[Vec<Row>; 2], now: SystemTime) -> AnyElement {
+        list(t, groups, (0, 0), true, None, None, now)
+    }
 }
 
 #[cfg(test)]

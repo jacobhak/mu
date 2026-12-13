@@ -204,6 +204,7 @@ pub enum SessionEvent {
     OpenView(&'static str),
     /// The session bar's PR badge: the window opens the PR panel for this session, or closes it.
     TogglePr,
+    OpenPrRef(mu_base::prlink::PrTarget),
     /// The tile menu's `Stop Agent`: stops the agent.
     StopAgent,
     /// A block of this session in a tile of its own (the context menu's `Open Block in Tile`, the cursor's `o`).
@@ -1632,8 +1633,30 @@ impl SessionView {
     /// Links the references in the replies against `scope` (the session's repository and directory), or stops
     /// (`None`).
     pub fn set_refs(&mut self, scope: Option<std::sync::Arc<dyn mu_front::github::RefSource>>, cx: &mut Context<Self>) {
-        self.transcript.refs = scope.map(crate::views::markdown::Refs::new);
+        let weak = cx.weak_entity();
+        self.transcript.refs = scope.map(|scope| {
+            crate::views::markdown::Refs::with_prs(
+                scope,
+                Rc::new(move |target, _, cx| {
+                    ux::gone::update(&weak, cx, |_, cx| cx.emit(SessionEvent::OpenPrRef(target)));
+                }),
+            )
+        });
         self.rescoped(cx);
+    }
+
+    pub(crate) fn reference_actions(&self) -> Vec<palette::Item> {
+        let Some(refs) = &self.transcript.refs else { return Vec::new() };
+        let mut seen = std::collections::HashSet::new();
+        self.agent
+            .replies()
+            .iter()
+            .rev()
+            .flat_map(|reply| refs.chips(&self.t, &mu_front::text::markdown::Markdown::new(reply.clone())))
+            .filter(|info| seen.insert(info.url.clone()))
+            .enumerate()
+            .map(|(i, info)| palette::Item::Reference { number: i + 1, info })
+            .collect()
     }
 
     /// The scope's repository or directory changed: every unit is built again, as a reference that was plain text

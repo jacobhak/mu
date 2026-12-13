@@ -61,6 +61,10 @@ attention = true      # a running turn asks you something or needs an approval o
 # turn_failed = false   # a turn ends on a fatal error (while this is off, a failed turn rings as a turn end)
 # job_done = false      # a background job or subagent finishes
 # locked = false        # an agent's state is sealed and needs unlocking (no UI sends this notice yet)
+# PR switches notify in the desktop app and ring the terminal, not notify_command.
+# pr_checks_failed = true  # a watched open or draft pull request's checks start failing
+# pr_review = true         # a watched open or draft pull request becomes approved or has changes requested
+# pr_merged = false        # a watched pull request is merged
 
 # [display]
 # hide_thinking_block = false  # hide the model's thinking blocks; unset follows omp's `hideThinkingBlock` in the terminal, and folds thinking to its marker in the desktop app. `mu models import --from pi` sets it from pi's setting

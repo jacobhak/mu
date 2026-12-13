@@ -669,6 +669,64 @@ fn dragging_the_left_sidebar_resizes_it_and_keeps_room_for_the_session(cx: &mut 
 }
 
 #[gpui::test]
+fn dragging_the_right_sidebar_resizes_it_and_keeps_room_for_the_session(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    app.press("ctrl-x s");
+    app.press("ctrl-x ctrl-s");
+    let handle = |app: &mut App| app.bounds("right-sidebar-divider").expect("the open sidebar has a resize handle");
+    let width = |app: &mut App| app.bounds("right-sidebar").expect("the sidebar is open").size.width;
+    let left = app.bounds("left-sidebar").unwrap().size.width;
+    let start = width(&mut app);
+    let from = handle(&mut app).center();
+    app.drag(from, gpui::point(from.x - px(40.0), from.y));
+    let wider = width(&mut app);
+    assert!((f32::from(wider - start) - 40.0).abs() < 2.0, "the sidebar follows the drag");
+
+    let viewport = app.vcx.update(|window, _| window.viewport_size().width);
+    let from = handle(&mut app).center();
+    app.drag(from, gpui::point(px(2.0), from.y));
+    let widest = width(&mut app);
+    assert!(widest > wider && widest <= (viewport - left) / 2.0, "growing leaves room for the session");
+    assert_eq!(app.bounds("left-sidebar").unwrap().size.width, left, "the other sidebar keeps its width");
+
+    let at = handle(&mut app).center();
+    app.drag(gpui::point(at.x - px(60.0), at.y), gpui::point(at.x - px(120.0), at.y));
+    assert_eq!(width(&mut app), widest, "a drag started in the session does not resize the sidebar");
+
+    let from = handle(&mut app).center();
+    app.drag(from, gpui::point(viewport - px(2.0), from.y));
+    let narrow = width(&mut app);
+    assert!(narrow > px(100.0) && narrow < start, "shrinking leaves a usable sidebar");
+
+    app.press("ctrl-x ]");
+    assert!(app.bounds("right-sidebar-divider").is_none(), "a hidden sidebar has no resize handle");
+    app.press("ctrl-x ]");
+    assert_eq!(width(&mut app), narrow, "reopening the sidebar restores its width");
+}
+
+#[gpui::test]
+fn width_keys_resize_only_the_focused_sidebar(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    app.press("ctrl-x s");
+    let width = |app: &mut App, selector| app.bounds(selector).unwrap().size.width;
+    for (selector, other, focus) in
+        [("right-sidebar", "left-sidebar", "ctrl-x ctrl-s"), ("left-sidebar", "right-sidebar", "ctrl-x s")]
+    {
+        app.press(focus);
+        let before = width(&mut app, selector);
+        let other_width = width(&mut app, other);
+        app.press("ctrl-x }");
+        let wider = width(&mut app, selector);
+        assert!(wider > before, "the focused {selector} widens");
+        app.press("ctrl-x {");
+        assert!(width(&mut app, selector) < wider, "the focused {selector} narrows");
+        assert_eq!(width(&mut app, other), other_width, "the unfocused sidebar stays put");
+    }
+}
+
+#[gpui::test]
 fn an_agent_that_does_not_start_gives_the_message_back_and_says_why(cx: &mut TestAppContext) {
     let env = env();
     env.agents_fail_to_start("no agent for you");
@@ -2233,7 +2291,7 @@ fn the_pr_panel_sends_a_failing_check_to_the_agent_as_a_message(cx: &mut TestApp
     // What the window tells the service of this agent (it works in no repository), so that it keeps the PR.
     let input = SessionPrInput { focused: true, ..Default::default() };
     service.set_prs(&id, input, vec![snapshot_of(&world, 214)]);
-    app.shell.update(&mut app.vcx, |s, cx| s.use_prs(service, cx));
+    app.shell.update_in(&mut app.vcx, |s, window, cx| s.use_prs(service, window, cx));
 
     view.update(&mut app.vcx, |_, cx| cx.emit(SessionEvent::TogglePr));
     app.wait_for("the panel to read the PR", |app| app.bounds("pr-send-check-0").is_some());

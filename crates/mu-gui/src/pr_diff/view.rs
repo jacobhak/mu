@@ -1,0 +1,621 @@
+use super::{Area, PrDiff, Scope, thread_line, write::DraftKind};
+use crate::pane::Pane;
+use crate::theme::{Theme, metrics, ty};
+use crate::ux::{buttons, note_line, press};
+use crate::views::{Icon, card, icon, mono, row, row_fg, separator, small, ui};
+use crate::zoom::pt;
+use gpui::prelude::*;
+use gpui::{AnyElement, ClickEvent, Context, Div, StyleRefinement, Window, div, list};
+use mu_front::keymap::Action;
+use mu_github::DiffSide;
+
+fn column() -> Div {
+    div().flex().flex_col().min_w_0()
+}
+
+fn control(
+    t: &Theme,
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    reason: Option<&'static str>,
+    action: Action,
+    press: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    buttons::list_control(
+        t,
+        label,
+        selected && reason.is_none(),
+        |d| d.flex_none(),
+        |el| match reason {
+            Some(reason) => press::tip(press::disabled(t, id, el), reason).into_any_element(),
+            None => press::pressable_fill(id, el, None, press::KeyRoute::Bind(action.bind()), press).into_any_element(),
+        },
+    )
+}
+
+impl PrDiff {
+    pub(super) fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.t;
+        let summary = &self.detail.summary;
+        let title = format!("#{} {}", summary.number, summary.title);
+        let scope = self.scope_bar(cx);
+        let actions = self.toolbar(cx);
+        let submit = self.draft.as_ref().filter(|draft| matches!(draft.kind, DraftKind::Submit(_)));
+        let body = column()
+            .flex_1()
+            .min_h_0()
+            .gap(pt(metrics::GRID))
+            .p(pt(metrics::PAD))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(pt(metrics::GRID))
+                    .child(ui(t).flex_1().text_color(t.label).child("Files changed"))
+                    .child(icon(Icon::NotebookPen, ty::BODY, t.accent))
+                    .child(small(t).child(self.pending_label())),
+            )
+            .child(press::truncated("review-title", small(t).child(title.clone()), title))
+            .child(scope)
+            .children(
+                self.files_error
+                    .iter()
+                    .chain(&self.viewed_error)
+                    .chain(&self.write_error)
+                    .map(|note| note_line(t, note)),
+            )
+            .children(self.incomplete.as_ref().map(|message| small(t).child(message.clone())))
+            .children(
+                (self.detail.omitted.threads > 0)
+                    .then(|| small(t).child(format!("{} more review threads on GitHub", self.detail.omitted.threads))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(pt(metrics::PAD))
+                    .children(submit.is_none().then(|| self.files_view(cx)))
+                    .child(self.patch_view(cx))
+                    .children(submit.map(|draft| {
+                        self.editor(draft, window, cx).flex_none().w(pt(metrics::PR_BAR_W)).max_w(gpui::relative(0.55))
+                    })),
+            )
+            .child(actions)
+            .children(self.hints.then(|| self.key_hints()));
+        body.size_full().bg(t.window).into_any_element()
+    }
+
+    fn scope_bar(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.t;
+        let choices = Scope::ALL.into_iter().zip(["scope-pr", "scope-commit", "scope-review"]).map(|(scope, id)| {
+            control(
+                t,
+                id,
+                scope.label(),
+                scope == self.scope,
+                self.scope_reason(scope).or(self.editor_reason()),
+                Action::PrDiffScope,
+                cx.listener(move |tile, _, window, cx| {
+                    tile.focus.focus(window, cx);
+                    tile.select_scope(scope, cx);
+                }),
+            )
+        });
+        column()
+            .gap(pt(metrics::GRID))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(pt(metrics::GRID))
+                    .child(small(t).child("Scope"))
+                    .children(choices),
+            )
+            .children((self.scope == Scope::Commit).then(|| {
+                let c = &self.detail.commits[self.commit];
+                let subject = format!("{} · {}", c.sha.chars().take(7).collect::<String>(), c.headline);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(pt(metrics::GRID))
+                    .child(self.action_control(
+                        "prev-commit",
+                        "Previous commit",
+                        Action::PrDiffPrevCommit,
+                        (self.commit == 0).then_some("This is the first available commit"),
+                        cx,
+                    ))
+                    .child(press::truncated("commit-subject", mono(t).flex_1().child(subject.clone()), subject))
+                    .child(self.action_control(
+                        "next-commit",
+                        "Next commit",
+                        Action::PrDiffNextCommit,
+                        (self.commit + 1 == self.detail.commits.len()).then_some("This is the last available commit"),
+                        cx,
+                    ))
+            }))
+            .children(
+                (self.scope == Scope::Commit && self.detail.omitted.commits > 0)
+                    .then(|| small(t).child(format!("{} older commits are not loaded", self.detail.omitted.commits))),
+            )
+    }
+
+    fn editor_reason(&self) -> Option<&'static str> {
+        self.draft.is_some().then_some("Finish or cancel the current editor first")
+    }
+
+    fn action_control(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        action: Action,
+        reason: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        control(
+            &self.t,
+            id,
+            label,
+            false,
+            reason.or(self.editor_reason()),
+            action,
+            cx.listener(move |tile, _, window, cx| {
+                tile.focus.focus(window, cx);
+                tile.action(action, window, cx);
+            }),
+        )
+    }
+
+    fn key_hints(&self) -> Div {
+        let t = &self.t;
+        if self.draft.is_some() {
+            let hints = [(Action::PrDiffWrite, "Save"), (Action::PrDiffCancelWrite, "Cancel")];
+            return div().flex().gap(pt(metrics::PAD)).child(small(t).child("Tab  Next control")).children(
+                hints.into_iter().filter_map(|(action, label)| {
+                    let key = crate::keys::primary_label(&self.km, action.bind(), crate::palette::MAC);
+                    (!key.is_empty()).then(|| small(t).child(format!("{key}  {label}")))
+                }),
+            );
+        }
+        let hints = [
+            (Action::PrDiffUp, "Move"),
+            (Action::PrDiffFocus, "Files / diff"),
+            (Action::PrDiffViewed, "Viewed"),
+            (Action::PrDiffComment, "Line comment"),
+            (Action::PrDiffRange, "Range"),
+            (Action::PrDiffReview, "Review"),
+            (Action::PrDiffScope, "Scope"),
+            (Action::PrDiffClose, "Close"),
+        ];
+        div().flex().flex_wrap().gap(pt(metrics::PAD)).children(hints.into_iter().filter_map(|(action, label)| {
+            let key = crate::keys::primary_label(&self.km, action.bind(), crate::palette::MAC);
+            (!key.is_empty()).then(|| small(t).child(format!("{key}  {label}")))
+        }))
+    }
+
+    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let label =
+            if self.selected_file().is_some_and(|file| self.is_viewed(file)) { "Mark unviewed" } else { "Mark viewed" };
+        let viewed = if self.viewed_error.is_some() && self.scope == Scope::Whole {
+            self.action_control("retry-viewed", "Retry viewed state", Action::PrDiffViewed, None, cx)
+        } else {
+            self.action_control("mark-viewed", label, Action::PrDiffViewed, self.viewed_reason(), cx)
+        };
+        let no_threads =
+            (self.patch.threads.is_empty() && self.patch.pending.is_empty() && self.patch.unplaced_pending.is_empty())
+                .then_some("No review threads in this file");
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(pt(metrics::GRID))
+            .child(small(&self.t).flex_1().child(if self.area == Area::Files { "Files" } else { "Diff" }))
+            .child(self.action_control("prev-thread", "Previous thread", Action::PrDiffPrevThread, no_threads, cx))
+            .child(self.action_control("next-thread", "Next thread", Action::PrDiffNextThread, no_threads, cx))
+            .child(viewed)
+            .child(self.action_control(
+                "line-comment",
+                "Line comment",
+                Action::PrDiffComment,
+                self.line_reason().or(self.write_reason()),
+                cx,
+            ))
+            .children(self.detail.pending_review.as_ref().map(|_| {
+                self.action_control("discard-review", "Discard review", Action::PrDiffDiscard, self.write_reason(), cx)
+            }))
+            .child(self.action_control("submit-review", "Submit review", Action::PrDiffReview, self.write_reason(), cx))
+    }
+
+    fn files_view(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.t;
+        let viewed = self.viewed.as_ref().filter(|_| self.scope == Scope::Whole).map(|_| {
+            let n = self.files.iter().filter(|file| self.is_viewed(file)).count();
+            small(t).child(format!("{n} of {} viewed", self.files.len()))
+        });
+        card(t)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(pt(metrics::LEFT_BAR_W))
+            .max_w(gpui::relative(0.45))
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .p(pt(metrics::STACK))
+                    .gap(pt(metrics::GRID))
+                    .child(ui(t).flex_1().child("Files"))
+                    .children(viewed),
+            )
+            .children(self.loading.then(|| small(t).p(pt(metrics::STACK)).child("Loading files…")))
+            .children(
+                (!self.loading && self.files_error.is_none() && self.files.is_empty())
+                    .then(|| small(t).p(pt(metrics::STACK)).child("No changed files in this scope")),
+            )
+            .children(
+                self.files_error
+                    .as_ref()
+                    .map(|_| self.action_control("retry-files", "Retry files", Action::PrDiffSelect, None, cx)),
+            )
+            .child(list(self.file_list.clone(), cx.processor(|tile, i, _, cx| tile.file_row(i, cx))).flex_1().min_h_0())
+    }
+
+    fn file_row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let _frame = crate::guard::Render::begin();
+        let file = &self.files[i];
+        let t = &self.t;
+        let selected = self.file == Some(i);
+        let focused = self.area == Area::Files;
+        let name = file.filename.rsplit('/').next().unwrap_or(&file.filename);
+        let state = match self.viewed.as_ref().and_then(|viewed| viewed.get(&file.filename)) {
+            Some(mu_github::ViewedState::Viewed) => "✓",
+            Some(mu_github::ViewedState::Dismissed) => "◩",
+            _ => "○",
+        };
+        let id = press::item_id("review-file", i);
+        let file_row = row(t, selected, focused)
+            .min_w_0()
+            .children(
+                (self.scope == Scope::Whole && self.viewed.is_some())
+                    .then(|| small(t).text_color(row_fg(t, selected, focused, t.label)).child(state)),
+            )
+            .child(press::truncated(
+                press::child_id(id.clone(), "name"),
+                ui(t).flex_1().text_color(row_fg(t, selected, focused, t.label)).child(name.to_string()),
+                file.filename.clone(),
+            ))
+            .child(
+                small(t)
+                    .flex_none()
+                    .text_color(row_fg(t, selected, focused, t.ok))
+                    .child(format!("+{}", file.additions)),
+            )
+            .child(
+                small(t)
+                    .flex_none()
+                    .text_color(row_fg(t, selected, focused, t.err))
+                    .child(format!("−{}", file.deletions)),
+            );
+        press::pressable_fill(
+            id,
+            file_row,
+            None,
+            press::KeyRoute::Nav("Move through changed files"),
+            cx.listener(move |tile, _, window, cx| {
+                if tile.focus_review_input(window, cx) {
+                    return;
+                }
+                tile.focus.focus(window, cx);
+                tile.area = Area::Files;
+                if tile.file != Some(i) {
+                    tile.choose_file(Some(i));
+                }
+                cx.notify();
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn patch_view(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.t;
+        let out = card(t).flex().flex_col().flex_1().min_w_0().min_h_0().overflow_hidden();
+        let Some(file) = self.selected_file() else { return out };
+        let path = file
+            .previous_filename
+            .as_ref()
+            .map_or_else(|| file.filename.clone(), |prev| format!("{prev} → {}", file.filename));
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(pt(metrics::GRID))
+            .p(pt(metrics::STACK))
+            .child(press::truncated("patch-path", mono(t).flex_1().child(path.clone()), path))
+            .child(small(t).text_color(t.ok).child(format!("+{}", file.additions)))
+            .child(small(t).text_color(t.err).child(format!("−{}", file.deletions)));
+        let expand = self.patch.large.then(|| {
+            control(
+                t,
+                "load-large-patch",
+                "Load large diff",
+                false,
+                self.editor_reason(),
+                Action::PrDiffSelect,
+                cx.listener(|tile, _, window, cx| {
+                    tile.focus.focus(window, cx);
+                    tile.area = Area::Patch;
+                    if tile.expand_patch() {
+                        cx.notify();
+                    }
+                }),
+            )
+        });
+        out.child(header)
+            .child(separator(t))
+            .children(
+                file.patch
+                    .is_none()
+                    .then(|| small(t).p(pt(metrics::STACK)).child("Binary file or patch too large for GitHub.")),
+            )
+            .children(expand.map(|control| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(pt(metrics::GRID))
+                    .p(pt(metrics::STACK))
+                    .child(small(t).child("Preview of a large diff"))
+                    .child(control)
+            }))
+            .children(self.patch.limited.then(|| {
+                small(t).p(pt(metrics::STACK)).child("Only part of this diff is shown. Open the full diff on GitHub.")
+            }))
+            .child(
+                list(self.patch_list.clone(), cx.processor(|tile, i, window, cx| tile.patch_row(i, window, cx)))
+                    .flex_1()
+                    .min_h_0()
+                    .bg(t.well),
+            )
+    }
+
+    fn patch_row(&self, i: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let _frame = crate::guard::Render::begin();
+        let count = self.patch.row_count();
+        let pending_at = count + self.patch.unplaced.len();
+        if i >= pending_at {
+            return column()
+                .children(
+                    (i == pending_at).then(|| {
+                        small(&self.t).p(pt(metrics::STACK)).child("Pending comments outside the loaded lines")
+                    }),
+                )
+                .child(self.pending_view(self.patch.unplaced_pending[i - pending_at], i, cx))
+                .into_any_element();
+        }
+        if i >= count {
+            return column()
+                .children(
+                    (i == count)
+                        .then(|| small(&self.t).p(pt(metrics::STACK)).child("Threads outside the loaded lines")),
+                )
+                .child(self.thread_view(self.patch.unplaced[i - count], i, window, cx))
+                .into_any_element();
+        }
+        let Some(rows) = &self.patch.rows else { return div().into_any_element() };
+        let selected = self.area == Area::Patch && (self.line == Some(i) || self.range_selects(i));
+        let row = rows.render(&self.t, i, selected);
+        let line = if rows.address(i).is_some_and(|at| at.left.is_some() || at.right.is_some()) {
+            press::pressable_fill(
+                press::item_id("select-line", i),
+                div().child(row),
+                None,
+                press::KeyRoute::Nav("Move through diff lines"),
+                cx.listener(move |tile, _, window, cx| {
+                    if tile.focus_review_input(window, cx) {
+                        return;
+                    }
+                    tile.focus.focus(window, cx);
+                    tile.area = Area::Patch;
+                    tile.clear_range();
+                    tile.select_line(i, None);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        } else {
+            row
+        };
+        column()
+            .child(line)
+            .children(
+                self.draft
+                    .as_ref()
+                    .filter(|draft| matches!(draft.kind, DraftKind::Line { row, .. } if row == i))
+                    .map(|draft| self.editor(draft, window, cx).mx(pt(metrics::STACK)).my(pt(metrics::GRID))),
+            )
+            .children(
+                self.patch.inline.get(&i).into_iter().flatten().map(|&thread| self.thread_view(thread, i, window, cx)),
+            )
+            .children(
+                self.patch.pending.get(&i).into_iter().flatten().map(|&pending| self.pending_view(pending, i, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn thread_view(&self, i: usize, row: usize, window: &Window, cx: &mut Context<Self>) -> Div {
+        let t = &self.t;
+        let thread = &self.detail.threads[i];
+        let status = if thread.is_outdated {
+            "Outdated"
+        } else if thread.is_resolved {
+            "Resolved"
+        } else {
+            "Open"
+        };
+        let side = match thread.side {
+            DiffSide::Left => "left",
+            DiffSide::Right => "right",
+        };
+        let at = thread_line(thread).map_or_else(
+            || "No line".into(),
+            |line| {
+                let label = if thread.is_outdated { "previous line" } else { "line" };
+                format!("{side} {label} {line}")
+            },
+        );
+        let author = thread.comments.first().map_or("Review thread", |c| c.author.as_str());
+        let folded = self.folded.contains(&i);
+        let picked = self.area == Area::Patch && self.thread == Some(i);
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(pt(metrics::GRID))
+            .min_w_0()
+            .child(small(t).child(if folded { "▸" } else { "▾" }))
+            .child(ui(t).flex_1().child(format!("{author} · {at}")))
+            .child(small(t).child(status));
+        card(t)
+            .flex()
+            .flex_col()
+            .mx(pt(metrics::STACK))
+            .my(pt(metrics::GRID))
+            .p(pt(metrics::STACK))
+            .gap(pt(metrics::GRID))
+            .when(picked, |d| d.border_color(t.accent))
+            .child(press::pressable_fill(
+                press::item_id("inline-thread", i),
+                header,
+                None,
+                press::KeyRoute::Bind(Action::PrDiffFold.bind()),
+                cx.listener(move |tile, _, window, cx| {
+                    if tile.focus_review_input(window, cx) {
+                        return;
+                    }
+                    tile.focus.focus(window, cx);
+                    tile.area = Area::Patch;
+                    tile.clear_range();
+                    tile.select_line(row, Some(i));
+                    tile.fold_selected();
+                    cx.notify();
+                }),
+            ))
+            .children((!folded).then(|| {
+                column()
+                    .gap(pt(metrics::GRID))
+                    .children(
+                        thread.comments.iter().map(|c| {
+                            column().child(small(t).child(c.author.clone())).child(ui(t).child(c.body.clone()))
+                        }),
+                    )
+                    .children(
+                        (thread.omitted_comments > 0)
+                            .then(|| small(t).child(format!("{} more comments on GitHub", thread.omitted_comments))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(pt(metrics::GRID))
+                            .child(self.inline_action(
+                                "review-reply",
+                                "Reply",
+                                Action::PrDiffReply,
+                                (row, false, i),
+                                cx,
+                            ))
+                            .child(self.inline_action(
+                                "review-resolve",
+                                if thread.is_resolved { "Reopen" } else { "Resolve" },
+                                Action::PrDiffResolve,
+                                (row, false, i),
+                                cx,
+                            )),
+                    )
+                    .children(
+                        self.draft
+                            .as_ref()
+                            .filter(
+                                |draft| matches!(&draft.kind, DraftKind::Reply { thread: id, .. } if id == &thread.id),
+                            )
+                            .map(|draft| self.editor(draft, window, cx)),
+                    )
+            }))
+    }
+
+    fn pending_view(&self, i: usize, row: usize, cx: &mut Context<Self>) -> Div {
+        let t = &self.t;
+        let comment = &self.pending_comments()[i];
+        let at = &comment.anchor;
+        let side = match at.side {
+            DiffSide::Left => "left",
+            DiffSide::Right => "right",
+        };
+        let lines = at
+            .start
+            .as_ref()
+            .map_or_else(|| format!("line {}", at.line), |(start, _)| format!("lines {start}–{}", at.line));
+        card(t)
+            .flex()
+            .flex_col()
+            .mx(pt(metrics::STACK))
+            .my(pt(metrics::GRID))
+            .p(pt(metrics::STACK))
+            .gap(pt(metrics::GRID))
+            .when(self.pending_selected == Some(i), |d| d.border_color(t.accent))
+            .child(small(t).child(format!("Pending · {side} {lines}")))
+            .child(ui(t).child(comment.body.clone()))
+            .child(div().flex().child(self.inline_action(
+                "review-pending-delete",
+                "Delete",
+                Action::PrDiffDeleteComment,
+                (row, true, i),
+                cx,
+            )))
+    }
+
+    fn inline_action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        action: Action,
+        entry: (usize, bool, usize),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        buttons::list_control(
+            &self.t,
+            label,
+            false,
+            |d| d.flex_none(),
+            |el| {
+                let id = (id, entry.2);
+                if let Some(reason) = self.write_reason().or(self.editor_reason()) {
+                    press::tip(press::disabled(&self.t, id, el), reason).into_any_element()
+                } else {
+                    press::pressable_fill(
+                        id,
+                        el,
+                        None,
+                        press::KeyRoute::Bind(action.bind()),
+                        cx.listener(move |tile, _, window, cx| {
+                            tile.focus.focus(window, cx);
+                            tile.select_thread_entry(entry);
+                            tile.action(action, window, cx);
+                        }),
+                    )
+                    .into_any_element()
+                }
+            },
+        )
+    }
+}
+
+impl Render for PrDiff {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .child(Pane::element(&self.pane, StyleRefinement::default().w_full().h_full()))
+    }
+}

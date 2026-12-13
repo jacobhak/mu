@@ -31,6 +31,53 @@ fn summary(n: u64, head: &str, state: PrState) -> PrSummary {
     }
 }
 
+#[test]
+fn passing_to_failing_notifies_once_even_if_polls_are_coalesced() {
+    use mu_base::config::NotifyKind;
+    let core = Core::new(Availability::Ready);
+    let now = Instant::now();
+    core.watch("s", SessionPrInput::default(), now);
+    let mut pr = summary(1, "work", PrState::Open);
+    core.finish("s", Some(vec![pr.clone()]), now);
+    assert!(core.take_notices().is_empty());
+    pr.checks = ChecksRollup::Failing;
+    core.finish("s", None, now);
+    core.finish("s", Some(vec![pr.clone()]), now);
+    pr.updated_at.push('Z');
+    core.finish("s", Some(vec![pr]), now);
+    let notices = core.take_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, "s");
+    assert_eq!(notices[0].1.len(), 1);
+    assert_eq!(
+        notices[0].1[0],
+        PrNotice { kind: NotifyKind::PrChecksFailed, detail: "mu#1".into(), repo: repo(), number: 1 }
+    );
+    assert!(core.take_notices().is_empty());
+}
+
+#[test]
+fn review_and_merge_notices_compare_the_same_pr_not_its_position() {
+    use mu_base::config::NotifyKind;
+    let core = Core::new(Availability::Ready);
+    let now = Instant::now();
+    core.watch("s", SessionPrInput::default(), now);
+    let mut pr = summary(1, "work", PrState::Open);
+    let mut other = summary(1, "work", PrState::Open);
+    other.repo = Repo::github("acme", "other");
+    core.finish("s", Some(vec![pr.clone(), other.clone()]), now);
+    pr.review = ReviewDecision::ChangesRequested;
+    other.state = PrState::Merged;
+    let mut new = summary(2, "new", PrState::Open);
+    new.checks = ChecksRollup::Failing;
+    core.finish("s", Some(vec![other, new, pr]), now);
+    let notices = core.take_notices();
+    assert_eq!(
+        notices[0].1.iter().map(|n| (n.kind, n.detail.as_str())).collect::<Vec<_>>(),
+        [(NotifyKind::PrMerged, "other#1"), (NotifyKind::PrReview, "mu#1: changes requested"),]
+    );
+}
+
 /// GitHub as a table; every call is logged.
 #[derive(Default)]
 struct Fake {

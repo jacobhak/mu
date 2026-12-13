@@ -25,6 +25,7 @@ pub enum LayoutNode {
     Agents,
     Jobs,
     Pr,
+    PullRequests,
     /// `agent` is kept only for a pinned view: an unpinned one follows the focus.
     Review {
         #[serde(default)]
@@ -94,8 +95,11 @@ pub fn leaf(kind: &ViewKind, agent_of: &dyn Fn(SessionKey) -> Option<String>) ->
         ViewKind::Session(s) => LayoutNode::Session { agent: agent_of(*s)? },
         ViewKind::Agents => LayoutNode::Agents,
         ViewKind::Usage => return None,
+        ViewKind::PullRequests => LayoutNode::PullRequests,
         ViewKind::Jobs { .. } => LayoutNode::Jobs,
+        ViewKind::Pr { session } if *session == crate::shell::UNOWNED_PR => return None,
         ViewKind::Pr { .. } => LayoutNode::Pr,
+        ViewKind::PrDiff { .. } => return None,
         ViewKind::Review { session, pinned } => {
             LayoutNode::Review { pinned: *pinned, agent: pinned_agent(*session, *pinned, agent_of)? }
         }
@@ -180,6 +184,7 @@ impl Builder<'_> {
                 ViewKind::Session(s)
             }
             LayoutNode::Agents => ViewKind::Agents,
+            LayoutNode::PullRequests => ViewKind::PullRequests,
             LayoutNode::Jobs => ViewKind::Jobs { session: self.last? },
             LayoutNode::Pr => ViewKind::Pr { session: self.last? },
             LayoutNode::Review { pinned, agent } => {

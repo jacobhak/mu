@@ -4,8 +4,9 @@ use crate::repo::Repo;
 use crate::token::Token;
 use crate::types::*;
 use reqwest::Method;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,10 @@ const HEAD_CHUNK: usize = 25;
 const NUMBER_CHUNK: usize = 25;
 const REF_CHUNK: usize = 30;
 const PRS_PER_HEAD: u32 = 20;
+const FILES_PER_PAGE: usize = 100;
+const PR_FILE_LIMIT: usize = 3000;
+const COMMIT_FILE_LIMIT: usize = 3000;
+const COMPARE_FILE_LIMIT: usize = 300;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -67,7 +72,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Default)]
 struct State {
     blocked_until: Option<Instant>,
-    etags: HashMap<String, (String, Vec<u8>)>,
+    etags: HashMap<String, (String, Reply)>,
 }
 
 struct Inner {
@@ -82,8 +87,19 @@ pub struct Client {
     inner: Arc<Inner>,
 }
 
+#[derive(Clone)]
 struct Reply {
     body: Vec<u8>,
+    has_next: bool,
+}
+
+impl Reply {
+    fn json(&self) -> Result<Value> {
+        if self.body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&self.body).map_err(|e| Error::Parse(e.to_string()))
+    }
 }
 
 impl Client {
@@ -161,35 +177,43 @@ impl Client {
         if status == 304 {
             let st = self.inner.state.lock().unwrap_or_else(PoisonError::into_inner);
             return match st.etags.get(url) {
-                Some((_, cached)) => Ok(Reply { body: cached.clone() }),
+                Some((_, cached)) => Ok(cached.clone()),
                 None => Err(Error::Parse("304 without a cached body".into())),
             };
         }
         if status >= 400 {
             return Err(http_error(status, &bytes));
         }
+        // Only use the relation, not the URL: the next request stays on our API origin.
+        let has_next = headers.get_all("link").iter().filter_map(|v| v.to_str().ok()).any(|link| {
+            link.split(',')
+                .filter_map(|part| part.split_once('>'))
+                .any(|(_, params)| params.split(';').any(|p| matches!(p.trim(), "rel=\"next\"" | "rel=next")))
+        });
+        let reply = Reply { body: bytes.to_vec(), has_next };
         if use_etag && let Some(etag) = header("etag") {
             let mut st = self.inner.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.etags.len() >= MAX_ETAGS && !st.etags.contains_key(url) {
                 st.etags.clear();
             }
-            st.etags.insert(url.to_string(), (etag, bytes.to_vec()));
+            st.etags.insert(url.to_string(), (etag, reply.clone()));
         }
-        Ok(Reply { body: bytes.to_vec() })
+        Ok(reply)
     }
 
     async fn rest(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let use_etag = method == Method::GET;
         let url = format!("{}{path}", self.inner.api);
         let reply = self.send(method, &url, body.map(|b| b.to_string()), use_etag).await?;
-        if reply.body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&reply.body).map_err(|e| Error::Parse(e.to_string()))
+        reply.json()
     }
 
     /// The `data` object of a GraphQL reply. Partial data survives errors about missing nodes.
     async fn graphql(&self, query: String, variables: Map<String, Value>) -> Result<Value> {
+        self.graphql_data(query, variables, true).await
+    }
+
+    async fn graphql_data(&self, query: String, variables: Map<String, Value>, allow_partial: bool) -> Result<Value> {
         let url = format!("{}/graphql", self.inner.api);
         let body = json!({ "query": query, "variables": variables }).to_string();
         let reply = self.send(Method::POST, &url, Some(body), false).await?;
@@ -199,11 +223,38 @@ impl Client {
             self.block_for(DEFAULT_BACKOFF);
             return Err(Error::RateLimited { retry_after: DEFAULT_BACKOFF });
         }
-        if v["data"].is_null() {
+        if v["data"].is_null() || (!allow_partial && !errors.is_empty()) {
             let msg = errors.first().and_then(|e| e["message"].as_str()).unwrap_or("empty reply");
             return Err(Error::Graphql(msg.to_string()));
         }
         Ok(v["data"].clone())
+    }
+
+    pub async fn search_open_prs(&self, limit: u32) -> Result<[Vec<PrSummary>; 2]> {
+        let viewer = self.graphql("{viewer{login}}".into(), Map::new()).await?;
+        let login = viewer["viewer"]["login"].as_str().ok_or_else(|| Error::Parse("missing viewer login".into()))?;
+        let vars = Map::from_iter([
+            ("review".into(), json!(format!("is:pr is:open review-requested:{login} sort:updated-desc"))),
+            ("mine".into(), json!(format!("is:pr is:open author:{login} sort:updated-desc"))),
+            ("limit".into(), json!(limit.clamp(1, 100))),
+        ]);
+        let fields = format!("nodes{{... on PullRequest{{repository{{name owner{{login}}}} {PR_FIELDS}}}}}");
+        let data = self.graphql(format!(
+            "query($review:String!,$mine:String!,$limit:Int!){{review:search(query:$review,type:ISSUE,first:$limit){{{fields}}} mine:search(query:$mine,type:ISSUE,first:$limit){{{fields}}}}}"
+        ), vars).await?;
+        Ok(["review", "mine"].map(|group| {
+            data[group]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| {
+                    let repo =
+                        Repo::github(n["repository"]["owner"]["login"].as_str()?, n["repository"]["name"].as_str()?);
+                    parse_pr(&repo, n)
+                })
+                .filter(|p| p.state.is_live())
+                .collect()
+        }))
     }
 
     /// For each branch, the PRs whose head it is (newest first, open and closed alike). A PR from a fork whose
@@ -282,22 +333,189 @@ impl Client {
         Ok(out)
     }
 
+    pub async fn pr_files(&self, repo: &Repo, number: u64) -> Result<PrFiles> {
+        let url = self.files_url(repo, &["pulls", &number.to_string(), "files"])?;
+        self.paged_files(&url, PR_FILE_LIMIT, false).await
+    }
+
+    pub async fn commit_files(&self, repo: &Repo, sha: &str) -> Result<PrFiles> {
+        let url = self.files_url(repo, &["commits", sha])?;
+        self.paged_files(&url, COMMIT_FILE_LIMIT, true).await
+    }
+
+    pub async fn compare(&self, repo: &Repo, base: &str, head: &str) -> Result<PrFiles> {
+        let url = self.files_url(repo, &["compare", &format!("{base}...{head}")])?;
+        // Only page one has files. Pagination of comparison commits does not affect that list.
+        let reply = self.send(Method::GET, &format!("{url}?per_page=1&page=1"), None, true).await?;
+        let files = parse_files(&reply.json()?["files"], COMPARE_FILE_LIMIT)?;
+        let truncated = files.len() == COMPARE_FILE_LIMIT;
+        Ok(PrFiles { files, truncated })
+    }
+
+    fn files_url(&self, repo: &Repo, suffix: &[&str]) -> Result<reqwest::Url> {
+        let mut url =
+            reqwest::Url::parse(&self.inner.api).map_err(|_| Error::Transport("invalid GitHub API URL".into()))?;
+        url.path_segments_mut()
+            .map_err(|_| Error::Transport("invalid GitHub API URL".into()))?
+            .pop_if_empty()
+            .extend(["repos", &repo.owner, &repo.name])
+            .extend(suffix.iter().copied());
+        Ok(url)
+    }
+
+    async fn paged_files(&self, url: &reqwest::Url, limit: usize, wrapped: bool) -> Result<PrFiles> {
+        let mut files = Vec::new();
+        for page in 1..=limit.div_ceil(FILES_PER_PAGE) {
+            let url = format!("{url}?per_page={FILES_PER_PAGE}&page={page}");
+            let reply = self.send(Method::GET, &url, None, true).await?;
+            let body = reply.json()?;
+            let list = if wrapped { &body["files"] } else { &body };
+            files.extend(parse_files(list, limit - files.len())?);
+            if files.len() == limit || !reply.has_next {
+                let truncated = files.len() == limit;
+                return Ok(PrFiles { files, truncated });
+            }
+        }
+        Ok(PrFiles { files, truncated: true })
+    }
+
+    pub async fn viewed_files(&self, repo: &Repo, number: u64) -> Result<HashMap<String, ViewedState>> {
+        let query = "query($o:String!,$n:String!,$k:Int!,$cursor:String){repository(owner:$o,name:$n){\
+            pullRequest(number:$k){files(first:100,after:$cursor){\
+                totalCount nodes{path viewerViewedState} pageInfo{hasNextPage endCursor}}}}}";
+        let mut vars = repo_vars(repo);
+        vars.insert("k".into(), json!(number));
+        vars.insert("cursor".into(), Value::Null);
+        let mut seen = HashSet::new();
+        let mut page_budget = None;
+        let mut viewed = HashMap::new();
+        loop {
+            let data = self.graphql_data(query.into(), vars.clone(), false).await?;
+            let pr = &data["repository"]["pullRequest"];
+            if pr.is_null() {
+                return Err(Error::NotFound);
+            }
+            let files = &pr["files"];
+            // Each page must advance through a connection with finitely many files.
+            let remaining = page_budget.get_or_insert_with(|| files["totalCount"].as_u64().unwrap_or_default());
+            *remaining = remaining.saturating_sub(1);
+            for file in files["nodes"].as_array().ok_or_else(|| Error::Parse("missing viewed files".into()))? {
+                let path = file["path"].as_str().ok_or_else(|| Error::Parse("missing viewed file path".into()))?;
+                let state = match file["viewerViewedState"].as_str() {
+                    Some("VIEWED") => ViewedState::Viewed,
+                    Some("UNVIEWED") => ViewedState::Unviewed,
+                    Some("DISMISSED") => ViewedState::Dismissed,
+                    _ => return Err(Error::Parse("unknown file viewed state".into())),
+                };
+                viewed.insert(path.to_string(), state);
+            }
+            match files["pageInfo"]["hasNextPage"].as_bool() {
+                Some(false) => return Ok(viewed),
+                Some(true) => {
+                    if *remaining == 0 {
+                        return Err(Error::Parse("viewed files pagination exceeded its total count".into()));
+                    }
+                    let cursor = files["pageInfo"]["endCursor"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && seen.insert(s.to_string()))
+                        .ok_or_else(|| Error::Parse("missing or repeated viewed files cursor".into()))?;
+                    vars.insert("cursor".into(), json!(cursor));
+                }
+                None => return Err(Error::Parse("missing viewed files page info".into())),
+            }
+        }
+    }
+
+    pub async fn set_file_viewed(&self, pr_id: &str, path: &str, viewed: bool) -> Result<()> {
+        let name = if viewed { "markFileAsViewed" } else { "unmarkFileAsViewed" };
+        let query = format!(
+            "mutation($id:ID!,$path:String!){{{name}(input:{{pullRequestId:$id,path:$path}}){{pullRequest{{id}}}}}}"
+        );
+        let vars = Map::from_iter([("id".into(), json!(pr_id)), ("path".into(), json!(path))]);
+        let data = self.graphql_data(query, vars, false).await?;
+        if data[name]["pullRequest"]["id"].as_str().is_none() {
+            return Err(Error::Graphql("missing updated pull request".into()));
+        }
+        Ok(())
+    }
+
+    async fn last_submitted_review_commit(&self, repo: &Repo, number: u64, viewer: &str) -> Result<Option<String>> {
+        // Resolve a pending latest review without looking through other reviewers' pages.
+        let mut vars = repo_vars(repo);
+        vars.insert("k".into(), json!(number));
+        vars.insert("viewer".into(), json!(viewer));
+        let query = "query($o:String!,$n:String!,$k:Int!,$viewer:String!){repository(owner:$o,name:$n){\
+            pullRequest(number:$k){\
+                reviews(last:1,author:$viewer,states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){\
+                    nodes{commit{oid}}}}}}";
+        let data = self.graphql_data(query.into(), vars, false).await?;
+        Ok(data["repository"]["pullRequest"]["reviews"]["nodes"][0]["commit"]["oid"].as_str().map(str::to_string))
+    }
+
+    async fn pending_review(&self, pr: &Value, review: &Value) -> Result<Option<PendingReview>> {
+        if review["state"] != "PENDING" {
+            return Ok(None);
+        }
+        let id = review["id"].as_str().ok_or_else(|| Error::Parse("missing pending review ID".into()))?;
+        let total = review["comments"]["totalCount"].as_u64().unwrap_or_default();
+        let mut pending = PendingReview { id: id.into(), comments: Vec::new() };
+        if total == 0 {
+            return Ok(Some(pending));
+        }
+        // Sides are on GraphQL threads, not review comments. Look beyond the display window when needed.
+        let mut threads = &pr["reviewThreads"];
+        let mut thread_cursors = HashSet::new();
+        let mut page;
+        loop {
+            for thread in nodes(threads) {
+                collect_pending(thread, &thread["comments"], &mut pending);
+                let mut comments = &thread["comments"];
+                let mut comment_cursors = HashSet::new();
+                let mut comment_page;
+                while (pending.comments.len() as u64) < total {
+                    let Some(cursor) = page_cursor(comments, "hasNextPage", "endCursor")? else { break };
+                    if !comment_cursors.insert(cursor.to_owned()) {
+                        return Err(Error::Parse("repeated review comment cursor".into()));
+                    }
+                    let vars = Map::from_iter([("id".into(), thread["id"].clone()), ("cursor".into(), json!(cursor))]);
+                    let query = format!(
+                        "query($id:ID!,$cursor:String!){{node(id:$id){{...on PullRequestReviewThread{{\
+                         comments(first:100,after:$cursor){{pageInfo{{hasNextPage endCursor}} nodes{{{THREAD_COMMENT_FIELDS}}}}}}}}}}}"
+                    );
+                    comment_page = self.graphql_data(query, vars, false).await?;
+                    comments = &comment_page["node"]["comments"];
+                    collect_pending(thread, comments, &mut pending);
+                }
+                if (pending.comments.len() as u64) >= total {
+                    return Ok(Some(pending));
+                }
+            }
+            let Some(cursor) = page_cursor(threads, "hasPreviousPage", "startCursor")? else { break };
+            if !thread_cursors.insert(cursor.to_owned()) {
+                return Err(Error::Parse("repeated review thread cursor".into()));
+            }
+            let vars = Map::from_iter([("id".into(), pr["id"].clone()), ("cursor".into(), json!(cursor))]);
+            let fields = thread_fields();
+            let query = format!(
+                "query($id:ID!,$cursor:String!){{node(id:$id){{...on PullRequest{{\
+                 reviewThreads(last:50,before:$cursor){{pageInfo{{hasPreviousPage startCursor}} nodes{{{fields}}}}}}}}}}}"
+            );
+            page = self.graphql_data(query, vars, false).await?;
+            threads = &page["node"]["reviewThreads"];
+        }
+        Ok(Some(pending))
+    }
+
     pub async fn pr_detail(&self, repo: &Repo, number: u64) -> Result<PrDetail> {
         let mut vars = repo_vars(repo);
         vars.insert("k".into(), json!(number));
+        let fields = thread_fields();
         let query = format!(
-            "query($o:String!,$n:String!,$k:Int!){{repository(owner:$o,name:$n){{\
-             squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed \
-             pullRequest(number:$k){{{PR_FIELDS} body \
-             checks:commits(last:1){{nodes{{commit{{statusCheckRollup{{contexts(first:100){{nodes{{__typename \
-             ...on CheckRun{{name conclusion status detailsUrl title startedAt checkSuite{{workflowRun{{workflow{{name}}}}}}}} \
-             ...on StatusContext{{context state targetUrl description createdAt}}}}}}}}}}}}}} \
-             log:commits(last:100){{nodes{{commit{{oid messageHeadline}}}}}} \
-             reviews(last:100){{nodes{{author{{login}} state submittedAt}}}} \
-             reviewRequests(first:30){{nodes{{requestedReviewer{{__typename ...on User{{login}} ...on Team{{name}}}}}}}} \
-             comments(last:100){{nodes{{author{{login}} createdAt body}}}} \
-             reviewThreads(last:50){{nodes{{path line comments(first:20){{nodes{{author{{login}} createdAt body}}}}}}}}\
-             }}}}}}"
+            "query($o:String!,$n:String!,$k:Int!){{viewer{{login}} repository(owner:$o,name:$n){{\
+             viewerPermission squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed autoMergeAllowed deleteBranchOnMerge \
+             mergeCommitTitle mergeCommitMessage squashMergeCommitTitle squashMergeCommitMessage \
+             pullRequest(number:$k){{{PR_FIELDS} {PR_DETAIL_FIELDS} \
+                 reviewThreads(last:50){{totalCount pageInfo{{hasPreviousPage startCursor}} nodes{{{fields}}}}}}}}}}}"
         );
         let data = self.graphql(query, vars).await?;
         let r = &data["repository"];
@@ -313,27 +531,142 @@ impl Client {
                 allowed.push(m);
             }
         }
-        let contexts = nodes(&node["checks"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]);
+        let contexts = &node["checks"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+        let omitted = Omitted {
+            comments: omitted_nodes(&node["comments"]),
+            threads: omitted_nodes(&node["reviewThreads"]),
+            commits: omitted_nodes(&node["log"]),
+            checks: omitted_nodes(contexts),
+            reviews: omitted_nodes(&node["reviews"]),
+        };
+        // The viewer's last review may not be in the panel's window of 100 reviews.
+        let latest = &node["viewerLatestReview"];
+        let last_review_commit = if latest["state"] == "PENDING" {
+            match data["viewer"]["login"].as_str() {
+                Some(viewer) => self.last_submitted_review_commit(repo, number, viewer).await?,
+                None => None,
+            }
+        } else {
+            latest["commit"]["oid"].as_str().map(str::to_string)
+        };
+        let pending_review = self.pending_review(node, latest).await?;
+        let can_dismiss = matches!(r["viewerPermission"].as_str(), Some("ADMIN" | "MAINTAIN" | "WRITE"));
+        let merge_options = MergeOptions {
+            allow_auto_merge: r["autoMergeAllowed"].as_bool() == Some(true)
+                && node["viewerCanEnableAutoMerge"].as_bool() != Some(false),
+            requires_queue: !node["mergeQueue"].is_null() || !node["mergeQueueEntry"].is_null(),
+            delete_branch_on_merge: r["deleteBranchOnMerge"].as_bool().unwrap_or_default(),
+            head_in_same_repo: node["headRepository"]["nameWithOwner"]
+                .as_str()
+                .is_some_and(|head| head.eq_ignore_ascii_case(&repo.slug())),
+            head_exists: !node["headRef"].is_null(),
+            node_id: text(&node["id"]),
+            head_owner: text(&node["headRepositoryOwner"]["login"]),
+            merge_commit_title: text(&r["mergeCommitTitle"]),
+            merge_commit_message: text(&r["mergeCommitMessage"]),
+            squash_merge_commit_title: text(&r["squashMergeCommitTitle"]),
+            squash_merge_commit_message: text(&r["squashMergeCommitMessage"]),
+            commit_messages: self.merge_commit_messages(repo, number, r, &node["log"]).await?,
+        };
         Ok(PrDetail {
+            viewer_is_author: node["viewerDidAuthor"].as_bool().unwrap_or_else(|| {
+                data["viewer"]["login"]
+                    .as_str()
+                    .zip(node["author"]["login"].as_str())
+                    .is_some_and(|(viewer, author)| viewer.eq_ignore_ascii_case(author))
+            }),
+            pending_review,
+            id: text(&node["id"]),
+            last_review_commit,
             summary,
             body: text(&node["body"]),
-            checks: dedupe_checks(contexts.iter().filter_map(parse_check).collect()),
-            reviews: latest_reviews(nodes(&node["reviews"])),
+            author: text(&node["author"]["login"]),
+            created_at: text(&node["createdAt"]),
+            labels: nodes(&node["labels"])
+                .iter()
+                .filter(|n| !n.is_null())
+                .map(|n| Label { name: text(&n["name"]), color: text(&n["color"]) })
+                .collect(),
+            assignees: nodes(&node["assignees"])
+                .iter()
+                .filter_map(|n| n["login"].as_str().map(str::to_string))
+                .collect(),
+            milestone: node["milestone"]["title"].as_str().map(str::to_string),
+            closing_issues: nodes(&node["closingIssuesReferences"]).iter().filter_map(parse_closing_issue).collect(),
+            additions: node["additions"].as_u64().unwrap_or_default(),
+            deletions: node["deletions"].as_u64().unwrap_or_default(),
+            changed_files: node["changedFiles"].as_u64().unwrap_or_default(),
+            auto_merge: match node["autoMergeRequest"]["mergeMethod"].as_str() {
+                Some("MERGE") => Some(MergeMethod::Merge),
+                Some("SQUASH") => Some(MergeMethod::Squash),
+                Some("REBASE") => Some(MergeMethod::Rebase),
+                _ => None,
+            },
+            is_in_merge_queue: !node["mergeQueueEntry"].is_null(),
+            checks: dedupe_checks(nodes(contexts).iter().filter_map(parse_check).collect()),
+            reviews: latest_reviews(nodes(&node["reviews"]), can_dismiss),
             requested_reviewers: nodes(&node["reviewRequests"])
                 .iter()
-                .map(|n| {
-                    let who = &n["requestedReviewer"];
-                    text(if who["login"].is_string() { &who["login"] } else { &who["name"] })
-                })
+                .map(|n| reviewer_name(&n["requestedReviewer"]))
                 .filter(|s| !s.is_empty())
                 .collect(),
-            comments: parse_comments(node),
-            commits: nodes(&node["log"])
-                .iter()
-                .map(|n| Commit { sha: text(&n["commit"]["oid"]), headline: text(&n["commit"]["messageHeadline"]) })
-                .collect(),
+            comments: parse_comments(&node["comments"]),
+            threads: nodes(&node["reviewThreads"]).iter().filter_map(parse_thread).collect(),
+            commits: nodes(&node["log"]).iter().filter_map(|n| parse_commit(&n["commit"])).collect(),
             allowed_merge_methods: allowed,
+            merge_options,
+            omitted,
         })
+    }
+
+    async fn merge_commit_messages(
+        &self,
+        repo: &Repo,
+        number: u64,
+        repository: &Value,
+        log: &Value,
+    ) -> Result<Vec<(String, String)>> {
+        let parse = |page: &Value| {
+            nodes(page)
+                .iter()
+                .filter_map(|n| {
+                    let commit = &n["commit"];
+                    Some((commit["messageHeadline"].as_str()?.to_owned(), text(&commit["messageBody"])))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut pages = vec![parse(log)];
+        if repository["squashMergeAllowed"] == true
+            && !matches!(repository["squashMergeCommitMessage"].as_str(), Some("BLANK" | "PR_BODY"))
+        {
+            let mut page_info = log["pageInfo"].clone();
+            let mut seen = HashSet::new();
+            while page_info["hasPreviousPage"] == true {
+                let cursor = page_info["startCursor"]
+                    .as_str()
+                    .filter(|cursor| seen.insert(cursor.to_string()))
+                    .ok_or_else(|| Error::Parse("invalid commit page cursor".into()))?;
+                let mut vars = repo_vars(repo);
+                vars.insert("k".into(), json!(number));
+                vars.insert("cursor".into(), json!(cursor));
+                let data = self
+                    .graphql(
+                        "query($o:String!,$n:String!,$k:Int!,$cursor:String!){repository(owner:$o,name:$n){\
+                         pullRequest(number:$k){commits(last:100,before:$cursor){pageInfo{hasPreviousPage startCursor}\
+                         nodes{commit{messageHeadline messageBody}}}}}}"
+                            .into(),
+                        vars,
+                    )
+                    .await?;
+                let page = &data["repository"]["pullRequest"]["commits"];
+                if page.is_null() {
+                    return Err(Error::Parse("missing commit page".into()));
+                }
+                pages.push(parse(page));
+                page_info = page["pageInfo"].clone();
+            }
+        }
+        Ok(pages.into_iter().rev().flatten().collect())
     }
 
     /// Merges after checking the head is still `expected_head_sha`; GitHub re-checks it too. Returns the merge commit.
@@ -345,11 +678,26 @@ impl Client {
         expected_head_sha: &str,
         title: Option<&str>,
     ) -> Result<String> {
+        self.merge_with_message(repo, number, method, expected_head_sha, title, None).await
+    }
+
+    pub async fn merge_with_message(
+        &self,
+        repo: &Repo,
+        number: u64,
+        method: MergeMethod,
+        expected_head_sha: &str,
+        title: Option<&str>,
+        message: Option<&str>,
+    ) -> Result<String> {
         let current = self.prs(repo, &[number]).await?.pop().flatten().ok_or(Error::NotFound)?;
         mergeable_now(&current, expected_head_sha)?;
         let mut body = json!({ "merge_method": method.api(), "sha": expected_head_sha });
         if let Some(t) = title {
             body["commit_title"] = json!(t);
+        }
+        if let Some(message) = message {
+            body["commit_message"] = json!(message);
         }
         let path = format!("/repos/{}/{}/pulls/{number}/merge", repo.owner, repo.name);
         match self.rest(Method::PUT, &path, Some(body)).await {
@@ -360,6 +708,315 @@ impl Client {
             Err(Error::Http { status: 405 | 422, message }) => Err(Error::Refused(message)),
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn set_auto_merge(&self, id: &str, enabled: Option<AutoMerge<'_>>) -> Result<()> {
+        let mut input = json!({"pullRequestId": id});
+        if let Some(options) = enabled {
+            input["mergeMethod"] = json!(options.method.api().to_ascii_uppercase());
+            input["expectedHeadOid"] = json!(options.head_sha);
+            if let Some(title) = options.title {
+                input["commitHeadline"] = json!(title);
+            }
+            if let Some(message) = options.message {
+                input["commitBody"] = json!(message);
+            }
+            self.mutate("enablePullRequestAutoMerge", "EnablePullRequestAutoMergeInput", input).await
+        } else {
+            self.mutate("disablePullRequestAutoMerge", "DisablePullRequestAutoMergeInput", input).await
+        }
+    }
+
+    pub async fn enqueue(&self, id: &str, sha: &str) -> Result<()> {
+        self.mutate(
+            "enqueuePullRequest",
+            "EnqueuePullRequestInput",
+            json!({"pullRequestId": id, "expectedHeadOid": sha}),
+        )
+        .await
+    }
+
+    pub async fn update_branch(&self, repo: &Repo, number: u64, sha: &str) -> Result<()> {
+        let path = format!("/repos/{repo}/pulls/{number}/update-branch");
+        match self.rest(Method::PUT, &path, Some(json!({"expected_head_sha": sha}))).await {
+            Ok(_) => Ok(()),
+            Err(Error::Http { status: 409, .. }) => Err(Error::HeadMoved { expected: sha.into(), actual: None }),
+            Err(Error::Http { status: 422, message }) => Err(Error::Refused(message)),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn reopen(&self, repo: &Repo, number: u64) -> Result<()> {
+        let path = format!("/repos/{repo}/pulls/{number}");
+        self.rest(Method::PATCH, &path, Some(json!({"state": "open"}))).await.map(|_| ())
+    }
+
+    pub async fn convert_to_draft(&self, id: &str) -> Result<()> {
+        self.mutate("convertPullRequestToDraft", "ConvertPullRequestToDraftInput", json!({"pullRequestId": id})).await
+    }
+
+    pub async fn reply_to_thread(&self, thread: &str, body: &str) -> Result<()> {
+        self.mutate(
+            "addPullRequestReviewThreadReply",
+            "AddPullRequestReviewThreadReplyInput",
+            json!({"pullRequestReviewThreadId": thread, "body": body}),
+        )
+        .await
+    }
+
+    pub async fn set_thread_resolved(&self, thread: &str, resolved: bool) -> Result<()> {
+        let (name, input_type) = if resolved {
+            ("resolveReviewThread", "ResolveReviewThreadInput")
+        } else {
+            ("unresolveReviewThread", "UnresolveReviewThreadInput")
+        };
+        self.mutate(name, input_type, json!({"threadId": thread})).await
+    }
+
+    pub async fn add_conversation_comment(&self, repo: &Repo, number: u64, body: &str) -> Result<()> {
+        let path = format!("/repos/{repo}/issues/{number}/comments");
+        self.rest(Method::POST, &path, Some(json!({"body": body}))).await.map(|_| ())
+    }
+
+    pub async fn add_pending_line(&self, detail: &PrDetail, anchor: &ReviewLine, body: &str) -> Result<()> {
+        if anchor.line == 0 || anchor.start.is_some_and(|(line, _)| line == 0) {
+            return Err(Error::Refused("A review comment needs a diff line.".into()));
+        }
+        let side = |side| match side {
+            DiffSide::Left => "LEFT",
+            DiffSide::Right => "RIGHT",
+        };
+        let mut thread = json!({"path": anchor.path, "line": anchor.line, "side": side(anchor.side), "body": body});
+        if let Some((line, diff_side)) = anchor.start {
+            thread["startLine"] = json!(line);
+            thread["startSide"] = json!(side(diff_side));
+        }
+        if let Some(review) = &detail.pending_review {
+            thread["pullRequestReviewId"] = json!(review.id);
+            self.mutate("addPullRequestReviewThread", "AddPullRequestReviewThreadInput", thread).await
+        } else {
+            // Create the review and first comment together. No event leaves the review pending.
+            self.mutate(
+                "addPullRequestReview",
+                "AddPullRequestReviewInput",
+                json!({"pullRequestId": detail.id, "commitOID": detail.summary.head_sha, "threads": [thread]}),
+            )
+            .await
+        }
+    }
+
+    pub async fn delete_pending_comment(&self, id: &str) -> Result<()> {
+        self.mutate("deletePullRequestReviewComment", "DeletePullRequestReviewCommentInput", json!({"id": id})).await
+    }
+
+    pub async fn submit_review(&self, detail: &PrDetail, event: ReviewEvent, body: &str) -> Result<()> {
+        let event = match event {
+            ReviewEvent::Comment => "COMMENT",
+            _ if detail.viewer_is_author => {
+                return Err(Error::Refused("You cannot approve or request changes on your own pull request.".into()));
+            }
+            ReviewEvent::Approve => "APPROVE",
+            ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+        };
+        let mut input = json!({"event": event});
+        if !body.is_empty() {
+            input["body"] = json!(body);
+        }
+        if let Some(review) = &detail.pending_review {
+            input["pullRequestReviewId"] = json!(review.id);
+            self.mutate("submitPullRequestReview", "SubmitPullRequestReviewInput", input).await
+        } else {
+            input["pullRequestId"] = json!(detail.id);
+            input["commitOID"] = json!(detail.summary.head_sha);
+            self.mutate("addPullRequestReview", "AddPullRequestReviewInput", input).await
+        }
+    }
+
+    pub async fn discard_review(&self, id: &str) -> Result<()> {
+        self.mutate("deletePullRequestReview", "DeletePullRequestReviewInput", json!({"pullRequestReviewId": id})).await
+    }
+
+    pub async fn dismiss_review(&self, repo: &Repo, number: u64, review: u64, message: &str) -> Result<()> {
+        let path = format!("/repos/{repo}/pulls/{number}/reviews/{review}/dismissals");
+        self.rest(Method::PUT, &path, Some(json!({"message": message}))).await.map(|_| ())
+    }
+
+    async fn mutate(&self, name: &str, input_type: &str, input: Value) -> Result<()> {
+        let vars = Map::from_iter([("input".into(), input)]);
+        let query = format!("mutation($input:{input_type}!){{{name}(input:$input){{clientMutationId}}}}");
+        let data = self.graphql_data(query, vars, false).await?;
+        if !data[name].is_object() {
+            return Err(Error::Parse(format!("missing {name} payload")));
+        }
+        Ok(())
+    }
+
+    /// Deletes an exact branch at `sha`, unless it is the base of an open PR. Absence is a no-op.
+    pub async fn delete_branch(&self, repo: &Repo, branch: &str, sha: &str) -> Result<()> {
+        let name = format!("refs/heads/{branch}");
+        if !self.deletable_branch(repo, branch, &name, sha).await? {
+            return Ok(());
+        }
+        let mut path = format!("/repos/{}/{}/git/refs/heads/", repo.owner, repo.name);
+        for byte in branch.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+                path.push(char::from(byte));
+            } else {
+                use std::fmt::Write as _;
+                write!(path, "%{byte:02X}").expect("writing to String");
+            }
+        }
+        match self.rest(Method::DELETE, &path, None).await {
+            Ok(_) | Err(Error::Http { status: 404, .. } | Error::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn deletable_branch(&self, repo: &Repo, branch: &str, name: &str, sha: &str) -> Result<bool> {
+        let mut vars = repo_vars(repo);
+        vars.insert("base".into(), json!(branch));
+        vars.insert("ref".into(), json!(name));
+        let query = "query($o:String!,$n:String!,$base:String!,$ref:String!){repository(owner:$o,name:$n){\
+                     id ref(qualifiedName:$ref){target{oid}} pullRequests(first:1,states:[OPEN],baseRefName:$base){\
+                     totalCount}}}";
+        let data = match self.graphql_data(query.into(), vars, false).await {
+            Err(Error::NotFound) => return Ok(false),
+            result => result?,
+        };
+        let r = &data["repository"];
+        match r.get("ref") {
+            Some(Value::Null) => return Ok(false),
+            Some(reference) => {
+                let tip =
+                    reference["target"]["oid"].as_str().ok_or_else(|| Error::Parse("missing branch tip".into()))?;
+                if tip != sha {
+                    return Err(Error::HeadMoved { expected: sha.into(), actual: Some(tip.into()) });
+                }
+            }
+            None => return Err(Error::Parse("missing branch ref".into())),
+        }
+        match r["pullRequests"]["totalCount"].as_u64() {
+            Some(0) => Ok(true),
+            Some(_) => Err(Error::Refused(format!("branch {branch} is the base of an open pull request"))),
+            None => Err(Error::Parse("missing open pull request count".into())),
+        }
+    }
+
+    pub async fn edit_choices(&self, repo: &Repo) -> Result<EditChoices> {
+        Ok(EditChoices {
+            branches: self
+                .choice_list(repo, "refs(first:100,after:$cursor,refPrefix:\"refs/heads/\")", "name", true)
+                .await?,
+            labels: self.choice_list(repo, "labels(first:100,after:$cursor)", "name", false).await?,
+            users: self.choice_list(repo, "assignableUsers(first:100,after:$cursor)", "login", false).await?,
+        })
+    }
+
+    async fn choice_list(&self, repo: &Repo, field: &str, key: &str, case_sensitive: bool) -> Result<Vec<String>> {
+        let query = format!(
+            "query($o:String!,$n:String!,$cursor:String){{repository(owner:$o,name:$n){{\
+             choices:{field}{{pageInfo{{hasNextPage endCursor}} nodes{{{key}}}}}}}}}"
+        );
+        let mut vars = repo_vars(repo);
+        let mut cursor = Value::Null;
+        let mut seen_cursors = HashSet::new();
+        let mut seen_names = HashSet::new();
+        let mut out = Vec::new();
+        loop {
+            vars.insert("cursor".into(), cursor);
+            let data = self.graphql_data(query.clone(), vars.clone(), false).await?;
+            let r = &data["repository"];
+            if r.is_null() {
+                return Err(Error::NotFound);
+            }
+            let page = &r["choices"];
+            let has_next = page["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .ok_or_else(|| Error::Parse("missing edit choices pagination".into()))?;
+            for name in nodes(page).iter().filter_map(|n| n[key].as_str()) {
+                let normalized = if case_sensitive { name.to_owned() } else { name.to_ascii_lowercase() };
+                if seen_names.insert(normalized) {
+                    out.push(name.to_owned());
+                }
+            }
+            if !has_next {
+                return Ok(out);
+            }
+            cursor = page["pageInfo"]["endCursor"].clone();
+            if !cursor.as_str().is_some_and(|s| seen_cursors.insert(s.to_owned())) {
+                return Err(Error::Parse("invalid edit choices page cursor".into()));
+            }
+        }
+    }
+
+    /// Applies changes relative to the form's original values, leaving unrelated metadata alone.
+    pub async fn edit_pr(&self, repo: &Repo, number: u64, before: &PrEdit, after: &PrEdit) -> Result<()> {
+        let pull = format!("/repos/{repo}/pulls/{number}");
+        let issue = format!("/repos/{repo}/issues/{number}");
+        let mut patch = Map::new();
+        for (key, old, new) in [
+            ("title", &before.title, &after.title),
+            ("body", &before.body, &after.body),
+            ("base", &before.base, &after.base),
+        ] {
+            if old != new {
+                patch.insert(key.to_owned(), json!(new));
+            }
+        }
+        let labels = format!("{issue}/labels");
+        let removed_labels = difference(&before.labels, &after.labels)
+            .into_iter()
+            .map(|label| self.label_path(&labels, label))
+            .collect::<Result<Vec<_>>>()?;
+        if !patch.is_empty() {
+            self.rest(Method::PATCH, &pull, Some(Value::Object(patch))).await?;
+        }
+        for url in removed_labels {
+            // Another editor may already have removed this label since we read the PR.
+            let result = self.send(Method::DELETE, url.as_str(), None, false).await;
+            if let Err(e) = result
+                && e != Error::NotFound
+            {
+                return Err(e);
+            }
+        }
+        let added_labels = difference(&after.labels, &before.labels);
+        if !added_labels.is_empty() {
+            self.rest(Method::POST, &labels, Some(json!({"labels": added_labels}))).await?;
+        }
+        let assignees = format!("{issue}/assignees");
+        let reviewers = format!("{pull}/requested_reviewers");
+        for (method, from, other) in [(Method::DELETE, before, after), (Method::POST, after, before)] {
+            let changed = difference(&from.assignees, &other.assignees);
+            if !changed.is_empty() {
+                self.rest(method.clone(), &assignees, Some(json!({"assignees": changed}))).await?;
+            }
+            let (users, teams): (Vec<_>, Vec<_>) =
+                difference(&from.reviewers, &other.reviewers).into_iter().partition(|reviewer| !reviewer.contains('/'));
+            let mut body = Map::new();
+            if !users.is_empty() {
+                body.insert("reviewers".to_owned(), json!(users));
+            }
+            if !teams.is_empty() {
+                let slugs: Vec<_> =
+                    teams.into_iter().filter_map(|team| team.split_once('/').map(|(_, slug)| slug)).collect();
+                body.insert("team_reviewers".to_owned(), json!(slugs));
+            }
+            if !body.is_empty() {
+                self.rest(method, &reviewers, Some(Value::Object(body))).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn label_path(&self, path: &str, label: &str) -> Result<reqwest::Url> {
+        if matches!(label, "" | "." | "..") {
+            return Err(Error::Refused(format!("cannot address label {label:?} by name")));
+        }
+        let mut url =
+            reqwest::Url::parse(&format!("{}{path}", self.inner.api)).map_err(|e| Error::Parse(e.to_string()))?;
+        url.path_segments_mut().map_err(|_| Error::Parse("invalid GitHub API URL".into()))?.push(label);
+        Ok(url)
     }
 
     pub async fn close(&self, repo: &Repo, number: u64) -> Result<()> {
@@ -492,6 +1149,11 @@ fn http_error(status: u16, body: &[u8]) -> Error {
     }
 }
 
+fn parse_files(list: &Value, remaining: usize) -> Result<Vec<PrFile>> {
+    let list = list.as_array().ok_or_else(|| Error::Parse("missing GitHub file list".into()))?;
+    list.iter().take(remaining).map(|file| PrFile::deserialize(file).map_err(|e| Error::Parse(e.to_string()))).collect()
+}
+
 fn repo_vars(repo: &Repo) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("o".into(), json!(repo.owner));
@@ -502,8 +1164,52 @@ fn repo_vars(repo: &Repo) -> Map<String, Value> {
 const PR_FIELDS: &str = "number title url state isDraft headRefName headRepositoryOwner{login} baseRefName headRefOid mergeable mergeStateStatus \
     reviewDecision updatedAt commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
 
+const PR_DETAIL_FIELDS: &str = "
+    id body author{login} viewerDidAuthor createdAt additions deletions changedFiles
+    labels(first:100){nodes{name color}} assignees(first:100){nodes{login}} milestone{title}
+    closingIssuesReferences(first:100){nodes{number title state stateReason url}}
+    headRepository{nameWithOwner} headRef{id} viewerCanEnableAutoMerge
+    autoMergeRequest{mergeMethod} mergeQueue{id} mergeQueueEntry{id}
+    checks:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){totalCount nodes{
+        __typename
+        ...on CheckRun{name conclusion status detailsUrl title startedAt completedAt
+            annotations(first:20){nodes{path location{start{line}} message blobUrl}}
+            isRequired(pullRequestNumber:$k) checkSuite{workflowRun{workflow{name}}}}
+        ...on StatusContext{context state targetUrl description createdAt updatedAt isRequired(pullRequestNumber:$k)}
+    }}}}}}
+    log:commits(last:100){totalCount pageInfo{hasPreviousPage startCursor} nodes{commit{oid messageHeadline messageBody committedDate
+        author{name user{login}} statusCheckRollup{state}}}}
+    reviews(last:100){totalCount nodes{databaseId:fullDatabaseId author{login} state submittedAt body}}
+    viewerLatestReview{id state commit{oid} comments(first:1){totalCount}}
+    reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login} ...on Team{name slug organization{login}}}}}
+    comments(last:100){totalCount nodes{id databaseId:fullDatabaseId author{login} createdAt body}}
+";
+
+const THREAD_COMMENT_FIELDS: &str = "id databaseId:fullDatabaseId author{login} createdAt body state
+    pullRequestReview{id} path line originalLine outdated diffHunk";
+
+fn thread_fields() -> String {
+    format!(
+        "id path line originalLine startLine originalStartLine diffSide startDiffSide isResolved isOutdated
+         comments(first:20){{totalCount pageInfo{{hasNextPage endCursor}} nodes{{{THREAD_COMMENT_FIELDS}}}}}"
+    )
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
+}
+
+fn reviewer_name(node: &Value) -> String {
+    if let Some((org, slug)) = node["organization"]["login"].as_str().zip(node["slug"].as_str()) {
+        format!("{org}/{slug}")
+    } else {
+        text(if node["login"].is_string() { &node["login"] } else { &node["name"] })
+    }
+}
+
+fn difference<'a>(from: &'a [String], other: &[String]) -> Vec<&'a str> {
+    let mut seen: HashSet<_> = other.iter().map(|name| name.to_ascii_lowercase()).collect();
+    from.iter().filter(|name| !name.is_empty() && seen.insert(name.to_ascii_lowercase())).map(String::as_str).collect()
 }
 
 fn nodes_array(v: &Value) -> &[Value] {
@@ -514,6 +1220,23 @@ fn nodes(connection: &Value) -> &[Value] {
     nodes_array(if connection["nodes"].is_array() { &connection["nodes"] } else { connection })
 }
 
+fn omitted_nodes(connection: &Value) -> usize {
+    connection["totalCount"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_default()
+        .saturating_sub(nodes(connection).len())
+}
+
+fn parse_checks_rollup(n: &Value) -> ChecksRollup {
+    match n["statusCheckRollup"]["state"].as_str() {
+        Some("FAILURE" | "ERROR") => ChecksRollup::Failing,
+        Some("PENDING" | "EXPECTED") => ChecksRollup::Pending,
+        Some("SUCCESS") => ChecksRollup::Passing,
+        _ => ChecksRollup::None,
+    }
+}
+
 fn parse_pr(repo: &Repo, n: &Value) -> Option<PrSummary> {
     let number = n["number"].as_u64()?;
     let state = match n["state"].as_str()? {
@@ -522,23 +1245,24 @@ fn parse_pr(repo: &Repo, n: &Value) -> Option<PrSummary> {
         _ if n["isDraft"].as_bool() == Some(true) => PrState::Draft,
         _ => PrState::Open,
     };
-    let checks = match n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
-        Some("FAILURE" | "ERROR") => ChecksRollup::Failing,
-        Some("PENDING" | "EXPECTED") => ChecksRollup::Pending,
-        Some("SUCCESS") => ChecksRollup::Passing,
-        _ => ChecksRollup::None,
-    };
+    let checks = parse_checks_rollup(&n["commits"]["nodes"][0]["commit"]);
     let review = match n["reviewDecision"].as_str() {
         Some("APPROVED") => ReviewDecision::Approved,
         Some("CHANGES_REQUESTED") => ReviewDecision::ChangesRequested,
         Some("REVIEW_REQUIRED") => ReviewDecision::ReviewRequired,
         _ => ReviewDecision::None,
     };
-    let mergeable = match (n["mergeable"].as_str(), n["mergeStateStatus"].as_str()) {
-        (Some("CONFLICTING"), _) | (_, Some("DIRTY")) => Mergeable::Conflicts,
-        (_, Some("BEHIND")) => Mergeable::Behind,
-        (Some("MERGEABLE"), _) => Mergeable::Clean,
-        _ => Mergeable::Unknown,
+    let mergeable = match n["mergeStateStatus"].as_str() {
+        Some("DIRTY") => Mergeable::Conflicts,
+        Some("BEHIND") => Mergeable::Behind,
+        Some("BLOCKED") => Mergeable::Blocked,
+        Some("UNSTABLE") => Mergeable::Unstable,
+        Some("CLEAN" | "HAS_HOOKS") => Mergeable::Clean,
+        _ => match n["mergeable"].as_str() {
+            Some("CONFLICTING") => Mergeable::Conflicts,
+            Some("MERGEABLE") => Mergeable::Clean,
+            _ => Mergeable::Unknown,
+        },
     };
     Some(PrSummary {
         repo: repo.clone(),
@@ -568,16 +1292,47 @@ fn parse_resolved(n: &Value) -> Resolved {
             };
             Resolved::Pr(PrLite { state, title, url })
         }
-        Some("Issue") => {
-            let state = match (n["state"].as_str(), n["stateReason"].as_str()) {
-                (Some("CLOSED"), Some("NOT_PLANNED")) => IssueState::NotPlanned,
-                (Some("CLOSED"), _) => IssueState::Completed,
-                _ => IssueState::Open,
-            };
-            Resolved::Issue(IssueLite { state, title, url })
-        }
+        Some("Issue") => Resolved::Issue(IssueLite { state: parse_issue_state(n), title, url }),
         _ => Resolved::Missing,
     }
+}
+
+fn parse_issue_state(n: &Value) -> IssueState {
+    match (n["state"].as_str(), n["stateReason"].as_str()) {
+        (Some("CLOSED"), Some("NOT_PLANNED")) => IssueState::NotPlanned,
+        (Some("CLOSED"), _) => IssueState::Completed,
+        _ => IssueState::Open,
+    }
+}
+
+fn parse_closing_issue(n: &Value) -> Option<ClosingIssue> {
+    Some(ClosingIssue {
+        number: n["number"].as_u64()?,
+        title: text(&n["title"]),
+        state: parse_issue_state(n),
+        url: text(&n["url"]),
+    })
+}
+
+fn parse_commit(n: &Value) -> Option<Commit> {
+    Some(Commit {
+        sha: n["oid"].as_str()?.to_string(),
+        headline: text(&n["messageHeadline"]),
+        author: n["author"]["user"]["login"].as_str().map_or_else(|| text(&n["author"]["name"]), str::to_string),
+        committed_at: text(&n["committedDate"]),
+        checks: parse_checks_rollup(n),
+    })
+}
+
+fn parse_check_annotation(n: &Value) -> Option<CheckAnnotation> {
+    let line = parse_line(&n["location"]["start"]["line"])?;
+    let url = n["blobUrl"].as_str()?;
+    Some(CheckAnnotation {
+        path: n["path"].as_str()?.to_string(),
+        line,
+        message: n["message"].as_str()?.to_string(),
+        url: if url.contains('#') { url.to_string() } else { format!("{url}#L{line}") },
+    })
 }
 
 fn parse_check(n: &Value) -> Option<CheckItem> {
@@ -602,6 +1357,9 @@ fn parse_check(n: &Value) -> Option<CheckItem> {
                 url: n["detailsUrl"].as_str().map(str::to_string),
                 summary: if title.is_empty() { conclusion_word(conclusion).into() } else { title },
                 started_at: text(&n["startedAt"]),
+                required: n["isRequired"].as_bool().unwrap_or_default(),
+                completed_at: text(&n["completedAt"]),
+                annotations: nodes(&n["annotations"]).iter().filter_map(parse_check_annotation).collect(),
             })
         }
         "StatusContext" => {
@@ -617,7 +1375,14 @@ fn parse_check(n: &Value) -> Option<CheckItem> {
                 conclusion,
                 url: n["targetUrl"].as_str().map(str::to_string),
                 summary: if desc.is_empty() { conclusion_word(conclusion).into() } else { desc },
+                annotations: Vec::new(),
                 started_at: text(&n["createdAt"]),
+                required: n["isRequired"].as_bool().unwrap_or_default(),
+                completed_at: if conclusion == CheckConclusion::Pending {
+                    String::new()
+                } else {
+                    text(&n["updatedAt"])
+                },
             })
         }
         _ => None,
@@ -636,7 +1401,7 @@ fn conclusion_word(c: CheckConclusion) -> &'static str {
 }
 
 /// Per reviewer: the latest approval, change request or dismissal; a plain comment only when that is all they left.
-fn latest_reviews(list: &[Value]) -> Vec<Review> {
+fn latest_reviews(list: &[Value], can_dismiss: bool) -> Vec<Review> {
     let mut by_author: Vec<Review> = Vec::new();
     for n in list {
         let verdict = match n["state"].as_str() {
@@ -646,7 +1411,17 @@ fn latest_reviews(list: &[Value]) -> Vec<Review> {
             Some("COMMENTED") => ReviewVerdict::Commented,
             _ => continue,
         };
-        let r = Review { author: text(&n["author"]["login"]), verdict, submitted_at: text(&n["submittedAt"]) };
+        let database_id = database_id(n);
+        let r = Review {
+            database_id,
+            viewer_can_dismiss: database_id.is_some()
+                && can_dismiss
+                && matches!(verdict, ReviewVerdict::Approved | ReviewVerdict::ChangesRequested),
+            author: text(&n["author"]["login"]),
+            verdict,
+            submitted_at: text(&n["submittedAt"]),
+            body: text(&n["body"]),
+        };
         match by_author.iter_mut().find(|o| o.author == r.author) {
             Some(o) => {
                 let (o_plain, r_plain) = (o.verdict == ReviewVerdict::Commented, r.verdict == ReviewVerdict::Commented);
@@ -665,22 +1440,101 @@ fn latest_reviews(list: &[Value]) -> Vec<Review> {
     by_author
 }
 
-fn parse_comments(pr: &Value) -> Vec<Comment> {
-    let one = |n: &Value, path: Option<String>, line: Option<u32>| Comment {
+fn parse_comments(connection: &Value) -> Vec<Comment> {
+    let mut out: Vec<_> = nodes(connection).iter().filter(|n| !n.is_null()).map(parse_comment).collect();
+    out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    out
+}
+
+fn parse_line(v: &Value) -> Option<u32> {
+    v.as_u64().and_then(|l| u32::try_from(l).ok())
+}
+
+fn database_id(n: &Value) -> Option<u64> {
+    let id = &n["databaseId"];
+    id.as_u64().or_else(|| id.as_str()?.parse().ok())
+}
+
+fn page_cursor<'a>(connection: &'a Value, more: &str, cursor: &str) -> Result<Option<&'a str>> {
+    let info = &connection["pageInfo"];
+    if info[more] == true {
+        return info[cursor].as_str().map(Some).ok_or_else(|| Error::Parse("missing review page cursor".into()));
+    }
+    Ok(None)
+}
+
+fn collect_pending(thread: &Value, connection: &Value, review: &mut PendingReview) {
+    for comment in nodes(connection) {
+        if comment["state"] != "PENDING" || comment["pullRequestReview"]["id"].as_str() != Some(review.id.as_str()) {
+            continue;
+        }
+        let Some(id) = comment["id"].as_str() else { continue };
+        let side = |v: &Value| match v.as_str() {
+            Some("LEFT") => Some(DiffSide::Left),
+            Some("RIGHT") => Some(DiffSide::Right),
+            _ => None,
+        };
+        review.comments.push(PendingComment {
+            id: id.into(),
+            body: text(&comment["body"]),
+            anchor: ReviewLine {
+                path: text(&thread["path"]),
+                line: parse_line(&thread["line"]).or_else(|| parse_line(&thread["originalLine"])).unwrap_or_default(),
+                side: side(&thread["diffSide"]).unwrap_or(DiffSide::Right),
+                start: parse_line(&thread["startLine"])
+                    .or_else(|| parse_line(&thread["originalStartLine"]))
+                    .zip(side(&thread["startDiffSide"])),
+            },
+        });
+    }
+}
+
+fn parse_comment(n: &Value) -> Comment {
+    Comment {
+        id: text(&n["id"]),
+        database_id: database_id(n),
         author: text(&n["author"]["login"]),
         created_at: text(&n["createdAt"]),
         body: text(&n["body"]),
-        path,
-        line,
-    };
-    let mut out: Vec<Comment> = nodes(&pr["comments"]).iter().map(|n| one(n, None, None)).collect();
-    for thread in nodes(&pr["reviewThreads"]) {
-        let path = thread["path"].as_str().map(str::to_string);
-        let line = thread["line"].as_u64().and_then(|l| u32::try_from(l).ok());
-        out.extend(nodes(&thread["comments"]).iter().map(|n| one(n, path.clone(), line)));
+        path: n["path"].as_str().map(str::to_string),
+        line: parse_line(&n["line"]).or_else(|| parse_line(&n["originalLine"])),
+        is_outdated: n["outdated"].as_bool().unwrap_or_default(),
     }
-    out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    out
+}
+
+fn parse_thread(n: &Value) -> Option<Thread> {
+    let id = n["id"].as_str()?.to_string();
+    let path = text(&n["path"]);
+    let line = parse_line(&n["line"]);
+    let original_line = parse_line(&n["originalLine"]);
+    let is_outdated = n["isOutdated"].as_bool().unwrap_or_default();
+    let visible = |c: &&Value| !c.is_null() && c["state"] != "PENDING";
+    let mut submitted = nodes(&n["comments"]).iter().filter(visible).peekable();
+    let diff_hunk = submitted.peek().map(|c| text(&c["diffHunk"])).unwrap_or_default();
+    let mut comments: Vec<_> = submitted.map(parse_comment).collect();
+    if comments.is_empty() && nodes(&n["comments"]).iter().any(|c| c["state"] == "PENDING") {
+        return None;
+    }
+    comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    for c in &mut comments {
+        if c.path.is_none() {
+            c.path = Some(path.clone());
+        }
+        c.line = c.line.or(line).or(original_line);
+        c.is_outdated |= is_outdated;
+    }
+    Some(Thread {
+        id,
+        path,
+        side: if n["diffSide"] == "LEFT" { DiffSide::Left } else { DiffSide::Right },
+        line,
+        original_line,
+        is_resolved: n["isResolved"].as_bool().unwrap_or_default(),
+        is_outdated,
+        diff_hunk,
+        comments,
+        omitted_comments: omitted_nodes(&n["comments"]),
+    })
 }
 
 #[cfg(test)]

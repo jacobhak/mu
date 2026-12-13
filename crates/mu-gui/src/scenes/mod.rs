@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod palette;
 pub mod pr_kit;
 pub mod pr_panel;
+pub mod pr_review;
 pub mod session;
 pub mod settings;
 pub mod setup;
@@ -53,6 +54,7 @@ pub fn all() -> Vec<Scene> {
     all.extend(transcript::scenes());
     all.extend(dock::scenes());
     all.extend(pr_panel::scenes());
+    all.extend(pr_review::scenes());
     all.extend(composer::scenes());
     all.extend(session::scenes());
     all.extend(shell::scenes());

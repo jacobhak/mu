@@ -94,6 +94,75 @@ view.close: q
 memory.save: macos:Super+s, Ctrl+S
 rename.keep: Enter
 rename.cancel: Esc
+pr.merge: m
+pr.merge_options: .
+pr.method_squash: 1
+pr.method_merge: 2
+pr.method_rebase: 3
+pr.commit_title: t
+pr.commit_message: T
+pr.auto_merge: A
+pr.delete_after: D
+pr.delete_branch: d
+pr.update_branch: u
+pr.reopen: O
+pr.draft: v
+pr.edit: e
+pr.merge_stack: M
+pr.close: x
+pr.ready: Alt+r
+pr.rerun: Alt+Shift+R
+pr.send: a
+pr.open: o
+pr.refresh: g
+pr.copy_url: y
+pr.rebase_stack: B
+pr.activate: Enter
+pr.back: Backspace
+pull_requests.up: Up, k
+pull_requests.down: Down, j
+pull_requests.next: Tab, Shift+Tab
+pull_requests.review_requested: 1
+pull_requests.my_prs: 2
+pull_requests.open: Enter
+pull_requests.browser: o
+pull_requests.refresh: g
+pr.toggle_passing: Space
+pr.files: f
+pr.conversation: C
+pr.reply: r
+pr.resolve: R
+pr.send_review: F
+pr.dismiss_review: X
+pr_write.post: macos:Super+Enter, Ctrl+Enter
+pr_write.cancel: Esc
+pr_diff.up: Up, k
+pr_diff.down: Down, j
+pr_diff.focus: Tab, Shift+Tab
+pr_diff.select: Enter
+pr_diff.viewed: v
+pr_diff.scope: s
+pr_diff.prev_commit: [
+pr_diff.next_commit: ]
+pr_diff.next_thread: n
+pr_diff.prev_thread: p
+pr_diff.fold: Space
+pr_diff.open: o
+pr_diff.close: q, Esc
+pr_diff.comment: c
+pr_diff.range: V
+pr_diff.range_up: Shift+Up
+pr_diff.range_down: Shift+Down
+pr_diff.reply: r
+pr_diff.resolve: R
+pr_diff.review: S
+pr_diff.discard: D
+pr_diff.delete_comment: d
+pr_diff_write.approve: Ctrl+1
+pr_diff_write.request_changes: Ctrl+2
+pr_diff_write.review_comment: Ctrl+3
+pr_diff_write.post: macos:Super+Enter, Ctrl+Enter
+pr_diff_write.cancel: Esc
 palette.cancel: Esc, Ctrl+G
 palette.run: Enter
 palette.next: Down, Ctrl+N
@@ -226,11 +295,14 @@ window.zoom_in: Super+=, Super++, Ctrl+Shift+=, Ctrl+Shift++
 window.zoom_out: Super+-, Ctrl+Shift+-, Ctrl+Shift+_
 window.zoom_reset: Ctrl+X =
 window.toggle_left_bar: Super+b, Ctrl+Shift+B, Ctrl+X [
-window.toggle_right_bar: Ctrl+X ]
+window.toggle_right_bar: Alt+Super+b, Ctrl+Alt+Shift+B, Ctrl+X ]
 window.focus_left_bar: Super+0, Ctrl+Shift+0, Ctrl+X s
+window.focus_right_bar: Alt+Super+0, Ctrl+Alt+Shift+0, Ctrl+X Ctrl+S
 window.cycle_agent_scope: Ctrl+X f
 window.cycle_agent_group: Ctrl+X g
 window.open_view: Ctrl+X v
+window.show_pr: Ctrl+X Ctrl+P
+window.show_pull_requests: Ctrl+X Ctrl+R
 window.pin_view: Ctrl+X p
 window.save_layout: Ctrl+X r w
 window.switch_layout: Ctrl+X r j

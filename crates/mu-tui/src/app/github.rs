@@ -1,4 +1,5 @@
 //! The terminal's side of GitHub: the PR service, the session it watches and the redraw when it learns something.
+use mu_base::config::MuNotify;
 use mu_base::events::StatusSnapshot;
 use mu_front::github::{Availability, PrService, RefScope, Repo, SessionPrInput, SessionPrs};
 use std::path::Path;
@@ -58,11 +59,60 @@ impl Github {
         );
     }
 
+    pub(super) fn take_bell(&self, switches: &MuNotify, catching_up: bool) -> bool {
+        let pending = self.service.take_notices();
+        self.service.available() == Availability::Ready
+            && pending
+                .into_iter()
+                .flat_map(|(_, notices)| notices)
+                .any(|notice| mu_front::bell::gate(notice.kind, switches, catching_up).is_some())
+    }
+
     /// The session's pull requests, once read and while PR features are on.
     pub(super) fn prs(&self) -> Option<SessionPrs> {
         if self.service.available() != Availability::Ready {
             return None;
         }
         self.service.snapshot(KEY)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mu_front::github::{ChecksRollup, Mergeable, PrState, PrSummary, ReviewDecision};
+
+    #[test]
+    fn pr_changes_ring_once_with_the_switch_on_and_are_not_replayed() {
+        let github = Github::with(PrService::fixed(), false);
+        let mut pr = PrSummary {
+            repo: Repo::github("acme", "mu"),
+            number: 1,
+            title: "A PR".into(),
+            url: String::new(),
+            state: PrState::Open,
+            head_ref: "work".into(),
+            base_ref: "main".into(),
+            head_sha: String::new(),
+            checks: ChecksRollup::Passing,
+            review: ReviewDecision::None,
+            mergeable: Mergeable::Clean,
+            updated_at: String::new(),
+        };
+        let poll = |pr: &PrSummary| github.service.set_prs(KEY, SessionPrInput::default(), vec![pr.clone()]);
+        let switches = MuNotify::default();
+        poll(&pr);
+        assert!(!github.take_bell(&switches, false));
+        pr.checks = ChecksRollup::Failing;
+        poll(&pr);
+        assert!(github.take_bell(&switches, false));
+        assert!(!github.take_bell(&switches, false));
+        pr.review = ReviewDecision::Approved;
+        poll(&pr);
+        assert!(!github.take_bell(&switches, true));
+        assert!(!github.take_bell(&switches, false));
+        pr.state = PrState::Merged;
+        poll(&pr);
+        assert!(!github.take_bell(&switches, false));
     }
 }

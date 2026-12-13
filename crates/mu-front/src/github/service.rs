@@ -1,7 +1,7 @@
 //! The PR service: one worker thread per front-end process that reads pull requests and references from GitHub, and a
 //! handle the UI reads without blocking. The worker's pass (`pump`) takes the time as an argument, so tests drive it.
 use super::linker::{RefInfo, RefKey, RefKind, RefSource, RefState};
-use super::state::{Availability, Core, SessionPrInput, SessionPrs, commit_info};
+use super::state::{Availability, Core, PrNotice, SessionPrInput, SessionPrs, commit_info};
 use crate::limits;
 use mu_github::{Client, Error, PrSummary, Repo, Resolved, Token};
 use std::collections::HashMap;
@@ -311,6 +311,10 @@ impl PrService {
         Some(rx)
     }
 
+    pub fn search_open_prs(&self) -> Option<tokio::sync::oneshot::Receiver<mu_github::Result<[Vec<PrSummary>; 2]>>> {
+        self.run(|client| async move { client.search_open_prs(limits::PR_SEARCH_LIMIT).await })
+    }
+
     /// Asks for the session `key`'s PRs again at the next pass, as after an action changed them.
     pub fn refresh(&self, key: &str) {
         self.core.refresh(key, Instant::now());
@@ -345,6 +349,11 @@ impl PrService {
     /// `None` until the session's PRs have been read (or when it is not watched); then possibly empty.
     pub fn snapshot(&self, key: &str) -> Option<SessionPrs> {
         self.core.snapshot(key)
+    }
+
+    /// Drains pending transitions grouped by session key.
+    pub fn take_notices(&self) -> Vec<(String, std::collections::VecDeque<PrNotice>)> {
+        self.core.take_notices()
     }
 
     /// Counts up whenever a snapshot or a reference changed: wait on it to know when to redraw.

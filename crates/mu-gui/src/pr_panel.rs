@@ -11,45 +11,108 @@ pub(crate) mod tests_github;
 #[cfg(any(test, feature = "shots"))]
 pub(crate) mod tests_kit;
 
+mod actions;
+mod edit;
+#[cfg(feature = "shots")]
+pub(crate) use edit::edit_scene;
+
+pub(crate) use actions::{ReviewTarget, dismissible, unresolved};
+
+use crate::keys::Move;
 use crate::pane::Pane;
 use crate::pr_act;
 use crate::theme::Theme;
 use crate::theme::metrics;
 use crate::ux::{self, Alert, Confirmed, Note, Outcome, Refusal, copy, note_line};
-use crate::views::pr_panel::{Act, Model, Press, StackRow, Status, body, head};
+use crate::views::pr_panel::{
+    Act, Item, List, Model, Press, Reveal, StackRow, Status, body, head, header_actions, is_passing,
+};
 use crate::views::{ViewCtx, dim, separator};
 use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, EventEmitter, ScrollHandle, StyleRefinement, Task, Window, div};
+use gpui::{
+    AnyElement, AnyWindowHandle, ClipboardItem, Context, EventEmitter, ScrollHandle, StyleRefinement, Task, Window, div,
+};
 use mu_front::github::{PrService, PrState, PrSummary, Repo, SessionPrs};
 use mu_github::{CheckItem, Comment, Error, MergeMethod, PrDetail, ReviewDecision, StackStep};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::SystemTime;
 use tokio::sync::oneshot::{Receiver, error::RecvError};
 
 /// Where the panel reads its PR: the service and the key the session's PRs are watched under.
 #[derive(Clone)]
 pub struct Source {
     pub service: Arc<PrService>,
-    pub key: String,
+    pub key: Option<String>,
 }
 
 /// What the panel asks of the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrEvent {
+    MergeOptionsChanged,
+    PinChanged(bool),
     /// `prompt` goes to the agent of the session the panel follows.
     Send(String),
+    Files {
+        repo: Repo,
+        detail: std::sync::Arc<PrDetail>,
+    },
     /// `prompt` goes to the agent that owns the stack's lowest open PR (`number` on `head`).
-    Rebase { prompt: String, repo: Repo, number: u64, head: String },
+    Rebase {
+        prompt: String,
+        repo: Repo,
+        number: u64,
+        head: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    Merge,
+    MergeOptions,
+    Method(MergeMethod),
+    CommitTitle,
+    CommitMessage,
+    AutoMerge,
+    DeleteAfter,
+    DeleteBranch,
+    UpdateBranch,
+    Reopen,
+    Draft,
+    Edit,
+    MergeStack,
+    Close,
+    Ready,
+    Rerun,
+    Send,
+    Open,
+    Refresh,
+    CopyUrl,
+    RebaseStack,
+    Activate,
+    TogglePassing,
+    Files,
+    Conversation,
+    Reply,
+    Resolve,
+    SendReview,
+    DismissReview,
+    WriteReviewText,
+    CancelReviewText,
+    Back,
 }
 
 /// What a merge will do, as the alert says it and the call is made.
-struct MergePlan {
-    repo: Repo,
-    number: u64,
-    method: MergeMethod,
-    sha: String,
-    title: Option<String>,
+pub(crate) struct MergePlan {
+    pub(crate) repo: Repo,
+    pub(crate) number: u64,
+    pub(crate) method: MergeMethod,
+    pub(crate) sha: String,
+    pub(crate) title: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) delete: Option<String>,
 }
 
 struct StackPlan {
@@ -70,25 +133,39 @@ pub struct PrPanel {
     stack: Vec<StackRow>,
     /// The stack's PRs as the snapshot has them, aligned with `stack`.
     stack_prs: Vec<PrSummary>,
+    pin: Option<(Repo, u64)>,
     detail: Option<PrDetail>,
     failed: Option<String>,
     loading: bool,
     /// Counts the reads, so that an answer to an older one is dropped.
     generation: u64,
+    /// Changes only when the panel starts following a different pull request or source.
+    followed: u64,
     passing_open: bool,
+    description_open: bool,
+    open_threads: HashSet<String>,
+    selected: Option<Item>,
+    reveal: bool,
+    pending: Option<(Command, AnyWindowHandle)>,
     busy: Option<&'static str>,
     note: Option<Note>,
     pane: gpui::Entity<Pane<PrPanel>>,
+    actions: actions::State,
     _load: Option<Task<()>>,
     _act: Option<Task<()>>,
 }
 
 impl EventEmitter<PrEvent> for PrPanel {}
 
-/// The parts of a PR the panel's reading shows: another read is made when one differs.
-fn same_view(a: &PrSummary, b: &PrSummary) -> bool {
-    (&a.title, &a.state, &a.head_sha, &a.base_ref, a.checks, a.review, a.mergeable)
-        == (&b.title, &b.state, &b.head_sha, &b.base_ref, b.checks, b.review, b.mergeable)
+/// Whether the snapshot `snap` says more than the panel's read `shown`. A read newer than the snapshot is not stale:
+/// reading again would only find it again until the next poll.
+fn stale_read(shown: &PrSummary, snap: &PrSummary) -> bool {
+    // ISO-8601 UTC timestamps order as strings.
+    match snap.updated_at.cmp(&shown.updated_at) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => shown != snap,
+    }
 }
 
 fn rows_of(s: &SessionPrs) -> (Vec<StackRow>, Vec<PrSummary>) {
@@ -124,7 +201,6 @@ pub(crate) fn method_word(m: MergeMethod) -> &'static str {
     }
 }
 
-/// The commit title a merge by `method` gives the PR; a rebase keeps the commits as they are.
 pub(crate) fn merge_title(s: &PrSummary, method: MergeMethod) -> Option<String> {
     match method {
         MergeMethod::Squash => Some(format!("{} (#{})", s.title, s.number)),
@@ -158,6 +234,12 @@ pub(crate) fn check_prompt(pr: &PrSummary, c: &CheckItem) -> String {
     if let Some(url) = &c.url {
         out.push_str(&format!("\nLog: {url}"));
     }
+    if !c.annotations.is_empty() {
+        out.push_str("\nAnnotations:");
+        for annotation in &c.annotations {
+            out.push_str(&format!("\n- {}", annotation.label()));
+        }
+    }
     out.push_str("\nPlease look into the failure and fix it.");
     out
 }
@@ -168,8 +250,9 @@ pub(crate) fn comment_prompt(pr: &PrSummary, c: &Comment) -> String {
         (Some(p), None) => format!(" on {p}"),
         _ => String::new(),
     };
+    let outdated = if c.is_outdated { " (outdated)" } else { "" };
     format!(
-        "{} commented{at} on pull request #{} ({}):\n\n{}\n\nPull request: {}\nPlease address this comment.",
+        "{} commented{at}{outdated} on pull request #{} ({}):\n\n{}\n\nPull request: {}\nPlease address this comment.",
         c.author, pr.number, pr.title, c.body, pr.url
     )
 }
@@ -206,6 +289,10 @@ fn unanswered(_: RecvError) -> Note {
 
 impl PrPanel {
     pub fn new(t: Theme, scroll: ScrollHandle, cx: &mut Context<Self>) -> Self {
+        if cx.try_global::<actions::Methods>().is_none() {
+            cx.set_global(actions::Methods::default());
+        }
+        cx.observe_global::<actions::Methods>(|_, cx| cx.notify()).detach();
         Self {
             t,
             scroll,
@@ -215,14 +302,22 @@ impl PrPanel {
             cur: None,
             stack: Vec::new(),
             stack_prs: Vec::new(),
+            pin: None,
             detail: None,
             failed: None,
             loading: false,
             generation: 0,
+            followed: 0,
             passing_open: false,
+            description_open: false,
+            open_threads: HashSet::new(),
+            selected: None,
+            reveal: false,
+            pending: None,
             busy: None,
             note: None,
             pane: Pane::new("pr-panel", &cx.entity(), Self::draw_body, cx),
+            actions: actions::State::default(),
             _load: None,
             _act: None,
         }
@@ -256,17 +351,48 @@ impl PrPanel {
             self.failed = None;
             self.note = None;
             self.loading = false;
+            self.reset_cursor();
             self.generation += 1;
         }
         self.follow(cx);
     }
 
-    /// The session's PRs changed: the panel shows the PR the snapshot features, and reads it again when what it
-    /// shows of it is stale.
+    pub(crate) fn pin(&mut self, pin: Option<(Repo, u64)>, cx: &mut Context<Self>) {
+        if self.pin == pin {
+            return;
+        }
+        self.pin = pin;
+        cx.emit(PrEvent::PinChanged(self.pin.is_some()));
+        self.cur = None;
+        self.detail = None;
+        self.failed = None;
+        self.note = None;
+        self.loading = false;
+        self.generation += 1;
+        self.reset_cursor();
+        self.follow(cx);
+        cx.emit(PrEvent::MergeOptionsChanged);
+        cx.notify();
+    }
+
     pub fn follow(&mut self, cx: &mut Context<Self>) {
-        let snap = self.source.as_ref().and_then(|s| s.service.snapshot(&s.key));
-        let cur = snap.as_ref().and_then(|s| s.current()).cloned();
-        let (rows, prs) = snap.as_ref().map_or_else(|| (Vec::new(), Vec::new()), rows_of);
+        let snap = self.source.as_ref().and_then(|s| s.service.snapshot(s.key.as_deref()?));
+        let (mut rows, mut prs) = snap.as_ref().map_or_else(|| (Vec::new(), Vec::new()), rows_of);
+        let cur = if let Some((repo, number)) = &self.pin {
+            let matches = |p: &PrSummary| p.number == *number && p.repo.same_as(repo);
+            let found = prs.iter().find(|p| matches(p)).cloned();
+            if found.is_none() {
+                rows.clear();
+                prs.clear();
+            } else {
+                for row in &mut rows {
+                    row.current = row.number == *number;
+                }
+            }
+            found.or_else(|| self.detail.as_ref().map(|d| d.summary.clone()).filter(matches))
+        } else {
+            snap.as_ref().and_then(|s| s.current()).cloned()
+        };
         let same_pr = match (&self.cur, &cur) {
             (Some(a), Some(b)) => a.number == b.number && a.repo.same_as(&b.repo),
             (None, None) => true,
@@ -281,12 +407,15 @@ impl PrPanel {
             self.failed = None;
             self.note = None;
             self.loading = false;
+            self.reset_cursor();
             self.generation += 1;
+        } else if shown {
+            self.keep_selection();
         }
         let stale = match (&self.cur, &self.detail) {
             (Some(_), None) => self.failed.is_none() || !same_pr,
-            (Some(c), Some(d)) => !same_view(&d.summary, c),
-            (None, _) => false,
+            (Some(c), Some(d)) => stale_read(&d.summary, c),
+            (None, _) => self.pin.is_some() && self.failed.is_none(),
         };
         if stale && !self.loading {
             self.load(cx);
@@ -296,10 +425,14 @@ impl PrPanel {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        let (Some(src), Some(cur)) = (&self.source, &self.cur) else { return };
+        let Some(src) = &self.source else { return };
+        let Some((repo, number)) = self.pin.clone().or_else(|| self.cur.as_ref().map(|p| (p.repo.clone(), p.number)))
+        else {
+            return;
+        };
         self.generation += 1;
         let generation = self.generation;
-        match pr_act::detail(&src.service, cur.repo.clone(), cur.number) {
+        match pr_act::detail(&src.service, repo, number) {
             None => {
                 self.failed = Some("GitHub cannot be reached: there is no token".into());
                 cx.notify();
@@ -322,8 +455,14 @@ impl PrPanel {
         self.loading = false;
         match got {
             Ok(Ok(d)) => {
-                self.detail = Some(d);
+                if self.pin.is_some() && self.cur.is_none() {
+                    self.cur = Some(d.summary.clone());
+                }
+                self.set_detail(d);
+                cx.emit(PrEvent::MergeOptionsChanged);
                 self.failed = None;
+                self.keep_selection();
+                self.reveal = self.selected.is_some();
             }
             Ok(Err(e)) => self.failed = Some(copy::sentence(&e.to_string()).into_owned()),
             Err(gone) => self.failed = Some(unanswered(gone).text),
@@ -331,13 +470,25 @@ impl PrPanel {
         if let (Some(why), Some(_)) = (&self.failed, &self.detail) {
             self.note = Some(Note::error(format!("The pull request could not be read again: {why}")));
         }
+        if let Some((cmd, window)) = self.pending.take().filter(|_| self.failed.is_none()) {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                ux::gone::any_window(window, cx, |_, window, cx| {
+                    ux::gone::update(&weak, cx, |p, cx| {
+                        if p.generation == generation {
+                            p.command(cmd, window, cx);
+                        }
+                    });
+                });
+            });
+        }
         cx.notify();
     }
 
     /// An action ended or the PR is known to have changed: the service polls it now and the panel reads it again.
     fn changed(&mut self, cx: &mut Context<Self>) {
-        if let Some(src) = &self.source {
-            src.service.refresh(&src.key);
+        if let Some((src, key)) = self.source.as_ref().and_then(|src| Some((src, src.key.as_deref()?))) {
+            src.service.refresh(key);
         }
         self.load(cx);
     }
@@ -348,23 +499,295 @@ impl PrPanel {
         cx.notify();
     }
 
+    pub(crate) fn review_updated(&mut self, detail: &PrDetail, cx: &mut Context<Self>) {
+        if self.busy.is_none() && self.detail.as_ref().is_some_and(|d| d.id == detail.id && d != detail) {
+            self.set_detail(detail.clone());
+            self.changed(cx);
+        }
+    }
+
+    fn set_detail(&mut self, d: PrDetail) {
+        self.open_threads.retain(|id| d.threads.iter().any(|thread| &thread.id == id));
+        for thread in &d.threads {
+            let known = self.detail.as_ref().is_some_and(|old| old.threads.iter().any(|t| t.id == thread.id));
+            if !known && !thread.is_resolved {
+                self.open_threads.insert(thread.id.clone());
+            }
+        }
+        self.actions.sync(self.detail.as_ref(), &d);
+        self.detail = Some(d);
+    }
+
+    fn reset_cursor(&mut self) {
+        self.followed += 1;
+        self.selected = None;
+        self.reveal = false;
+        self.passing_open = false;
+        self.description_open = false;
+        self.open_threads.clear();
+        self.actions.reset();
+        self.pending = None;
+        self.scroll.set_offset(gpui::Point::default());
+    }
+
+    fn items(&self) -> Vec<Item> {
+        let Some(d) = &self.detail else { return Vec::new() };
+        let mut items: Vec<_> = header_actions(d).map(|(command, ..)| Item::Action(command)).collect();
+        items.push(Item::Action(Command::Files));
+        items.extend(d.closing_issues.iter().map(|issue| Item::Issue(issue.url.clone())));
+        if !d.body.trim().is_empty() {
+            items.push(Item::Description);
+        }
+        let (passing, other): (Vec<_>, Vec<_>) = d.checks.iter().partition(|c| is_passing(c.conclusion));
+        for c in other {
+            items.push(Item::check(c));
+            if c.conclusion.is_failure() {
+                items.extend((0..c.annotations.len()).map(|i| Item::annotation(c, i)));
+            }
+        }
+        if !passing.is_empty() {
+            items.push(Item::Passing);
+            if self.passing_open {
+                items.extend(passing.into_iter().map(Item::check));
+            }
+        }
+        let more = |list: List| (list.omitted(d) > 0).then_some(Item::More(list));
+        items.extend(more(List::Checks));
+        items.extend(d.reviews.iter().filter_map(dismissible).map(Item::Review));
+        items.extend(more(List::Reviews));
+        items.extend(d.comments.iter().map(Item::comment));
+        items.extend(more(List::Comments));
+        items.push(Item::Action(Command::Conversation));
+        for thread in &d.threads {
+            items.push(Item::Thread(thread.id.clone()));
+            if thread.omitted_comments > 0 && self.open_threads.contains(&thread.id) {
+                items.push(Item::MoreReplies(thread.id.clone()));
+            }
+        }
+        items.extend(more(List::Threads));
+        if d.threads.iter().any(unresolved) {
+            items.push(Item::Action(Command::SendReview));
+        }
+        items.extend(d.commits.iter().map(|c| Item::Commit(c.sha.clone())));
+        items.extend(more(List::Commits));
+        if self.stack.len() > 1 {
+            items.extend(self.stack.iter().map(|r| Item::Stack(r.number)));
+            items.extend([Item::Action(Command::MergeStack), Item::Action(Command::RebaseStack)]);
+        }
+        items
+    }
+
+    fn keep_selection(&mut self) {
+        if self.selected.as_ref().is_some_and(|item| !self.items().contains(item)) {
+            self.selected = None;
+        }
+    }
+
+    pub(crate) fn move_cursor(&mut self, motion: Move, cx: &mut Context<Self>) -> bool {
+        let down = match motion {
+            Move::Down => true,
+            Move::Up => false,
+            _ => return false,
+        };
+        let items = self.items();
+        let Some(last) = items.len().checked_sub(1) else { return false };
+        let index = self.selected.as_ref().and_then(|item| items.iter().position(|i| i == item));
+        let next = match (index, down) {
+            (None, true) => 0,
+            (None, false) => last,
+            (Some(i), true) => (i + 1).min(last),
+            (Some(i), false) => i.saturating_sub(1),
+        };
+        self.selected = items.into_iter().nth(next);
+        self.reveal = true;
+        cx.notify();
+        true
+    }
+
+    fn selected_check(&self) -> Option<(usize, &CheckItem)> {
+        let selected @ Item::Check(..) = self.selected.as_ref()? else { return None };
+        self.detail.as_ref()?.checks.iter().enumerate().find(|(_, c)| Item::check(c) == *selected)
+    }
+
+    pub(crate) fn menu_methods(&self, cx: &gpui::App) -> Option<crate::menus::Methods> {
+        let d = self.detail.as_ref()?;
+        let methods = [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase];
+        Some(crate::menus::Methods {
+            selected: actions::State::method(d, cx),
+            allowed: methods.map(|m| d.allowed_merge_methods.contains(&m)),
+        })
+    }
+
+    pub(crate) fn pr_text_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.actions.editor.is_some()
+            || self.actions.merge_focused(window, cx)
+            || self.actions.review_focused(window, cx)
+    }
+
+    pub(crate) fn merge_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.actions.review_focused(window, cx) {
+            self.press(Act::Review(Command::CancelReviewText), window, cx);
+            true
+        } else if self.actions.merge_focused(window, cx) {
+            self.done_typing_merge(window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn on_command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.command(cmd, window, cx);
+    }
+
+    pub(crate) fn command(&mut self, mut cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if cmd == Command::Back {
+            self.press(Act::Back, window, cx);
+            return;
+        }
+        if cmd == Command::Activate {
+            if let Some(Item::Stack(number)) = self.selected {
+                self.press(Act::Pin(number), window, cx);
+                return;
+            }
+            cmd = match &self.selected {
+                Some(Item::Action(cmd)) => *cmd,
+                Some(Item::Check(..) | Item::Issue(_) | Item::More(_) | Item::MoreReplies(_)) => Command::Open,
+                Some(Item::Annotation(..)) => Command::Open,
+                Some(Item::Comment(..)) => Command::Send,
+                Some(Item::Review(_)) => Command::DismissReview,
+                Some(Item::Passing | Item::Description | Item::Thread(_)) => Command::TogglePassing,
+                _ => return,
+            };
+        }
+        if self.detail.is_none() && self.loading && !matches!(cmd, Command::Refresh | Command::CopyUrl | Command::Open)
+        {
+            self.pending = Some((cmd, window.window_handle()));
+            return;
+        }
+        let act = match cmd {
+            Command::Merge => Some(Act::Merge),
+            Command::MergeStack => Some(Act::MergeStack),
+            Command::Close => Some(Act::Close),
+            Command::Ready => Some(Act::Ready),
+            Command::Rerun => Some(Act::Rerun),
+            Command::Refresh => Some(Act::Refresh),
+            Command::CopyUrl => Some(Act::CopyUrl),
+            Command::RebaseStack => Some(Act::RebaseStack),
+            Command::Files => Some(Act::Files),
+            cmd @ (Command::Conversation
+            | Command::Reply
+            | Command::Resolve
+            | Command::SendReview
+            | Command::DismissReview
+            | Command::WriteReviewText
+            | Command::CancelReviewText) => Some(Act::Review(cmd)),
+            cmd @ (Command::MergeOptions
+            | Command::Method(_)
+            | Command::CommitTitle
+            | Command::CommitMessage
+            | Command::AutoMerge
+            | Command::DeleteAfter
+            | Command::DeleteBranch
+            | Command::UpdateBranch
+            | Command::Reopen
+            | Command::Draft
+            | Command::Edit) => Some(Act::Extra(cmd)),
+            Command::TogglePassing => match &self.selected {
+                Some(Item::Passing) => Some(Act::TogglePassing),
+                Some(Item::Description) => Some(Act::ToggleDescription),
+                Some(Item::Thread(id)) => Some(Act::ToggleThread(id.clone())),
+                _ => return,
+            },
+            Command::Activate | Command::Back => None,
+            Command::Open => self.selected_url().map(Act::Open),
+            Command::Send => self
+                .selected_check()
+                .filter(|(_, c)| c.conclusion.is_failure())
+                .map(|(i, _)| Act::SendCheck(i))
+                .or_else(|| {
+                    let d = self.detail.as_ref()?;
+                    match self.selected.as_ref()? {
+                        Item::Thread(id) => Some(Act::SendThread(id.clone())),
+                        item @ Item::Comment(..) => {
+                            d.comments.iter().position(|c| Item::comment(c) == *item).map(Act::SendComment)
+                        }
+                        _ => None,
+                    }
+                }),
+        };
+        if let Some(act) = act {
+            self.press(act, window, cx);
+        } else {
+            let why = if cmd == Command::Send {
+                "Select a failing check, comment, or review thread first"
+            } else {
+                "There is no link to open"
+            };
+            self.refused(Err(Refusal::new(why)), cx);
+        }
+    }
+
+    fn selected_url(&self) -> Option<String> {
+        match &self.selected {
+            Some(Item::Issue(url)) => Some(url.clone()),
+            Some(Item::Annotation(.., url)) => Some(url.clone()),
+            Some(Item::More(list)) => self.detail.as_ref().map(|d| list.url(d)),
+            Some(Item::MoreReplies(_)) => self.detail.as_ref().map(|d| List::Threads.url(d)),
+            Some(Item::Check(..)) => self.selected_check()?.1.url.clone(),
+            _ => self.cur.as_ref().map(|c| c.url.clone()),
+        }
+    }
+
     // ------------------------------------------------------------ the actions
 
     pub(crate) fn press(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         self.note = None;
         let done = match act {
+            Act::Back => {
+                self.pin(None, cx);
+                return;
+            }
+            Act::Pin(number) => {
+                if let Some(p) = self.stack_prs.iter().find(|p| p.number == number) {
+                    self.pin(Some((p.repo.clone(), number)), cx);
+                }
+                return;
+            }
             Act::Open(url) => self.open(&url, cx),
-            Act::TogglePassing => {
-                self.passing_open = !self.passing_open;
+            Act::TogglePassing => self.toggle_passing(),
+            Act::ToggleDescription => {
+                self.description_open = !self.description_open;
                 Ok(())
             }
+            Act::ToggleThread(id) => {
+                if self.open_threads.remove(&id) {
+                    if self.selected.as_ref() == Some(&Item::MoreReplies(id.clone())) {
+                        self.selected = Some(Item::Thread(id));
+                        self.reveal = true;
+                    }
+                } else {
+                    self.open_threads.insert(id);
+                }
+                Ok(())
+            }
+            Act::Refresh => self.refresh(cx),
+            Act::CopyUrl => self.copy_url(cx),
+            Act::Files => self.open_files(cx),
             _ if self.busy.is_some() => Err(Refusal::new("Wait for the action that is running")),
+            Act::Merge if self.detail.as_ref().is_some_and(|d| d.merge_options.requires_queue) => self.queue(cx),
             Act::Merge => self.ask_merge(window, cx),
+            Act::Extra(cmd) => self.extra(cmd, window, cx),
             Act::Close => self.ask_close(window, cx),
             Act::Ready => self.ready(cx),
             Act::Rerun => self.rerun(cx),
             Act::SendCheck(i) => self.send_check(i, cx),
             Act::SendComment(i) => self.send_comment(i, cx),
+            Act::SendThread(id) => self.send_thread(&id, cx),
+            Act::Review(cmd) => self.review_command(cmd, window, cx),
+            Act::Reply(id) => self.open_review_text(actions::ReviewTarget::Reply(id), window, cx),
+            Act::Resolve(id) => self.resolve_thread(&id, window, cx),
+            Act::Dismiss(id) => self.open_review_text(actions::ReviewTarget::Dismiss(id), window, cx),
             Act::MergeStack => self.ask_merge_stack(window, cx),
             Act::RebaseStack => self.rebase_stack(cx),
         };
@@ -372,6 +795,43 @@ impl PrPanel {
             self.note = Some(why.note());
         }
         cx.notify();
+    }
+
+    fn open_files(&self, cx: &mut Context<Self>) -> Outcome {
+        let d = self.loaded_detail()?;
+        cx.emit(PrEvent::Files { repo: d.summary.repo.clone(), detail: std::sync::Arc::new(d.clone()) });
+        Ok(())
+    }
+
+    fn toggle_passing(&mut self) -> Outcome {
+        if !self.loaded_detail()?.checks.iter().any(|c| is_passing(c.conclusion)) {
+            return Err(Refusal::new("There are no passing checks"));
+        }
+        if self.passing_open && self.selected_check().is_some_and(|(_, c)| is_passing(c.conclusion)) {
+            self.selected = Some(Item::Passing);
+            self.reveal = true;
+        }
+        self.passing_open = !self.passing_open;
+        Ok(())
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) -> Outcome {
+        if self.loading {
+            return Err(Refusal::new("The pull request is already being read"));
+        }
+        let src = self.source.as_ref().ok_or_else(|| Refusal::new("There is no pull request to refresh"))?;
+        if let Some(key) = &src.key {
+            src.service.refresh(key);
+        }
+        self.load(cx);
+        Ok(())
+    }
+
+    fn copy_url(&mut self, cx: &mut Context<Self>) -> Outcome {
+        let cur = self.cur.as_ref().ok_or_else(|| Refusal::new("There is no pull request URL to copy"))?;
+        cx.write_to_clipboard(ClipboardItem::new_string(cur.url.clone()));
+        self.note = Some(Note::info("Copied the pull request URL"));
+        Ok(())
     }
 
     fn open(&mut self, url: &str, cx: &mut Context<Self>) -> Outcome {
@@ -383,7 +843,11 @@ impl PrPanel {
     }
 
     fn loaded_detail(&self) -> Outcome<&PrDetail> {
-        self.detail.as_ref().ok_or_else(|| Refusal::new("The pull request is still being read from GitHub"))
+        self.detail.as_ref().ok_or_else(|| match &self.failed {
+            Some(why) => Refusal::failed(why.clone()),
+            None if self.loading => Refusal::new("The pull request is still being read from GitHub"),
+            None => Refusal::new("There is no pull request"),
+        })
     }
 
     /// Runs `reply` as an action: the buttons wait while it is out, and its end shows `done`'s note or the error.
@@ -457,9 +921,30 @@ impl PrPanel {
         Ok(())
     }
 
+    fn send_thread(&self, id: &str, cx: &mut Context<Self>) -> Outcome {
+        let d = self.loaded_detail()?;
+        let thread = d
+            .threads
+            .iter()
+            .find(|t| t.id == id && !t.comments.is_empty())
+            .ok_or_else(|| Refusal::new("That thread has no comments"))?;
+        let location = match thread.line.or(thread.original_line) {
+            Some(line) => format!("{}:{line}", thread.path),
+            None => thread.path.clone(),
+        };
+        let outdated = if thread.is_outdated { " (outdated)" } else { "" };
+        let comments =
+            thread.comments.iter().map(|c| format!("{}:\n\n{}", c.author, c.body)).collect::<Vec<_>>().join("\n\n");
+        cx.emit(PrEvent::Send(format!(
+            "Review thread on {location}{outdated} on pull request #{} ({}):\n\n{comments}\n\nPull request: {}\nPlease address this thread.",
+            d.summary.number, d.summary.title, d.summary.url,
+        )));
+        Ok(())
+    }
+
     /// What a merge needs to be refused for now: nothing to merge, a draft, or a branch that moved since the panel
     /// read it.
-    fn plan_merge(&self) -> Outcome<(MergePlan, PrSummary)> {
+    fn plan_merge(&self, cx: &gpui::App) -> Outcome<(MergePlan, PrSummary)> {
         let d = self.loaded_detail()?;
         let s = &d.summary;
         match s.state {
@@ -473,19 +958,23 @@ impl PrPanel {
                 "The branch changed since the panel read it: reading it again, then ask again",
             ));
         }
-        let method = d.default_merge_method().ok_or_else(|| Refusal::new("The repository allows no way to merge"))?;
+        let method =
+            actions::State::method(d, cx).ok_or_else(|| Refusal::new("The repository allows no way to merge"))?;
+        let (title, message) = self.actions.message(d, method, cx);
         let plan = MergePlan {
             repo: s.repo.clone(),
             number: s.number,
             method,
             sha: s.head_sha.clone(),
-            title: merge_title(s, method),
+            title,
+            message,
+            delete: self.actions.delete_after(d).then(|| s.head_ref.clone()),
         };
         Ok((plan, s.clone()))
     }
 
     fn ask_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let (plan, s) = match self.plan_merge() {
+        let (plan, s) = match self.plan_merge(cx) {
             Ok(p) => p,
             Err(why) => {
                 if why.reason().starts_with("The branch changed") {
@@ -514,12 +1003,16 @@ impl PrPanel {
     /// Merges after the alert said yes. A head that moved since the panel read it is refused by the call.
     fn merge(&mut self, plan: MergePlan, _: Confirmed, cx: &mut Context<Self>) -> Outcome {
         let Some(src) = &self.source else { return Err(Refusal::new("There is no pull request")) };
-        let MergePlan { repo, number, method, sha, title } = plan;
-        let reply = pr_act::merge(&src.service, repo, number, method, sha, title);
+        let method = plan.method;
+        let number = plan.number;
+        let reply = pr_act::merge(&src.service, plan);
         self.run(
             "merging",
             reply,
-            move |_| Note::info(format!("Merged #{number} with {}", method_word(method).to_lowercase())),
+            move |deletion| match deletion {
+                None => Note::info(format!("Merged #{number} with {}", method_word(method).to_lowercase())),
+                Some(e) => Note::error(format!("Merged #{number}, but could not delete the branch: {e}")),
+            },
             cx,
         )
     }
@@ -586,6 +1079,9 @@ impl PrPanel {
     }
 
     fn ask_merge_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        if self.stack.len() < 2 {
+            return Err(Refusal::new("The pull request is not in a stack"));
+        }
         let plan = self.plan_stack()?;
         let mut detail = format!("{}, bottom first:", method_word(plan.method));
         for p in self.live() {
@@ -641,6 +1137,9 @@ impl PrPanel {
 
     fn rebase_stack(&mut self, cx: &mut Context<Self>) -> Outcome {
         self.loaded_detail()?;
+        if self.stack.len() < 2 {
+            return Err(Refusal::new("The pull request is not in a stack"));
+        }
         let live = self.live();
         let (Some(lowest), Some(root)) = (live.first(), self.stack.first()) else {
             return Err(Refusal::new("The stack has no open pull request"));
@@ -660,18 +1159,38 @@ impl PrPanel {
     // ------------------------------------------------------------ drawing
 
     fn draw_body(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(editor) = &self.actions.editor {
+            return editor.clone().into_any_element();
+        }
         let status = match (&self.cur, &self.failed, &self.detail) {
-            (None, ..) => Status::NoPr,
-            (Some(_), Some(why), None) => Status::Failed(why),
-            (Some(_), _, None) => Status::Loading,
-            (Some(_), _, Some(_)) => Status::Ready,
+            (_, Some(why), None) => Status::Failed(why),
+            (None, ..) if self.pin.is_none() => Status::NoPr,
+            (None, ..) if self.source.is_none() => Status::Failed("GitHub integration is not available"),
+            (_, _, None) => Status::Loading,
+            (_, _, Some(_)) => Status::Ready,
         };
+        let reveal: Reveal = Rc::new({
+            let weak = cx.weak_entity();
+            move |row, window, cx| {
+                let weak = weak.clone();
+                window.defer(cx, move |_, cx| ux::gone::update(&weak, cx, |this, cx| this.reveal_row(row, cx)));
+            }
+        });
         let m = Model {
             status,
             detail: self.detail.as_ref(),
             stack: &self.stack,
+            pinned: self.pin.is_some(),
             passing_open: self.passing_open,
+            description_open: self.description_open,
+            open_threads: &self.open_threads,
+            now: SystemTime::now(),
             busy: self.busy,
+            selected: self.selected.as_ref(),
+            focused: self.focused,
+            reveal: self.reveal.then_some(&reveal),
+            merge: self.detail.as_ref().map(|d| self.actions.view(d, cx)),
+            review: self.actions.review_view(),
         };
         let weak = cx.weak_entity();
         let press: Press = Rc::new(move |act, window, cx| {
@@ -686,18 +1205,44 @@ impl PrPanel {
             .into_any_element()
     }
 
+    fn reveal_row(&mut self, row: gpui::Bounds<gpui::Pixels>, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.reveal) {
+            return;
+        }
+        let view = self.scroll.bounds();
+        let delta = if row.top() < view.top() || row.size.height > view.size.height {
+            view.top() - row.top()
+        } else if row.bottom() > view.bottom() {
+            view.bottom() - row.bottom()
+        } else {
+            return;
+        };
+        let offset = self.scroll.offset();
+        let y = (offset.y + delta).clamp(-self.scroll.max_offset().y, gpui::Pixels::ZERO);
+        if y != offset.y {
+            self.scroll.set_offset(gpui::point(offset.x, y));
+            cx.notify();
+        }
+    }
+
     /// Shows `d` and `stack` as if they had been read, for the tests and the scenes.
     #[cfg(test)]
     pub(crate) fn show(&mut self, d: PrDetail, stack: Vec<StackRow>, cx: &mut Context<Self>) {
         self.generation += 1;
         self.loading = false;
         self.cur = Some(d.summary.clone());
-        self.detail = Some(d);
+        self.set_detail(d);
         self.stack = stack;
+        self.keep_selection();
         cx.notify();
     }
 
-    /// The PR the panel shows, for the tests.
+    /// The PR the panel is pinned to, for the tests.
+    #[cfg(test)]
+    pub(crate) fn pinned(&self) -> Option<&(Repo, u64)> {
+        self.pin.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) fn number(&self) -> Option<u64> {
         self.cur.as_ref().map(|c| c.number)

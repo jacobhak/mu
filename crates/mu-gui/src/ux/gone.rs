@@ -3,7 +3,7 @@
 //! be that one: GPUI's `update` fails only when the entity or window is released, a channel send only when the
 //! receiver is dropped. Any other failure is surfaced, or allowed on its line with its own reason.
 
-use gpui::{AppContext, Context, Render, WeakEntity, Window, WindowHandle};
+use gpui::{AnyView, AnyWindowHandle, App, AppContext, Context, Render, WeakEntity, Window, WindowHandle};
 use tokio::sync::mpsc::error::SendError;
 
 /// `weak.update(cx, f)`; nothing is left to update when the entity is released.
@@ -31,6 +31,11 @@ pub fn window<V: Render + 'static, C: AppContext, R>(
     f: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R,
 ) {
     drop(handle.update(cx, f));
+}
+
+/// Updates a window without knowing the type of its root view.
+pub fn any_window<R>(handle: AnyWindowHandle, cx: &mut App, f: impl FnOnce(AnyView, &mut Window, &mut App) -> R) {
+    drop(cx.update_window(handle, f));
 }
 
 /// A send on an unbounded channel; it fails only when the receiver is dropped, and then no one is left to tell.

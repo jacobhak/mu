@@ -236,6 +236,7 @@ pub struct Tab {
     pub right_on: bool,
     /// The session the views that follow the focus show: the one most recently focused.
     pub last_session: Option<SessionKey>,
+    pub pr_pin: Option<SessionKey>,
 }
 
 impl Tab {
@@ -256,6 +257,7 @@ impl Tab {
             left_on: false,
             right_on: false,
             last_session,
+            pr_pin: None,
         }
     }
 
@@ -378,7 +380,9 @@ impl Tab {
                 .chain(self.left.iter_mut().flat_map(|b| b.views.iter_mut()))
                 .chain(self.right.iter_mut().flat_map(|b| b.views.iter_mut()))
             {
-                v.retarget(last);
+                if !matches!(v, ViewKind::Pr { session } if Some(*session) == self.pr_pin) {
+                    v.retarget(last);
+                }
             }
         }
     }
@@ -587,6 +591,7 @@ impl Tab {
     pub fn toggle_pr(&mut self, session: SessionKey) {
         let is_pr = |v: &ViewKind| matches!(v, ViewKind::Pr { .. });
         if self.right_on && self.right.as_ref().is_some_and(|b| b.views.iter().any(is_pr)) {
+            self.pr_pin = None;
             if let Some(bar) = &mut self.right {
                 bar.views.retain(|v| !is_pr(v));
                 bar.selected = 0;
@@ -600,11 +605,23 @@ impl Tab {
             }
             return;
         }
-        let bar = self.right.get_or_insert_with(|| Bar::one(ViewKind::Pr { session }));
-        if !bar.views.iter().any(is_pr) {
-            bar.views.push(ViewKind::Pr { session });
+        self.show_pr(session);
+    }
+
+    /// Reveals the session's PR in the right bar without moving focus out of the tile.
+    pub fn show_pr(&mut self, session: SessionKey) {
+        if self.pr_pin != Some(session) {
+            self.pr_pin = None;
         }
-        bar.selected = bar.views.iter().position(is_pr).unwrap_or(0);
+        let kind = ViewKind::Pr { session };
+        let bar = self.right.get_or_insert_with(|| Bar::one(kind.clone()));
+        if let Some(i) = bar.views.iter().position(|v| matches!(v, ViewKind::Pr { .. })) {
+            bar.views[i] = kind;
+            bar.selected = i;
+        } else {
+            bar.selected = bar.views.len();
+            bar.views.push(kind);
+        }
         self.right_on = true;
     }
 

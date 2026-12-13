@@ -255,13 +255,13 @@ pub fn open_main_window(
     shell.update(cx, |s, cx| {
         s.set_sources(sources, cx);
         s.enable_updates(cfg.mu.update.check, cx);
-        s.start_prs(cfg.mu.github.enabled, cx);
     });
     if let Some((_, Err(why))) = &workspace {
         warnings.push(format!("The window's last layout was not restored, as the agents cannot be listed: {why}"));
     }
     ux::gone::window(&handle, cx, |_, window, cx| {
         shell.update(cx, |s, cx| {
+            s.start_prs(cfg.mu.github.enabled, window, cx);
             let restored = match &workspace {
                 Some((saved, Ok(live))) => s.restore_workspace(saved, live, window, cx),
                 Some((_, Err(_))) => false,
@@ -464,7 +464,7 @@ fn open_settings(cx: &mut App) {
                 if let Some(shell) = entry.shell() {
                     ux::gone::window(&entry.handle, cx, |_, window, cx| {
                         shell.update(cx, |s, cx| {
-                            s.start_prs(cfg.mu.github.enabled, cx);
+                            s.start_prs(cfg.mu.github.enabled, window, cx);
                             s.apply_config(cfg, window, cx);
                         });
                     });

@@ -14,7 +14,11 @@ impl Shell {
     /// session's slash commands as they load.
     pub(super) fn full_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.focused_session().or(self.tab().last_session);
-        let mut items = palette::actions(&self.km, palette::MAC);
+        let pr_diff_focused = matches!(self.tab().focused_view(), Some(ViewKind::PrDiff { .. }));
+        let mut items = palette::actions_for(&self.km, palette::MAC, pr_diff_focused);
+        if let Some(view) = target.and_then(|key| self.sessions.get(&key)) {
+            items.extend(view.read(cx).reference_actions());
+        }
         items.extend(palette::layouts(&layout_list(&self.layouts)));
         items.extend(palette::views());
         let generation = self.open_palette(Mode::Full, items, target, window, cx);
@@ -199,12 +203,28 @@ impl Shell {
         self.close_palette(window, cx);
         match outcome {
             Outcome::Close => {}
+            Outcome::RunAction { ctx: "pr" | "pr_write", name } => {
+                self.run_pr_action(name, window, cx);
+            }
+            Outcome::RunAction { ctx: "pr_diff" | "pr_diff_write", name } => {
+                self.run_pr_diff_action(name, window, cx);
+            }
             Outcome::RunAction { ctx, name } => {
                 window.dispatch_action(Box::new(Run { ctx, name }), cx);
             }
             Outcome::SendSlash(text) => {
                 if let Some(view) = target.and_then(|k| self.sessions.get(&k)).cloned() {
                     view.update(cx, |v, cx| v.send_slash(&text, window, cx));
+                }
+            }
+            Outcome::OpenReference(info) => {
+                if let Some(session) = target
+                    && matches!(info.kind, mu_front::github::RefKind::Pr(_))
+                    && let Some(pr) = mu_base::prlink::parse_pr_url(&info.url)
+                {
+                    self.open_pinned_pr(session, pr, window, cx);
+                } else if info.url.starts_with("https://") {
+                    cx.open_url(&info.url);
                 }
             }
             Outcome::AttachAgent(id) => self.show_agent(id, window, cx),

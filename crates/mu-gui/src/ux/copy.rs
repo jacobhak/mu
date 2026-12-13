@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Notes that begin in lowercase on purpose: a command, a file or a unit.
 pub const LOWERCASE_OK: &[&str] = &["mu ", "mu-", "mu:", "config.toml", "http"];
@@ -165,6 +165,30 @@ pub fn duration(d: Duration) -> String {
     }
 }
 
+/// A short relative age: `just now`, `8m ago`, `2d ago`.
+pub fn relative_age(iso: &str, now: SystemTime) -> Result<String, jiff::Error> {
+    let then = iso.parse::<jiff::Timestamp>()?;
+    let now = jiff::Timestamp::try_from(now)?;
+    let seconds = (now.as_nanosecond() - then.as_nanosecond()) / 1_000_000_000;
+    Ok(match seconds {
+        ..=59 => "just now".to_string(),
+        60..=3_599 => format!("{}m ago", seconds / 60),
+        3_600..=86_399 => format!("{}h ago", seconds / 3_600),
+        _ => format!("{}d ago", seconds / 86_400),
+    })
+}
+
+/// Elapsed time between two GitHub timestamps, absent when either is missing or they are out of order.
+pub fn elapsed(started: &str, completed: &str) -> Result<Option<Duration>, jiff::Error> {
+    if started.is_empty() || completed.is_empty() {
+        return Ok(None);
+    }
+    let start = started.parse::<jiff::Timestamp>()?;
+    let end = completed.parse::<jiff::Timestamp>()?;
+    let seconds = end.duration_since(start).as_secs();
+    Ok((end >= start).then(|| Duration::from_secs(seconds.unsigned_abs())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +241,29 @@ mod tests {
         assert_eq!(count(0, "line", "lines"), "0 lines");
         assert_eq!(count(1, "line", "lines"), "1 line");
         assert_eq!(count(2, "line", "lines"), "2 lines");
+    }
+
+    #[test]
+    fn relative_ages_use_the_supplied_clock() {
+        let now = SystemTime::from("2026-01-03T00:00:00Z".parse::<jiff::Timestamp>().unwrap());
+        for (then, age) in [
+            ("2026-01-01T00:00:00Z", "2d ago"),
+            ("2026-01-02T22:52:00Z", "1h ago"),
+            ("2026-01-02T23:52:00Z", "8m ago"),
+            ("2026-01-03T00:00:05Z", "just now"),
+        ] {
+            assert_eq!(relative_age(then, now).unwrap(), age);
+        }
+        assert!(relative_age("", now).is_err());
+    }
+
+    #[test]
+    fn elapsed_time_needs_both_timestamps_in_order() {
+        let start = "2026-01-01T23:59:50Z";
+        let end = "2026-01-02T00:00:05Z";
+        assert_eq!(elapsed(start, end).unwrap(), Some(Duration::from_secs(15)));
+        assert_eq!(elapsed(end, start).unwrap(), None);
+        assert_eq!(elapsed(start, "").unwrap(), None);
     }
 
     #[test]

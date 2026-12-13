@@ -63,6 +63,9 @@ fn notify_key(kind: NotifyKind) -> &'static str {
         NotifyKind::TurnFailed => "turn_failed",
         NotifyKind::JobDone => "job_done",
         NotifyKind::Locked => "locked",
+        NotifyKind::PrChecksFailed => "pr_checks_failed",
+        NotifyKind::PrReview => "pr_review",
+        NotifyKind::PrMerged => "pr_merged",
     }
 }
 
@@ -92,6 +95,9 @@ fn all_notify_edits(n: MuNotify, kind: NotifyKind, on: bool) -> Vec<Edit<'static
         ("turn_failed", is(NotifyKind::TurnFailed, n.turn_failed)),
         ("job_done", is(NotifyKind::JobDone, n.job_done)),
         ("locked", is(NotifyKind::Locked, n.locked)),
+        ("pr_checks_failed", is(NotifyKind::PrChecksFailed, n.pr_checks_failed)),
+        ("pr_review", is(NotifyKind::PrReview, n.pr_review)),
+        ("pr_merged", is(NotifyKind::PrMerged, n.pr_merged)),
     ]
     .into_iter()
     .map(|(key, v)| Edit { table: &["notify"], key, value: Some(Setting::Bool(v)) })
@@ -259,10 +265,7 @@ mod tests {
         // `MuConfig` skips [notify] (the loader fills it), so read the table itself.
         let table: toml::Table = toml::from_str(&text).unwrap();
         let notify: MuNotify = table["notify"].clone().try_into().unwrap();
-        assert_eq!(
-            notify,
-            MuNotify { request: true, turn_end: false, turn_failed: false, job_done: true, locked: false }
-        );
+        assert_eq!(notify, MuNotify { turn_end: false, job_done: true, ..MuNotify::default() });
         done(&path);
     }
 

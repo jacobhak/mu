@@ -65,9 +65,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionKey(pub u64);
 
+pub(super) const UNOWNED_PR: SessionKey = SessionKey(u64::MAX);
+
 /// What a tile or a bar shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewKind {
+    PullRequests,
     /// A session: its transcript, requests and composer.
     Session(SessionKey),
     /// The agent list.
@@ -75,30 +78,56 @@ pub enum ViewKind {
     /// Usage across the window's profile.
     Usage,
     /// The jobs of the session the focus has reached.
-    Jobs { session: SessionKey },
+    Jobs {
+        session: SessionKey,
+    },
     /// The session's pull request: its checks, reviews, comments and stack. It follows the last focused session.
-    Pr { session: SessionKey },
+    Pr {
+        session: SessionKey,
+    },
+    PrDiff {
+        session: SessionKey,
+    },
     /// A review of the session's branch. Unpinned, it follows the last focused session.
-    Review { session: SessionKey, pinned: bool },
+    Review {
+        session: SessionKey,
+        pinned: bool,
+    },
     /// The plan of the session. Unpinned, it follows the last focused session.
-    Plan { session: SessionKey, pinned: bool },
+    Plan {
+        session: SessionKey,
+        pinned: bool,
+    },
     /// The files the session touched. Unpinned, it follows the last focused session.
-    Files { session: SessionKey, pinned: bool },
+    Files {
+        session: SessionKey,
+        pinned: bool,
+    },
     /// A subagent job's transcript.
-    SubagentTranscript { session: SessionKey, job: String },
+    SubagentTranscript {
+        session: SessionKey,
+        job: String,
+    },
     /// A tool call's full output.
-    ToolOutput { session: SessionKey, block: BlockId },
+    ToolOutput {
+        session: SessionKey,
+        block: BlockId,
+    },
     /// The memory editor, on `file` (the first memory file the plugin lists when none is named).
-    Memory { session: SessionKey, file: Option<PathBuf> },
+    Memory {
+        session: SessionKey,
+        file: Option<PathBuf>,
+    },
 }
 
 impl ViewKind {
     /// The session the view shows, if it shows one.
     pub fn session(&self) -> Option<SessionKey> {
         match self {
-            ViewKind::Agents | ViewKind::Usage => None,
+            ViewKind::Agents | ViewKind::Usage | ViewKind::PullRequests => None,
             ViewKind::Session(s) => Some(*s),
             ViewKind::Jobs { session }
+            | ViewKind::PrDiff { session }
             | ViewKind::Pr { session }
             | ViewKind::Review { session, .. }
             | ViewKind::Plan { session, .. }
@@ -143,8 +172,10 @@ impl ViewKind {
             ViewKind::Session(_) => "Session",
             ViewKind::Agents => "Agent list",
             ViewKind::Usage => "Usage",
+            ViewKind::PullRequests => "Pull requests",
             ViewKind::Jobs { .. } => "Jobs",
             ViewKind::Pr { .. } => "Pull request",
+            ViewKind::PrDiff { .. } => "PR diff",
             ViewKind::Review { .. } => "Review",
             ViewKind::Plan { .. } => "Plan",
             ViewKind::Files { .. } => "Files",
@@ -253,7 +284,7 @@ pub struct Shell {
     float_saw_request: bool,
     notifier: Notifier,
     /// The clicks on posted notifications, until `listen` takes them.
-    clicks: Option<UnboundedReceiver<SessionKey>>,
+    clicks: Option<UnboundedReceiver<notify::Click>>,
     /// Sessions with an event the window did not show since they were last shown: the `Unread` badge.
     unread: BTreeSet<SessionKey>,
     /// The agent list: the last poll's rows, and the observers of the listed agents no tile shows.
@@ -306,6 +337,7 @@ pub struct Shell {
     /// The divider under the pointer's button, while it is dragged.
     drag: Option<Drag>,
     left_bar_width: f32,
+    right_bar_width: Option<f32>,
     /// The setup panel's text field when the screen has one that is not a secret.
     setup_line: Option<Entity<Line>>,
     _setup_line_sub: Option<Subscription>,
@@ -330,6 +362,7 @@ struct Closed {
 enum Drag {
     Split { path: Vec<bool>, axis: Axis, bounds: Rc<Cell<Bounds<Pixels>>> },
     LeftBar { start_x: Pixels, width: f32 },
+    RightBar { start_x: Pixels, width: f32 },
 }
 
 impl Focusable for Shell {
@@ -400,6 +433,7 @@ impl Shell {
             layouts,
             drag: None,
             left_bar_width: metrics::LEFT_BAR_W,
+            right_bar_width: None,
             setup_line: None,
             _setup_line_sub: None,
             rename_before: None,
@@ -533,6 +567,7 @@ impl Shell {
             layouts: Layouts::empty(),
             drag: None,
             left_bar_width: metrics::LEFT_BAR_W,
+            right_bar_width: None,
             setup_line: None,
             _setup_line_sub: None,
             rename_before: None,
@@ -1028,7 +1063,17 @@ impl Shell {
             let agent = v.read(cx).agent();
             (agent.thinking_default(), agent.default_fold.expanded())
         });
-        menus::Marks { left_bar: tab.left_on, right_bar: tab.right_on, thinking, expanded }
+        let methods = self.shown_session().or(tab.last_session).and_then(|session| {
+            self.views
+                .iter()
+                .find(|h| h.kind == ViewKind::Pr { session })?
+                .view
+                .read(cx)
+                .pr_panel()?
+                .read(cx)
+                .menu_methods(cx)
+        });
+        menus::Marks { left_bar: tab.left_on, right_bar: tab.right_on, thinking, expanded, methods }
     }
 
     /// The menu bar's check marks follow the window the user is in: another window's changes leave it alone.
@@ -1376,6 +1421,7 @@ impl Shell {
                 self.open_view(name, Some(key), cx);
                 self.after_change(window, cx);
             }
+            SessionEvent::OpenPrRef(pr) => self.open_pinned_pr(key, pr.clone(), window, cx),
             SessionEvent::TogglePr => {
                 self.tab_mut().toggle_pr(key);
                 self.after_change(window, cx);
@@ -1449,13 +1495,23 @@ impl Shell {
     pub fn listen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut clicks) = self.clicks.take() else { return };
         cx.spawn_in(window, async move |this, cx| {
-            while let Some(key) = clicks.recv().await {
-                if this.update_in(cx, |s, window, cx| s.focus_session(key, window, cx)).is_err() {
+            while let Some(click) = clicks.recv().await {
+                if this.update_in(cx, |s, window, cx| s.notification_clicked(click, window, cx)).is_err() {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    fn notification_clicked(&mut self, click: notify::Click, window: &mut Window, cx: &mut Context<Self>) {
+        match click {
+            notify::Click::Session(key) => self.focus_session(key, window, cx),
+            notify::Click::Pr { row, pr, profile_generation } if profile_generation == self.profile_generation => {
+                self.open_notified_pr(&row, pr, window, cx);
+            }
+            notify::Click::Pr { .. } => {}
+        }
     }
 
     /// Focuses a session that a notification is about. Its tile and tab come forward when a tile shows it. Otherwise
@@ -1743,10 +1799,10 @@ impl Shell {
             "swap_right" => self.swap_tile(Dir::Right),
             "swap_up" => self.swap_tile(Dir::Up),
             "swap_down" => self.swap_tile(Dir::Down),
-            "taller" => self.resize_tile(Axis::Col, STEP),
-            "shorter" => self.resize_tile(Axis::Col, -STEP),
-            "wider" => self.resize_tile(Axis::Row, STEP),
-            "narrower" => self.resize_tile(Axis::Row, -STEP),
+            "taller" => self.resize_focused(Axis::Col, STEP, window),
+            "shorter" => self.resize_focused(Axis::Col, -STEP, window),
+            "wider" => self.resize_focused(Axis::Row, STEP, window),
+            "narrower" => self.resize_focused(Axis::Row, -STEP, window),
             "zoom" => {
                 let tab = self.tab_mut();
                 if tab.zoom.is_none() && tab.focused_tile().is_none() {
@@ -1772,6 +1828,7 @@ impl Shell {
                 Ok(())
             }
             "focus_left_bar" => self.focus_left_bar(),
+            "focus_right_bar" => self.focus_right_bar(),
             "cycle_agent_scope" => {
                 self.cycle_agent_scope(cx);
                 Ok(())
@@ -1782,6 +1839,11 @@ impl Shell {
             }
             "open_view" => {
                 self.open_view_picker(window, cx);
+                Ok(())
+            }
+            n if n == keymap::WINDOW_SHOW_PR.name => self.show_pr().map(|_| ()),
+            n if n == keymap::WINDOW_SHOW_PULL_REQUESTS.name => {
+                self.open_view("pull_requests", None, cx);
                 Ok(())
             }
             "pin_view" => self.pin_view(),
@@ -1889,11 +1951,23 @@ impl Shell {
         Ok(())
     }
 
-    fn resize_tile(&mut self, axis: Axis, delta: f32) -> ux::Outcome {
-        let tab = self.tab_mut();
-        if tab.focused_tile().is_none() {
-            return Err(Refusal::new("A sidebar has the focus: only a tile resizes."));
+    fn resize_focused(&mut self, axis: Axis, delta: f32, window: &Window) -> ux::Outcome {
+        if let Focus::Bar(side) = self.tab().focus {
+            if axis != Axis::Row {
+                return Err(Refusal::new("Only the sidebar’s width can change (try Wider or Narrower)."));
+            }
+            let viewport = f32::from(window.viewport_size().width) / crate::zoom::factor(window);
+            let [left, right] = self.bar_widths(self.tab(), viewport);
+            let width = match side {
+                Side::Left => left,
+                Side::Right => right,
+            };
+            if width.is_some_and(|width| self.set_bar_width(side, viewport, width + delta * viewport)) {
+                return Ok(());
+            }
+            return Err(Refusal::new("This edge cannot move that way."));
         }
+        let tab = self.tab_mut();
         let before = tab.root.clone();
         tab.resize(axis, delta);
         if tab.root == before {
@@ -2178,7 +2252,10 @@ impl Shell {
                 Ok(())
             }
             Focus::Tile(_) => {
-                let closing = self.tab().focused_view().and_then(ViewKind::session);
+                let closing = self.tab().focused_view().and_then(|kind| match kind {
+                    ViewKind::PrDiff { .. } => None,
+                    _ => kind.session(),
+                });
                 if let Err(why) = self.tab_mut().close_tile() {
                     if self.tabs.len() > 1 { self.close_tab() } else { Err(Refusal::new(why)) }
                 } else {
@@ -2205,7 +2282,9 @@ impl Shell {
                 self.refused(done);
             }
             TileEvent::Agents(outcome) => self.agents_action(outcome.clone(), window, cx),
-            TileEvent::Pr { session, ev } => self.pr_event(*session, ev.clone(), window, cx),
+            TileEvent::Pr { session, ev } => return self.pr_event(*session, ev.clone(), window, cx),
+            TileEvent::PrReview { session, detail } => self.pr_review_updated(*session, detail, cx),
+            TileEvent::Pulls(ev) => self.pulls_event(ev, window, cx),
             TileEvent::Beside(kind) => {
                 if self.tab_mut().split(Some(Axis::Row), kind.clone()).is_none() {
                     self.note = Some("no tile is focused to open the view beside".into());
@@ -2226,6 +2305,18 @@ impl Shell {
             } else {
                 self.push_tab(ViewKind::Usage);
                 self.tab_mut().name = Some("Usage".into());
+            }
+            return;
+        }
+        if name == "pull_requests" {
+            let existing = self.tabs.iter().enumerate().find_map(|(i, tab)| {
+                tab.tiles.iter().find_map(|(&id, view)| (*view == ViewKind::PullRequests).then_some((i, id)))
+            });
+            if let Some((i, id)) = existing {
+                self.active = i;
+                self.tab_mut().set_focus(Focus::Tile(id));
+            } else {
+                self.push_tab(ViewKind::PullRequests);
             }
             return;
         }
@@ -2322,6 +2413,18 @@ impl Shell {
         self.tab_mut().toggle_bar(side, default);
     }
 
+    fn focus_right_bar(&mut self) -> ux::Outcome {
+        let focus = Focus::Bar(Side::Right);
+        if self.tab().right_on && self.tab().focus == focus {
+            return Err(Refusal::new("The right sidebar has the focus already."));
+        }
+        if !self.tab().right_on {
+            self.toggle_bar(Side::Right);
+        }
+        self.tab_mut().set_focus(focus);
+        Ok(())
+    }
+
     /// The active tab's arrangement as a layout. Tiles on agents that are not attached are left out.
     pub fn layout_snapshot(&self, cx: &App) -> Option<LayoutNode> {
         let tab = self.tabs.get(self.active)?;
@@ -2359,7 +2462,7 @@ impl Shell {
         let was_persisting = self.persist;
         self.persist = false;
         let left = self.home.clone();
-        self.start_prs(false, cx);
+        self.start_prs(false, window, cx);
         let me = cx.entity_id();
         self.hub.update(cx, |h, _| h.leave(me));
 
@@ -2443,7 +2546,7 @@ impl Shell {
                 };
                 this.hub.update(cx, |h, cx| h.configure(sources, cfg.mu.notify, cx));
                 this.enable_updates(cfg.mu.update.check, cx);
-                this.start_prs(cfg.mu.github.enabled, cx);
+                this.start_prs(cfg.mu.github.enabled, window, cx);
                 this.apply_config(&cfg, window, cx);
                 if crate::zoom::clamp(zoom_was) != crate::zoom::clamp(this.opts.gui.zoom) {
                     crate::zoom::refresh(cx);
