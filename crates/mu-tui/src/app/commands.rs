@@ -126,7 +126,7 @@ fn complete_theme(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {
         .unzip()
 }
 
-pub(super) static HANDLERS: [Handler; 43] = [
+pub(super) static HANDLERS: [Handler; 44] = [
     cmd("exit", |a, _| a.quit()),
     cmd("quit", |a, _| a.quit()),
     cmd("detach", |a, _| a.cmd_detach()),
@@ -171,6 +171,7 @@ pub(super) static HANDLERS: [Handler; 43] = [
     cmd("plans", |a, _| a.send(Command::ListPlans)),
     cmd("memory", |a, _| a.open_memory()),
     cmd("deliver", App::cmd_deliver),
+    cmd("move", App::move_cmd).complete(|_| strings(&["local"])),
 ];
 
 pub(super) fn find(name: &str) -> Option<Builtin> {
@@ -209,7 +210,7 @@ pub(crate) fn command_entries(ctx: &Context, cfg: &Configs, custom_ids: &[String
     let cc = CompleteCtx { ctx, cfg, custom_ids };
     let mut commands: Vec<Entry> = COMMANDS
         .iter()
-        .zip(&HANDLERS)
+        .filter_map(|c| HANDLERS.iter().find(|h| h.name == c.name).map(|h| (c, h)))
         .map(|(c, h)| {
             let (args, arg_descs) = h.complete.map(|f| f(&cc)).unwrap_or_default();
             Entry {
@@ -258,9 +259,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_command_has_a_handler_in_the_same_order() {
-        let handlers: Vec<&str> = HANDLERS.iter().map(|h| h.name).collect();
-        let commands: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+    fn every_command_has_a_handler() {
+        let mut handlers: Vec<_> = HANDLERS.iter().map(|h| h.name).collect();
+        let mut commands: Vec<_> = COMMANDS.iter().map(|c| c.name).collect();
+        handlers.sort_unstable();
+        commands.sort_unstable();
         assert_eq!(handlers, commands);
     }
 

@@ -24,6 +24,7 @@ mod mcp;
 mod mcp_login;
 mod memory;
 mod model_sets;
+mod move_session;
 mod open;
 mod pickers;
 mod schedule;
@@ -41,6 +42,7 @@ use self::agent::Agent;
 pub(crate) use self::agent::history_lines;
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
+pub use self::move_session::MoveRequest;
 use self::schedule::Schedule;
 #[cfg(test)]
 use self::services::Services;
@@ -90,6 +92,8 @@ const OBSERVING_HINT: &str = "another connection controls this session · typing
 pub struct AppInit {
     /// Where the host's state is: this process (`host::local::LocalHost`) or a remote one.
     pub host: Rc<dyn Host>,
+    /// The source configured by the launcher: `local`, a named remote, or `None` for an arbitrary attach.
+    pub move_source: Option<String>,
     pub cmd_tx: UnboundedSender<Command>,
     pub ev_rx: UnboundedReceiver<AgentEvent>,
     pub notice_rx: UnboundedReceiver<String>,
@@ -116,6 +120,12 @@ pub struct AppInit {
     pub github: bool,
 }
 
+pub enum RunOutcome {
+    Exit(i32),
+    /// The source acknowledged exit and the TUI has released the terminal.
+    Move(MoveRequest),
+}
+
 struct App {
     agent: Agent,
     host: Rc<dyn Host>,
@@ -140,6 +150,10 @@ struct App {
     schedule: Schedule,
     flows: Flows,
     quitting: bool,
+    move_home: paths::Home,
+    move_checking: bool,
+    move_source: Option<String>,
+    move_exit: Option<(MoveRequest, Instant)>,
     /// The first Ctrl-C was pressed: the next one exits, whatever the screen holds.
     ctrl_c_armed: bool,
     /// Copies of host files made by `/open`, removed when mu exits.
@@ -251,17 +265,18 @@ impl Flows {
     }
 }
 
-pub async fn run(init: AppInit) -> i32 {
+pub async fn run(init: AppInit) -> RunOutcome {
     let _term = match Term::enter() {
         Ok(t) => t,
         Err(e) => {
             term::say_err(format_args!("mu: cannot initialise terminal: {e}\n"));
-            return 1;
+            return RunOutcome::Exit(1);
         }
     };
     term::install_panic_hook();
     let AppInit {
         host,
+        move_source,
         cmd_tx,
         mut ev_rx,
         mut notice_rx,
@@ -291,7 +306,7 @@ pub async fn run(init: AppInit) -> i32 {
         Ok(s) => s,
         Err(e) => {
             term::say_err(format_args!("mu: the host did not answer: {e}\n"));
-            return 1;
+            return RunOutcome::Exit(1);
         }
     };
     #[cfg(test)]
@@ -355,6 +370,10 @@ pub async fn run(init: AppInit) -> i32 {
             custom_wizard_seq: 0,
         },
         quitting: false,
+        move_home: paths::Home::from_env(),
+        move_checking: false,
+        move_source,
+        move_exit: None,
         ctrl_c_armed: false,
         opened: Default::default(),
         forwards: Default::default(),
@@ -398,7 +417,7 @@ pub async fn run(init: AppInit) -> i32 {
         Ok(r) => r,
         Err(e) => {
             term::say_err(format_args!("mu: cannot read the terminal: {e}\n"));
-            return 1;
+            return RunOutcome::Exit(1);
         }
     };
     let mut pushed = app.host.pushed();
@@ -408,6 +427,7 @@ pub async fn run(init: AppInit) -> i32 {
     let mut clock = tokio::time::interval(Duration::from_secs(1));
     let mut signals = term::Shutdown::new().ok();
     let mut draw_failed = false;
+    let mut agent_exited = false;
     loop {
         if let Some(p) = term::take_panic() {
             app.error(&p);
@@ -433,7 +453,7 @@ pub async fn run(init: AppInit) -> i32 {
         let due = app.screen.last_draw + FRAME;
         let cache_expiry = app.cache_expires_in();
         tokio::select! {
-            inp = reader.next(), if !app.screen.child_busy => match inp {
+            inp = reader.next(), if !app.screen.child_busy && app.move_exit.is_none() => match inp {
                 Some(Input::Term(e)) => app.on_terminal(e),
                 Some(Input::PasteText(s)) => app.on_terminal(Event::Paste(s)),
                 Some(Input::PasteImage(img)) => app.on_ui(UiMsg::ClipboardImage(Ok(Some(img)))),
@@ -442,7 +462,11 @@ pub async fn run(init: AppInit) -> i32 {
                 None => break,
             },
             e = ev_rx.recv() => match e {
-                Some(AgentEvent::Exit) | None => break,
+                Some(AgentEvent::Exit) => {
+                    agent_exited = true;
+                    break;
+                }
+                None => break,
                 Some(e) => app.on_agent(e),
             },
             Some(()) = async { match signals.as_mut() { Some(s) => { s.next().await; Some(()) } None => std::future::pending().await } } => {
@@ -464,6 +488,12 @@ pub async fn run(init: AppInit) -> i32 {
             // The footer turns `cache cold` when the cache's TTL passes, with nothing else to redraw it.
             () = async { match cache_expiry { Some(d) => tokio::time::sleep(d).await, None => std::future::pending().await } } => app.screen.dirty = true,
             _ = tokio::time::sleep_until(due.into()), if app.screen.wants_draw() => {}
+            () = async {
+                match &app.move_exit {
+                    Some((_, deadline)) => tokio::time::sleep_until((*deadline).into()).await,
+                    None => std::future::pending().await,
+                }
+            } => break,
         }
         app.sync_key_flow();
     }
@@ -478,7 +508,8 @@ pub async fn run(init: AppInit) -> i32 {
             term::mark_lost();
         }
         let _ = app.screen.renderer.finish();
-        if !term::is_lost()
+        if app.move_exit.is_none()
+            && !term::is_lost()
             && let Some(path) = app.agent.status.session_path.as_deref()
             && let Ok(host::sessions::Exists { exists: true, profile_flag: profile }) =
                 host::call(app.host.as_ref(), host::sessions::SESSION_EXISTS, &path).await
@@ -491,7 +522,19 @@ pub async fn run(init: AppInit) -> i32 {
             term::say_err(format_args!("\r\n\x1b[2mResume this session with\r\nmu {profile}--resume {id}\x1b[0m\r\n"));
         }
     }
-    0
+    match app.move_exit {
+        Some((request, _)) if agent_exited && !term::is_lost() => RunOutcome::Move(request),
+        Some((request, _)) => {
+            if !term::is_lost() {
+                let hint = request.resume_hint(app.host.info().profile.as_deref());
+                term::say_err(format_args!(
+                    "\r\nMove not started: source shutdown was not confirmed. Resume with {hint}\r\n"
+                ));
+            }
+            RunOutcome::Exit(1)
+        }
+        None => RunOutcome::Exit(0),
+    }
 }
 
 impl App {
@@ -525,6 +568,9 @@ impl App {
     }
 
     fn send(&mut self, c: Command) {
+        if self.move_exit.is_some() {
+            return;
+        }
         #[cfg(test)]
         let c = if mu_base::wire::loopback_on() { mu_base::wire::roundtrip_command(c) } else { c };
         let _ = self.link.cmd_tx.send(c);

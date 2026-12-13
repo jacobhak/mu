@@ -219,6 +219,8 @@ pub enum SessionEvent {
     HostFileWritten(PathBuf),
     /// `/remote` and its arguments: the window lists, starts, opens and acts on agents of the remotes.
     Remote(String),
+    /// `/move NAME`: the window confirms and moves the session from its bound host.
+    Move(String),
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -851,7 +853,9 @@ impl SessionView {
             Some(ConnState::Reconnecting { .. }) => Phase::Reconnecting,
             Some(ConnState::Detached { .. }) => Phase::Detached,
             Some(ConnState::Exited { .. }) => Phase::Exited,
-            Some(ConnState::Starting { .. } | ConnState::Restarting { .. }) => Phase::Starting,
+            Some(ConnState::Starting { .. } | ConnState::Restarting { .. } | ConnState::Moving { .. }) => {
+                Phase::Starting
+            }
             Some(ConnState::StartFailed { .. } | ConnState::WireMismatch { .. }) => Phase::Failed,
         }
     }
@@ -899,6 +903,61 @@ impl SessionView {
     /// Even an unknown remote folder (empty) must replace the local start directory if the attach fails.
     pub fn set_cwd(&mut self, cwd: PathBuf) {
         self.cwd = cwd;
+    }
+
+    pub fn move_client(&self) -> Outcome<&str> {
+        if self.schedule.pending() {
+            return Err(Refusal::new("Cancel scheduled prompts before moving this session"));
+        }
+        if self.running()
+            || self.needs_you()
+            || self.jobs_active()
+            || self.child.is_some()
+            || self.agent.pty.is_some()
+            || !self.agent.queued.steer.is_empty()
+            || !self.agent.queued.follow_up.is_empty()
+        {
+            return Err(Refusal::new("Wait for the session to become idle before moving it"));
+        }
+        if self.phase() != Phase::Live || self.catching_up() {
+            return Err(Refusal::new("Connect to the session before moving it"));
+        }
+        if self.is_observing() {
+            return Err(Refusal::new("Take control of the session before moving it"));
+        }
+        self.client_id().ok_or_else(|| Refusal::new("Connect to the session before moving it"))
+    }
+
+    pub fn begin_move(
+        &mut self,
+        destination: String,
+        _: Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Outcome<Session> {
+        // Keep draining until the bridge ends, so it can deliver Exit before closing the transport.
+        if !self.session.as_ref().is_some_and(|session| session.send(Command::Exit)) {
+            return Err(Refusal::new("The connection closed before the move could start"));
+        }
+        let session = self.session.take().expect("the session just accepted Exit");
+        self.host = None;
+        self.conn = Some(ConnState::Moving { destination });
+        self.settle(window, cx);
+        Ok(session)
+    }
+
+    pub fn end_move(&mut self) {
+        self.drain_task = None;
+    }
+
+    pub fn moved_to(&mut self, row: &mu_front::host::sessions::LiveRow) {
+        self.resume_session = None;
+        self.agent.status.session_path = None;
+        if row.host.is_none() {
+            self.set_host_name(mu_common::host::name());
+            self.set_resume_target(row.live.path.clone(), row.live.cwd.clone());
+            self.agent.status.session_path = Some(row.live.path.to_string_lossy().into_owned());
+        }
     }
 
     /// Whether this tile knows a session it can restart in place when its agent dies.
@@ -1324,6 +1383,8 @@ impl SessionView {
             }
             ("open", false) => self.open_file(arg, window, cx),
             ("remote", _) => cx.emit(SessionEvent::Remote(arg.to_string())),
+            ("move", true) => self.notice("Usage: /move NAME (use local for this computer)"),
+            ("move", false) => cx.emit(SessionEvent::Move(arg.to_string())),
             ("schedule", _) => self.schedule_cmd(arg, window, cx),
             ("rename", true) => self.notice("Usage: /rename <name>"),
             ("rename", false) => {

@@ -55,6 +55,117 @@ fn the_local_adapter_passes_the_full_check() {
     assert!(out.contains("files: skipped"), "{out}");
 }
 
+#[test]
+fn a_session_moves_to_a_named_remote_and_back() {
+    use serde_json::Value;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let api = common::serve(vec![common::sse(common::ANSWER)]);
+    let here = common::home_with_key(&api);
+    let there = common::home_with_key(&api);
+    let repo = common::repo();
+    let mu = common::mu_bin();
+    let mr = env!("CARGO_BIN_EXE_mu-remote");
+    let config = here.join("remote.toml");
+    fs::write(&config, "[remote.devbox]\nadapter = 'local'\ntrusted = true\n").unwrap();
+    fs::write(here.join("config.toml"), format!("[sessions]\nsources = [[{mr:?}, 'rows']]\n")).unwrap();
+
+    // The local adapter shares the caller's environment; isolate its mu processes in the other home.
+    let remote_mu = there.join("remote-mu");
+    fs::write(
+        &remote_mu,
+        "#!/bin/sh\nexport HOME=\"$TEST_REMOTE_HOME\" MU_HOME=\"$TEST_REMOTE_HOME\" MU_TEST_HOME=\"$TEST_REMOTE_HOME\"\nexec \"$TEST_REMOTE_MU\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&remote_mu, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(Path::new(mr).parent().unwrap().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    let run = |cmd: &mut Command, args: &[&str]| {
+        let out = cmd
+            .args(args)
+            .env("PATH", &path)
+            .env("MU_BIN", &mu)
+            .env("MU_REMOTE_HOME", here.join("state"))
+            .env("MU_REMOTE_CONFIG", &config)
+            .env("MU_REMOTE_MU", &remote_mu)
+            .env("TEST_REMOTE_HOME", &*there)
+            .env("TEST_REMOTE_MU", &mu)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let remote_command = || {
+        let mut cmd = Command::new(mr);
+        cmd.env("HOME", &*here).env_remove("MU_PROFILE").env_remove("OMP_PROFILE");
+        cmd
+    };
+    run(&mut remote_command(), &["install-adapter", "local"]);
+
+    fs::write(repo.join("a.txt"), "staged\n").unwrap();
+    common::sh(&repo, &["add", "a.txt"]);
+    fs::write(repo.join("b.txt"), "unstaged\n").unwrap();
+    fs::write(repo.join("draft"), "untracked\n").unwrap();
+    let head = common::sh(&repo, &["rev-parse", "HEAD"]);
+    let status = common::sh(&repo, &["status", "--porcelain"]);
+    let local_command = || common::mu(&here, &repo);
+    let seed =
+        run(&mut local_command(), &["-p", "round-trip prompt", "--model", common::MODEL, "--permissions", "yolo"]);
+    let stderr = String::from_utf8(seed.stderr).unwrap();
+    let source = Path::new(stderr.lines().find_map(|line| line.strip_prefix("session: ")).expect(&stderr));
+    let name = source.file_name().unwrap();
+    let id = source.file_stem().unwrap().to_str().unwrap().rsplit_once('_').unwrap().1;
+    let check_transcript = |path: &Path| {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("round-trip prompt") && text.contains("hello from the fake"), "{}", path.display());
+    };
+    let check_checkout = |cwd: &Path, home: &Path| {
+        assert!(cwd.starts_with(home.join("workspaces")), "agent started outside the transferred checkout: {cwd:?}");
+        assert_eq!(common::sh(cwd, &["rev-parse", "HEAD"]), head);
+        assert_eq!(common::sh(cwd, &["status", "--porcelain"]), status);
+        assert_eq!(common::sh(cwd, &["show", ":a.txt"]), "staged\n");
+        assert_eq!(fs::read_to_string(cwd.join("b.txt")).unwrap(), "unstaged\n");
+        assert_eq!(fs::read_to_string(cwd.join("draft")).unwrap(), "untracked\n");
+    };
+    let check_archive = |home: &Path| {
+        let entries: Vec<_> = fs::read_dir(home.join("archived-sessions")).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        check_transcript(&entries.into_iter().next().unwrap().unwrap().path().join(name));
+    };
+
+    let out = run(&mut local_command(), &["move", id, "devbox", "--json"]);
+    let remote: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(remote["host"], "devbox");
+    assert_eq!(Path::new(remote["live"]["path"].as_str().unwrap()).file_stem().unwrap(), id);
+    assert!(!source.exists());
+    check_archive(&here);
+    // The start reply provides the attach command; the adapter's live listing supplies the actual cwd.
+    let listed = run(&mut remote_command(), &["agents", "devbox", "--json"]);
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let agent = listed
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["id"] == id && row["remote"] == "devbox" && row["stale"] == false)
+        .expect(&listed);
+    let remote_cwd = Path::new(agent["cwd"].as_str().unwrap());
+    run(&mut remote_command(), &["stop", "devbox", id]);
+
+    let out = run(&mut local_command(), &["move", id, "local", "--from", "devbox", "--json"]);
+    let local: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let returned = Path::new(local["live"]["path"].as_str().unwrap());
+    assert_eq!(returned.file_name().unwrap(), name);
+    assert!(returned.starts_with(here.join("sessions")));
+    check_transcript(returned);
+    check_archive(&there);
+    check_checkout(Path::new(local["live"]["cwd"].as_str().unwrap()), &here);
+    assert_eq!(common::sh(&repo, &["status", "--porcelain"]), status);
+    run(&mut local_command(), &["agent", "stop", id]);
+    check_checkout(remote_cwd, &there);
+}
+
 #[tokio::test]
 async fn rows_opens_profile_usage_without_an_agent_and_refuses_a_changed_key() {
     use serde_json::{Value, json};

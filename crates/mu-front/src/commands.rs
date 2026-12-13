@@ -33,7 +33,7 @@ impl Command {
     }
 }
 
-pub static COMMANDS: [Command; 43] = [
+pub static COMMANDS: [Command; 44] = [
     cmd("exit", "Exit mu"),
     cmd("quit", "Exit mu"),
     cmd("detach", "Leave the agent running and close this client").busy_ok(),
@@ -57,6 +57,7 @@ pub static COMMANDS: [Command; 43] = [
     cmd("refresh", "Refresh Git and gateway quota status").busy_ok(),
     cmd("session", "Show the session file, title and local:// directory").busy_ok(),
     cmd("rename", "Rename this session").needs_arg(),
+    cmd("move", "Move this session and its Git workspace to a trusted remote or local").needs_arg(),
     cmd("todo", "Show the todo list").busy_ok(),
     cmd("skills", "List skills").busy_ok(),
     cmd("plugins", "List plugins").busy_ok(),
@@ -143,7 +144,7 @@ mod tests {
         for name in ["permissions", "mcp", "model", "jobs", "usage", "copy", "theme", "open"] {
             assert!(!find(name).unwrap().needs_arg, "/{name} runs without an argument");
         }
-        for name in ["rename", "image", "upload", "schedule"] {
+        for name in ["rename", "move", "image", "upload", "schedule"] {
             assert!(find(name).unwrap().needs_arg, "/{name} needs an argument");
         }
     }

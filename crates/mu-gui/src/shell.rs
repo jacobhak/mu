@@ -1415,6 +1415,7 @@ impl Shell {
                 self.refused(done);
             }
             SessionEvent::Remote(arg) => self.remote_command(key, arg, window, cx),
+            SessionEvent::Move(destination) => self.confirm_move(key, destination, window, cx),
             SessionEvent::Reattach => self.reattach(key, window, cx),
             SessionEvent::UpdateHost(host) => self.update_remotes(vec![host.clone()], Some(key), window, cx),
             SessionEvent::OpenView(name) => {
@@ -2777,6 +2778,7 @@ fn layout_list(layouts: &Layouts) -> Vec<(String, String)> {
 }
 
 mod agents;
+mod migration;
 mod overlays;
 mod prs;
 mod render;

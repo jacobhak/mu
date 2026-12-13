@@ -91,6 +91,7 @@ fn subcommand(sub: Sub) -> Result<i32> {
             Ok(0)
         }
         Sub::Host { .. } => run::host::run(),
+        Sub::Move { id, destination, from, attach, json } => run::migration::run(from, id, destination, attach, json),
         Sub::Plan { .. } => unreachable!("`mu plan` is routed in dispatch"),
         Sub::Agent { .. } => unreachable!("`mu agent` is routed in dispatch"),
     }

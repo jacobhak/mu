@@ -659,6 +659,8 @@ const DESTRUCTIVE_PRIMITIVES: &[&str] = &[
     "Command::Interrupt",
     "Command::KillJobs",
     "Command::Exit",
+    "begin_move(",
+    "migration::relocate(",
     "Command::Rewind",
     "stop_agent(",
     "stop_agent_spawned(",

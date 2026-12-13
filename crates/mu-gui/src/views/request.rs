@@ -775,9 +775,10 @@ fn secret(c: &ViewCtx, s: &SecretState, queue: Queue, click: Option<&Click>) -> 
 fn connection(c: &ViewCtx, s: &ConnState, focus: ButtonFocus, click: Option<&Click>) -> Div {
     let t = c.t;
     let (i, color) = match s {
-        ConnState::Attaching { .. } | ConnState::Starting { .. } | ConnState::Restarting { .. } => {
-            (Icon::Loader, t.accent)
-        }
+        ConnState::Attaching { .. }
+        | ConnState::Starting { .. }
+        | ConnState::Restarting { .. }
+        | ConnState::Moving { .. } => (Icon::Loader, t.accent),
         ConnState::Reconnecting { .. } => (Icon::WifiOff, t.warn),
         ConnState::Exited { .. } | ConnState::StartFailed { .. } => (Icon::CircleX, t.err),
         ConnState::Detached { .. } => (Icon::Unplug, t.secondary),

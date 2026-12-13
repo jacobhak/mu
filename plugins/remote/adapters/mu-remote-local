@@ -39,8 +39,10 @@ verb_start() {
   done
   case $kind in
     agent)
-      if [ -n "$dir" ]; then
-        # The caller's PATH is only a name here: the checkout lives under the adapter's own directory.
+      if [ -n "$resume" ] && [ -n "$dir" ] && [ -z "$bundle" ]; then
+        # A moved session already has a checkout on this host.
+        cd -- "$dir"
+      elif [ -n "$dir" ]; then
         dir=$root/agents/$(basename -- "$dir")
         if [ -n "$bundle" ] && [ ! -d "$dir" ]; then
           echo '{"progress":"copying repository"}' >&2

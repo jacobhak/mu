@@ -89,6 +89,7 @@ pub async fn serve<H: Host + 'static>(
     let _ = out.send(to_line(&greeting));
 
     let mut pushed = host.pushed();
+    let mut transfer = super::migration::Transfer::default();
     loop {
         tokio::select! {
             next = lines.next_line() => match next {
@@ -99,6 +100,23 @@ pub async fn serve<H: Host + 'static>(
                         let reply = move |result| to_line(&AgentLine::HostReply { id, result });
                         if let Some(error) = mu_front::host::usage::wire_error(&call, wire) {
                             let _ = out.send(reply(Err(error)));
+                            continue;
+                        }
+                        if call == mu_front::migration::METHOD {
+                            if wire < mu_front::migration::WIRE {
+                                let _ = out.send(reply(Err(format!("session moves require wire {}", mu_front::migration::WIRE))));
+                                continue;
+                            }
+                            match tokio::task::spawn_blocking(move || {
+                                let result = transfer.call(args).map_err(|e| format!("{e:#}"));
+                                (transfer, result)
+                            }).await {
+                                Ok((state, result)) => {
+                                    transfer = state;
+                                    let _ = out.send(reply(result));
+                                }
+                                Err(_) => return 1,
+                            }
                             continue;
                         }
                         match host.call(&call, args) {

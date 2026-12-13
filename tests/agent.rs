@@ -621,6 +621,60 @@ fn a_terminal_call_is_sized_and_fed_by_the_client() {
     assert!(seen.iter().any(|v| v["event"]["Event"].get("ToolEnd").is_some()));
 }
 
+#[test]
+fn move_resumes_a_closed_remote_session_in_a_fresh_local_checkout() {
+    let (far, repo) = fixture();
+    let (here, cwd) = fixture();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+    };
+    git(&["init", "-q"]);
+    git(&["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "initial", "--allow-empty"]);
+    std::fs::write(repo.join("draft"), "not committed").unwrap();
+    let mut source = Agent::start(&far, &repo, &[]);
+    let mut c = Client::connect(&source.socket);
+    c.hello();
+    c.until(caught_up);
+    c.command(AgentCommand::Prompt("hi".into()));
+    c.until(|v| event_is(v, "TurnEnd"));
+    c.command(AgentCommand::Exit);
+    assert!(source.wait_exit().success());
+    let id = &source.session;
+    let original = session_file(&far, id);
+    let unavailable = json!({"remote":"unavailable","host":["env",format!("MU_TEST_HOME={}",here.display()),format!("MU_HOME={}",here.display()),format!("HOME={}",here.display()),env!("CARGO_BIN_EXE_mu"),"host","--stdio"],"new":["false"]});
+    std::fs::write(far.join("config.toml"), format!("[sessions]\nsources = [[\"printf\", '%s', '{unavailable}']]\n"))
+        .unwrap();
+    let failed = mu(&far, &repo)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .args(["move", id, "unavailable"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let reason = String::from_utf8_lossy(&failed.stderr);
+    assert!(reason.contains("destination copy archived"), "{reason}");
+    assert!(original.exists());
+    let host = json!({"remote":"far","host":["env",format!("MU_TEST_HOME={}",far.display()),format!("MU_HOME={}",far.display()),format!("HOME={}",far.display()),env!("CARGO_BIN_EXE_mu"),"host","--stdio"]});
+    std::fs::write(here.join("config.toml"), format!("[sessions]\nsources = [[\"printf\", '%s', '{host}']]\n"))
+        .unwrap();
+    let out = mu(&here, &cwd)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .args(["move", id, "local", "--from", "far", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut dest = Client::connect(&here.join(format!("run/{id}.sock")));
+    dest.hello();
+    dest.until(caught_up);
+    dest.command(AgentCommand::Exit);
+    dest.until(|v| event_is(v, "Exit"));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let target = Path::new(row["live"]["cwd"].as_str().unwrap());
+    assert!(target.starts_with(here.join("workspaces")));
+    assert_eq!(std::fs::read_to_string(target.join("draft")).unwrap(), "not committed");
+    assert!(repo.join("draft").exists());
+    assert!(!original.exists());
+    assert!(std::fs::read_to_string(session_file(&here, id)).unwrap().contains("\"hi\""));
+}
 /// The session file of `id` under a test home.
 fn session_file(home: &Path, id: &str) -> PathBuf {
     let mut stack = vec![home.join("sessions")];
@@ -792,7 +846,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":33,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":34,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 

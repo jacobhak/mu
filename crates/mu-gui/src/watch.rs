@@ -317,6 +317,8 @@ pub struct Roster {
     pub actions: HashMap<(String, String), Actions>,
     /// The command that starts an agent on each remote, by remote name: what a draft on that host runs.
     pub targets: HashMap<String, Vec<String>>,
+    /// Remotes whose configured sources advertise a trusted host command.
+    pub trusted_hosts: HashSet<String>,
     /// The commands that update or describe a remote's `mu`, and how many of its agents run an older build, by
     /// remote name.
     pub maintain: HashMap<String, Maintain>,

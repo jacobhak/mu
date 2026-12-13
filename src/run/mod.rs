@@ -6,6 +6,7 @@ pub mod attach;
 pub mod detach;
 mod headless;
 pub mod host;
+pub mod migration;
 mod relay;
 mod serve;
 pub mod setup;
@@ -25,6 +26,7 @@ use mu_base::{events, models, schema};
 use mu_common::paths;
 use mu_session::session::{inbox, list, owner};
 use mu_tools::{context, plugin};
+use mu_tui::app::{MoveRequest, RunOutcome};
 use serde_json::{Value, json};
 use setup::{Setup, spawn_notice_printer};
 use std::rc::Rc;
@@ -299,12 +301,12 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
     let agent_mode = mode.agent_mode();
     let rt = mu_base::runtime::current_thread_runtime()?;
     let local = tokio::task::LocalSet::new();
-    let code = local.block_on(&rt, async move {
+    let outcome = local.block_on(&rt, async move {
         let armed = match mode.arm() {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("mu: cannot install the SIGUSR1 handler: {e}");
-                return 1;
+                return RunOutcome::Exit(1);
             }
         };
         let mut handle = build_agent(
@@ -335,7 +337,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
         }
         let agent_task = handle.task;
         let serving = matches!(armed, Armed::Agent { .. });
-        let (code, printer) = match armed {
+        let (outcome, printer) = match armed {
             Armed::Tui { pick_session } => {
                 signals::cancel_turn_on_sigusr1(handle.cmd.clone());
                 let ui = Ui { cfgs: cfgs_ui, providers: providers_ui, ctx: ctx_ui, cwd: cwd_ui, pick_session };
@@ -364,26 +366,31 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
                     notify: cfgs_ui.mu.notify,
                     deferred_model,
                 };
-                (serve::run(init).await, None)
+                (RunOutcome::Exit(serve::run(init).await), None)
             }
             Armed::Subagent { task } => {
                 let printer = spawn_notice_printer(notice_rx);
                 plugin::process::exit_on_signals();
-                (subagent(&task, model_label, output_schema, handle.cmd, handle.ev, lines).await, Some(printer))
+                let code = subagent(&task, model_label, output_schema, handle.cmd, handle.ev, lines).await;
+                (RunOutcome::Exit(code), Some(printer))
             }
             Armed::Print { run, stop } => {
                 let printer = spawn_notice_printer(notice_rx);
                 plugin::process::exit_on_signals();
                 host.warnings.iter().for_each(|w| eprintln!("warning: {w}"));
-                (print(run, stop, handle.cmd, handle.ev, host.relay_spend()).await, Some(printer))
+                let code = print(run, stop, handle.cmd, handle.ev, host.relay_spend()).await;
+                (RunOutcome::Exit(code), Some(printer))
             }
         };
-        let code = match agent_task.await {
+        let outcome = match agent_task.await {
             Err(e) => {
                 eprintln!("mu: agent task failed: {e}");
-                1
+                if let RunOutcome::Move(request) = outcome {
+                    eprintln!("Move not started. Resume with {}", request.resume_hint(paths::profile().as_deref()));
+                }
+                RunOutcome::Exit(1)
             }
-            Ok(()) => code,
+            Ok(()) => outcome,
         };
         host.shutdown_all().await;
         if serving {
@@ -394,9 +401,29 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
             let _ = done.send(());
             let _ = handle.await;
         }
-        code
+        outcome
     });
-    Ok(code)
+    drop(local);
+    drop(rt);
+    finish_tui(outcome)
+}
+
+/// The TUI must have restored the terminal and the source runtime must have shut down.
+fn finish_tui(outcome: RunOutcome) -> Result<i32> {
+    match outcome {
+        RunOutcome::Exit(code) => Ok(code),
+        RunOutcome::Move(request) => move_and_attach(request),
+    }
+}
+
+fn move_and_attach(request: MoveRequest) -> Result<i32> {
+    use anyhow::Context as _;
+    let hint = request.resume_hint(paths::profile().as_deref());
+    migration::run(request.source, request.id, request.destination, true, false).with_context(|| {
+        format!(
+            "move or attach failed; if the destination did not start and the source is not archived, resume with {hint}"
+        )
+    })
 }
 
 fn is_locked(e: &anyhow::Error) -> bool {
@@ -618,7 +645,7 @@ async fn tui(
     ev_rx: UnboundedReceiver<events::AgentEvent>,
     notice_rx: UnboundedReceiver<String>,
     observers: (UnboundedSender<events::Command>, UnboundedReceiver<events::AgentEvent>),
-) -> i32 {
+) -> RunOutcome {
     host.set_interactive();
     let local = mu_tui::host::local::LocalHost::new(ui.providers.clone(), ui.ctx.clone(), host.clone(), ui.cwd.clone())
         .with_session_sources(ui.cfgs.mu.sessions.effective_sources());
@@ -632,6 +659,7 @@ async fn tui(
     }));
     mu_tui::app::run(mu_tui::app::AppInit {
         host: host_for_ui,
+        move_source: Some("local".into()),
         cmd_tx,
         ev_rx,
         notice_rx,

@@ -1168,6 +1168,67 @@ fn a_new_draft_remembers_the_host_of_an_older_draft_that_started(cx: &mut TestAp
     );
 }
 
+#[gpui::test]
+fn move_confirms_before_stopping_and_a_failed_move_leaves_the_source_resumable(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    app.wait_for("the remote to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "here"))
+    });
+    send(&mut app, "/move here");
+    assert!(!app.vcx.has_pending_prompt(), "a draft does not move");
+    send(&mut app, "hello");
+    app.wait_for("the idle session", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.running() && v.transcript_text().contains("hello from the fake"))
+    });
+    let original = env.agents().remove(0);
+    send(&mut app, "/move local");
+    assert!(!app.vcx.has_pending_prompt(), "the current host is not a destination");
+    send(&mut app, "/move here");
+    app.wait_for("the move confirmation", |app| app.vcx.has_pending_prompt());
+    assert_eq!(env.agents()[0].id, original.id, "asking does not stop the source");
+    app.vcx.simulate_prompt_answer("Cancel");
+    app.vcx.run_until_parked();
+    assert_eq!(env.agents()[0].id, original.id, "cancelling leaves the same agent running");
+
+    // The test's working directory is not a Git checkout, so the confirmed move cannot complete.
+    send(&mut app, "/move here");
+    app.wait_for("the move confirmation again", |app| app.vcx.has_pending_prompt());
+    app.vcx.simulate_prompt_answer("Move Session");
+    app.wait_for("the move failure and resume instructions", |app| {
+        app.vcx.read_entity(&view, |v, _| {
+            v.phase() == crate::binding::Phase::Exited && v.transcript_text().contains("resume it on local")
+        })
+    });
+    assert!(env.agents().is_empty(), "the confirmed move stopped the source");
+    app.press("enter");
+    app.wait_for("the original conversation to restart", |app| {
+        app.vcx.read_entity(&view, |v, _| v.ready() && v.transcript_text().contains("hello from the fake"))
+    });
+    assert_eq!(env.agents()[0].id, original.id);
+}
+
+#[gpui::test]
+fn move_accepts_a_named_source_and_local_destination(cx: &mut TestAppContext) {
+    let env = remote_env();
+    let mut app = App::launch(cx);
+    draft_on(&mut app, "here", env.work.path());
+    let view = app.session();
+    send(&mut app, "hello");
+    app.wait_for("the idle remote session", |app| {
+        app.vcx.read_entity(&view, |v, _| {
+            v.host_name() == "here" && !v.running() && v.transcript_text().contains("hello from the fake")
+        })
+    });
+    send(&mut app, "/move local");
+    app.wait_for("the move confirmation", |app| app.vcx.has_pending_prompt());
+    app.vcx.simulate_prompt_answer("Cancel");
+    app.vcx.run_until_parked();
+    assert_eq!(env.agents().len(), 1);
+    assert_eq!(app.vcx.read_entity(&view, |v, _| v.host_name().to_owned()), "here");
+}
+
 /// A remote agent's request is answered from its tile, and the agent started where the draft said, not recorded as
 /// one the app must stop.
 #[gpui::test]
