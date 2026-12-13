@@ -333,6 +333,34 @@ fn picture_png() -> Vec<u8> {
     png
 }
 #[gpui::test]
+fn folded_tool_group_reports_how_many_calls_failed(cx: &mut TestAppContext) {
+    const REPLY: &str = "Finished checking the files.";
+    let say: Say = Arc::new(|body| {
+        if is_title_request(body) {
+            return text_reply("Check files");
+        }
+        match body.matches("\"type\":\"tool_result\"").count() {
+            0 => tool_reply("read-a", "read", &json!({"path": "notes.md"})),
+            1 => tool_reply("read-b", "read", &json!({"path": "missing.md"})),
+            2 => tool_reply("search", "grep", &json!({"pattern": "notes", "path": "notes.md"})),
+            3 => tool_reply("command", "bash", &json!({"command": "echo checked"})),
+            _ => text_reply(REPLY),
+        }
+    });
+    let env = Env::new("[permissions]\nmode = \"yolo\"\n", say);
+    std::fs::write(env.work.join("notes.md"), "Check these notes.\n").unwrap();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "Check the files.");
+    app.wait_for("the completed reply", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.agent().busy() && v.transcript_text().contains(REPLY))
+    });
+
+    app.press("ctrl-shift-r end up y");
+    assert_eq!(app.clipboard().as_deref(), Some("4 tool calls · 1 of 4 failed"));
+}
+
+#[gpui::test]
 fn browse_transcript_explores_and_copies_folded_work(cx: &mut TestAppContext) {
     const COMMAND: &str = "echo outline-check-passed";
     const REPLY: &str = "The outline check passed.";

@@ -87,6 +87,7 @@ struct Node {
     barrier: bool,
     calls: usize,
     failed: bool,
+    call_failures: usize,
     running: bool,
     live: Vec<LiveJob>,
 }
@@ -105,6 +106,7 @@ impl Node {
             barrier: false,
             calls: 0,
             failed: false,
+            call_failures: 0,
             running: false,
             live: Vec::new(),
         }
@@ -166,6 +168,9 @@ impl Node {
         node.running = matches!(&e.block, Block::Call(_)) || !node.live.is_empty();
         if let Some(mut p) = p {
             node.failed |= p.failed;
+            if p.failed {
+                node.call_failures = node.calls;
+            }
             if p.activity == Activity::Delegate
                 && let Some(job) = linked_job
             {
@@ -196,6 +201,7 @@ impl Node {
     fn group(row: RowId, label: String, subject: String, own: Vec<BlockId>, children: Vec<Node>) -> Self {
         let calls = children.iter().map(|n| n.calls).sum();
         let failed = children.iter().any(|n| n.failed);
+        let call_failures = children.iter().map(|n| n.call_failures).sum::<usize>();
         let running = children.iter().any(|n| n.running);
         let required = children.iter().any(|n| n.required);
         let has_open_detail = children.iter().any(|n| n.has_open_detail);
@@ -222,8 +228,12 @@ impl Node {
             [j] => Some(format!("{} {} · {}", single_line(&j.name), j.status().to_lowercase(), j.seconds)),
             jobs => Some(count(jobs.len(), "active job", "active jobs")),
         };
-        let facts =
-            [failed.then_some("Failed".to_string()), activity].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let failure = if call_failures > 0 && matches!(row.kind, RowKind::Work | RowKind::Explore) {
+            Some(format!("{call_failures} of {calls} failed"))
+        } else {
+            failed.then(|| "Failed".to_string())
+        };
+        let facts = [failure, activity].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         Self {
             row: Some(row),
             own,
@@ -236,6 +246,7 @@ impl Node {
             barrier: false,
             calls,
             failed,
+            call_failures,
             running,
             live,
         }

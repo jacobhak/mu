@@ -97,7 +97,7 @@ When subagent spend is available, the session footer shows it after the session'
 
 - **Live jobs.** Active subagents and background commands stay at the end of the transcript. Subagent tool history starts folded; open the group to inspect the calls. When a job finishes, its live card disappears and its result stays in history.
 
-- **Tool calls.** Groups and details stay folded by default, even while output streams. Open a group to see its calls. Expand a bash command to see the full command and live output. Finishing a call doesn’t close details you opened.
+- **Tool calls.** Groups and details stay folded by default, even while output streams. A group with failed calls shows how many failed (for example, **1 of 4 failed**). Open it to see which calls failed. Expand a bash command to see the full command and live output. Finishing a call doesn’t close details you opened.
 
 - **Selecting and copying.** Dragging inside a text block selects characters (double-click selects a word, triple-click selects the paragraph or code line), and dragging across blocks selects whole blocks (tinted); the platform's copy key (Cmd+C) copies the selection. With nothing selected, Cmd+C is the composer's. There is no copy button.
 - **Quote part of a reply**: `Ctrl+R` opens the [reply picker](reply-picker.md) on the latest finished reply. You can also right-click an assistant block and choose **Pick Reply…**. Click a sentence to mark or unmark it, drag across words to select them, then click **Quote** or press Enter.
