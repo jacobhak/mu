@@ -39,8 +39,8 @@ err_percent = 70
 err_tokens = 500000
 # wrap = false        # true: a footer too wide for the terminal flows onto more lines instead of dropping segments from its end
 
-# [autocompact]       # compact ahead of prompt cache expiry (idle, while blocked on a tool/wait, or before the next request if already expired; 5m cache TTL), across all providers and subagents. Off unless before_cache_expiry is set
-# before_cache_expiry = "1m"   # how long before the expiry to compact: "90s", "1m"; must be under 5m, else it warns and the feature stays off
+# [autocompact]       # compact a session idle this long since its last reply (waiting for a prompt, or blocked on a tool/wait), across all providers and subagents. Off unless after_idle is set
+# after_idle = "4m"            # pick less than the provider's prompt cache lifetime, so the summary is made while the cache is warm; a deadline missed by more than a minute (the machine slept) is skipped, never made up at the next request
 # min_tokens = 200000          # only a context of more than this many tokens is compacted; smaller ones are left to expire
 
 [permissions]

@@ -2140,116 +2140,159 @@ fn cached_reply(text: &str, age_ms: i64) -> Result<Message, ProviderError> {
     Ok(m)
 }
 
-fn autocompact_cfg(lead: Option<&str>, min_tokens: u64) -> Configs {
+fn autocompact_cfg(after_idle: Option<&str>, min_tokens: u64) -> Configs {
     let mut cfg = Configs::default();
-    cfg.mu.autocompact = mu_base::config::MuAutocompact { before_cache_expiry: lead.map(String::from), min_tokens };
+    cfg.mu.autocompact = mu_base::config::MuAutocompact { after_idle: after_idle.map(String::from), min_tokens };
     cfg
 }
 
+const FOUR_MIN: i64 = 4 * 60_000;
+
+/// A reply with tool call `bash`, `age_ms` ago, that read the prompt cache.
+fn cached_tool_reply(age_ms: i64) -> Result<Message, ProviderError> {
+    let mut m = assistant(
+        vec![Block::ToolCall { id: "c1".into(), name: "bash".into(), arguments: json!({"command": "echo hi"}) }],
+        StopReason::ToolUse,
+    );
+    if let Message::Assistant { usage, timestamp, .. } = &mut m {
+        usage.cache_read = 1000;
+        *timestamp = mu_base::message::now_ms() - age_ms;
+    }
+    Ok(m)
+}
+
 #[test]
-fn an_idle_session_is_compacted_ahead_of_its_cache_expiring_and_only_once() {
+fn an_idle_session_is_compacted_after_its_idle_time_and_only_once() {
     run(async {
         let script = vec![summary_reply("SUMMARY")];
         let (mut a, mut rx) =
-            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("1m"), 50_000)).await;
-        let (at, wait) = a.idle_compact_due().expect("a big context with a warm cache is due");
-        assert!(wait <= std::time::Duration::from_secs(240), "{wait:?}");
-        a.idle_compact(at).await;
+            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("4m"), 50_000)).await;
+        let autocompact::Idle::Waiting { anchor, wait } = a.autocompact_state() else {
+            panic!("a big context waits for its idle time: {:?}", a.autocompact_state())
+        };
+        assert!(wait <= std::time::Duration::from_secs(240) && wait > std::time::Duration::from_secs(230), "{wait:?}");
+        a.idle_compact(anchor).await;
         let events = drain(&mut rx);
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
         assert!(errors(&events).is_empty());
         assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("SUMMARY"));
-        assert!(a.idle_compact_due().is_none(), "the cache it was due for is spent");
+        assert_eq!(a.autocompact_state(), autocompact::Idle::Off, "nothing new to compact since");
     });
 }
 
 #[test]
-fn a_failed_idle_compaction_is_not_attempted_again_for_the_same_cache() {
+fn a_failed_idle_compaction_is_not_attempted_again_for_the_same_reply() {
     run(async {
         let script = vec![Err(ProviderError::Fatal("summariser down".into()))];
         let (mut a, mut rx) =
-            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("1m"), 50_000)).await;
-        let (at, _) = a.idle_compact_due().expect("due");
-        a.idle_compact(at).await;
+            long_history_cached(cached_reply("hello", FOUR_MIN), script, autocompact_cfg(Some("4m"), 50_000)).await;
+        let autocompact::Idle::Due { anchor } = a.autocompact_state() else { panic!("{:?}", a.autocompact_state()) };
+        a.idle_compact(anchor).await;
         assert!(errors(&drain(&mut rx)).iter().any(|m| m.starts_with("compaction failed")));
-        assert!(a.idle_compact_due().is_none());
+        assert_eq!(a.autocompact_state(), autocompact::Idle::Done);
     });
 }
 
 #[test]
 fn idle_compaction_waits_for_its_config_and_min_tokens_and_works_across_providers_and_subagents() {
     run(async {
-        for (cfg, reply, why) in [
-            (autocompact_cfg(None, 50_000), cached_reply("hello", 0), "off unless before_cache_expiry is set"),
-            (autocompact_cfg(Some("1m"), 500_000), cached_reply("hello", 0), "context under min_tokens"),
+        for (cfg, why) in [
+            (autocompact_cfg(None, 50_000), "off unless after_idle is set"),
+            (autocompact_cfg(Some("4m"), 500_000), "context under min_tokens"),
         ] {
-            let (a, _rx) = long_history_cached(reply, vec![], cfg).await;
-            assert!(a.idle_compact_due().is_none(), "{why}");
+            let (a, _rx) = long_history_cached(cached_reply("hello", 0), vec![], cfg).await;
+            assert_eq!(a.autocompact_state(), autocompact::Idle::Off, "{why}");
         }
-        // Expired cache is immediately due (delay = 0), not skipped.
+        // The idle time is absolute: an hour is fine for a provider whose cache lives longer.
         let (a, _rx) =
-            long_history_cached(cached_reply("hello", 6 * 60_000), vec![], autocompact_cfg(Some("1m"), 50_000)).await;
-        let (_, delay) = a.idle_compact_due().expect("expired cache is still due");
-        assert_eq!(delay, std::time::Duration::ZERO);
-        assert!(a.autocompact_due_now().is_some());
+            long_history_cached(cached_reply("hello", 0), vec![], autocompact_cfg(Some("55m"), 50_000)).await;
         assert!(
-            a.idle_compact_pending().is_none(),
-            "no timer compacts a cache that already expired, e.g. across a sleep"
+            matches!(a.autocompact_state(), autocompact::Idle::Waiting { wait, .. } if wait > std::time::Duration::from_secs(54 * 60))
         );
 
         // Providers that omit cache metrics, subagents, claude-code and antigravity all schedule the same.
-        let (mut a, _rx) = long_history_cached(
-            Ok(assistant(vec![Block::text("hello")], StopReason::Stop)),
-            vec![],
-            autocompact_cfg(Some("1m"), 50_000),
-        )
-        .await;
-        assert!(a.idle_compact_due().is_some(), "provider without cache metrics");
+        let mut uncached = assistant(vec![Block::text("hello")], StopReason::Stop);
+        if let Message::Assistant { timestamp, .. } = &mut uncached {
+            *timestamp = mu_base::message::now_ms();
+        }
+        let (mut a, _rx) = long_history_cached(Ok(uncached), vec![], autocompact_cfg(Some("4m"), 50_000)).await;
+        let scheduled = |a: &Agent| matches!(a.autocompact_state(), autocompact::Idle::Waiting { .. });
+        assert!(scheduled(&a), "provider without cache metrics");
         a.run.subagent = true;
-        assert!(a.idle_compact_due().is_some(), "subagent");
+        assert!(scheduled(&a), "subagent");
         a.model.model = ModelSpec::claude_code("sonnet");
-        assert!(a.idle_compact_due().is_some(), "claude-code");
+        assert!(scheduled(&a), "claude-code");
         a.model.model = ModelSpec::antigravity("gemini-4");
-        assert!(a.idle_compact_due().is_some(), "antigravity");
+        assert!(scheduled(&a), "antigravity");
     });
 }
 
 #[test]
-fn autocompact_runs_before_next_request_when_cache_expired() {
+fn a_prompt_after_a_missed_idle_deadline_does_not_compact() {
     run(async {
-        let script = vec![summary_reply("EXPIRED_SUMMARY"), Ok(assistant(vec![Block::text("done")], StopReason::Stop))];
+        let script = vec![Ok(assistant(vec![Block::text("done")], StopReason::Stop))];
         let (mut a, mut rx) =
-            long_history_cached(cached_reply("hello", 6 * 60_000), script, autocompact_cfg(Some("1m"), 50_000)).await;
+            long_history_cached(cached_reply("hello", 46 * 60_000), script, autocompact_cfg(Some("4m"), 50_000)).await;
+        assert_eq!(a.autocompact_state(), autocompact::Idle::Missed, "e.g. the machine slept");
         a.turn(Some("continue".to_string().into())).await;
-        let events = drain(&mut rx);
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
-        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("EXPIRED_SUMMARY"));
+        assert!(!drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert!(a.compaction.state.is_none());
+    });
+}
+
+#[test]
+fn a_tool_call_that_outlasts_a_missed_idle_deadline_does_not_compact_before_the_next_request() {
+    // The tool reply's deadline is long past when its calls start, as after a long `wait`.
+    run(async {
+        let script = vec![cached_tool_reply(46 * 60_000), Ok(assistant(vec![Block::text("done")], StopReason::Stop))];
+        let (mut a, mut rx) =
+            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("4m"), 50_000)).await;
+        a.turn(Some("run build".to_string().into())).await;
+        assert!(!drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert!(a.compaction.state.is_none());
+        assert!(a.ports.providers.scripted.borrow().is_empty(), "no summary request was made");
     });
 }
 
 #[test]
 fn autocompact_runs_in_background_during_foreground_tool() {
     run(async {
-        let mut tool_reply = assistant(
-            vec![Block::ToolCall { id: "c1".into(), name: "bash".into(), arguments: json!({"command": "echo hi"}) }],
-            StopReason::ToolUse,
-        );
-        if let Message::Assistant { usage, timestamp, .. } = &mut tool_reply {
-            usage.cache_read = 1000;
-            // Already within the 1m lead so the background timer fires immediately during `run_calls`.
-            *timestamp = mu_base::message::now_ms() - 250_000;
-        }
         let script = vec![
-            Ok(tool_reply),
+            // Due when the calls start, so the background timer fires at once during `run_calls`.
+            cached_tool_reply(FOUR_MIN),
             summary_reply("BG_SUMMARY"),
             Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
         ];
         let (mut a, mut rx) =
-            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("1m"), 50_000)).await;
+            long_history_cached(cached_reply("hello", 0), script, autocompact_cfg(Some("4m"), 50_000)).await;
         a.turn(Some("run build".to_string().into())).await;
         let events = drain(&mut rx);
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
         assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("BG_SUMMARY"));
+    });
+}
+
+#[test]
+fn the_idle_loop_compacts_a_due_session_without_a_prompt() {
+    run(async {
+        let script = vec![summary_reply("IDLE_SUMMARY")];
+        let (a, mut rx) =
+            long_history_cached(cached_reply("hello", FOUR_MIN), script, autocompact_cfg(Some("4m"), 50_000)).await;
+        drain(&mut rx);
+        let (tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let watcher = tokio::task::spawn_local(async move {
+            let mut compacted = false;
+            while let Some(ev) = rx.recv().await {
+                compacted |= matches!(ev, AgentEvent::Compacted { .. });
+                if compacted && matches!(ev, AgentEvent::TurnEnd { .. }) {
+                    tx.send(Command::Exit).unwrap();
+                    break;
+                }
+            }
+            compacted
+        });
+        a.run(cmd_rx).await;
+        assert!(watcher.await.unwrap());
     });
 }
 
