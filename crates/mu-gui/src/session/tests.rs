@@ -2287,6 +2287,22 @@ fn the_todo_list_is_an_overlay_that_folds(cx: &mut TestAppContext) {
     let keys = view.read_with(vcx, |v, _| crate::views::transcript::keys(&v.agent, &v.transcript));
     assert!(keys.is_empty(), "the list is not a unit of the transcript");
     let head = vcx.debug_bounds("todo-overlay-head").expect("the overlay is drawn");
+    view.update_in(vcx, |v, window, cx| v.set_tile(false, true, window, cx));
+    let body = vcx.debug_bounds("todo-overlay-body").unwrap();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let panel = window
+            .painted_quads()
+            .into_iter()
+            .find(|q| {
+                q.bounds.contains(&head.center().scale(scale))
+                    && q.bounds.contains(&body.center().scale(scale))
+                    && q.bounds.size.width < window.viewport_size().width.scale(scale)
+            })
+            .expect("one panel covers the header and tasks");
+        assert_eq!(panel.background.as_solid().unwrap().a, 1.0, "a dimmed todo must hide the transcript");
+    });
     vcx.simulate_click(head.center(), Modifiers::none());
     view.read_with(vcx, |v, _| assert!(!v.todo_open, "a click on the header folds the list"));
 }
