@@ -203,6 +203,9 @@ impl TileView {
             if let Some(diff) = &self.pr_diff {
                 diff.update(cx, |diff, cx| diff.set_hints(self.km.clone(), on, cx));
             }
+            if let Some(usage) = &self.usage {
+                usage.update(cx, |usage, cx| usage.set_hints(on, cx));
+            }
             cx.notify();
         }
     }
@@ -272,7 +275,8 @@ impl TileView {
         cx: &mut Context<Self>,
     ) {
         let t = self.t.clone();
-        self.usage = Some(cx.new(|cx| crate::usage_panel::UsagePanel::new(t, home, host, cx)));
+        let hints = self.hints;
+        self.usage = Some(cx.new(|cx| crate::usage_panel::UsagePanel::new(t, home, host, hints, cx)));
     }
 
     /// Where the PR panel reads its PR from (`None`: PR features are off).

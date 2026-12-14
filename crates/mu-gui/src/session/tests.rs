@@ -1785,6 +1785,35 @@ fn another_folder_on_a_remote_is_typed_and_taken_with_return(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn folder_field_offers_tab_completion_arrows_and_click_navigation(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+    press_place(vcx, &view, tile::Press::Row(1));
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    let last = view.read_with(vcx, |v, _| v.place_rows()).len() - 1;
+    press_place(vcx, &view, tile::Press::Row(last));
+
+    // Tab completes common prefix first, then the first candidate on a second Tab.
+    view.update(vcx, |v, _| v.set_dir_candidates(vec!["~/code-a/".into(), "~/code-b/".into()]));
+    assert!(typed(vcx, &view, Key::plain(KeyCode::Tab)));
+    assert_eq!(view.read_with(vcx, |v, _| v.draft_typing()).as_deref(), Some("~/code-"));
+    assert!(typed(vcx, &view, Key::plain(KeyCode::Tab)));
+    assert_eq!(view.read_with(vcx, |v, _| v.draft_typing()).as_deref(), Some("~/code-a/"));
+
+    // Clicking a candidate fills it into the field for further drilling.
+    view.update(vcx, |v, _| v.set_dir_candidates(vec!["~/code-a/one/".into(), "~/code-a/two/".into()]));
+    press_place(vcx, &view, tile::Press::Dir(1));
+    assert_eq!(view.read_with(vcx, |v, _| v.draft_typing()).as_deref(), Some("~/code-a/two/"));
+
+    // Down selects a row and Return confirms it (stripping trailing slash).
+    view.update(vcx, |v, _| v.set_dir_candidates(vec!["~/code-a/two/alpha/".into(), "~/code-a/two/beta/".into()]));
+    assert!(typed(vcx, &view, Key::plain(KeyCode::Down)));
+    assert!(typed(vcx, &view, Key::plain(KeyCode::Down)));
+    assert!(typed(vcx, &view, Key::plain(KeyCode::Enter)));
+    assert_eq!(draft_place(vcx, &view), (remote("dev-vm"), "~/code-a/two/beta".into()));
+}
+
+#[gpui::test]
 fn escape_and_a_click_outside_close_a_pop_up_and_the_field_keeps_nothing(cx: &mut TestAppContext) {
     let (view, vcx) = draft_with_places(cx);
     press_place(vcx, &view, tile::Press::Place(tile::Open::Host));

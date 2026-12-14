@@ -20,6 +20,13 @@ pub enum DraftHost {
     Remote(String),
 }
 
+/// How to reach a remote host to list directories for "Other Folder…".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirTarget {
+    Host(String),
+    Observer { command: String, key: Option<PathBuf> },
+}
+
 /// The hosts and folders a draft can pick from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Places {
@@ -29,6 +36,8 @@ pub struct Places {
     local: Vec<PathBuf>,
     /// The same for the rows of each remote.
     remote: HashMap<String, Vec<PathBuf>>,
+    /// How to query `complete_dirs` on each remote host.
+    dir_targets: HashMap<String, DirTarget>,
 }
 
 impl Places {
@@ -49,7 +58,19 @@ impl Places {
                 Some((r.host_label().to_string(), started.max(r.modified.map_or(0, unix)), cwd))
             })
             .collect();
-        Self::stamped(roster.targets.keys().cloned().collect(), local, remote)
+        let mut dir_targets: HashMap<String, DirTarget> =
+            roster.host_commands.iter().map(|(name, cmd)| (name.clone(), DirTarget::Host(cmd.clone()))).collect();
+        for row in &roster.remote {
+            if let (Some(name), Some(command)) = (&row.host, &row.attach) {
+                dir_targets.entry(name.clone()).or_insert_with(|| DirTarget::Observer {
+                    command: command.clone(),
+                    key: row.state_key.as_ref().map(PathBuf::from),
+                });
+            }
+        }
+        let mut places = Self::stamped(roster.targets.keys().cloned().collect(), local, remote);
+        places.dir_targets = dir_targets;
+        places
     }
 
     /// The places from folders with the unix second an agent last ran in them.
@@ -64,7 +85,13 @@ impl Places {
             remotes,
             local: newest_first(local),
             remote: by_host.into_iter().map(|(host, dirs)| (host, newest_first(dirs))).collect(),
+            dir_targets: HashMap::new(),
         }
+    }
+
+    /// How to reach `host` for directory completion, if known.
+    pub fn dir_target(&self, host: &str) -> Option<&DirTarget> {
+        self.dir_targets.get(host)
     }
 
     /// This machine, then the remotes by name.

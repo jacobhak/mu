@@ -319,6 +319,8 @@ pub struct Roster {
     pub targets: HashMap<String, Vec<String>>,
     /// Remotes whose configured sources advertise a trusted host command.
     pub trusted_hosts: HashSet<String>,
+    /// Standalone host command for each remote that advertises one (`mu --host`), by remote name.
+    pub host_commands: HashMap<String, String>,
     /// The commands that update or describe a remote's `mu`, and how many of its agents run an older build, by
     /// remote name.
     pub maintain: HashMap<String, Maintain>,

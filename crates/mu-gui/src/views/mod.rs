@@ -357,12 +357,6 @@ impl Glyph {
         self.svg = self.svg.text_color(color);
         self
     }
-
-    /// Draws the icon at rest (no compositor rotation).
-    pub fn still(mut self) -> Self {
-        self.spin = false;
-        self
-    }
 }
 
 impl RenderOnce for Glyph {
@@ -391,17 +385,16 @@ pub fn icon(i: Icon, s: TextStyle, color: Hsla) -> Glyph {
     Glyph { svg, spin: i == Icon::Loader }
 }
 
-/// An agent's state as an icon whose shape, not only its colour, tells the states apart. Drawn at rest so background
-/// agent rows do not keep the GPU spinning.
+/// An agent's state as an icon whose shape, not only its colour, tells the states apart.
 pub fn state_icon(t: &Theme, state: AgentState, s: TextStyle) -> Glyph {
     let (i, c) = match state {
         AgentState::NeedsYou => (Icon::Flag, t.warn),
-        AgentState::Running => (Icon::Loader, t.accent),
+        AgentState::Running => (Icon::CircleDot, t.accent),
         AgentState::Idle => (Icon::Circle, t.tertiary),
         AgentState::Finished => (Icon::CircleCheck, t.ok),
         AgentState::Failed => (Icon::CircleX, t.err),
     };
-    icon(i, s, c).still()
+    icon(i, s, c)
 }
 
 /// `state_icon` inside a list row: on the focused accent selection it takes the selection's text colour.
@@ -584,7 +577,7 @@ pub fn segmented_click(
     route: impl Fn(usize) -> press::KeyRoute,
     on_select: SegSelect,
 ) -> Div {
-    segmented_click_named(t, "seg", labels, selected, route, on_select)
+    segmented_click_named(t, "seg", labels, None, selected, route, on_select)
 }
 
 /// A segmented control with stable IDs and debug selectors of the form `<id>-<index>`.
@@ -592,6 +585,7 @@ fn segmented_click_named(
     t: &Theme,
     id: &'static str,
     labels: &[&'static str],
+    hints: Option<&[&'static str]>,
     selected: usize,
     route: impl Fn(usize) -> press::KeyRoute,
     on_select: SegSelect,
@@ -607,23 +601,30 @@ fn segmented_click_named(
         .bg(t.fill)
         .children(labels.iter().enumerate().map(|(i, l)| {
             let on_select = on_select.clone();
-            press::pressable_fill(
+            let hint = hints.and_then(|keys| keys.get(i).copied());
+            let seg = press::pressable_fill(
                 press::item_id(id, i),
                 small(t)
                     .flex()
                     .flex_1()
                     .items_center()
                     .justify_center()
+                    .gap(pt(metrics::GRID))
                     .h(pt(metrics::CONTROL_H_SM))
                     .px(pt(metrics::PAD))
                     .rounded(pt(metrics::capsule(metrics::CONTROL_H_SM)))
                     .when(i == selected, |d| d.bg(t.raised).text_color(t.label).shadow_sm())
-                    .child(*l),
+                    .child(*l)
+                    .children(hint.map(|k| key_hint_inline(t, k))),
                 None,
                 route(i),
                 move |_, window, cx| on_select(i, window, cx),
             )
-            .debug_selector(move || format!("{id}-{i}"))
+            .debug_selector(move || format!("{id}-{i}"));
+            match hint {
+                Some(k) => press::tip(seg, format!("{l}  {k}")),
+                None => seg,
+            }
         }))
 }
 
@@ -739,10 +740,9 @@ mod tests {
     }
 
     #[test]
-    fn state_icon_draws_running_at_rest() {
+    fn state_icon_does_not_spin_for_running() {
         let t = Theme::build(0);
         assert!(icon(Icon::Loader, ty::BODY, t.accent).spin);
-        assert!(!icon(Icon::Loader, ty::BODY, t.accent).still().spin);
         assert!(!state_icon(&t, AgentState::Running, ty::BODY).spin);
     }
 }

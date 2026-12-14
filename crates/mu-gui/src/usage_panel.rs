@@ -55,6 +55,7 @@ pub(crate) struct UsagePanel {
     home: Home,
     host: HostProxy,
     scope: String,
+    hints: bool,
     tab: Tab,
     range: UsageRange,
     reports: Reports,
@@ -64,13 +65,14 @@ pub(crate) struct UsagePanel {
 }
 
 impl UsagePanel {
-    pub(crate) fn new(theme: Theme, home: Home, host: HostProxy, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(theme: Theme, home: Home, host: HostProxy, hints: bool, cx: &mut Context<Self>) -> Self {
         let scope = format!("Profile: {}", home.profile().unwrap_or("default"));
         let mut panel = Self {
             theme,
             home,
             host,
             scope,
+            hints,
             tab: Tab::Limits,
             range: UsageRange::Days7,
             reports: Reports::default(),
@@ -85,6 +87,13 @@ impl UsagePanel {
     pub(crate) fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
+    }
+
+    pub(crate) fn set_hints(&mut self, hints: bool, cx: &mut Context<Self>) {
+        if self.hints != hints {
+            self.hints = hints;
+            cx.notify();
+        }
     }
 
     fn query(&mut self, cx: &mut Context<Self>) {
@@ -159,12 +168,16 @@ impl UsagePanel {
     fn draw(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = cx.weak_entity();
         let range = tab.clone();
+        let refresh = tab.clone();
         let actions = Actions {
             tab: Rc::new(move |i, _, cx| {
                 gone::update(&tab, cx, |this, cx| this.select_tab(TABS[i], cx));
             }),
             range: Rc::new(move |i, _, cx| {
                 gone::update(&range, cx, |this, cx| this.select_range(RANGES[i], cx));
+            }),
+            refresh: Rc::new(move |_, cx| {
+                gone::update(&refresh, cx, |this, cx| this.query(cx));
             }),
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
@@ -184,6 +197,7 @@ impl UsagePanel {
                 notes: &notes,
                 now,
                 scope: &self.scope,
+                hints: self.hints,
             },
             actions,
             &self.scroll,

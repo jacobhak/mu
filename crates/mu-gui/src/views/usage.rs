@@ -1,14 +1,18 @@
 //! Renders profile usage from a snapshot; the owning pane handles queries and selection.
-use super::{Icon, SegSelect, card, chart, icon, meta, row, segmented_click_named, separator, small, text};
+use super::{
+    Icon, SegSelect, button, card, chart, icon, key_hint_inline, meta, row, segmented_click_named, separator, small,
+    text,
+};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{Note, copy, note_line, press};
 use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, ScrollHandle, SharedString, div, relative};
+use gpui::{AnyElement, App, Div, ScrollHandle, SharedString, Window, div, relative};
 use mu_base::chart::{Chart, Kind, Series};
 use mu_front::host::usage::view::{self as usage, HostNote, Metric, Severity};
 use mu_front::host::usage::{AccountLimits, LimitsSource, MergedUsage, UsageLimit, UsageRange, UsageTotals};
 use std::cmp::Reverse;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -44,16 +48,51 @@ pub struct Data<'a> {
     /// Unix milliseconds.
     pub now: i64,
     pub scope: &'a str,
+    pub hints: bool,
 }
+
+pub type RefreshAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub struct Actions {
     pub tab: SegSelect,
     pub range: SegSelect,
+    pub refresh: RefreshAction,
 }
 
 pub fn render(t: &Theme, data: &Data<'_>, actions: Actions, scroll: &ScrollHandle) -> AnyElement {
     let selected_tab = data.tab.index();
     let selected_range = RANGES.iter().position(|range| *range == data.range).expect("all usage ranges");
+    let tab_keys: &[&'static str] = &["L", "C", "T"];
+    let range_keys: &[&'static str] = &["1", "2", "3", "4"];
+    let on_refresh = actions.refresh;
+    let refresh = press::tip(
+        press::pressable_fill(
+            "usage-refresh",
+            // gate: allow(raw-button) lone refresh button in the usage toolbar
+            button(t, "Refresh", false).gap(pt(metrics::GRID)).children(data.hints.then(|| key_hint_inline(t, "R"))),
+            Some(t.border),
+            press::KeyRoute::Nav("R"),
+            move |_, window, cx| on_refresh(window, cx),
+        )
+        .debug_selector(|| "usage-refresh".into()),
+        if data.hints { "Refresh  R" } else { "Refresh" },
+    );
+    let right = div()
+        .flex()
+        .items_center()
+        .gap(pt(metrics::STACK))
+        .children((data.tab != Tab::Limits).then(|| {
+            segmented_click_named(
+                t,
+                "usage-range",
+                &RANGES.map(usage::range_label),
+                data.hints.then_some(range_keys),
+                selected_range,
+                |i| press::KeyRoute::Nav(range_keys[i]),
+                actions.range,
+            )
+        }))
+        .child(refresh);
     let bar = line()
         .flex_wrap()
         .px(pt(metrics::PAD_WIDE))
@@ -62,22 +101,12 @@ pub fn render(t: &Theme, data: &Data<'_>, actions: Actions, scroll: &ScrollHandl
             t,
             "usage-tab",
             &TABS.map(Tab::label),
+            data.hints.then_some(tab_keys),
             selected_tab,
-            |i| press::KeyRoute::Nav(["L", "C", "T"][i]),
+            |i| press::KeyRoute::Nav(tab_keys[i]),
             actions.tab,
         ))
-        .children((data.tab != Tab::Limits).then(|| {
-            segmented_click_named(
-                t,
-                "usage-range",
-                &RANGES.map(usage::range_label),
-                selected_range,
-                |i| press::KeyRoute::Nav(["1", "2", "3", "4"][i]),
-                actions.range,
-            )
-        }));
-    let range_hint = if data.tab == Tab::Limits { "" } else { " · 1–4 range" };
-    let hint = format!("L/C/T or Tab switch tabs{range_hint} · {} scroll · R refresh · Esc close", copy::keys("↑ / ↓"));
+        .child(right);
     let body = match data.tab {
         Tab::Limits => limits(t, data),
         Tab::Cost => history(t, data, Metric::Cost),
@@ -92,7 +121,6 @@ pub fn render(t: &Theme, data: &Data<'_>, actions: Actions, scroll: &ScrollHandl
         .bg(t.window)
         .child(header(t, data.scope))
         .child(bar)
-        .child(meta(t).px(pt(metrics::PAD_WIDE)).pb(pt(metrics::PAD)).child(hint))
         .child(separator(t))
         .child(
             div()

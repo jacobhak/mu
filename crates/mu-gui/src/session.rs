@@ -134,6 +134,137 @@ struct Draft {
     open: Option<tile::Open>,
     sel: usize,
     typing: Option<String>,
+    /// Live directory candidates for the remote "Other Folder…" field.
+    dir_complete: Option<DirCompletion>,
+}
+
+struct DirCompletion {
+    tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    dirs: Vec<String>,
+    sel: Option<usize>,
+    loading: bool,
+    error: Option<String>,
+    _task: Option<Task<()>>,
+}
+
+/// Normalises what is typed in "Other Folder…" into a `complete_dirs` query on the remote host.
+fn dir_query(typed: &str) -> String {
+    let trimmed = typed.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        "~/".into()
+    } else if trimmed.starts_with('/') || trimmed.starts_with('~') {
+        trimmed.into()
+    } else {
+        format!("~/{trimmed}")
+    }
+}
+
+/// Longest common prefix of `items`, on a UTF-8 character boundary.
+fn common_prefix(items: &[String]) -> String {
+    let Some((first, rest)) = items.split_first() else { return String::new() };
+    let mut len = first.len();
+    for item in rest {
+        len = first
+            .char_indices()
+            .zip(item.chars())
+            .take_while(|&((_, a), b)| a == b)
+            .last()
+            .map_or(0, |((i, a), _)| i + a.len_utf8())
+            .min(len);
+        if len == 0 {
+            break;
+        }
+    }
+    first[..len].to_string()
+}
+
+/// What pressing Tab fills into "Other Folder…" given `typed`, `dirs`, and an arrow-highlighted `sel`.
+fn tab_complete(typed: &str, dirs: &[String], sel: Option<usize>) -> Option<String> {
+    if dirs.is_empty() {
+        return None;
+    }
+    if let Some(i) = sel
+        && let Some(picked) = dirs.get(i)
+    {
+        return Some(picked.clone());
+    }
+    if dirs.len() == 1 {
+        return Some(dirs[0].clone());
+    }
+    let query = dir_query(typed);
+    let lcp = common_prefix(dirs);
+    if lcp.len() > query.len() { Some(lcp) } else { Some(dirs[0].clone()) }
+}
+
+/// Normalises a confirmed folder path: keeps `/` as `/`, `~/` as `~`, otherwise strips trailing `/`.
+fn clean_dir(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        "/"
+    } else if trimmed == "~/" {
+        "~"
+    } else {
+        trimmed.trim_end_matches('/')
+    }
+}
+
+async fn remote_dir_worker(
+    home: Home,
+    target: crate::places::DirTarget,
+    mut queries: tokio::sync::mpsc::UnboundedReceiver<String>,
+    results: tokio::sync::mpsc::UnboundedSender<(String, Result<Vec<String>, String>)>,
+) {
+    let (cmd, key, host_only) = match target {
+        crate::places::DirTarget::Host(cmd) => (cmd, None, true),
+        crate::places::DirTarget::Observer { command, key } => (command, key, false),
+    };
+    let link = mu_front::attach::Link::new(&home, cmd, key);
+    let (notice, _) = tokio::sync::mpsc::unbounded_channel();
+    let host = mu_common::host::name();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let who = mu_front::attach::Who {
+        client: format!("dir-complete-{host}-{}-{n}", std::process::id()),
+        host,
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let join = mu_front::attach::Join {
+        reconnect: false,
+        take: false,
+        role: if host_only { mu_base::wire::Role::Control } else { mu_base::wire::Role::Observe },
+        attend: false,
+        host_only,
+        history: mu_base::wire::History::None,
+    };
+    let mut conn = match mu_front::attach::connect(&link, &notice, &who, join).await {
+        Ok((conn, _)) => conn,
+        Err(why) => {
+            let msg = match why {
+                mu_front::attach::Refused::Failed(msg) => msg,
+                mu_front::attach::Refused::Wire(_) => "Update mu on this host to list folders.".into(),
+                mu_front::attach::Refused::Busy { host, .. } => format!("Busy with {host}."),
+            };
+            ux::gone::send(results.send((String::new(), Err(msg))));
+            return;
+        }
+    };
+    let mut calls = mu_front::attach::HostCalls { conn: &mut conn, next: 0 };
+    while let Some(mut query) = queries.recv().await {
+        while let Ok(newer) = queries.try_recv() {
+            query = newer;
+        }
+        let reply = calls
+            .call_with_timeout(
+                mu_front::host::cwd::COMPLETE_DIRS,
+                mu_front::host::encode(&query),
+                Duration::from_secs(5),
+            )
+            .await;
+        let outcome: Result<Vec<String>, String> = mu_front::host::decode(reply);
+        if results.send((query, outcome)).is_err() {
+            break;
+        }
+    }
 }
 
 /// The commands that give a remote agent the settings its draft showed.
@@ -481,6 +612,7 @@ impl SessionView {
             open: None,
             sel: 0,
             typing: None,
+            dir_complete: None,
         });
         self.refresh_commands(window, cx);
         self.refresh_model_sources(window, cx);
@@ -536,6 +668,8 @@ impl SessionView {
             }
             tile::Press::Place(open) => self.toggle_place(open, window, cx),
             tile::Press::Row(n) => self.pick_place(n, window, cx),
+            tile::Press::Dir(n) => self.pick_dir_candidate(n, window, cx),
+            tile::Press::ConfirmDir => self.confirm_dir(window, cx),
             tile::Press::Dismiss => {
                 if let Some(open) = self.close_place(window, cx)
                     && let Some(d) = &mut self.draft
@@ -593,11 +727,109 @@ impl SessionView {
         let d = self.draft.as_mut()?;
         let was = d.open.take();
         d.typing = None;
+        d.dir_complete = None;
         if was.is_some() {
             self.sync_focus(window, cx);
             cx.notify();
         }
         was
+    }
+
+    fn start_dir_completion(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.draft.as_mut() else { return };
+        let DraftHost::Remote(host) = &d.host else { return };
+        let Some(target) = d.places.dir_target(host).cloned() else { return };
+        let initial = dir_query(d.typing.as_deref().unwrap_or(""));
+        let (q_tx, q_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (r_tx, mut r_rx) = tokio::sync::mpsc::unbounded_channel();
+        ux::gone::send(q_tx.send(initial));
+        let home = self.home.clone();
+        if crate::io::connect(move || remote_dir_worker(home, target, q_rx, r_tx)).is_err() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            while let Some((query, outcome)) = r_rx.recv().await {
+                ux::gone::update(&this, cx, |this, cx| {
+                    let Some(d) = this.draft.as_mut() else { return };
+                    let Some(c) = d.dir_complete.as_mut() else { return };
+                    if query.is_empty() {
+                        c.loading = false;
+                        c.error = outcome.err();
+                        cx.notify();
+                        return;
+                    }
+                    let current = d.typing.as_deref().map(dir_query);
+                    if current.as_deref() == Some(query.as_str()) {
+                        match outcome {
+                            Ok(dirs) => {
+                                c.dirs = dirs;
+                                c.error = None;
+                            }
+                            Err(why) => {
+                                c.dirs.clear();
+                                c.error = Some(why);
+                            }
+                        }
+                        c.loading = false;
+                        c.sel = c.sel.filter(|i| *i < c.dirs.len());
+                        cx.notify();
+                    }
+                });
+            }
+            ux::gone::update(&this, cx, |this, cx| {
+                if let Some(c) = this.draft.as_mut().and_then(|d| d.dir_complete.as_mut())
+                    && std::mem::take(&mut c.loading)
+                {
+                    cx.notify();
+                }
+            });
+        });
+        d.dir_complete = Some(DirCompletion {
+            tx: Some(q_tx),
+            dirs: Vec::new(),
+            sel: None,
+            loading: true,
+            error: None,
+            _task: Some(task),
+        });
+    }
+
+    fn query_dir_completion(&mut self) {
+        let Some(d) = self.draft.as_mut() else { return };
+        let Some(typed) = d.typing.as_deref() else { return };
+        let query = dir_query(typed);
+        if let Some(c) = d.dir_complete.as_mut() {
+            c.sel = None;
+            if let Some(tx) = &c.tx {
+                c.loading = true;
+                ux::gone::send(tx.send(query));
+            }
+        }
+    }
+
+    fn pick_dir_candidate(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picked) =
+            self.draft.as_ref().and_then(|d| d.dir_complete.as_ref()).and_then(|c| c.dirs.get(n)).cloned()
+        else {
+            return;
+        };
+        if let Some(d) = self.draft.as_mut() {
+            d.typing = Some(picked);
+        }
+        self.query_dir_completion();
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn confirm_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.draft.as_mut() else { return };
+        let selected = d.dir_complete.as_ref().and_then(|c| c.sel.and_then(|i| c.dirs.get(i)).cloned());
+        let Some(raw) = selected.or_else(|| d.typing.clone()) else { return };
+        let chosen = clean_dir(&raw);
+        if !chosen.is_empty() {
+            d.dir = PathBuf::from(chosen);
+            self.close_place(window, cx);
+        }
     }
 
     /// A row of the open pop-up: a host (the draft moves there, to the folder an agent last ran in on it), a folder,
@@ -625,6 +857,7 @@ impl SessionView {
                     self.choose_folder(window, cx);
                 } else {
                     d.typing = Some(String::new());
+                    self.start_dir_completion(cx);
                     self.focus.focus(window, cx);
                 }
             }
@@ -680,12 +913,37 @@ impl SessionView {
                 self.close_place(window, cx);
                 return true;
             } else if keys::is(&key, Prim::Submit) {
-                let typed = text.trim();
-                if !typed.is_empty()
-                    && let Some(d) = &mut self.draft
+                self.confirm_dir(window, cx);
+                return true;
+            } else if keys::is(&key, Prim::Tab) {
+                if let Some(next) = d.dir_complete.as_ref().and_then(|c| tab_complete(&text, &c.dirs, c.sel)) {
+                    if let Some(d) = &mut self.draft {
+                        d.typing = Some(next);
+                    }
+                    self.query_dir_completion();
+                    cx.notify();
+                }
+                return true;
+            } else if keys::is(&key, Prim::Down) || self.km.hit(&keymap::MENU_NEXT, &key) {
+                if let Some(c) = self.draft.as_mut().and_then(|d| d.dir_complete.as_mut())
+                    && !c.dirs.is_empty()
                 {
-                    d.dir = PathBuf::from(typed);
-                    self.close_place(window, cx);
+                    c.sel = Some(match c.sel {
+                        None => 0,
+                        Some(i) => (i + 1) % c.dirs.len(),
+                    });
+                    cx.notify();
+                }
+                return true;
+            } else if keys::is(&key, Prim::Up) || self.km.hit(&keymap::MENU_PREV, &key) {
+                if let Some(c) = self.draft.as_mut().and_then(|d| d.dir_complete.as_mut())
+                    && !c.dirs.is_empty()
+                {
+                    c.sel = Some(match c.sel {
+                        None | Some(0) => c.dirs.len() - 1,
+                        Some(i) => i - 1,
+                    });
+                    cx.notify();
                 }
                 return true;
             } else if keys::text_edit(&key) == Some(keys::Text::KillLine) {
@@ -700,6 +958,7 @@ impl SessionView {
             if let Some(d) = &mut self.draft {
                 d.typing = Some(text);
             }
+            self.query_dir_completion();
             cx.notify();
             return true;
         }
@@ -736,6 +995,7 @@ impl SessionView {
         let Some(typed) = d.typing.as_mut() else { return false };
         if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
             typed.push_str(text.lines().next().map_or("", str::trim));
+            self.query_dir_completion();
             cx.notify();
         }
         true
@@ -1825,12 +2085,20 @@ impl SessionView {
             }
             None => Vec::new(),
         };
+        let (dirs, dir_sel, dirs_loading, dirs_error) = d
+            .dir_complete
+            .as_ref()
+            .map_or_else(|| (Vec::new(), None, false, None), |c| (c.dirs.clone(), c.sel, c.loading, c.error.clone()));
         Some(tile::Place {
             folder: crate::places::folder_name(&d.dir, home),
             host,
             open: d.open,
             items,
             typing: d.typing.clone(),
+            dirs,
+            dir_sel,
+            dirs_loading,
+            dirs_error,
         })
     }
 
@@ -1843,6 +2111,19 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn draft_place(&self) -> Option<(DraftHost, PathBuf)> {
         self.draft.as_ref().map(|d| (d.host.clone(), d.dir.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dir_candidates(&mut self, dirs: Vec<String>) {
+        if let Some(d) = self.draft.as_mut() {
+            d.dir_complete =
+                Some(DirCompletion { tx: None, dirs, sel: None, loading: false, error: None, _task: None });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_typing(&self) -> Option<String> {
+        self.draft.as_ref().and_then(|d| d.typing.clone())
     }
 
     /// Puts a draft on `host`, in `dir` or, when none is given, where an agent last ran on it (`/remote new`).

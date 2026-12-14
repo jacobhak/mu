@@ -447,13 +447,7 @@ impl Shell {
             .gap(pt(metrics::PAD))
             .child(profile_button)
             // Like the TUI's footer, a count that is zero is left out.
-            .when(running > 0, |d| {
-                d.child(
-                    item()
-                        .child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent).still())
-                        .child(format!("{running} running")),
-                )
-            })
+            .when(running > 0, |d| d.child(item().text_color(t.accent).child(format!("{running} running"))))
             .when(need > 0, |d| {
                 d.child(
                     item()
