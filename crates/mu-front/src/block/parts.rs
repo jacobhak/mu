@@ -77,7 +77,8 @@ pub fn tilde(p: &str, home: Option<&str>) -> String {
 }
 
 /// Header target. A finished call shows the path its tool recorded; a call still running only has
-/// the arguments, where edit's first input line is `[path#tag]` (the model's own text, not output).
+/// the arguments, where edit's first input line is `[path#tag]` or, in sloppy mode, `@@:open path` (the
+/// model's own text, not output).
 pub fn summary(name: &str, args: &Value, meta: Option<&ToolMeta>) -> String {
     if let Some(ToolMeta::File(FileMeta { path, .. })) = meta
         && !path.is_empty()
@@ -86,8 +87,8 @@ pub fn summary(name: &str, args: &Value, meta: Option<&ToolMeta>) -> String {
     }
     if name == "edit" {
         let first = args["input"].as_str().and_then(|s| s.lines().next()).unwrap_or("");
-        let path = match first.strip_prefix("*** Edit File:") {
-            Some(p) => p.trim().trim_end_matches(" all").trim_matches('"'),
+        let path = match first.strip_prefix("@@:open ") {
+            Some(p) => p.trim().trim_matches('"'),
             None => first.strip_prefix('[').unwrap_or(first).split(['#', ']']).next().unwrap_or("").trim(),
         };
         if !path.is_empty() {
@@ -300,7 +301,7 @@ mod tests {
     #[test]
     fn a_running_edit_names_its_file_from_the_arguments() {
         assert_eq!(summary("edit", &json!({"input": "[src/a.rs#B6C1]\n@@"}), None), "src/a.rs");
-        assert_eq!(summary("edit", &json!({"input": "*** Edit File: \"b c.rs\" all\n"}), None), "b c.rs");
+        assert_eq!(summary("edit", &json!({"input": "@@:open \"b c.rs\"\n"}), None), "b c.rs");
     }
 
     #[test]

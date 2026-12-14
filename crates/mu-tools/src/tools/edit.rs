@@ -42,90 +42,39 @@ impl Args {
     }
 }
 
-/// A header's words after `***`, lowercased, with whitespace runs collapsed to one space.
-fn header_words(rest: &str) -> String {
-    rest.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" ")
-}
-
-/// `*** <action> Block: <selector>`, or a malformed block header, which the parser reports itself.
-fn is_block_header(words: &str) -> bool {
-    const ACTIONS: [&str; 9] = [
-        "",
-        "replace ",
-        "delete ",
-        "cut ",
-        "insert ",
-        "insert before ",
-        "insert after ",
-        "paste before ",
-        "paste after ",
-    ];
-    words
-        .split_once("block")
-        .is_some_and(|(head, tail)| ACTIONS.contains(&head) && (tail.is_empty() || tail.starts_with([':', ' '])))
-}
-
-/// The first line that looks like a sloppy-format header but is not one. The parser reads such a line as
-/// body text, so `*** Replace now` would be written into the file. Only unindented lines count: an indented
-/// one is how a literal `*** …` line is written.
-fn near_miss_header(input: &str) -> Option<(usize, &str)> {
-    input.lines().enumerate().find_map(|(i, line)| {
-        let rest = line.strip_prefix("***")?;
-        let spaced = rest.starts_with([' ', '\t']);
-        let words = header_words(rest);
-        if spaced && is_block_header(&words) {
-            return None;
-        }
-        let word = |w: &str| words.strip_prefix(w).filter(|t| t.is_empty() || t.starts_with(' '));
-        let op = ["find", "replace", "insert before", "insert after", "cut", "paste before", "paste after"]
-            .iter()
-            .find_map(|w| word(w));
-        let bad = match op {
-            // An operator header takes no argument, except `all` after `Find`.
-            Some(tail) => !spaced || !(tail.is_empty() || words == "find all"),
-            None => {
-                !spaced
-                    && ["edit file", "find", "replace", "insert", "cut", "paste", "delete"]
-                        .iter()
-                        .any(|w| words.starts_with(w))
-                    || spaced && ["all", "insert", "paste"].iter().any(|w| word(w).is_some())
-            }
-        };
-        bad.then_some((i + 1, line.trim_end()))
-    })
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Header {
-    Edit,
+    Open,
     Find,
     Replace,
     Insert {
         before: bool,
     },
-    /// Cut, Paste and the Block actions: no anchor, no insert body.
+    /// `@@:begin` and `@@:end`: no anchor, no insert body.
     Other,
 }
 
+/// A row as omp-edit's sloppy parser reads it: a header is the whole row, from column zero.
 fn header_of(line: &str) -> Option<Header> {
-    let rest = line.trim().strip_prefix("***")?;
-    if !rest.starts_with([' ', '\t']) {
-        return None;
-    }
-    let words = header_words(rest);
-    if is_block_header(&words) {
-        return Some(Header::Other);
-    }
-    let w: Vec<&str> = words.split(' ').collect();
-    match w.as_slice() {
-        ["find"] | ["find", "all"] => Some(Header::Find),
-        ["replace"] => Some(Header::Replace),
-        ["insert", "before"] => Some(Header::Insert { before: true }),
-        ["insert", "after"] => Some(Header::Insert { before: false }),
-        ["cut"] | ["paste", "before" | "after"] => Some(Header::Other),
-        ["edit", "file", ..] | ["edit", "file:", ..] => Some(Header::Edit),
-        _ => None,
-    }
+    Some(match line.strip_prefix("@@:")? {
+        "find" => Header::Find,
+        "rep" | "repn" => Header::Replace,
+        "before" => Header::Insert { before: true },
+        "after" => Header::Insert { before: false },
+        "begin" | "end" => Header::Other,
+        v if v == "open" || v.starts_with("open ") => Header::Open,
+        _ => return None,
+    })
+}
+
+/// The first row that starts like a sloppy header but is not one (`@@:replace`, `@@:find all`). The parser
+/// reads such a row as text, so it would be written into the file. A row escaped with `\` does not count.
+fn near_miss_header(input: &str) -> Option<(usize, &str)> {
+    input
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.starts_with("@@:") && header_of(line).is_none())
+        .map(|(i, line)| (i + 1, line.trim_end()))
 }
 
 fn trim_blank<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
@@ -134,8 +83,8 @@ fn trim_blank<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
     &lines[start..end]
 }
 
-/// The first `Insert Before/After` whose body repeats the `Find` lines it is anchored on (the anchor goes in
-/// `Find` only; the insert body holds just the new text). Returns the `*** Find` line number and the header.
+/// The first `@@:before`/`@@:after` whose body repeats the `@@:find` rows it is anchored on (the anchor goes in
+/// the find only; the insert body holds just the new text). Returns the `@@:find` line number and the header.
 /// Anchors under 8 non-blank characters (`}`, `end`) are skipped: new code legitimately repeats those.
 fn repeated_anchor(input: &str) -> Option<(usize, &'static str)> {
     fn check(find: &[&str], body: &[&str], before: bool, at: usize) -> Option<(usize, &'static str)> {
@@ -150,7 +99,7 @@ fn repeated_anchor(input: &str) -> Option<(usize, &'static str)> {
             } else {
                 same(&body[..anchor.len()], anchor)
             };
-        hit.then_some((at, if before { "*** Insert Before" } else { "*** Insert After" }))
+        hit.then_some((at, if before { "@@:before" } else { "@@:after" }))
     }
     let (mut find, mut body): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
     let (mut find_at, mut part) = (0, None::<Header>);
@@ -169,7 +118,7 @@ fn repeated_anchor(input: &str) -> Option<(usize, &'static str)> {
             return Some(hit);
         }
         match h {
-            Header::Edit => find.clear(),
+            Header::Open => find.clear(),
             Header::Find => {
                 find.clear();
                 find_at = i + 1;
@@ -193,20 +142,16 @@ fn refuse_malformed(mode: EditMode, input: &str) -> Option<ToolOutput> {
     }
     if let Some((n, line)) = near_miss_header(input) {
         return Some(ToolOutput::err(format!(
-            "Line {n}, `{line}`, looks like an edit header but is not one, so it would be written into the file as \
-             text. Headers are `*** Edit File: <path>` (with ` all` after the path to change every match), \
-             `*** Find` or `*** Find all`, then one of `*** Replace`, `*** Insert Before`, `*** Insert After`, \
-             `*** Cut`, `*** Paste Before` and `*** Paste After`, each alone on its line; a block action names its \
-             opening line: `*** Replace Block: <prefix>`, `*** Delete Block: …`, `*** Cut Block: …`, \
-             `*** Paste Before Block: …`, `*** Paste After Block: …`. If the line is meant as text, indent it. \
-             Nothing was changed."
+            "Line {n}, `{line}`, starts with `@@:` but is not an edit header, so it would be written into the file \
+             as text. Headers are `@@:open <path>`, `@@:find`, then one of `@@:rep`, `@@:repn`, `@@:before` and \
+             `@@:after`, each spelled exactly so, alone on its row and starting at column zero. Nothing was changed."
         )));
     }
     let (n, header) = repeated_anchor(input)?;
     Some(ToolOutput::err(format!(
-        "The `{header}` body for the `*** Find` at line {n} repeats the Find lines, so they would appear twice. \
-         The Find lines are only the anchor; put just the new text in the insert body. If the repeat is \
-         intended, make the Find differ (add a neighbouring line to it). Nothing was changed."
+        "The `{header}` body for the `@@:find` at line {n} repeats the find rows, so they would appear twice. \
+         The find rows are only the anchor; put just the new text in the insert body. If the repeat is \
+         intended, make the find differ (add a neighbouring row to it). Nothing was changed."
     )))
 }
 
@@ -494,7 +439,7 @@ mod tests {
             [some("/work/a.ts"), some("/moved.ts")],
             "a move names its destination"
         );
-        let sloppy = "***  Edit   File: /abs/x\n*** Find\na\n*** Replace\nb";
+        let sloppy = "@@:open /abs/x \n@@:find\na\n@@:rep\nb\n@@:open \"/abs/x\"\n@@:find\nc\n@@:after\nd";
         let targets = t.edit_targets_in(EditMode::Sloppy, sloppy).unwrap();
         assert_eq!(targets.iter().map(|x| x.authored.as_str()).collect::<Vec<_>>(), ["/abs/x"]);
         for begin in ["", "*** Begin Patch\n"] {
@@ -580,28 +525,16 @@ mod tests {
 
     #[test]
     fn near_miss_headers_are_found_and_real_ones_are_not() {
-        let ok = "*** Edit File: a.rs\n*** Find\nx\n*** Replace\ny\n*** Edit File: b.rs all\n*** Insert Before\nz\n\
-                  *** Insert After\n***bold*** text\n*** Finding things\n*** End Patch\n    *** Insert here\n";
-        let new =
-            ["Find all", "Cut", "Paste  Before", "Paste After", "Replace Block: if (x) {", "Delete Block: fn old("];
-        let blocks = ["Cut Block: fn a(", "Paste After Block: fn b(", "Edit File: blocks/a.rs"];
-        for h in new.iter().chain(&blocks) {
-            assert_eq!(near_miss_header(&format!("{ok}*** {h}\n")), None, "{h}");
-        }
+        let ok = "@@:begin\n@@:open a.rs\n@@:find\nx\n@@:rep\ny\n@@:open b.rs\n@@:find\nz\n@@:repn\n\n\
+                  @@:find\nw\n@@:before\n\\@@:find\n\\@@:replace\n  @@:rep here\n@@ -1,2 +1,2 @@\n@@:after\nv\n@@:end\n";
         assert_eq!(near_miss_header(ok), None);
         for (bad, line) in [
-            ("*** Find\nx\n*** Paste Before here\n", 3),
-            ("*** Find everything\n", 1),
-            ("*** all\n", 1),
-            ("*** Paste\n", 1),
-            ("*** Cut here\n", 1),
-            ("*** Replace blocking\n", 1),
-            ("***Cut Block: fn a(\n", 1),
-            ("***Find\n", 1),
-            ("*** Replace now\n", 1),
-            ("*** Insert\n", 1),
-            ("***Edit File: a.rs\n", 1),
-            ("*** Insert After here\n", 1),
+            ("@@:open a\n@@:find\nx\n@@:replace\ny\n", 4),
+            ("@@:find all\n", 1),
+            ("@@:Find\n", 1),
+            ("@@:rep \n", 1),
+            ("@@:insert after\n", 1),
+            ("@@:open\tb.rs\n", 1),
         ] {
             assert_eq!(near_miss_header(bad).map(|(n, _)| n), Some(line), "{bad:?}");
         }
@@ -609,37 +542,36 @@ mod tests {
 
     #[test]
     fn a_near_miss_is_refused_in_sloppy_mode_only() {
-        let input = "*** Edit File: x.txt\n*** Find\na\n*** Replace\nb\n*** Paste Before here\n";
+        let input = "@@:open x.txt\n@@:find\na\n@@:rep\nb\n@@:replace\nc\n";
         let r = refuse_malformed(EditMode::Sloppy, input).unwrap();
-        assert!(r.is_error && r.text.contains("Line 6") && r.text.contains("indent it"), "{}", r.text);
+        assert!(r.is_error && r.text.contains("Line 6") && r.text.contains("not an edit header"), "{}", r.text);
         assert!(refuse_malformed(EditMode::Hashline, input).is_none());
     }
 
     #[test]
     fn an_insert_body_that_repeats_its_anchor_is_found() {
-        let before = "*** Edit File: a.rs\n*** Find\n#[cfg(test)]\nimpl Args {\n*** Insert Before\nfn new() {}\n\n#[cfg(test)]\nimpl Args {\n";
-        assert_eq!(repeated_anchor(before), Some((2, "*** Insert Before")));
-        let after = "*** Edit File: a.rs\n*** Find\nlet total = compute();\n*** Insert After\nlet total = compute();\nuse(total);\n";
-        assert_eq!(repeated_anchor(after), Some((2, "*** Insert After")));
+        let before =
+            "@@:open a.rs\n@@:find\n#[cfg(test)]\nimpl Args {\n@@:before\nfn new() {}\n\n#[cfg(test)]\nimpl Args {\n";
+        assert_eq!(repeated_anchor(before), Some((2, "@@:before")));
+        let after = "@@:open a.rs\n@@:find\nlet total = compute();\n@@:after\nlet total = compute();\nuse(total);\n";
+        assert_eq!(repeated_anchor(after), Some((2, "@@:after")));
         let r = refuse_malformed(EditMode::Sloppy, after).unwrap();
         assert!(r.is_error && r.text.contains("line 2") && r.text.contains("only the anchor"), "{}", r.text);
-        let all = after.replace("*** Find\n", "*** Find all\n");
-        assert_eq!(repeated_anchor(&all), Some((2, "*** Insert After")));
     }
 
     #[test]
     fn correct_inserts_and_short_anchors_pass() {
-        let ok = "*** Edit File: a.rs\n*** Find\nlet total = compute();\n*** Insert After\nuse(total);\n\
-                  *** Find\nimpl Args {\n*** Insert Before\n#[cfg(test)]\n\
-                  *** Find\n}\n*** Insert Before\nfn f() {\n}\n\
-                  *** Find\nlet x = 1;\n*** Replace\nlet x = 1;\nlet y = 2;\n";
-        // A block body is not part of the insert before it, even when it ends with that insert's anchor.
-        let block = format!(
+        let ok = "@@:open a.rs\n@@:find\nlet total = compute();\n@@:after\nuse(total);\n\
+                  @@:find\nimpl Args {\n@@:before\n#[cfg(test)]\n\
+                  @@:find\n}\n@@:before\nfn f() {\n}\n\
+                  @@:find\nlet x = 1;\n@@:rep\nlet x = 1;\nlet y = 2;\n";
+        // A replacement body is not part of the insert before it, even when it ends with that insert's anchor.
+        let replaced = format!(
             "{ok}{}",
-            "*** Find all\nlet total = compute();\n*** Insert Before\nuse(total);\n\
-             *** Replace Block: fn run(\nfn run() {\nlet total = compute();\n"
+            "@@:find\nlet total = compute();\n@@:before\nuse(total);\n\
+             @@:find\nfn run() {}\n@@:rep\nfn run() {\nlet total = compute();\n"
         );
-        assert_eq!(repeated_anchor(&block), None);
+        assert_eq!(repeated_anchor(&replaced), None);
         assert_eq!(repeated_anchor(ok), None);
         assert!(refuse_malformed(EditMode::Sloppy, ok).is_none());
     }
