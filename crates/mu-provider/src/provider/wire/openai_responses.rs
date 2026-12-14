@@ -44,18 +44,22 @@ pub fn body(req: &Request) -> Value {
         req.tools,
         |name, description, schema| json!({"type":"function","name":name,"description":description,"parameters":schema,"strict":false}),
     );
+    let mut input = Vec::new();
+    // GPT-6.2+ places top-level `instructions` after `input` and bills it uncached on every call;
+    // a leading `developer` message in `input` is cached across turns and accepted by the ChatGPT plan.
+    if !req.system.is_empty() {
+        input.push(json!({"role":"developer","content":[{"type":"input_text","text":req.system}]}));
+    }
+    input.extend(to_wire(req.messages, req.model));
     let mut body = json!({
         "model": req.model.wire_id,
-        "input": to_wire(req.messages, req.model),
+        "input": input,
         "stream": true,
         "store": false,
     });
     // The ChatGPT plan refuses `max_output_tokens`, as it refuses the other limit and sampling fields.
     if req.model.provider != chatgpt::PROVIDER_ID {
         body["max_output_tokens"] = json!(req.max_tokens.unwrap_or(req.model.max_output));
-    }
-    if !req.system.is_empty() {
-        body["instructions"] = json!(req.system);
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
@@ -599,8 +603,10 @@ mod tests {
             body,
             json!({
                 "model": "gpt-5.5",
-                "instructions": "sys",
-                "input": [{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
+                "input": [
+                    {"role":"developer","content":[{"type":"input_text","text":"sys"}]},
+                    {"role":"user","content":[{"type":"input_text","text":"hi"}]}
+                ],
                 "stream": true,
                 "store": false,
                 "include": ["reasoning.encrypted_content"],
@@ -638,6 +644,8 @@ mod tests {
         let tools = [read_tool()];
         let b = body(&request(&m, Thinking::High, &msgs, &tools));
         assert!(b.get("max_output_tokens").is_none(), "{b}");
+        assert!(b.get("instructions").is_none(), "{b}");
+        assert_eq!(b["input"][0], json!({"role":"developer","content":[{"type":"input_text","text":"sys"}]}));
         assert_eq!((&b["store"], &b["stream"]), (&json!(false), &json!(true)));
         assert_eq!(
             (&b["tools"][0]["strict"], &b["include"][0]),
@@ -689,16 +697,16 @@ mod tests {
         let m = model(true);
         let input = body(&request(&m, Thinking::Off, &msgs, &[]))["input"].clone();
         let url = "data:image/png;base64,iVBORw0KGgo=";
-        assert_eq!(input[0]["content"][1], json!({"type":"input_image","detail":"auto","image_url":url}));
+        assert_eq!(input[1]["content"][1], json!({"type":"input_image","detail":"auto","image_url":url}));
         assert_eq!(
-            input[2]["output"],
+            input[3]["output"],
             json!([{"type":"input_text","text":"5 cm"},{"type":"input_image","detail":"auto","image_url":url}])
         );
 
         let mut text_only = model(true);
         text_only.images = false;
         let input = body(&request(&text_only, Thinking::Off, &msgs, &[]))["input"].clone();
-        assert_eq!(input[2]["output"], json!("5 cm\n[image omitted: image/png]"));
+        assert_eq!(input[3]["output"], json!("5 cm\n[image omitted: image/png]"));
     }
 
     #[test]

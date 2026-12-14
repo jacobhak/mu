@@ -899,7 +899,11 @@ mod chatgpt_route_tests {
             assert!(head.contains(&format!("authorization: bearer {ACCESS}")), "{head}");
             let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
             assert_eq!((&body["store"], &body["stream"]), (&json!(false), &json!(true)));
-            assert_eq!(body["instructions"], "be brief");
+            assert!(body.get("instructions").is_none());
+            assert_eq!(
+                body["input"][0],
+                json!({"role":"developer","content":[{"type":"input_text","text":"be brief"}]})
+            );
             for field in ["max_output_tokens", "temperature", "top_p", "truncation", "user", "metadata"] {
                 assert!(body.get(field).is_none(), "{field}");
             }
