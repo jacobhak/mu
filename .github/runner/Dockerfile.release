@@ -1,0 +1,63 @@
+# ARC runner image for mu's Linux release build (`build-linux` in release.yml).
+# Based on Ubuntu 22.04 so release binaries keep a glibc 2.35 floor without needing
+# `container: ubuntu:22.04` or ARC's `kubernetes-novolume` hook.
+#
+# Build from the repo root so the preinstalled toolchain matches rust-toolchain.toml:
+#
+#   docker build -f .github/runner/Dockerfile.release -t registry.x.bobho.me/arc-mu-release-runner:latest .
+FROM ghcr.io/actions/actions-runner:latest AS runner
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# libicu70, libssl3, libkrb5-3 and zlib1g are the .NET runtime deps for the copied Actions runner.
+# The remaining packages are mu's Linux release build, check and GPUI link dependencies.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       libicu70 libssl3 libkrb5-3 zlib1g \
+       curl ca-certificates build-essential git pkg-config python3 shellcheck libatomic1 jq \
+       libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev \
+       libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Ubuntu 22.04's apt nodejs is 12.x; scripts/ci-checks.sh needs `node --test` (18+).
+ARG NODE_VERSION=26.13.1
+RUN curl -fsSL -o /tmp/node.tar.gz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
+    && echo "518674de2b621728a5e4486f5fb3b7d2900bb3cc4aa97969edaa463db99f9778  /tmp/node.tar.gz" | sha256sum -c --quiet \
+    && tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1 --no-same-owner \
+    && rm /tmp/node.tar.gz
+
+ARG SCCACHE_VERSION=0.21.0
+RUN curl -fsSL -o /tmp/sccache.tar.gz \
+      "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+    && echo "178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80  /tmp/sccache.tar.gz" | sha256sum -c --quiet \
+    && tar -xzf /tmp/sccache.tar.gz -C /usr/local/bin --strip-components=1 \
+      "sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache" \
+    && rm /tmp/sccache.tar.gz
+
+RUN groupadd -g 1001 runner \
+    && useradd -m -u 1001 -g 1001 -s /bin/bash runner
+
+COPY --from=runner --chown=runner:runner /home/runner /home/runner
+RUN rm -rf /home/runner/k8s /home/runner/k8s-novolume
+
+USER runner
+WORKDIR /home/runner
+
+ENV RUNNER_MANUALLY_TRAP_SIG=1
+ENV ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=1
+ENV ImageOS=ubuntu22
+
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+ENV PATH=/home/runner/.cargo/bin:$PATH
+
+# rustup reads this, then it goes, so the image has no default toolchain and a
+# job's checkout supplies the pinned one.
+COPY --chown=runner:runner rust-toolchain.toml .
+RUN rustup toolchain install \
+    && rustup component add rustfmt clippy \
+    && rm rust-toolchain.toml
+
+CMD ["/bin/bash"]
