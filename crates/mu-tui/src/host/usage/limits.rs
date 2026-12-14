@@ -39,16 +39,20 @@ pub(super) async fn refresh_limits(
     profile_home: &Path,
     endpoint: impl Future<Output = Result<(String, String), String>>,
     agy: Option<&Path>,
+    codex: Option<&Path>,
     cached: Option<&LimitsSnapshot>,
     now: i64,
 ) -> LimitsRefresh {
-    let (gateway, antigravity) = tokio::join!(fetch_gateway(endpoint, now), fetch_antigravity(agy, now));
+    let (gateway, antigravity, codex) =
+        tokio::join!(fetch_gateway(endpoint, now), fetch_antigravity(agy, now), fetch_codex(codex, now));
     let mut snapshot = cached.cloned().unwrap_or_else(|| LimitsSnapshot { fetched_at: now, accounts: Vec::new() });
     let mut errors = Vec::new();
     let mut refreshed = false;
-    for (source, name, result) in
-        [(LimitsSource::Gateway, "gateway", gateway.map(Some)), (LimitsSource::Antigravity, "antigravity", antigravity)]
-    {
+    for (source, name, result) in [
+        (LimitsSource::Gateway, "gateway", gateway.map(Some)),
+        (LimitsSource::Antigravity, "antigravity", antigravity),
+        (LimitsSource::Codex, "codex", codex),
+    ] {
         match result {
             Ok(Some(accounts)) => {
                 refreshed = true;
@@ -151,6 +155,57 @@ async fn fetch_antigravity(agy: Option<&Path>, now: i64) -> Result<Option<Vec<Ac
         provider: "antigravity".into(),
         account_label: None,
         plan: None,
+        limits,
+    }]))
+}
+
+async fn fetch_codex(codex: Option<&Path>, now: i64) -> Result<Option<Vec<AccountLimits>>, String> {
+    let Some(codex) = codex else { return Ok(None) };
+    let Some(report) = mu_codex::usage::fetch(codex).await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let limits = report
+        .buckets
+        .into_iter()
+        .map(|bucket| {
+            let duration_ms = match bucket.window.as_str() {
+                "5h" => Some(18_000_000),
+                "weekly" => Some(604_800_000),
+                _ => None,
+            };
+            UsageLimit {
+                id: format!("codex-{}", bucket.window),
+                label: "Codex".into(),
+                window_label: Some(bucket.window.clone()),
+                window_id: Some(bucket.window),
+                duration_ms,
+                resets_at: bucket.resets_at.and_then(|s| s.checked_mul(1000)),
+                tier: None,
+                model_id: None,
+                shared: Some(true),
+                shared_group: None,
+                used_fraction: Some(bucket.used_percent / 100.0),
+                status: None,
+            }
+        })
+        .collect();
+    let identity = report
+        .email
+        .as_ref()
+        .map(|e| AccountKey { provider: "codex".into(), id: AccountId::Email(e.clone()) })
+        .or_else(|| {
+            report
+                .account_id
+                .as_ref()
+                .map(|a| AccountKey { provider: "codex".into(), id: AccountId::Account(a.clone()) })
+        });
+    Ok(Some(vec![AccountLimits {
+        identity,
+        source: LimitsSource::Codex,
+        fetched_at: now,
+        provider: "codex".into(),
+        account_label: report.email,
+        plan: report.plan_type,
         limits,
     }]))
 }
@@ -325,9 +380,15 @@ mod tests {
         let cached = LimitsSnapshot { fetched_at: NOW, accounts: parse_gateway(GATEWAY, NOW).unwrap() };
         save_limits(home.path(), &cached).unwrap();
         let missing = home.path().join("missing-agy");
-        let result =
-            refresh_limits(home.path(), async { Err("not running".into()) }, Some(&missing), Some(&cached), NOW + 1)
-                .await;
+        let result = refresh_limits(
+            home.path(),
+            async { Err("not running".into()) },
+            Some(&missing),
+            None,
+            Some(&cached),
+            NOW + 1,
+        )
+        .await;
         assert_eq!(result.limits_error.as_deref(), Some("gateway: not running"));
         assert_eq!(result.snapshot.as_ref(), Some(&cached));
         assert_eq!(load_limits(home.path()).unwrap().as_ref(), Some(&cached));
@@ -348,7 +409,8 @@ printf '%s\n' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","
         std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
         let cached = LimitsSnapshot { fetched_at: NOW, accounts: parse_gateway(GATEWAY, NOW).unwrap() };
         let result =
-            refresh_limits(home.path(), async { Err("not running".into()) }, Some(&agy), Some(&cached), NOW + 1).await;
+            refresh_limits(home.path(), async { Err("not running".into()) }, Some(&agy), None, Some(&cached), NOW + 1)
+                .await;
         assert_eq!(result.limits_error.as_deref(), Some("gateway: not running"));
         let snapshot = result.snapshot.unwrap();
         assert_eq!(snapshot.fetched_at, NOW + 1);
@@ -360,5 +422,43 @@ printf '%s\n' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","
         assert_eq!(agy.limits[0].resets_at, Some(1_797_178_897_000));
         assert_eq!(agy.limits[1].used_fraction, Some(0.5));
         assert_eq!(load_limits(home.path()).unwrap(), Some(snapshot));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refresh_limits_fetches_codex_rate_limits() {
+        let home = mu_testutil::tmp();
+        let codex = home.path().join("codex");
+        let script = r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    rid = m.get("id")
+    if meth == "initialize":
+        print(json.dumps({"id": rid, "result": {"userAgent": "mu/0.177.4"}}), flush=True)
+    elif meth == "account/read":
+        print(json.dumps({"id": rid, "result": {"account": {"type": "chatgpt", "email": "dev@example.com", "planType": "pro"}, "requiresOpenaiAuth": True}}), flush=True)
+    elif meth == "account/rateLimits/read":
+        print(json.dumps({"id": rid, "result": {"accountId": "acct-1", "rateLimits": {"limitId": "codex", "planType": "pro", "primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 1800000000}, "secondary": {"usedPercent": 15, "windowDurationMins": 10080, "resetsAt": 1800500000}}}}), flush=True)
+"#;
+        std::fs::write(&codex, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&codex).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&codex, perms).unwrap();
+        }
+        let result =
+            refresh_limits(home.path(), async { Err("not running".into()) }, None, Some(&codex), None, NOW + 1).await;
+        let snapshot = result.snapshot.expect("codex limits snapshot");
+        let row = snapshot.accounts.iter().find(|a| a.source == LimitsSource::Codex).expect("codex row");
+        assert_eq!(row.account_label.as_deref(), Some("dev@example.com"));
+        assert_eq!(row.plan.as_deref(), Some("pro"));
+        assert_eq!(row.limits.len(), 2);
+        assert_eq!(row.limits[0].window_label.as_deref(), Some("5h"));
+        assert!((row.limits[0].used_fraction.unwrap() - 0.4).abs() < 1e-9);
+        assert_eq!(row.limits[1].window_label.as_deref(), Some("weekly"));
+        assert!((row.limits[1].used_fraction.unwrap() - 0.15).abs() < 1e-9);
     }
 }

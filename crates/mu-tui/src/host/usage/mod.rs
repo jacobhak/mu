@@ -16,6 +16,8 @@ fn query(local: &Rc<Local>, args: Value) -> Answer {
     let peek = local.providers.gateway_peek_fn();
     let start = local.plugins.gateway_start();
     let agy_config = local.providers.cfg().mu.antigravity.command.clone();
+    let codex_enabled = local.providers.cfg().mu.codex.enabled;
+    let codex_config = local.providers.cfg().mu.codex.command.clone();
     pending(args, move |args: UsageArgs| async move {
         let now = jiff::Timestamp::now().as_millisecond();
         let stats_home = profile.clone();
@@ -33,13 +35,23 @@ fn query(local: &Rc<Local>, args: Value) -> Answer {
                 tokio::task::spawn_blocking(move || mu_antigravity::resolve_command(agy_config.as_deref(), &agy_home))
                     .await
                     .map_err(|e| e.to_string())?;
+            let codex = if codex_enabled {
+                let codex_home = profile.clone();
+                tokio::task::spawn_blocking(move || mu_codex::resolve_command(codex_config.as_deref(), &codex_home))
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
             let endpoint = async {
                 match peek().await {
                     Some(endpoint) => Ok(endpoint),
                     None => start().await,
                 }
             };
-            let refreshed = limits::refresh_limits(&profile, endpoint, agy.as_deref(), limits.as_ref(), now).await;
+            let refreshed =
+                limits::refresh_limits(&profile, endpoint, agy.as_deref(), codex.as_deref(), limits.as_ref(), now)
+                    .await;
             limits = refreshed.snapshot;
             if limits.is_some() || refreshed.limits_error.is_some() {
                 limits_error = refreshed.limits_error;

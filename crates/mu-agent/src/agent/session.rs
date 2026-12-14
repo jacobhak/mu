@@ -102,6 +102,8 @@ impl Agent {
         self.claude_checkpoint = None;
         self.drop_antigravity();
         self.antigravity_checkpoint = None;
+        self.drop_codex();
+        self.codex_checkpoint = None;
         self.session = None;
         self.sync_pr_meta();
         self.messages.clear();
@@ -131,6 +133,7 @@ impl Agent {
     pub(super) async fn end_session(&mut self) {
         self.shutdown_claude().await;
         self.shutdown_antigravity().await;
+        self.shutdown_codex().await;
         if let Some(jobs) = &self.tools.jobs {
             jobs.clear();
         }
@@ -330,6 +333,7 @@ impl Agent {
         self.tools.tool_arm.set(self.run.parent_arm.unwrap_or(if off { None } else { stored }));
         self.claude_checkpoint = loaded.claude_runtime.and_then(|v| serde_json::from_value(v).ok());
         self.antigravity_checkpoint = loaded.antigravity_runtime.and_then(|v| serde_json::from_value(v).ok());
+        self.codex_checkpoint = loaded.codex_runtime.and_then(|v| serde_json::from_value(v).ok());
         let phases = loaded.todo.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         self.tools.set_todo(phases);
         self.emit(AgentEvent::Todo(self.tools.todo_json()));

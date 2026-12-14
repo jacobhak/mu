@@ -79,7 +79,11 @@ impl LoopbackMcpServer {
     }
 
     pub(super) fn bearer_header(&self) -> mu_antigravity::HttpHeader {
-        mu_antigravity::HttpHeader { name: "Authorization".to_string(), value: format!("Bearer {}", self.token) }
+        mu_antigravity::HttpHeader { name: "Authorization".to_string(), value: self.auth_header_value() }
+    }
+
+    pub(super) fn auth_header_value(&self) -> String {
+        format!("Bearer {}", self.token)
     }
 
     pub(super) fn set_tools(&self, defs: Vec<Value>) {

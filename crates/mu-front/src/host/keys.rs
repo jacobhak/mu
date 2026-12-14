@@ -133,6 +133,8 @@ pub enum LoginTarget {
     ClaudeCode,
     /// Local Antigravity CLI ACP runtime readiness check.
     Antigravity,
+    /// Local Codex CLI app-server runtime readiness check.
+    Codex,
 }
 
 /// A `/login` row: what it shows and what choosing it opens.
@@ -204,6 +206,7 @@ pub fn login_items(facts: &KeyFacts, gateway: Vec<crate::host::gateway_login::Lo
     }
     rows.push(item("Claude Code", "local Claude Code CLI runtime", LoginTarget::ClaudeCode));
     rows.push(item("Antigravity", "local Antigravity ACP runtime", LoginTarget::Antigravity));
+    rows.push(item("Codex", "local Codex app-server runtime", LoginTarget::Codex));
     rows.push(item("+ Add a custom endpoint…", "guided: address, key, models", LoginTarget::CustomProvider(None)));
     rows
 }
@@ -318,6 +321,7 @@ mod tests {
                 ),
                 row("Claude Code", "local Claude Code CLI runtime", LoginTarget::ClaudeCode),
                 row("Antigravity", "local Antigravity ACP runtime", LoginTarget::Antigravity),
+                row("Codex", "local Codex app-server runtime", LoginTarget::Codex),
                 row("+ Add a custom endpoint…", "guided: address, key, models", LoginTarget::CustomProvider(None)),
             ]
         );

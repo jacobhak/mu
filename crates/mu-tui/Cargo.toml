@@ -9,6 +9,7 @@ publish = false
 mu-common.workspace = true
 mu-base.workspace = true
 mu-antigravity.workspace = true
+mu-codex.workspace = true
 mu-claude.workspace = true
 mu-front = { workspace = true, features = ["syntax"] }
 mu-provider.workspace = true

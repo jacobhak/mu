@@ -125,8 +125,8 @@ pub struct QuotaTracker {
     pub enabled: bool,
     /// Looks up a running gateway; without one there is nothing to fetch.
     peek: Option<PeekFn>,
-    /// Keys starting with the prefix are read by the function, not from the gateway.
-    local: Option<(String, LocalFn)>,
+    /// Keys starting with a registered prefix are read by its function, not from the gateway.
+    locals: Vec<(String, LocalFn)>,
     /// The background fetch writes its result here and pings `wake`.
     slot: Slot,
     wake: UnboundedSender<()>,
@@ -147,7 +147,7 @@ impl Default for QuotaTracker {
             paused: false,
             enabled: false,
             peek: None,
-            local: None,
+            locals: Vec::new(),
             slot: Rc::new(RefCell::new(None)),
             wake,
             wake_rx: Some(wake_rx),
@@ -162,11 +162,20 @@ impl QuotaTracker {
 
     /// Reads the keys that start with the source's prefix through its function instead of the gateway.
     pub fn set_local(&mut self, source: Option<(String, LocalFn)>) {
-        self.local = source;
+        self.locals.clear();
+        if let Some(s) = source {
+            self.locals.push(s);
+        }
+    }
+
+    /// Registers a local quota source for keys starting with `prefix` (replacing any prior source for `prefix`).
+    pub fn add_local(&mut self, prefix: String, f: LocalFn) {
+        self.locals.retain(|(p, _)| p != &prefix);
+        self.locals.push((prefix, f));
     }
 
     fn local_for(&self, key: &str) -> Option<LocalFn> {
-        self.local.as_ref().filter(|(prefix, _)| key.starts_with(prefix.as_str())).map(|(_, f)| f.clone())
+        self.locals.iter().find(|(prefix, _)| key.starts_with(prefix.as_str())).map(|(_, f)| f.clone())
     }
 
     /// The receiver that is pinged when a fetch finishes; taken once by the run loop.
@@ -297,8 +306,7 @@ impl QuotaTracker {
         self.usage = Some(usage);
     }
 
-    /// A fetch finishing: its result waits in the slot and the driver is woken, as a real one does.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Delivers a pushed or completed quota update into the slot and wakes the status driver.
     pub fn deliver(&mut self, usage: ProviderUsage) {
         self.inflight = true;
         *self.slot.borrow_mut() = Some((usage.provider.clone(), Fetch::Got(usage)));

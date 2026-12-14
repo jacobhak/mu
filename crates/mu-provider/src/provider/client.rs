@@ -218,6 +218,9 @@ impl Providers {
             if p == models::ANTIGRAVITY_PROVIDER {
                 return crate::model::catalog::antigravity_spec(m);
             }
+            if p == models::CODEX_PROVIDER {
+                return crate::model::catalog::codex_spec(m);
+            }
             // A locked key store cannot say whether this provider has a key, so it must not fall through to the gateway.
             if native_def(p).is_some() && self.store.is_locked() {
                 locked.set(true);
@@ -316,6 +319,12 @@ impl Providers {
         if m.is_antigravity() {
             return Err(ProviderError::Fatal(format!(
                 "model `{}` uses the Antigravity ACP runtime and cannot be sent through the HTTP provider client",
+                m.id
+            )));
+        }
+        if m.is_codex() {
+            return Err(ProviderError::Fatal(format!(
+                "model `{}` uses the Codex app-server runtime and cannot be sent through the HTTP provider client",
                 m.id
             )));
         }

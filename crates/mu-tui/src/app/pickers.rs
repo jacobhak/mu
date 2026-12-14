@@ -583,6 +583,7 @@ impl App {
             OverlayEvent::Login(LoginTarget::Gateway(id)) => self.start_gateway_login(id),
             OverlayEvent::Login(LoginTarget::ClaudeCode) => self.claude_code_login(),
             OverlayEvent::Login(LoginTarget::Antigravity) => self.antigravity_login(),
+            OverlayEvent::Login(LoginTarget::Codex) => self.codex_login(),
             OverlayEvent::Login(LoginTarget::CustomProvider(None)) => self.start_custom_wizard(),
             OverlayEvent::Login(LoginTarget::CustomProvider(Some(id))) => self.start_custom_edit(&id),
             OverlayEvent::Login(LoginTarget::ApiKey(id)) => {

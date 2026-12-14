@@ -170,6 +170,25 @@ pub fn antigravity_spec(wire_id: &str) -> Option<ModelSpec> {
     Some(spec)
 }
 
+/// A `ModelSpec` for `codex/<wire_id>` populated with its OpenAI catalog context window, output limit,
+/// and supported thinking efforts when known.
+pub fn codex_spec(wire_id: &str) -> Option<ModelSpec> {
+    let r = row("openai", wire_id)?;
+    let mut spec = ModelSpec::codex(wire_id);
+    if let Some(cw) = r.context_window {
+        spec.context_window = cw;
+    }
+    if let Some(mt) = r.max_tokens {
+        spec.max_output = mt;
+    }
+    if let Some(t) = &r.thinking
+        && !t.efforts.is_empty()
+    {
+        spec.thinking.efforts = t.efforts.clone();
+    }
+    Some(spec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

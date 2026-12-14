@@ -1,0 +1,887 @@
+//! Codex CLI (`codex app-server --listen stdio://`) runtime integration for `Agent`.
+//!
+//! Branches from `Agent::run_loop` when `self.model.model.is_codex()`. Codex runs the model/tool
+//! loop over JSON-RPC 2.0 stdio with its native built-in tools, system prompt, and WebSocket
+//! caching while `mu` exposes mu-specific tools (`ask`, `todo`, `memory`, `task`, `pr_link`, etc.)
+//! over its loopback Streamable HTTP MCP server and bridges approvals, user questions, steering,
+//! quota limits, and the canonical v3 JSONL transcript.
+
+use super::mcp_http_loopback::{LoopbackMcpServer, McpHttpEvent};
+use super::*;
+use mu_base::events::{Answer, AskOption, AskQuestion, ProviderUsage, QuotaWindow};
+use mu_base::message::Usage;
+use mu_base::models::Thinking;
+use mu_base::permissions::{
+    ApprovalDecision as MuApprovalDecision, ApprovalRequest as MuApprovalRequest, ApprovalScope,
+};
+use mu_codex::protocol::{
+    ApprovalDecision, ApprovalRequest, Notification, ThreadResumeParams, ThreadStartParams, TurnStartParams, UserInput,
+};
+use mu_codex::{Client, ClientHandle, Event as CodexEvent, SpawnOpts, resolve_command, usage};
+use mu_provider::gateway::quota::LocalFn as LocalQuotaFn;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use tokio::sync::{mpsc, oneshot};
+
+pub(super) const CODEX_CHECKPOINT_TYPE: &str = "codex_runtime_v1";
+const CODEX_QUOTA_KEY: &str = "codex";
+const MCP_SERVER_NAME: &str = "mu";
+const HANDOFF_MAX_CHARS: usize = 24_000;
+const HANDOFF_MSG_CHARS: usize = 4_000;
+
+/// Built-in tools Codex already ships natively; omitted from the `mu` MCP server so Codex keeps
+/// its own file/shell/search tools and prompt caching intact.
+const CODEX_NATIVE_TOOLS: &[&str] = &["read", "edit", "write", "bash", "glob", "grep", "ls", "find"];
+
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…[cut]", &s[..end]),
+        None => s.to_string(),
+    }
+}
+
+/// Convert Codex rate-limit buckets into `mu` status-line `QuotaWindow`s.
+fn usage_windows(buckets: &[usage::Bucket], now_secs: i64) -> Vec<QuotaWindow> {
+    let mut windows: Vec<QuotaWindow> = buckets
+        .iter()
+        .map(|b| {
+            let label = match b.window.as_str() {
+                "weekly" => "7d".to_string(),
+                other => other.to_string(),
+            };
+            let resets_in = b
+                .resets_at
+                .map_or(std::time::Duration::ZERO, |t| std::time::Duration::from_secs((t - now_secs).max(0) as u64));
+            QuotaWindow { label, used_percent: b.used_percent, resets_in }
+        })
+        .collect();
+    windows.sort_by_key(|w| w.label != "5h");
+    windows
+}
+
+/// Local quota source for `QuotaTracker`, backed by `codex app-server`'s `account/rateLimits/read`.
+pub(super) fn quota_source(command: Option<String>, base_dir: PathBuf, enabled: bool) -> (String, LocalQuotaFn) {
+    let read: LocalQuotaFn = Rc::new(move |key: String| {
+        let command = command.clone();
+        let base_dir = base_dir.clone();
+        Box::pin(async move {
+            if !enabled {
+                return None;
+            }
+            let path = resolve_command(command.as_deref(), &base_dir)?;
+            let report = usage::fetch(&path).await.ok()??;
+            let windows = usage_windows(&report.buckets, jiff::Timestamp::now().as_second());
+            (!windows.is_empty()).then_some(ProviderUsage { provider: key, windows })
+        })
+    });
+    (CODEX_QUOTA_KEY.to_string(), read)
+}
+
+/// Persisted via `SessionFile::custom("codex_runtime_v1", ...)` at settled turn boundaries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CodexCheckpoint {
+    pub thread_id: String,
+    pub last_entry_id: Option<String>,
+    pub command: String,
+    pub epoch: u64,
+}
+
+/// Warm Codex `app-server` subprocess + loopback HTTP MCP server owned by `Agent`.
+pub(super) struct CodexRuntime {
+    client: Client,
+    handle: ClientHandle,
+    events: mpsc::Receiver<CodexEvent>,
+    mcp_server: LoopbackMcpServer,
+    mcp_rx: mpsc::Receiver<McpHttpEvent>,
+    thread_id: String,
+    model: String,
+    cwd: PathBuf,
+    command: PathBuf,
+    /// Latest context occupancy reported by `thread/tokenUsage/updated`, paired with `messages.len()`.
+    context_used: Option<(u64, usize)>,
+    /// Latest context window size reported by `thread/tokenUsage/updated`.
+    context_window: Option<u32>,
+}
+
+/// Map `mu`'s `Thinking` level to Codex's `reasoningEffort` string.
+fn codex_effort(level: Thinking, supported: &[String]) -> Option<String> {
+    let raw = match level {
+        Thinking::Off => return None,
+        Thinking::Low => "low",
+        Thinking::Medium => "medium",
+        Thinking::High => "high",
+        Thinking::XHigh => "xhigh",
+        Thinking::Max => "max",
+    };
+    if supported.is_empty() || supported.iter().any(|s| s == raw) {
+        Some(raw.to_string())
+    } else {
+        supported.last().cloned()
+    }
+}
+
+/// Convert a `mu` user message into Codex `UserInput` items.
+pub(super) fn user_message_to_codex_inputs(msg: &Message) -> Vec<UserInput> {
+    let Message::User { content, .. } = msg else { return Vec::new() };
+    let mut out = Vec::new();
+    for b in content {
+        match b {
+            Block::Text { text } if !text.is_empty() => out.push(UserInput::Text(text.clone())),
+            Block::Image(img) => {
+                if let Some(data) = mu_base::image::resolve(&img.data) {
+                    out.push(UserInput::ImageUrl(format!("data:{};base64,{data}", img.mime_type)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Build a compact transcript handoff when entering Codex mid-session after another provider.
+fn handoff_prompt(messages: &[Message]) -> Option<String> {
+    if messages.len() <= 1 {
+        return None;
+    }
+    let prior = &messages[..messages.len() - 1];
+    let mut lines = Vec::new();
+    let mut total = 0usize;
+    for m in prior.iter().rev() {
+        let (who, text) = match m {
+            Message::User { content, .. } => {
+                let t = content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ("User", t)
+            }
+            Message::Assistant { content, .. } => {
+                let t = content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ("Assistant", t)
+            }
+            Message::ToolResult { .. } => continue,
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let clipped = clip(text.trim(), HANDOFF_MSG_CHARS);
+        let entry = format!("{who}: {clipped}");
+        if total + entry.len() > HANDOFF_MAX_CHARS {
+            break;
+        }
+        total += entry.len();
+        lines.push(entry);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some(format!("<prior-conversation-context>\n{}\n</prior-conversation-context>", lines.join("\n\n")))
+}
+
+impl Agent {
+    /// Register the Codex local quota fetcher on `self.costs.quota`.
+    pub(super) fn install_codex_quota(&self) {
+        let cfg = self.ports.providers.cfg();
+        let enabled = cfg.mu.codex.enabled;
+        let cmd = cfg.mu.codex.command.clone();
+        let base_dir = mu_common::paths::Home::from_env().profile_home();
+        let (key, f) = quota_source(cmd, base_dir, enabled);
+        self.costs.quota.borrow_mut().add_local(key, f);
+    }
+
+    pub(super) fn drop_codex(&mut self) {
+        self.codex = None;
+    }
+
+    pub(super) async fn shutdown_codex(&mut self) {
+        if let Some(rt) = self.codex.take() {
+            let _ = rt.client.close().await;
+        }
+    }
+
+    pub(super) fn codex_context_tokens(&self) -> Option<u64> {
+        if !self.model.model.is_codex() {
+            return None;
+        }
+        let (used, at_len) = self.codex.as_ref()?.context_used?;
+        let entries = self.messages.entries();
+        if at_len > entries.len() || at_len < self.compaction.fresh_from {
+            return None;
+        }
+        let trailing: u64 = entries[at_len..].iter().map(|e| e.msg.estimate_tokens(&self.model.model)).sum();
+        Some(used.saturating_add(trailing))
+    }
+
+    pub(super) fn codex_context_window(&self) -> Option<u32> {
+        self.codex.as_ref().and_then(|rt| rt.context_window)
+    }
+
+    /// Build MCP tool definitions for Codex: expose mu's tools except those Codex ships natively.
+    fn codex_mcp_tool_defs(&self) -> Vec<Value> {
+        self.tool_defs()
+            .into_iter()
+            .filter(|d| !CODEX_NATIVE_TOOLS.contains(&d.name.as_str()))
+            .map(|d| {
+                json!({
+                    "name": d.name,
+                    "description": d.description,
+                    "inputSchema": d.schema,
+                })
+            })
+            .collect()
+    }
+
+    fn codex_approval_policy(&self) -> &'static str {
+        match self.tools.permissions.mode() {
+            mu_base::permissions::PermissionMode::Yolo => "never",
+            _ => "on-request",
+        }
+    }
+
+    fn codex_sandbox(&self) -> &'static str {
+        match self.tools.permissions.mode() {
+            mu_base::permissions::PermissionMode::Yolo => "danger-full-access",
+            _ => "workspace-write",
+        }
+    }
+
+    fn resolve_codex_command(&self) -> Result<PathBuf, String> {
+        let cfg = self.ports.providers.cfg();
+        if !cfg.mu.codex.enabled {
+            return Err("Codex runtime is disabled (`[codex] enabled = false` in config.toml).".into());
+        }
+        let base_dir = mu_common::paths::Home::from_env().profile_home();
+        resolve_command(cfg.mu.codex.command.as_deref(), &base_dir).ok_or_else(|| {
+            let cmd = cfg.mu.codex.command.as_deref().unwrap_or("codex");
+            format!("Codex CLI `{cmd}` not found. Install `@openai/codex` or set `[codex] command` in config.toml.")
+        })
+    }
+
+    fn codex_developer_instructions(&self) -> String {
+        let prompt = self.system();
+        format!(
+            "You are running inside `mu` with Codex's native file/shell/search tools and `mu`'s MCP server (`mu`) for mu-specific tools (such as `ask`, `todo`, `memory`, `task`, `pr_link`, `chart`, `name_session`, `enter_mode`). Use your native tools for files and shell commands, and `mu`'s MCP tools for user questions, todos, memory, and subagents.\n\n{prompt}"
+        )
+    }
+
+    async fn ensure_codex_runtime(&mut self) -> Result<bool, String> {
+        let command = self.resolve_codex_command()?;
+        let cwd = self.cwd.clone();
+        let desired_model = self.model.model.wire_id.clone();
+
+        if let Some(rt) = self.codex.as_ref()
+            && rt.command == command
+            && rt.cwd == cwd
+        {
+            rt.mcp_server.set_tools(self.codex_mcp_tool_defs());
+            return Ok(false);
+        }
+
+        self.shutdown_codex().await;
+
+        let tool_defs = self.codex_mcp_tool_defs();
+        let (mcp_server, mcp_rx) =
+            LoopbackMcpServer::start(tool_defs).await.map_err(|e| format!("failed to start loopback MCP: {e:#}"))?;
+        let mcp_config = json!({
+            "mcp_servers": {
+                MCP_SERVER_NAME: {
+                    "url": mcp_server.url(),
+                    "http_headers": {
+                        "Authorization": mcp_server.auth_header_value()
+                    }
+                }
+            }
+        });
+
+        let opts = SpawnOpts::new(command.clone(), cwd.clone());
+        let mut client = Client::spawn(opts).await.map_err(|e| format!("failed to start `codex app-server`: {e:#}"))?;
+        let events = client.take_events().ok_or_else(|| "codex event receiver missing".to_string())?;
+        let handle = client.handle();
+
+        let dev_instructions = self.codex_developer_instructions();
+        let approval_policy = self.codex_approval_policy().to_string();
+        let sandbox = self.codex_sandbox().to_string();
+
+        let prev_entry_id = if self.messages.len() >= 2 { self.messages.id(self.messages.len() - 2) } else { None };
+        let resume_id = self.codex_checkpoint.as_ref().and_then(|ck| {
+            let same_cmd = std::path::Path::new(&ck.command) == command;
+            let same_chain = ck.last_entry_id.as_deref() == prev_entry_id;
+            (same_cmd && same_chain).then(|| ck.thread_id.clone())
+        });
+
+        let mut fresh_thread = true;
+        let thread_id = if let Some(tid) = resume_id {
+            match handle
+                .thread_resume(&ThreadResumeParams {
+                    thread_id: tid,
+                    model: Some(desired_model.clone()),
+                    cwd: Some(cwd.display().to_string()),
+                    approval_policy: Some(approval_policy.clone()),
+                    sandbox: Some(sandbox.clone()),
+                    developer_instructions: Some(dev_instructions.clone()),
+                    config: Some(mcp_config.clone()),
+                })
+                .await
+            {
+                Ok(resumed) => {
+                    fresh_thread = false;
+                    resumed
+                }
+                Err(_) => handle
+                    .thread_start(&ThreadStartParams {
+                        model: Some(desired_model.clone()),
+                        cwd: Some(cwd.display().to_string()),
+                        approval_policy: Some(approval_policy),
+                        sandbox: Some(sandbox),
+                        developer_instructions: Some(dev_instructions),
+                        config: Some(mcp_config),
+                    })
+                    .await
+                    .map_err(|e| format!("codex thread/start failed: {e}"))?,
+            }
+        } else {
+            handle
+                .thread_start(&ThreadStartParams {
+                    model: Some(desired_model.clone()),
+                    cwd: Some(cwd.display().to_string()),
+                    approval_policy: Some(approval_policy),
+                    sandbox: Some(sandbox),
+                    developer_instructions: Some(dev_instructions),
+                    config: Some(mcp_config),
+                })
+                .await
+                .map_err(|e| format!("codex thread/start failed: {e}"))?
+        };
+
+        self.codex = Some(CodexRuntime {
+            client,
+            handle,
+            events,
+            mcp_server,
+            mcp_rx,
+            thread_id,
+            model: desired_model,
+            cwd,
+            command,
+            context_used: None,
+            context_window: None,
+        });
+        Ok(fresh_thread)
+    }
+
+    async fn handle_codex_approval(&mut self, handle: &ClientHandle, req: ApprovalRequest, cancel: &CancellationToken) {
+        match req {
+            ApprovalRequest::CommandExecution { id, item_id, command, cwd, reason, .. } => {
+                let body = match cwd {
+                    Some(dir) => format!("cwd: {dir}\n{command}"),
+                    None => command.clone(),
+                };
+                let decision = self
+                    .prompt_codex_approval(
+                        "bash",
+                        &item_id,
+                        format!("codex bash: {}", clip(&command, 60)),
+                        reason.unwrap_or_else(|| "Codex requests command execution approval".into()),
+                        body,
+                        cancel,
+                    )
+                    .await;
+                let _ = handle.reply_approval(id, decision).await;
+            }
+            ApprovalRequest::FileChange { id, item_id, reason, grant_root, .. } => {
+                let body = grant_root.unwrap_or_else(|| "Apply file changes".into());
+                let decision = self
+                    .prompt_codex_approval(
+                        "edit",
+                        &item_id,
+                        "codex edit: file changes".into(),
+                        reason.unwrap_or_else(|| "Codex requests file change approval".into()),
+                        body,
+                        cancel,
+                    )
+                    .await;
+                let _ = handle.reply_approval(id, decision).await;
+            }
+            ApprovalRequest::Permissions { id, item_id, reason, permissions, .. } => {
+                let body = serde_json::to_string_pretty(&permissions).unwrap_or_default();
+                let decision = self
+                    .prompt_codex_approval(
+                        "permissions",
+                        &item_id,
+                        "codex permissions".into(),
+                        reason.unwrap_or_else(|| "Codex requests additional permissions".into()),
+                        body,
+                        cancel,
+                    )
+                    .await;
+                let granted = match decision {
+                    ApprovalDecision::Accept => (permissions, Some("turn")),
+                    ApprovalDecision::AcceptForSession => (permissions, Some("session")),
+                    ApprovalDecision::Decline | ApprovalDecision::Cancel => (json!({}), None),
+                };
+                let _ = handle.reply_permissions(id, granted.0, granted.1).await;
+            }
+            ApprovalRequest::RequestUserInput { id, questions, .. } => {
+                let mu_questions: Vec<AskQuestion> = questions
+                    .iter()
+                    .map(|q| AskQuestion {
+                        question: q.question.clone(),
+                        context: None,
+                        header: (!q.header.is_empty()).then(|| q.header.clone()),
+                        options: q
+                            .options
+                            .clone()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|o| AskOption {
+                                label: o.label,
+                                description: (!o.description.is_empty()).then_some(o.description),
+                                preview: None,
+                                kind: None,
+                                artifact: None,
+                            })
+                            .collect(),
+                        multi: false,
+                        recommended: None,
+                        confirm: false,
+                        skippable: true,
+                    })
+                    .collect();
+                let (tx, rx) = oneshot::channel();
+                self.emit(AgentEvent::Ask { questions: mu_questions, reply: tx });
+                let answers_opt = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    r = rx => r.ok().flatten(),
+                };
+                let mut map = BTreeMap::new();
+                if let Some(answers) = answers_opt {
+                    for (q, a) in questions.iter().zip(answers) {
+                        let vals = match a {
+                            Answer::Options(v) => v,
+                            Answer::Noted { mut picks, note } => {
+                                if !note.is_empty() {
+                                    picks.push(note);
+                                }
+                                picks
+                            }
+                            Answer::Custom(s) => vec![s],
+                            Answer::Skipped | Answer::Cancelled => Vec::new(),
+                        };
+                        map.insert(q.id.clone(), vals);
+                    }
+                }
+                let _ = handle.reply_user_input(id, map).await;
+            }
+            ApprovalRequest::Unknown { id, method, .. } => {
+                let _ = handle.reply_error(id, -32601, &format!("unsupported server request: {method}")).await;
+            }
+        }
+    }
+
+    async fn prompt_codex_approval(
+        &self,
+        tool: &str,
+        call_id: &str,
+        title: String,
+        reason: String,
+        body: String,
+        cancel: &CancellationToken,
+    ) -> ApprovalDecision {
+        let req = MuApprovalRequest {
+            tool: tool.into(),
+            call_id: call_id.into(),
+            title,
+            reason,
+            body,
+            from: None,
+            grant: None,
+            models: Vec::new(),
+            secret: None,
+        };
+        let (tx, rx) = oneshot::channel();
+        self.emit(AgentEvent::Approve { request: req, reply: tx });
+        let ans = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => MuApprovalDecision::Deny { note: None },
+            r = rx => r.unwrap_or(MuApprovalDecision::Deny { note: None }),
+        };
+        match ans {
+            MuApprovalDecision::Allow { scope: ApprovalScope::Once, .. } => ApprovalDecision::Accept,
+            MuApprovalDecision::Allow { .. } => ApprovalDecision::AcceptForSession,
+            MuApprovalDecision::Deny { .. } | MuApprovalDecision::Unavailable => ApprovalDecision::Decline,
+        }
+    }
+
+    /// Execute one turn on the Codex app-server runtime.
+    pub(super) async fn run_codex_loop(&mut self, cancel: &CancellationToken) -> Flow {
+        if let Some(_focus) = self.take_compact() {
+            if let Some(rt) = self.codex.as_ref() {
+                let _ = rt.handle.thread_compact_start(&rt.thread_id).await;
+            } else {
+                self.codex_checkpoint = None;
+            }
+            if cancel.is_cancelled() {
+                return Flow::Aborted;
+            }
+        }
+
+        let fresh_thread = match self.ensure_codex_runtime().await {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                self.emit(AgentEvent::Error(e));
+                return Flow::Done;
+            }
+        };
+
+        let mut inputs = self.messages.last().map(user_message_to_codex_inputs).unwrap_or_default();
+        if fresh_thread && let Some(handoff) = handoff_prompt(&self.messages.to_vec()) {
+            inputs.insert(0, UserInput::Text(handoff));
+        }
+        if inputs.is_empty() {
+            inputs.push(UserInput::Text(String::new()));
+        }
+
+        let desired_model = self.model.model.wire_id.clone();
+        let effort = codex_effort(self.model.live_thinking.get(), &self.model.model.thinking.efforts);
+        let approval_policy = self.codex_approval_policy().to_string();
+        let cwd_str = self.cwd.display().to_string();
+
+        let (handle, thread_id) = match self.codex.as_ref() {
+            Some(rt) => (rt.handle.clone(), rt.thread_id.clone()),
+            None => return Flow::Done,
+        };
+
+        let turn_id = match handle
+            .turn_start(&TurnStartParams {
+                thread_id: thread_id.clone(),
+                input: inputs,
+                model: Some(desired_model.clone()),
+                effort,
+                cwd: Some(cwd_str),
+                approval_policy: Some(approval_policy),
+            })
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                self.emit(AgentEvent::Error(format!("codex turn/start failed: {e}")));
+                self.drop_codex();
+                return Flow::Done;
+            }
+        };
+
+        let (mut codex_rx, mut mcp_rx) = {
+            let Some(rt) = self.codex.as_mut() else { return Flow::Done };
+            let dummy_c = mpsc::channel(1).1;
+            let dummy_m = mpsc::channel(1).1;
+            (std::mem::replace(&mut rt.events, dummy_c), std::mem::replace(&mut rt.mcp_rx, dummy_m))
+        };
+
+        let mut streamed_text = String::new();
+        let mut streamed_thinking = String::new();
+        let mut turn_usage = Usage::default();
+        let mut aborted = false;
+        let mut interrupt_sent = false;
+        let mut turn_error: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled(), if !interrupt_sent => {
+                    interrupt_sent = true;
+                    aborted = true;
+                    let _ = handle.turn_interrupt(&thread_id, &turn_id).await;
+                }
+                ev = mcp_rx.recv() => {
+                    if let Some(McpHttpEvent::Call { rpc_id, name, args, reply_tx, cancel: call_cancel }) = ev {
+                        let tool_use_id = format!("codex_mcp_{rpc_id}");
+                        let mut blocks = Vec::new();
+                        if !streamed_thinking.is_empty() {
+                            blocks.push(Block::Thinking {
+                                thinking: std::mem::take(&mut streamed_thinking),
+                                thinking_signature: None,
+                                secs: None,
+                            });
+                        }
+                        if !streamed_text.is_empty() {
+                            blocks.push(Block::Text { text: std::mem::take(&mut streamed_text) });
+                        }
+                        if !blocks.is_empty() {
+                            self.emit(AgentEvent::BlockEnd);
+                        }
+                        blocks.push(Block::ToolCall {
+                            id: tool_use_id.clone(),
+                            name: name.clone(),
+                            arguments: args.clone(),
+                        });
+                        let call_msg = Message::Assistant {
+                            content: blocks,
+                            api: self.model.model.api.as_str().into(),
+                            provider: self.model.model.provider.clone(),
+                            model: self.model.model.id.clone(),
+                            usage: Usage::default(),
+                            stop_reason: StopReason::ToolUse,
+                            error_message: None,
+                            response_id: None,
+                            timestamp: now_ms(),
+                        };
+                        self.record_reply(call_msg, StopReason::ToolUse);
+
+                        let (args, stop) = self.open_tool(&tool_use_id, &name, args).await;
+                        let out = self.run_opened(&tool_use_id, &name, args, stop, None, &call_cancel).await;
+                        self.push_result(&tool_use_id, &name, &out);
+
+                        let _ = reply_tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": out.text }],
+                                "isError": out.is_error,
+                            }
+                        }));
+                        let has_steer = !self.ports.inbox.borrow().steer.is_empty();
+                        if has_steer && !interrupt_sent {
+                            let before = self.messages.len();
+                            self.take_steer();
+                            let steer_inputs: Vec<UserInput> = self.messages.to_vec()[before..]
+                                .iter()
+                                .flat_map(user_message_to_codex_inputs)
+                                .collect();
+                            if !steer_inputs.is_empty() {
+                                let _ = handle.turn_steer(&thread_id, &turn_id, &steer_inputs).await;
+                            }
+                        }
+                    }
+                }
+                ev = codex_rx.recv() => {
+                    let Some(ev) = ev else {
+                        turn_error = Some("codex app-server exited unexpectedly".into());
+                        break;
+                    };
+                    match ev {
+                        CodexEvent::Approval(req) => {
+                            self.handle_codex_approval(&handle, req, cancel).await;
+                        }
+                        CodexEvent::Notification(notif) => match notif {
+                            Notification::AgentMessageDelta { delta, .. } => {
+                                if !delta.is_empty() {
+                                    streamed_text.push_str(&delta);
+                                    self.emit(AgentEvent::Text(delta));
+                                }
+                            }
+                            Notification::ReasoningDelta { delta, .. } => {
+                                if !delta.is_empty() {
+                                    streamed_thinking.push_str(&delta);
+                                    self.emit(AgentEvent::Thinking(delta));
+                                }
+                            }
+                            Notification::TokenUsageUpdated { usage: tu, .. } => {
+                                let last = &tu.last;
+                                let cached = last.cached_input_tokens.max(0) as u64;
+                                let cw = last.cache_write_input_tokens.max(0) as u64;
+                                let total_in = last.input_tokens.max(0) as u64;
+                                let uncached = total_in.saturating_sub(cached).saturating_sub(cw);
+                                let out = last.output_tokens.max(0) as u64;
+                                turn_usage = Usage {
+                                    input: uncached,
+                                    output: out,
+                                    cache_read: cached,
+                                    cache_write: cw,
+                                    total_tokens: total_in.saturating_add(out),
+                                    cost: mu_base::message::Cost::default(),
+                                };
+                                if let Some(rt) = self.codex.as_mut() {
+                                    rt.context_used = Some((total_in.saturating_add(out), self.messages.len()));
+                                    if let Some(cw_size) = tu.model_context_window.filter(|&w| w > 0) {
+                                        rt.context_window = Some(cw_size.min(u32::MAX as i64) as u32);
+                                    }
+                                }
+                                self.emit_status();
+                            }
+                            Notification::RateLimitsUpdated { params } => {
+                                if let Some(report) = usage::parse_rate_limits(&params, None) {
+                                    let windows = usage_windows(&report.buckets, jiff::Timestamp::now().as_second());
+                                    if !windows.is_empty() {
+                                        self.costs.quota.borrow_mut().deliver(ProviderUsage {
+                                            provider: CODEX_QUOTA_KEY.into(),
+                                            windows,
+                                        });
+                                        self.emit_status();
+                                    }
+                                }
+                            }
+                            Notification::ItemStarted { item, .. } => {
+                                if let Some(kind) = item.get("type").and_then(Value::as_str)
+                                    && matches!(kind, "commandExecution" | "fileChange" | "webSearch")
+                                {
+                                    let id = item.get("id").and_then(Value::as_str).unwrap_or("codex_item").to_string();
+                                    let name = match kind {
+                                        "commandExecution" => "bash",
+                                        "fileChange" => "edit",
+                                        "webSearch" => "web_search",
+                                        _ => kind,
+                                    };
+                                    self.emit(AgentEvent::ToolCallStart { id, name: name.into(), builtin: true });
+                                }
+                            }
+                            Notification::ItemCompleted { item, .. } => {
+                                if let Some(kind) = item.get("type").and_then(Value::as_str)
+                                    && matches!(kind, "commandExecution" | "fileChange" | "webSearch")
+                                {
+                                    let id = item.get("id").and_then(Value::as_str).unwrap_or("codex_item").to_string();
+                                    let name = match kind {
+                                        "commandExecution" => "bash",
+                                        "fileChange" => "edit",
+                                        "webSearch" => "web_search",
+                                        _ => kind,
+                                    };
+                                    let is_error = item.get("status").and_then(Value::as_str) == Some("failed")
+                                        || item.get("exitCode").and_then(Value::as_i64).is_some_and(|c| c != 0);
+                                    let summary = item
+                                        .get("command")
+                                        .or_else(|| item.get("query"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    self.emit(AgentEvent::ToolEnd {
+                                        id,
+                                        name: name.into(),
+                                        output: if is_error { ToolOutput::err(summary) } else { ToolOutput::ok(summary) },
+                                    });
+                                }
+                            }
+                            Notification::TurnCompleted(done) => {
+                                if done.status == "interrupted" {
+                                    aborted = true;
+                                } else if done.status == "failed" {
+                                    turn_error = Some(
+                                        done.error_message.unwrap_or_else(|| "codex turn failed".into()),
+                                    );
+                                }
+                                break;
+                            }
+                            _ => {}
+                        },
+                        CodexEvent::Closed(tail) => {
+                            if !aborted {
+                                let detail = tail.map(|t| format!(": {t}")).unwrap_or_default();
+                                turn_error = Some(format!("codex app-server closed unexpectedly{detail}"));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(rt) = self.codex.as_mut() {
+            rt.events = codex_rx;
+            rt.mcp_rx = mcp_rx;
+            rt.model = desired_model;
+        }
+
+        let mut blocks = Vec::new();
+        if !streamed_thinking.is_empty() {
+            blocks.push(Block::Thinking { thinking: streamed_thinking, thinking_signature: None, secs: None });
+        }
+        if !streamed_text.is_empty() {
+            blocks.push(Block::Text { text: streamed_text });
+        }
+        if !blocks.is_empty() {
+            self.emit(AgentEvent::BlockEnd);
+        }
+
+        if let Some(cost) = mu_provider::model::pricing::cost(&self.model.model.id, &turn_usage) {
+            turn_usage.cost = cost;
+        }
+
+        let stop = if aborted {
+            StopReason::Aborted
+        } else if turn_error.is_some() {
+            StopReason::Error
+        } else {
+            StopReason::Stop
+        };
+
+        if !blocks.is_empty() || turn_usage.total_tokens > 0 || turn_error.is_some() {
+            let msg = Message::Assistant {
+                content: blocks,
+                api: self.model.model.api.as_str().into(),
+                provider: self.model.model.provider.clone(),
+                model: self.model.model.id.clone(),
+                usage: turn_usage,
+                stop_reason: stop,
+                error_message: turn_error.clone(),
+                response_id: None,
+                timestamp: now_ms(),
+            };
+            self.record_reply(msg, stop);
+        }
+
+        if let Some(rt) = self.codex.as_ref() {
+            let ck = CodexCheckpoint {
+                thread_id: rt.thread_id.clone(),
+                last_entry_id: self.messages.last_id().map(String::from),
+                command: rt.command.display().to_string(),
+                epoch: rt.handle.epoch(),
+            };
+            if let Some(s) = &mut self.session
+                && let Ok(val) = serde_json::to_value(&ck)
+            {
+                s.custom(CODEX_CHECKPOINT_TYPE, val);
+            }
+            self.codex_checkpoint = Some(ck);
+        }
+
+        if let Some(err) = turn_error {
+            self.emit(AgentEvent::Error(err));
+            self.drop_codex();
+        }
+        self.emit_status();
+        if aborted { Flow::Aborted } else { Flow::Done }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_codex_efforts() {
+        let supported = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+        assert_eq!(codex_effort(Thinking::Off, &supported), None);
+        assert_eq!(codex_effort(Thinking::Low, &supported).as_deref(), Some("low"));
+        assert_eq!(codex_effort(Thinking::Medium, &supported).as_deref(), Some("medium"));
+        assert_eq!(codex_effort(Thinking::High, &supported).as_deref(), Some("high"));
+        assert_eq!(codex_effort(Thinking::XHigh, &supported).as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn maps_rate_limit_buckets_to_quota_windows() {
+        let buckets = vec![
+            usage::Bucket { window: "weekly".into(), used_percent: 80.0, resets_at: Some(2000) },
+            usage::Bucket { window: "5h".into(), used_percent: 25.0, resets_at: Some(1500) },
+        ];
+        let wins = usage_windows(&buckets, 1000);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].label, "5h");
+        assert_eq!(wins[0].resets_in.as_secs(), 500);
+        assert_eq!(wins[1].label, "7d");
+        assert_eq!(wins[1].resets_in.as_secs(), 1000);
+    }
+}

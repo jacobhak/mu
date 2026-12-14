@@ -229,6 +229,9 @@ pub const CLAUDE_CODE_PROVIDER: &str = "claude-code";
 /// Provider prefix reserved for the Antigravity ACP runtime (`antigravity/<model>`).
 pub const ANTIGRAVITY_PROVIDER: &str = "antigravity";
 
+/// Provider prefix reserved for the Codex CLI app-server runtime (`codex/<model>`).
+pub const CODEX_PROVIDER: &str = "codex";
+
 /// Which execution runtime drives a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -240,6 +243,8 @@ pub enum RuntimeKind {
     ClaudeCode,
     /// Local Antigravity CLI ACP subprocess (`antigravity acp` + in-process loopback HTTP MCP).
     Antigravity,
+    /// Local Codex CLI app-server subprocess (`codex app-server --listen stdio://` + loopback HTTP MCP).
+    Codex,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -281,6 +286,10 @@ impl ModelSpec {
         self.runtime == RuntimeKind::Antigravity
     }
 
+    pub fn is_codex(&self) -> bool {
+        self.runtime == RuntimeKind::Codex
+    }
+
     pub fn is_external_runtime(&self) -> bool {
         self.runtime != RuntimeKind::Provider
     }
@@ -313,6 +322,27 @@ impl ModelSpec {
             api: Api::AnthropicMessages,
             native: false,
             runtime: RuntimeKind::Antigravity,
+            wire_id: wire_id.into(),
+            thinking: ThinkingSpec {
+                mode: ThinkingMode::Effort,
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            },
+            images: true,
+            compat: None,
+            anthropic: AnthropicQuirks::default(),
+        }
+    }
+
+    /// A model driven by the local Codex CLI over `app-server` (`codex/<model>`).
+    pub fn codex(wire_id: &str) -> Self {
+        Self {
+            id: format!("{CODEX_PROVIDER}/{wire_id}"),
+            provider: CODEX_PROVIDER.into(),
+            context_window: 272_000,
+            max_output: DEFAULT_MAX_OUT,
+            api: Api::OpenAiResponses,
+            native: false,
+            runtime: RuntimeKind::Codex,
             wire_id: wire_id.into(),
             thinking: ThinkingSpec {
                 mode: ThinkingMode::Effort,
@@ -448,6 +478,15 @@ pub fn resolve(
             bail!("antigravity model selector cannot be empty");
         }
         let mut spec = native_spec(provider, model).unwrap_or_else(|| ModelSpec::antigravity(model));
+        spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(spec.context_window);
+        spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(spec.max_output);
+        return Ok((spec, level));
+    }
+    if provider == CODEX_PROVIDER {
+        if model.is_empty() {
+            bail!("codex model selector cannot be empty");
+        }
+        let mut spec = native_spec(provider, model).unwrap_or_else(|| ModelSpec::codex(model));
         spec.context_window = lim.and_then(|l| l.context_window).unwrap_or(spec.context_window);
         spec.max_output = lim.and_then(|l| l.max_tokens).unwrap_or(spec.max_output);
         return Ok((spec, level));

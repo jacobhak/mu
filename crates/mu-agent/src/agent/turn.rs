@@ -36,6 +36,9 @@ pub(super) fn failover_compatibility(model: &ModelSpec, wire: &[Message], overhe
     if model.is_antigravity() {
         return Err("antigravity runtime models cannot be used as HTTP provider failovers");
     }
+    if model.is_codex() {
+        return Err("codex runtime models cannot be used as HTTP provider failovers");
+    }
     if !model.images && wire.iter().any(|m| m.image_stats().0 > 0) {
         return Err("model does not support images");
     }
@@ -300,6 +303,9 @@ impl Agent {
             }
             if self.model.model.is_antigravity() {
                 return self.run_antigravity_loop(cancel).await;
+            }
+            if self.model.model.is_codex() {
+                return self.run_codex_loop(cancel).await;
             }
             if let Some(focus) = self.take_compact() {
                 self.run_manual_compact_step(focus.as_deref(), cancel).await;

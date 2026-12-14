@@ -378,6 +378,7 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
         github: parse(section("github"), "github", warn),
         claude: parse(section("claude"), "claude", warn),
         antigravity: parse(section("antigravity"), "antigravity", warn),
+        codex: parse(section("codex"), "codex", warn),
         gui: parse(section("gui"), "gui", warn),
         autocompact,
     }

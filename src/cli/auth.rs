@@ -84,6 +84,9 @@ fn exec(store: &Store, registry: &Registry, cmd: Cmd, out: &mut impl Write) -> R
         Cmd::Login { provider } if provider.as_deref() == Some(mu_base::models::ANTIGRAVITY_PROVIDER) => {
             antigravity_login_help(out)
         }
+        Cmd::Login { provider } if provider.as_deref() == Some(mu_base::models::CODEX_PROVIDER) => {
+            codex_login_help(out)
+        }
         Cmd::Login { provider } => {
             chatgpt_only("login", provider.as_deref())?;
             login(store, out)
@@ -193,6 +196,7 @@ fn exec(store: &Store, registry: &Registry, cmd: Cmd, out: &mut impl Write) -> R
         Cmd::Test { provider } if is_chatgpt(&provider) => chatgpt_test(store, out),
         Cmd::Test { provider } if provider == mu_base::models::CLAUDE_CODE_PROVIDER => claude_code_test(out),
         Cmd::Test { provider } if provider == mu_base::models::ANTIGRAVITY_PROVIDER => antigravity_test(out),
+        Cmd::Test { provider } if provider == mu_base::models::CODEX_PROVIDER => codex_test(out),
         Cmd::Test { provider } => {
             let target = target(&provider, registry)?;
             let keyless = matches!(&target, KeyTarget::Custom(c) if c.auth == AuthMode::None);
@@ -529,6 +533,51 @@ fn antigravity_login_help(out: &mut impl Write) -> Result<i32> {
         "Optional config in ~/.mu/config.toml: `[antigravity] command = \"...\", gemini_dir = \"...\", app_data_dir = \"...\"`."
     )?;
     Ok(0)
+}
+
+fn codex_login_help(out: &mut impl Write) -> Result<i32> {
+    writeln!(out, "Codex manages its own ChatGPT login.")?;
+    writeln!(out, "Sign in with `codex login`, then verify with `mu auth test codex`.")?;
+    writeln!(out, "Optional config in ~/.mu/config.toml: `[codex] command = \"...\"`.")?;
+    Ok(0)
+}
+
+fn codex_test(out: &mut impl Write) -> Result<i32> {
+    let loaded = mu_base::config::Configs::load();
+    if !loaded.mu.codex.enabled {
+        eprintln!("Codex: disabled (`[codex] enabled = false` in config.toml)");
+        return Ok(1);
+    }
+    let base_dir = mu_common::paths::Home::from_env().profile_home();
+    let res = mu_base::runtime::current_thread_runtime()?.block_on(mu_codex::probe_readiness(
+        loaded.mu.codex.command.as_deref(),
+        &base_dir,
+        true,
+    ));
+    match res {
+        mu_codex::Readiness::Ready { path, version, account, models } => {
+            let acct = account
+                .as_ref()
+                .and_then(|a| a.email.as_deref().or(a.plan_type.as_deref()))
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
+            writeln!(out, "Codex: ready ({version} at {}{acct}, {} models)", path.display(), models.len())?;
+            Ok(0)
+        }
+        mu_codex::Readiness::NotInstalled { command } => {
+            eprintln!("Codex: `{command}` not found on PATH");
+            Ok(1)
+        }
+        mu_codex::Readiness::NotAuthenticated { path, version, detail } => {
+            eprintln!("Codex: {version} at {}: {detail}", path.display());
+            Ok(1)
+        }
+        mu_codex::Readiness::Error { path, message } => {
+            let where_ = path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default();
+            eprintln!("Codex: probe failed{where_}: {message}");
+            Ok(1)
+        }
+    }
 }
 
 fn antigravity_test(out: &mut impl Write) -> Result<i32> {

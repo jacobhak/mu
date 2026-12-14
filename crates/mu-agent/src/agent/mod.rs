@@ -2,6 +2,7 @@ mod antigravity;
 mod autocompact;
 mod budget;
 mod claude;
+mod codex;
 mod compaction;
 mod cwd;
 #[cfg(test)]
@@ -105,6 +106,10 @@ pub struct Agent {
     antigravity_checkpoint: Option<antigravity::AntigravityCheckpoint>,
     /// How long an Antigravity MCP `tools/call` is held open before the turn is parked; tests shorten it.
     antigravity_call_grace: std::time::Duration,
+    /// Warm local Codex `app-server` subprocess, when driving a `codex/...` model.
+    codex: Option<codex::CodexRuntime>,
+    /// Latest `codex_runtime_v1` checkpoint on the active chain for `thread/resume`.
+    codex_checkpoint: Option<codex::CodexCheckpoint>,
     /// Test seam: the executable `/review` runs as its child instead of this mu.
     #[cfg(test)]
     review_child: Option<PathBuf>,
@@ -438,6 +443,8 @@ impl Agent {
             antigravity: None,
             antigravity_checkpoint: None,
             antigravity_call_grace: antigravity::MCP_CALL_GRACE,
+            codex: None,
+            codex_checkpoint: None,
             #[cfg(test)]
             review_child: None,
         }
@@ -572,6 +579,7 @@ impl Agent {
             quota.set_peek(self.ports.providers.gateway_peek_fn());
         }
         self.install_antigravity_quota();
+        self.install_codex_quota();
         self.sync_model_state();
         let providers = self.ports.providers.clone();
         let mut discovery = tokio::task::spawn_local(async move { providers.refresh_direct_models(false).await });
