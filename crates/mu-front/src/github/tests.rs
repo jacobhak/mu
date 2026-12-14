@@ -276,6 +276,28 @@ fn a_stack_is_derived_from_the_pull_requests() {
 }
 
 #[test]
+fn extra_counts_live_unstacked_prs_or_all_when_settled() {
+    use super::SessionPrs;
+    let mut stacked_child = summary(5, "b", PrState::Open);
+    stacked_child.base_ref = "a".into();
+    let stacked_root = summary(1, "a", PrState::Merged);
+    let open_other = summary(3, "c", PrState::Open);
+    let merged_other = summary(4, "d", PrState::Merged);
+
+    let s = SessionPrs::new(vec![summary(1, "a", PrState::Open), open_other.clone()]);
+    assert_eq!((s.stack_extra(), s.unstacked_extra(), s.extra()), (0, 1, 1));
+
+    let s = SessionPrs::new(vec![summary(1, "a", PrState::Open), merged_other.clone()]);
+    assert_eq!((s.stack_extra(), s.unstacked_extra(), s.extra()), (0, 0, 0));
+
+    let s = SessionPrs::new(vec![stacked_root, stacked_child, open_other, merged_other.clone()]);
+    assert_eq!((s.stack_extra(), s.unstacked_extra(), s.extra()), (1, 1, 2));
+
+    let s = SessionPrs::new(vec![summary(1, "a", PrState::Merged), merged_other]);
+    assert_eq!((s.stack_extra(), s.unstacked_extra(), s.extra()), (0, 1, 1));
+}
+
+#[test]
 fn nothing_is_asked_while_rate_limited() {
     let (core, fake, t0) = (core(), Fake::default(), Instant::now());
     *fake.limited.lock().unwrap() = Some(S * 42);

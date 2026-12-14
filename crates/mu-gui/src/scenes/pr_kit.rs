@@ -15,5 +15,7 @@ pub fn mark(n: u64, state: PrState, checks: ChecksRollup, review: ReviewDecision
         url: format!("https://github.com/acme/mu/pull/{n}"),
         stack: stack.to_vec(),
         at: stack.iter().position(|s| *s == n).unwrap_or(0),
+        other: 0,
+        other_prs: Vec::new(),
     }
 }

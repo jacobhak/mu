@@ -59,15 +59,38 @@ impl SessionPrs {
         self.current.and_then(|i| self.prs.get(i))
     }
 
-    /// The stack the current PR belongs to.
-    pub fn current_stack(&self) -> Option<&[StackEntry]> {
-        let c = self.current?;
-        self.stacks.iter().find(|s| s.iter().any(|e| e.index == c)).map(Vec::as_slice)
+    /// The stack `prs[index]` belongs to, if it is in a chain of more than one PR.
+    pub fn stack_of(&self, index: usize) -> Option<&[StackEntry]> {
+        self.stacks.iter().find(|s| s.iter().any(|e| e.index == index)).map(Vec::as_slice)
     }
 
-    /// How many other PRs the current one is stacked with (`+N`); 0 when it is not in a stack.
+    /// The stack the current PR belongs to.
+    pub fn current_stack(&self) -> Option<&[StackEntry]> {
+        self.current.and_then(|c| self.stack_of(c))
+    }
+
+    /// How many other PRs the current one is stacked with; 0 when it is not in a stack.
     pub fn stack_extra(&self) -> usize {
         self.current_stack().map_or(0, |s| s.len() - 1)
+    }
+
+    /// Other PRs outside `current_stack()`: live ones when any PR is live, else all others.
+    pub fn unstacked_extra(&self) -> usize {
+        let Some(c) = self.current else { return 0 };
+        let stack = self.current_stack();
+        let any_live = self.prs.iter().any(|p| p.state.is_live());
+        self.prs
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                *i != c && stack.is_none_or(|s| !s.iter().any(|e| e.index == *i)) && (!any_live || p.state.is_live())
+            })
+            .count()
+    }
+
+    /// Total extra PRs for compact `+N` indicators: the current stack's other PRs plus `unstacked_extra()`.
+    pub fn extra(&self) -> usize {
+        self.stack_extra() + self.unstacked_extra()
     }
 
     /// Nothing can change any more: there are PRs and none is open or a draft.

@@ -13,7 +13,7 @@ use gpui::{AnyElement, App, Bounds, Div, ElementId, Pixels, Window, div};
 use mu_front::keymap;
 use mu_front::text::markdown::Markdown;
 use mu_github::{
-    CheckConclusion, CheckItem, ChecksRollup, Comment, MergeMethod, Mergeable, PrDetail, PrState, ReviewDecision,
+    CheckConclusion, CheckItem, ChecksRollup, Comment, MergeMethod, Mergeable, PrDetail, PrState, Repo, ReviewDecision,
     ReviewVerdict, Thread,
 };
 use std::collections::HashSet;
@@ -45,7 +45,7 @@ pub enum Act {
     Refresh,
     CopyUrl,
     Files,
-    Pin(u64),
+    Pin(Repo, u64),
     Back,
 }
 
@@ -91,7 +91,7 @@ impl Act {
             Self::Resolve(_) => &keymap::PR_RESOLVE,
             Self::Dismiss(_) => &keymap::PR_DISMISS_REVIEW,
             Self::Review(_) => unreachable!("not a review button"),
-            Self::Pin(_) => &keymap::PR_ACTIVATE,
+            Self::Pin(..) => &keymap::PR_ACTIVATE,
             Self::Back => &keymap::PR_BACK,
         }
     }
@@ -111,7 +111,7 @@ pub enum Item {
     MoreReplies(String),
     Comment(String),
     Commit(String),
-    Stack(u64),
+    Stack(Repo, u64),
 }
 
 impl Item {
@@ -173,10 +173,12 @@ pub type Reveal = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
 
 pub type Press = Rc<dyn Fn(Act, &mut Window, &mut App)>;
 
-/// A PR of the stack the panel's PR is in, as its row draws it.
+/// A PR in the session's pull requests list (stacked PRs are indented by `depth`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackRow {
+    pub repo: Repo,
     pub number: u64,
+    pub show_repo: bool,
     pub title: String,
     pub state: PrState,
     pub mergeable: Mergeable,
@@ -215,6 +217,8 @@ pub struct Model<'a> {
     /// The PR as last read; kept on screen while it is read again.
     pub detail: Option<&'a PrDetail>,
     pub stack: &'a [StackRow],
+    /// Whether the currently viewed PR is part of a stack of more than one PR.
+    pub has_stack: bool,
     pub pinned: bool,
     pub passing_open: bool,
     pub description_open: bool,
@@ -1232,8 +1236,10 @@ fn stack(t: &Theme, m: &Model, press: Option<&Press>) -> Div {
     let rows: Vec<AnyElement> = m
         .stack
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
             let (word, hue) = merge_word(t, r);
+            let id_label = if r.show_repo { format!("{}#{}", r.repo.name, r.number) } else { format!("#{}", r.number) };
             let el = plain_row(t)
                 .when(r.current, |d| d.bg(t.fill_faint))
                 .items_start()
@@ -1251,10 +1257,10 @@ fn stack(t: &Theme, m: &Model, press: Option<&Press>) -> Div {
                             div()
                                 .flex()
                                 .gap(pt(metrics::GRID))
-                                .child(div().flex_none().text_color(t.secondary).child(format!("#{}", r.number)))
+                                .child(div().flex_none().text_color(t.secondary).child(id_label))
                                 .child(
                                     press::truncated(
-                                        press::item_id("pr-stack-title", r.number as usize),
+                                        press::item_id("pr-stack-title", i),
                                         div().min_w_0(),
                                         r.title.clone(),
                                     )
@@ -1273,7 +1279,7 @@ fn stack(t: &Theme, m: &Model, press: Option<&Press>) -> Div {
                                 .child(dot())
                                 .child(
                                     press::truncated(
-                                        press::item_id("pr-stack-head", r.number as usize),
+                                        press::item_id("pr-stack-head", i),
                                         div().min_w_0(),
                                         r.head.clone(),
                                     )
@@ -1281,15 +1287,15 @@ fn stack(t: &Theme, m: &Model, press: Option<&Press>) -> Div {
                                 ),
                         ),
                 );
-            let el = m.item(t, el, Item::Stack(r.number));
+            let el = m.item(t, el, Item::Stack(r.repo.clone(), r.number));
             if let Some(run) = press.cloned() {
-                let number = r.number;
+                let (repo, number) = (r.repo.clone(), r.number);
                 press::pressable_fill(
-                    press::item_id("pr-stack", number as usize),
+                    press::item_id("pr-stack", i),
                     el,
                     Some(t.fill_faint),
                     press::KeyRoute::Bind(&keymap::PR_ACTIVATE),
-                    move |_, window, cx| run(Act::Pin(number), window, cx),
+                    move |_, window, cx| run(Act::Pin(repo.clone(), number), window, cx),
                 )
                 .into_any_element()
             } else {
@@ -1297,18 +1303,17 @@ fn stack(t: &Theme, m: &Model, press: Option<&Press>) -> Div {
             }
         })
         .collect();
-    let buttons = div()
-        .flex()
-        .flex_wrap()
-        .gap(pt(metrics::STACK))
-        .child(push(t, m, press, "pr-merge-stack", "Merge stack", Command::MergeStack, Act::MergeStack))
-        .child(push(t, m, press, "pr-rebase-stack", "Rebase stack", Command::RebaseStack, Act::RebaseStack));
-    section(
-        t,
-        "Stack",
-        Some(copy::count(m.stack.len(), "PR", "PRs")),
-        vec![div().flex().flex_col().children(rows).into_any_element(), buttons.into_any_element()],
-    )
+    let mut children = vec![div().flex().flex_col().children(rows).into_any_element()];
+    if m.has_stack {
+        let buttons = div()
+            .flex()
+            .flex_wrap()
+            .gap(pt(metrics::STACK))
+            .child(push(t, m, press, "pr-merge-stack", "Merge stack", Command::MergeStack, Act::MergeStack))
+            .child(push(t, m, press, "pr-rebase-stack", "Rebase stack", Command::RebaseStack, Act::RebaseStack));
+        children.push(buttons.into_any_element());
+    }
+    section(t, "Pull requests", Some(copy::count(m.stack.len(), "PR", "PRs")), children)
 }
 
 #[cfg(test)]

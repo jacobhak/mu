@@ -168,27 +168,48 @@ fn stale_read(shown: &PrSummary, snap: &PrSummary) -> bool {
     }
 }
 
-fn rows_of(s: &SessionPrs) -> (Vec<StackRow>, Vec<PrSummary>) {
-    let Some(stack) = s.current_stack() else { return (Vec::new(), Vec::new()) };
-    let mut rows = Vec::new();
-    let mut prs = Vec::new();
-    for e in stack {
-        let Some(p) = s.prs.get(e.index) else { continue };
-        rows.push(StackRow {
-            number: p.number,
-            title: p.title.clone(),
-            state: p.state,
-            mergeable: p.mergeable,
-            checks: p.checks,
-            review: p.review,
-            head: p.head_ref.clone(),
-            base: p.base_ref.clone(),
-            depth: e.depth,
-            current: Some(e.index) == s.current,
-        });
-        prs.push(p.clone());
+fn rows_of(s: &SessionPrs, active: Option<usize>) -> (Vec<StackRow>, Vec<PrSummary>) {
+    if s.prs.len() <= 1 {
+        return (Vec::new(), Vec::new());
     }
-    (rows, prs)
+    let mut chains = mu_github::derive_stacks(&s.prs);
+    chains.sort_by(|a, b| {
+        let key = |c: &[mu_github::StackEntry]| {
+            let live = c.iter().any(|e| s.prs[e.index].state.is_live());
+            let updated = c.iter().map(|e| s.prs[e.index].updated_at.as_str()).max().unwrap_or("");
+            (live, updated)
+        };
+        key(b).cmp(&key(a)).then_with(|| {
+            let pa = &s.prs[a[0].index];
+            let pb = &s.prs[b[0].index];
+            (&pa.repo.name, pa.number).cmp(&(&pb.repo.name, pb.number))
+        })
+    });
+    let show_repo = s.prs.iter().any(|p| !p.repo.same_as(&s.prs[0].repo));
+    let mut rows = Vec::with_capacity(s.prs.len());
+    for chain in chains {
+        for e in chain {
+            let Some(p) = s.prs.get(e.index) else { continue };
+            rows.push(StackRow {
+                repo: p.repo.clone(),
+                number: p.number,
+                show_repo,
+                title: p.title.clone(),
+                state: p.state,
+                mergeable: p.mergeable,
+                checks: p.checks,
+                review: p.review,
+                head: p.head_ref.clone(),
+                base: p.base_ref.clone(),
+                depth: e.depth,
+                current: active == Some(e.index),
+            });
+        }
+    }
+    let stack_prs = active
+        .and_then(|i| s.stack_of(i))
+        .map_or_else(Vec::new, |stack| stack.iter().filter_map(|e| s.prs.get(e.index)).cloned().collect());
+    (rows, stack_prs)
 }
 
 // ---------------------------------------------------------------- the words of the actions
@@ -377,21 +398,19 @@ impl PrPanel {
 
     pub fn follow(&mut self, cx: &mut Context<Self>) {
         let snap = self.source.as_ref().and_then(|s| s.service.snapshot(s.key.as_deref()?));
-        let (mut rows, mut prs) = snap.as_ref().map_or_else(|| (Vec::new(), Vec::new()), rows_of);
-        let cur = if let Some((repo, number)) = &self.pin {
+        let (cur, rows, prs) = if let Some((repo, number)) = &self.pin {
             let matches = |p: &PrSummary| p.number == *number && p.repo.same_as(repo);
-            let found = prs.iter().find(|p| matches(p)).cloned();
-            if found.is_none() {
-                rows.clear();
-                prs.clear();
-            } else {
-                for row in &mut rows {
-                    row.current = row.number == *number;
+            let active = snap.as_ref().and_then(|s| s.prs.iter().position(matches));
+            match (snap.as_ref(), active) {
+                (Some(s), Some(idx)) => {
+                    let (rows, prs) = rows_of(s, Some(idx));
+                    (s.prs.get(idx).cloned(), rows, prs)
                 }
+                _ => (self.detail.as_ref().map(|d| d.summary.clone()).filter(matches), Vec::new(), Vec::new()),
             }
-            found.or_else(|| self.detail.as_ref().map(|d| d.summary.clone()).filter(matches))
         } else {
-            snap.as_ref().and_then(|s| s.current()).cloned()
+            let (rows, prs) = snap.as_ref().map_or_else(|| (Vec::new(), Vec::new()), |s| rows_of(s, s.current));
+            (snap.as_ref().and_then(|s| s.current()).cloned(), rows, prs)
         };
         let same_pr = match (&self.cur, &cur) {
             (Some(a), Some(b)) => a.number == b.number && a.repo.same_as(&b.repo),
@@ -571,8 +590,10 @@ impl PrPanel {
         items.extend(d.commits.iter().map(|c| Item::Commit(c.sha.clone())));
         items.extend(more(List::Commits));
         if self.stack.len() > 1 {
-            items.extend(self.stack.iter().map(|r| Item::Stack(r.number)));
-            items.extend([Item::Action(Command::MergeStack), Item::Action(Command::RebaseStack)]);
+            items.extend(self.stack.iter().map(|r| Item::Stack(r.repo.clone(), r.number)));
+            if self.stack_prs.len() > 1 {
+                items.extend([Item::Action(Command::MergeStack), Item::Action(Command::RebaseStack)]);
+            }
         }
         items
     }
@@ -646,8 +667,8 @@ impl PrPanel {
             return;
         }
         if cmd == Command::Activate {
-            if let Some(Item::Stack(number)) = self.selected {
-                self.press(Act::Pin(number), window, cx);
+            if let Some(Item::Stack(repo, number)) = &self.selected {
+                self.press(Act::Pin(repo.clone(), *number), window, cx);
                 return;
             }
             cmd = match &self.selected {
@@ -748,10 +769,14 @@ impl PrPanel {
                 self.pin(None, cx);
                 return;
             }
-            Act::Pin(number) => {
-                if let Some(p) = self.stack_prs.iter().find(|p| p.number == number) {
-                    self.pin(Some((p.repo.clone(), number)), cx);
-                }
+            Act::Pin(repo, number) => {
+                let is_featured = self
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.service.snapshot(s.key.as_deref()?))
+                    .and_then(|s| s.current().cloned())
+                    .is_some_and(|p| p.number == number && p.repo.same_as(&repo));
+                self.pin((!is_featured).then_some((repo, number)), cx);
                 return;
             }
             Act::Open(url) => self.open(&url, cx),
@@ -1180,6 +1205,7 @@ impl PrPanel {
             status,
             detail: self.detail.as_ref(),
             stack: &self.stack,
+            has_stack: self.stack_prs.len() > 1,
             pinned: self.pin.is_some(),
             passing_open: self.passing_open,
             description_open: self.description_open,
@@ -1232,6 +1258,27 @@ impl PrPanel {
         self.loading = false;
         self.cur = Some(d.summary.clone());
         self.set_detail(d);
+        self.stack_prs = if stack.iter().any(|r| r.depth > 0) {
+            stack
+                .iter()
+                .map(|r| PrSummary {
+                    repo: r.repo.clone(),
+                    number: r.number,
+                    title: r.title.clone(),
+                    url: String::new(),
+                    state: r.state,
+                    head_ref: r.head.clone(),
+                    base_ref: r.base.clone(),
+                    head_sha: String::new(),
+                    checks: r.checks,
+                    review: r.review,
+                    mergeable: r.mergeable,
+                    updated_at: String::new(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.stack = stack;
         self.keep_selection();
         cx.notify();

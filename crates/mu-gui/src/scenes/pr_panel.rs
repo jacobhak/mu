@@ -121,6 +121,7 @@ fn bar(
         status: Status::Ready,
         detail: Some(detail),
         stack,
+        has_stack: stack.iter().any(|r| r.depth > 0),
         passing_open: false,
         description_open: focused,
         open_threads: &open_threads,

@@ -163,13 +163,19 @@ pub struct PrMark {
     /// The numbers of the stack the PR is in, root first (just the PR when it is in none), and its place in them.
     pub stack: Vec<u64>,
     pub at: usize,
+    /// Other PRs outside `stack` counted for `+N` (live ones when any PR is live, else all others).
+    pub other: usize,
+    /// Short labels of all other PRs outside `stack` for the tooltip.
+    pub other_prs: Vec<String>,
 }
 
 impl PrMark {
     /// The featured PR of a session's set; `None` when it has none.
     pub fn of(p: &SessionPrs) -> Option<PrMark> {
-        let cur = p.current()?;
-        let mut stack: Vec<u64> = match p.current_stack() {
+        let cur_idx = p.current?;
+        let cur = p.prs.get(cur_idx)?;
+        let cur_stack = p.current_stack();
+        let mut stack: Vec<u64> = match cur_stack {
             Some(s) => s.iter().filter_map(|e| p.prs.get(e.index)).map(|x| x.number).collect(),
             None => Vec::new(),
         };
@@ -180,6 +186,25 @@ impl PrMark {
                 0
             }
         };
+        let mut others: Vec<_> = p
+            .prs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != cur_idx && cur_stack.is_none_or(|s| !s.iter().any(|e| e.index == *i)))
+            .map(|(_, pr)| pr)
+            .collect();
+        others.sort_by(|a, b| (b.state.is_live(), &b.updated_at).cmp(&(a.state.is_live(), &a.updated_at)));
+        let other_prs = others
+            .into_iter()
+            .map(|pr| {
+                let label = if pr.repo.same_as(&cur.repo) {
+                    format!("#{}", pr.number)
+                } else {
+                    format!("{}#{}", pr.repo.name, pr.number)
+                };
+                format!("{label} ({})", pr_word(pr.state))
+            })
+            .collect();
         Some(PrMark {
             number: cur.number,
             state: cur.state,
@@ -190,15 +215,17 @@ impl PrMark {
             url: cur.url.clone(),
             stack,
             at,
+            other: p.unstacked_extra(),
+            other_prs,
         })
     }
 
-    /// How many other PRs the featured one is stacked with: the card's `+N`.
+    /// How many other PRs the session shows as `+N` on the agent card: stack siblings plus `other`.
     pub fn extra(&self) -> usize {
-        self.stack.len().saturating_sub(1)
+        self.stack.len().saturating_sub(1) + self.other
     }
 
-    /// The card's and the bar's tooltip: `#214 · Open`, the checks and the review, the stack.
+    /// The card's and the bar's tooltip: `#214 · Open`, the checks and the review, the stack, and other PRs.
     pub fn tip(&self) -> String {
         let mut lines = vec![format!("#{} · {}", self.number, pr_word(self.state))];
         let facts: Vec<&str> = [checks_word(self.checks), review_word(self.review)].into_iter().flatten().collect();
@@ -208,6 +235,19 @@ impl PrMark {
         if self.stack.len() > 1 {
             let nums: Vec<String> = self.stack.iter().map(|n| format!("#{n}")).collect();
             lines.push(format!("Stack of {}: {}", self.stack.len(), nums.join(", ")));
+        }
+        if !self.other_prs.is_empty() {
+            const MAX_TIP_OTHERS: usize = 5;
+            let shown = if self.other_prs.len() > MAX_TIP_OTHERS {
+                format!(
+                    "{}, +{} more",
+                    self.other_prs[..MAX_TIP_OTHERS].join(", "),
+                    self.other_prs.len() - MAX_TIP_OTHERS
+                )
+            } else {
+                self.other_prs.join(", ")
+            };
+            lines.push(format!("Other PRs: {shown}"));
         }
         lines.join("\n")
     }
@@ -272,6 +312,9 @@ pub fn bar_badge(t: &Theme, m: &PrMark, compact: bool, open: Option<Open>) -> An
     }
     if m.state != PrState::Merged {
         frag = frag.children(checks_glyph(t, m.checks, ts)).children(review_glyph(t, m.review, ts));
+    }
+    if m.other > 0 {
+        frag = frag.child(quiet(format!("+{}", m.other)));
     }
     let id = ("pr-badge", 0usize);
     let frag: AnyElement = match open {
@@ -754,6 +797,8 @@ pub(crate) mod tests {
             url: String::new(),
             stack: vec![212, 214, 215],
             at: 1,
+            other: 0,
+            other_prs: Vec::new(),
         };
         let seven_a_char = |s: &str| s.chars().count() as f32 * 7.0;
         // `#212` and `#215` give way to `#…` and `…`: 8 characters for 3.
@@ -778,6 +823,20 @@ pub(crate) mod tests {
         assert_eq!(tips, [m.tip()]);
     }
 
+    #[test]
+    fn unstacked_prs_set_other_count_and_tooltip() {
+        let mut cross = summary(5, "fix", "main", PrState::Open);
+        cross.repo = Repo::github("acme", "widget");
+        let prs = SessionPrs::new(vec![
+            summary(214, "b", "main", PrState::Open),
+            cross,
+            summary(210, "old", "main", PrState::Merged),
+        ]);
+        let m = PrMark::of(&prs).expect("a mark");
+        assert_eq!((m.number, m.other, m.extra()), (214, 1, 1));
+        let tip = m.tip();
+        assert!(tip.contains("Other PRs: widget#5 (Open), #210 (Merged)"), "{tip}");
+    }
     #[test]
     fn a_lone_pr_has_no_stack_line_and_a_merged_one_no_checks_line() {
         let m = PrMark::of(&SessionPrs::new(vec![summary(7, "x", "main", PrState::Merged)])).expect("a mark");

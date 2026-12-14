@@ -2113,6 +2113,8 @@ fn the_session_bar_collapses_a_stack_by_its_measured_width(cx: &mut TestAppConte
         url: "https://github.com/acme/mu/pull/214".into(),
         stack: vec![212, 214, 215],
         at: 1,
+        other: 0,
+        other_prs: Vec::new(),
     };
     view.update(vcx, |v, cx| v.set_pr(Some(mark), cx));
     let settle = |vcx: &mut VisualTestContext| {

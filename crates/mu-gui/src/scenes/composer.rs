@@ -90,7 +90,7 @@ pub fn scenes() -> Vec<Scene> {
             area: "Composer",
             name: "Session bar PR badge",
             width: 760.0,
-            height: 400.0,
+            height: 460.0,
             light: false,
             build: badge,
         },
@@ -123,10 +123,14 @@ fn badge(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
     let draft = mark(215, PrState::Draft, Pending, ReviewDecision::ReviewRequired, &[215]);
     let merged = mark(209, PrState::Merged, Passing, ReviewDecision::Approved, &[209]);
     let stack = mark(214, PrState::Open, Failing, ReviewDecision::ChangesRequested, &[212, 214, 215]);
+    let mut multi = mark(214, PrState::Open, Passing, ReviewDecision::Approved, &[214]);
+    multi.other = 2;
+    multi.other_prs = vec!["#218 (Open)".into(), "widget#5 (Draft)".into()];
     let rows = [
         ("Open, checks failing, changes requested", Some(open), false, 560.0),
         ("Draft, checks running", Some(draft), false, 560.0),
         ("Merged", Some(merged), false, 560.0),
+        ("Multiple unstacked PRs (+2 live)", Some(multi), false, 560.0),
         ("Stack of 3, this branch is the middle one", Some(stack.clone()), false, 720.0),
         ("The same stack in a narrower tile: the other numbers collapse", Some(stack), true, 680.0),
         ("No PR for the branch", None, false, 560.0),
