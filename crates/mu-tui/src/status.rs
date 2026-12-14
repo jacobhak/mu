@@ -356,7 +356,7 @@ fn seg_git(s: &StatusSnapshot, _: &StatusEnv, _: usize) -> Option<Line> {
     git_line(s.git.as_ref()?)
 }
 
-/// `#214 ✓ ● +2`: the PR in its state's colour, then its checks, its review and how many others it is stacked with.
+/// `#214 ✓ ● +2`: the PR in its state's colour, then its checks, its review and how many other PRs the session has.
 fn seg_pr(_: &StatusSnapshot, env: &StatusEnv, _: usize) -> Option<Line> {
     let prs = env.prs.as_ref()?;
     let pr = prs.current()?;
@@ -380,8 +380,8 @@ fn seg_pr(_: &StatusSnapshot, env: &StatusEnv, _: usize) -> Option<Line> {
         ReviewDecision::ReviewRequired => push("○", Role::Muted),
         ReviewDecision::None => {}
     }
-    if prs.stack_extra() > 0 {
-        push(&format!("+{}", prs.stack_extra()), Role::Muted);
+    if prs.extra() > 0 {
+        push(&format!("+{}", prs.extra()), Role::Muted);
     }
     Some(line)
 }
@@ -1001,6 +1001,20 @@ mod tests {
             }
         }
 
+        #[test]
+        fn counts_unstacked_live_prs_and_skips_old_merged_ones() {
+            let two_open =
+                SessionPrs::new(vec![pr(214, "b", "main", PrState::Open), pr(213, "a", "main", PrState::Open)]);
+            assert_eq!(line_text(&segment(Some(two_open)).unwrap()).trim(), "#214 ✗ ● +1");
+
+            let one_open =
+                SessionPrs::new(vec![pr(214, "b", "main", PrState::Open), pr(213, "a", "main", PrState::Merged)]);
+            assert_eq!(line_text(&segment(Some(one_open)).unwrap()).trim(), "#214 ✗ ●");
+
+            let two_merged =
+                SessionPrs::new(vec![pr(214, "b", "main", PrState::Merged), pr(213, "a", "main", PrState::Merged)]);
+            assert_eq!(line_text(&segment(Some(two_merged)).unwrap()).trim(), "#214 ✗ ● +1");
+        }
         #[test]
         fn is_hidden_without_a_pull_request() {
             assert!(segment(None).is_none());

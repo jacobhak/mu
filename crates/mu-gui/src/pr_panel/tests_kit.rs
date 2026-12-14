@@ -209,7 +209,9 @@ pub fn merged() -> PrDetail {
 pub fn stack() -> Vec<StackRow> {
     let row =
         |n: u64, title: &str, head: &str, base: &str, state, mergeable, checks, review, depth, current| StackRow {
+            repo: Repo::github("acme", "mu"),
             number: n,
+            show_repo: false,
             title: title.into(),
             state,
             mergeable,
