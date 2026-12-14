@@ -33,6 +33,7 @@ pub struct MuConfig {
     pub notify: MuNotify,
     pub claude: MuClaude,
     pub antigravity: MuAntigravity,
+    pub codex: MuCodex,
     pub gui: MuGui,
     pub autocompact: MuAutocompact,
     pub experiment: MuExperiment,
@@ -315,6 +316,23 @@ pub struct MuAntigravity {
 impl Default for MuAntigravity {
     fn default() -> Self {
         Self { enabled: true, command: None, gemini_dir: None, app_data_dir: None }
+    }
+}
+
+/// `[codex]`: local Codex CLI app-server runtime (`codex/<model>` models).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MuCodex {
+    /// Set to `false` to hide Codex models and disable probing/spawning.
+    pub enabled: bool,
+    /// Optional executable path or program name (defaults to `codex` on `PATH`).
+    /// Relative paths with separators resolve against mu's config directory, never the project cwd.
+    pub command: Option<String>,
+}
+
+impl Default for MuCodex {
+    fn default() -> Self {
+        Self { enabled: true, command: None }
     }
 }
 

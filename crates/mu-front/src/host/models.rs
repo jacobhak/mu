@@ -14,6 +14,7 @@ pub const REFRESH_SOURCES: &str = "refresh_sources";
 pub const REFRESH_SOURCE: &str = "refresh_source";
 pub const CLAUDE_PROBE: &str = "claude_probe";
 pub const ANTIGRAVITY_PROBE: &str = "antigravity_probe";
+pub const CODEX_PROBE: &str = "codex_probe";
 pub const EDIT_ROLE: &str = "edit_role";
 pub const EDIT_CUSTOM_ROLE: &str = "edit_custom_role";
 pub const EDIT_FAILOVER: &str = "edit_failover";

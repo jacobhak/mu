@@ -249,6 +249,12 @@ impl Relay for StdioRelay {
                     req.model.id
                 )));
             }
+            if req.model.is_codex() {
+                return Err(ProviderError::Fatal(format!(
+                    "model `{}` uses the Codex app-server runtime and cannot be relayed through the parent HTTP provider",
+                    req.model.id
+                )));
+            }
             self.send_blobs(req.messages);
             let mut p = self.start(Call::Stream(Box::new(StreamCall::of(req))))?;
             let done = self.finish(&mut p, cancel, |e| ev(e.to_stream())).await?;
@@ -273,6 +279,12 @@ impl Relay for StdioRelay {
             if req.model.is_antigravity() {
                 return Err(ProviderError::Fatal(format!(
                     "model `{}` uses the Antigravity ACP runtime and cannot be relayed through the parent HTTP provider",
+                    req.model.id
+                )));
+            }
+            if req.model.is_codex() {
+                return Err(ProviderError::Fatal(format!(
+                    "model `{}` uses the Codex app-server runtime and cannot be relayed through the parent HTTP provider",
                     req.model.id
                 )));
             }

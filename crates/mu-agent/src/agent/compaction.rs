@@ -308,6 +308,9 @@ impl Agent {
         if let Some(used) = self.antigravity_context_tokens() {
             return used;
         }
+        if let Some(used) = self.codex_context_tokens() {
+            return used;
+        }
         self.fresh_usage_tokens().unwrap_or_else(|| self.estimate_tokens())
     }
 
@@ -584,6 +587,10 @@ impl Agent {
             // Start a fresh Antigravity ACP session seeded with the compaction summary on the next turn.
             self.drop_antigravity();
             self.antigravity_checkpoint = None;
+        }
+        if self.model.model.is_codex() {
+            self.drop_codex();
+            self.codex_checkpoint = None;
         }
         self.emit(AgentEvent::Compacted { before, after: after_est });
         self.emit_status();

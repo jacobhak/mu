@@ -260,7 +260,7 @@ fn cost_in(t: &Table, model_id: &str, usage: &Usage) -> Option<Cost> {
 
 fn backed_model(model_id: &str) -> Option<String> {
     let (provider, model) = model_id.split_once('/')?;
-    if provider == crate::auth::chatgpt::PROVIDER_ID {
+    if provider == crate::auth::chatgpt::PROVIDER_ID || provider == mu_base::models::CODEX_PROVIDER {
         return Some(format!("openai/{model}"));
     }
     if provider == mu_base::models::ANTIGRAVITY_PROVIDER {

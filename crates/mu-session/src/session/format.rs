@@ -75,6 +75,8 @@ pub struct Loaded {
     pub claude_runtime: Option<Value>,
     /// Latest `antigravity_runtime_v1` checkpoint on the active chain, if any.
     pub antigravity_runtime: Option<Value>,
+    /// Latest `codex_runtime_v1` checkpoint on the active chain, if any.
+    pub codex_runtime: Option<Value>,
     /// Where the active branch last worked: its newest `cwd_change`, `None` if it never switched.
     pub cwd: Option<std::path::PathBuf>,
     pub todo: Option<Value>,
@@ -142,6 +144,8 @@ struct Index {
     claude_runtime: bool,
     /// An `antigravity_runtime_v1` custom entry.
     antigravity_runtime: bool,
+    /// A `codex_runtime_v1` custom entry.
+    codex_runtime: bool,
     /// A `cwd_change` custom entry.
     cwd_change: bool,
     model_chain: bool,
@@ -274,7 +278,8 @@ impl Scan {
                 && p.message.is_some_and(|m| m.tool_name.as_deref() == Some("todo") && m.is_error == Some(false));
             let custom = |name: &str| kind == "custom" && p.custom_type.as_deref() == Some(name);
             let (plugin_ctx, review_base) = (custom("plugin_context"), custom("review_base"));
-            let (claude_runtime, antigravity_runtime) = (custom("claude_runtime_v1"), custom("antigravity_runtime_v1"));
+            let (claude_runtime, antigravity_runtime, codex_runtime) =
+                (custom("claude_runtime_v1"), custom("antigravity_runtime_v1"), custom("codex_runtime_v1"));
             let (cwd_change, model_chain) = (custom(super::file::CWD_CHANGE), custom("model_chain"));
             let tool_arm = custom(super::file::TOOL_ARM);
             self.by_id.insert(id.clone(), self.index.len());
@@ -289,6 +294,7 @@ impl Scan {
                 review_base,
                 claude_runtime,
                 antigravity_runtime,
+                codex_runtime,
                 cwd_change,
                 model_chain,
                 tool_arm,
@@ -515,6 +521,7 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                     || e.review_base
                     || e.claude_runtime
                     || e.antigravity_runtime
+                    || e.codex_runtime
                     || e.cwd_change
                     || e.model_chain
                     || e.tool_arm
@@ -581,6 +588,8 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                     loaded.claude_runtime = Some(v["data"].clone());
                 } else if e.antigravity_runtime {
                     loaded.antigravity_runtime = Some(v["data"].clone());
+                } else if e.codex_runtime {
+                    loaded.codex_runtime = Some(v["data"].clone());
                 } else if e.tool_arm {
                     loaded.tool_arm = v["data"]["arm"].as_str().map(String::from);
                 } else if e.cwd_change {

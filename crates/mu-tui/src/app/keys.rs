@@ -303,6 +303,9 @@ impl App {
         if provider == mu_base::models::ANTIGRAVITY_PROVIDER {
             return self.antigravity_login();
         }
+        if provider == mu_base::models::CODEX_PROVIDER {
+            return self.codex_login();
+        }
         if provider == "custom" {
             return self.start_custom_wizard();
         }
@@ -358,6 +361,17 @@ impl App {
                 Err(e) => app.error(&e),
             },
         );
+    }
+
+    /// `/login codex` or the `Codex` row: probes app-server readiness on the agent host.
+    pub(super) fn codex_login(&mut self) {
+        self.notice("Checking Codex app-server readiness…");
+        self.host_call(host::models::CODEX_PROBE, &(), move |app, r: Result<mu_codex::Readiness, String>| {
+            match r.and_then(|ready| ready.report()) {
+                Ok(note) => app.notice(&note),
+                Err(e) => app.error(&e),
+            }
+        });
     }
 
     /// Keys the masked or command input takes before the composer. True when the key was handled.

@@ -93,7 +93,7 @@ impl Agent {
     /// No quota is fetched: the model is native, unselected, or runs in an external runtime that reports none.
     /// Antigravity reports its account's limits through `agy usage`.
     fn quota_idle(&self) -> bool {
-        self.gateway_idle() && !self.model.model.is_antigravity()
+        self.gateway_idle() && !self.model.model.is_antigravity() && !self.model.model.is_codex()
     }
 
     /// What the quota tracker follows for the current model.
@@ -284,6 +284,12 @@ impl Agent {
             {
                 spec.context_window = sz;
             }
+            if spec.is_codex()
+                && self.ports.providers.cfg().model_limits(&spec.id).and_then(|l| l.context_window).is_none()
+                && let Some(sz) = self.codex_context_window()
+            {
+                spec.context_window = sz;
+            }
             self.model.model = spec;
             self.sync_model_state();
         }
@@ -391,6 +397,9 @@ impl Agent {
                 }
                 if !spec.is_antigravity() {
                     self.drop_antigravity();
+                }
+                if !spec.is_codex() {
+                    self.drop_codex();
                 }
                 self.model.model = spec;
                 self.sync_model_state();

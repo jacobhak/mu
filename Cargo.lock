@@ -6818,6 +6818,7 @@ dependencies = [
  "mu-antigravity",
  "mu-base",
  "mu-claude",
+ "mu-codex",
  "mu-common",
  "mu-front",
  "mu-provider",
@@ -6847,6 +6848,7 @@ dependencies = [
  "mu-antigravity",
  "mu-base",
  "mu-claude",
+ "mu-codex",
  "mu-common",
  "mu-github",
  "mu-provider",
@@ -6918,6 +6920,17 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "mu-codex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -7027,6 +7040,7 @@ dependencies = [
  "mu-antigravity",
  "mu-base",
  "mu-claude",
+ "mu-codex",
  "mu-common",
  "mu-front",
  "mu-github",
@@ -7191,6 +7205,7 @@ dependencies = [
  "mu-antigravity",
  "mu-base",
  "mu-claude",
+ "mu-codex",
  "mu-common",
  "mu-front",
  "mu-provider",

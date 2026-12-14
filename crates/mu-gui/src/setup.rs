@@ -18,7 +18,7 @@ use mu_front::host::context::{CONTEXT_TRUST, RefusedImport, Trusted, dirs_of};
 use mu_front::host::gateway_login::{GATEWAY_LOGINS, GATEWAY_STEP, GatewayStep, LoginRow};
 use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo, LoginTarget};
 use mu_front::host::mcp::MCP_TRUST;
-use mu_front::host::models::{ANTIGRAVITY_PROBE, CLAUDE_PROBE, IMPORT_MODELS, Imported};
+use mu_front::host::models::{ANTIGRAVITY_PROBE, CLAUDE_PROBE, CODEX_PROBE, IMPORT_MODELS, Imported};
 use mu_front::host::startup::{self, ImportOffer, Startup, UntrustedFile};
 use mu_front::host::web::{WEB_STATE, WebState};
 use mu_front::host::{Pushed, decode};
@@ -549,10 +549,11 @@ impl Setup {
                     let fx = self.slot.start_custom(seq);
                     self.apply(fx)
                 }
-                Some(t @ (LoginTarget::ClaudeCode | LoginTarget::Antigravity)) => {
+                Some(t @ (LoginTarget::ClaudeCode | LoginTarget::Antigravity | LoginTarget::Codex)) => {
                     self.pick = None;
                     let (name, what) = match t {
                         LoginTarget::ClaudeCode => (CLAUDE_PROBE, "Claude Code CLI"),
+                        LoginTarget::Codex => (CODEX_PROBE, "Codex app-server"),
                         _ => (ANTIGRAVITY_PROBE, "Antigravity ACP"),
                     };
                     let mut acts = vec![Act::Say(format!("Checking {what} readiness…"))];
@@ -1192,6 +1193,7 @@ impl Setup {
             Pending::Probe(target) => {
                 let report = match target {
                     LoginTarget::ClaudeCode => decode::<mu_claude::Readiness>(r).and_then(|r| r.report()),
+                    LoginTarget::Codex => decode::<mu_codex::Readiness>(r).and_then(|r| r.report()),
                     _ => decode::<mu_antigravity::Readiness>(r).and_then(|r| r.report()),
                 };
                 match report {

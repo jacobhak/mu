@@ -14,6 +14,7 @@ pub struct LimitsSnapshot {
 pub enum LimitsSource {
     Gateway,
     Antigravity,
+    Codex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
