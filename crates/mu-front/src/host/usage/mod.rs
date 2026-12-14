@@ -41,13 +41,17 @@ pub struct MergedUsage {
     pub limits_errors: Vec<(String, String)>,
 }
 
-/// Merge replies for the same range. Accounts without a known identity are kept separate.
+/// Merge replies for the same range. Accounts without a known identity are kept separate, except
+/// `LimitsSource::Antigravity` rows whose reported quotas match across hosts (freshest wins); differing
+/// unidentified Antigravity rows are kept separate and labelled by host.
 pub fn merge_usage(replies: impl IntoIterator<Item = UsageReply>) -> MergedUsage {
     let mut merged = MergedUsage::default();
     let mut seen: HashMap<AccountKey, usize> = HashMap::new();
+    let mut agy_unidentified: Vec<(usize, String)> = Vec::new();
     merged.stats = stats::merge_stats(replies.into_iter().map(|reply| {
+        let host = reply.host;
         if let Some(error) = reply.limits_error {
-            merged.limits_errors.push((reply.host, error));
+            merged.limits_errors.push((host.clone(), error));
         }
         if let Some(snapshot) = reply.limits {
             let limits = merged
@@ -63,13 +67,56 @@ pub fn merge_usage(replies: impl IntoIterator<Item = UsageReply>) -> MergedUsage
                         }
                         continue;
                     }
+                } else if account.source == LimitsSource::Antigravity {
+                    if let Some((idx, entry_host)) = agy_unidentified
+                        .iter_mut()
+                        .find(|(idx, _)| antigravity_quotas_match(&limits.accounts[*idx], &account))
+                    {
+                        if limits.accounts[*idx].fetched_at < account.fetched_at {
+                            limits.accounts[*idx] = account;
+                            *entry_host = host.clone();
+                        }
+                        continue;
+                    }
+                    agy_unidentified.push((limits.accounts.len(), host.clone()));
                 }
                 limits.accounts.push(account);
             }
         }
         reply.stats
     }));
+    if agy_unidentified.len() > 1
+        && let Some(limits) = merged.limits.as_mut()
+    {
+        for (idx, host) in agy_unidentified {
+            if !host.is_empty() && limits.accounts[idx].account_label.is_none() {
+                limits.accounts[idx].account_label = Some(host);
+            }
+        }
+    }
     merged
+}
+
+fn antigravity_quotas_match(a: &AccountLimits, b: &AccountLimits) -> bool {
+    if a.limits.len() != b.limits.len() {
+        return false;
+    }
+    let mut left: Vec<_> = a.limits.iter().collect();
+    let mut right: Vec<_> = b.limits.iter().collect();
+    left.sort_by(|x, y| x.id.cmp(&y.id));
+    right.sort_by(|x, y| x.id.cmp(&y.id));
+    left.into_iter().zip(right).all(|(x, y)| {
+        x.id == y.id
+            && match (x.resets_at, y.resets_at) {
+                (Some(ta), Some(tb)) => ta.abs_diff(tb) <= 5_000,
+                (None, None) => match (x.used_fraction, y.used_fraction) {
+                    (Some(fa), Some(fb)) => (fa - fb).abs() <= 1e-6,
+                    (None, None) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+    })
 }
 
 #[cfg(test)]
@@ -114,5 +161,75 @@ mod tests {
         assert_eq!(limits.accounts.len(), 3);
         assert_eq!(limits.accounts[0].plan.as_deref(), Some("new"));
         assert_eq!(merged.limits_errors, vec![("a".into(), "stale".into())]);
+    }
+
+    fn agy_limit(id: &str, used: f64, resets_at: Option<i64>) -> UsageLimit {
+        UsageLimit {
+            id: id.into(),
+            label: id.into(),
+            window_id: None,
+            window_label: None,
+            duration_ms: None,
+            resets_at,
+            tier: None,
+            model_id: None,
+            shared: Some(true),
+            shared_group: None,
+            used_fraction: Some(used),
+            status: None,
+        }
+    }
+
+    fn agy_reply(host: &str, fetched_at: i64, limits: Vec<UsageLimit>) -> UsageReply {
+        UsageReply {
+            stats: UsageStats::default(),
+            limits: Some(LimitsSnapshot {
+                fetched_at,
+                accounts: vec![AccountLimits {
+                    identity: None,
+                    source: LimitsSource::Antigravity,
+                    fetched_at,
+                    provider: "antigravity".into(),
+                    account_label: None,
+                    plan: None,
+                    limits,
+                }],
+            }),
+            limits_error: None,
+            host: host.into(),
+        }
+    }
+
+    #[test]
+    fn merge_deduplicates_matching_antigravity_quotas_and_keeps_freshest() {
+        let merged = merge_usage([
+            agy_reply(
+                "mac",
+                100,
+                vec![agy_limit("gemini-weekly", 0.28, Some(1_000_000)), agy_limit("3p-5h", 0.0, None)],
+            ),
+            agy_reply(
+                "dev-vm",
+                200,
+                vec![agy_limit("gemini-weekly", 0.30, Some(1_001_000)), agy_limit("3p-5h", 0.0, None)],
+            ),
+        ]);
+        let limits = merged.limits.unwrap();
+        assert_eq!(limits.accounts.len(), 1);
+        assert_eq!(limits.accounts[0].fetched_at, 200);
+        assert_eq!(limits.accounts[0].limits[0].used_fraction, Some(0.30));
+        assert_eq!(limits.accounts[0].account_label, None);
+    }
+
+    #[test]
+    fn merge_keeps_differing_antigravity_quotas_and_labels_by_host() {
+        let merged = merge_usage([
+            agy_reply("mac", 100, vec![agy_limit("gemini-weekly", 0.30, Some(1_000_000))]),
+            agy_reply("dev-vm", 200, vec![agy_limit("gemini-weekly", 0.10, Some(9_000_000))]),
+        ]);
+        let limits = merged.limits.unwrap();
+        assert_eq!(limits.accounts.len(), 2);
+        assert_eq!(limits.accounts[0].account_label.as_deref(), Some("mac"));
+        assert_eq!(limits.accounts[1].account_label.as_deref(), Some("dev-vm"));
     }
 }

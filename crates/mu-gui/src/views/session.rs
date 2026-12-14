@@ -2,7 +2,7 @@
 //! and folder pop-ups. The tile's body is assembled in `session.rs`, where the entities are.
 
 use super::composer::PickItem;
-use super::{Icon, ViewCtx, icon, popover, row, row_fg, separator, text, text_field};
+use super::{Icon, ViewCtx, button, icon, popover, row, row_fg, separator, text, text_field};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
 use crate::zoom::pt;
@@ -80,6 +80,8 @@ pub enum Press {
     Item(Item),
     Place(Open),
     Row(usize),
+    Dir(usize),
+    ConfirmDir,
     Dismiss,
 }
 
@@ -135,6 +137,14 @@ pub struct Place {
     pub items: Vec<PickItem>,
     /// The text of the one-line folder field, which hangs under the folder button in place of its rows.
     pub typing: Option<String>,
+    /// Directory candidates on the draft's host matching `typing`.
+    pub dirs: Vec<String>,
+    /// Highlighted directory candidate when navigating with arrow keys.
+    pub dir_sel: Option<usize>,
+    /// True while a directory listing request is in flight.
+    pub dirs_loading: bool,
+    /// Why listing remote directories failed, if it did.
+    pub dirs_error: Option<String>,
 }
 
 /// A draft's header: its folder (emphasized, where the title sits once it has a session) and its host as pop-up
@@ -179,7 +189,7 @@ pub fn draft_header(c: &ViewCtx, place: &Place, menu: &Menu, pick: Option<&Pick>
         let hang = div().absolute().top_full().pt(pt(metrics::GRID));
         let body = match (open, &place.typing) {
             (Open::Folder, Some(text)) => {
-                hang.left(pt(metrics::PAD)).child(deferred(dismissing(folder_field(t, text), pick)))
+                hang.left(pt(metrics::PAD)).child(deferred(dismissing(folder_field(c, place, text, pick), pick)))
             }
             (Open::Folder, None) => {
                 hang.left(pt(metrics::PAD)).child(deferred(dismissing(items_menu(t, &place.items, pick), pick)))
@@ -285,13 +295,93 @@ fn items_menu(t: &Theme, items: &[PickItem], pick: Option<&Pick>) -> Div {
     )
 }
 
-/// "Other Folder…": a path typed on the draft's host, under the folder button.
-fn folder_field(t: &Theme, typed: &str) -> Div {
-    popover(t)
-        .w(pt(metrics::LEFT_BAR_W * 1.5))
+/// Maximum directory rows shown at once in the "Other Folder…" popover.
+const MAX_DIR_ROWS: usize = 8;
+
+/// "Other Folder…": a path typed on the draft's host with live directory candidates and Tab completion.
+fn folder_field(c: &ViewCtx, place: &Place, typed: &str, pick: Option<&Pick>) -> Div {
+    let t = c.t;
+    let can_confirm = !typed.trim().is_empty() || place.dir_sel.is_some_and(|i| i < place.dirs.len());
+    let submit_hint = c.hint_prim(crate::keys::Prim::Submit);
+    // gate: allow(raw-button) lone confirm button beside the folder path field
+    let confirm_btn = button(t, "Choose", can_confirm)
         .gap(pt(metrics::GRID))
-        .child(div().px(pt(metrics::GRID)).child(super::small(t).child("Folder on this host · Return to start there")))
-        .child(text_field(t, typed, "/path/to/folder", true))
+        .children(submit_hint.map(|h| if can_confirm { h.text_color(t.on_selection) } else { h }));
+    let confirm: AnyElement = match pick {
+        Some(pick) if can_confirm => {
+            let choose = pick.clone();
+            press::tip(
+                press::pressable_fill(
+                    "folder-confirm",
+                    confirm_btn,
+                    None,
+                    press::KeyRoute::Nav("Enter"),
+                    move |_, window, cx| choose(Press::ConfirmDir, window, cx),
+                )
+                .debug_selector(|| "folder-confirm".into()),
+                c.tip_prim("Choose Folder", crate::keys::Prim::Submit),
+            )
+            .into_any_element()
+        }
+        _ => press::disabled(t, "folder-confirm", confirm_btn).into_any_element(),
+    };
+
+    let input_row = div()
+        .flex()
+        .items_center()
+        .gap(pt(metrics::GRID))
+        .child(text_field(t, typed, "/path/to/folder", true).flex_1().min_w_0())
+        .child(confirm);
+
+    let mut pop = popover(t)
+        .w(pt(metrics::LEFT_BAR_W * 1.75))
+        .gap(pt(metrics::GRID))
+        .child(div().px(pt(metrics::GRID)).child(super::small(t).child("Folder on this host")))
+        .child(input_row);
+
+    if !place.dirs.is_empty() {
+        let total = place.dirs.len();
+        let start = place
+            .dir_sel
+            .map(|sel| sel.saturating_sub(MAX_DIR_ROWS / 2).min(total.saturating_sub(MAX_DIR_ROWS)))
+            .unwrap_or(0);
+        let end = (start + MAX_DIR_ROWS).min(total);
+        pop = pop.child(div().py(pt(metrics::GRID / 2.0)).child(separator(t))).children((start..end).map(|i| {
+            let path = &place.dirs[i];
+            let selected = place.dir_sel == Some(i);
+            let body = row(t, selected, true)
+                .child(icon(Icon::Folder, ty::BODY, row_fg(t, selected, true, t.secondary)))
+                .child(press::truncated(
+                    press::item_id("dir-label", i),
+                    div().flex_1().child(path.clone()),
+                    path.clone(),
+                ));
+            match pick {
+                Some(pick) => {
+                    let choose = pick.clone();
+                    press::pressable_fill(
+                        press::item_id("dir-row", i),
+                        body,
+                        Some(t.fill),
+                        press::KeyRoute::Nav("Tab or arrows + Enter"),
+                        move |_, window, cx| choose(Press::Dir(i), window, cx),
+                    )
+                    .debug_selector(move || format!("dir-row-{i}"))
+                    .into_any_element()
+                }
+                None => body.id(press::item_id("dir-row", i)).into_any_element(),
+            }
+        }));
+    } else if place.dirs_loading {
+        pop = pop
+            .child(div().py(pt(metrics::GRID / 2.0)).child(separator(t)))
+            .child(div().px(pt(metrics::GRID)).child(super::small(t).child("Loading folders…")));
+    } else if let Some(err) = &place.dirs_error {
+        pop = pop
+            .child(div().py(pt(metrics::GRID / 2.0)).child(separator(t)))
+            .child(div().px(pt(metrics::GRID)).child(super::small(t).text_color(t.err).child(err.clone())));
+    }
+    pop
 }
 
 fn header_row(t: &Theme) -> Div {

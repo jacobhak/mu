@@ -157,8 +157,9 @@ fn fixture(t: &Theme, tab: Tab, range: UsageRange, busy: bool, no_accounts: bool
             notes: &notes,
             now: NOW,
             scope: "Work profile · This Mac and devbox",
+            hints: true,
         },
-        Actions { tab: Rc::new(|_, _, _| {}), range: Rc::new(|_, _, _| {}) },
+        Actions { tab: Rc::new(|_, _, _| {}), range: Rc::new(|_, _, _| {}), refresh: Rc::new(|_, _| {}) },
         &gpui::ScrollHandle::new(),
     )
 }
