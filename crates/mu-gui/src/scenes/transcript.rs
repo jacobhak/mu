@@ -409,11 +409,7 @@ fn turn_events() -> Vec<AgentEvent> {
                 .into(),
         ),
         AgentEvent::BlockEnd,
-        start(
-            "e1",
-            "edit",
-            json!({"input": "*** Edit File: src/run/serve.rs\n@@ join()\n-        if old.who == hello.client"}),
-        ),
+        start("e1", "edit", json!({"input": "@@:open src/run/serve.rs\n@@:find\n        if old.who == hello.client"})),
         end("e1", "edit", file_out("ok", "src/run/serve.rs", false, Some(DIFF))),
         start(
             "w1",
@@ -533,7 +529,7 @@ fn streaming_args(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
             call_start("e1", "edit"),
             call_delta(
                 "e1",
-                r#"{"input": "*** Edit File: src/run/serve.rs\n-        if old.who == hello.client && !hello.client.is_empty() {\n+        let same = !hello.client.is_empty() && old.who == hello.client;"#,
+                r#"{"input": "@@:open src/run/serve.rs\n@@:find\n        if old.who == hello.client && !hello.client.is_empty() {\n@@:rep\n        let same = !hello.client.is_empty() && old.who == hello.client;"#,
             ),
             call_start("b1", "bash"),
             call_delta("b1", r#"{"command": "cargo test -p mu --test agent reconnect"}"#),

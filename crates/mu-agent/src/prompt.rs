@@ -21,7 +21,7 @@ pub struct PromptInput<'a> {
     pub plugin_ctx: &'a std::collections::BTreeMap<String, String>,
     /// The MCP servers' instructions block (`PluginHost::mcp_instructions`).
     pub mcp_instructions: Option<&'a str>,
-    /// The edit tool takes `[path#TAG]` hashline edits (`edit` in hashline mode) rather than `*** Find` blocks.
+    /// The edit tool takes `[path#TAG]` hashline edits (`edit` in hashline mode) rather than `@@:find` blocks.
     pub hashline: bool,
     /// Background jobs exist (interactive sessions): an ordinary `bash` command may wait for its
     /// result instead of ending the turn (`wait` exists).

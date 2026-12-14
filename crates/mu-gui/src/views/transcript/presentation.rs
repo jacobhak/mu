@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn a_retained_diff_contributes_changes_and_detail() {
         let output = ToolOutput::ok("Edited").with_display("-1|old\n+1|new\n+2|extra");
-        let row = present(&result("edit", json!({"input": "*** Edit File: main.rs\nchange"}), output)).unwrap();
+        let row = present(&result("edit", json!({"input": "@@:open main.rs\nchange"}), output)).unwrap();
         assert_eq!((row.activity, row.subject.as_str(), row.facts.as_str()), (Activity::Change, "main.rs", "+2 −1"));
         assert!(row.detail);
     }
