@@ -1314,6 +1314,8 @@ impl SessionView {
 
     pub fn set_default_fold(&mut self, fold: Fold) {
         self.agent.set_default_fold(fold);
+        self.transcript.depth =
+            if fold.expanded() { transcript::FoldDepth::Expanded } else { transcript::FoldDepth::Compact };
     }
 
     /// The app's theme changed (`/theme`): the tile draws with it from the next frame.
@@ -2194,19 +2196,15 @@ impl SessionView {
     }
 
     fn toggle_expanded(&mut self) {
-        let f = Fold::from(!self.agent.default_fold.expanded());
+        let next = match self.transcript.depth {
+            transcript::FoldDepth::Compact => transcript::FoldDepth::Outline,
+            transcript::FoldDepth::Outline => transcript::FoldDepth::Expanded,
+            transcript::FoldDepth::Expanded => transcript::FoldDepth::Compact,
+        };
+        self.transcript.depth = next;
+        let f = Fold::from(next == transcript::FoldDepth::Expanded);
         self.agent.set_default_fold(f);
-        self.transcript.folds.retain(|row, _| row.kind != transcript::RowKind::Block);
-        if f.expanded() {
-            for key in transcript::all_keys(&self.agent, &self.transcript) {
-                if key.expanded() == Some(true)
-                    && let Some(entry) = key.row().and_then(|row| self.agent.entry(row.anchor))
-                    && transcript::presentation::present(&entry.block).is_some_and(|p| p.detail)
-                {
-                    self.transcript.folds.extend(key.ancestors().into_iter().map(|row| (row, true)));
-                }
-            }
-        }
+        self.transcript.folds.retain(|row, _| row.kind == transcript::RowKind::Turn);
     }
 
     // ------------------------------------------------------------------ what was submitted

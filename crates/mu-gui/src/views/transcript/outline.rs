@@ -1,7 +1,7 @@
 //! Project retained entries into an ordered outline. Only the flattened keys escape this module;
 //! payloads still belong to AgentView.
-use super::presentation::{Activity, Presentation, present};
-use super::{TranscriptState, UnitKey, What, folds, one_line};
+use super::presentation::{Activity, Presentation, Severity, present};
+use super::{FoldDepth, TranscriptState, UnitKey, What, folds, one_line};
 use crate::theme::metrics;
 use crate::ux::copy::count;
 use mu_base::events::{JobKind, SubagentState};
@@ -39,7 +39,7 @@ pub(super) struct Heading {
     pub label: String,
     pub subject: String,
     pub facts: String,
-    pub failed: bool,
+    pub severity: Severity,
     pub running: bool,
 }
 
@@ -85,8 +85,10 @@ struct Node {
     required: bool,
     has_open_detail: bool,
     barrier: bool,
+    thinking: bool,
     calls: usize,
     failed: bool,
+    severity: Severity,
     call_failures: usize,
     running: bool,
     live: Vec<LiveJob>,
@@ -104,8 +106,10 @@ impl Node {
             required: false,
             has_open_detail: false,
             barrier: false,
+            thinking: false,
             calls: 0,
             failed: false,
+            severity: Severity::Ok,
             call_failures: 0,
             running: false,
             live: Vec::new(),
@@ -165,11 +169,16 @@ impl Node {
         node.barrier = barrier;
         node.live = live;
         node.calls = usize::from(matches!(&e.block, Block::Call(_) | Block::Result { .. } | Block::Tool(_)));
-        node.failed =
+        let hard_block_error =
             failed_job || matches!(&e.block, Block::Error { .. } | Block::Notice { tone: NoticeTone::Error, .. });
+        node.failed = hard_block_error;
+        if hard_block_error {
+            node.severity = Severity::Error;
+        }
         node.running = matches!(&e.block, Block::Call(_)) || !node.live.is_empty();
         if let Some(mut p) = p {
             node.failed |= p.failed;
+            node.severity = node.severity.max(p.severity);
             if p.failed {
                 node.call_failures = node.calls;
             }
@@ -194,7 +203,10 @@ impl Node {
                 node.detail != Some(true) && !matches!(&e.block, Block::Result { images, .. } if !images.is_empty());
             node.what = What::Tool(id, e.generation, Rc::new(p));
         } else {
-            node.detail = folds(&e.block).then_some(e.fold.expanded());
+            let foldable = folds(&e.block);
+            node.detail = foldable.then_some(e.fold.expanded());
+            node.has_open_detail = foldable && e.fold.expanded();
+            node.thinking = !v.thinking_default() && matches!(&e.block, Block::Thinking { secs: Some(_), .. });
             node.compact = one_line(e);
         }
         node
@@ -204,6 +216,46 @@ impl Node {
         let calls = children.iter().map(|n| n.calls).sum();
         let failed = children.iter().any(|n| n.failed);
         let call_failures = children.iter().map(|n| n.call_failures).sum::<usize>();
+        let any_error = children.iter().any(|n| n.severity == Severity::Error);
+        let non_call_error = children.iter().any(|n| n.calls == 0 && n.severity == Severity::Error);
+        let severity = match row.kind {
+            RowKind::Work | RowKind::Explore => {
+                if non_call_error || (any_error && calls > 0 && call_failures == calls) {
+                    Severity::Error
+                } else if failed {
+                    Severity::Warn
+                } else {
+                    Severity::Ok
+                }
+            }
+            RowKind::Turn => {
+                if non_call_error {
+                    Severity::Error
+                } else if failed {
+                    Severity::Warn
+                } else {
+                    Severity::Ok
+                }
+            }
+            RowKind::Agent => {
+                if any_error {
+                    Severity::Error
+                } else if failed {
+                    Severity::Warn
+                } else {
+                    Severity::Ok
+                }
+            }
+            RowKind::Block => {
+                if any_error {
+                    Severity::Error
+                } else if failed {
+                    Severity::Warn
+                } else {
+                    Severity::Ok
+                }
+            }
+        };
         let running = children.iter().any(|n| n.running);
         let required = children.iter().any(|n| n.required);
         let has_open_detail = children.iter().any(|n| n.has_open_detail);
@@ -224,7 +276,7 @@ impl Node {
         let running = running && !history;
         let activity = match live.as_slice() {
             _ if history => None,
-            [] if running => Some("Running".to_string()),
+            [] if running => Some(current_running(&children).unwrap_or_else(|| "Running".to_string())),
             [] => None,
             [j] if row.kind == RowKind::Agent => Some(format!("{} · {}", j.status(), j.seconds)),
             [j] => Some(format!("{} {} · {}", single_line(&j.name), j.status().to_lowercase(), j.seconds)),
@@ -242,12 +294,14 @@ impl Node {
             children,
             detail: None,
             compact: row.kind != RowKind::Turn,
-            what: What::Group(Rc::new(Heading { label, subject, facts, failed, running }), 0),
+            what: What::Group(Rc::new(Heading { label, subject, facts, severity, running }), 0),
             required,
             has_open_detail,
             barrier: false,
+            thinking: false,
             calls,
             failed,
+            severity,
             call_failures,
             running,
             live,
@@ -353,6 +407,8 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
                 node.own = rows.iter().map(|(id, _)| *id).collect();
                 node.row = Some(RowId::block(e.id));
                 node.detail = (!shown).then_some(e.fold.expanded());
+                node.has_open_detail = !shown && e.fold.expanded();
+                node.thinking = !shown;
                 node.compact = !shown && !e.fold.expanded();
                 section.push(node);
             }
@@ -416,13 +472,17 @@ fn work_runs(section: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node>
     let mut out = Vec::new();
     let mut entries = section.into_iter().peekable();
     while let Some(first) = entries.next() {
-        if !first.work() {
+        if !first.work() && !first.thinking {
             out.push(first);
             continue;
         }
         let mut run = vec![first];
-        while let Some(node) = entries.next_if(Node::work) {
+        while let Some(node) = entries.next_if(|n| n.work() || n.thinking) {
             run.push(node);
+        }
+        if !run.iter().any(Node::work) {
+            out.extend(run);
+            continue;
         }
         let mut children = specialize(run, active);
         if children.len() == 1 {
@@ -484,7 +544,7 @@ fn specialize(run: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
                         let h = Rc::make_mut(h);
                         h.running = true;
                         let state = format!("{} · {}", current.status(), current.seconds);
-                        h.facts = if h.failed { format!("Failed · {state}") } else { state };
+                        h.facts = if h.severity != Severity::Ok { format!("Failed · {state}") } else { state };
                     }
                     node.running = true;
                     node.live.push(current);
@@ -496,6 +556,36 @@ fn specialize(run: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
         }
     }
     out
+}
+
+/// Summarises the currently running leaf call(s) inside a collapsed group (e.g. `Run cargo test`).
+fn current_running(nodes: &[Node]) -> Option<String> {
+    fn collect(nodes: &[Node], out: &mut Vec<String>) {
+        for n in nodes {
+            if !n.running {
+                continue;
+            }
+            match &n.what {
+                What::Tool(_, _, p) => {
+                    let item = [p.label.as_str(), p.subject.as_str()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !item.is_empty() {
+                        out.push(item);
+                    }
+                }
+                What::Thinking(..) => out.push("Thinking…".to_string()),
+                What::Group(..) => collect(&n.children, out),
+                _ => {}
+            }
+        }
+    }
+    let mut active = Vec::new();
+    collect(nodes, &mut active);
+    let last = active.pop()?;
+    if active.is_empty() { Some(last) } else { Some(format!("{last} (+{})", active.len())) }
 }
 
 fn explore_label(rows: &[Node]) -> String {
@@ -554,7 +644,8 @@ fn flatten(
             || st.scroll_anchor.is_some_and(|row| hidden.contains(&row))
             || st.selected.iter().any(|row| sources.contains(&row.anchor));
         let explicit = node.row.and_then(|row| st.folds.get(&row)).copied();
-        Some(node.required || explicit.unwrap_or(turn || keep))
+        let default_open = turn || st.depth != FoldDepth::Compact || keep;
+        Some(node.required || explicit.unwrap_or(default_open))
     } else {
         node.detail
     };
@@ -801,6 +892,80 @@ mod tests {
         let visible = keys(&v, &st);
         assert!(matches!(&visible.last().unwrap().what, What::Job(j) if j.name == "Drive"));
         assert_eq!(visible.iter().filter(|k| matches!(k.what, What::Job(_))).count(), 1);
+    }
+
+    #[test]
+    fn thinking_folds_into_adjacent_work_when_hidden_and_stays_standalone_otherwise() {
+        let mut v = AgentView::new(false, false);
+        v.push_block(Block::Thinking { md: mu_front::text::markdown::Markdown::new("plan"), secs: Some(0) });
+        call(&mut v, "r1", "read", json!({"path":"a.rs"}), ToolOutput::ok("a"));
+        v.push_block(Block::Thinking { md: mu_front::text::markdown::Markdown::new("next"), secs: Some(0) });
+        call(&mut v, "b1", "bash", json!({"command":"echo ok"}), ToolOutput::ok("ok"));
+        v.push_block(Block::Thinking { md: mu_front::text::markdown::Markdown::new("done"), secs: Some(0) });
+        let reply = v.push_block(Block::prose("All set.", true));
+
+        let visible = keys(&v, &TranscriptState::default());
+        assert_eq!(visible.len(), 2, "all thinking + tool calls fold into one Work group before the reply");
+        assert_eq!(visible[0].row().map(|r| r.kind), Some(RowKind::Work));
+        assert_eq!(visible[0].summary(), Some("2 tool calls"));
+        assert_eq!(visible[1].row(), Some(RowId::block(reply)));
+
+        // Standalone thinking with no tool calls stays its own row.
+        let mut solo = AgentView::new(false, false);
+        let t = solo.push_block(Block::Thinking { md: mu_front::text::markdown::Markdown::new("only"), secs: Some(1) });
+        let r = solo.push_block(Block::prose("Answer.", true));
+        let visible = keys(&solo, &TranscriptState::default());
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].row(), Some(RowId::block(t)));
+        assert_eq!(visible[1].row(), Some(RowId::block(r)));
+
+        // When Show Thinking is on, thinking stays outside Work groups.
+        let mut shown = AgentView::new(true, false);
+        let t1 =
+            shown.push_block(Block::Thinking { md: mu_front::text::markdown::Markdown::new("plan"), secs: Some(0) });
+        call(&mut shown, "r1", "read", json!({"path":"a.rs"}), ToolOutput::ok("a"));
+        call(&mut shown, "b1", "bash", json!({"command":"echo ok"}), ToolOutput::ok("ok"));
+        let visible = keys(&shown, &TranscriptState::default());
+        assert_eq!(visible[0].row(), Some(RowId::block(t1)));
+        assert_eq!(visible[1].row().map(|r| r.kind), Some(RowKind::Work));
+    }
+
+    #[test]
+    fn partial_group_failure_and_bash_exit_are_warn_not_error() {
+        let mut v = AgentView::new(false, false);
+        call(&mut v, "b1", "bash", json!({"command":"true"}), ToolOutput::ok(""));
+        let mut fail = ToolOutput::err("check failed");
+        fail.details = Some(json!({"exit_code": 1}));
+        call(&mut v, "b2", "bash", json!({"command":"git diff --check"}), fail);
+        call(&mut v, "b3", "bash", json!({"command":"true"}), ToolOutput::ok(""));
+
+        let visible = keys(&v, &TranscriptState::default());
+        assert_eq!(visible.len(), 1);
+        match &visible[0].what {
+            What::Group(h, _) => {
+                assert_eq!(h.severity, Severity::Warn, "1 of 3 failed should be Warn, not Error");
+                assert_eq!(h.facts, "1 of 3 failed");
+            }
+            other => panic!("expected Work group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collapsed_running_work_group_shows_currently_running_call() {
+        let mut v = AgentView::new(false, false);
+        call(&mut v, "r1", "read", json!({"path":"a.rs"}), ToolOutput::ok("a"));
+        start(&mut v, "b1", "bash", json!({"command":"cargo test -p mu-gui"}));
+
+        let visible = keys(&v, &TranscriptState::default());
+        assert_eq!(visible.len(), 1);
+        match &visible[0].what {
+            What::Group(h, _) => {
+                assert!(h.running);
+                assert_eq!(h.label, "2 tool calls");
+                assert_eq!(h.facts, "Run cargo test -p mu-gui");
+            }
+            other => panic!("expected running Work group, got {other:?}"),
+        }
     }
 
     #[test]

@@ -2671,6 +2671,131 @@ fn pointer_text_selection_copies_characters_words_and_transitions_across_blocks(
 }
 
 #[gpui::test]
+fn ctrl_o_cycles_compact_outline_and_expanded_depths(cx: &mut TestAppContext) {
+    use crate::views::transcript::{FoldDepth, RowKind, keys};
+    let (view, vcx) = setup(cx);
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart {
+            id: "b1".into(),
+            name: "bash".into(),
+            args: json!({"command": "echo hi"}),
+            builtin: true,
+        },
+    );
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolEnd { id: "b1".into(), name: "bash".into(), output: mu_base::tool::ToolOutput::ok("hi") },
+    );
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolStart { id: "r1".into(), name: "read".into(), args: json!({"path": "a.rs"}), builtin: true },
+    );
+    event(
+        vcx,
+        &view,
+        AgentEvent::ToolEnd { id: "r1".into(), name: "read".into(), output: mu_base::tool::ToolOutput::ok("a") },
+    );
+
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.transcript.depth, FoldDepth::Compact);
+        let vis = keys(&v.agent, &v.transcript);
+        assert_eq!(vis.len(), 1, "Compact collapses the work group to one row");
+        assert_eq!(vis[0].row().map(|r| r.kind), Some(RowKind::Work));
+    });
+
+    // 1st Ctrl+O: Outline (groups open, tool details still collapsed).
+    view.update(vcx, |v, _| v.toggle_expanded());
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.transcript.depth, FoldDepth::Outline);
+        let vis = keys(&v.agent, &v.transcript);
+        assert_eq!(vis.len(), 3, "Outline expands the group to show its tool rows");
+        assert_eq!(vis[1].expanded(), Some(false), "bash detail stays folded in Outline");
+    });
+
+    // 2nd Ctrl+O: Expanded (groups open AND tool details open).
+    view.update(vcx, |v, _| v.toggle_expanded());
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.transcript.depth, FoldDepth::Expanded);
+        let vis = keys(&v.agent, &v.transcript);
+        assert_eq!(vis.len(), 3);
+        assert_eq!(vis[1].expanded(), Some(true), "bash detail opens in Expanded");
+    });
+
+    // 3rd Ctrl+O: back to Compact.
+    view.update(vcx, |v, _| v.toggle_expanded());
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.transcript.depth, FoldDepth::Compact);
+        let vis = keys(&v.agent, &v.transcript);
+        assert_eq!(vis.len(), 1, "3rd press returns to Compact");
+    });
+}
+
+#[gpui::test]
+fn pointer_text_selection_copies_from_live_background_command(cx: &mut TestAppContext) {
+    use crate::views::markdown::{self, TextTouch};
+    use crate::views::transcript::Touch;
+    let (view, vcx) = setup(cx);
+    let status = mu_base::events::SubagentStatus {
+        name: "bg-1".into(),
+        agent: "bash".into(),
+        kind: mu_base::events::JobKind::Bash,
+        task: "cargo test -p mu-gui".into(),
+        state: mu_base::events::SubagentState::Running,
+        started: std::time::SystemTime::now(),
+        ended: None,
+        tools: 0,
+        last: "ok".into(),
+        note: None,
+        cwd: std::path::PathBuf::from("/repo"),
+        session: None,
+        changes: None,
+        ports: Vec::new(),
+        call: None,
+        model: None,
+        delivered: false,
+        progress: None,
+        result_line: None,
+    };
+    event(vcx, &view, AgentEvent::Jobs(vec![status]));
+    view.update(vcx, |v, _| {
+        v.agent.job_out.insert("bg-1".into(), "running 3 tests\ntest alpha ... ok".into());
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let cmd_line = "$ cargo test -p mu-gui";
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(
+            Touch::JobText(
+                Rc::from("bg-1"),
+                TextTouch::Down {
+                    span: 1,
+                    offset: 2,
+                    click_count: 1,
+                    word: markdown::word_range(cmd_line, 2),
+                    len: cmd_line.len(),
+                },
+            ),
+            window,
+            cx,
+        );
+        v.touch(
+            Touch::JobText(
+                Rc::from("bg-1"),
+                TextTouch::Over { span: 1, offset: 12, word: markdown::word_range(cmd_line, 12), len: cmd_line.len() },
+            ),
+            window,
+            cx,
+        );
+        assert!(v.copy_selection(cx), "character selection in live background command copies");
+    });
+    assert_eq!(vcx.read_from_clipboard().and_then(|c| c.text()), Some("cargo test".into()));
+}
+
+#[gpui::test]
 fn read_tool_result_image_renders_thumbnail_and_requests_quicklook(cx: &mut TestAppContext) {
     use crate::views::transcript::Touch;
     const PNG: &[u8] = &[

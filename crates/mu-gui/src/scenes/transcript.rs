@@ -82,6 +82,14 @@ pub fn scenes() -> Vec<Scene> {
     vec![
         Scene {
             area: "Transcript",
+            name: "Background commands",
+            width: 560.,
+            height: 460.,
+            light: false,
+            build: background_commands,
+        },
+        Scene {
+            area: "Transcript",
             name: "Folded subagent history",
             width: 560.,
             height: 300.,
@@ -726,5 +734,56 @@ fn every_kind(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         waiting: true,
     }));
     v.push_block(Block::Terminal { id: "t9".into() });
+    draw(t, &v, &TranscriptState::default(), false)
+}
+
+fn background_commands(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let long = SubagentStatus {
+        name: "bg-1".into(),
+        agent: "bash".into(),
+        kind: JobKind::Bash,
+        task: "cargo fmt --all && git diff --check && offload run -- sh -c 'cargo build -q -p mu -p mu-remote --locked && export MU_BIN=$PWD/target/debug/mu && cargo test -q -p mu-gui --features shots --locked'".into(),
+        state: SubagentState::Running,
+        started: SystemTime::now() - Duration::from_secs(160),
+        ended: None,
+        tools: 0,
+        last: "test session::tests::ctrl_o_cycles_three_depths ... ok".into(),
+        note: None,
+        cwd: PathBuf::from("/Users/me/code/private/mu-gui-update-shortcuts"),
+        session: None,
+        changes: None,
+        ports: Vec::new(),
+        call: None,
+        model: None,
+        delivered: false,
+        progress: None,
+        result_line: None,
+    };
+    let short = SubagentStatus {
+        name: "bg-2".into(),
+        agent: "bash".into(),
+        kind: JobKind::Bash,
+        task: "offload run -- cargo clippy -p mu-gui -- -D warnings".into(),
+        state: SubagentState::Running,
+        started: SystemTime::now() - Duration::from_secs(12),
+        ended: None,
+        tools: 0,
+        last: String::new(),
+        note: None,
+        cwd: PathBuf::from("/Users/me/code/private/mu-gui-update-shortcuts"),
+        session: None,
+        changes: None,
+        ports: Vec::new(),
+        call: None,
+        model: None,
+        delivered: false,
+        progress: None,
+        result_line: None,
+    };
+    let mut v = build(false, vec![AgentEvent::Jobs(vec![long, short])]);
+    v.job_out.insert(
+        "bg-1".into(),
+        "running 14 tests\ntest views::transcript::tests::outline_folds_thinking ... ok\ntest session::tests::ctrl_o_cycles_three_depths ... ok".into(),
+    );
     draw(t, &v, &TranscriptState::default(), false)
 }

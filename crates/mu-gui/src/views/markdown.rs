@@ -231,6 +231,49 @@ fn apply_selection_bg(runs: Vec<TextRun>, range: Range<usize>, bg: Hsla) -> Vec<
     out
 }
 
+/// Renders a single line/block of monospace text with character-level selection support.
+pub fn selectable_mono(t: &Theme, span: u64, text: &str, color: Hsla, select: Option<&TextSelect>) -> Div {
+    let shown = if text.is_empty() { " " } else { text };
+    let sel = select.and_then(|s| s.range.and_then(|r| r.span_range(span, shown.len())));
+    let mut runs = vec![TextRun {
+        len: shown.len(),
+        font: font(mono_family()),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    if let Some(r) = sel {
+        let lo = clamp_char_boundary(shown, r.start);
+        let hi = clamp_char_boundary(shown, r.end);
+        runs = apply_selection_bg(runs, lo..hi, t.text_selection);
+    }
+    let st = StyledText::new(shown.to_string()).with_runs(runs);
+    let layout = st.layout().clone();
+    let el = super::mono(t).min_w_0().text_color(color).child(st);
+    let at: OffsetAt = Rc::new(move |pos, _| index_in(&layout, pos));
+    attach_text_select(el, span, Rc::from(shown), at, select)
+}
+
+/// Extracts the text covered by `range` from plain `(span, text)` items rendered with `selectable_mono`.
+pub fn extract_plain(spans: &[(u64, &str)], range: TextRange) -> String {
+    if range.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for &(span, text) in spans {
+        let shown = if text.is_empty() { " " } else { text };
+        if let Some(r) = range.span_range(span, shown.len()) {
+            let lo = clamp_char_boundary(shown, r.start);
+            let hi = clamp_char_boundary(shown, r.end);
+            if lo < hi {
+                parts.push(shown[lo..hi].to_string());
+            }
+        }
+    }
+    parts.join("\n")
+}
+
 /// Extracts the text covered by `range` from `md` using the exact same span numbering as `view_selectable`.
 pub fn selected_text(md: &Markdown, linked: bool, refs: Option<&Refs>, range: TextRange) -> String {
     if range.is_empty() {

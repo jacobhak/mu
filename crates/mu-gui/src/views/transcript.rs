@@ -27,7 +27,7 @@ use mu_front::stream::LiveThinking;
 use mu_front::text::markdown::Markdown;
 use outline::{Heading, LiveJob};
 pub use outline::{RowId, RowKind};
-use presentation::{Activity, Presentation};
+use presentation::{Activity, Presentation, Severity};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -38,10 +38,29 @@ use std::time::{Duration, SystemTime};
 /// Applies a disclosure from a row's header and redraws.
 pub type Toggle = Rc<dyn Fn(RowId, &mut Window, &mut App)>;
 
-/// An active character/word selection inside one transcript block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Global transcript folding depth cycled by Ctrl+O.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FoldDepth {
+    /// Groups collapsed, tool details collapsed (default).
+    #[default]
+    Compact,
+    /// Work/Explore/Agent groups expanded; tool details still collapsed.
+    Outline,
+    /// Groups and tool details expanded.
+    Expanded,
+}
+
+/// What owns an active character/word selection in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextTarget {
+    Block(BlockId),
+    Job(Rc<str>),
+}
+
+/// An active character/word selection inside one transcript block or live job card.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockTextSelection {
-    pub block: BlockId,
+    pub target: TextTarget,
     pub range: markdown::TextRange,
 }
 
@@ -52,8 +71,10 @@ pub enum Touch {
     Down(Vec<BlockId>),
     /// The pointer moved over the unit with the primary button down: the selection reaches here.
     Over(Vec<BlockId>),
-    /// Pointer activity inside one block's markdown text span (character/word selection).
+    /// Pointer activity inside one block's selectable text span (character/word selection).
     Text(BlockId, markdown::TextTouch),
+    /// Pointer activity inside one live job card's selectable text span.
+    JobText(Rc<str>, markdown::TextTouch),
     /// The secondary button went down at the point: the context menu.
     Menu(Vec<BlockId>, Point<Pixels>),
     /// A thumbnail was clicked: the entry's image by index.
@@ -74,6 +95,8 @@ pub struct TranscriptState {
     pub cursor: Option<RowId>,
     /// A visible row being held in place by the virtual list while the reader is scrolled back.
     pub scroll_anchor: Option<RowId>,
+    /// Global folding depth cycled by Ctrl+O.
+    pub depth: FoldDepth,
     /// Explicit outline overrides; an absent group follows its automatic policy.
     pub folds: HashMap<RowId, bool>,
     /// The blocks the pointer selected, in the selected-text tint.
@@ -393,12 +416,16 @@ fn outline_head(
     let t = cx.t;
     let ink = if cursor { t.on_selection } else { t.label };
     let muted = if cursor { ink } else { t.secondary };
-    let (state_glyph, state_ink) = if heading.failed {
-        (Icon::CircleAlert, if cursor { ink } else { t.err })
-    } else if heading.running {
-        (Icon::Loader, if cursor { ink } else { t.accent })
-    } else {
-        (glyph, muted)
+    let (state_glyph, state_ink, facts_ink) = match heading.severity {
+        Severity::Error => (Icon::CircleAlert, if cursor { ink } else { t.err }, if cursor { ink } else { t.err }),
+        Severity::Warn if heading.running => {
+            (Icon::Loader, if cursor { ink } else { t.accent }, if cursor { ink } else { t.warn })
+        }
+        Severity::Warn => (glyph, if cursor { ink } else { t.warn }, if cursor { ink } else { t.warn }),
+        Severity::Ok if heading.running => {
+            (Icon::Loader, if cursor { ink } else { t.accent }, if cursor { ink } else { t.accent })
+        }
+        Severity::Ok => (glyph, muted, muted),
     };
     let mut row = div()
         .flex()
@@ -411,7 +438,7 @@ fn outline_head(
         .px(pt(metrics::GRID))
         .children(key.map(|key| disclosure(cx, here, key)))
         .child(div().flex_none().child(icon(state_glyph, ty::BODY, state_ink)))
-        .when(heading.running && heading.failed, |row| {
+        .when(heading.running && heading.severity == Severity::Error, |row| {
             row.child(div().flex_none().child(icon(Icon::Loader, ty::BODY, if cursor { ink } else { t.accent })))
         });
     if heading.subject.is_empty() {
@@ -444,7 +471,7 @@ fn outline_head(
     if !heading.facts.is_empty() {
         row = row.child(press::truncated(
             here.id("facts"),
-            meta(t).max_w(gpui::relative(0.45)).text_color(state_ink).child(heading.facts.clone()),
+            meta(t).max_w(gpui::relative(0.45)).text_color(facts_ink).child(heading.facts.clone()),
             heading.summary(),
         ));
     }
@@ -505,7 +532,7 @@ fn tool_row(cx: &Cx<'_>, here: &Here, key: &UnitKey, e: &Entry, p: &Presentation
         label: p.label.clone(),
         subject: if command_in_well { String::new() } else { p.subject.clone() },
         facts,
-        failed: p.failed,
+        severity: p.severity,
         running: p.running || active.is_some(),
     };
     let head = outline_head(cx, here, Some(key), &heading, glyph, cursor, false);
@@ -551,26 +578,22 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
             return card.into_any_element();
         }
     }
-    let facts = match job.snapshot.as_ref() {
-        JobBlock::Row { last, .. } if !last.is_empty() => {
-            format!("{} · {} · {}", job.status(), job.seconds, outline::single_line(last))
-        }
-        _ => format!("{} · {}", job.status(), job.seconds),
-    };
-    let heading = Heading {
-        label: "Command".to_string(),
-        subject: outline::single_line(&job.name),
-        facts,
-        failed: false,
-        running: true,
-    };
-    let head = outline_head(cx, here, None, &heading, Icon::Terminal, false, false);
-    let body = status.map(|j| {
-        let out = cx.v.job_out.get(&j.name).map(String::as_str);
-        let d = JobBlock::details(j, now, out, cx.st.limits.bash_tail);
-        details(cx, here, &d)
-    });
-    div().flex().flex_col().min_w_0().child(head).children(body).into_any_element()
+    let command = status.map(|j| j.task.as_str()).unwrap_or("");
+    let cwd = status.map(|j| tilde(&j.cwd.to_string_lossy(), cx.v.home()));
+    let tail = job_output_tail(cx.v, &job.name, cx.st.limits.bash_tail);
+    let select = job_text_select(cx, &job.name);
+    bash_card(
+        cx.t,
+        here,
+        &job.name,
+        &job.state,
+        &job.seconds,
+        command,
+        &tail,
+        cwd.as_deref().unwrap_or(""),
+        select.as_ref(),
+    )
+    .into_any_element()
 }
 
 fn tool_detail(cx: &Cx<'_>, here: &Here, e: &Entry) -> Div {
@@ -580,7 +603,7 @@ fn tool_detail(cx: &Cx<'_>, here: &Here, e: &Entry) -> Div {
             let tail = c.live.tail(cx.st.limits.bash_tail);
             let command = if c.name == "bash" { command_of(&c.args) } else { "" };
             if !command.is_empty() || !tail.is_empty() {
-                body = body.child(command_detail(cx, here, command, &tail, &[]));
+                body = body.child(command_detail(cx, here, Some(e.id), command, &tail, &[]));
             }
             if let Some(text) = argument_preview(&c.name, &c.args) {
                 body = body.child(stream_preview(cx, here, &c.name, text));
@@ -594,7 +617,7 @@ fn tool_detail(cx: &Cx<'_>, here: &Here, e: &Entry) -> Div {
             }));
         }
         Block::Job(JobBlock::BashResult { command, output, facts, .. }) => {
-            body = body.child(command_detail(cx, here, command, output, facts));
+            body = body.child(command_detail(cx, here, Some(e.id), command, output, facts));
         }
         Block::Job(job @ JobBlock::Row { .. }) => {
             body = body.children(sub_card(cx.t, job));
@@ -617,7 +640,7 @@ fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<
     let t = cx.t;
     Some(match b {
         ToolBlock::Bash { command, output, facts, .. } => {
-            command_detail(cx, here, command, output, facts).into_any_element()
+            command_detail(cx, here, Some(id), command, output, facts).into_any_element()
         }
         ToolBlock::Diff { path, lang, diff: text, .. } => diff::view(t, here.id("diff"), path, lang, text, true),
         ToolBlock::Review { md, .. } => md_div_selectable(t, md, false, true, text_select(cx, id)).into_any_element(),
@@ -640,13 +663,14 @@ fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<
         }
         ToolBlock::Streaming { name, args } => {
             if name == "bash" {
-                command_detail(cx, here, command_of(args), &[], &[]).into_any_element()
+                command_detail(cx, here, Some(id), command_of(args), &[], &[]).into_any_element()
             } else {
                 stream_preview(cx, here, name, argument_preview(name, args)?).into_any_element()
             }
         }
         ToolBlock::Running { name, args, tail, .. } => {
-            command_detail(cx, here, if name == "bash" { command_of(args) } else { "" }, tail, &[]).into_any_element()
+            command_detail(cx, here, Some(id), if name == "bash" { command_of(args) } else { "" }, tail, &[])
+                .into_any_element()
         }
         ToolBlock::Pty { args, rows, cursor, elapsed, waiting } => {
             pty_card(cx, command_of(args), *elapsed, *waiting, rows, *cursor, None)
@@ -660,8 +684,64 @@ fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<
     })
 }
 
-fn command_detail(cx: &Cx<'_>, here: &Here, command: &str, lines: &[String], facts: &[Fact]) -> Div {
+/// Tail lines of a live job's captured output, capped to `max` lines.
+pub(crate) fn job_output_tail(v: &AgentView, name: &str, max: usize) -> Vec<String> {
+    let Some(out) = v.job_out.get(name) else { return Vec::new() };
+    let all: Vec<String> = out.lines().map(str::to_string).collect();
+    if all.len() <= max { all } else { all[all.len() - max..].to_vec() }
+}
+
+/// Ordered `(span, text)` items for a command and its output lines, shared by rendering and copy extraction.
+pub(crate) fn command_spans(command: &str, lines: &[String], dollar_prefix: bool) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut span = 1u64;
+    if !command.is_empty() {
+        for (i, line) in command.lines().enumerate() {
+            let text = if dollar_prefix && i == 0 { format!("$ {line}") } else { line.to_string() };
+            out.push((span, text));
+            span += 1;
+        }
+    }
+    for line in lines {
+        out.push((span, line.clone()));
+        span += 1;
+    }
+    out
+}
+
+fn command_detail(
+    cx: &Cx<'_>,
+    _here: &Here,
+    id: Option<BlockId>,
+    command: &str,
+    lines: &[String],
+    facts: &[Fact],
+) -> Div {
     let t = cx.t;
+    let select = id.and_then(|id| text_select(cx, id));
+    let mut span = 1u64;
+    let cmd_el = (!command.is_empty()).then(|| {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .px(pt(metrics::PAD))
+            .py(pt(metrics::STACK))
+            .debug_selector(|| "bash-command".to_string());
+        for line in command.lines() {
+            col = col.child(markdown::selectable_mono(t, span, line, t.text, select.as_ref()));
+            span += 1;
+        }
+        col
+    });
+    let out_el = (!lines.is_empty()).then(|| {
+        let mut col = div().flex().flex_col().min_w_0().px(pt(metrics::PAD)).py(pt(metrics::STACK));
+        for line in lines {
+            col = col.child(markdown::selectable_mono(t, span, line, t.secondary, select.as_ref()));
+            span += 1;
+        }
+        col
+    });
     div()
         .flex()
         .flex_col()
@@ -670,16 +750,8 @@ fn command_detail(cx: &Cx<'_>, here: &Here, command: &str, lines: &[String], fac
         .overflow_hidden()
         .bg(t.well)
         .rounded(pt(metrics::RADIUS))
-        .children((!command.is_empty()).then(|| {
-            mono(t)
-                .px(pt(metrics::PAD))
-                .py(pt(metrics::STACK))
-                .child(stacked(command))
-                .debug_selector(|| "bash-command".to_string())
-        }))
-        .children((!lines.is_empty()).then(|| {
-            div().px(pt(metrics::PAD)).py(pt(metrics::STACK)).child(output_lines(t, here.id("output"), lines))
-        }))
+        .children(cmd_el)
+        .children(out_el)
         .children(
             facts.iter().filter(|f| matches!(f, Fact::Artifact(_) | Fact::Note(_))).map(|f| meta(t).child(f.label())),
         )
@@ -746,18 +818,34 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here, retry_left: Option<Duration>) -> A
         Block::Error { text } => error(cx, Sentence::new(text)),
         Block::Answered { summary: what, host, answer, .. } => answered(cx, what, host, answer),
         Block::Call(c) => live_terminal(cx, c),
-        Block::Job(d @ JobBlock::Details { .. }) => details(cx, here, d),
+        Block::Job(d @ JobBlock::Details { .. }) => details(cx, e.id, here, d),
         Block::Tool(_) | Block::Result { .. } | Block::Job(_) => div().into_any_element(),
         // The live pty is drawn at its call (`call`); the entry marks where the terminal is in the transcript.
         Block::Terminal { .. } => div().into_any_element(),
     }
 }
 
-/// Selection hook for one block's markdown text, when the transcript accepts pointer touches.
+/// Selection hook for one block's selectable text, when the transcript accepts pointer touches.
 fn text_select(cx: &Cx<'_>, id: BlockId) -> Option<markdown::TextSelect> {
     let p = cx.st.pointer.clone()?;
-    let range = cx.st.text_selection.filter(|s| s.block == id).map(|s| s.range);
+    let range = cx.st.text_selection.as_ref().filter(|s| s.target == TextTarget::Block(id)).map(|s| s.range);
     Some(markdown::TextSelect { range, on_touch: Rc::new(move |t, window, app| p(Touch::Text(id, t), window, app)) })
+}
+
+/// Selection hook for one live job card's selectable text.
+fn job_text_select(cx: &Cx<'_>, name: &str) -> Option<markdown::TextSelect> {
+    let p = cx.st.pointer.clone()?;
+    let target: Rc<str> = Rc::from(name);
+    let range = cx
+        .st
+        .text_selection
+        .as_ref()
+        .filter(|s| matches!(&s.target, TextTarget::Job(n) if n.as_ref() == name))
+        .map(|s| s.range);
+    Some(markdown::TextSelect {
+        range,
+        on_touch: Rc::new(move |t, window, app| p(Touch::JobText(target.clone(), t), window, app)),
+    })
 }
 
 /// A quiet left-railed box for thinking prose so reasoning stays visually distinct from the reply.
@@ -820,7 +908,8 @@ fn thinking(cx: &Cx<'_>, e: &Entry, md: &Markdown, secs: Option<u64>, here: &Her
     };
     let slot = lead(t, here, body.then_some(e.fold), Icon::Brain, t.tertiary);
     let head = row_of(t, slot, t.secondary, format!("Thought for {s}s"));
-    let mut col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID)).child(fold_head(cx, e, body, head));
+    let mut col =
+        div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID)).child(fold_head(cx, here, e, body, head));
     if body && e.fold.expanded() {
         col = col.child(thinking_rail(t, md, text_select(cx, e.id)));
     }
@@ -852,7 +941,7 @@ fn thoughts(cx: &Cx<'_>, rows: &[&Entry], shown: bool, here: &Here) -> AnyElemen
         .w_full()
         .min_w_0()
         .gap(pt(metrics::GRID))
-        .child(fold_head(cx, first, true, head))
+        .child(fold_head(cx, here, first, true, head))
         .when(first.fold.expanded(), |c| c.child(rails()))
         .into_any_element()
 }
@@ -1307,13 +1396,6 @@ fn todo_row(t: &Theme, task: &Task) -> Div {
     row_of(t, lead, tone, text)
 }
 
-fn output_lines(t: &Theme, id: ElementId, lines: &[String]) -> Div {
-    mono(t).flex().flex_col().text_color(t.secondary).children(lines.iter().enumerate().map(|(i, l)| {
-        let shown = if l.is_empty() { " ".to_string() } else { l.clone() };
-        press::truncated(press::child_id(id.clone(), i.to_string()), div().flex_none().child(shown.clone()), shown)
-    }))
-}
-
 fn token_count(n: u64) -> String {
     if n < 1000 {
         return n.to_string();
@@ -1383,22 +1465,145 @@ fn sub_card(t: &Theme, job: &JobBlock) -> Option<Div> {
     )
 }
 
+/// A live background bash command card, styled to match `sub_card` with character-selectable command and output.
+#[allow(clippy::too_many_arguments)]
+fn bash_card(
+    t: &Theme,
+    here: &Here,
+    name: &str,
+    state: &SubagentState,
+    elapsed: &str,
+    command: &str,
+    output: &[String],
+    cwd: &str,
+    select: Option<&markdown::TextSelect>,
+) -> Div {
+    let (mark, color, label) = match state {
+        SubagentState::Queued => (Icon::Loader, t.secondary, "Queued"),
+        SubagentState::Running => (Icon::Loader, t.accent, "Running"),
+        SubagentState::Done => (Icon::CircleCheck, t.ok, "Done"),
+        SubagentState::Failed => (Icon::CircleX, t.warn, "Failed"),
+    };
+    let head = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(pt(metrics::STACK))
+        .child(icon(mark, ty::BODY, color))
+        .child(ui(t).min_w_0().font_weight(ty::BODY.emphasized).child(name.to_string()))
+        .child(
+            small(t)
+                .bg(color.opacity(0.12))
+                .rounded(pt(metrics::RADIUS))
+                .px(pt(metrics::GRID))
+                .text_color(t.text)
+                .child(label),
+        )
+        .child(div().flex_1())
+        .child(meta(t).child(elapsed.to_string()));
+    let mut span = 1u64;
+    let well = (!command.is_empty() || !output.is_empty()).then(|| {
+        let mut box_ = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .bg(t.well)
+            .rounded(pt(metrics::RADIUS))
+            .px(pt(metrics::PAD))
+            .py(pt(metrics::STACK))
+            .gap(pt(metrics::GRID));
+        if !command.is_empty() {
+            let mut cmd_col = div().flex().flex_col().min_w_0();
+            for (i, line) in command.lines().enumerate() {
+                let shown = if i == 0 { format!("$ {line}") } else { line.to_string() };
+                cmd_col = cmd_col.child(markdown::selectable_mono(t, span, &shown, t.label, select));
+                span += 1;
+            }
+            box_ = box_.child(cmd_col);
+        }
+        if !output.is_empty() {
+            let mut out_col = div().flex().flex_col().min_w_0();
+            if !command.is_empty() {
+                out_col = out_col.border_t_1().border_color(t.separator).pt(pt(metrics::GRID));
+            }
+            for line in output {
+                out_col = out_col.child(markdown::selectable_mono(t, span, line, t.secondary, select));
+                span += 1;
+            }
+            box_ = box_.child(out_col);
+        }
+        box_
+    });
+    let footer = div()
+        .flex()
+        .items_center()
+        .border_t_1()
+        .border_color(t.separator)
+        .pt(pt(metrics::GRID))
+        .gap(pt(metrics::COLUMN))
+        .child(meta(t).flex_none().child("bash"))
+        .when(!cwd.is_empty(), |d| {
+            d.child(press::truncated(here.id("cwd"), meta(t).min_w_0().child(cwd.to_string()), cwd.to_string()))
+        });
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(pt(metrics::GRID))
+        .bg(t.fill_faint)
+        .rounded(pt(metrics::CARD_RADIUS))
+        .p(pt(metrics::INDENT))
+        .child(head)
+        .children(well)
+        .child(footer)
+}
+
 /// A job's detail rows under it: its task, agent, run time and directory, the last activity and the output's tail.
-fn details(cx: &Cx<'_>, here: &Here, j: &JobBlock) -> AnyElement {
+fn details(cx: &Cx<'_>, id: BlockId, _here: &Here, j: &JobBlock) -> AnyElement {
     let t = cx.t;
     let JobBlock::Details { task, agent, secs, cwd, last, output_tail } = j else {
         return div().into_any_element();
     };
-    let mut col = div().pl(pt(ty::BODY.line + metrics::GRID)).flex().flex_col().min_w_0();
-    for l in task {
-        col = col.child(meta(t).child(l.clone()));
+    let select = text_select(cx, id);
+    let mut span = 1u64;
+    let mut col = div().pl(pt(ty::BODY.line + metrics::GRID)).flex().flex_col().min_w_0().gap(pt(metrics::GRID));
+    let cmd = task.join("\n");
+    if !cmd.is_empty() || output_tail.as_ref().is_some_and(|l| !l.is_empty()) {
+        let mut well = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .bg(t.well)
+            .rounded(pt(metrics::RADIUS))
+            .px(pt(metrics::PAD))
+            .py(pt(metrics::STACK))
+            .gap(pt(metrics::GRID));
+        if !cmd.is_empty() {
+            let mut cmd_col = div().flex().flex_col().min_w_0();
+            for line in cmd.lines() {
+                cmd_col = cmd_col.child(markdown::selectable_mono(t, span, line, t.label, select.as_ref()));
+                span += 1;
+            }
+            well = well.child(cmd_col);
+        }
+        if let Some(lines) = output_tail
+            && !lines.is_empty()
+        {
+            let mut out_col = div().flex().flex_col().min_w_0();
+            if !cmd.is_empty() {
+                out_col = out_col.border_t_1().border_color(t.separator).pt(pt(metrics::GRID));
+            }
+            for line in lines {
+                out_col = out_col.child(markdown::selectable_mono(t, span, line, t.secondary, select.as_ref()));
+                span += 1;
+            }
+            well = well.child(out_col);
+        }
+        col = col.child(well);
     }
     col = col.child(meta(t).child(format!("{agent} · {} · {cwd}", run_time(*secs))));
     if let Some(l) = last {
         col = col.child(meta(t).child(format!("last: {l}")));
-    }
-    if let Some(lines) = output_tail {
-        col = col.child(output_lines(t, here.id("tail"), lines));
     }
     col.into_any_element()
 }
@@ -1430,9 +1635,15 @@ fn lead(t: &Theme, here: &Here, fold: Option<Fold>, i: Icon, fg: Hsla) -> Div {
 }
 
 /// `head` as the entry's fold head when `foldable`: a click on it folds the entry.
-fn fold_head(cx: &Cx<'_>, e: &Entry, foldable: bool, head: Div) -> AnyElement {
+fn fold_head(cx: &Cx<'_>, here: &Here, e: &Entry, foldable: bool, head: Div) -> AnyElement {
     if foldable {
-        let hint = cx.view_ctx().hint(&mu_front::keymap::TOGGLE_EXPANDED).map(|h| h.ml_auto().pl(pt(metrics::GRID)));
+        let hint = cx.view_ctx().hint(&mu_front::keymap::TOGGLE_EXPANDED).map(|h| {
+            h.ml_auto()
+                .pl(pt(metrics::GRID))
+                .invisible()
+                .group_hover(here.group.clone(), |r| r.visible())
+                .when(here.on, |d| d.visible())
+        });
         click(head.children(hint), ("fold", e.id.0), e.id, cx.toggle)
     } else {
         head.into_any_element()
