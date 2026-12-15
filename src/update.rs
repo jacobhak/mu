@@ -134,13 +134,21 @@ fn curl(url: &str, accept: &str) -> Result<(u16, String)> {
     Ok((code.trim().parse().unwrap_or(0), body.to_string()))
 }
 
-/// Public API first; on a 404 (which is also what a private fork looks like), retries through an
-/// authenticated `gh`. Without a working `gh` the 404 stands.
+/// Public API first; on a 404 (which is also what a private fork looks like) or a rate limit
+/// (anonymous requests share a small per-IP quota), retries through an authenticated `gh`. Without a
+/// working `gh` the original answer stands.
 fn api(path: &str) -> Api {
-    match curl(&format!("https://api.github.com/{path}"), "Accept: application/vnd.github+json") {
+    let public = curl(&format!("https://api.github.com/{path}"), "Accept: application/vnd.github+json");
+    api_from(public, || gh(&["api", path]))
+}
+
+fn api_from(public: Result<(u16, String)>, via_gh: impl FnOnce() -> Option<String>) -> Api {
+    match public {
         Ok((200, body)) => parse(&body),
-        Ok((404, _)) => gh(&["api", path]).map_or(Api::NotFound, |body| parse(&body)),
-        Ok((403 | 429, _)) => Api::Err("GitHub API rate limit reached".into()),
+        Ok((404, _)) => via_gh().map_or(Api::NotFound, |body| parse(&body)),
+        Ok((403 | 429, _)) => {
+            via_gh().map_or_else(|| Api::Err("GitHub API rate limit reached".into()), |body| parse(&body))
+        }
         Ok((code, _)) => Api::Err(format!("GitHub API returned HTTP {code}")),
         Err(e) => Api::Err(e.to_string()),
     }
@@ -536,6 +544,26 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limited_public_api_retries_through_gh() {
+        for code in [403, 429] {
+            let got = api_from(Ok((code, String::new())), || Some(r#"{"tag_name":"t"}"#.into()));
+            assert!(matches!(got, Api::Ok(v) if v["tag_name"] == "t"), "{code}");
+        }
+    }
+
+    #[test]
+    fn rate_limit_without_gh_is_reported() {
+        let got = api_from(Ok((429, String::new())), || None);
+        assert!(matches!(got, Api::Err(e) if e == "GitHub API rate limit reached"));
+    }
+
+    #[test]
+    fn gh_is_not_tried_after_success() {
+        let got = api_from(Ok((200, "{}".into())), || panic!("gh must not run"));
+        assert!(matches!(got, Api::Ok(_)));
+    }
 
     #[test]
     fn tag_sha_parses_release_tags() {
