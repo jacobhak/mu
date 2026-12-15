@@ -79,6 +79,7 @@ pub enum Touch {
     Menu(Vec<BlockId>, Point<Pixels>),
     /// A thumbnail was clicked: the entry's image by index.
     Image(BlockId, usize),
+    OpenImagePath(std::path::PathBuf),
     /// The pointer hit an outline row (including synthetic headings).
     Row(RowId),
 }
@@ -862,6 +863,7 @@ fn thinking_rail(t: &Theme, md: &Markdown, select: Option<markdown::TextSelect>)
             md,
             Style { linked: false, muted: true, refs: None },
             select,
+            None,
         )))
 }
 
@@ -880,7 +882,10 @@ fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
 fn prose(cx: &Cx<'_>, id: Option<BlockId>, md: &Markdown, linked: bool) -> AnyElement {
     let select = id.and_then(|id| text_select(cx, id));
     let refs = cx.st.refs.clone().filter(|_| linked);
-    let el = markdown::view_selectable(cx.t, md, Style { linked, muted: false, refs: refs.clone() }, select);
+    let image = cx.st.pointer.clone().map(|p| -> markdown::OpenImage {
+        Rc::new(move |path, window, app| p(Touch::OpenImagePath(path), window, app))
+    });
+    let el = markdown::view_selectable(cx.t, md, Style { linked, muted: false, refs: refs.clone() }, select, image);
     if let Some(refs) = refs {
         let waiting = refs.take_waiting();
         if let Some(id) = id {
@@ -1080,7 +1085,7 @@ pub(crate) fn user_prompt_markdown(text: &str, has_images: bool) -> Option<Strin
 /// Markdown source as a block of its own. A prompt or a review is parsed once, not for each frame that draws it.
 fn md_div_selectable(t: &Theme, src: &str, muted: bool, linked: bool, select: Option<markdown::TextSelect>) -> Div {
     let md = PARSED.with(|m| m.get(memo::key(&[&src]), src.len(), || Markdown::new(src)));
-    div().min_w_0().child(markdown::view_selectable(t, &md, Style { linked, muted, refs: None }, select))
+    div().min_w_0().child(markdown::view_selectable(t, &md, Style { linked, muted, refs: None }, select, None))
 }
 
 thread_local! {

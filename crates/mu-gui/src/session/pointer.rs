@@ -178,6 +178,10 @@ impl SessionView {
                 self.preview_transcript_image(id, index, window, cx);
                 return;
             }
+            Touch::OpenImagePath(path) => {
+                self.open_image_path(&path, cx);
+                return;
+            }
             Touch::Menu(ids, at) => {
                 let Some(block) = ids.first().copied() else { return };
                 let keep_text =

@@ -2833,6 +2833,56 @@ fn read_tool_result_image_renders_thumbnail_and_requests_quicklook(cx: &mut Test
     assert_eq!(image.mime, "image/png");
 }
 
+fn click_screenshot_link(cx: &mut TestAppContext, text: &str, expected: &str) {
+    use crate::bridge::{HostProxy, SessionIn};
+    use base64::Engine as _;
+    use gpui::Modifiers;
+    use mu_front::host::files::{READ_BYTES, ReadReply};
+    let (view, vcx) = setup(cx);
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update(vcx, |v, _| {
+        v.host = Some(HostProxy::new(tx));
+        v.set_host_name("dev-vm".into());
+        v.cwd = PathBuf::from("/work/repo");
+    });
+    event(vcx, &view, AgentEvent::Replay(true));
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Text(text.into()));
+    event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+    event(vcx, &view, AgentEvent::Replay(false));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    artifacts::handed();
+    let link = vcx.debug_bounds("markdown-link-text").expect("a clickable link");
+    vcx.simulate_click(gpui::point(link.left() + gpui::px(10.0), link.center().y), Modifiers::none());
+    vcx.run_until_parked();
+    let Ok(SessionIn::HostCall { name, args, reply }) = calls.try_recv() else { panic!("no host request for {text}") };
+    assert_eq!(name, READ_BYTES);
+    assert_eq!(args["path"], expected);
+    let data_b64 = base64::engine::general_purpose::STANDARD.encode(artifacts::PNG);
+    let data = ReadReply { size: artifacts::PNG.len() as u64, data_b64 };
+    reply.send(Ok(serde_json::to_value(data).unwrap())).unwrap();
+    vcx.run_until_parked();
+    let opened = artifacts::handed();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].file_name(), Path::new(expected).file_name());
+    assert_ne!(opened[0], Path::new(expected));
+    assert_eq!(std::fs::read(&opened[0]).unwrap(), artifacts::PNG);
+}
+
+#[gpui::test]
+fn relative_screenshot_link_in_table_reads_from_agent_cwd(cx: &mut TestAppContext) {
+    click_screenshot_link(
+        cx,
+        "| iPhone 17 |\n|---|\n| [View screenshot](ios/build/screenshots/iphone.png) |",
+        "/work/repo/ios/build/screenshots/iphone.png",
+    );
+}
+
+#[gpui::test]
+fn file_screenshot_link_in_list_reads_from_agent(cx: &mut TestAppContext) {
+    click_screenshot_link(cx, "- [iPad](file:///some/remote/ipad.png)", "/some/remote/ipad.png");
+}
+
 // ---------------------------------------------------------------------------------------------------- ask artifacts
 
 mod artifacts {
@@ -2849,7 +2899,7 @@ mod artifacts {
         super::event(vcx, view, ev)
     }
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+    pub(super) const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
 
     /// A directory of a test's files, and the shared turn on the environment that its blob store needs: the store is
     /// under `MU_HOME`, which an end-to-end test moves.
@@ -2905,7 +2955,7 @@ mod artifacts {
     }
 
     /// What was handed to the system's app since the last call.
-    fn handed() -> Vec<PathBuf> {
+    pub(super) fn handed() -> Vec<PathBuf> {
         super::super::artifacts::HANDED.with(|h| std::mem::take(&mut *h.borrow_mut()))
     }
 
