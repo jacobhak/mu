@@ -1,0 +1,2271 @@
+import AVFoundation
+import PhotosUI
+import UIKit
+import UniformTypeIdentifiers
+
+final class SessionViewController: UIViewController, UITableViewDataSource, UITextViewDelegate,
+    PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate,
+    UIDocumentPickerDelegate, UITableViewDelegate
+{
+    let agent: Agent
+    let model: SessionModel
+    private let smoke: Bool
+
+    /// Set by the workspace: this pane was touched, and what it shows changed.
+    var onFocus: (() -> Void)?
+    var onState: ((PaneState) -> Void)?
+    private var lastState = PaneState.connecting
+    /// An unfocused or hidden pane polls less often.
+    var pollInterval: TimeInterval = 0.3 {
+        didSet {
+            guard pollInterval != oldValue, timer != nil else { return }
+            stopPolling()
+            startPolling()
+        }
+    }
+
+    private var rows: [Row] = []
+    private var liveJobs: [JobDetail] = []
+    private var snap: Snapshot?
+    private var detached = false
+    /// The app is in the background: the connection is closed and comes back, without taking control, on return.
+    private var suspended = false
+    private var busy = false
+    private var polling = false
+    private var timer: Timer?
+    private var observers: [NSObjectProtocol] = []
+
+    private var attachments: [Attachment] = [] {
+        didSet { updateSendButtons() }
+    }
+    private var history: [String] = []
+    private var historyIndex: Int?
+    private var historyDraft = ""
+
+    private var conversationEdge: NSLayoutConstraint!
+
+    func reserveInspector(width: CGFloat) {
+        conversationEdge.constant = -width
+    }
+
+    private let statusLabel = UILabel()
+    private let progressButton = UIButton(type: .system)
+    private let jobsButton = UIButton(type: .system)
+    private weak var todoSheet: TodoViewController?
+    private let emptyLabel = UILabel()
+    private let table = UITableView(frame: .zero, style: .plain)
+    private let latest = UIButton(type: .system)
+    private let pending = UIStackView()
+    private let showPending = UIButton(type: .system)
+    private var minimizedQuestion: UInt64?
+    private var lastTranscriptHeight: CGFloat = 0
+    private let input = ComposerTextView()
+    private let sendButton = UIButton(type: .system)
+    private let steerButton = UIButton(type: .system)
+    private let interruptButton = UIButton(type: .system)
+    private let attachButton = UIButton(type: .system)
+    private let strip = AttachmentStrip()
+    private let reconnectButton = UIButton(type: .system)
+    private let queueBox = UIStackView()
+    private let queueLabel = UILabel()
+    private let clearQueueButton = UIButton(type: .system)
+    private let approvalBox = UIStackView()
+    private let approvalTitle = UILabel()
+    private let approvalText = UITextView()
+    private let allowButton = UIButton(type: .system)
+    private let denyButton = UIButton(type: .system)
+    private let secretNote = UILabel()
+    private let secretField = UITextField()
+    private let dock = RequestDock()
+    private let controlsBar = UIStackView()
+    private let modelButton = UIButton(type: .system)
+    private let modeButton = UIButton(type: .system)
+    private let detailsButton = UIButton(type: .system)
+    private var questionSheet: QuestionSheetViewController?
+    private let thinkingButton = UIButton(type: .system)
+    private let retryButton = UIButton(type: .system)
+    private let earlierBar = UIStackView()
+    private let earlierButton = UIButton(type: .system)
+    private let suggestionList = SuggestionList()
+    private let findBar = FindBar()
+    private let selectionBar = SelectionBar()
+    private let toast = UILabel()
+    private let composerBar = UIStackView()
+
+    /// What the table shows: the rows folded into turns and groups. Rows stay the retained messages.
+    private var outline = Outline()
+    private var items: [OutlineItem] { outline.items }
+    private var depth = FoldDepth.compact
+    private var showThinking = false
+    /// Folds the reader set, by item key; they outlast streaming and a call finishing, and a depth change clears them.
+    private var folds: [String: Bool] = [:]
+    /// Which tool cards show all their output lines, by call id.
+    private var fullTools: Set<String> = []
+    private var findQuery = ""
+    /// Matches in retained rows, folded or not.
+    private var matches: [(row: Int, occurrence: Int)] = []
+    private var matchIndex: Int?
+    private var matchPath: [String] = []
+    private var renderedText: [String: String] = [:]
+    private var selecting = false
+    private var selected: Set<String> = []
+    private var toastWork: DispatchWorkItem?
+
+    private var suggestions: [Suggestion] = builtinSuggestions()
+    private var suggestionsLoaded = false
+    private var suggestionsFetched = false
+    private var afterSuggestions: (() -> Void)?
+    private var shownSuggestions: [Suggestion] = []
+    private var suggestionIndex = 0
+    private var suggestionsDismissedFor: String?
+    private var loadingEarlier = false
+    private var afterEarlier: (() -> Void)?
+    private var inspecting = false
+    private var thinkingMenuFor: String?
+
+    private var smokeStage = 0
+    private var secretApproval: UInt64?
+
+    private let saveDraft: (String) -> Void
+    private let reading: ReadingAnchor?
+    private let saveReading: (ReadingAnchor) -> Void
+    private var restoredReading = false
+
+    init(
+        agent: Agent, model: SessionModel, smoke: Bool, draft: String, saveDraft: @escaping (String) -> Void,
+        reading: ReadingAnchor? = nil, saveReading: @escaping (ReadingAnchor) -> Void = { _ in }
+    ) {
+        self.saveDraft = saveDraft
+        self.reading = reading
+        self.saveReading = saveReading
+        self.agent = agent
+        self.model = model
+        self.smoke = smoke
+        super.init(nibName: nil, bundle: nil)
+        title = agent.title.isEmpty ? agent.id : agent.title
+        input.text = draft
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var cwd: String { agent.cwd }
+    private var running: Bool { snap?.running ?? false }
+    private var controlling: Bool { !detached && !busy && (snap?.ready ?? false) && (snap?.control ?? false) }
+    private var requestVisible: Bool { !pending.isHidden && !dock.isHidden }
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        let review = UIButton(type: .system)
+        review.setTitle("Review", for: .normal)
+        review.setImage(UIImage(systemName: "doc.text.magnifyingglass"), for: .normal)
+        review.addAction(UIAction { [weak self] _ in self?.review() }, for: .touchUpInside)
+        review.setContentCompressionResistancePriority(.required, for: .horizontal)
+        review.accessibilityIdentifier = "review"
+        let more = UIBarButtonItem(image: UIImage(systemName: "ellipsis.circle"), menu: UIMenu(children: [
+            UIDeferredMenuElement.uncached { [weak self] completion in
+                let detach = UIAction(title: "Detach", image: UIImage(systemName: "rectangle.portrait.and.arrow.right"),
+                                      attributes: self?.detached == false ? [] : .disabled) { [weak self] _ in self?.detach() }
+                completion([detach])
+            },
+            UIAction(title: "Rename…", image: UIImage(systemName: "pencil")) { [weak self] _ in self?.promptRename() },
+            UIAction(title: "Commands…", image: UIImage(systemName: "slash.circle")) { [weak self] _ in self?.chooseCommand() },
+            UIAction(title: "Queued Messages", image: UIImage(systemName: "text.badge.plus")) {
+                [weak self] _ in self?.showQueue()
+            },
+            UIAction(title: "Clear Queue", image: UIImage(systemName: "trash"), attributes: .destructive) {
+                [weak self] _ in self?.clearQueue()
+            },
+        ]))
+        more.accessibilityLabel = "More"
+        more.accessibilityIdentifier = "more"
+        navigationItem.rightBarButtonItem = more
+        more.menu = UIMenu(children: [
+            UIMenu(options: .displayInline, children: [
+                UIDeferredMenuElement.uncached { [weak self] completion in
+                    let cycle = UIAction(title: "Cycle Transcript Detail", image: UIImage(systemName: "list.bullet.indent")) {
+                        [weak self] _ in self?.cycleDepth()
+                    }
+                    let thinking = UIAction(
+                        title: "Show Thinking", image: UIImage(systemName: "brain"),
+                        state: self?.showThinking == true ? .on : .off) { [weak self] _ in self?.toggleShowThinking() }
+                    completion([cycle, thinking])
+                },
+            ]),
+            UIMenu(title: "Transcript", options: .displayInline, children: [
+                UIAction(title: "Find in Conversation", image: UIImage(systemName: "magnifyingglass")) {
+                    [weak self] _ in self?.openFind()
+                },
+                UIAction(title: "Select Messages", image: UIImage(systemName: "checkmark.circle")) {
+                    [weak self] _ in self?.beginSelecting()
+                },
+                UIAction(title: "Load Earlier History", image: UIImage(systemName: "clock.arrow.circlepath")) {
+                    [weak self] _ in self?.loadEarlier()
+                },
+                UIAction(title: "Previous Prompt", image: UIImage(systemName: "arrow.up.to.line")) {
+                    [weak self] _ in self?.jumpPrompt(-1)
+                },
+                UIAction(title: "Next Prompt", image: UIImage(systemName: "arrow.down.to.line")) {
+                    [weak self] _ in self?.jumpPrompt(1)
+                },
+                UIAction(title: "Top of Transcript", image: UIImage(systemName: "arrow.up")) {
+                    [weak self] _ in self?.scrollTop()
+                },
+                UIAction(title: "Latest", image: UIImage(systemName: "arrow.down")) {
+                    [weak self] _ in self?.scrollBottom()
+                },
+            ]),
+        ] + (more.menu?.children ?? []))
+
+        statusLabel.font = .preferredFont(forTextStyle: .footnote)
+        statusLabel.textColor = .secondaryLabel
+        statusLabel.adjustsFontForContentSizeCategory = true
+        statusLabel.numberOfLines = 0
+        statusLabel.accessibilityIdentifier = "sessionStatus"
+
+        reconnectButton.setTitle("Reconnect", for: .normal)
+        reconnectButton.accessibilityIdentifier = "reconnect"
+        reconnectButton.addAction(UIAction { [weak self] _ in self?.attach() }, for: .touchUpInside)
+        for (button, id) in [(progressButton, "todoProgress"), (jobsButton, "jobsAttention")] {
+            button.accessibilityIdentifier = id
+            button.isHidden = true
+            button.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
+            button.titleLabel?.adjustsFontForContentSizeCategory = true
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        progressButton.addAction(UIAction { [weak self] _ in self?.showProgress() }, for: .touchUpInside)
+        jobsButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            showInspection(from: self, agent: self.agent, model: self.model, tab: 2)
+        }, for: .touchUpInside)
+        let top = UIStackView(arrangedSubviews: [statusLabel, progressButton, jobsButton, reconnectButton])
+        top.spacing = 8
+        top.alignment = .center
+        top.isLayoutMarginsRelativeArrangement = true
+        top.layoutMargins = UIEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        table.dataSource = self
+        table.delegate = self
+        table.alwaysBounceVertical = true
+        let readingSpace = table.heightAnchor.constraint(greaterThanOrEqualToConstant: 100)
+        readingSpace.priority = UILayoutPriority(750)
+        readingSpace.isActive = true
+        table.allowsSelection = false
+        table.separatorStyle = .none
+        table.rowHeight = UITableView.automaticDimension
+        table.estimatedRowHeight = 60
+        table.keyboardDismissMode = .interactive
+        let dismiss = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
+        dismiss.cancelsTouchesInView = false
+        table.addGestureRecognizer(dismiss)
+        table.register(TranscriptCell.self, forCellReuseIdentifier: TranscriptCell.reuse)
+        table.register(ToolCell.self, forCellReuseIdentifier: ToolCell.reuse)
+        table.register(GroupCell.self, forCellReuseIdentifier: GroupCell.reuse)
+        table.accessibilityIdentifier = "transcript"
+        table.contentInset = UIEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
+        table.cellLayoutMarginsFollowReadableWidth = false
+        emptyLabel.text = "No messages yet\nSend a message to start."
+        emptyLabel.numberOfLines = 0
+        emptyLabel.textAlignment = .center
+        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.font = .preferredFont(forTextStyle: .callout)
+        emptyLabel.adjustsFontForContentSizeCategory = true
+        emptyLabel.accessibilityIdentifier = "emptyTranscript"
+        emptyLabel.isHidden = true
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        let emptyBackdrop = UIView()
+        emptyBackdrop.addSubview(emptyLabel)
+        NSLayoutConstraint.activate([
+            emptyLabel.centerXAnchor.constraint(equalTo: emptyBackdrop.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: emptyBackdrop.centerYAnchor),
+            emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: emptyBackdrop.leadingAnchor, constant: 32),
+            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: emptyBackdrop.trailingAnchor, constant: -32),
+        ])
+        table.backgroundView = emptyBackdrop
+
+        queueLabel.font = .preferredFont(forTextStyle: .footnote)
+        queueLabel.adjustsFontForContentSizeCategory = true
+        queueLabel.numberOfLines = 3
+        queueLabel.accessibilityIdentifier = "queue"
+        queueLabel.isUserInteractionEnabled = true
+        queueLabel.accessibilityTraits = .button
+        queueLabel.accessibilityHint = "Shows each queued message"
+        queueLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(showQueue)))
+        clearQueueButton.setTitle("Clear", for: .normal)
+        clearQueueButton.accessibilityIdentifier = "clearQueue"
+        clearQueueButton.addAction(UIAction { [weak self] _ in self?.clearQueue() }, for: .touchUpInside)
+        clearQueueButton.setContentHuggingPriority(.required, for: .horizontal)
+        queueBox.addArrangedSubview(queueLabel)
+        queueBox.addArrangedSubview(clearQueueButton)
+        queueBox.spacing = 8
+        queueBox.alignment = .center
+        queueBox.isLayoutMarginsRelativeArrangement = true
+        queueBox.layoutMargins = UIEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
+        queueBox.backgroundColor = .secondarySystemBackground
+        queueBox.isHidden = true
+
+        approvalTitle.text = "Approval requested"
+        approvalTitle.font = .preferredFont(forTextStyle: .headline)
+        approvalTitle.adjustsFontForContentSizeCategory = true
+        approvalText.isEditable = false
+        approvalText.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(
+            for: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        approvalText.adjustsFontForContentSizeCategory = true
+        approvalText.backgroundColor = .clear
+        approvalText.accessibilityIdentifier = "approvalText"
+        approvalText.heightAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
+        let approvalHeight = approvalText.heightAnchor.constraint(equalToConstant: 120)
+        approvalHeight.priority = .defaultHigh
+        approvalHeight.isActive = true
+        allowButton.setTitle("Allow once", for: .normal)
+        allowButton.accessibilityIdentifier = "allow"
+        allowButton.addAction(UIAction { [weak self] _ in self?.answer(allow: true) }, for: .touchUpInside)
+        denyButton.setTitle("Deny", for: .normal)
+        denyButton.setTitleColor(.systemRed, for: .normal)
+        denyButton.accessibilityIdentifier = "deny"
+        denyButton.addAction(UIAction { [weak self] _ in self?.answer(allow: false) }, for: .touchUpInside)
+        let buttons = UIStackView(arrangedSubviews: [allowButton, denyButton])
+        buttons.distribution = .fillEqually
+        approvalBox.axis = .vertical
+        approvalBox.isLayoutMarginsRelativeArrangement = true
+        approvalBox.layoutMargins = UIEdgeInsets(top: 8, left: 12, bottom: 4, right: 12)
+        detailsButton.setTitle("Details", for: .normal)
+        detailsButton.accessibilityIdentifier = "approvalDetails"
+        detailsButton.accessibilityHint = "Reads the whole request in a full sheet"
+        detailsButton.isHidden = true
+        detailsButton.addAction(UIAction { [weak self] _ in self?.showApprovalDetails() }, for: .touchUpInside)
+        let approvalHeader = UIStackView(arrangedSubviews: [approvalTitle, detailsButton])
+        approvalHeader.alignment = .center
+        approvalBox.addArrangedSubview(approvalHeader)
+        secretNote.font = .preferredFont(forTextStyle: .footnote)
+        secretNote.adjustsFontForContentSizeCategory = true
+        secretNote.numberOfLines = 0
+        secretNote.accessibilityIdentifier = "secretNote"
+        secretNote.isHidden = true
+        secretField.placeholder = "Secret (sent once, never saved)"
+        secretField.borderStyle = .roundedRect
+        secretField.isSecureTextEntry = true
+        secretField.autocorrectionType = .no
+        secretField.autocapitalizationType = .none
+        secretField.spellCheckingType = .no
+        secretField.smartQuotesType = .no
+        secretField.smartDashesType = .no
+        secretField.returnKeyType = .done
+        secretField.clearButtonMode = .never
+        secretField.accessibilityIdentifier = "secretField"
+        secretField.isHidden = true
+        secretField.addAction(UIAction { [weak self] _ in self?.secretField.resignFirstResponder() }, for: .primaryActionTriggered)
+        approvalBox.addArrangedSubview(approvalText)
+        approvalBox.addArrangedSubview(secretNote)
+        approvalBox.addArrangedSubview(secretField)
+        approvalBox.addArrangedSubview(buttons)
+        approvalBox.backgroundColor = .systemYellow.withAlphaComponent(0.25)
+        approvalBox.isHidden = true
+        approvalBox.accessibilityIdentifier = "approval"
+
+        dock.isHidden = true
+        dock.onSubmit = { [weak self] answers in self?.respond(answers) }
+        dock.onMinimize = { [weak self] in
+            guard let self else { return }
+            self.minimizedQuestion = self.dock.requestID
+            self.dock.endEditing(true)
+            self.updatePending()
+        }
+        dock.onInspect = { [weak self] q, o in self?.inspectArtifact(q, o) }
+        dock.onExpand = { [weak self] in self?.expandQuestion() }
+
+        modelButton.setTitle("Model", for: .normal)
+        modelButton.accessibilityIdentifier = "model"
+        modelButton.addAction(UIAction { [weak self] _ in self?.chooseModel() }, for: .touchUpInside)
+        modeButton.showsMenuAsPrimaryAction = true
+        modeButton.accessibilityIdentifier = "mode"
+        modeButton.isHidden = true
+        thinkingButton.showsMenuAsPrimaryAction = true
+        thinkingButton.accessibilityIdentifier = "thinking"
+        retryButton.setTitle("Retry", for: .normal)
+        retryButton.accessibilityIdentifier = "retry"
+        retryButton.accessibilityHint = "Resends the last request after a failed or stopped turn"
+        retryButton.addAction(UIAction { [weak self] _ in self?.retry() }, for: .touchUpInside)
+        for b in [modelButton, modeButton, thinkingButton, retryButton, review] {
+            b.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
+            b.titleLabel?.adjustsFontForContentSizeCategory = true
+            b.titleLabel?.lineBreakMode = .byTruncatingTail
+        }
+        // A long model name gives way before the mode and thinking level do.
+        modelButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        modeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        controlsBar.addArrangedSubview(modelButton)
+        controlsBar.addArrangedSubview(modeButton)
+        controlsBar.addArrangedSubview(thinkingButton)
+        controlsBar.addArrangedSubview(retryButton)
+        controlsBar.addArrangedSubview(UIView())
+        controlsBar.addArrangedSubview(review)
+        controlsBar.spacing = 12
+        controlsBar.isLayoutMarginsRelativeArrangement = true
+        controlsBar.layoutMargins = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        controlsBar.accessibilityIdentifier = "controls"
+        controlsBar.isHidden = true
+
+        earlierButton.setTitle("Load earlier history", for: .normal)
+        earlierButton.setImage(UIImage(systemName: "clock.arrow.circlepath"), for: .normal)
+        earlierButton.accessibilityIdentifier = "earlier"
+        earlierButton.addAction(UIAction { [weak self] _ in self?.loadEarlier() }, for: .touchUpInside)
+        earlierBar.addArrangedSubview(earlierButton)
+        earlierBar.isLayoutMarginsRelativeArrangement = true
+        earlierBar.layoutMargins = UIEdgeInsets(top: 2, left: 12, bottom: 2, right: 12)
+        earlierBar.backgroundColor = .secondarySystemBackground
+        earlierBar.isHidden = true
+
+        suggestionList.onPick = { [weak self] i in self?.acceptSuggestion(i) }
+        input.suggestionsVisible = { [weak self] in self?.suggestionList.isHidden == false }
+        input.onSuggestionTab = { [weak self] in self?.acceptSuggestion(self?.suggestionIndex ?? 0) }
+        input.onSuggestionStep = { [weak self] step in self?.stepSuggestion(step) }
+
+        if traitCollection.userInterfaceIdiom == .pad {
+            let touch = UITapGestureRecognizer(target: self, action: #selector(touched))
+            touch.cancelsTouchesInView = false
+            view.addGestureRecognizer(touch)
+        }
+        input.delegate = self
+        input.onContentChange = { [weak self] in self?.updateSendButtons() }
+        input.accessibilityIdentifier = "input"
+        input.accessibilityLabel = "Message"
+        input.accessibilityHint = "Return adds a line. With a hardware keyboard, Return sends and Shift-Return adds a line."
+        input.onSend = { [weak self] in self?.submit() }
+        input.onHistory = { [weak self] step in self?.browseHistory(step) }
+        input.canHistoryDown = { [weak self] in self?.historyIndex != nil }
+        input.onPasteImages = { [weak self] images in self?.add(images: images) }
+        var sendConfig = UIButton.Configuration.filled()
+        sendConfig.image = UIImage(systemName: "arrow.up")
+        sendConfig.cornerStyle = .capsule
+        sendConfig.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8)
+        sendButton.configuration = sendConfig
+        sendButton.accessibilityLabel = "Send"
+        sendButton.accessibilityIdentifier = "send"
+        sendButton.accessibilityHint = "Sends the message"
+        sendButton.addAction(UIAction { [weak self] _ in self?.submit() }, for: .touchUpInside)
+        steerButton.setTitle("Steer", for: .normal)
+        steerButton.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
+        steerButton.accessibilityIdentifier = "steer"
+        steerButton.accessibilityHint = "Delivers the message between the running turn's tool calls, ahead of the queue"
+        steerButton.addAction(UIAction { [weak self] _ in self?.submit(steer: true) }, for: .touchUpInside)
+        interruptButton.setImage(UIImage(systemName: "stop.circle.fill"), for: .normal)
+        interruptButton.tintColor = .systemRed
+        interruptButton.accessibilityLabel = "Interrupt"
+        interruptButton.accessibilityIdentifier = "interrupt"
+        interruptButton.addAction(UIAction { [weak self] _ in self?.interrupt() }, for: .touchUpInside)
+        attachButton.setImage(UIImage(systemName: "paperclip"), for: .normal)
+        attachButton.accessibilityLabel = "Attach or insert"
+        attachButton.accessibilityIdentifier = "attach"
+        attachButton.showsMenuAsPrimaryAction = true
+        var sources: [UIMenuElement] = []
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            sources.append(UIAction(title: "Take Photo", image: UIImage(systemName: "camera")) { [weak self] _ in
+                self?.openCamera()
+            })
+        }
+        sources.append(UIAction(title: "Photo Library", image: UIImage(systemName: "photo")) { [weak self] _ in
+            self?.openPhotos()
+        })
+        sources.append(UIAction(title: "Files", image: UIImage(systemName: "folder")) { [weak self] _ in
+            self?.openFiles()
+        })
+        sources.append(UIMenu(options: .displayInline, children: [
+            UIAction(title: "Commands…", image: UIImage(systemName: "slash.circle")) { [weak self] _ in self?.chooseCommand() },
+            UIAction(title: "Full-Screen Editor", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")) {
+                [weak self] _ in self?.openEditor()
+            },
+        ]))
+        attachButton.menu = UIMenu(children: sources)
+        for b in [sendButton, steerButton, interruptButton, attachButton] {
+            b.setContentHuggingPriority(.required, for: .horizontal)
+            b.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let width = b.widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            width.priority = UILayoutPriority(999)
+            width.isActive = true
+            b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        }
+        let bar = composerBar
+        [attachButton, input, steerButton, sendButton, interruptButton].forEach(bar.addArrangedSubview)
+        bar.spacing = 4
+        bar.alignment = .bottom
+        bar.isLayoutMarginsRelativeArrangement = true
+        bar.layoutMargins = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        pending.axis = .vertical
+        pending.addArrangedSubview(approvalBox)
+        pending.addArrangedSubview(dock)
+        showPending.isHidden = true
+        showPending.accessibilityIdentifier = "showPending"
+        showPending.addAction(UIAction { [weak self] _ in
+            self?.minimizedQuestion = nil
+            self?.dismissKeyboard()
+            self?.updatePending()
+        }, for: .touchUpInside)
+
+        let composerRule = UIView()
+        composerRule.backgroundColor = .separator
+        composerRule.heightAnchor.constraint(equalToConstant: 1 / max(view.traitCollection.displayScale, 1)).isActive = true
+        let stack = UIStackView(arrangedSubviews: [
+            top, controlsBar, earlierBar, findBar, table, queueBox, pending, showPending, suggestionList, selectionBar,
+            composerRule, strip, bar,
+        ])
+        stack.axis = .vertical
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        latest.configuration = .glass()
+        latest.configuration?.image = UIImage(systemName: "arrow.down")
+        latest.accessibilityLabel = "Jump to latest message"
+        latest.accessibilityIdentifier = "latest"
+        latest.isHidden = true
+        latest.translatesAutoresizingMaskIntoConstraints = false
+        latest.addAction(UIAction { [weak self] _ in self?.scrollBottom() }, for: .touchUpInside)
+        view.addSubview(latest)
+        findBar.onQuery = { [weak self] query in self?.find(query) }
+        findBar.onStep = { [weak self] step in self?.stepMatch(step) }
+        findBar.onClose = { [weak self] in self?.closeFind() }
+        selectionBar.onCancel = { [weak self] in self?.endSelecting() }
+        selectionBar.onAll = { [weak self] in self?.selectAllRows() }
+        selectionBar.onCopy = { [weak self] in self?.copySelected() }
+        selectionBar.onQuote = { [weak self] in self?.quoteSelected() }
+        selectionBar.update(count: 0)
+        toast.font = .preferredFont(forTextStyle: .footnote)
+        toast.adjustsFontForContentSizeCategory = true
+        toast.textColor = .white
+        toast.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        toast.textAlignment = .center
+        toast.layer.cornerRadius = 14
+        toast.layer.masksToBounds = true
+        toast.accessibilityIdentifier = "toast"
+        toast.isHidden = true
+        toast.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(toast)
+        NSLayoutConstraint.activate([
+            toast.centerXAnchor.constraint(equalTo: table.centerXAnchor),
+            toast.topAnchor.constraint(equalTo: table.topAnchor, constant: 8),
+            toast.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            toast.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+        ])
+        NSLayoutConstraint.activate([
+            latest.centerXAnchor.constraint(equalTo: table.centerXAnchor),
+            latest.bottomAnchor.constraint(equalTo: table.bottomAnchor, constant: -8),
+            latest.widthAnchor.constraint(equalToConstant: 44),
+            latest.heightAnchor.constraint(equalToConstant: 44),
+        ])
+        conversationEdge = stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            conversationEdge,
+            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+        ])
+
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) {
+            [weak self] _ in
+            guard let self, self.input.isFirstResponder, self.followOnKeyboard, !self.table.isDragging else { return }
+            self.scrollBottom()
+        })
+        observers.append(center.addObserver(
+            forName: UIScene.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.backgrounded() })
+        observers.append(center.addObserver(
+            forName: UIScene.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.foregrounded() })
+
+        updateControls()
+        attach()
+        #if DEBUG
+        if AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuSeedAttachment") { seedAttachment() }
+        #endif
+    }
+
+    #if DEBUG
+    /// UI tests cannot drive the system photo picker: this puts a picture through the same attachment path.
+    private func seedAttachment() {
+        let size = CGSize(width: 1200, height: 800)
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            for column in 0..<6 {
+                for row in 0..<4 {
+                    UIColor(hue: CGFloat(column * 4 + row) / 24, saturation: 0.6, brightness: 0.9, alpha: 1).setFill()
+                    context.fill(CGRect(x: column * 200, y: row * 200, width: 200, height: 200))
+                    ("\(column + 1)-\(row + 1)" as NSString).draw(
+                        at: CGPoint(x: column * 200 + 60, y: row * 200 + 80),
+                        withAttributes: [.font: UIFont.boldSystemFont(ofSize: 48), .foregroundColor: UIColor.white])
+                }
+            }
+        }
+        guard let item = Attachment.make(image) else { return }
+        attachments = [item]
+        refreshStrip()
+    }
+    #endif
+
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        timer?.invalidate()
+    }
+
+    /// Ends this session's attachment and keeps its unsent text; the workspace calls it when the pane goes away.
+    func close() {
+        saveDraft(input.text ?? "")
+        if let anchor = readingAnchor() { saveReading(anchor) }
+        clearSecret()
+        stopPolling()
+        if !detached { model.detach() }
+        model.onSnapshot = nil
+    }
+
+    // MARK: attach / detach
+
+    private func attach() {
+        stopPolling()
+        approvalBox.isHidden = true
+        dock.isHidden = true
+        clearSecret()
+        busy = true
+        detached = false
+        suspended = false
+        snap = nil
+        reportState(.connecting)
+        statusLabel.text = "Attaching…"
+        updateControls()
+        let id = agent.id
+        model.run({ try $0.attach(id: id, take: false) }) { [weak self] error in
+            guard let self else { return }
+            self.busy = false
+            if let error {
+                let message = String(describing: error)
+                self.markDetached("Attach failed: \(message)")
+                presentError(error, from: self, title: "Attach failed")
+            } else {
+                self.startPolling()
+            }
+            self.updateControls()
+        }
+    }
+
+    private func detach() {
+        stopPolling()
+        model.detach()
+        markDetached("Detached")
+    }
+
+    /// The connection is closed while the app is away; what is on screen and the unsent text stay. A secret being
+    /// typed does not: it is cleared here.
+    private func backgrounded() {
+        guard !detached, !suspended, navigationController != nil else { return }
+        clearSecret()
+        stopPolling()
+        suspended = true
+        statusLabel.text = "Paused (app in the background)"
+        model.run({ try $0.suspend() }) { [weak self] error in
+            guard let self, error != nil, self.suspended else { return }
+            self.suspended = false
+            self.markDetached("Disconnected while the app was in the background")
+        }
+    }
+
+    /// Reconnects without taking control. Messages without a receipt are resent only if the core can prove it is the
+    /// same agent process and that this client controls it; otherwise it says so.
+    private func foregrounded() {
+        guard suspended, !detached, navigationController != nil else { return }
+        suspended = false
+        statusLabel.text = "Reconnecting…"
+        model.run({ try $0.resume() }) { [weak self] error in
+            guard let self, !self.detached else { return }
+            if error != nil {
+                self.attach()
+            } else {
+                self.startPolling()
+            }
+        }
+    }
+
+    private func clearSecret() {
+        secretField.text = ""
+        secretField.resignFirstResponder()
+    }
+
+    private func markDetached(_ message: String) {
+        stopPolling()
+        clearSecret()
+        detached = true
+        statusLabel.text = message
+        reportState(PaneState(kind: .detached, text: message))
+        updateControls()
+    }
+
+    // MARK: polling
+
+    private func startPolling() {
+        guard timer == nil, !detached else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in self?.poll() }
+    }
+
+    private func stopPolling() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func poll() {
+        guard !polling, !detached else { return }
+        polling = true
+        model.changedSnapshot { [weak self] s in
+            guard let self else { return }
+            self.polling = false
+            guard !self.detached, let s else { return }
+            self.apply(s)
+        }
+    }
+
+    private func reportState(_ state: PaneState) {
+        guard state != lastState else { return }
+        lastState = state
+        onState?(state)
+    }
+
+    private func apply(_ s: Snapshot) {
+        let follow = rows.isEmpty || distanceFromLatest <= 40
+        snap = s
+        model.publish(s)
+        updateRows(s.rows, jobs: s.jobDetails.filter { $0.state == "running" || $0.state == "queued" })
+        if s.status.hasPrefix("Disconnected") || s.status.hasPrefix("Detached") {
+            #if DEBUG
+            if smoke && s.status.hasPrefix("Disconnected") { SmokeConfig.fail(s.status) }
+            #endif
+            approvalBox.isHidden = true
+            dock.isHidden = true
+            markDetached(s.status)
+            return
+        }
+        var status = s.status
+        if !s.jobs.isEmpty { status += " · \(s.jobs.count) job\(s.jobs.count == 1 ? "" : "s")" }
+        statusLabel.text = s.ready && s.control && s.jobs.isEmpty && ["idle", "working"].contains(s.status) ? nil : status
+        showSupervision(s)
+        if let a = s.approval, s.control, s.ready {
+            if approvalText.text != a.text { approvalText.text = a.text }
+            detailsButton.isHidden = a.text.count < 160 && a.text.filter(\.isNewline).count < 4
+            if let secret = a.secret {
+                let parts: [String?] = [
+                    secret.cwd.isEmpty ? nil : "in \(secret.cwd)", secret.host.isEmpty ? nil : "on \(secret.host)",
+                ]
+                let place = parts.compactMap { $0 }.joined(separator: " ")
+                secretNote.text = "Enter \(secret.label), passed to the command as \(secret.env)"
+                    + (place.isEmpty ? "" : ", which runs \(place)")
+                    + ". It is sent once to the agent and never saved on this device."
+                secretNote.isHidden = false
+                secretField.isHidden = false
+                allowButton.setTitle("Allow once with secret", for: .normal)
+            } else {
+                secretNote.isHidden = true
+                secretField.isHidden = true
+                allowButton.setTitle("Allow once", for: .normal)
+            }
+            if secretApproval != a.id { clearSecret() }
+            secretApproval = a.secret == nil ? nil : a.id
+            approvalBox.isHidden = false
+        } else {
+            approvalBox.isHidden = true
+            if secretApproval != nil { clearSecret(); secretApproval = nil }
+        }
+        if let r = s.request, s.control, s.ready {
+            dock.configure(r)
+            dock.isHidden = false
+        } else {
+            dock.isHidden = true
+        }
+        queueBox.isHidden = s.queue.isEmpty
+        if dock.isHidden, questionSheet != nil, presentedViewController is UINavigationController {
+            presentedViewController?.dismiss(animated: true)
+        }
+        queueLabel.text = "Queued (\(s.queue.count)): " + s.queue.joined(separator: " · ")
+        reportState(PaneState(s))
+        loadSuggestionsOnce(s)
+        updateControls()
+        var restored = false
+        if !restoredReading, !rows.isEmpty {
+            restoredReading = true
+            if let anchor = reading, !anchor.following { restored = restoreReading(anchor) }
+        }
+        if follow, !restored, !items.isEmpty, !table.isDragging, !table.isDecelerating, !selecting, findBar.isHidden {
+            view.layoutIfNeeded()
+            table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
+        }
+        #if DEBUG
+        if smoke { stepSmoke(s) }
+        #endif
+    }
+
+    /// The item at the top of the screen, how far into it, and what holds it: kept through folding and older history.
+    private struct Viewport {
+        var key: String
+        var ancestors: [String]
+        var within: CGFloat
+    }
+
+    private func viewport(of key: String? = nil) -> Viewport? {
+        guard isViewLoaded, !items.isEmpty else { return nil }
+        let at = key.flatMap { outline.index[$0] } ?? table.indexPathsForVisibleRows?.map(\.row).min()
+        guard let at, items.indices.contains(at) else { return nil }
+        let within = table.contentOffset.y - table.rectForRow(at: IndexPath(row: at, section: 0)).minY
+        return Viewport(key: items[at].key, ancestors: items[at].ancestors, within: within)
+    }
+
+    private func restore(_ port: Viewport?) {
+        guard let port else { return }
+        let exact = outline.index[port.key]
+        guard let at = exact ?? port.ancestors.reversed().compactMap({ outline.index[$0] }).first else { return }
+        let path = IndexPath(row: at, section: 0)
+        table.scrollToRow(at: path, at: .top, animated: false)
+        guard exact != nil else { return }
+        table.layoutIfNeeded()
+        let wanted = table.rectForRow(at: path).minY + port.within
+        let most = max(table.contentSize.height + table.adjustedContentInset.bottom - table.bounds.height, -table.adjustedContentInset.top)
+        table.contentOffset.y = min(max(wanted, -table.adjustedContentInset.top), most)
+    }
+
+    private func rebuildOutline() {
+        var visible = folds
+        for key in matchPath { visible[key] = true }
+        outline = OutlineBuilder.build(
+            rows: rows, depth: depth, showThinking: showThinking, folds: visible, pinned: selecting ? selected : [])
+        outline.appendJobs(liveJobs, depth: depth, folds: folds)
+    }
+
+    /// Appends and in-place changes are applied row by row, so a selection in earlier rows survives streaming; folding
+    /// or older history above reloads the table and puts the reader's row back where it was.
+    private func applyItems(from old: [OutlineItem], keeping port: Viewport?) {
+        let new = items
+        guard new != old else { return }
+        let changed = old.indices.filter { $0 < new.count && old[$0] != new[$0] }
+        // Only the newest rows may change identity: a streaming message's key follows its first words.
+        let steady = changed.allSatisfy { old[$0].key == new[$0].key || $0 >= old.count - 2 }
+        let stable = !old.isEmpty && new.count >= old.count && changed.count <= 6 && steady
+        if stable {
+            UIView.performWithoutAnimation {
+                table.performBatchUpdates {
+                    table.reloadRows(at: changed.map { IndexPath(row: $0, section: 0) }, with: .none)
+                    let added = (old.count..<new.count).map { IndexPath(row: $0, section: 0) }
+                    table.insertRows(at: added, with: .none)
+                }
+            }
+        } else {
+            UIView.performWithoutAnimation {
+                table.reloadData()
+                table.layoutIfNeeded()
+                restore(port)
+            }
+        }
+        if selecting { selectionBar.update(count: selected.count) }
+    }
+
+    private func updateRows(_ new: [Row], jobs: [JobDetail]) {
+        guard new != rows || jobs != liveJobs else { return }
+        let old = items
+        let port = viewport()
+        liveJobs = jobs
+        rows = new
+        rebuildOutline()
+        applyItems(from: old, keeping: port)
+        refreshMatches()
+    }
+
+    /// Rebuilds after a fold, depth or thinking change; the item the reader acted on stays where it is on screen.
+    private func refold(anchoring key: String? = nil) {
+        let old = items
+        let port = viewport(of: key)
+        rebuildOutline()
+        applyItems(from: old, keeping: port)
+    }
+
+    private func toggleFold(_ key: String) {
+        guard let at = outline.index[key], let open = items[at].open, !items[at].required else { return }
+        folds[key] = !open
+        if !open {
+            for ancestor in items[at].ancestors { folds[ancestor] = true }
+        }
+        refold(anchoring: key)
+        if !open, case .liveJob = items[at].kind {
+            table.layoutIfNeeded()
+            table.scrollToRow(at: IndexPath(row: at, section: 0), at: .top, animated: false)
+        }
+    }
+
+    private func cycleDepth() {
+        depth = depth.next
+        folds = folds.filter { $0.key.hasPrefix("turn:") }
+        refold()
+        showNote("Transcript detail: \(depth.title)")
+    }
+
+    private func toggleShowThinking() {
+        showThinking.toggle()
+        refold()
+        showNote(showThinking ? "Thinking shown" : "Thinking folded into work")
+    }
+
+    private func readingAnchor() -> ReadingAnchor? {
+        guard isViewLoaded, !rows.isEmpty else { return nil }
+        if distanceFromLatest <= 40 {
+            let last = rows.count - 1
+            return ReadingAnchor(following: true, index: last, role: rows[last].role, text: String(rows[last].text.prefix(120)), within: 0)
+        }
+        guard let top = table.indexPathsForVisibleRows?.map(\.row).min(), items.indices.contains(top),
+              let source = items[top].own.first ?? items[top].all.first, rows.indices.contains(source) else { return nil }
+        let within = table.contentOffset.y - table.rectForRow(at: IndexPath(row: top, section: 0)).minY
+        return ReadingAnchor(
+            following: false, index: source, role: rows[source].role, text: String(rows[source].text.prefix(120)),
+            within: within)
+    }
+
+    /// Puts the row the reader left at the top of the screen again; false when it is no longer in the transcript.
+    private func restoreReading(_ anchor: ReadingAnchor) -> Bool {
+        let matching = rows.indices.filter { rows[$0].role == anchor.role && String(rows[$0].text.prefix(120)) == anchor.text }
+        guard let source = matching.min(by: { abs($0 - anchor.index) < abs($1 - anchor.index) }),
+              let row = outline.owner[source] else { return false }
+        view.layoutIfNeeded()
+        let path = IndexPath(row: row, section: 0)
+        UIView.performWithoutAnimation {
+            table.scrollToRow(at: path, at: .top, animated: false)
+            table.layoutIfNeeded()
+            let wanted = table.rectForRow(at: path).minY + anchor.within
+            let most = max(table.contentSize.height + table.adjustedContentInset.bottom - table.bounds.height, -table.adjustedContentInset.top)
+            table.contentOffset.y = min(max(wanted, -table.adjustedContentInset.top), most)
+        }
+        scrollViewDidScroll(table)
+        return true
+    }
+
+    private func updateConversationControls() {
+        let ready = !detached && (snap?.ready ?? false)
+        controlsBar.isHidden = !ready
+        earlierBar.isHidden = !(ready && snap?.earlier != nil)
+        earlierButton.isEnabled = !loadingEarlier
+        earlierButton.setTitle(loadingEarlier ? "Loading earlier history…" : "Load earlier history", for: .normal)
+        let can = controlling
+        let modelName = snap?.model ?? ""
+        modelButton.setTitle(modelName.isEmpty ? "Model" : "Model: \(modelName)", for: .normal)
+        modelButton.isEnabled = can
+        if snap?.reasoning == true {
+            let level = snap?.thinking ?? ""
+            thinkingButton.setTitle("Thinking: \(level)", for: .normal)
+            thinkingButton.isEnabled = can
+            if thinkingMenuFor != level {
+                thinkingMenuFor = level
+                let levels = model.client.thinkingLevels()
+                thinkingButton.menu = UIMenu(children: levels.map { name in
+                    UIAction(title: name.capitalized, state: name == level ? .on : .off) { [weak self] _ in
+                        self?.setThinking(name)
+                    }
+                })
+            }
+        } else {
+            thinkingMenuFor = nil
+            thinkingButton.menu = nil
+            thinkingButton.setTitle("Thinking unavailable", for: .normal)
+            thinkingButton.isEnabled = false
+        }
+        retryButton.isEnabled = can && (snap?.canRetry ?? false)
+        retryButton.isHidden = !retryButton.isEnabled
+        let mode = snap?.mode ?? ""
+        modeButton.isHidden = mode.isEmpty
+        if !mode.isEmpty {
+            modeButton.setTitle("Mode: \(mode)", for: .normal)
+            modeButton.isEnabled = can
+            modeButton.menu = UIMenu(children: [
+                UIAction(title: "Leave \(mode) mode", image: UIImage(systemName: "xmark.circle")) { [weak self] _ in
+                    self?.leaveMode()
+                },
+            ])
+        }
+    }
+
+    private func updateSendButtons() {
+        let hasContent = !attachments.isEmpty || !(input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        sendButton.isEnabled = controlling && hasContent
+        steerButton.isEnabled = sendButton.isEnabled
+        steerButton.isHidden = !running || !hasContent
+        // Touch and hold on Send says what each way does; a tap queues, since steering changes the running turn.
+        sendButton.accessibilityHint = running
+            ? "Queues the message for after this turn. Touch and hold to steer instead."
+            : "Sends the message"
+        sendButton.menu = running && hasContent ? UIMenu(children: [
+            UIAction(title: "Queue after this turn", subtitle: "Runs when the turn ends", image: UIImage(systemName: "text.badge.plus")) {
+                [weak self] _ in self?.submit()
+            },
+            UIAction(title: "Steer now", subtitle: "Delivered between tool calls", image: UIImage(systemName: "arrow.turn.down.right")) {
+                [weak self] _ in self?.submit(steer: true)
+            },
+        ]) : nil
+    }
+
+    private func updateControls() {
+        let can = controlling
+        sendButton.accessibilityLabel = running ? "Queue" : "Send"
+        sendButton.configuration?.image = UIImage(systemName: running ? "text.badge.plus" : "arrow.up")
+        updateSendButtons()
+        statusLabel.textColor = running ? .tintColor : .secondaryLabel
+        emptyLabel.isHidden = !(items.isEmpty && !detached && (snap?.ready ?? false))
+        table.backgroundView?.isHidden = emptyLabel.isHidden
+        updatePending()
+        interruptButton.isHidden = !running
+        interruptButton.isEnabled = can
+        attachButton.isEnabled = can
+        // The draft stays editable while the connection is being reopened; only sending waits for control.
+        let reconnecting = !detached && (snap?.reconnecting ?? false)
+        input.isEditable = can || reconnecting || suspended
+        input.alpha = can ? 1 : 0.5
+        reconnectButton.isHidden = !detached
+        reconnectButton.isEnabled = !busy
+        updateConversationControls()
+        if detached {
+            approvalBox.isHidden = true
+            dock.isHidden = true
+        }
+    }
+
+    // MARK: composer
+
+    func textViewDidChange(_ textView: UITextView) {
+        input.refresh()
+        updateSendButtons()
+        updateSuggestions()
+        saveDraft(input.text ?? "")
+    }
+
+    private var followOnKeyboard = false
+
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        followOnKeyboard = distanceFromLatest <= 40
+        onFocus?()
+        updatePending()
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        updatePending()
+    }
+
+    private func updatePending() {
+        let browsing = selecting || !findBar.isHidden
+        let composing = input.isFirstResponder && traitCollection.horizontalSizeClass == .compact
+        if dock.isHidden || minimizedQuestion != dock.requestID { minimizedQuestion = nil }
+        pending.isHidden = browsing || composing || (minimizedQuestion != nil && approvalBox.isHidden)
+        showPending.isHidden = browsing || !pending.isHidden || (dock.isHidden && approvalBox.isHidden)
+        showPending.setTitle(dock.isHidden ? "Review pending approval" : "Return to question", for: .normal)
+    }
+
+    @objc private func dismissKeyboard() {
+        view.endEditing(true)
+        becomeFirstResponder()
+    }
+
+    func submit(steer: Bool = false) {
+        let text = (input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard controlling, !text.isEmpty || !attachments.isEmpty else { return }
+        if attachments.isEmpty, let name = slashName(line: text), suggestions.contains(where: { $0.name == name }) {
+            runSlash(text, fromComposer: true)
+            return
+        }
+        let sent = attachments
+        let images = sent.map(\.data)
+        let plain = images.isEmpty && !steer && !running
+        if !text.isEmpty, history.last != text { history.append(text) }
+        historyIndex = nil
+        input.text = ""
+        attachments = []
+        strip.set([]) { _ in }
+        let work: (MobileClient) throws -> Void = plain
+            ? { try $0.prompt(text: text) }
+            : { try $0.submitMessage(text: text, images: images, steer: steer) }
+        model.run(work) { [weak self] error in
+            guard let self, let error else { return }
+            if self.input.text?.isEmpty == true { self.input.text = text }
+            if self.attachments.isEmpty { self.attachments = sent; self.refreshStrip() }
+            presentError(error, from: self, title: steer ? "Steer failed" : "Send failed")
+        }
+    }
+
+    private func browseHistory(_ step: Int) {
+        guard !history.isEmpty else { return }
+        if step < 0 {
+            if historyIndex == nil { historyDraft = input.text ?? ""; historyIndex = history.count }
+            historyIndex = max(0, historyIndex! - 1)
+            input.text = history[historyIndex!]
+        } else if let i = historyIndex {
+            if i + 1 < history.count {
+                historyIndex = i + 1
+                input.text = history[i + 1]
+            } else {
+                historyIndex = nil
+                input.text = historyDraft
+            }
+        }
+        input.selectedRange = NSRange(location: (input.text as NSString).length, length: 0)
+    }
+
+    private func quote(_ selected: String) { quote(blocks: [selected]) }
+
+    /// Each block quoted line by line, a bare `>` line between blocks, appended to the draft.
+    private func quote(blocks: [String]) {
+        let quoted = blocks.map { block in
+            block.split(separator: "\n", omittingEmptySubsequences: false).map { $0.isEmpty ? ">" : "> \($0)" }
+                .joined(separator: "\n")
+        }.joined(separator: "\n>\n")
+        let existing = input.text ?? ""
+        input.text = (existing.isEmpty ? "" : existing + "\n") + quoted + "\n\n"
+        input.becomeFirstResponder()
+    }
+
+    /// Review feedback appended to this session's draft: kept, never sent, and the keyboard is not raised.
+    func addFeedback(_ text: String) {
+        let existing = input.text ?? ""
+        let gap = existing.isEmpty || existing.hasSuffix("\n\n") ? "" : existing.hasSuffix("\n") ? "\n" : "\n\n"
+        input.text = existing + gap + text + "\n\n"
+        textViewDidChange(input)
+        input.selectedRange = NSRange(location: (input.text as NSString).length, length: 0)
+    }
+
+    func interrupt() {
+        guard controlling, running else { return }
+        model.run({ try $0.interrupt() }) { [weak self] error in
+            if let self, let error { presentError(error, from: self, title: "Interrupt failed") }
+        }
+    }
+
+    private func clearQueue() {
+        guard controlling, !(snap?.queue.isEmpty ?? true) else { return }
+        model.run({ try $0.clearQueue() }) { [weak self] error in
+            if let self, let error { presentError(error, from: self, title: "Clear queue failed") }
+        }
+    }
+
+    private func promptRename() {
+        guard controlling else { return }
+        let alert = UIAlertController(title: "Rename session", message: nil, preferredStyle: .alert)
+        alert.addTextField { [weak self] field in
+            field.text = self?.title
+            field.autocapitalizationType = .sentences
+            field.accessibilityIdentifier = "renameField"
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Rename", style: .default) { [weak self, weak alert] _ in
+            let name = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let self, !name.isEmpty else { return }
+            self.model.run({ try $0.rename(title: name) }) { error in
+                if let error { presentError(error, from: self, title: "Rename failed") } else { self.title = name }
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func showSupervision(_ s: Snapshot) {
+        let counts = s.todoCounts
+        progressButton.isHidden = counts.total == 0
+        if counts.total > 0 {
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: "checklist")
+            config.title = "\(counts.done)/\(counts.total)"
+            config.imagePadding = 4
+            config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
+            progressButton.configuration = config
+            let current = s.currentTask.map { ", now: \($0.content)" } ?? ""
+            progressButton.accessibilityLabel = "Progress, \(counts.done) of \(counts.total) tasks done\(current)"
+        }
+        let failed = s.failedJobs, running = s.runningJobs
+        jobsButton.isHidden = failed == 0 && running == 0
+        if failed > 0 || running > 0 {
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: failed > 0 ? "exclamationmark.triangle.fill" : "terminal")
+            config.baseForegroundColor = failed > 0 ? .systemRed : .tintColor
+            config.title = failed > 0 ? "\(failed) failed" : "\(running)"
+            config.imagePadding = 4
+            config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
+            jobsButton.configuration = config
+            jobsButton.accessibilityLabel = failed > 0
+                ? "\(failed) failed job\(failed == 1 ? "" : "s"), \(running) running"
+                : "\(running) running job\(running == 1 ? "" : "s")"
+        }
+        todoSheet?.update(s)
+    }
+
+    func showProgress() {
+        let list = TodoViewController()
+        let nav = UINavigationController(rootViewController: list)
+        if let sheet = nav.sheetPresentationController { sheet.detents = [.medium(), .large()] }
+        todoSheet = list
+        present(nav, animated: true)
+        if let s = snap { list.update(s) }
+    }
+
+    func review() {
+        showInspection(from: self, agent: agent, model: model)
+    }
+
+    // MARK: older history and transcript navigation
+
+    private func loadEarlier() {
+        guard !loadingEarlier, !detached, snap?.earlier != nil else { return }
+        loadingEarlier = true
+        updateConversationControls()
+        model.call({ try $0.loadEarlier() }) { [weak self] result in
+            guard let self else { return }
+            self.loadingEarlier = false
+            self.updateConversationControls()
+            if case .failure(let error) = result { presentError(error, from: self, title: "Earlier history unavailable") }
+            let next = self.afterEarlier
+            self.afterEarlier = nil
+            next?()
+        }
+    }
+
+    /// The row of the prompt before (`step < 0`) or after the row at the top of the screen.
+    static func promptTarget(rows: [Row], top: Int, step: Int) -> Int? {
+        let prompts = rows.indices.filter { rows[$0].role == "user" }
+        return step < 0 ? prompts.last(where: { $0 < top }) : prompts.first(where: { $0 > top })
+    }
+
+    /// The same for the table's items: each turn's prompt, folded or open.
+    static func promptTarget(items: [OutlineItem], top: Int, step: Int) -> Int? {
+        let prompts = items.indices.filter { if case .turn = items[$0].kind { true } else { false } }
+        return step < 0 ? prompts.last(where: { $0 < top }) : prompts.first(where: { $0 > top })
+    }
+
+    private func scrollTop() {
+        guard !items.isEmpty else { return }
+        table.scrollToRow(at: IndexPath(row: 0, section: 0), at: .top, animated: true)
+    }
+
+    private var distanceFromLatest: CGFloat {
+        table.contentSize.height + table.adjustedContentInset.bottom - table.bounds.maxY
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let oldHeight = lastTranscriptHeight
+        lastTranscriptHeight = table.bounds.height
+        if oldHeight > 0, lastTranscriptHeight < oldHeight, !table.isDragging, !table.isDecelerating, findBar.isHidden,
+           distanceFromLatest <= oldHeight - lastTranscriptHeight + 40, !items.isEmpty {
+            table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
+        }
+        scrollViewDidScroll(table)
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        if scrollView === table { followOnKeyboard = false }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === table else { return }
+        latest.isHidden = table.bounds.height < 100 || distanceFromLatest < 80
+    }
+
+    private func scrollBottom() {
+        guard !items.isEmpty else { return }
+        table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: true)
+    }
+
+    /// Moves to the prompt before or after the one at the top of the screen; before the first, offers older history.
+    private func jumpPrompt(_ step: Int) {
+        let top = table.indexPathsForVisibleRows?.map(\.row).min() ?? 0
+        if let target = Self.promptTarget(items: items, top: top, step: step) {
+            table.scrollToRow(at: IndexPath(row: target, section: 0), at: .top, animated: true)
+        } else if step < 0, snap?.earlier != nil {
+            loadEarlier()
+        } else {
+            statusLabel.text = step < 0 ? "No earlier prompt in this transcript" : "No later prompt: this is the latest"
+        }
+    }
+
+    // MARK: slash commands, model, thinking and retry
+
+    private func loadSuggestionsOnce(_ s: Snapshot) {
+        guard !suggestionsLoaded, s.ready, !detached else { return }
+        suggestionsLoaded = true
+        let dir = cwd
+        model.call({ $0.slashSuggestions(cwd: dir) }) { [weak self] result in
+            guard let self else { return }
+            if case .success(let list) = result, !list.isEmpty {
+                self.suggestions = list
+                self.updateSuggestions()
+            }
+            self.suggestionsFetched = true
+            let next = self.afterSuggestions
+            self.afterSuggestions = nil
+            next?()
+        }
+    }
+
+    private func updateSuggestions() {
+        let text = input.text ?? ""
+        guard text.hasPrefix("/"), !text.contains(where: \.isWhitespace), text != suggestionsDismissedFor else {
+            shownSuggestions = []
+            suggestionIndex = 0
+            suggestionList.show([], selected: 0)
+            return
+        }
+        suggestionIndex = 0
+        shownSuggestions = Array(rankSuggestions(all: suggestions, query: String(text.dropFirst())).prefix(6))
+        suggestionList.show(shownSuggestions, selected: suggestionIndex)
+    }
+
+    private func stepSuggestion(_ step: Int) {
+        guard !shownSuggestions.isEmpty else { return }
+        suggestionIndex = max(0, min(shownSuggestions.count - 1, suggestionIndex + step))
+        suggestionList.show(shownSuggestions, selected: suggestionIndex)
+    }
+
+    private func acceptSuggestion(_ i: Int) {
+        guard shownSuggestions.indices.contains(i) else { return }
+        let item = shownSuggestions[i]
+        guard item.available else {
+            statusLabel.text = "/\(item.name): \(item.note)"
+            return
+        }
+        input.text = "/\(item.name) "
+        input.selectedRange = NSRange(location: (input.text as NSString).length, length: 0)
+        updateSuggestions()
+        input.becomeFirstResponder()
+    }
+
+    private func runSlash(_ line: String, fromComposer: Bool = false) {
+        if history.last != line { history.append(line) }
+        historyIndex = nil
+        if fromComposer {
+            input.text = ""
+            saveDraft("")
+            updateSuggestions()
+        }
+        let dir = cwd
+        model.call({ try $0.runSlash(line: line, cwd: dir) }) { [weak self] result in
+            guard let self, case .failure(let error) = result else { return }
+            if fromComposer, self.input.text?.isEmpty == true {
+                self.input.text = line
+                self.saveDraft(line)
+                self.updateSuggestions()
+            }
+            presentError(error, from: self, title: "Command failed")
+        }
+    }
+
+    private func chooseModel() {
+        guard controlling else { return }
+        let dir = cwd
+        guard presentedViewController == nil else { return }
+        let current = snap?.modelId ?? ""
+        let picker = PickerViewController(
+            title: "Model", noun: "models", items: [], emptyText: "The host lists no models"
+        ) { [weak self] item in
+            guard let self else { return }
+            self.model.run({ try $0.setModel(id: item.id) }) { error in
+                if let error { presentError(error, from: self, title: "Model change failed") }
+            }
+        }
+        picker.setMessage("Loading models…")
+        presentSheet(picker, from: self)
+        model.call({ try $0.modelChoices(cwd: dir) }) { [weak picker] result in
+            switch result {
+            case .failure(let error):
+                picker?.setMessage("Models unavailable: \(error.localizedDescription)")
+            case .success(let choices):
+                picker?.setItems(choices.map {
+                    PickerItem(id: $0.id, title: $0.id, subtitle: $0.detail, selected: $0.id == current)
+                })
+            }
+        }
+    }
+
+    /// Every command this client can run, from the host's own list: a mode, a skill or a custom command included.
+    private func chooseCommand() {
+        guard controlling, presentedViewController == nil else { return }
+        var items: [PickerItem] = []
+        if let mode = snap?.mode, !mode.isEmpty {
+            items.append(PickerItem(id: "leave-mode", title: "Leave \(mode) mode", subtitle: "Turns the mode off", symbol: "xmark.circle"))
+        }
+        items += suggestions.filter(\.available).map {
+            PickerItem(id: $0.name, title: "/\($0.name)", subtitle: $0.desc)
+        }
+        let picker = PickerViewController(
+            title: "Commands", noun: "commands", items: items, emptyText: "This host lists no commands"
+        ) { [weak self] item in self?.runCommand(item.id) }
+        presentSheet(picker, from: self)
+    }
+
+    private func runCommand(_ name: String) {
+        guard controlling else { return }
+        if name == "leave-mode" { leaveMode(); return }
+        guard let command = suggestions.first(where: { $0.name == name }) else { return }
+        switch name {
+        case "model": chooseModel()
+        case "rename": promptRename()
+        case "retry": retry()
+        default:
+            if !command.args.isEmpty {
+                let picker = PickerViewController(
+                    title: "/\(name)", noun: "options",
+                    items: command.args.map { PickerItem(id: $0, title: $0.capitalized, selected: $0 == snap?.thinking && name == "thinking") },
+                    searchable: false
+                ) { [weak self] item in self?.runSlash("/\(name) \(item.id)") }
+                presentSheet(picker, from: self, medium: true)
+            } else if command.needsArg {
+                input.text = "/\(name) " + (input.text ?? "")
+                saveDraft(input.text)
+                updateSuggestions()
+                input.selectedRange = NSRange(location: (input.text as NSString).length, length: 0)
+                input.becomeFirstResponder()
+            } else {
+                runSlash("/\(name)")
+            }
+        }
+    }
+
+    private func leaveMode() {
+        guard controlling else { return }
+        model.call({ try $0.exitMode() }) { [weak self] result in
+            if let self, case .failure(let error) = result { presentError(error, from: self, title: "Leave mode failed") }
+        }
+    }
+
+    private func openEditor() {
+        guard controlling || input.isEditable, presentedViewController == nil else { return }
+        let editor = ComposerEditorViewController(text: input.text ?? "") { [weak self] text in
+            guard let self else { return }
+            self.input.text = text
+            self.saveDraft(text)
+            self.updateSuggestions()
+        }
+        presentSheet(editor, from: self)
+    }
+
+    @objc private func showQueue() {
+        guard let queue = snap?.queue, !queue.isEmpty, presentedViewController == nil else { return }
+        let picker = PickerViewController(
+            title: "Queued (\(queue.count))", noun: "messages",
+            items: queue.enumerated().map { PickerItem(id: "\($0.offset)", title: $0.element, subtitle: $0.offset == 0 ? "Next" : "") },
+            searchable: false, selectable: false
+        ) { _ in }
+        let clear = UIBarButtonItem(title: "Clear All", primaryAction: UIAction { [weak self, weak picker] _ in
+            picker?.dismiss(animated: true) { self?.clearQueue() }
+        })
+        clear.tintColor = .systemRed
+        clear.accessibilityIdentifier = "clearQueueSheet"
+        picker.navigationItem.rightBarButtonItem = clear
+        presentSheet(picker, from: self, medium: true)
+    }
+
+    private func showApprovalDetails() {
+        guard let a = snap?.approval, presentedViewController == nil else { return }
+        let sheet = TextSheetViewController(title: "Approval requested", text: a.text, actions: [
+            .init(title: "Allow once", identifier: "allowDetail", enabled: a.secret == nil) { [weak self] in
+                if self?.snap?.approval?.id == a.id { self?.answer(allow: true) }
+            },
+            .init(title: "Deny", identifier: "denyDetail", destructive: true) { [weak self] in
+                if self?.snap?.approval?.id == a.id { self?.answer(allow: false) }
+            },
+        ])
+        presentSheet(sheet, from: self)
+    }
+
+    private func expandQuestion() {
+        guard !dock.isHidden, questionSheet == nil, presentedViewController == nil else { return }
+        dismissKeyboard()
+        let sheet = QuestionSheetViewController(dock: dock) { [weak self] dock in
+            guard let self else { return }
+            self.questionSheet = nil
+            self.pending.addArrangedSubview(dock)
+            self.updatePending()
+        }
+        questionSheet = sheet
+        presentSheet(sheet, from: self)
+    }
+
+    private func previewAttachment(_ i: Int) {
+        guard attachments.indices.contains(i), presentedViewController == nil else { return }
+        let content = ArtifactContent(
+            kind: .image, name: "Attachment \(i + 1)", mimeType: "image/jpeg", text: nil, image: attachments[i].data)
+        let viewer = ArtifactViewController(content: content) { [weak self] in
+            guard let self, self.attachments.indices.contains(i) else { return }
+            self.attachments.remove(at: i)
+            self.refreshStrip()
+        }
+        present(UINavigationController(rootViewController: viewer), animated: true)
+    }
+
+    private func setThinking(_ level: String) {
+        model.run({ try $0.setThinking(level: level) }) { [weak self] error in
+            if let self, let error { presentError(error, from: self, title: "Thinking change failed") }
+        }
+    }
+
+    private func cycleThinking() {
+        guard controlling else { return }
+        guard snap?.reasoning == true else {
+            statusLabel.text = "This model has no thinking levels"
+            return
+        }
+        let levels = model.client.thinkingLevels()
+        guard let at = levels.firstIndex(of: snap?.thinking ?? "") else { return }
+        setThinking(levels[(at + 1) % levels.count])
+    }
+
+    private func retry() {
+        guard controlling, snap?.canRetry == true else { return }
+        model.run({ try $0.retry() }) { [weak self] error in
+            if let self, let error { presentError(error, from: self, title: "Retry failed") }
+        }
+    }
+
+    // MARK: question artifacts
+
+    /// `completion` runs once the viewer or the link confirmation is on screen, or with the error that was shown.
+    private func inspectArtifact(_ q: Int, _ o: Int, completion: ((Error?) -> Void)? = nil) {
+        guard !inspecting, !detached, let r = snap?.request, r.id == dock.requestID else { return }
+        inspecting = true
+        model.call({
+            try $0.openArtifact(request: r.id, question: UInt32(q), option: UInt32(o))
+        }) { [weak self] result in
+            guard let self else { return }
+            self.inspecting = false
+            switch result {
+            case .failure(let error):
+                presentError(error, from: self, title: "Artifact unavailable")
+                completion?(error)
+            case .success(let content): self.showArtifact(content) { completion?(nil) }
+            }
+        }
+    }
+
+    // A page opens only after the user confirms the address; images and documents come from the agent's host.
+    private func showArtifact(_ content: ArtifactContent, shown: @escaping () -> Void) {
+        guard content.kind == .web else {
+            let viewer = UINavigationController(rootViewController: ArtifactViewController(content: content))
+            present(viewer, animated: true, completion: shown)
+            return
+        }
+        guard let text = content.text, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased()) else {
+            presentError(NSError(domain: "mu", code: 4, userInfo: [NSLocalizedDescriptionKey: "This is not a web address."]),
+                         from: self, title: "Link unavailable")
+            shown()
+            return
+        }
+        let alert = UIAlertController(
+            title: "Open this link?", message: "\(text)\n\nIt opens outside mu, in the system's browser.", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Open", style: .default) { _ in UIApplication.shared.open(url) })
+        present(alert, animated: true, completion: shown)
+    }
+
+    // MARK: attachments
+
+    private static let maxAttachments = 4
+
+    private func refreshStrip() {
+        strip.set(attachments, onRemove: { [weak self] i in
+            guard let self, self.attachments.indices.contains(i) else { return }
+            self.attachments.remove(at: i)
+            self.refreshStrip()
+        }, onOpen: { [weak self] i in self?.previewAttachment(i) })
+    }
+
+    func add(images: [UIImage]) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let made = images.compactMap { Attachment.make($0) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if made.count < images.count {
+                    presentError(
+                        NSError(domain: "mu", code: 2, userInfo: [NSLocalizedDescriptionKey: "An image could not be read."]),
+                        from: self, title: "Attachment failed")
+                }
+                guard self.attachments.count + made.count <= Self.maxAttachments else {
+                    presentError(NSError(domain: "mu", code: 3, userInfo: [NSLocalizedDescriptionKey: "Attach up to four images at a time."]), from: self, title: "Too many images")
+                    return
+                }
+                self.attachments += made
+                self.refreshStrip()
+            }
+        }
+    }
+
+    private func openCamera() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .denied, .restricted:
+            let alert = UIAlertController(
+                title: "Camera unavailable", message: "Allow camera access for mu in Settings.", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Settings", style: .default) { _ in
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            })
+            present(alert, animated: true)
+        default:
+            let picker = UIImagePickerController()
+            picker.sourceType = .camera
+            picker.delegate = self
+            present(picker, animated: true)
+        }
+    }
+
+    private func openPhotos() {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = max(1, Self.maxAttachments - attachments.count)
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    private func openFiles() {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        let providers = results.map(\.itemProvider).filter { $0.canLoadObject(ofClass: UIImage.self) }
+        guard !providers.isEmpty else { return }
+        let group = DispatchGroup()
+        var loaded = [UIImage?](repeating: nil, count: providers.count)
+        var failed = false
+        for (i, p) in providers.enumerated() {
+            group.enter()
+            p.loadObject(ofClass: UIImage.self) { object, error in
+                DispatchQueue.main.async {
+                    if let image = object as? UIImage { loaded[i] = image } else { failed = true; _ = error }
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            if failed {
+                presentError(
+                    NSError(domain: "mu", code: 2, userInfo: [NSLocalizedDescriptionKey: "A photo could not be loaded."]),
+                    from: self, title: "Attachment failed")
+            }
+            self.add(images: loaded.compactMap { $0 })
+        }
+    }
+
+    func imagePickerController(
+        _ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+    ) {
+        picker.dismiss(animated: true)
+        if let image = info[.originalImage] as? UIImage { add(images: [image]) }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let images = urls.compactMap { url in (try? Data(contentsOf: url)).flatMap(UIImage.init(data:)) }
+        if images.count < urls.count {
+            presentError(
+                NSError(domain: "mu", code: 2, userInfo: [NSLocalizedDescriptionKey: "A file is not a readable image."]),
+                from: self, title: "Attachment failed")
+        }
+        add(images: images)
+    }
+
+    // MARK: requests and approvals
+
+    func answer(allow: Bool) {
+        guard !detached, !busy, let a = snap?.approval else { return }
+        if allow, a.secret != nil {
+            guard let typed = secretField.text, !typed.isEmpty else {
+                statusLabel.text = "Enter the secret first"
+                return
+            }
+            let secret = Data(typed.utf8)
+            clearSecret()
+            approvalBox.isHidden = true
+            model.run({ try $0.approveWithSecret(id: a.id, secret: secret) }) { [weak self] error in
+                if let self, let error {
+                    if !self.detached, self.snap?.approval?.id == a.id { self.approvalBox.isHidden = false }
+                    presentError(error, from: self, title: "Approval failed")
+                }
+            }
+            return
+        }
+        approvalBox.isHidden = true
+        model.run({ try $0.approve(id: a.id, allow: allow) }) { [weak self] error in
+            if let self, let error {
+                if !self.detached, self.snap?.approval?.id == a.id { self.approvalBox.isHidden = false }
+                presentError(error, from: self, title: "Approval failed")
+            }
+        }
+    }
+
+    private func respond(_ answers: [ReplyChoice]) {
+        guard !detached, !busy, let r = snap?.request, r.id == dock.requestID else { return }
+        dock.endEditing(true)
+        dock.isHidden = true
+        if questionSheet != nil { presentedViewController?.dismiss(animated: true) }
+        model.run({ try $0.respond(id: r.id, answers: answers) }) { [weak self] error in
+            if let self, let error {
+                if !self.detached, self.snap?.request?.id == r.id { self.dock.isHidden = false }
+                presentError(error, from: self, title: "Answer failed")
+            }
+        }
+    }
+
+    // MARK: hardware keyboard
+
+    override var keyCommands: [UIKeyCommand]? {
+        func command(_ input: String, _ mods: UIKeyModifierFlags, _ title: String, _ action: Selector) -> UIKeyCommand {
+            let c = UIKeyCommand(title: title, action: action, input: input, modifierFlags: mods)
+            c.wantsPriorityOverSystemBehavior = true
+            return c
+        }
+        var list = [
+            command(UIKeyCommand.inputEscape, [], "Interrupt", #selector(keyInterrupt)),
+            command("\r", .command, "Steer, Allow or Submit", #selector(keyPrimary)),
+            command(".", .command, "Deny", #selector(keyDeny)),
+            command("r", [.command, .shift], "Review", #selector(keyReview)),
+            command("k", [.command, .shift], "Clear Queue", #selector(keyClearQueue)),
+            command("r", [.command, .alternate], "Rename", #selector(keyRename)),
+            command("l", .command, "Focus Message", #selector(keyFocus)),
+            command("f", .command, "Find in Conversation", #selector(keyFind)),
+            command("s", [.command, .shift], "Select Messages", #selector(keySelect)),
+            command("g", .command, "Next Match", #selector(keyNextMatch)),
+            command("g", [.command, .shift], "Previous Match", #selector(keyPrevMatch)),
+            command("m", [.command, .shift], "Choose Model", #selector(keyModel)),
+            command("p", .command, "Commands", #selector(keyPalette)),
+            command("e", [.command, .alternate], "Full-Screen Editor", #selector(keyEditor)),
+            command("q", [.command, .alternate], "Queued Messages", #selector(keyQueue)),
+            command("\r", [.command, .shift], "Expand Question", #selector(keyExpand)),
+            command("t", [.command, .shift], "Cycle Thinking", #selector(keyThinking)),
+            command("o", .control, "Cycle Transcript Detail", #selector(keyDepth)),
+            command("t", [.command, .alternate], "Show Thinking", #selector(keyShowThinking)),
+            command("y", [.command, .shift], "Retry", #selector(keyRetry)),
+            command("e", [.command, .shift], "Load Earlier History", #selector(keyEarlier)),
+            command(UIKeyCommand.inputUpArrow, [.command, .alternate], "Previous Prompt", #selector(keyPrevPrompt)),
+            command(UIKeyCommand.inputDownArrow, [.command, .alternate], "Next Prompt", #selector(keyNextPrompt)),
+            command(UIKeyCommand.inputUpArrow, [.command, .control], "Top of Transcript", #selector(keyTop)),
+            command(UIKeyCommand.inputDownArrow, [.command, .control], "Latest", #selector(keyBottom)),
+        ]
+        for n in 1...9 {
+            list.append(command("\(n)", .command, "Choose Option \(n)", #selector(keyOption(_:))))
+            list.append(command("\(n)", .alternate, "Inspect Option \(n)", #selector(keyInspect(_:))))
+        }
+        return list
+    }
+
+    @objc private func keyInterrupt() {
+        if selecting {
+            endSelecting()
+        } else if !findBar.isHidden {
+            closeFind()
+        } else if suggestionList.isHidden == false {
+            suggestionsDismissedFor = input.text
+            updateSuggestions()
+        } else {
+            interrupt()
+        }
+    }
+
+    @objc private func keyModel() { chooseModel() }
+    @objc private func keyPalette() { chooseCommand() }
+    @objc private func keyEditor() { openEditor() }
+    @objc private func keyQueue() { showQueue() }
+    @objc private func keyExpand() { if requestVisible { expandQuestion() } }
+    @objc private func keyThinking() { cycleThinking() }
+    @objc private func keyDepth() { cycleDepth() }
+    @objc private func keyShowThinking() { toggleShowThinking() }
+    @objc private func keyRetry() { retry() }
+    @objc private func keyEarlier() { loadEarlier() }
+    @objc private func keyPrevPrompt() { jumpPrompt(-1) }
+    @objc private func keyNextPrompt() { jumpPrompt(1) }
+    @objc private func keyTop() { scrollTop() }
+    @objc private func keyBottom() { scrollBottom() }
+
+    @objc private func keyInspect(_ command: UIKeyCommand) {
+        guard requestVisible, let n = command.input.flatMap({ Int($0) }) else { return }
+        dock.inspectOption(n - 1)
+    }
+    @objc private func keyReview() { review() }
+    @objc private func keyClearQueue() { clearQueue() }
+    @objc private func keyRename() { promptRename() }
+    @objc private func keyFocus() { input.becomeFirstResponder() }
+    @objc private func keyFind() { openFind() }
+    @objc private func keySelect() { selecting ? endSelecting() : beginSelecting() }
+    @objc private func keyNextMatch() { stepMatch(1) }
+    @objc private func keyPrevMatch() { stepMatch(-1) }
+    @objc private func touched() { onFocus?() }
+
+    @objc private func keyPrimary() {
+        if requestVisible { dock.submit() }
+        else if !pending.isHidden && !approvalBox.isHidden { answer(allow: true) }
+        else { submit(steer: running) }
+    }
+
+    @objc private func keyDeny() {
+        if !pending.isHidden && !approvalBox.isHidden { answer(allow: false) }
+    }
+
+    @objc private func keyOption(_ command: UIKeyCommand) {
+        guard requestVisible, let n = command.input.flatMap({ Int($0) }) else { return }
+        dock.selectOption(n - 1)
+    }
+
+    // MARK: table
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { items.count }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let item = items[indexPath.row]
+        let key = item.key
+        let mark = highlight(forItem: item)
+        let cell: UITableViewCell
+        switch item.kind {
+        case .group(let heading):
+            let group = tableView.dequeueReusableCell(withIdentifier: GroupCell.reuse, for: indexPath) as! GroupCell
+            group.configure(heading, open: item.open ?? false, indent: item.indent)
+            group.onToggle = { [weak self] in self?.toggleFold(key) }
+            group.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
+            cell = group
+        case .row where item.rows.first?.tool != nil:
+            let run = item.rows[0].tool!
+            let tool = tableView.dequeueReusableCell(withIdentifier: ToolCell.reuse, for: indexPath) as! ToolCell
+            let current = mark?.current != nil
+            tool.configure(run, expanded: run.detail && (current || item.open == true), all: current || fullTools.contains(run.id),
+                           find: mark, indent: item.indent)
+            tool.onToggle = { [weak self] in self?.toggleFold(key) }
+            tool.onShowAll = { [weak self] in
+                self?.fullTools.insert(run.id)
+                self?.reloadItem(key)
+            }
+            tool.onQuote = { [weak self] text in self?.quote(text) }
+            tool.onCopy = { [weak self] text in self?.copy(text, note: "Copied") }
+            tool.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
+            cell = tool
+        default:
+            let plain = tableView.dequeueReusableCell(withIdentifier: TranscriptCell.reuse, for: indexPath) as! TranscriptCell
+            var row = item.rows.first ?? Row(role: "notice", text: "", tool: nil)
+            var disclosure: Disclosure?
+            switch item.kind {
+            case .turn(let heading):
+                if let open = item.open {
+                    disclosure = Disclosure(
+                        title: heading.facts.isEmpty ? "Response" : heading.facts, open: open,
+                        identifier: "turnToggle", severity: heading.severity)
+                }
+            case .liveJob(let title):
+                if let open = item.open {
+                    disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle")
+                } else if row.text != title {
+                    row = Row(role: "job", text: "\(title)\n\(row.text)", tool: nil)
+                }
+            case .thought:
+                row = Row(role: "thinking", text: item.rows.map(\.text).joined(separator: "\n\n"), tool: nil)
+                if let open = item.open {
+                    disclosure = Disclosure(title: "Thinking", open: open, identifier: "thoughtToggle")
+                }
+            default:
+                break
+            }
+            plain.configure(row, find: mark, disclosure: disclosure, indent: item.indent)
+            plain.onToggle = { [weak self] in self?.toggleFold(key) }
+            plain.onQuote = { [weak self] text in self?.quote(text) }
+            plain.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
+            cell = plain
+        }
+        cell.accessibilityIdentifier = "row-\(indexPath.row)"
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+        if selecting, selected.contains(items[indexPath.row].key), !cell.isSelected {
+            tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
+        }
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        guard selecting else { return }
+        selected.insert(items[indexPath.row].key)
+        selectionBar.update(count: selected.count)
+    }
+
+    func tableView(_ tableView: UITableView, didDeselectRowAt indexPath: IndexPath) {
+        guard selecting else { return }
+        selected.remove(items[indexPath.row].key)
+        selectionBar.update(count: selected.count)
+    }
+
+    func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle { .none }
+
+    // MARK: folds
+
+    private func reloadItem(_ key: String) {
+        guard let i = outline.index[key] else { return }
+        UIView.performWithoutAnimation { table.reloadRows(at: [IndexPath(row: i, section: 0)], with: .none) }
+    }
+
+    // MARK: find
+
+    private func openFind() {
+        guard !selecting else { return }
+        findBar.show(true)
+        updatePending()
+        find(findBar.field.text ?? "")
+    }
+
+    private func closeFind() {
+        findBar.show(false)
+        updatePending()
+        findBar.field.text = ""
+        find("")
+    }
+
+    private func segments(_ row: Row) -> [String] {
+        guard row.role == "assistant", row.tool == nil else { return row.segments }
+        if renderedText.count > 2000 { renderedText.removeAll() }
+        if let hit = renderedText[row.text] { return [hit] }
+        let text = Markdown.render(row.text).string
+        renderedText[row.text] = text
+        return [text]
+    }
+
+    private func find(_ query: String) {
+        findQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        matchIndex = nil
+        recomputeMatches()
+        if !matches.isEmpty {
+            // The first match at or after the top of the screen, so searching does not jump far.
+            let top = table.indexPathsForVisibleRows?.map(\.row).min() ?? 0
+            let start = matches.firstIndex { (outline.owner[$0.row] ?? 0) >= top } ?? 0
+            reveal(start)
+        } else {
+            revealPath([])
+            repaintVisible()
+        }
+    }
+
+    private func recomputeMatches() {
+        matches = []
+        guard !findQuery.isEmpty else {
+            findBar.update(current: nil, total: 0, query: "")
+            return
+        }
+        for (i, row) in rows.enumerated() {
+            var n = 0
+            for text in segments(row) { n += FindMark.ranges(of: findQuery, in: text).count }
+            matches.append(contentsOf: (0..<n).map { (i, $0) })
+        }
+        findBar.update(current: matchIndex, total: matches.count, query: findQuery)
+    }
+
+    /// Rows changed under an open search: the same match stays current when it still exists.
+    private func refreshMatches() {
+        guard !findQuery.isEmpty else { return }
+        let was = matchIndex.flatMap { matches.indices.contains($0) ? matches[$0] : nil }
+        recomputeMatches()
+        matchIndex = was.flatMap { w in matches.firstIndex { $0.row == w.row && $0.occurrence == w.occurrence } }
+        findBar.update(current: matchIndex, total: matches.count, query: findQuery)
+    }
+
+    private func stepMatch(_ step: Int) {
+        guard !matches.isEmpty else { return }
+        let next = matchIndex.map { ($0 + step + matches.count) % matches.count } ?? (step < 0 ? matches.count - 1 : 0)
+        reveal(next)
+    }
+
+    /// Search reveals ancestors without changing the reader's own disclosures.
+    private func revealPath(_ path: [String]) {
+        guard matchPath != path else { return }
+        matchPath = path
+        refold()
+    }
+
+    private func reveal(_ index: Int) {
+        matchIndex = index
+        let match = matches[index]
+        revealPath(outline.chains[match.row] ?? [])
+        // Keep measured heights above the hit: reloading the table resets them to estimates and
+        // moves the matched line back offscreen when UIKit resolves the preceding rows.
+        repaintVisible()
+        guard let at = outline.owner[match.row] else { return }
+        let path = IndexPath(row: at, section: 0)
+        table.scrollToRow(at: path, at: .middle, animated: false)
+        table.layoutIfNeeded()
+        let query = findQuery
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.matchIndex == index, self.findQuery == query, !self.table.isDragging else { return }
+            self.centerMatch(at: path)
+        }
+    }
+
+    private func centerMatch(at path: IndexPath) {
+        guard let cell = table.cellForRow(at: path),
+              let rect = (cell as? TranscriptCell)?.currentMatchRect ?? (cell as? ToolCell)?.currentMatchRect,
+              !rect.isEmpty else { return }
+        let y = cell.convert(rect, to: table).midY - table.bounds.height / 2
+        let bottom = table.contentSize.height + table.adjustedContentInset.bottom - table.bounds.height
+        table.contentOffset.y = max(-table.adjustedContentInset.top, min(y, bottom))
+    }
+
+    private func repaintVisible() {
+        findBar.update(current: matchIndex, total: matches.count, query: findQuery)
+        guard let visible = table.indexPathsForVisibleRows else { return }
+        UIView.performWithoutAnimation { table.reloadRows(at: visible, with: .none) }
+    }
+
+    private func highlight(forItem item: OutlineItem) -> FindHighlight? {
+        guard !findQuery.isEmpty else { return nil }
+        // An item that merges rows counts a match after the matches of the rows before it.
+        let current = matchIndex.flatMap { index -> Int? in
+            guard matches.indices.contains(index), item.own.contains(matches[index].row) else { return nil }
+            let before = matches.filter { $0.row < matches[index].row && item.own.contains($0.row) }.count
+            return before + matches[index].occurrence
+        }
+        return FindHighlight(query: findQuery, current: current)
+    }
+
+    // MARK: select, copy and quote across blocks
+
+    private func beginSelecting(preselect: String? = nil) {
+        guard !selecting, !rows.isEmpty else { return }
+        selecting = true
+        selected = preselect.map { [$0] } ?? []
+        dismissKeyboard()
+        if !findBar.isHidden { closeFind() }
+        composerBar.isHidden = true
+        updatePending()
+        suggestionList.isHidden = true
+        selectionBar.isHidden = false
+        selectionBar.update(count: selected.count)
+        table.allowsMultipleSelectionDuringEditing = true
+        table.setEditing(true, animated: false)
+        if let preselect, let at = outline.index[preselect] {
+            table.selectRow(at: IndexPath(row: at, section: 0), animated: false, scrollPosition: .none)
+        }
+    }
+
+    private func endSelecting() {
+        guard selecting else { return }
+        selecting = false
+        selected = []
+        table.setEditing(false, animated: false)
+        refold()
+        selectionBar.isHidden = true
+        composerBar.isHidden = false
+        updatePending()
+    }
+
+    private func selectAllRows() {
+        guard selecting else { return }
+        selected = Set(items.map(\.key))
+        for i in items.indices { table.selectRow(at: IndexPath(row: i, section: 0), animated: false, scrollPosition: .none) }
+        selectionBar.update(count: selected.count)
+    }
+
+    private func selectedTexts(limitTool: Bool) -> [String] {
+        items.filter { selected.contains($0.key) }.map { item in
+            if case .group(let heading) = item.kind { return heading.summary }
+            if case .liveJob(let title) = item.kind { return title }
+            let text = item.rows.map(\.plainText).joined(separator: "\n\n")
+            guard limitTool, item.rows.first?.tool != nil else { return text }
+            let lines = text.components(separatedBy: "\n")
+            return lines.count > 40 ? (lines.prefix(40) + ["… \(lines.count - 40) more lines"]).joined(separator: "\n") : text
+        }
+    }
+
+    private func copySelected() {
+        let texts = selectedTexts(limitTool: false)
+        guard !texts.isEmpty else { return }
+        copy(texts.joined(separator: "\n\n"), note: texts.count == 1 ? "Copied 1 message" : "Copied \(texts.count) messages")
+        endSelecting()
+    }
+
+    private func quoteSelected() {
+        let texts = selectedTexts(limitTool: true)
+        guard !texts.isEmpty else { return }
+        endSelecting()
+        quote(blocks: texts)
+    }
+
+    private func copy(_ text: String, note: String) {
+        UIPasteboard.general.string = text
+        showNote(note)
+    }
+
+    private func showNote(_ note: String) {
+        toast.text = "  \(note)  "
+        toast.isHidden = false
+        UIAccessibility.post(notification: .announcement, argument: note)
+        toastWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.toast.isHidden = true }
+        toastWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    // MARK: smoke (DEBUG)
+
+    #if DEBUG
+    private func stepSmoke(_ s: Snapshot) {
+        let hasText: (String) -> Bool = { t in s.rows.contains { $0.text.contains(t) } }
+        switch smokeStage {
+        case 0 where s.ready && s.control:
+            smokeStage = -1
+            input.text = "hello from smoke test"
+            backgrounded()
+            guard suspended else { SmokeConfig.fail("background suspend"); return }
+            foregrounded()
+        case -1 where s.ready && s.control:
+            guard input.text == "hello from smoke test" else { SmokeConfig.fail("lost draft"); return }
+            smokeStage = 1
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).image { context in
+                UIColor.systemBlue.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+            }
+            guard let item = Attachment.make(image) else { SmokeConfig.fail("JPEG conversion"); return }
+            attachments = [item]
+            submit()
+        case 1 where hasText("Hello from SSH") && s.approval?.id == 42:
+            smokeStage = 2
+            answer(allow: true)
+        case 2 where hasText("Approved via SSH") && s.approval == nil && s.request?.id == 43:
+            smokeStage = 3
+            dock.selectOption(0)
+            dock.submit()
+        case 3 where hasText("Updated README.md") && s.request == nil:
+            view.layoutIfNeeded()
+            if ProcessInfo.processInfo.arguments.contains("-MuReview") { smokeStage = 100; review(); return }
+            smokeStage = 4
+            if s.earlier == nil { SmokeConfig.fail("the older history was not offered"); return }
+            if s.model != "Sonnet" || s.thinking != "medium" { SmokeConfig.fail("agent status not shown"); return }
+            loadEarlier()
+        case 4 where hasText("Earlier smoke answer") && s.earlier != nil:
+            smokeStage = 5
+            if loadingEarlier { afterEarlier = { [self] in loadEarlier() } } else { loadEarlier() }
+        case 5 where hasText("Oldest smoke answer") && s.earlier == nil:
+            smokeStage = 6
+            let order = s.rows.prefix(4).map(\.text)
+            guard order == ["Oldest smoke question", "Oldest smoke answer", "Earlier smoke question", "Earlier smoke answer"]
+            else { SmokeConfig.fail("older pages out of order: \(order)"); return }
+            guard earlierBar.isHidden else { SmokeConfig.fail("Earlier still offered"); return }
+            let nav = [
+                Self.promptTarget(rows: s.rows, top: 0, step: 1), Self.promptTarget(rows: s.rows, top: 0, step: -1),
+                Self.promptTarget(rows: s.rows, top: 3, step: -1),
+            ]
+            guard nav[0] == 2, nav[1] == nil, nav[2] == 2 else { SmokeConfig.fail("prompt navigation \(nav)"); return }
+            // The host's own list must have arrived, so the menu is what the agent offers and not the fallback.
+            if suggestionsFetched { smokeSlash() } else { afterSuggestions = { [self] in smokeSlash() } }
+        case 6 where s.thinking == "low":
+            smokeStage = 7
+            guard input.text?.isEmpty == true else { SmokeConfig.fail("slash command left in the composer"); return }
+            model.call({ try $0.runSlash(line: "/theme", cwd: "") }) { [weak self] result in
+                guard case .failure(let error) = result, "\(error)".contains("Not available") else {
+                    SmokeConfig.fail("/theme should be refused: \(result)")
+                    return
+                }
+                self?.input.text = "/model local/tiny"
+                self?.submit()
+            }
+        case 7 where s.model == "Tiny" && s.canRetry:
+            smokeStage = 8
+            guard s.rows.contains(where: { $0.role == "error" }), !retryButton.isHidden, retryButton.isEnabled else {
+                SmokeConfig.fail("retry not offered after the failed turn")
+                return
+            }
+            retry()
+        case 8 where hasText("Retried OK") && !s.canRetry && s.request?.id == 44:
+            smokeStage = 9
+            guard let remote = view.findButton("artifact-0-3"), !remote.isEnabled else {
+                SmokeConfig.fail("the agent-side file should be unavailable here")
+                return
+            }
+            if ProcessInfo.processInfo.arguments.contains("-MuDock") {
+                view.layoutIfNeeded()
+                SmokeConfig.ok("question lists its artifacts")
+                return
+            }
+            // Each artifact is opened by its own deliberate request and proven once it is on screen.
+            inspectArtifact(0, 0) { [self] error in
+                guard error == nil, shownArtifact()?.content.image != nil else {
+                    SmokeConfig.fail("image artifact not shown: \(error.map { "\($0)" } ?? "no viewer")")
+                    return
+                }
+                if ProcessInfo.processInfo.arguments.contains("-MuArtifact") {
+                    SmokeConfig.ok("artifact viewer shows the image")
+                    return
+                }
+                dismiss(animated: false) { [self] in
+                    inspectArtifact(0, 1) { [self] error in
+                        guard error == nil, shownArtifact()?.content.text?.contains("Smoke notes") == true else {
+                            SmokeConfig.fail("document artifact not shown: \(error.map { "\($0)" } ?? "no viewer")")
+                            return
+                        }
+                        dismiss(animated: false) { [self] in
+                            inspectArtifact(0, 2) { [self] error in
+                                let link = (presentedViewController as? UIAlertController)?.message ?? ""
+                                guard error == nil, link.contains("https://example.com/mu-smoke") else {
+                                    SmokeConfig.fail("link not confirmed first: \(error.map { "\($0)" } ?? link)")
+                                    return
+                                }
+                                dismiss(animated: false) { [self] in
+                                    dock.selectOption(0)
+                                    dock.submit()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        case 9 where hasText("Artifacts reviewed") && s.request == nil:
+            smokeStage = 10
+            SmokeConfig.ok("rows=\(s.rows.count) status=\(s.status)")
+        default:
+            break
+        }
+    }
+
+    private func smokeSlash() {
+        input.text = "/th"
+        updateSuggestions()
+        let shown = shownSuggestions.map { "\($0.name):\($0.available)" }
+        guard shown == ["thinking:true", "theme:false"], !suggestionList.isHidden else {
+            SmokeConfig.fail("suggestions \(shown)")
+            return
+        }
+        if ProcessInfo.processInfo.arguments.contains("-MuSlash") {
+            view.layoutIfNeeded()
+            scrollTop()
+            SmokeConfig.ok("slash suggestions \(shown)")
+            return
+        }
+        input.text = "/thinking low"
+        updateSuggestions()
+        submit()
+    }
+
+    var smokeRows: [Row] { rows }
+    var smokeSnapshot: Snapshot? { snap }
+    var smokeSecretIsMasked: Bool { secretField.isSecureTextEntry && !secretField.isHidden }
+    var smokeSecretText: String { secretField.text ?? "" }
+
+    func smokeEnterSecret(_ text: String) { secretField.text = text }
+    func smokeAllow() { answer(allow: true) }
+    func smokeBackground() { backgrounded() }
+    func smokeForeground() { foregrounded() }
+    var smokeInput: String { input.text ?? "" }
+    var smokeControlling: Bool { controlling }
+    var smokeStatusText: String { statusLabel.text ?? "" }
+
+    func smokeCompose(_ text: String) {
+        input.text = text
+        textViewDidChange(input)
+    }
+
+    func smokeSubmit() { submit() }
+
+    private func shownArtifact() -> ArtifactViewController? {
+        (presentedViewController as? UINavigationController)?.topViewController as? ArtifactViewController
+    }
+
+    #endif
+}

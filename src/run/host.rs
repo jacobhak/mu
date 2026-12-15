@@ -20,16 +20,22 @@ use std::rc::Rc;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::unbounded_channel;
 
-pub fn run() -> Result<i32> {
+/// `sources`: also run the configured `[sessions] sources` for the session-list calls. Off by default: a desktop
+/// that reaches this host already runs its own sources, and rows of this host's would nest.
+pub fn run(sources: bool) -> Result<i32> {
     let cwd = std::env::current_dir()?;
-    let Setup { ctx, host: plugins, providers, notice_rx, .. } = setup::setup(&cwd);
+    let Setup { cfgs, ctx, host: plugins, providers, notice_rx, .. } = setup::setup(&cwd);
     let rt = mu_base::runtime::current_thread_runtime()?;
     let local = tokio::task::LocalSet::new();
     let code = local.block_on(&rt, async move {
         plugin::process::exit_on_signals();
         let (_done, _printer) = setup::spawn_notice_printer(notice_rx);
         plugins.set_interactive();
-        let host = Rc::new(LocalHost::new(providers, ctx, plugins.clone(), cwd));
+        let mut host = LocalHost::new(providers, ctx, plugins.clone(), cwd);
+        if sources {
+            host = host.with_session_sources(cfgs.mu.sessions.effective_sources());
+        }
+        let host = Rc::new(host);
         let code = serve(host, tokio::io::stdin(), tokio::io::stdout()).await;
         plugins.shutdown_all().await;
         code

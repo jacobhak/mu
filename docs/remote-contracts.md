@@ -125,6 +125,8 @@ Connection objects in `client` and `clients` may include the attach hello's `cli
 
 ## D. Session sources (contract 2)
 
+A client can use an SSH host as a gateway by running `mu host --stdio --sources` there. Call `live_sessions` before `new_agent`, `remote_action` or `remote_maintain` **on the same stream**: the process remembers the commands advertised by that listing. Without `--sources`, the standalone host does not run session sources. A client must not treat a source row as a local agent on the gateway.
+
 `[sessions] sources = [["prog", "arg", …], …]` in `config.toml`. Unset, mu uses `[["mu-remote", "rows"]]` when a `mu-remote` sits beside its own binary or on the `PATH`; a list of any length, `[]` included, replaces that. mu runs each command **as an argument vector, with no shell**, all at once, each with a 20 s limit, off the UI thread, whenever the Sessions tab refreshes. `MU_SOURCES_CONTRACT=2` is in its environment. A command that fails or is slow adds no rows. Each prints one JSON object per line (a line that is not one is skipped):
 
 | Field | Type | |

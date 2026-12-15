@@ -8,6 +8,7 @@
 pub mod kind;
 pub mod layout;
 pub mod parts;
+pub mod present;
 
 use mu_base::chart::Chart;
 use mu_base::events::{JobKind, SubagentState, SubagentStatus};

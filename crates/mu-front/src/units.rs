@@ -24,6 +24,26 @@ pub fn format_number(n: u64) -> String {
     }
 }
 
+/// A size in binary units: `512 B`, `12 KB`, `3.4 MB`.
+pub fn format_size(n: u64) -> String {
+    const KB: u64 = 1024;
+    match n {
+        0..KB => format!("{n} B"),
+        KB..=0xF_FFFF => format!("{} KB", (n + KB / 2) / KB),
+        _ => format!("{:.1} MB", n as f64 / (KB * KB) as f64),
+    }
+}
+
+/// A time span: `38s`, `4m 12s`, `1h 2m`.
+pub fn format_span(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// A byte count as a person reads it: `16 B`, `1.2 KB`, `3.4 MB`.
 pub fn format_bytes(n: u64) -> String {
     let trim1 = |v: f64, unit: &str| {

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+case ${1:-iphone} in
+    iphone) device='iPhone 17'; out=build/uitest ;;
+    ipad) device='iPad Pro 11-inch (M5)'; out=build/uitest-ipad ;;
+    *) echo "usage: $0 [iphone|ipad] [test-class[/test-method] ...]" >&2; exit 2 ;;
+esac
+if [[ $# -gt 0 ]]; then shift; fi
+if [[ $out = build/uitest-ipad && $# = 0 ]]; then
+    set -- TabletWorkspaceUITests ReviewFeedbackUITests SupervisionUITests \
+        ComposerDecisionsUITests/testModelSheetSearchesTheWholeCatalogueAndSwitches \
+        ComposerDecisionsUITests/testPlanReviewOpensInFullAndApproves
+fi
+filters=(-parallel-testing-enabled NO)
+for test in "$@"; do filters+=("-only-testing:MuSpikeUITests/$test"); done
+
+rm -rf "$out"
+mkdir -p "$out/screenshots"
+scripts/build.sh iphonesimulator
+
+udid=$(xcrun simctl create "mu-ios-uitest-$$" "$device")
+trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid"' EXIT
+xcrun simctl boot "$udid"
+xcrun simctl bootstatus "$udid" -b >/dev/null
+
+rc=0
+xcodebuild test -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
+    -destination "platform=iOS Simulator,id=$udid" -derivedDataPath build/uitest-derived \
+    -resultBundlePath "$out/MuSpikeUITests.xcresult" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES "${filters[@]}" \
+    2>&1 | tee "$out/xcodebuild.log" | while IFS= read -r line; do
+        case $line in
+            *'Test Case '*|*'error:'*|*'** TEST'*) printf '%s\n' "$line" ;;
+        esac
+    done || rc=$?
+
+xcrun xcresulttool export attachments --path "$out/MuSpikeUITests.xcresult" --output-path "$out/attachments" >/dev/null || true
+if [[ -f $out/attachments/manifest.json ]]; then
+    jq -r '.. | objects | select((.exportedFileName // "") | endswith(".png")) | "\(.exportedFileName)\t\(.suggestedHumanReadableName)"' \
+        "$out/attachments/manifest.json" |
+        while IFS=$'\t' read -r file name; do
+            cp "$out/attachments/$file" "$out/screenshots/${name%_0_*}.png"
+        done
+fi
+{
+    echo "exit $rc"
+    grep -E "error:|Test Case .*(passed|failed)|\*\* TEST" "$out/xcodebuild.log" || true
+} >"$out/result.txt"
+exit "$rc"

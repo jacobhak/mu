@@ -1,0 +1,88 @@
+#if DEBUG && targetEnvironment(simulator)
+import UIKit
+
+/// Enter through the same button as a tester, with no SSH parameters or smoke host.
+enum SampleSmoke {
+    static func run(from root: ConnectViewController, stage: String) {
+        guard let nav = root.navigationController, let explore = root.view.findButton("sampleWorkspace"),
+              AppModel.shared.client == nil else {
+            SmokeConfig.fail("sample entry unavailable or device key loaded on launch")
+            return
+        }
+        explore.sendActions(for: .touchUpInside)
+        var selected: String?
+        var submitted = false
+        var sent = false
+        var reviewing = false
+        var expanded = false
+        let prompt = "What tests should I run?"
+        let deadline = Date().addingTimeInterval(30)
+        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
+            func finish(_ message: String) {
+                timer.invalidate()
+                SmokeConfig.ok("sample: \(message)")
+            }
+            guard Date() < deadline else {
+                timer.invalidate()
+                SmokeConfig.fail("sample \(stage) stalled at \(selected ?? "entry"); submitted=\(submitted) sent=\(sent)")
+                return
+            }
+            guard nav.transitionCoordinator == nil else { return }
+            if selected == nil, let list = nav.topViewController as? AgentsViewController {
+                guard AppModel.shared.isDemo, list.smokeListed.count >= 2,
+                      list.smokeFooter?.contains("Simulated") == true else { return }
+                if stage == "list" { finish("offline agents and guidance"); return }
+                guard list.smokeListed.contains("notes-sync") else { return }
+                selected = "notes-sync"
+                list.smokeSelect(id: "notes-sync")
+                return
+            }
+            guard let workspace = nav.viewControllers.compactMap({ $0 as? WorkspaceViewController }).last, let selected,
+                  let pane = workspace.smokePane(selected), let snap = pane.smokeSnapshot,
+                  snap.ready, !snap.rows.isEmpty else { return }
+            if reviewing {
+                guard pane.navigationController?.transitionCoordinator == nil,
+                      let table = nav.view.smokeFind("inspectionReview") as? UITableView else { return }
+                if !expanded {
+                    guard let file = table.findButton("reviewFile.Sources/Sync/ConflictResolver.swift") else { return }
+                    expanded = true
+                    file.sendActions(for: .touchUpInside)
+                } else if table.visibleCells.contains(where: { $0.accessibilityLabel?.contains("LastWriterWins") == true }) {
+                    finish("choice visible in expanded Swift diff")
+                }
+                return
+            }
+            if !submitted {
+                guard let choice = pane.view.findButton("option-0-0"), let submit = pane.view.findButton("submitRequest") else { return }
+                if stage == "ask" { finish("decision in \(selected)"); return }
+                choice.sendActions(for: .touchUpInside)
+                guard submit.isEnabled else { timer.invalidate(); SmokeConfig.fail("choice did not enable Submit"); return }
+                submitted = true
+                submit.sendActions(for: .touchUpInside)
+                return
+            }
+            guard snap.request == nil, snap.control else { return }
+            if !sent {
+                guard !snap.running else { return }
+                if stage == "diff" {
+                    reviewing = true
+                    guard let button = pane.view.findButton("review"), button.window != nil, button.bounds.width >= 44 else {
+                        timer.invalidate()
+                        SmokeConfig.fail("Review is not visible")
+                        return
+                    }
+                    button.sendActions(for: .touchUpInside)
+                    return
+                }
+                pane.smokeCompose(prompt)
+                pane.view.findButton("send")?.sendActions(for: .touchUpInside)
+                sent = true
+                return
+            }
+            guard snap.approval != nil, let index = snap.rows.lastIndex(where: { $0.role == "user" && $0.text.contains(prompt) }),
+                  snap.rows.dropFirst(index + 1).contains(where: { $0.role == "assistant" }) else { return }
+            finish("choice submitted and follow-up answered")
+        }
+    }
+}
+#endif

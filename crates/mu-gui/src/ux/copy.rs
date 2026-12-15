@@ -147,22 +147,12 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
 
 /// A size: `512 B`, `12 KB`, `3.4 MB`.
 pub fn bytes(n: u64) -> String {
-    const KB: u64 = 1024;
-    match n {
-        0..KB => format!("{n} B"),
-        KB..=0xF_FFFF => format!("{} KB", (n + KB / 2) / KB),
-        _ => format!("{:.1} MB", n as f64 / (KB * KB) as f64),
-    }
+    mu_front::units::format_size(n)
 }
 
 /// A time span: `38s`, `4m 12s`, `1h 2m`.
 pub fn duration(d: Duration) -> String {
-    let s = d.as_secs();
-    match s {
-        0..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m {}s", s / 60, s % 60),
-        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
-    }
+    mu_front::units::format_span(d)
 }
 
 /// A short relative age: `just now`, `8m ago`, `2d ago`.
