@@ -171,7 +171,7 @@ In **Browse Transcript**, up and down move between visible rows. Left collapses 
 
 ## window (the desktop app's tabs, tiles, bars and palettes)
 
-The terminal never reads these. The frequent actions sit on the platform's modifier (`cmd` on macOS, `ctrl+shift` on Linux; both are listed, and a keyboard only sends its own). The rest follow the leader key `ctrl+x`, as in Emacs. A default written `macos:` or `linux:` is bound on that platform only.
+The terminal never reads these. Frequent actions use `cmd` or `ctrl+shift`. The rest follow the leader key `ctrl+x`, as in Emacs. On Linux, `cmd` is Super. The desktop app uses `macos:` defaults on both platforms unless you set `[gui] keyboard = "native"` on Linux to use the `linux:` defaults instead.
 
 | Action | Default | |
 |---|---|---|

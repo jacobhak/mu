@@ -34,10 +34,10 @@ fn platform_of(default: &str) -> (Option<&'static str>, &str) {
     (None, default)
 }
 
-/// The default chords bound on this platform, in their order.
-fn this_platform(b: &Bind) -> impl Iterator<Item = &'static str> {
-    b.keys.iter().filter_map(|k| match platform_of(k) {
-        (Some(os), rest) => (os == std::env::consts::OS).then_some(rest),
+/// The default chords bound on the platform `os` (`"macos"` or `"linux"`), in their order.
+fn on_platform(b: &Bind, os: &'static str) -> impl Iterator<Item = &'static str> {
+    b.keys.iter().filter_map(move |k| match platform_of(k) {
+        (Some(p), rest) => (p == os).then_some(rest),
         (None, k) => Some(k),
     })
 }
@@ -104,13 +104,23 @@ pub struct Keymap {
 
 impl Keymap {
     pub fn defaults() -> Self {
-        Self { map: all().map(|b| ((b.ctx, b.name), default_seqs(b))).collect() }
+        Self::defaults_for(std::env::consts::OS)
+    }
+
+    /// The defaults of the platform `os` (`"macos"` or `"linux"`): the desktop app on Linux can follow the macOS ones.
+    pub fn defaults_for(os: &'static str) -> Self {
+        Self { map: all().map(|b| ((b.ctx, b.name), default_seqs(b, os))).collect() }
     }
 
     /// The configured bindings, and warnings (an unknown action, a chord that does not parse, two
     /// actions on one chord). A bad entry is skipped and keeps its default.
     pub fn build(cfg: &MuKeys) -> (Self, Vec<String>) {
-        build(cfg)
+        build(cfg, std::env::consts::OS)
+    }
+
+    /// `build` over the defaults of the platform `os`.
+    pub fn build_for(cfg: &MuKeys, os: &'static str) -> (Self, Vec<String>) {
+        build(cfg, os)
     }
 
     /// The single chords now bound, for hints and for a UI that reads one key at a time. A sequence
@@ -121,7 +131,7 @@ impl Keymap {
 
     /// Every sequence now bound, single chords included, for a UI that reads sequences.
     pub fn seqs(&self, b: &Bind) -> Vec<Seq> {
-        self.map.get(&(b.ctx, b.name)).cloned().unwrap_or_else(|| default_seqs(b))
+        self.map.get(&(b.ctx, b.name)).cloned().unwrap_or_else(|| default_seqs(b, std::env::consts::OS))
     }
 
     /// The first binding as shown to the user (`Ctrl+T`, `Ctrl+X O`), or `unbound`.
@@ -145,18 +155,18 @@ impl Keymap {
                 mu_base::config::KeySpec::Many(chords.iter().map(|s| (*s).to_string()).collect()),
             );
         }
-        let (km, warnings) = build(&cfg);
+        let (km, warnings) = build(&cfg, std::env::consts::OS);
         assert!(warnings.is_empty(), "{warnings:?}");
         km
     }
 }
 
-fn default_seqs(b: &Bind) -> Vec<Seq> {
-    this_platform(b).filter_map(|s| Seq::parse(s).ok()).collect()
+fn default_seqs(b: &Bind, os: &'static str) -> Vec<Seq> {
+    on_platform(b, os).filter_map(|s| Seq::parse(s).ok()).collect()
 }
 
-fn build(cfg: &MuKeys) -> (Keymap, Vec<String>) {
-    let mut km = Keymap::defaults();
+fn build(cfg: &MuKeys, os: &'static str) -> (Keymap, Vec<String>) {
+    let mut km = Keymap::defaults_for(os);
     let mut warnings = Vec::new();
     let mut overridden: Vec<&'static Bind> = Vec::new();
     for (ctx, table) in &cfg.0 {
@@ -287,7 +297,7 @@ mod tests {
         t.insert("nope".into(), mu_base::config::KeySpec::One("ctrl+x".into()));
         t.insert("reply".into(), mu_base::config::KeySpec::One("ctrl+bogus".into()));
         t.insert("jobs".into(), mu_base::config::KeySpec::One("ctrl+a".into()));
-        let (km, w) = build(&cfg);
+        let (km, w) = Keymap::build(&cfg);
         assert!(w.iter().any(|w| w.contains("no such action")), "{w:?}");
         assert!(w.iter().any(|w| w.contains("ctrl+bogus") || w.contains("bogus")), "{w:?}");
         assert!(w.iter().any(|w| w.contains("Ctrl+A")), "ctrl+a is the editor's home: {w:?}");
@@ -315,12 +325,12 @@ mod tests {
         let mut cfg = MuKeys::default();
         let t = cfg.0.entry("window".into()).or_default();
         t.insert("zoom".into(), mu_base::config::KeySpec::One("ctrl+x".into()));
-        let (_, w) = build(&cfg);
+        let (_, w) = Keymap::build(&cfg);
         assert!(w.iter().any(|w| w.contains("Ctrl+X") && w.contains("start of") && w.contains("window.")), "{w:?}");
         let mut cfg = MuKeys::default();
         let t = cfg.0.entry("window".into()).or_default();
         t.insert("zoom".into(), mu_base::config::KeySpec::One("ctrl+x o".into()));
-        let (_, w) = build(&cfg);
+        let (_, w) = Keymap::build(&cfg);
         assert!(w.iter().any(|w| w.contains("Ctrl+X o") && w.contains("window.focus_next")), "{w:?}");
     }
 
@@ -348,6 +358,22 @@ mod tests {
         assert_eq!(km.hit(&WINDOW_TAB_1, &alt_1), !mac, "Option+digit types a character on macOS");
         assert_eq!(platform_of("linux:alt+1"), (Some("linux"), "alt+1"));
         assert_eq!(platform_of("ctrl+x t 1"), (None, "ctrl+x t 1"));
+    }
+
+    #[test]
+    fn the_defaults_of_a_named_platform_are_that_platforms() {
+        let ctrl_1 = Key::new(KeyCode::Char('1'), Mods::CTRL);
+        let alt_1 = Key::new(KeyCode::Char('1'), Mods::ALT);
+        let mac = Keymap::defaults_for("macos");
+        let linux = Keymap::defaults_for("linux");
+        assert!(mac.hit(&WINDOW_TAB_1, &ctrl_1) && !mac.hit(&WINDOW_TAB_1, &alt_1));
+        assert!(linux.hit(&WINDOW_TAB_1, &alt_1) && !linux.hit(&WINDOW_TAB_1, &ctrl_1));
+        let sup_enter = Key::new(KeyCode::Enter, Mods::SUPER);
+        assert!(mac.hit(&PR_WRITE_REVIEW_TEXT, &sup_enter) && !linux.hit(&PR_WRITE_REVIEW_TEXT, &sup_enter));
+        let (built, warnings) = Keymap::build_for(&MuKeys::default(), "macos");
+        assert!(warnings.is_empty() && built.hit(&WINDOW_TAB_1, &ctrl_1));
+        let labels: Vec<String> = mac.seqs(&WINDOW_NEW_TAB).iter().map(Seq::label).collect();
+        assert!(labels.contains(&"Ctrl+Shift+T".to_string()), "the Ctrl+Shift alternative stays: {labels:?}");
     }
 
     #[test]

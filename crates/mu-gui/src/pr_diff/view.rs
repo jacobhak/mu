@@ -175,7 +175,7 @@ impl PrDiff {
             let hints = [(Action::PrDiffWrite, "Save"), (Action::PrDiffCancelWrite, "Cancel")];
             return div().flex().gap(pt(metrics::PAD)).child(small(t).child("Tab  Next control")).children(
                 hints.into_iter().filter_map(|(action, label)| {
-                    let key = crate::keys::primary_label(&self.km, action.bind(), crate::palette::MAC);
+                    let key = crate::keys::primary_label(&self.km, action.bind(), crate::keys::mac());
                     (!key.is_empty()).then(|| small(t).child(format!("{key}  {label}")))
                 }),
             );
@@ -191,7 +191,7 @@ impl PrDiff {
             (Action::PrDiffClose, "Close"),
         ];
         div().flex().flex_wrap().gap(pt(metrics::PAD)).children(hints.into_iter().filter_map(|(action, label)| {
-            let key = crate::keys::primary_label(&self.km, action.bind(), crate::palette::MAC);
+            let key = crate::keys::primary_label(&self.km, action.bind(), crate::keys::mac());
             (!key.is_empty()).then(|| small(t).child(format!("{key}  {label}")))
         }))
     }

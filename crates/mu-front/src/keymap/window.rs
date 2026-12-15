@@ -1,6 +1,5 @@
 //! Binds for the desktop app's window: tabs, tiles, bars, views, layouts and the palettes. Two
-//! tiers: the frequent actions on the platform's modifier (Cmd
-//! on macOS, Ctrl+Shift on Linux, both listed, since a keyboard only sends its own), and the rest
+//! tiers: the frequent actions on Cmd or Ctrl+Shift, and the rest
 //! after the leader key `ctrl+x`. The terminal never sees these chords.
 
 binds! {
@@ -18,7 +17,7 @@ binds! {
     WINDOW_NEXT_TAB = "window", "next_tab", ["cmd+shift+]", "ctrl+pagedown", "ctrl+x t o"];
     WINDOW_PREV_TAB = "window", "prev_tab", ["cmd+shift+[", "ctrl+pageup", "ctrl+x t O"];
     WINDOW_RENAME_TAB = "window", "rename_tab", ["ctrl+x t r"];
-    /// Tab N: Ctrl+N on macOS, Alt+N on Linux (as terminals and browsers there). The platform's modifier goes to the
+    /// Tab N: Ctrl+N in Mac mode, Alt+N in native Linux mode. The primary modifier goes to the
     /// agent list (`agent_N`).
     WINDOW_TAB_1 = "window", "tab_1", ["macos:ctrl+1", "linux:alt+1", "ctrl+x t 1"];
     WINDOW_TAB_2 = "window", "tab_2", ["macos:ctrl+2", "linux:alt+2"];

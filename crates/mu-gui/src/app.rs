@@ -29,7 +29,6 @@ use gpui_component::Root;
 use mu_base::config::{Configs, DisplayFold};
 use mu_common::paths::Home;
 use mu_front::block::Fold;
-use mu_front::keymap::Keymap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -156,6 +155,7 @@ pub fn start(cx: &mut App, launch: Launch) -> Option<(WindowHandle<Root>, gpui::
     windows::started(cx);
     let Launch { windows: pre, front, problem } = launch;
     let launched = &pre[front].cfg;
+    keys::set_keyboard(launched.mu.gui.keyboard);
     let mut warnings = keys::install(cx, &launched.mu.keys);
     warnings.extend(problem);
     menus::set_menus(cx, menus::Marks::default());
@@ -200,7 +200,7 @@ pub fn open_main_window(
     let Preload { cfg, layouts, home, workspace, problem } = pre;
     warnings.splice(0..0, cfg.warnings.clone());
     warnings.extend(problem);
-    let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
+    let km = Rc::new(keys::build(&cfg.mu.keys).0);
     let t = Theme::build(palette_index(cfg.gui_theme_source()));
     let fold = match cfg.mu.display.fold {
         Some(DisplayFold::Expanded) => Fold::Expanded,

@@ -77,7 +77,7 @@ impl Shell {
         let keys_changed = cfg.mu.keys != self.last_keys;
         if keys_changed {
             // The warnings (an unknown action, a clash) are Settings' own to show: its Keys pane lists them.
-            let km = Rc::new(Keymap::build(&cfg.mu.keys).0);
+            let km = Rc::new(crate::keys::build(&cfg.mu.keys).0);
             self.km = km.clone();
             self.setup.keys_are(km.clone());
             for s in self.sessions.values() {

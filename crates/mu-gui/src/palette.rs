@@ -22,9 +22,6 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-/// Whether this platform's own chords (Cmd) are the ones a key label shows; elsewhere Ctrl+Shift.
-pub const MAC: bool = cfg!(target_os = "macos");
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Agent,

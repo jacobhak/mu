@@ -29,7 +29,7 @@ use gpui::{AnyElement, App, Window};
 /// The keymap scenes that build a `ViewCtx` by hand draw their shortcut hints from: the defaults, hints on.
 pub fn hints() -> Option<&'static mu_front::keymap::Keymap> {
     thread_local! {
-        static KEYMAP: &'static mu_front::keymap::Keymap = Box::leak(Box::new(mu_front::keymap::Keymap::defaults()));
+        static KEYMAP: &'static mu_front::keymap::Keymap = Box::leak(Box::new(crate::keys::defaults()));
     }
     Some(KEYMAP.with(|k| *k))
 }

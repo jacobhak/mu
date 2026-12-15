@@ -1,6 +1,7 @@
 //! Software updates are shared by the windows of a profile, just like its session sources.
 use crate::hub::{Hub, HubEvent};
-use crate::theme::{Theme, metrics};
+use crate::keys::Run;
+use crate::theme::{Theme, metrics, ty};
 use crate::ux::{
     self,
     buttons::{self, ButtonFocus, ButtonItem, ButtonKey, OnPress},
@@ -54,6 +55,18 @@ impl Software {
         actions
     }
 }
+fn release_label(tag: &str) -> &str {
+    if let Some((date, sha)) = tag.strip_prefix("mu-").and_then(|s| s.split_once('-'))
+        && date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+        && sha.len() == 40
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return &tag[..tag.len() - sha.len() + mu_base::git::short_sha(sha).len()];
+    }
+    tag
+}
+
 fn rows(status: &Value, can_update: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     for (name, runtime) in [("mu", None), ("Claude Code", Some("claude")), ("Antigravity", Some("antigravity"))] {
@@ -67,6 +80,12 @@ fn rows(status: &Value, can_update: bool) -> Vec<Row> {
         let version =
             if runtime.is_some() { &info["version"] } else { &status["version"] }.as_str().unwrap_or("Unknown");
         let latest = info[if runtime.is_some() { "latest" } else { "tag" }].as_str();
+        let (version, latest) = if runtime.is_none() {
+            let version = version.split_once(" oh-my-pi crates ").map_or(version, |(mu, _)| mu);
+            (release_label(version), latest.map(release_label))
+        } else {
+            (version, latest)
+        };
         let state = info["status"].as_str();
         let detail = match (state, latest) {
             (Some("available"), Some(v)) => format!("{version} → {v}{}", if can_update { "" } else { " · Read only" }),
@@ -300,8 +319,17 @@ impl Render for Panel {
         let weak = cx.weak_entity();
         let press: OnPress<Action> = Rc::new(move |a, w, cx| ux::gone::update(&weak, cx, |s, cx| s.activate(a, w, cx)));
         panel(&self.theme, &self.hub.read(cx).software, self.buttons, Some(&press))
+            .key_context("window updates")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            // The app-wide close handler only knows about main windows.
+            .on_action(cx.listener(|_, run: &Run, window, cx| {
+                if run.ctx == "window" && matches!(run.name, "close_tile" | "close_window") {
+                    window.remove_window();
+                } else {
+                    cx.propagate();
+                }
+            }))
     }
 }
 fn panel(t: &Theme, s: &Software, focus: ButtonFocus, press: Option<&OnPress<Action>>) -> Div {
@@ -326,8 +354,11 @@ fn panel(t: &Theme, s: &Software, focus: ButtonFocus, press: Option<&OnPress<Act
             .collect();
         buttons::row(t, selected.is_some(), selected.map_or_else(ButtonFocus::default, ButtonFocus::at), items, press)
     };
-    let header =
-        if s.busy { meta(t).child("Working…") } else { controls(if s.count() > 0 { vec![0, 1] } else { vec![0] }) };
+    let header = if s.busy {
+        div().child(views::icon(views::Icon::Loader, ty::BODY, t.secondary))
+    } else {
+        controls(if s.count() > 0 { vec![0, 1] } else { vec![0] })
+    };
     let mut body = div().id("software-list").overflow_y_scroll().flex_1().min_h_0();
     let mut i = 2;
     for (host, m) in &s.machines {
@@ -335,13 +366,22 @@ fn panel(t: &Theme, s: &Software, focus: ButtonFocus, press: Option<&OnPress<Act
             .rows
             .iter()
             .map(|r| {
-                let mut value =
-                    div().flex().gap(pt(metrics::PAD)).items_center().child(meta(t).child(r.detail.clone()));
+                let label = div().flex_none().child(r.name);
+                let detail = meta(t).flex_1().min_w_0().text_right().child(r.detail.clone());
+                let mut row = ui(t)
+                    .flex()
+                    .items_center()
+                    .gap(pt(metrics::PAD))
+                    .min_h(pt(metrics::CONTROL_H))
+                    .px(pt(metrics::PAD))
+                    .py(pt(metrics::GRID))
+                    .child(label)
+                    .child(detail);
                 if r.available && !s.busy {
-                    value = value.child(controls(vec![i]));
+                    row = row.child(controls(vec![i]).flex_none());
                     i += 1;
                 }
-                form_row(t, r.name, value).into_any_element()
+                row.into_any_element()
             })
             .collect();
         body = body
@@ -376,6 +416,7 @@ pub fn open(hub: Entity<Hub>, theme: Theme, zoom: u16, cx: &mut App) -> Result<(
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
                 cx.observe(&hub, |_: &mut Panel, _, cx| cx.notify()).detach();
+                cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
                 Panel { hub, theme, zoom, focus, buttons: ButtonFocus::at(0) }
             })
         },
@@ -383,10 +424,23 @@ pub fn open(hub: Entity<Hub>, theme: Theme, zoom: u16, cx: &mut App) -> Result<(
     .map(|_| ())
     .map_err(|e| e.to_string())
 }
+#[test]
+fn available_mu_shows_the_installed_build_and_short_release_without_dependency_versions() {
+    let status = serde_json::json!({
+        "version":"0.1.0 (b3b60b0b80c0) oh-my-pi crates 19.4.5",
+        "update":{"status":"available","tag":"mu-20261215-92f9e2cce42cac5abcecd9f85e6b5403e2f68b30"}
+    });
+    assert_eq!(rows(&status, true)[0].detail, "0.1.0 (b3b60b0b80c0) → mu-20261215-92f9e2c");
+}
+
 #[cfg(feature = "shots")]
-pub fn scene(t: &Theme) -> Div {
-    let v = serde_json::json!({"version":"mu-20261026-799ca34","update":{"status":"available","tag":"mu-20261202-97fd02d"},"runtimes":{"claude":{"version":"2.1.5","status":"up_to_date"},"antigravity":{"status":"available","version":"1.5.28","latest":"1.5.29"}}});
-    let mut s = Software::default();
+pub fn scene(t: &Theme, busy: bool) -> Div {
+    let v = serde_json::json!({
+        "version":"0.1.0 (b3b60b0b80c0) oh-my-pi crates 19.4.5",
+        "update":{"status":"available","tag":"mu-20261215-92f9e2cce42cac5abcecd9f85e6b5403e2f68b30"},
+        "runtimes":{"claude":{"version":"2.1.5","status":"up_to_date"},"antigravity":{"status":"available","version":"1.5.28","latest":"1.5.29"}}
+    });
+    let mut s = Software { busy, ..Default::default() };
     for host in [None, Some("dev".to_string())] {
         s.machines.insert(host, Machine { checked: Instant::now(), rows: rows(&v, true), update: None });
     }

@@ -1147,7 +1147,7 @@ fn chip_el(t: &Theme, id: ElementId, c: &Chip, written: &str, selected: bool, on
         crate::ux::press::KeyRoute::Nav("Full palette: Open reference by number"),
         move |ev, window, cx| {
             if let Some(run) = &on_pr
-                && let Some(target) = chip_target(kind, &link, &ev.modifiers(), cx.platform_info().is_mac())
+                && let Some(target) = chip_target(kind, &link, &ev.modifiers(), crate::keys::mac())
             {
                 run(target, window, cx);
             } else {

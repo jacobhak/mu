@@ -94,7 +94,7 @@ pub fn role(name: &str) -> String {
 /// A chord in Emacs-style names (`C-x 3`, `M-x`, `S-Up`, `Enter`) for this platform: macOS glyphs on macOS, words
 /// (`Ctrl+`, `Alt+`, `Enter`) elsewhere.
 pub fn keys(keys: &str) -> String {
-    keys_for(cfg!(target_os = "macos"), keys)
+    keys_for(crate::keys::mac(), keys)
 }
 
 /// `keys` for macOS (`mac`) or for the other platforms. Modifiers read in Control, Option, Shift, Command order on

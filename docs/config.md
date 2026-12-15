@@ -89,6 +89,7 @@ attention = true      # a running turn asks you something or needs an approval o
 # close_agent = "ask"         # closing the last tile of a listed idle agent: "ask" (default), "keep" it running, or "stop" it; busy agents keep running
 # ask_layout = "tile"         # where an ask option's artifact (an image, a document or a page) is shown: "tile" (it fills the session's tile, with the question under it) or "beside" (a pane beside the session's tile that follows the highlighted option)
 # min_tile_width = 500        # with open_session = "fit": the narrowest a tile may get, in points (at least 200 in Settings)
+# keyboard = "mac"            # Linux desktop shortcuts: "mac" (Super is Command) or "native" (Linux); restart to change
 # zoom = 100                  # the size of the profile's desktop-app windows in percent, 50 to 300; Cmd+= / Cmd+- (Ctrl+Shift+= / Ctrl+Shift+- on Linux) step it by 10 and save it here
 
 [mcp]
