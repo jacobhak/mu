@@ -1206,7 +1206,6 @@ mod tests {
     use mu_antigravity::{ConfigOptionValue, PermissionOption};
     use mu_base::config::Configs;
     use mu_testutil::block_on_local as run;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn quota_is_followed_per_model_group() {
@@ -1240,8 +1239,7 @@ mod tests {
             {"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.4,"reset_time":"2999-01-01T00:00:00Z"}]},
             {"buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2999-01-01T00:00:00Z"}]}]}}}"#;
         let script = format!("#!/bin/sh\n[ \"$1 $2\" = \"usage --json\" ] || exit 2\ncat <<'EOF'\n{report}\nEOF\n");
-        std::fs::write(&agy, script).unwrap();
-        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&agy, script);
         let (prefix, read) = quota_source(Some(agy.to_string_lossy().into_owned()), dir.clone(), true);
         assert_eq!(prefix, "antigravity/");
         let third = run(read("antigravity/3p".into())).unwrap();
@@ -1391,10 +1389,7 @@ done
 "#,
                 log = log_file.display()
             );
-            std::fs::write(&fake_bin, script).expect("write fake");
-            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+            mu_testutil::write_executable(&fake_bin, script);
 
             let mut cfg = Configs::default();
             cfg.mu.antigravity.enabled = true;
@@ -1453,10 +1448,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-            std::fs::write(&fake_bin, script).expect("write fake");
-            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+            mu_testutil::write_executable(&fake_bin, script);
 
             let mut cfg = Configs::default();
             cfg.mu.antigravity.enabled = true;
@@ -1548,10 +1540,7 @@ done
         .replace("@CALL@", call)
         .replace("@LOG@", &dir.join("park.log").display().to_string());
         let bin = dir.join("fake-agy");
-        std::fs::write(&bin, script).expect("write fake");
-        let mut perms = std::fs::metadata(&bin).expect("meta").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&bin, perms).expect("chmod");
+        mu_testutil::write_executable(&bin, script);
         bin
     }
 
@@ -1919,10 +1908,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-            std::fs::write(&fake_bin, script).expect("write fake");
-            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+            mu_testutil::write_executable(&fake_bin, script);
 
             let mut cfg = Configs::default();
             cfg.mu.antigravity.enabled = true;
@@ -1984,10 +1970,7 @@ done
 "#,
                 log = log_file.display()
             );
-            std::fs::write(&fake_bin, script).expect("write fake");
-            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+            mu_testutil::write_executable(&fake_bin, script);
 
             let mut cfg = Configs::default();
             cfg.mu.antigravity.enabled = true;
@@ -2071,10 +2054,7 @@ done
 "#,
                 log = log_file.display()
             );
-            std::fs::write(&fake_bin, script).expect("write fake");
-            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+            mu_testutil::write_executable(&fake_bin, script);
 
             let mut cfg = Configs::default();
             cfg.mu.antigravity.enabled = true;

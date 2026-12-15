@@ -5,7 +5,6 @@
 mod common;
 
 use common::{TempDir, tmp};
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output, Stdio};
 
 struct Far {
@@ -29,8 +28,7 @@ esac
             dir = dir.display(),
         );
         let adapter = dir.join("adapter");
-        std::fs::write(&adapter, script).unwrap();
-        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&adapter, script);
         let config = format!("[remote.far]\nadapter = '{}'\ntrusted = {trusted}\n", adapter.display());
         std::fs::write(dir.join("config.toml"), config).unwrap();
         Far { dir }

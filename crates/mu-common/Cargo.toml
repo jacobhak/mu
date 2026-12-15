@@ -22,6 +22,7 @@ zeroize.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+mu-testutil.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [lints]

@@ -135,8 +135,7 @@ esac
             model = common::MODEL,
         );
         let adapter = dir.join("adapter");
-        std::fs::write(&adapter, script).unwrap();
-        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&adapter, script);
         let config = format!("[remote.far]\nadapter = '{}'\ntrusted = {trusted}\n", adapter.display());
         std::fs::write(client.join("mu-remote.toml"), config).unwrap();
         Some(Far { mu, client, remote, remote_state, cwd, dir })

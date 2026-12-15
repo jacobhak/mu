@@ -1466,8 +1466,7 @@ exec env MU_HOME='{remote}' MU_TEST_HOME='{remote}' HOME='{remote}' PATH='{remot
             bin = env!("CARGO_BIN_EXE_mu"),
         );
         let link = dir.join("link");
-        std::fs::write(&link, script).unwrap();
-        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&link, script);
         Far { client, remote, cwd, dir, link, state_key: Default::default() }
     }
 
@@ -1838,8 +1837,10 @@ fn a_session_source_lists_rows_that_open_by_their_attach_command_or_show_their_h
         row("hintonly", 1_700_000_100, json!({"hint": "open it with the-launcher-script"})),
     ];
     let source = far.dir.join("source.sh");
-    std::fs::write(&source, format!("#!/bin/sh\nPATH=/usr/bin:/bin\ncat <<'EOF'\n{}\nEOF\n", rows.join("\n"))).unwrap();
-    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mu_testutil::write_executable(
+        &source,
+        format!("#!/bin/sh\nPATH=/usr/bin:/bin\ncat <<'EOF'\n{}\nEOF\n", rows.join("\n")),
+    );
     std::fs::write(
         far.client.join("config.toml"),
         format!("[sessions]\nsources = [[{:?}]]\n", source.display().to_string()),

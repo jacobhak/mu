@@ -1,5 +1,5 @@
 //! The real CLI with private runtime commands and offline release manifests.
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{fs, process::Command};
 
 #[test]
 fn check_is_read_only_and_install_targets_only_the_requested_configured_runtime() {
@@ -7,8 +7,7 @@ fn check_is_read_only_and_install_targets_only_the_requested_configured_runtime(
     let home = dir.path();
     let script = |name: &str, body: &str| {
         let path = home.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
     };
     script(
         "curl",

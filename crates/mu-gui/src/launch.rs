@@ -389,13 +389,11 @@ impl Started {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A `mu` that is a shell script: `body` runs with the arguments of the call.
     fn fake_mu(dir: &Path, body: &str) -> Mu {
         let path = dir.join("mu");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
         Mu::with_bin(path, &Home::from_env())
     }
 

@@ -4,7 +4,6 @@ use mu_antigravity::{
     Client, ContentBlock, Inbound, PermissionDecision, Readiness, SessionUpdate, SpawnOpts, complete_once,
     probe_readiness,
 };
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -20,10 +19,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn write_fake_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, body).expect("write script");
-    let mut perms = std::fs::metadata(&path).expect("meta").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).expect("chmod");
+    mu_testutil::write_executable(&path, body);
     path
 }
 

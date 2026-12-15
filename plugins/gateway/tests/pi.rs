@@ -36,8 +36,7 @@ impl Scratch {
         let dir = std::env::temp_dir().join(format!("apg-pi-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("pi"), FAKE_PI).unwrap();
-        std::fs::set_permissions(dir.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(dir.join("pi"), FAKE_PI);
         std::fs::write(dir.join("proxy.mjs"), "").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

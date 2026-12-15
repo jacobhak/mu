@@ -1094,9 +1094,8 @@ fn until<T>(out: &mut UnboundedReceiver<SessionOut>, mut pick: impl FnMut(Sessio
 fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &mut TestAppContext) {
     use crate::child::Editors;
     let dir = mu_testutil::tmp();
-    write(dir.path(), "visual.sh", "#!/bin/sh\nsleep 30\n".into());
     let program = dir.path().join("visual.sh");
-    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    mu_testutil::write_executable(&program, "#!/bin/sh\nsleep 30\n");
     let (view, vcx) = setup(cx);
     // The program's own thread wakes the window's task: the scheduler must not call that a nondeterministic test.
     vcx.executor().allow_parking();

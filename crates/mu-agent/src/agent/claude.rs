@@ -1040,7 +1040,6 @@ mod tests {
     use crate::testing::{agent_with, drain, tmp_dir};
     use mu_base::config::Configs;
     use mu_testutil::block_on_local as run;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn claude_prompt_places_workstation_after_dynamic_boundary() {
@@ -1119,10 +1118,7 @@ done
 "#,
                 log = log_file.display()
             );
-            std::fs::write(&fake_bin, script).expect("write fake");
-            let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+            mu_testutil::write_executable(&fake_bin, script);
 
             let mut cfg = Configs::default();
             cfg.mu.claude.enabled = true;

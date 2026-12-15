@@ -20,6 +20,7 @@ fi
 # Plain cargo, no wrappers or env overrides: every build here, in CI and in offloaded jobs is the same build,
 # so artifacts made by one are reused by the others. Lint levels live in [workspace.lints] in Cargo.toml.
 scripts/check-front-deps.sh
+scripts/check-test-scripts.sh
 # Set MU_CI_SKIP_RUST=1 to run only the fast lint/script checks (used by PR CI when no non-GUI Rust files changed).
 if [ "${MU_CI_SKIP_RUST:-0}" != "1" ]; then
   # mu-gui (the desktop app) is checked by scripts/gui-checks.sh, in its own CI step: it needs system libraries the

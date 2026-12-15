@@ -1985,13 +1985,11 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_subagent_job_records_its_task_and_session_path() {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-jobs-session-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
         let script = "#!/bin/sh\ncat <<'EOF'\n{\"type\":\"session\",\"path\":\"/s/child.jsonl\"}\n{\"type\":\"result\",\"text\":\"ok\"}\nEOF\n";
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, script);
         let h = handle();
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -2020,12 +2018,10 @@ pub(crate) mod tests {
     }
 
     fn fake_child(script_body: &str) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-jobs-owned-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, format!("#!/bin/sh\n{script_body}")).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, format!("#!/bin/sh\n{script_body}"));
         (base, exe)
     }
 

@@ -5,12 +5,8 @@ use mu_claude::{
     complete_once, probe_readiness,
 };
 use serde_json::{Value, json};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-// A concurrent fork can inherit a script's writer until exec, making that script fail with ETXTBSY.
-static SCRIPTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mu-claude-test-{name}-{}", uuid::Uuid::new_v4()));
@@ -20,16 +16,12 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn write_fake_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, body).expect("write script");
-    let mut perms = std::fs::metadata(&path).expect("meta").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).expect("chmod");
+    mu_testutil::write_executable(&path, body);
     path
 }
 
 #[tokio::test]
 async fn probe_handles_missing_old_unauth_and_ready() {
-    let _scripts = SCRIPTS.lock().await;
     let dir = temp_dir("probe");
 
     // Missing binary.
@@ -84,7 +76,6 @@ done
 
 #[tokio::test]
 async fn client_handles_host_requests_streaming_cancel_and_eof() {
-    let _scripts = SCRIPTS.lock().await;
     let dir = temp_dir("client");
     let fake = write_fake_script(
         &dir,
@@ -195,7 +186,6 @@ done
 
 #[tokio::test]
 async fn complete_once_collects_text() {
-    let _scripts = SCRIPTS.lock().await;
     let dir = temp_dir("oneshot");
     let fake = write_fake_script(
         &dir,
@@ -226,7 +216,6 @@ done
 
 #[tokio::test]
 async fn oversize_line_is_skipped_without_failing_stream() {
-    let _scripts = SCRIPTS.lock().await;
     let dir = temp_dir("oversize");
     let fake = write_fake_script(
         &dir,

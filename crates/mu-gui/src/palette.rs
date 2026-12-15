@@ -1111,12 +1111,10 @@ mod tests {
     fn the_agent_loader_lists_what_mu_prints() {
         let dir = mu_testutil::tmp();
         let mu = dir.path().join("mu");
-        std::fs::write(
+        mu_testutil::write_executable(
             &mu,
             "#!/bin/sh\necho '{\"id\":\"a1\",\"cwd\":\"/w/mu\",\"started\":5,\"title\":\"Deploy\",\"waiting\":true,\"running\":false,\"locked\":false,\"clients\":[]}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&mu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        );
         let mu = crate::launch::Mu::with_bin(mu, &mu_common::paths::Home::from_env());
         let items = agents(&crate::launch::list_agents(&mu).unwrap());
         let p = Palette::new(Mode::Agent, items);

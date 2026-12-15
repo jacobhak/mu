@@ -845,8 +845,6 @@ mod tests {
 
     #[test]
     fn check_task_launch_warns_on_missing_binary_and_mu_remote_check_failures() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("mu-check-launch-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -859,8 +857,7 @@ mod tests {
 
         // A non-mu-remote launcher is not executed during startup validation.
         let other = dir.join("custom-launcher");
-        std::fs::write(&other, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&other, "#!/bin/sh\nexit 1\n");
         let custom = mu_tools::tools::subagent::WorkerLaunch {
             launcher: vec![other.to_string_lossy().into_owned(), "launch".into(), "x".into()],
             kinds: vec!["task".into()],
@@ -869,12 +866,10 @@ mod tests {
 
         // A fake `mu-remote` failing `--check` produces a clean warning.
         let fake = dir.join("mu-remote");
-        std::fs::write(
+        mu_testutil::write_executable(
             &fake,
             "#!/bin/sh\necho 'mu-remote: unknown remote `workers` (configured: devbox (ssh); ssh cannot run workers)' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let bad = mu_tools::tools::subagent::WorkerLaunch {
             launcher: vec![fake.to_string_lossy().into_owned(), "launch".into(), "workers".into()],
             kinds: vec!["scout".into()],

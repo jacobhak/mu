@@ -7,15 +7,11 @@ use mu_codex::protocol::{
 use mu_codex::{Client, Event, Readiness, SpawnOpts, probe_readiness, usage};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 fn write_fake_codex(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("codex");
-    fs::write(&path, format!("#!/usr/bin/env python3\n{body}")).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
+    mu_testutil::write_executable(&path, format!("#!/usr/bin/env python3\n{body}"));
     path
 }
 

@@ -232,13 +232,11 @@ impl Env {
     }
 
     fn with_remotes(config: &str, say: Say, fleet: bool) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let env = Self::new(config, say);
         let remote = remote_bin();
         let script = |name: &str, body: String| {
             let path = env.home.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a script");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+            mu_testutil::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
             path
         };
         let fails = script("broken-new", "echo 'broken: no route to host' >&2\nexit 1".into());
@@ -317,14 +315,12 @@ impl Env {
 
     /// From now on the app's `mu agent --detach` fails with `why` on stderr; everything else runs the real `mu`.
     pub fn agents_fail_to_start(&self, why: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let script = self.home.path().join("mu-that-cannot-start-agents");
         let text = format!(
             "#!/bin/sh\nif [ \"$1\" = agent ] && [ \"$2\" = --detach ]; then echo '{why}' >&2; exit 1; fi\nexec '{}' \"$@\"\n",
             self.mu.display()
         );
-        std::fs::write(&script, text).expect("the script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        mu_testutil::write_executable(&script, text);
         // SAFETY: see `new`.
         unsafe { std::env::set_var("MU_BIN", &script) };
     }

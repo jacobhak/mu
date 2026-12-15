@@ -931,14 +931,12 @@ pub struct BackgroundResult {
 #[cfg(test)]
 mod child_line_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     async fn run(script: &str) -> Outcome {
         let base = std::env::temp_dir().join(format!("mu-child-line-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, script);
         let out = tokio::task::LocalSet::new()
             .run_until(run_child(&exe, &base, &json!({}), &CancellationToken::new(), |_, _| {}))
             .await;
@@ -979,7 +977,6 @@ mod child_line_tests {
 #[cfg(test)]
 mod control_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// Reads the task line, then exactly one more, and echoes that as the result text. Never reads
     /// to the end of input: the parent keeps stdin open.
@@ -994,8 +991,7 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
         let base = std::env::temp_dir().join(format!("mu-child-control-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, script);
         let out = tokio::task::LocalSet::new()
             .run_until(run_child_controlled(
                 ChildCmd::Local(exe),
@@ -1494,7 +1490,6 @@ mod mirror_tests {
     use mu_session::session::tail::Tail;
     use mu_session::session::tree_cost::{TreeCost, session_cost};
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use tokio_util::sync::CancellationToken;
 
     /// A session file as a child would have written it: title slot, header, one reply costing `cost`.
@@ -1552,8 +1547,7 @@ mod mirror_tests {
         std::fs::write(&data, stream.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
         let exe = dir.join("fake-mu");
         let body = format!("#!/bin/sh\ncat '{}'\necho '{{\"type\":\"result\",\"text\":\"ok\"}}'\n", data.display());
-        std::fs::write(&exe, body).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, body);
         exe
     }
 
@@ -1725,8 +1719,7 @@ mod mirror_tests {
         let body = format!(
             "#!/bin/sh\nhead -c {over} /dev/zero | tr '\\0' a\necho\necho '{{\"type\":\"result\",\"text\":\"fine\"}}'\n"
         );
-        std::fs::write(&exe, body).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, body);
         let out = run(exe, &dir, |_| {}).await;
         assert!(out.ok && out.text == "fine", "{}", out.text);
     }

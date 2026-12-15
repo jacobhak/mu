@@ -398,15 +398,13 @@ mod tests {
     async fn successful_agy_is_persisted_despite_failed_gateway() {
         let home = mu_testutil::tmp();
         let agy = home.path().join("agy");
-        std::fs::write(
+        mu_testutil::write_executable(
             &agy,
             br#"#!/bin/sh
 [ "$1" = usage ] && [ "$2" = --json ] || exit 1
 printf '%s\n' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-13T16:21:37Z"}]},{"buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.5}]}]}}}'
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let cached = LimitsSnapshot { fetched_at: NOW, accounts: parse_gateway(GATEWAY, NOW).unwrap() };
         let result =
             refresh_limits(home.path(), async { Err("not running".into()) }, Some(&agy), None, Some(&cached), NOW + 1)
@@ -441,14 +439,7 @@ for line in sys.stdin:
     elif meth == "account/rateLimits/read":
         print(json.dumps({"id": rid, "result": {"accountId": "acct-1", "rateLimits": {"limitId": "codex", "planType": "pro", "primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 1800000000}, "secondary": {"usedPercent": 15, "windowDurationMins": 10080, "resetsAt": 1800500000}}}}), flush=True)
 "#;
-        std::fs::write(&codex, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&codex).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&codex, perms).unwrap();
-        }
+        mu_testutil::write_executable(&codex, script);
         let result =
             refresh_limits(home.path(), async { Err("not running".into()) }, None, Some(&codex), None, NOW + 1).await;
         let snapshot = result.snapshot.expect("codex limits snapshot");

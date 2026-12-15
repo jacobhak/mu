@@ -43,7 +43,7 @@ pub fn write_atomic_with(path: &Path, bytes: &[u8], new_mode: u32) -> std::io::R
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) // allow-exec-mode: directory
 }
 
 /// Runs `f` with the process umask set to `mask`, then restores it. The umask is process-wide, so
@@ -238,7 +238,7 @@ mod private_tests {
         let (parent, child) = (d.join("p"), d.join("p/c"));
         std::fs::create_dir_all(&child).unwrap();
         for p in [&parent, &child] {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); // allow-exec-mode: directory
         }
         create_private_dir(&child).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;

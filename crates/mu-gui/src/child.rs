@@ -371,7 +371,6 @@ fn decode(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mu-gui-child-{}-{name}", std::process::id()));
@@ -382,8 +381,7 @@ mod tests {
     /// A program that does what `body` says, as an executable shell script.
     fn script(dir: &Path, body: &str) -> String {
         let path = dir.join("fake-editor");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
         path.to_string_lossy().into_owned()
     }
 

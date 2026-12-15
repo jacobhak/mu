@@ -6869,6 +6869,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "jiff 0.2.46",
+ "mu-testutil",
  "serde",
  "serde_json",
  "tokio",
@@ -6915,6 +6916,7 @@ name = "mu-claude"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "mu-testutil",
  "serde",
  "serde_json",
  "tokio",
@@ -6927,6 +6929,7 @@ name = "mu-codex"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "mu-testutil",
  "serde",
  "serde_json",
  "tokio",
@@ -6944,6 +6947,7 @@ dependencies = [
  "hkdf",
  "jiff 0.2.46",
  "libc",
+ "mu-testutil",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -7006,6 +7010,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "mu-common",
+ "mu-testutil",
  "rusqlite",
  "serde",
  "serde_json",

@@ -75,7 +75,6 @@ fn select(env: Vec<(String, String)>, current: impl Fn(&str) -> Option<OsString>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     /// Writing a script and spawning it while another thread forks fails with "Text file busy": the fork holds the
@@ -91,8 +90,7 @@ mod tests {
         let dir: PathBuf = std::env::temp_dir().join(format!("mu-login-env-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
         path.into_os_string()
     }
 
