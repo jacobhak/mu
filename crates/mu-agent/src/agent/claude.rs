@@ -720,23 +720,22 @@ impl Agent {
                     let totals = extract_usage_totals(&res);
                     let usage_delta = if let Some(rt) = self.claude.as_mut() {
                         let prev = &rt.last_usage;
-                        let delta = Usage {
+                        let mut delta = Usage {
                             input: totals.input.saturating_sub(prev.input),
                             output: totals.output.saturating_sub(prev.output),
                             cache_read: totals.cache_read.saturating_sub(prev.cache_read),
                             cache_write: totals.cache_write.saturating_sub(prev.cache_write),
                             ..Usage::default()
                         };
-                        let cost_delta = (totals.cost_usd - prev.cost_usd).max(0.0);
+                        delta.cost.total = (totals.cost_usd - prev.cost_usd).max(0.0);
                         rt.last_usage = totals;
-                        self.costs.cost.total += cost_delta;
                         delta
                     } else {
                         Usage::default()
                     };
 
                     let stop = if cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Stop };
-                    if !reply_blocks.is_empty() {
+                    if !reply_blocks.is_empty() || usage_delta.cost.total > 0.0 {
                         let msg = Message::Assistant {
                             content: reply_blocks,
                             api: self.model.model.api.as_str().into(),
@@ -1104,6 +1103,8 @@ while IFS= read -r line; do
         printf '{{"type":"control_request","request_id":"deny_agent","request":{{"subtype":"can_use_tool","tool_name":"Agent","input":{{"subagent_type":"rogue"}}}}}}\n'
         printf '{{"type":"control_request","request_id":"call_read_1","request":{{"subtype":"mcp_message","server_name":"mu","message":{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"read","arguments":{{"path":"sample.txt"}},"_meta":{{"claudecode/toolUseId":"tu_read_1"}}}}}}}}}}\n'
         printf '{{"type":"control_request","request_id":"call_read_replay","request":{{"subtype":"mcp_message","server_name":"mu","message":{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read","arguments":{{"path":"sample.txt"}},"_meta":{{"claudecode/toolUseId":"tu_read_1"}}}}}}}}}}\n'
+      elif [ "$TURN" -eq 3 ]; then
+        printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.04,"session_id":"cli-sess-1","result":""}}\n'
       else
         printf '{{"type":"stream_event","parent_tool_use_id":null,"event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"second reply"}}}}}}\n'
         printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":2,"total_cost_usd":0.03,"session_id":"cli-sess-1","modelUsage":{{"haiku":{{"inputTokens":30,"outputTokens":15,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":0.03}}}},"result":"second reply"}}\n'
@@ -1145,6 +1146,16 @@ done
                 "cumulative cost must not double-count: {}",
                 a.costs.cost.total
             );
+
+            let mut tree = mu_session::session::tree_cost::TreeCost::default();
+            let path = a.session.as_ref().unwrap().path.clone();
+            tree.poll(None, &[(path.clone(), true)]);
+            assert!((tree.total() - 0.03).abs() < 1e-9, "parent sees {}", tree.total());
+
+            a.turn(Some("empty reply".into())).await;
+            tree.poll(None, &[(path, false)]);
+            assert!((a.costs.cost.total - 0.04).abs() < 1e-9);
+            assert!((tree.total() - 0.04).abs() < 1e-9, "parent sees {}", tree.total());
 
             let log = std::fs::read_to_string(&log_file).expect("read log");
             assert!(log.contains(r#""request_id":"deny_bash""#) && log.contains(r#""behavior":"deny""#));
