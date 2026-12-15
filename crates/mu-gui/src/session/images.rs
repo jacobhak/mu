@@ -19,7 +19,7 @@ enum Taken {
     Failed(String),
 }
 
-fn is_picture(path: &std::path::Path) -> bool {
+pub(crate) fn is_picture(path: &std::path::Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp"))
 }

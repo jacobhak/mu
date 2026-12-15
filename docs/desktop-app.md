@@ -105,6 +105,8 @@ When subagent spend is available, the session footer shows it after the session'
 
 ### In a transcript
 
+- **Screenshot links.** Click a Markdown link to a PNG, JPEG, GIF or WebP to open it in your system’s image viewer. Relative paths start in the agent’s current working directory. A `file:///` link names an absolute path on the agent’s machine. For a remote agent, the app opens a local copy.
+
 - **Live jobs.** Active subagents and background commands stay at the end of the transcript as cards with their state, elapsed time, wrapped command/output well (with character-level text selection), and working directory. Subagent tool history starts folded; open the group to inspect the calls. When a job finishes, its live card disappears and its result stays in history.
 
 - **Tool calls.** Groups and details stay folded by default, even while output streams (a folded running group names what is currently running); when **Show Thinking** is off, thinking blocks adjacent to tool calls fold into the same work group. `Ctrl+O` cycles three folding depths: compact (groups and details folded), outline (groups expanded, tool details folded), and expanded (groups and tool details open). Non-zero command exits and partial group failures (for example, **1 of 4 failed**) use warning styling; red alert styling is reserved for tool/system errors, failed subagents, or groups where every call failed. Expand a bash command to see the full command and live output with character-level text selection. Finishing a call doesn’t close details you opened.

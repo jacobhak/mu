@@ -62,6 +62,7 @@ impl Refs {
             key: 0,
             para: 0,
             select: None,
+            image: None,
         };
         let mut spans = Vec::new();
         while cur.pos < cur.ev.len() {
@@ -154,6 +155,8 @@ pub struct TextSelect {
     pub range: Option<TextRange>,
     pub on_touch: OnTextTouch,
 }
+
+pub type OpenImage = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 
 /// The word (or punctuation/whitespace run) containing `offset` in `s`.
 pub fn word_range(s: &str, offset: usize) -> Range<usize> {
@@ -291,6 +294,7 @@ pub fn selected_text(md: &Markdown, linked: bool, refs: Option<&Refs>, range: Te
         key: key(&md.src),
         para: 0,
         select: None,
+        image: None,
     };
     let mut spans = Vec::new();
     while cur.pos < cur.ev.len() {
@@ -321,20 +325,33 @@ const BULLET_CH: f32 = 1.5;
 const NUMBER_CH: f32 = 2.2;
 
 pub fn view(t: &Theme, md: &Markdown, style: Style) -> AnyElement {
-    view_selectable(t, md, style, None)
+    view_selectable(t, md, style, None, None)
 }
 
 /// A document that is not the transcript's, such as an artifact the agent named: only web pages are clickable, since a
 /// `file:` link would name a file of the agent's machine and open one here.
 pub fn view_web_only(t: &Theme, md: &Markdown) -> AnyElement {
-    build(t, md, Style { linked: true, muted: false, refs: None }, None, true)
+    build(t, md, Style { linked: true, muted: false, refs: None }, None, None, true)
 }
 
-pub fn view_selectable(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>) -> AnyElement {
-    build(t, md, style, select, false)
+pub fn view_selectable(
+    t: &Theme,
+    md: &Markdown,
+    style: Style,
+    select: Option<TextSelect>,
+    image: Option<OpenImage>,
+) -> AnyElement {
+    build(t, md, style, select, image, false)
 }
 
-fn build(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>, web_only: bool) -> AnyElement {
+fn build(
+    t: &Theme,
+    md: &Markdown,
+    style: Style,
+    select: Option<TextSelect>,
+    image: Option<OpenImage>,
+    web_only: bool,
+) -> AnyElement {
     let mut cur = Cur {
         t,
         ev: &md.doc.0,
@@ -346,6 +363,7 @@ fn build(t: &Theme, md: &Markdown, style: Style, select: Option<TextSelect>, web
         key: key(&md.src),
         para: 0,
         select,
+        image,
     };
     let mut blocks = Vec::new();
     while cur.pos < cur.ev.len() {
@@ -374,6 +392,7 @@ struct Cur<'a> {
     para: u64,
     /// Optional character/word selection state and pointer hook for this block.
     select: Option<TextSelect>,
+    image: Option<OpenImage>,
 }
 
 /// How a run of text looks in its block: its colour, its weight, the weight its bold runs take, and whether it is
@@ -687,7 +706,8 @@ impl<'a> Cur<'a> {
                     stack.push(sty);
                     sty.link = true;
                     if self.linked
-                        && let Some(u) = if self.web_only { web_link(url) } else { markdown_link(url) }
+                        && let Some(u) =
+                            if self.web_only { web_link(url) } else { markdown_link(url, self.image.is_some()) }
                     {
                         sty.url = out.intern(u);
                     }
@@ -768,8 +788,11 @@ impl<'a> Cur<'a> {
         } else {
             let (ranges, urls): (Vec<_>, Vec<_>) = clicks.into_iter().unzip();
             let id = crate::ux::press::item_id2("md-text", self.key as usize, span as usize);
-            let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, _, cx| open_link(&urls[i], cx));
-            div().min_w_0().child(clickable)
+            let image = self.image.clone();
+            let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, window, cx| {
+                open_link(&urls[i], image.as_ref(), window, cx);
+            });
+            div().min_w_0().child(clickable).debug_selector(|| "markdown-link-text".to_string())
         };
         attach_text_select(wrap, span, raw_text, at, self.select.as_ref()).into_any_element()
     }
@@ -829,7 +852,10 @@ impl<'a> Cur<'a> {
                         let id = crate::ux::press::child_id(base.clone(), n.to_string());
                         let url = p.urls[u as usize - 1].clone();
                         let whole = std::iter::once(0..word.len()).collect();
-                        let link = crate::ux::press::link_text(id, styled, whole, move |_, _, cx| open_link(&url, cx));
+                        let image = self.image.clone();
+                        let link = crate::ux::press::link_text(id, styled, whole, move |_, window, cx| {
+                            open_link(&url, image.as_ref(), window, cx);
+                        });
                         div().flex_none().whitespace_nowrap().child(link)
                     }
                 };
@@ -1194,7 +1220,7 @@ fn chip_el(t: &Theme, id: ElementId, c: &Chip, written: &str, selected: bool, on
             {
                 run(target, window, cx);
             } else {
-                open_link(&link, cx);
+                open_link(&link, None, window, cx);
             }
         },
     );
@@ -1339,12 +1365,9 @@ fn key(src: &str) -> u64 {
     h.finish()
 }
 
-/// A markdown link URL the desktop app will open on click: `http(s)://` or a local non-executable `file://`.
-fn markdown_link(url: &str) -> Option<Arc<str>> {
-    if let Some(u) = style::link(url) {
-        return Some(u);
-    }
-    file_url_path(url).map(|_| Arc::from(url))
+fn markdown_link(url: &str, in_session: bool) -> Option<Arc<str>> {
+    (style::link_ok(url) || file_url_path(url).is_some() || (in_session && relative_image(url).is_some()))
+        .then(|| Arc::from(url))
 }
 
 /// A markdown link URL that is a web page.
@@ -1362,9 +1385,21 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn open_link(url: &str, cx: &mut App) {
+fn relative_image(url: &str) -> Option<PathBuf> {
+    style::relative_link_path(url).filter(|path| crate::session::is_picture(path))
+}
+
+fn open_link(url: &str, image: Option<&OpenImage>, window: &mut Window, cx: &mut App) {
     if let Some(path) = file_url_path(url) {
-        cx.open_with_system(&path);
+        if let Some(open) = image.filter(|_| crate::session::is_picture(&path)) {
+            open(path, window, cx);
+        } else {
+            cx.open_with_system(&path);
+        }
+    } else if let Some(open) = image
+        && let Some(path) = relative_image(url)
+    {
+        open(path, window, cx);
     } else {
         cx.open_url(url);
     }
@@ -1405,6 +1440,7 @@ mod tests {
             key: 0,
             para: 0,
             select: None,
+            image: None,
         };
         cur.inline()
     }
@@ -1562,6 +1598,16 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_links_in_replies_but_not_web_only_documents() {
+        let src = "[View screenshot](ios/build/screenshots/iphone.png) [iPad](file:///tmp/ipad.png)";
+        assert_eq!(relative_image("shots/my%20image.PNG?raw#x"), Some(PathBuf::from("shots/my image.PNG")));
+        for bad in ["javascript:x.png", "//host/x.png", "%2Fetc/x.png", "a%00.png", "x.sh", "x.png.command"] {
+            assert!(relative_image(bad).is_none(), "{bad}");
+        }
+        assert!(urls(&inline_with(src, true, true, None)).is_empty());
+    }
+
+    #[test]
     fn local_file_links_are_clickable_and_resolve_paths() {
         let p = inline_of("[sheet](file:///tmp/my%20dir/contact-sheet.png#L10-L20)", true);
         assert_eq!(urls(&p), ["file:///tmp/my%20dir/contact-sheet.png#L10-L20"]);
@@ -1578,7 +1624,7 @@ mod tests {
             "file:///tmp/a\nb.png",
             "javascript:alert(1)",
         ] {
-            assert!(markdown_link(bad).is_none(), "{bad:?}");
+            assert!(markdown_link(bad, true).is_none(), "{bad:?}");
         }
     }
 }

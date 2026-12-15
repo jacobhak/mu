@@ -253,18 +253,29 @@ impl SessionView {
             cx.open_url(&a.target);
             return self.opened_artifact(a.target, cx);
         }
-        if let Some(ext) = mu_front::open::never_opened(&a.target) {
+        self.open_file_target(a.target, true, cx);
+    }
+
+    pub(super) fn open_image_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.open_file_target(self.cwd.join(path).to_string_lossy().into_owned(), false, cx);
+    }
+
+    fn open_file_target(&mut self, target: String, track: bool, cx: &mut Context<Self>) {
+        if let Some(ext) = mu_front::open::never_opened(&target) {
             return self.error(&format!("Refusing to open a {ext} file; it would run"));
         }
         if !self.is_remote() {
             // The file as it is on disk now, symlinks resolved: what is checked is what is opened.
-            let (target, executor) = (a.target.clone(), cx.background_executor().clone());
+            let executor = cx.background_executor().clone();
+            let opened = target.clone();
             cx.spawn(async move |this, cx| {
                 let resolved = guard::spawn(&executor, move || mu_front::open::resolve_for_open(&target)).await;
                 ux::gone::update(&this, cx, |this, cx| match resolved {
                     Ok(file) => {
                         hand_to_system(&file, cx);
-                        this.opened_artifact(a.target, cx);
+                        if track {
+                            this.opened_artifact(opened, cx);
+                        }
                     }
                     Err(e) => {
                         this.error(&e);
@@ -276,7 +287,7 @@ impl SessionView {
             return;
         }
         let Some(host) = self.host.clone() else { return self.error("Not connected: the file cannot be read") };
-        let (path, executor) = (PathBuf::from(&a.target), cx.background_executor().clone());
+        let (path, executor) = (PathBuf::from(&target), cx.background_executor().clone());
         let args = ReadBytes { path: path.clone(), max: STREAM_FILE_MAX };
         cx.spawn(async move |this, cx| {
             let read = decode::<ReadReply>(host.call(READ_BYTES, encode(&args)).await);
@@ -297,7 +308,9 @@ impl SessionView {
                 Ok(copy) => {
                     hand_to_system(&copy.file, cx);
                     this.opened.push(copy.dir);
-                    this.opened_artifact(a.target, cx);
+                    if track {
+                        this.opened_artifact(target, cx);
+                    }
                 }
                 Err(e) => {
                     this.error(&e);

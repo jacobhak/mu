@@ -2805,6 +2805,7 @@ mod commands;
 mod events;
 mod history;
 mod images;
+pub(crate) use images::is_picture;
 mod input;
 pub(crate) mod open;
 mod pointer;

@@ -170,6 +170,20 @@ pub fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
     if !rest.starts_with('/') {
         return None;
     }
+    decode_path(rest)
+}
+
+/// A relative Markdown destination, not a URL with a scheme or authority.
+pub fn relative_link_path(url: &str) -> Option<std::path::PathBuf> {
+    if url.len() > LINK_MAX || url.chars().any(char::is_control) {
+        return None;
+    }
+    let path = decode_path(url)?;
+    let text = path.to_str()?;
+    (path.is_relative() && !text.contains([':', '\\']) && !text.chars().any(char::is_control)).then_some(path)
+}
+
+fn decode_path(rest: &str) -> Option<std::path::PathBuf> {
     let raw = rest.split(['#', '?']).next()?;
     let mut out = Vec::with_capacity(raw.len());
     let b = raw.as_bytes();
