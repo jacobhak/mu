@@ -22,6 +22,17 @@ impl WireFormat for Responses {
         format!("{base}/responses")
     }
 
+    fn headers(&self, req: &Request) -> Vec<(&'static str, String)> {
+        // Sign in with ChatGPT keys prompt-cache affinity on the `session_id` header rather than
+        // the body's `prompt_cache_key`.
+        if req.model.provider == chatgpt::PROVIDER_ID
+            && let Some(key) = req.session_id.filter(|k| !k.is_empty())
+        {
+            return vec![("session_id", key.to_string())];
+        }
+        Vec::new()
+    }
+
     fn body(&self, req: &Request) -> Value {
         body(req)
     }
@@ -642,7 +653,15 @@ mod tests {
         m.provider = "openai-chatgpt".into();
         let msgs = [Message::user("hi")];
         let tools = [read_tool()];
-        let b = body(&request(&m, Thinking::High, &msgs, &tools));
+        let req = request(&m, Thinking::High, &msgs, &tools);
+        let b = body(&req);
+        assert_eq!(Responses.headers(&req), vec![("session_id", "sess-1".to_string())]);
+        let mut no_sid = request(&m, Thinking::High, &msgs, &tools);
+        no_sid.session_id = None;
+        assert!(Responses.headers(&no_sid).is_empty());
+        let mut empty_sid = request(&m, Thinking::High, &msgs, &tools);
+        empty_sid.session_id = Some("");
+        assert!(Responses.headers(&empty_sid).is_empty());
         assert!(b.get("max_output_tokens").is_none(), "{b}");
         assert!(b.get("instructions").is_none(), "{b}");
         assert_eq!(b["input"][0], json!({"role":"developer","content":[{"type":"input_text","text":"sys"}]}));
@@ -659,8 +678,11 @@ mod tests {
         let unsupported = "data: {\"type\":\"error\",\"error\":{\"code\":\"subscription_sharing_unsupported_capability\",\"param\":\"tools[0].type\",\"message\":\"no\"}}\n\n";
         let err = Assembler::new(&m).feed(unsupported.as_bytes(), &mut |_: StreamEvent| {}).unwrap_err().to_string();
         assert!(err.contains("tools[0].type"), "{err}");
-        // An API-key route keeps its limit field.
-        assert!(body(&request(&model(true), Thinking::High, &msgs, &[])).get("max_output_tokens").is_some());
+        // An API-key route keeps its limit field and omits the ChatGPT session affinity header.
+        let api_model = model(true);
+        let api_req = request(&api_model, Thinking::High, &msgs, &[]);
+        assert!(body(&api_req).get("max_output_tokens").is_some());
+        assert!(Responses.headers(&api_req).is_empty());
     }
 
     #[test]

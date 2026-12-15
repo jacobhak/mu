@@ -897,6 +897,7 @@ mod chatgpt_route_tests {
             let head = raw.split("\r\n\r\n").next().unwrap().to_lowercase();
             assert!(head.starts_with("post /responses "), "{head}");
             assert!(head.contains(&format!("authorization: bearer {ACCESS}")), "{head}");
+            assert!(head.contains("session_id: s1\r\n"), "{head}");
             let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
             assert_eq!((&body["store"], &body["stream"]), (&json!(false), &json!(true)));
             assert!(body.get("instructions").is_none());
