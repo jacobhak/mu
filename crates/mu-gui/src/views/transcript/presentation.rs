@@ -21,6 +21,16 @@ pub enum Activity {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Severity {
+    #[default]
+    Ok,
+    /// Non-zero command exit or partial failure in a group: subtle warning tone with normal icon.
+    Warn,
+    /// Hard tool/system error, failed subagent, or every call in a group failed.
+    Error,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Presentation {
     pub activity: Activity,
@@ -28,6 +38,7 @@ pub struct Presentation {
     pub subject: String,
     pub facts: String,
     pub failed: bool,
+    pub severity: Severity,
     pub running: bool,
     pub detail: bool,
     /// A single known job identity, not display text or a parent call ID.
@@ -93,6 +104,7 @@ pub fn present(block: &Block) -> Option<Presentation> {
         subject: row.subject,
         facts,
         failed: row.failed,
+        severity: row.severity,
         running: row.running,
         detail: row.detail,
         job: row.job,
@@ -107,6 +119,7 @@ struct Row {
     facts: Vec<String>,
     diagnostic: Option<String>,
     failed: bool,
+    severity: Severity,
     running: bool,
     detail: bool,
     job: Option<String>,
@@ -122,10 +135,21 @@ impl Row {
             facts: Vec::new(),
             diagnostic: None,
             failed: false,
+            severity: Severity::Ok,
             running: false,
             detail: false,
             job: None,
         }
+    }
+
+    fn warn(&mut self) {
+        self.failed = true;
+        self.severity = self.severity.max(Severity::Warn);
+    }
+
+    fn error(&mut self) {
+        self.failed = true;
+        self.severity = Severity::Error;
     }
 
     fn for_kind(kind: &ToolKind, args: Option<&Value>, builtin: bool, finished: bool) -> Self {
@@ -240,7 +264,13 @@ impl Row {
                     SubagentState::Queued => row.active("Queued"),
                     SubagentState::Running => row.active("Running"),
                     SubagentState::Done => row.status = Some("Done"),
-                    SubagentState::Failed => row.failed = true,
+                    SubagentState::Failed => {
+                        if *kind == JobKind::Bash {
+                            row.warn();
+                        } else {
+                            row.error();
+                        }
+                    }
                 }
                 if *state != SubagentState::Queued {
                     row.elapsed(*secs);
@@ -264,7 +294,9 @@ impl Row {
     fn tool(&mut self, block: &ToolBlock) {
         match block {
             ToolBlock::Header { failed, meta, .. } => {
-                self.failed |= *failed;
+                if *failed {
+                    self.error();
+                }
                 if let Some(ToolMeta::File(file)) = meta
                     && !file.path.is_empty()
                 {
@@ -327,7 +359,7 @@ impl Row {
             ToolBlock::Todo { phases } => self.detail |= phases.iter().any(|phase| !phase.tasks.is_empty()),
             ToolBlock::Text { text, .. } => self.detail |= has_text(text),
             ToolBlock::Error { text } => {
-                self.failed = true;
+                self.error();
                 self.detail |= has_text(text);
                 if self.diagnostic.is_none() {
                     self.diagnostic = Some(one_line(text)).filter(|s| !s.is_empty());
@@ -354,18 +386,18 @@ impl Row {
         self.detail |= !output.is_empty();
         match tone {
             Tone::Pending => self.active("Running"),
-            Tone::Error => self.failed = true,
+            Tone::Error => self.warn(),
             Tone::Success => {}
         }
         for fact in facts {
             match fact {
                 Fact::Wall(secs) => self.elapsed(*secs),
                 Fact::Exit(code) if *code != 0 => {
-                    self.failed = true;
+                    self.warn();
                     self.facts.push(format!("Exit {code}"));
                 }
                 Fact::TimedOut => {
-                    self.failed = true;
+                    self.error();
                     self.status = Some("Timed out");
                 }
                 Fact::Cancelled => self.status = Some("Cancelled"),
@@ -536,6 +568,23 @@ mod tests {
         let row = present(&result(name, json!({}), ToolOutput::err("no access\nexpanded diagnostic"))).unwrap();
         assert_eq!(row.facts, "Failed · no access");
         assert!(row.failed && row.detail);
+    }
+
+    #[test]
+    fn non_zero_bash_exit_is_warn_while_tool_error_is_error() {
+        let mut bash_out = ToolOutput::err("diff found");
+        bash_out.meta = Some(ToolMeta::Bash(BashMeta {
+            output_end: bash_out.text.len(),
+            exit_code: Some(1),
+            ..Default::default()
+        }));
+        let bash_row = present(&result("bash", json!({"command":"git diff --check"}), bash_out)).unwrap();
+        assert!(bash_row.failed);
+        assert_eq!(bash_row.severity, Severity::Warn, "non-zero bash exit should be Warn, not Error");
+
+        let err_row = present(&result("read", json!({"path":"missing.rs"}), ToolOutput::err("not found"))).unwrap();
+        assert!(err_row.failed);
+        assert_eq!(err_row.severity, Severity::Error, "hard tool error should stay Error");
     }
 
     #[test]
