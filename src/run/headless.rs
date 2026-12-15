@@ -860,7 +860,6 @@ mod tests {
     fn two_levels_of_mirroring_reach_the_top_parent_and_the_cost_scan() {
         use mu_session::session::tree_cost::TreeCost;
         use mu_tools::tools::subagent::{ChildCmd, Mirror, run_child_observed};
-        use std::os::unix::fs::PermissionsExt;
         mu_testutil::home();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let root = child_session(None, "root");
@@ -887,8 +886,7 @@ mod tests {
             "#!/bin/sh\ncat '{}'\necho '{{\"type\":\"result\",\"text\":\"ok\"}}'\n",
             dir.join("stream.ndjson").display()
         );
-        std::fs::write(&exe, body).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, body);
         let top_cwd = mu_testutil::tmp();
         let started = std::cell::RefCell::new(Vec::new());
         let out = tokio::task::LocalSet::new().block_on(

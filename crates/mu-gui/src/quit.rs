@@ -189,12 +189,10 @@ mod tests {
     /// (and is reported) when the wait is over. The fake `mu` stops `a` at once and holds `b` on a pipe.
     #[test]
     fn an_agent_is_forgotten_once_gone_and_one_that_ignores_the_stop_stays_listed() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = mu_testutil::tmp();
         let (mu, d) = (dir.path().join("mu"), dir.path().display());
         let script = format!("#!/bin/sh\n[ \"$3\" = b ] && read _ < '{d}/held-b'\nexit 0\n");
-        std::fs::write(&mu, script).unwrap();
-        std::fs::set_permissions(&mu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&mu, script);
         assert!(std::process::Command::new("mkfifo").arg(dir.path().join("held-b")).status().unwrap().success());
         let file = dir.path().join("started.json");
         for id in ["a", "b"] {

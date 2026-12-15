@@ -58,7 +58,7 @@ fn the_local_adapter_passes_the_full_check() {
 #[test]
 fn a_session_moves_to_a_named_remote_and_back() {
     use serde_json::Value;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     let api = common::serve(vec![common::sse(common::ANSWER)]);
     let here = common::home_with_key(&api);
@@ -72,12 +72,10 @@ fn a_session_moves_to_a_named_remote_and_back() {
 
     // The local adapter shares the caller's environment; isolate its mu processes in the other home.
     let remote_mu = there.join("remote-mu");
-    fs::write(
+    common::write_executable(
         &remote_mu,
         "#!/bin/sh\nexport HOME=\"$TEST_REMOTE_HOME\" MU_HOME=\"$TEST_REMOTE_HOME\" MU_TEST_HOME=\"$TEST_REMOTE_HOME\"\nexec \"$TEST_REMOTE_MU\" \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&remote_mu, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let path = std::env::join_paths(
         std::iter::once(Path::new(mr).parent().unwrap().to_path_buf())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),

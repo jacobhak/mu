@@ -14,6 +14,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+mu-testutil.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "io-util", "sync", "time"] }
 
 [lints]

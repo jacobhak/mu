@@ -1385,23 +1385,19 @@ fn a_remote_agents_request_is_answered_from_its_tile(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_sidebar_keeps_remote_agents_when_the_host_disconnects(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = remote_env();
     let offline = env.home.join("offline");
     let adapter = env.home.join("remote-state/bin/mu-remote-local");
     let real = adapter.with_extension("real");
     std::fs::rename(&adapter, &real).unwrap();
-    std::fs::write(
+    mu_testutil::write_executable(
         &adapter,
         format!(
             "#!/bin/sh\nif [ -e '{}' ]; then echo 'no route to host' >&2; exit 1; fi\nexec '{}' \"$@\"\n",
             offline.display(),
             real.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut app = App::launch(cx);
     draft_on(&mut app, "here", env.work.path());

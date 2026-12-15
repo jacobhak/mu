@@ -70,10 +70,15 @@ fn the_shell_arm_drops_grep_glob_and_write_and_says_to_use_the_shell() {
                 assert!(!d.description.contains(gone), "{} names {gone}: {}", d.name, d.description);
             }
         }
-        let missing =
-            format!("*** Edit File: {}/no-such-file\n*** Find\nx\n*** Replace\ny\n", std::env::temp_dir().display());
+        let missing = format!("[{}/no-such-file#0000]\nPUT 1:\n+x\n", std::env::temp_dir().display());
         let out = a.run_tool("e1", "edit", json!({"input": missing}), &CancellationToken::new()).await;
-        assert!(out.is_error && !out.text.contains("write tool"), "{}", out.text);
+        assert!(
+            out.is_error
+                && out.text.contains(mu_tools::tools::edit::SHELL_ARM_NEW_FILE)
+                && !out.text.contains("write tool"),
+            "{}",
+            out.text
+        );
         let out = a.run_tool("g1", "grep", json!({"pattern": "x"}), &CancellationToken::new()).await;
         assert!(out.is_error && out.text.contains("not available"), "{}", out.text);
     });
@@ -139,7 +144,7 @@ fn a_scout_in_the_shell_arm_searches_with_a_read_only_bash() {
 
         let cancel = CancellationToken::new();
         let ls = a.run_tool("b1", "bash", json!({"command": "ls"}), &cancel).await;
-        assert!(!ls.text.contains("read-only"), "{}", ls.text);
+        assert!(!ls.is_error && !ls.text.contains("read-only"), "{}", ls.text);
         let write = a.run_tool("b2", "bash", json!({"command": "echo x > f"}), &cancel).await;
         assert!(write.is_error && write.text.contains("runs only read-only commands"), "{}", write.text);
     });

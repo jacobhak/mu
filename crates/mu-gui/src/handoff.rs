@@ -133,7 +133,7 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
         ));
     }
     if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?; // allow-exec-mode: directory
     }
     Ok(())
 }

@@ -433,7 +433,7 @@ mod tests {
         let dir = control_dir_in(Some(root.as_str())).unwrap();
         assert_eq!(dir, t.join("mu-remote"));
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap(); // allow-exec-mode: directory
         let e = control_dir_in(Some(root.as_str())).unwrap_err().to_string();
         assert!(e.contains("is not private to you"), "{e}");
     }

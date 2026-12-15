@@ -366,12 +366,10 @@ fn parse_forward(out: &[u8]) -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn script(dir: &Path, body: &str) -> String {
         let path = dir.join("helper.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
         format!("'{}'", path.display())
     }
 

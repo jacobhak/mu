@@ -787,10 +787,8 @@ mod tests {
 
     /// A script in `dir`, run with `sh`.
     fn script(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let s = dir.join("act.sh");
-        std::fs::write(&s, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&s, format!("#!/bin/sh\n{body}\n"));
         s
     }
 

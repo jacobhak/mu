@@ -263,7 +263,7 @@ fn restore(snapshot: &Snapshot, pack: &[u8], index: &BTreeMap<&[u8], &str>, root
                     })?,
                 }
                 if executable {
-                    out.set_permissions(fs::Permissions::from_mode(0o700))?;
+                    out.set_permissions(fs::Permissions::from_mode(0o700))?; // allow-exec-mode: migrated workspace file
                 }
             }
             Kind::Symlink => {
@@ -698,7 +698,7 @@ mod tests {
         fs::write(source.join("sub/ignored"), b"do not transfer")?;
         let raw_name = Path::new("sub/untracked\n\t");
         fs::write(source.join(raw_name), b"untracked")?;
-        fs::set_permissions(source.join(raw_name), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(source.join(raw_name), fs::Permissions::from_mode(0o700))?; // allow-exec-mode: git migration test, not executed
         symlink("../../outside", source.join("sub/link"))?;
 
         let before = fs::read(source.join(".git/index"))?;

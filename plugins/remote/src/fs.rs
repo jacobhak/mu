@@ -8,7 +8,7 @@ use std::path::Path;
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) // allow-exec-mode: directory
 }
 
 /// Writes `bytes` to `path` with mode 0600 (replacing it), creating the parent directory privately.
@@ -38,4 +38,33 @@ pub fn with_umask<T>(mask: u32, f: impl FnOnce() -> T) -> T {
     // SAFETY: as above.
     unsafe { libc::umask(old) };
     out
+}
+
+/// Writes an executable file (mode `0755`) from a child process so concurrent test forks
+/// cannot inherit a writable fd and trigger `ETXTBSY`.
+#[cfg(test)]
+pub(crate) fn write_executable(path: impl AsRef<Path>, content: impl AsRef<[u8]>) {
+    use std::process::{Command, Stdio};
+    let path = path.as_ref();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod -- 755 "$1""#, "write_executable"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("write_executable({}): spawn /bin/sh: {e}", path.display()));
+    let write_res = {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(content.as_ref())
+    };
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("write_executable({}): wait: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "write_executable({}) failed ({}): {}",
+        path.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    write_res.unwrap_or_else(|e| panic!("write_executable({}): write stdin: {e}", path.display()));
 }

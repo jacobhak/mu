@@ -5,7 +5,6 @@
 mod common;
 
 use serde_json::Value;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,8 +37,7 @@ impl Fleet {
     fn new(config: &str) -> Self {
         let home = common::tmp();
         let mu = home.join("fake-mu");
-        std::fs::write(&mu, FAKE_MU).unwrap();
-        std::fs::set_permissions(&mu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&mu, FAKE_MU);
         std::fs::write(home.join("config.toml"), config).unwrap();
         let f = Self { home, mr: Path::new(env!("CARGO_BIN_EXE_mu-remote")).to_path_buf(), mu };
         assert!(f.run(&["install-adapter", "local"]).0);
@@ -164,12 +162,10 @@ fn an_untrusted_remote_is_skipped_or_refused_and_an_adapter_without_update_is_un
     assert!(!f.log().iter().any(|l| l == "update" || l.starts_with("agent restart")), "{:?}", f.log());
 
     let old = f.home.join("old-adapter");
-    std::fs::write(
+    common::write_executable(
         &old,
         "#!/bin/sh\ncase $1 in version) echo '{\"contract\":2}' ;; list) ;; update | restart | status) echo 'immutable' >&2; exit 64 ;; esac\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     std::fs::write(
         f.home.join("config.toml"),
         format!("[remote.img]\nadapter = \"{}\"\ntrusted = true\n", old.display()),

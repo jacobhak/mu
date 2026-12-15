@@ -668,13 +668,14 @@ mod cwd_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn child_runs_in_the_given_dir() {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-task-cwd-{}", std::process::id()));
         let dir = base.join("work");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, "#!/bin/sh\nprintf '{\"type\":\"result\",\"text\":\"%s\"}\\n' \"$(pwd -P)\"\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(
+            &exe,
+            "#!/bin/sh\nprintf '{\"type\":\"result\",\"text\":\"%s\"}\\n' \"$(pwd -P)\"\n",
+        );
         let out = tokio::task::LocalSet::new()
             .run_until(run_child(&exe, &dir, &json!({}), &CancellationToken::new(), |_, _| {}))
             .await;
@@ -685,13 +686,11 @@ mod cwd_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn the_childs_session_line_reaches_the_observer_before_the_result() {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-task-session-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
         let script = "#!/bin/sh\ncat <<'EOF'\n{\"type\":\"model\",\"label\":\"smol · a/b\"}\n{\"type\":\"session\",\"path\":\"/s/child.jsonl\"}\n{\"type\":\"tool\",\"name\":\"read\",\"summary\":\"x\"}\n{\"type\":\"result\",\"text\":\"ok\"}\nEOF\n";
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, script);
         let seen = RefCell::new(Vec::new());
         let out = tokio::task::LocalSet::new()
             .run_until(run_child_observed(
@@ -720,12 +719,10 @@ mod typed_tests {
     use tokio_util::sync::CancellationToken;
 
     async fn child(line: &str, payload: Value) -> Outcome {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-task-typed-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, format!("#!/bin/sh\ncat <<'EOF'\n{line}\nEOF\n")).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, format!("#!/bin/sh\ncat <<'EOF'\n{line}\nEOF\n"));
         let out = tokio::task::LocalSet::new()
             .run_until(run_child(&exe, &base, &payload, &CancellationToken::new(), |_, _| {}))
             .await;
@@ -830,12 +827,10 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_task_model_must_be_offered_and_reaches_the_child_payload() {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-task-model-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, ECHO_CHILD).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, ECHO_CHILD);
         let mut t = Tools::for_test();
         t.child_exe = Some(exe);
         let args = || -> Args {
@@ -859,12 +854,10 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
 
     #[tokio::test(flavor = "current_thread")]
     async fn the_payload_carries_mus_version() {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-task-version-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, ECHO_CHILD).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, ECHO_CHILD);
         let mut t = Tools::for_test();
         t.child_exe = Some(exe);
         let a: Args = serde_json::from_value(json!({"tasks":[{"task":"x","solutionSpace":"one fix: given"}]})).unwrap();
@@ -894,12 +887,10 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
 
     #[tokio::test(flavor = "current_thread")]
     async fn only_a_mirrored_parent_asks_its_local_child_for_the_session_lines() {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-task-mirror-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, ECHO_CHILD).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, ECHO_CHILD);
         let mut t = Tools::for_test();
         t.child_exe = Some(exe);
         let args = || -> Args {
@@ -915,12 +906,10 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
 
     #[tokio::test(flavor = "current_thread")]
     async fn only_the_kinds_launch_names_go_through_the_launcher() {
-        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("mu-task-route-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, ECHO_CHILD).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, ECHO_CHILD);
         let root = mu_testutil::repo();
         let launcher = base.join("launcher.sh");
         let log = base.join("launched");
@@ -1098,7 +1087,6 @@ mod approval_tests {
     use super::*;
     use crate::tools::subagent::run_child_observed;
     use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
-    use std::os::unix::fs::PermissionsExt;
     use tokio_util::sync::CancellationToken;
 
     /// A child that reads its task line, asks for approval, then echoes the answer it got back.
@@ -1113,8 +1101,7 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
     fn fake(base: &Path) -> PathBuf {
         std::fs::create_dir_all(base).unwrap();
         let exe = base.join("fake-mu");
-        std::fs::write(&exe, CHILD).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&exe, CHILD);
         exe
     }
 

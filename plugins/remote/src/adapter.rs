@@ -754,7 +754,6 @@ impl Adapter {
 pub(crate) mod tests {
     use super::*;
     use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A fake adapter that logs `NAME|SETTINGS|TRUSTED|args` per call and answers each verb.
     pub(crate) fn fake(dir: &std::path::Path, contract: u32) -> PathBuf {
@@ -787,8 +786,7 @@ esac
             notified = dir.join("notified").display()
         );
         let p = dir.join("adapter");
-        std::fs::write(&p, script).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fs::write_executable(&p, script);
         p
     }
 
@@ -965,8 +963,10 @@ esac
     fn exit_64_from_a_file_or_port_verb_means_not_supported() {
         let dir = crate::testutil::tmp();
         let path = dir.join("adapter");
-        std::fs::write(&path, "#!/bin/sh\ncase \"$1\" in version) echo '{\"contract\":2}' ;; list) exit 64 ;; *) echo nope >&2; exit 64 ;; esac\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fs::write_executable(
+            &path,
+            "#!/bin/sh\ncase \"$1\" in version) echo '{\"contract\":2}' ;; list) exit 64 ;; *) echo nope >&2; exit 64 ;; esac\n",
+        );
         let a = Adapter::from_config("x", &remote(&path, true)).unwrap();
         let e = a.forward("a", 1, 2, None).unwrap_err();
         assert!(e.downcast_ref::<Unsupported>().is_some_and(|u| u.0 == "nope"), "{e:#}");
@@ -979,8 +979,7 @@ esac
     fn the_adapter_is_told_the_contract_it_is_run_under() {
         let dir = crate::testutil::tmp();
         let path = dir.join("adapter");
-        std::fs::write(&path, "#!/bin/sh\necho \"{\\\"contract\\\":$MU_REMOTE_CONTRACT}\"\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fs::write_executable(&path, "#!/bin/sh\necho \"{\\\"contract\\\":$MU_REMOTE_CONTRACT}\"\n");
         let a = Adapter::from_config("x", &remote(&path, false)).unwrap();
         assert_eq!(a.version(None).unwrap(), CONTRACT);
     }
@@ -1017,8 +1016,10 @@ esac
     fn a_failed_write_reports_the_adapters_error() {
         let dir = crate::testutil::tmp();
         let p = dir.join("adapter");
-        std::fs::write(&p, "#!/bin/sh\ncase \"$1\" in version) echo '{\"contract\":2}' ;; *) cat > /dev/null; echo 'exists' >&2; exit 1 ;; esac\n").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fs::write_executable(
+            &p,
+            "#!/bin/sh\ncase \"$1\" in version) echo '{\"contract\":2}' ;; *) cat > /dev/null; echo 'exists' >&2; exit 1 ;; esac\n",
+        );
         let a = Adapter::from_config("x", &remote(&p, true)).unwrap();
         let e = a.write("a", "/x", &mut &b"data"[..]).unwrap_err().to_string();
         assert_eq!(e, "exists");
@@ -1042,8 +1043,7 @@ esac
         assert!(e.contains("cannot run adapter"), "{e}");
         let slow = dir.join("slow");
         // `sleep` holds the output pipe: the call returns only once the whole group is killed.
-        std::fs::write(&slow, "#!/bin/sh\nsleep 100000\n").unwrap();
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fs::write_executable(&slow, "#!/bin/sh\nsleep 100000\n");
         let e = Adapter::from_config("x", &remote(&slow, false))
             .unwrap()
             .list(Some(Duration::from_millis(300)))
@@ -1069,8 +1069,7 @@ esac
     fn fake_ssh(dir: &std::path::Path, body: &str) -> String {
         let log = dir.join("argv");
         let p = dir.join("ssh");
-        std::fs::write(&p, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{body}\n", log.display())).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fs::write_executable(&p, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{body}\n", log.display()));
         p.to_string_lossy().into_owned()
     }
 

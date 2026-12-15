@@ -376,6 +376,36 @@ pub async fn wait_gone(pid: i32) {
     wait_until(&format!("pid {pid} to end"), || !pid_running(pid)).await;
 }
 
+/// Writes an executable file at `path` (mode `0755`) from a child process so the test process
+/// never holds a writable file descriptor to its inode. A concurrent `fork()` from another test
+/// thread therefore cannot inherit a writer and trigger `ETXTBSY` when `path` is executed.
+pub fn write_executable(path: impl AsRef<Path>, content: impl AsRef<[u8]>) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let path = path.as_ref();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod -- 755 "$1""#, "write_executable"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("write_executable({}): spawn /bin/sh: {e}", path.display()));
+    let write_res = {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(content.as_ref())
+    };
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("write_executable({}): wait: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "write_executable({}) failed ({}): {}",
+        path.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    write_res.unwrap_or_else(|e| panic!("write_executable({}): write stdin: {e}", path.display()));
+}
+
 /// A key press with no modifiers.
 pub fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -432,5 +462,30 @@ mod tests {
         std::fs::create_dir_all(&fresh_mu).unwrap();
         sweep_stale_in(&root, std::time::Duration::from_secs(3600));
         assert!(fresh_mu.exists());
+    }
+
+    #[test]
+    fn write_executable_never_hits_etxtbsy_under_concurrent_forks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tmp();
+        let stop = Arc::new(AtomicBool::new(false));
+        let forker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::process::Command::new("/bin/sh").args(["-c", ":"]).status();
+                }
+            })
+        };
+        for i in 0..40 {
+            let script = dir.path().join(format!("s-{i}.sh"));
+            write_executable(&script, format!("#!/bin/sh\necho ok-{i}\n"));
+            let out = std::process::Command::new(&script).output().unwrap();
+            assert!(out.status.success(), "script {i} failed: {}", out.status);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("ok-{i}"));
+        }
+        stop.store(true, Ordering::Relaxed);
+        forker.join().unwrap();
     }
 }

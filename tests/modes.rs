@@ -392,7 +392,6 @@ impl Launcher {
 
 /// Sets `[task] launcher` and `launch = ["task"]` in the parent's `home` over a scripted launcher.
 fn launcher_for(home: &Path, result: Leaves) -> Launcher {
-    use std::os::unix::fs::PermissionsExt;
     let bare = mu_testutil::tmp();
     std::fs::create_dir_all(bare.join("empty-bin")).unwrap();
     std::fs::copy(home.join("models.toml"), bare.join("models.toml")).unwrap();
@@ -431,8 +430,7 @@ MU_HOME="$W" HOME="$W" MU_TEST_HOME="$W" '{mu}' --headless | tee -a '{log}'/from
         mu = env!("CARGO_BIN_EXE_mu"),
     );
     let launcher = home.join("launcher.sh");
-    std::fs::write(&launcher, script).unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mu_testutil::write_executable(&launcher, script);
     std::fs::write(
         home.join("config.toml"),
         format!("[task]\nlauncher = [{:?}]\nlaunch = [\"task\"]\n", launcher.display().to_string()),

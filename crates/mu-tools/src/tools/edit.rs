@@ -496,7 +496,7 @@ mod tests {
         std::fs::create_dir_all(&locked).unwrap();
         let file = locked.join("a.txt");
         std::fs::write(&file, "old\n").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap(); // allow-exec-mode: directory
         let request = |path: &std::path::Path| WriteRequest {
             absolute: path.to_path_buf(),
             display: "a.txt".into(),
@@ -509,7 +509,7 @@ mod tests {
         let writer = FsWriter::new(HashSet::new(), Permissions::default().gate(&d));
         let probe = std::fs::File::create(locked.join("probe")).is_ok();
         let res = writer.write(request(&file)).await;
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap(); // allow-exec-mode: directory
         if !probe {
             assert!(res.is_err(), "a write that cannot create its temp file must fail");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");

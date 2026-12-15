@@ -45,7 +45,7 @@ pub(crate) fn make_private_dir(p: &Path) -> std::io::Result<()> {
         Err(e) => return Err(e),
     }
     // The umask may have stripped bits.
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)) // allow-exec-mode: directory
 }
 
 pub(crate) fn ensure_dir(id: &str) -> std::io::Result<PathBuf> {

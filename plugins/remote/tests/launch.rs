@@ -8,7 +8,6 @@ mod common;
 use common::{MODEL, TempDir, home_with_key, mu, repo, sh, tmp};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -208,8 +207,7 @@ esac
         cut = b.cut_first,
     );
     let adapter = dir.join("adapter.sh");
-    std::fs::write(&adapter, script).unwrap();
-    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&adapter, script);
     let repos = b.repos.iter().map(|r| format!("{:?}", r.display().to_string())).collect::<Vec<_>>().join(", ");
     let config = dir.join("mu-remote.toml");
     std::fs::write(
@@ -374,13 +372,11 @@ fn an_untrusted_remote_refuses_an_unlisted_repository_and_a_config_with_credenti
 /// A worker's `mu`: reads the payload, makes a change, reports a tool call and then waits.
 fn waiting_mu(dir: &Path) -> PathBuf {
     let path = dir.join("fake-mu");
-    std::fs::write(
+    common::write_executable(
         &path,
         "#!/bin/sh\nIFS= read -r payload\necho changed > made.txt\n\
          echo '{\"type\":\"tool\",\"name\":\"t\",\"summary\":\"working\"}'\nexec sleep 60\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 

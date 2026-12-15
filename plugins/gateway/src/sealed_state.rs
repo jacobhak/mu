@@ -814,8 +814,7 @@ mod tests {
     /// A fake omp: reports its environment and writes a token where omp would, through `$HOME/$PI_CONFIG_DIR`.
     fn fake_omp(f: &Fixture, body: &str) -> PathBuf {
         let p = f.dir.join("fake-omp");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mu_testutil::write_executable(&p, format!("#!/bin/sh\n{body}\n"));
         p
     }
 

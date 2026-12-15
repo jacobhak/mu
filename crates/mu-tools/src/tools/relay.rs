@@ -656,7 +656,6 @@ mod tests {
 
     #[test]
     fn a_child_process_gets_its_answers_on_stdin() {
-        use std::os::unix::fs::PermissionsExt;
         local(async {
             let rig = rig();
             let base = std::env::temp_dir().join(format!("mu-relay-child-{}", uuid::Uuid::new_v4()));
@@ -669,8 +668,7 @@ IFS= read -r line
 escaped=$(printf '%s' "$line" | sed 's/"/\\"/g')
 printf '{"type":"result","text":"%s"}\n' "$escaped"
 "#;
-            std::fs::write(&exe, script).unwrap();
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mu_testutil::write_executable(&exe, script);
             let server = rig.server.clone();
             let out = crate::tools::subagent::run_child_observed(
                 crate::tools::subagent::ChildCmd::Local(exe),

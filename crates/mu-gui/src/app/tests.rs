@@ -4,7 +4,6 @@
 use super::*;
 use gpui::{Context, IntoElement, Render, TestAppContext, VisualTestContext};
 use std::cell::Cell;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 struct Blank;
@@ -24,16 +23,14 @@ fn fake_mu(dir: &Path, rows: &str, ignoring: &[&str]) -> PathBuf {
         d = dir.display(),
         ignoring = ignoring.join(" "),
     );
-    std::fs::write(&mu, script).unwrap();
-    std::fs::set_permissions(&mu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mu_testutil::write_executable(&mu, script);
     mu
 }
 
 /// A `mu` whose listing fails.
 fn failing_mu(dir: &Path) -> PathBuf {
     let mu = dir.join("mu");
-    std::fs::write(&mu, "#!/bin/sh\necho 'cannot read the run directory' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&mu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mu_testutil::write_executable(&mu, "#!/bin/sh\necho 'cannot read the run directory' >&2\nexit 1\n");
     mu
 }
 

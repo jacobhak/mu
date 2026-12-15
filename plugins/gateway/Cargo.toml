@@ -16,5 +16,8 @@ serde_json.workspace = true
 sha2_10.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "io-std", "io-util", "sync", "time", "process"] }
 
+[dev-dependencies]
+mu-testutil.workspace = true
+
 [lints]
 workspace = true

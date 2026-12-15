@@ -1078,13 +1078,11 @@ mod session_tests {
 
     #[test]
     fn remote_update_and_status_run_the_commands_the_source_offers() {
-        use std::os::unix::fs::PermissionsExt;
         mu_testutil::home();
         let dir = fresh_dir();
         let script = |name: &str, body: String| {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mu_testutil::write_executable(&p, format!("#!/bin/sh\n{body}\n"));
             p
         };
         let act = script(

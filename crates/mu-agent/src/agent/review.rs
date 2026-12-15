@@ -392,7 +392,6 @@ mod tests {
     use crate::testing::{agent_in, drain, git_repo};
     use mu_base::config::Configs;
     use mu_testutil::block_on_local as run;
-    use std::os::unix::fs::PermissionsExt;
 
     const RESULT: &str =
         r#"{"type":"result","isError":false,"text":"","data":{"verdict":"pass","summary":"all good","findings":[]}}"#;
@@ -487,8 +486,7 @@ mod tests {
                 "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\necho '{RESULT}'\n",
                 payload.display()
             );
-            std::fs::write(&child, script).unwrap();
-            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mu_testutil::write_executable(&child, script);
             let (mut a, mut rx) = agent_in(vec![], Configs::default(), RunConfig::default(), dir.clone());
             a.review_child = Some(child);
             review_cmd(&mut a).await;
@@ -516,8 +514,7 @@ mod tests {
             std::fs::write(dir.join("a.txt"), "two\n").unwrap();
             let child = dir.join("fake-mu");
             let result = r#"{"type":"result","isError":false,"text":"","data":{"verdict":"fail","summary":"s","findings":[{"title":"t","body":"b","file":"a.txt","priority":1,"confidence":1}]}}"#;
-            std::fs::write(&child, format!("#!/bin/sh\nIFS= read -r line\necho '{result}'\n")).unwrap();
-            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mu_testutil::write_executable(&child, format!("#!/bin/sh\nIFS= read -r line\necho '{result}'\n"));
             let fixed = Ok(assistant(vec![Block::text("fixed")], StopReason::Stop));
             let (mut a, mut rx) = agent_in(vec![fixed], Configs::default(), RunConfig::default(), dir.clone());
             a.review_child = Some(child);
@@ -556,8 +553,7 @@ mod tests {
             std::fs::write(dir.join("a.txt"), "two\n").unwrap();
             let child = dir.join("fake-mu");
             let result = r#"{"type":"result","isError":false,"text":"","data":{"verdict":"fail","summary":"s","findings":[{"title":"t","body":"b","file":"a.txt","priority":1,"confidence":1},{"title":"u","body":"c","file":"a.txt","priority":3,"confidence":1}]}}"#;
-            std::fs::write(&child, format!("#!/bin/sh\nIFS= read -r line\necho '{result}'\n")).unwrap();
-            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mu_testutil::write_executable(&child, format!("#!/bin/sh\nIFS= read -r line\necho '{result}'\n"));
             let fixed = Ok(assistant(vec![Block::text("fixed")], StopReason::Stop));
             let (mut a, mut rx) = agent_in(vec![fixed], Configs::default(), RunConfig::default(), dir.clone());
             a.review_child = Some(child);

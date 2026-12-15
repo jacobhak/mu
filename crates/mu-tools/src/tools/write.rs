@@ -161,7 +161,7 @@ mod tests {
         let d = dir();
         let p = d.join("run.sh");
         std::fs::write(&p, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); // allow-exec-mode: mode preservation test, not executed
         let t = tools(&d);
         let o = t.write(Args { path: p.display().to_string(), content: "#!/bin/sh\necho hi\n".into() }, None).await;
         assert!(!o.is_error, "{}", o.text);
