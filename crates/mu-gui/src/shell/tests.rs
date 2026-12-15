@@ -256,10 +256,10 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
     assert_eq!(mode(&shell, vcx), Find::Find("zz".into()));
     vcx.simulate_keystrokes("backspace");
     assert_eq!(mode(&shell, vcx), Find::Find("z".into()), "Backspace deletes");
-    vcx.simulate_input("y x");
-    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "alt-backspace" } else { "ctrl-backspace" });
+    vcx.simulate_input("y xy");
+    vcx.simulate_keystrokes("alt-backspace");
     assert_eq!(mode(&shell, vcx), Find::Find("zy ".into()), "word backspace deletes a word");
-    vcx.simulate_keystrokes("secondary-a");
+    vcx.simulate_keystrokes("cmd-a");
     vcx.simulate_input("q");
     assert_eq!(mode(&shell, vcx), Find::Find("q".into()), "Select All selects it all, and typing replaces it");
     vcx.simulate_keystrokes("escape");

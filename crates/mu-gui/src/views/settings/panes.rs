@@ -599,11 +599,8 @@ fn appearance(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
         .collect();
     let p = m.prefs;
     let per_project = if p.gui.project_rows == 0 { "All".to_string() } else { p.gui.project_rows.to_string() };
-    let hints = if cfg!(target_os = "macos") {
-        "Show numbers while ⌘ is held"
-    } else {
-        "Show numbers while Ctrl+Shift is held"
-    };
+    let hints =
+        if crate::keys::mac() { "Show numbers while ⌘ is held" } else { "Show numbers while Ctrl+Shift is held" };
     column()
         .child(titled_group(t, "Theme", group(t, rows)))
         .child(titled_group(

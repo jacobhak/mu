@@ -265,6 +265,31 @@ fn new_tabs_splits_and_closed_tiles_start_no_agent(cx: &mut TestAppContext) {
     assert!(env.agents().is_empty(), "no draft started an agent: {:?}", env.agents());
 }
 
+/// The Mac keyboard is the default on Linux: Super (Cmd) opens a tab and Ctrl+digit goes to one, and the Ctrl+Shift
+/// alternative still works.
+#[gpui::test]
+fn the_mac_shortcuts_drive_the_window_and_the_ctrl_shift_ones_stay(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let tabs = |app: &mut App| app.shell.read_with(&app.vcx, |s, _| (s.tab_count(), s.active_tab()));
+    app.press("cmd-t");
+    app.press("ctrl-shift-t");
+    assert_eq!(tabs(&mut app), (3, 2), "Cmd+T and Ctrl+Shift+T each open a tab");
+    app.press("ctrl-1");
+    assert_eq!(tabs(&mut app), (3, 0), "Ctrl+1 is tab 1");
+    app.press("ctrl-3");
+    assert_eq!(tabs(&mut app), (3, 2), "Ctrl+3 is tab 3");
+}
+
+#[gpui::test]
+fn native_keyboard_uses_the_hosts_tab_shortcuts(cx: &mut TestAppContext) {
+    let _env = Env::new("[gui]\nkeyboard = 'native'\n", model());
+    let mut app = App::launch(cx);
+    app.press("ctrl-shift-t");
+    app.press(if cfg!(target_os = "macos") { "ctrl-1" } else { "alt-1" });
+    assert_eq!(app.shell.read_with(&app.vcx, |s, _| (s.tab_count(), s.active_tab())), (2, 0));
+}
+
 #[gpui::test]
 fn the_setup_panels_text_field_edits_like_a_native_one_and_the_flow_reads_its_text(cx: &mut TestAppContext) {
     let _env = env();
@@ -280,13 +305,19 @@ fn the_setup_panels_text_field_edits_like_a_native_one_and_the_flow_reads_its_te
     app.press("enter");
     app.wait_for("a text field", |app| app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx).is_some()));
     app.type_text("some words");
-    app.press(if cfg!(target_os = "macos") { "alt-backspace" } else { "ctrl-backspace" });
+    app.press("alt-backspace");
     assert_eq!(app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx)), Some("some ".into()));
     assert_eq!(
         app.shell.read_with(&app.vcx, |s, _| s.setup_plain_text()),
         Some("some ".into()),
         "the flow's text follows the field"
     );
+    app.press("ctrl-a");
+    app.type_text("a ");
+    assert_eq!(app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx)), Some("a some ".into()));
+    app.press("cmd-a");
+    app.type_text("new");
+    assert_eq!(app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx)), Some("new".into()));
     app.press("escape");
     assert_eq!(app.shell.read_with(&app.vcx, |s, cx| s.setup_line_text(cx)), None, "Esc leaves the field");
 }
@@ -322,12 +353,12 @@ fn dragging_over_blocks_selects_them_and_cmd_c_copies_them(cx: &mut TestAppConte
     a_short_conversation(&mut app);
     let (from, to) = (app.bounds("block-prompt").unwrap().center(), app.bounds("block-reply").unwrap().center());
     app.drag(from, to);
-    app.press("secondary-c");
+    app.press("cmd-c");
     assert_eq!(app.clipboard().as_deref(), Some("hi\n\nhello from the fake"), "the blocks, in order");
     // a click elsewhere lets go: the key is the composer's again, which has nothing selected to copy
     app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string("kept".into()));
     app.vcx.simulate_click(from, gpui::Modifiers::none());
-    app.press("secondary-c");
+    app.press("cmd-c");
     assert_eq!(app.clipboard().as_deref(), Some("kept"), "a click clears the selection");
 }
 
@@ -494,7 +525,7 @@ fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &
     let view = app.session();
     let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, picture_png());
     app.vcx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(png)] });
-    app.press("secondary-v");
+    app.press("cmd-v");
     app.wait_for("the picture in the composer", |app| app.vcx.read_entity(&view, |v, cx| v.composer_images(cx) == 1));
     app.wait_for("its tile", |app| app.bounds("attachment-0").is_some());
     app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), "", "the text holds no marker"));
@@ -2159,6 +2190,29 @@ fn the_window_keys_open_next_and_close_windows(cx: &mut TestAppContext) {
     app.wait_for("a third window", |app| count_windows(app) == 3);
     app.press("ctrl-x 5 0");
     app.wait_for("a window closed", |app| count_windows(app) == 2);
+}
+
+#[gpui::test]
+fn closing_software_updates_leaves_the_main_window_open(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let main = app.window.window_id();
+    let updates = |app: &mut App| app.vcx.update(|_, cx| cx.windows().into_iter().find(|w| w.window_id() != main));
+    for menu in [false, true] {
+        app.shell.update(&mut app.vcx, |s, cx| s.software_updates(cx));
+        let handle = updates(&mut app).expect("the Software Updates window");
+        let mut front = VisualTestContext::from_window(handle, cx);
+        front.run_until_parked();
+        if menu {
+            front.update(|window, cx| {
+                window.dispatch_action(Box::new(crate::keys::Run { ctx: "window", name: "close_window" }), cx);
+            });
+        } else {
+            front.simulate_keystrokes("cmd-w");
+        }
+        app.wait_for("Software Updates to close", |app| updates(app).is_none());
+        assert_eq!(count_windows(&mut app), 1, "the main window is still open");
+    }
 }
 
 /// An agent a window shows is not attached a second time: opening it from another window of the profile brings

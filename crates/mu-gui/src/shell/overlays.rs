@@ -15,7 +15,7 @@ impl Shell {
     pub(super) fn full_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.focused_session().or(self.tab().last_session);
         let pr_diff_focused = matches!(self.tab().focused_view(), Some(ViewKind::PrDiff { .. }));
-        let mut items = palette::actions_for(&self.km, palette::MAC, pr_diff_focused);
+        let mut items = palette::actions_for(&self.km, crate::keys::mac(), pr_diff_focused);
         if let Some(view) = target.and_then(|key| self.sessions.get(&key)) {
             items.extend(view.read(cx).reference_actions());
         }

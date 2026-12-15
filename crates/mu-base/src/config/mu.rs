@@ -70,6 +70,9 @@ pub struct MuGui {
     pub zoom: u16,
     #[serde(deserialize_with = "lenient")]
     pub close_agent: CloseAgent,
+    /// Which keyboard layout the app's shortcuts follow on Linux; macOS always uses its own.
+    #[serde(deserialize_with = "lenient")]
+    pub keyboard: Keyboard,
 }
 
 impl Default for MuGui {
@@ -86,8 +89,24 @@ impl Default for MuGui {
             ask_layout: AskLayout::Tile,
             zoom: 100,
             close_agent: CloseAgent::Ask,
+            keyboard: Keyboard::Mac,
         }
     }
+}
+
+/// `[gui] keyboard`: the shortcut set the desktop app uses on Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Keyboard {
+    /// The macOS shortcuts, with the physical Super key as Command (`Super+T`, `Ctrl+1`, `Super+Enter`), shown as
+    /// `⌘T`. The `Ctrl+Shift` alternatives stay bound.
+    #[default]
+    Mac,
+    /// Linux's own: `Ctrl+Shift+T`, `Alt+1`, `Ctrl+Enter`, shown as words.
+    Native,
+}
+
+impl Word for Keyboard {
+    const WORDS: &'static [(&'static str, Self)] = &[("mac", Self::Mac), ("native", Self::Native)];
 }
 
 /// `[gui] close_agent` applies only to agents listed as idle when their last tile closes.
@@ -221,8 +240,12 @@ mod gui_tests {
                 ask_layout: AskLayout::Tile,
                 zoom: 125,
                 close_agent: CloseAgent::Ask,
+                keyboard: Keyboard::Mac,
             }
         );
+        assert_eq!(read("").keyboard, Keyboard::Mac);
+        assert_eq!(read("[gui]\nkeyboard = \"native\"").keyboard, Keyboard::Native);
+        assert_eq!(read("[gui]\nkeyboard = \"dvorak\"").keyboard, Keyboard::Mac);
         assert_eq!(read("[gui]\nclose_agent = \"keep\"").close_agent, CloseAgent::Keep);
         assert_eq!(read("[gui]\nclose_agent = \"stop\"").close_agent, CloseAgent::Stop);
         assert_eq!(read("[gui]\nclose_agent = \"never\"").close_agent, CloseAgent::Ask);

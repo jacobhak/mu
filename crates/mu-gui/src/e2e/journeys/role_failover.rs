@@ -136,12 +136,12 @@ fn failover_settings_save_the_global_wait_threshold_without_changing_roles(cx: &
 
     choose_row(&mut app, "Failover settings");
     app.wait_for("the threshold prompt prefilled with 30s", |app| threshold_text(app).as_deref() == Some("30s"));
-    app.press("secondary-a");
+    app.press("cmd-a");
     app.type_text("invalid");
     app.press("enter");
     assert_eq!(threshold_text(&app).as_deref(), Some("invalid"));
     assert_eq!(saved_models(&env), expected);
-    app.press("secondary-a");
+    app.press("cmd-a");
     app.type_text("2m");
     assert_eq!(threshold_text(&app).as_deref(), Some("2m"));
     app.press("enter");

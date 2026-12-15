@@ -43,8 +43,8 @@ fn agent(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 fn full_sections(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    let km = Keymap::defaults();
-    let mut items: Vec<Item> = palette::actions(&km, palette::MAC)
+    let km = crate::keys::defaults();
+    let mut items: Vec<Item> = palette::actions(&km, crate::keys::mac())
         .into_iter()
         .filter(|i| matches!(i, Item::Action { name, .. } if name.starts_with("split") || name.starts_with("focus_")))
         .collect();
@@ -121,7 +121,7 @@ fn save_layout(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 
 /// The full palette over every action, command, agent, layout and view, as the app builds it.
 fn full(km: &Keymap) -> Palette {
-    let mut items = palette::actions(km, palette::MAC);
+    let mut items = palette::actions(km, crate::keys::mac());
     items.extend(palette::commands(&commands()));
     items.extend(palette::agents(&agent_rows()));
     items.extend(palette::layouts(&layouts()));

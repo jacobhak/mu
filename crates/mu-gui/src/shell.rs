@@ -202,8 +202,10 @@ pub struct AgentOptions {
 
 /// The keys that resize a tile step by this share of the tab.
 const STEP: f32 = 0.05;
-const HOST_OS: gpui::OperatingSystem =
-    if cfg!(target_os = "macos") { gpui::OperatingSystem::Mac } else { gpui::OperatingSystem::Linux };
+
+fn host_os() -> gpui::OperatingSystem {
+    if crate::keys::mac() { gpui::OperatingSystem::Mac } else { gpui::OperatingSystem::Linux }
+}
 
 /// A directory as a tab names it: its last component, `~` for the home directory.
 fn project_name(cwd: &Path) -> Option<String> {
@@ -1623,6 +1625,11 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn tab_count(&self) -> usize {
         self.tabs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_tab(&self) -> usize {
+        self.active
     }
 
     /// The status bar's note (the tests).

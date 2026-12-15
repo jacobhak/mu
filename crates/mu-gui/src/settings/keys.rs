@@ -49,8 +49,8 @@ impl Table {
 
     /// Reads the rows again from the config, after a write. The search and the highlight stay.
     pub fn apply(&mut self, cfg: &MuKeys) {
-        let (km, warnings) = Keymap::build(cfg);
-        let defaults = Keymap::defaults();
+        let (km, warnings) = crate::keys::build(cfg);
+        let defaults = crate::keys::defaults();
         self.rows = keymap::all()
             .filter(|b| live(&km, b))
             .map(|b| Row {
@@ -303,7 +303,7 @@ mod tests {
         let c = cfg(&[("chat", "toggle_thinking", &["ctrl+f"])]);
         t.apply(&c);
         let r = &t.rows()[index(&t, "chat", "toggle_thinking")];
-        let ctrl_f = if cfg!(target_os = "macos") { "⌃F" } else { "Ctrl+F" };
+        let ctrl_f = if crate::keys::mac() { "⌃F" } else { "Ctrl+F" };
         assert_eq!((r.label.as_str(), r.overridden), (ctrl_f, true));
         assert_ne!(r.default, r.label);
     }

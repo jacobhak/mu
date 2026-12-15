@@ -569,7 +569,7 @@ fn pickable(row: Div, at: usize, pick: Option<&Pick>, hover: Option<Hsla>) -> An
         row,
         hover,
         press::KeyRoute::Bind(&mu_front::keymap::JOBS_OPEN),
-        move |ev, window, cx| pick(at, open_override(&ev.modifiers(), cx.platform_info().is_mac()), window, cx),
+        move |ev, window, cx| pick(at, open_override(&ev.modifiers(), crate::keys::mac()), window, cx),
     ))
     .debug_selector(move || format!("agent-row-{at}"))
     .into_any_element()

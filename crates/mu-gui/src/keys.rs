@@ -3,10 +3,37 @@
 //! that run one action, `Run`, carrying the bind's context and name.
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke};
-use mu_base::config::MuKeys;
+use mu_base::config::{Keyboard, MuKeys};
 use mu_front::keymap::{self, Bind, Chord, Keymap, Seq};
 use mu_front::keys::{Key, KeyCode, Mods};
+use std::cell::Cell;
 use std::rc::Rc;
+
+// GPUI installs bindings for the whole app. Hints on its UI thread must use the same keyboard in every window.
+thread_local! {
+    static MAC_KEYS: Cell<bool> = const { Cell::new(true) };
+}
+
+pub fn set_keyboard(k: Keyboard) {
+    MAC_KEYS.set(cfg!(target_os = "macos") || k == Keyboard::Mac);
+}
+
+pub fn mac() -> bool {
+    MAC_KEYS.get()
+}
+
+fn os() -> &'static str {
+    if mac() { "macos" } else { "linux" }
+}
+
+pub fn defaults() -> Keymap {
+    Keymap::defaults_for(os())
+}
+
+/// The keymap of `cfg` over the defaults of the app's shortcut set, and its warnings.
+pub fn build(cfg: &MuKeys) -> (Keymap, Vec<String>) {
+    Keymap::build_for(cfg, os())
+}
 
 /// What every key binding runs: the action `name` of the keymap context `ctx`. One action type for all
 /// of them, so a rebinding in `[keys]` needs no new type.
@@ -459,7 +486,7 @@ pub fn agent_bind(n: usize) -> Option<&'static Bind> {
 
 /// `primary_label` for the platform the app runs on.
 pub fn primary(km: &Keymap, b: &Bind) -> String {
-    primary_label(km, b, cfg!(target_os = "macos"))
+    primary_label(km, b, mac())
 }
 
 /// A primitive key spelt for the platform, as a hint shows it (`⎋`, `Esc`, `End`).
@@ -726,7 +753,7 @@ pub fn plain_warnings(warnings: Vec<String>) -> Vec<String> {
 /// Called again when Settings changes a key: GPUI has no way to unbind one, so a keystroke the earlier call bound
 /// that the new plan no longer has is bound to `NoAction` first (the new bindings come after it and win).
 pub fn install(cx: &mut App, cfg: &MuKeys) -> Vec<String> {
-    let (km, warnings) = Keymap::build(cfg);
+    let (km, warnings) = build(cfg);
     bind(cx, &km, plain_warnings(warnings))
 }
 
@@ -739,6 +766,46 @@ pub fn follow(cx: &mut App, km: &Keymap) -> bool {
     }
     bind(cx, km, Vec::new());
     true
+}
+
+// gpui-component picks its Input shortcuts at compile time, independently of the app keymap.
+#[cfg(target_os = "linux")]
+fn mac_input_keys() -> Vec<KeyBinding> {
+    use gpui_component::input as edit;
+    let input = Some("Input");
+    vec![
+        KeyBinding::new("cmd-a", edit::SelectAll, input),
+        KeyBinding::new("cmd-c", edit::Copy, input),
+        KeyBinding::new("cmd-c", edit::Copy, Some("Root")),
+        KeyBinding::new("cmd-x", edit::Cut, input),
+        KeyBinding::new("cmd-v", edit::Paste, input),
+        KeyBinding::new("cmd-z", edit::Undo, input),
+        KeyBinding::new("cmd-shift-z", edit::Redo, input),
+        KeyBinding::new("ctrl-a", edit::MoveHome, input),
+        KeyBinding::new("ctrl-e", edit::MoveEnd, input),
+        KeyBinding::new("ctrl-shift-a", edit::SelectToStartOfLine, input),
+        KeyBinding::new("ctrl-shift-e", edit::SelectToEndOfLine, input),
+        KeyBinding::new("ctrl-backspace", edit::Backspace, input),
+        KeyBinding::new("cmd-backspace", edit::DeleteToBeginningOfLine, input),
+        KeyBinding::new("cmd-delete", edit::DeleteToEndOfLine, input),
+        KeyBinding::new("alt-backspace", edit::DeleteToPreviousWordStart, input),
+        KeyBinding::new("alt-delete", edit::DeleteToNextWordEnd, input),
+        KeyBinding::new("alt-left", edit::MoveToPreviousWord, input),
+        KeyBinding::new("alt-right", edit::MoveToNextWord, input),
+        KeyBinding::new("cmd-left", edit::MoveHome, input),
+        KeyBinding::new("cmd-right", edit::MoveEnd, input),
+        KeyBinding::new("cmd-up", edit::MoveToStart, input),
+        KeyBinding::new("cmd-down", edit::MoveToEnd, input),
+        KeyBinding::new("cmd-shift-left", edit::SelectToStartOfLine, input),
+        KeyBinding::new("cmd-shift-right", edit::SelectToEndOfLine, input),
+        KeyBinding::new("cmd-shift-up", edit::SelectToStart, input),
+        KeyBinding::new("cmd-shift-down", edit::SelectToEnd, input),
+        KeyBinding::new("cmd-]", edit::Indent, input),
+        KeyBinding::new("cmd-[", edit::Outdent, input),
+        KeyBinding::new("cmd-f", edit::Search, input),
+        KeyBinding::new("cmd-shift-f", edit::Replace, input),
+        KeyBinding::new("cmd-.", edit::ToggleCodeActions, input),
+    ]
 }
 
 fn bind(cx: &mut App, km: &Keymap, mut warnings: Vec<String>) -> Vec<String> {
@@ -788,6 +855,10 @@ fn bind(cx: &mut App, km: &Keymap, mut warnings: Vec<String>) -> Vec<String> {
         // window's context out-ranks the Root's; the binds of the keymap in deeper contexts (`chat.complete`) still win.
         bindings.push(KeyBinding::new("tab", gpui::NoAction {}, Some("window")));
         bindings.push(KeyBinding::new("shift-tab", gpui::NoAction {}, Some("window")));
+        #[cfg(target_os = "linux")]
+        if mac() {
+            bindings.extend(mac_input_keys());
+        }
     }
     if !bindings.is_empty() {
         cx.bind_keys(bindings);
@@ -819,19 +890,42 @@ mod tests {
 
     #[test]
     fn the_number_keys_go_to_the_agent_list_and_the_tabs_move_aside() {
-        let planned = plan(&Keymap::defaults());
-        let has = |name: &str, keys: &str| {
+        let has = |planned: &[Planned], name: &str, keys: &str| {
             planned.iter().any(|p| p.ctx == "window" && p.name == name && p.keystrokes == keys)
         };
-        if cfg!(target_os = "macos") {
-            assert!(has("agent_1", "cmd-1") && has("tab_1", "ctrl-1"));
-            assert!(!planned.iter().any(|p| p.keystrokes == "alt-1"), "Option+1 types a character on macOS");
-        } else {
-            assert!(has("agent_1", "ctrl-shift-1") && has("tab_1", "alt-1"));
-        }
-        let held = |m: Mods| holds_modifiers_of(&Keymap::defaults(), &mu_front::keymap::WINDOW_AGENT_1, m);
+        let mac = plan(&Keymap::defaults_for("macos"));
+        assert!(has(&mac, "agent_1", "cmd-1") && has(&mac, "tab_1", "ctrl-1"));
+        assert!(!mac.iter().any(|p| p.keystrokes == "alt-1"), "Option+1 types a character on macOS");
+        let linux = plan(&Keymap::defaults_for("linux"));
+        assert!(has(&linux, "agent_1", "ctrl-shift-1") && has(&linux, "tab_1", "alt-1"));
+        let held = |m: Mods| holds_modifiers_of(&defaults(), &mu_front::keymap::WINDOW_AGENT_1, m);
         assert!(held(Mods::SUPER) && held(Mods::CTRL | Mods::SHIFT), "both platforms' modifiers show the numbers");
         assert!(!held(Mods::NONE) && !held(Mods::CTRL));
+    }
+
+    #[test]
+    fn the_mac_keyboard_on_linux_binds_super_and_keeps_ctrl_shift() {
+        let planned = plan(&Keymap::defaults_for("macos"));
+        let has = |name: &str, keys: &str| planned.iter().any(|p| p.name == name && p.keystrokes == keys);
+        assert!(has("new_tab", "cmd-t") && has("new_tab", "ctrl-shift-t"), "Super+T and Ctrl+Shift+T");
+        assert!(has("agent_palette", "cmd-p") && has("agent_palette", "ctrl-shift-p"));
+        assert!(has("post", "cmd-enter") && has("post", "ctrl-enter"), "the macOS-only Cmd+Enter binds");
+        // GPUI's `cmd` is the platform modifier: the Super key on Linux.
+        let ks = Keystroke::parse_with_os("cmd-t", OperatingSystem::Linux).expect("parses");
+        assert!(ks.modifiers.platform && !ks.modifiers.control);
+        assert_eq!(key_of(&ks), Some(Key::new(KeyCode::Char('t'), Mods::SUPER)));
+    }
+
+    #[test]
+    fn hints_read_as_command_on_the_mac_keyboard_and_as_words_on_native_linux() {
+        let new_tab = &mu_front::keymap::WINDOW_NEW_TAB;
+        let mac = Keymap::defaults_for("macos");
+        let linux = Keymap::defaults_for("linux");
+        assert_eq!(primary_label(&mac, new_tab, true), "⌘T");
+        assert_eq!(primary_label(&linux, new_tab, false), "Ctrl+Shift+T");
+        let tab_1 = &mu_front::keymap::WINDOW_TAB_1;
+        assert_eq!(primary_label(&mac, tab_1, true), "⌃1");
+        assert_eq!(primary_label(&linux, tab_1, false), "Alt+1");
     }
 
     #[test]
@@ -1036,7 +1130,7 @@ mod pressed {
             window.focus(&focus, cx);
             Probe { ctx: "app", focus, got: sink }
         });
-        let planned = plan(&Keymap::defaults());
+        let planned = plan(&defaults());
         // the golden and the plan agree: a bind of the golden is planned, or is a plain letter that is typed
         for (ctx, name) in golden() {
             let any = planned.iter().any(|p| p.ctx == ctx && p.name == name);

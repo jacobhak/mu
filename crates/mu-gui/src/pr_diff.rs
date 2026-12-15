@@ -230,7 +230,7 @@ impl PrDiff {
             folded,
             commit,
             focus: cx.focus_handle(),
-            km: std::rc::Rc::new(mu_front::keymap::Keymap::defaults()),
+            km: std::rc::Rc::new(crate::keys::defaults()),
             hints: true,
             pane: Pane::new("pr-diff", &cx.entity(), Self::draw, cx),
             area: Area::Files,

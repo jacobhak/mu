@@ -84,7 +84,7 @@ pub fn view(c: &ViewCtx, doc: &Doc, input: &Input, press: &Press) -> AnyElement 
             |_, _, _| false,
         ));
     let (external, save) = (press.clone(), press.clone());
-    let save_key = if cfg!(target_os = "macos") { "s-s" } else { "C-s" };
+    let save_key = if crate::keys::mac() { "s-s" } else { "C-s" };
     let external_key = match c.hint_label(&mu_front::keymap::EDIT_EXTERNAL) {
         Some(label) => super::key_hint_inline(t, &label),
         None => super::shortcut(t, "C-g"),

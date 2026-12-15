@@ -405,7 +405,7 @@ impl Shell {
         let profile = self.home.profile().map_or_else(|| "μ".to_string(), |p| format!("μ {p}"));
         let pending = window
             .pending_input_keystrokes()
-            .map(|k| k.iter().map(|k| k.unparse(HOST_OS)).collect::<Vec<_>>().join(" "))
+            .map(|k| k.iter().map(|k| k.unparse(host_os())).collect::<Vec<_>>().join(" "))
             // gate: allow(swallowed-error) no pending keystroke shows nothing: an empty string
             .unwrap_or_default();
         // The account's quota, from the session the focus has (else the tab's last): it is the same for every session

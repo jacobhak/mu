@@ -42,7 +42,13 @@ fn every_default_chord_matches_its_key() {
     let km = Keymap::defaults();
     for b in all() {
         let seqs = km.seqs(b);
-        assert_eq!(seqs.len(), this_platform(b).count(), "{}.{}: every default parses", b.ctx, b.name);
+        assert_eq!(
+            seqs.len(),
+            on_platform(b, std::env::consts::OS).count(),
+            "{}.{}: every default parses",
+            b.ctx,
+            b.name
+        );
         for s in seqs {
             match s.single() {
                 Some(c) => assert!(km.hit(b, &c.key()), "{}.{} misses {}", b.ctx, b.name, c.label()),
@@ -86,7 +92,7 @@ fn a_cmd_chord_is_the_super_modifier() {
     assert_eq!(k, Chord::parse("win+k").unwrap());
     assert_eq!(k, Chord::of_key(&super_k));
     assert_eq!(k.label(), "Super+k");
-    let (km, w) = build(&cfg(&[("chat", "queue", &["cmd+k"])]));
+    let (km, w) = Keymap::build(&cfg(&[("chat", "queue", &["cmd+k"])]));
     assert!(w.is_empty(), "{w:?}");
     assert!(km.hit(&QUEUE, &super_k));
     assert!(!km.hit(&QUEUE, &Key::new(KeyCode::Char('k'), Mods::CTRL)));
@@ -95,7 +101,7 @@ fn a_cmd_chord_is_the_super_modifier() {
 
 #[test]
 fn a_rebinding_that_collides_is_warned_about_with_the_binds_in_declaration_order() {
-    let warn = |entries: &[(&str, &str, &[&str])]| build(&cfg(entries)).1;
+    let warn = |entries: &[(&str, &str, &[&str])]| Keymap::build(&cfg(entries)).1;
     assert!(warn(&[]).is_empty(), "the defaults share chords across contexts without a warning");
     assert!(warn(&[("chat", "queue", &["ctrl+q"])]).is_empty(), "an unchanged chord collides with nothing");
     assert_eq!(
