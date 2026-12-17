@@ -25,6 +25,8 @@ const PR_FILE_LIMIT: usize = 3000;
 const COMMIT_FILE_LIMIT: usize = 3000;
 const COMPARE_FILE_LIMIT: usize = 300;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_LOG_BYTES: usize = 64 * 1024;
+const MAX_LOG_LINES: usize = 200;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -269,6 +271,35 @@ impl Client {
         }))
     }
 
+    pub async fn search_prs(&self, query: &str, limit: u32) -> Result<Vec<PrSummary>> {
+        let trimmed = query.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let q = if lower.contains("is:pr") || lower.contains("type:pr") {
+            trimmed.to_string()
+        } else if trimmed.is_empty() {
+            "is:pr is:open sort:updated-desc".to_string()
+        } else {
+            format!("is:pr {trimmed} sort:updated-desc")
+        };
+        let vars = Map::from_iter([("q".into(), json!(q)), ("limit".into(), json!(limit.clamp(1, 100)))]);
+        let fields = format!("nodes{{... on PullRequest{{repository{{name owner{{login}}}} {PR_FIELDS}}}}}");
+        let data = self
+            .graphql(
+                format!("query($q:String!,$limit:Int!){{search(query:$q,type:ISSUE,first:$limit){{{fields}}}}}"),
+                vars,
+            )
+            .await?;
+        Ok(data["search"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| {
+                let repo = Repo::github(n["repository"]["owner"]["login"].as_str()?, n["repository"]["name"].as_str()?);
+                parse_pr(&repo, n)
+            })
+            .collect())
+    }
+
     /// For each branch, the PRs whose head it is (newest first, open and closed alike). A PR from a fork whose
     /// branch has the same name is not the branch's: only heads owned by `repo`'s owner count.
     pub async fn prs_for_heads(&self, repo: &Repo, branches: &[String]) -> Result<Vec<(String, Vec<PrSummary>)>> {
@@ -381,6 +412,25 @@ impl Client {
             return Err(Error::Refused("File is too large to expand".into()));
         }
         String::from_utf8(reply.body).map_err(|_| Error::Refused("Binary file cannot be expanded".into()))
+    }
+
+    /// Tail of a GitHub Actions job log, capped to the last lines so large logs stay bounded.
+    pub async fn check_run_log(&self, repo: &Repo, job_id: u64) -> Result<String> {
+        let id = job_id.to_string();
+        let url = self.files_url(repo, &["actions", "jobs", &id, "logs"])?;
+        let reply = self.send_with_accept(Method::GET, url.as_str(), None, false, "text/plain").await?;
+        let text = String::from_utf8_lossy(&reply.body);
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(MAX_LOG_LINES);
+        let mut tail = lines[start..].join("\n");
+        if tail.len() > MAX_LOG_BYTES {
+            let mut cut = tail.len() - MAX_LOG_BYTES;
+            while cut < tail.len() && !tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            tail = tail[cut..].to_string();
+        }
+        Ok(tail)
     }
 
     fn files_url(&self, repo: &Repo, suffix: &[&str]) -> Result<reqwest::Url> {
@@ -809,6 +859,74 @@ impl Client {
         self.rest(Method::POST, &path, Some(json!({"body": body}))).await.map(|_| ())
     }
 
+    pub async fn update_conversation_comment(&self, repo: &Repo, id: u64, body: &str) -> Result<()> {
+        let path = format!("/repos/{repo}/issues/comments/{id}");
+        self.rest(Method::PATCH, &path, Some(json!({"body": body}))).await.map(|_| ())
+    }
+
+    pub async fn delete_conversation_comment(&self, repo: &Repo, id: u64) -> Result<()> {
+        let path = format!("/repos/{repo}/issues/comments/{id}");
+        self.rest(Method::DELETE, &path, None).await.map(|_| ())
+    }
+
+    pub async fn add_single_line_comment(&self, detail: &PrDetail, anchor: &ReviewLine, body: &str) -> Result<()> {
+        if anchor.line == 0 || anchor.start.is_some_and(|(line, _)| line == 0) {
+            return Err(Error::Refused("A review comment needs a diff line.".into()));
+        }
+        let side = |side| match side {
+            DiffSide::Left => "LEFT",
+            DiffSide::Right => "RIGHT",
+        };
+        let mut payload = json!({
+            "commit_id": detail.summary.head_sha,
+            "path": anchor.path,
+            "line": anchor.line,
+            "side": side(anchor.side),
+            "body": body,
+        });
+        if let Some((line, diff_side)) = anchor.start {
+            payload["start_line"] = json!(line);
+            payload["start_side"] = json!(side(diff_side));
+        }
+        let path = format!("/repos/{}/pulls/{}/comments", detail.summary.repo, detail.summary.number);
+        self.rest(Method::POST, &path, Some(payload)).await.map(|_| ())
+    }
+
+    pub async fn add_file_comment(&self, detail: &PrDetail, path: &str, body: &str, pending: bool) -> Result<()> {
+        if pending {
+            let mut thread = json!({"path": path, "subjectType": "FILE", "body": body});
+            if let Some(review) = &detail.pending_review {
+                thread["pullRequestReviewId"] = json!(review.id);
+                self.mutate("addPullRequestReviewThread", "AddPullRequestReviewThreadInput", thread).await
+            } else {
+                self.mutate(
+                    "addPullRequestReview",
+                    "AddPullRequestReviewInput",
+                    json!({"pullRequestId": detail.id, "commitOID": detail.summary.head_sha, "threads": [thread]}),
+                )
+                .await
+            }
+        } else {
+            let payload = json!({
+                "commit_id": detail.summary.head_sha,
+                "path": path,
+                "subject_type": "file",
+                "body": body,
+            });
+            let url = format!("/repos/{}/pulls/{}/comments", detail.summary.repo, detail.summary.number);
+            self.rest(Method::POST, &url, Some(payload)).await.map(|_| ())
+        }
+    }
+
+    pub async fn update_pending_comment(&self, id: &str, body: &str) -> Result<()> {
+        self.mutate(
+            "updatePullRequestReviewComment",
+            "UpdatePullRequestReviewCommentInput",
+            json!({"pullRequestReviewCommentId": id, "body": body}),
+        )
+        .await
+    }
+
     pub async fn add_pending_line(&self, detail: &PrDetail, anchor: &ReviewLine, body: &str) -> Result<()> {
         if anchor.line == 0 || anchor.start.is_some_and(|(line, _)| line == 0) {
             return Err(Error::Refused("A review comment needs a diff line.".into()));
@@ -1213,7 +1331,7 @@ const PR_DETAIL_FIELDS: &str = "
     reviews(last:100){totalCount nodes{databaseId:fullDatabaseId author{login} state submittedAt body}}
     viewerLatestReview{id state commit{oid} comments(first:1){totalCount}}
     reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login} ...on Team{name slug organization{login}}}}}
-    comments(last:100){totalCount nodes{id databaseId:fullDatabaseId author{login} createdAt body}}
+    comments(last:100){totalCount nodes{id databaseId:fullDatabaseId author{login} createdAt body viewerCanUpdate viewerCanDelete}}
 ";
 
 const THREAD_COMMENT_FIELDS: &str = "id databaseId:fullDatabaseId author{login} createdAt body state
@@ -1530,6 +1648,8 @@ fn parse_comment(n: &Value) -> Comment {
         path: n["path"].as_str().map(str::to_string),
         line: parse_line(&n["line"]).or_else(|| parse_line(&n["originalLine"])),
         is_outdated: n["outdated"].as_bool().unwrap_or_default(),
+        viewer_can_update: n["viewerCanUpdate"].as_bool().unwrap_or_default(),
+        viewer_can_delete: n["viewerCanDelete"].as_bool().unwrap_or_default(),
     }
 }
 

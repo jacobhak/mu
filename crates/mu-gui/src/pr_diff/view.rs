@@ -1,8 +1,8 @@
-use super::{Area, PrDiff, Scope, thread_line, write::DraftKind};
+use super::{Area, FileEntry, PrDiff, Scope, thread_line, write::DraftKind};
 use crate::pane::Pane;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{buttons, copy, note_line, press};
-use crate::views::diff::{EXPAND_STEP, ExpandDir, GapInfo};
+use crate::views::diff::{EXPAND_STEP, ExpandDir, GapInfo, SplitRow, render_comment_body};
 use crate::views::{Icon, card, icon, mono, row, row_fg, separator, small, ui};
 use crate::zoom::pt;
 use gpui::prelude::*;
@@ -37,6 +37,8 @@ fn control(
 
 impl PrDiff {
     pub(super) fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let filter_input = self.ensure_filter_input(window, cx);
+        let find_input = self.find_open.then(|| self.ensure_find_input(window, cx));
         let t = &self.t;
         let summary = &self.detail.summary;
         let title = format!("#{} {}", summary.number, summary.title);
@@ -65,6 +67,7 @@ impl PrDiff {
                     .chain(&self.file_error)
                     .chain(&self.viewed_error)
                     .chain(&self.write_error)
+                    .chain(&self.info_note)
                     .map(|note| note_line(t, note)),
             )
             .children(self.incomplete.as_ref().map(|message| small(t).child(message.clone())))
@@ -78,8 +81,8 @@ impl PrDiff {
                     .flex_1()
                     .min_h_0()
                     .gap(pt(metrics::PAD))
-                    .children(submit.is_none().then(|| self.files_view(cx)))
-                    .child(self.patch_view(cx))
+                    .children(submit.is_none().then(|| self.files_view(filter_input, cx)))
+                    .child(self.patch_view(find_input, window, cx))
                     .children(submit.map(|draft| {
                         self.editor(draft, window, cx).flex_none().w(pt(metrics::PR_BAR_W)).max_w(gpui::relative(0.55))
                     })),
@@ -231,7 +234,7 @@ impl PrDiff {
             .child(self.action_control("submit-review", "Submit review", Action::PrDiffReview, self.write_reason(), cx))
     }
 
-    fn files_view(&self, cx: &mut Context<Self>) -> Div {
+    fn files_view(&self, filter_input: gpui::Entity<crate::views::line::Line>, cx: &mut Context<Self>) -> Div {
         let t = &self.t;
         let viewed = self.viewed.as_ref().filter(|_| self.scope == Scope::Whole).map(|_| {
             let n = self.files.iter().filter(|file| self.is_viewed(file)).count();
@@ -252,10 +255,15 @@ impl PrDiff {
                     .child(ui(t).flex_1().child("Files"))
                     .children(viewed),
             )
+            .child(div().px(pt(metrics::STACK)).pb(pt(metrics::GRID)).child(filter_input))
             .children(self.loading.then(|| small(t).p(pt(metrics::STACK)).child("Loading files…")))
             .children(
                 (!self.loading && self.files_error.is_none() && self.files.is_empty())
                     .then(|| small(t).p(pt(metrics::STACK)).child("No changed files in this scope")),
+            )
+            .children(
+                (!self.loading && !self.files.is_empty() && self.file_entries.is_empty())
+                    .then(|| small(t).p(pt(metrics::STACK)).child("No files match the filter")),
             )
             .children(
                 self.files_error
@@ -265,12 +273,29 @@ impl PrDiff {
             .child(list(self.file_list.clone(), cx.processor(|tile, i, _, cx| tile.file_row(i, cx))).flex_1().min_h_0())
     }
 
-    fn file_row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn file_row(&self, entry_idx: usize, cx: &mut Context<Self>) -> AnyElement {
         let _frame = crate::guard::Render::begin();
-        let file = &self.files[i];
         let t = &self.t;
+        let i = match self.file_entries.get(entry_idx) {
+            Some(FileEntry::Dir(dir)) => {
+                return div()
+                    .px(pt(metrics::STACK))
+                    .pt(pt(metrics::GRID))
+                    .pb(pt(metrics::GRID / 2.))
+                    .child(press::truncated(
+                        press::item_id("review-dir", entry_idx),
+                        small(t).text_color(t.tertiary).child(dir.clone()),
+                        dir.clone(),
+                    ))
+                    .into_any_element();
+            }
+            Some(FileEntry::File(i)) => *i,
+            None => return div().into_any_element(),
+        };
+        let file = &self.files[i];
         let selected = self.file == Some(i);
         let focused = self.area == Area::Files;
+        let has_dir = file.filename.contains('/');
         let name = file.filename.rsplit('/').next().unwrap_or(&file.filename);
         let state = match self.viewed.as_ref().and_then(|viewed| viewed.get(&file.filename)) {
             Some(mu_github::ViewedState::Viewed) => "✓",
@@ -280,6 +305,7 @@ impl PrDiff {
         let id = press::item_id("review-file", i);
         let file_row = row(t, selected, focused)
             .min_w_0()
+            .when(has_dir, |d| d.pl(pt(metrics::PAD)))
             .children(
                 (self.scope == Scope::Whole && self.viewed.is_some())
                     .then(|| small(t).text_color(row_fg(t, selected, focused, t.label)).child(state)),
@@ -321,7 +347,12 @@ impl PrDiff {
         .into_any_element()
     }
 
-    fn patch_view(&self, cx: &mut Context<Self>) -> Div {
+    fn patch_view(
+        &self,
+        find_input: Option<gpui::Entity<crate::views::line::Line>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = &self.t;
         let out = card(t).flex().flex_col().flex_1().min_w_0().min_h_0().overflow_hidden();
         let Some(file) = self.selected_file() else { return out };
@@ -331,12 +362,61 @@ impl PrDiff {
             .map_or_else(|| file.filename.clone(), |prev| format!("{prev} → {}", file.filename));
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(pt(metrics::GRID))
             .p(pt(metrics::STACK))
             .child(press::truncated("patch-path", mono(t).flex_1().child(path.clone()), path))
             .child(small(t).text_color(t.ok).child(format!("+{}", file.additions)))
-            .child(small(t).text_color(t.err).child(format!("−{}", file.deletions)));
+            .child(small(t).text_color(t.err).child(format!("−{}", file.deletions)))
+            .child(self.action_control("diff-find", "Find", Action::PrDiffFind, None, cx))
+            .child(self.action_control(
+                "diff-copy",
+                "Copy",
+                Action::PrDiffCopy,
+                self.line.is_none().then_some("Select a diff line first"),
+                cx,
+            ))
+            .child(self.action_control(
+                "file-comment",
+                "Comment on file",
+                Action::PrDiffFileComment,
+                self.file_comment_reason().or(self.write_reason()),
+                cx,
+            ));
+        let find_bar = find_input.map(|input| {
+            let status = if self.find_query.trim().is_empty() {
+                String::new()
+            } else if self.find_matches.is_empty() {
+                "No matches".into()
+            } else {
+                format!("{} of {}", self.find_at + 1, self.find_matches.len())
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(pt(metrics::GRID))
+                .px(pt(metrics::STACK))
+                .py(pt(metrics::GRID))
+                .bg(t.fill_faint)
+                .child(div().flex_1().min_w_0().child(input))
+                .children((!status.is_empty()).then(|| small(t).text_color(t.secondary).child(status)))
+                .child(control(
+                    t,
+                    "close-find",
+                    "Close",
+                    false,
+                    None,
+                    Action::PrDiffCancelWrite,
+                    cx.listener(|tile, _, window, cx| {
+                        tile.find_open = false;
+                        tile.find_query.clear();
+                        tile.find_matches.clear();
+                        tile.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                ))
+        });
         let expand = self.patch.large.then(|| {
             control(
                 t,
@@ -354,13 +434,43 @@ impl PrDiff {
                 }),
             )
         });
+        let make_load_full = |cx: &mut Context<Self>| {
+            let loading = self.is_loading_file(&file.filename);
+            control(
+                t,
+                "load-full-file",
+                if loading { "Loading file…" } else { "Load full file" },
+                false,
+                loading.then_some("Fetching file contents from GitHub").or(self.editor_reason()),
+                Action::PrDiffSelect,
+                cx.listener(|tile, _, window, cx| {
+                    tile.focus.focus(window, cx);
+                    tile.load_full_file(cx);
+                }),
+            )
+        };
+        let load_full_missing = (file.patch.is_none() && !self.patch.full_file).then(|| make_load_full(cx));
+        let load_full_limited = (self.patch.limited && !self.patch.full_file).then(|| make_load_full(cx));
+        let file_draft = self
+            .draft
+            .as_ref()
+            .filter(|draft| matches!(&draft.kind, DraftKind::File { path, .. } if path == &file.filename));
         out.child(header)
             .child(separator(t))
+            .children(find_bar)
             .children(
-                file.patch
-                    .is_none()
-                    .then(|| small(t).p(pt(metrics::STACK)).child("Binary file or patch too large for GitHub.")),
+                file_draft.map(|draft| self.editor(draft, window, cx).mx(pt(metrics::STACK)).my(pt(metrics::GRID))),
             )
+            .children(load_full_missing.map(|btn| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(pt(metrics::GRID))
+                    .p(pt(metrics::STACK))
+                    .child(small(t).child("Patch omitted by GitHub (large, renamed, or binary file)."))
+                    .child(btn)
+            }))
             .children(expand.map(|control| {
                 div()
                     .flex()
@@ -371,8 +481,15 @@ impl PrDiff {
                     .child(small(t).child("Preview of a large diff"))
                     .child(control)
             }))
-            .children(self.patch.limited.then(|| {
-                small(t).p(pt(metrics::STACK)).child("Only part of this diff is shown. Open the full diff on GitHub.")
+            .children(load_full_limited.map(|btn| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(pt(metrics::GRID))
+                    .p(pt(metrics::STACK))
+                    .child(small(t).child("Only part of this diff is shown."))
+                    .child(btn)
             }))
             .child(
                 list(self.patch_list.clone(), cx.processor(|tile, i, window, cx| tile.patch_row(i, window, cx)))
@@ -382,40 +499,61 @@ impl PrDiff {
             )
     }
 
-    fn patch_row(&self, i: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn patch_row(&self, vis_i: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let _frame = crate::guard::Render::begin();
-        let count = self.patch.row_count();
+        let count = self.visual_row_count();
         let pending_at = count + self.patch.unplaced.len();
-        if i >= pending_at {
+        if vis_i >= pending_at {
             return column()
                 .children(
-                    (i == pending_at).then(|| {
-                        small(&self.t).p(pt(metrics::STACK)).child("Pending comments outside the loaded lines")
-                    }),
+                    (vis_i == pending_at)
+                        .then(|| small(&self.t).p(pt(metrics::STACK)).child("File & unplaced pending comments")),
                 )
-                .child(self.pending_view(self.patch.unplaced_pending[i - pending_at], i, cx))
+                .child(self.pending_view(
+                    self.patch.unplaced_pending[vis_i - pending_at],
+                    self.patch.row_count() + self.patch.unplaced.len() + (vis_i - pending_at),
+                    window,
+                    cx,
+                ))
                 .into_any_element();
         }
-        if i >= count {
+        if vis_i >= count {
             return column()
                 .children(
-                    (i == count)
-                        .then(|| small(&self.t).p(pt(metrics::STACK)).child("Threads outside the loaded lines")),
+                    (vis_i == count)
+                        .then(|| small(&self.t).p(pt(metrics::STACK)).child("File & unplaced review threads")),
                 )
-                .child(self.thread_view(self.patch.unplaced[i - count], i, window, cx))
+                .child(self.thread_view(
+                    self.patch.unplaced[vis_i - count],
+                    self.patch.row_count() + (vis_i - count),
+                    window,
+                    cx,
+                ))
                 .into_any_element();
         }
         let Some(rows) = &self.patch.rows else { return div().into_any_element() };
-        if let Some(gap) = rows.gap(i) {
-            return self.gap_row(i, gap, cx);
+        let (primary_i, split_row) = if self.split_view {
+            let Some(sr) = self.patch.split_rows.get(vis_i) else { return div().into_any_element() };
+            (sr.primary_row(), Some(sr))
+        } else {
+            (vis_i, None)
+        };
+        if let Some(gap) = rows.gap(primary_i) {
+            return self.gap_row(primary_i, gap, cx);
         }
-        let selected = self.area == Area::Patch && (self.line == Some(i) || self.range_selects(i));
-        let commentable = rows.is_commentable(i);
-        let comment_button = commentable.then(|| self.line_comment_button(i, selected, cx)).flatten();
-        let row = rows.render(&self.t, i, selected, comment_button);
-        let line = if rows.address(i).is_some_and(|at| at.left.is_some() || at.right.is_some()) {
+        let is_selected = |r: usize| self.area == Area::Patch && (self.line == Some(r) || self.range_selects(r));
+        let is_matched = |r: usize| self.find_matches.contains(&r);
+        let selected = is_selected(primary_i);
+        let commentable = rows.is_commentable(primary_i);
+        let comment_button = commentable.then(|| self.line_comment_button(primary_i, selected, cx)).flatten();
+        let row = if let Some(sr) = split_row {
+            rows.render_split(&self.t, sr, is_selected, is_matched, comment_button)
+        } else {
+            rows.render(&self.t, primary_i, selected, is_matched(primary_i), comment_button)
+        };
+        let line = if rows.address(primary_i).is_some_and(|at| at.left.is_some() || at.right.is_some()) {
             press::pressable_fill(
-                press::item_id("select-line", i),
+                press::item_id("select-line", vis_i),
                 div().group("diff-row").w_full().min_w_0().child(row),
                 None,
                 press::KeyRoute::Nav("Move through diff lines"),
@@ -427,16 +565,16 @@ impl PrDiff {
                     if ev.modifiers().shift
                         && tile.area == Area::Patch
                         && let Some(anchor) = tile.range.or(tile.line)
-                        && tile.range_endpoints(anchor, i).is_some()
+                        && tile.range_endpoints(anchor, primary_i).is_some()
                     {
                         tile.range = Some(anchor);
-                        tile.select_line(i, None);
+                        tile.select_line(primary_i, None);
                         cx.notify();
                         return;
                     }
                     tile.area = Area::Patch;
                     tile.clear_range();
-                    tile.select_line(i, None);
+                    tile.select_line(primary_i, None);
                     if ev.click_count() >= 2
                         && commentable
                         && tile.line_reason().is_none()
@@ -452,20 +590,37 @@ impl PrDiff {
         } else {
             row
         };
+        let mut attached_rows = Vec::with_capacity(2);
+        if let Some(SplitRow::Pair { left: Some(l), right: Some(r) }) = split_row {
+            attached_rows.push(*l);
+            attached_rows.push(*r);
+        } else {
+            attached_rows.push(primary_i);
+        }
+        let mut thread_views = Vec::new();
+        let mut pending_views = Vec::new();
+        for &r in &attached_rows {
+            if let Some(indices) = self.patch.inline.get(&r) {
+                for &thread in indices {
+                    thread_views.push(self.thread_view(thread, r, window, cx));
+                }
+            }
+            if let Some(indices) = self.patch.pending.get(&r) {
+                for &pending in indices {
+                    pending_views.push(self.pending_view(pending, r, window, cx));
+                }
+            }
+        }
         column()
             .child(line)
             .children(
                 self.draft
                     .as_ref()
-                    .filter(|draft| matches!(draft.kind, DraftKind::Line { row, .. } if row == i))
+                    .filter(|draft| matches!(draft.kind, DraftKind::Line { row, .. } if attached_rows.contains(&row)))
                     .map(|draft| self.editor(draft, window, cx).mx(pt(metrics::STACK)).my(pt(metrics::GRID))),
             )
-            .children(
-                self.patch.inline.get(&i).into_iter().flatten().map(|&thread| self.thread_view(thread, i, window, cx)),
-            )
-            .children(
-                self.patch.pending.get(&i).into_iter().flatten().map(|&pending| self.pending_view(pending, i, cx)),
-            )
+            .children(thread_views)
+            .children(pending_views)
             .into_any_element()
     }
 
@@ -656,11 +811,9 @@ impl PrDiff {
             .children((!folded).then(|| {
                 column()
                     .gap(pt(metrics::GRID))
-                    .children(
-                        thread.comments.iter().map(|c| {
-                            column().child(small(t).child(c.author.clone())).child(ui(t).child(c.body.clone()))
-                        }),
-                    )
+                    .children(thread.comments.iter().map(|c| {
+                        column().child(small(t).child(c.author.clone())).child(render_comment_body(t, &c.body))
+                    }))
                     .children(
                         (thread.omitted_comments > 0)
                             .then(|| small(t).child(format!("{} more comments on GitHub", thread.omitted_comments))),
@@ -696,18 +849,36 @@ impl PrDiff {
             }))
     }
 
-    fn pending_view(&self, i: usize, row: usize, cx: &mut Context<Self>) -> Div {
+    fn pending_view(&self, i: usize, row: usize, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = &self.t;
         let comment = &self.pending_comments()[i];
         let at = &comment.anchor;
-        let side = match at.side {
-            DiffSide::Left => "left",
-            DiffSide::Right => "right",
+        let location = if at.line == 0 {
+            "Pending · file comment".to_string()
+        } else {
+            let side = match at.side {
+                DiffSide::Left => "left",
+                DiffSide::Right => "right",
+            };
+            let lines = at
+                .start
+                .as_ref()
+                .map_or_else(|| format!("line {}", at.line), |(start, _)| format!("lines {start}–{}", at.line));
+            format!("Pending · {side} {lines}")
         };
-        let lines = at
-            .start
+        let editing = self
+            .draft
             .as_ref()
-            .map_or_else(|| format!("line {}", at.line), |(start, _)| format!("lines {start}–{}", at.line));
+            .filter(|draft| matches!(&draft.kind, DraftKind::EditPending { id, .. } if id == &comment.id));
+        if let Some(draft) = editing {
+            return card(t)
+                .flex()
+                .flex_col()
+                .mx(pt(metrics::STACK))
+                .my(pt(metrics::GRID))
+                .p(pt(metrics::STACK))
+                .child(self.editor(draft, window, cx));
+        }
         card(t)
             .flex()
             .flex_col()
@@ -716,15 +887,27 @@ impl PrDiff {
             .p(pt(metrics::STACK))
             .gap(pt(metrics::GRID))
             .when(self.pending_selected == Some(i), |d| d.border_color(t.accent))
-            .child(small(t).child(format!("Pending · {side} {lines}")))
-            .child(ui(t).child(comment.body.clone()))
-            .child(div().flex().child(self.inline_action(
-                "review-pending-delete",
-                "Delete",
-                Action::PrDiffDeleteComment,
-                (row, true, i),
-                cx,
-            )))
+            .child(small(t).child(location))
+            .child(render_comment_body(t, &comment.body))
+            .child(
+                div()
+                    .flex()
+                    .gap(pt(metrics::GRID))
+                    .child(self.inline_action(
+                        "review-pending-edit",
+                        "Edit",
+                        Action::PrDiffEditComment,
+                        (row, true, i),
+                        cx,
+                    ))
+                    .child(self.inline_action(
+                        "review-pending-delete",
+                        "Delete",
+                        Action::PrDiffDeleteComment,
+                        (row, true, i),
+                        cx,
+                    )),
+            )
     }
 
     fn inline_action(

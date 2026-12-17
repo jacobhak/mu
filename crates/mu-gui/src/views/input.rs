@@ -33,6 +33,10 @@ impl Input {
         self.state.read(cx).value().to_string()
     }
 
+    pub fn set_text(&self, text: &str, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
+    }
+
     /// The engine has the keys (its tile is focused and it is not receded).
     pub fn focused(&self, window: &Window, cx: &App) -> bool {
         self.state.read(cx).focus_handle(cx).is_focused(window)

@@ -13,10 +13,15 @@ mod tests;
 
 use crate::pane::Pane;
 use crate::pr_act::{self, FileScope, Reply};
+use crate::pr_panel::FileTarget;
 use crate::theme::Theme;
 use crate::ux::{self, Note, copy};
-use crate::views::diff::{EXPAND_STEP, ExpandDir, GapExpansion, ReviewRows};
-use gpui::{App, Context, Entity, FocusHandle, Focusable, ListAlignment, ListOffset, ListState, Task, Window, px};
+use crate::views::diff::{EXPAND_STEP, ExpandDir, GapExpansion, ReviewRows, SplitRow};
+use crate::views::line::{Line, LineEvent};
+use gpui::{
+    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable, ListAlignment, ListOffset, ListState,
+    Subscription, Task, Window, px,
+};
 use mu_front::github::{PrService, Repo};
 use mu_front::keymap::Action;
 use mu_front::limits;
@@ -51,9 +56,16 @@ enum Area {
     Patch,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileEntry {
+    Dir(String),
+    File(usize),
+}
+
 #[derive(Default)]
 struct Patch {
     rows: Option<ReviewRows>,
+    split_rows: Vec<SplitRow>,
     /// Numbered rows only, in visual order.
     lines: Vec<(usize, Address)>,
     inline: HashMap<usize, Vec<usize>>,
@@ -61,6 +73,7 @@ struct Patch {
     unplaced: Vec<usize>,
     limited: bool,
     large: bool,
+    full_file: bool,
     pending: HashMap<usize, Vec<usize>>,
     unplaced_pending: Vec<usize>,
 }
@@ -98,9 +111,17 @@ impl Patch {
         expanded: bool,
         file_lines: Option<&[String]>,
         gap_expansions: &HashMap<usize, GapExpansion>,
+        ignore_whitespace: bool,
+        load_full: bool,
     ) -> Self {
         let mut data = Self::default();
-        if let Some(patch) = &file.patch {
+        if load_full && let Some(lines) = file_lines {
+            let rows = ReviewRows::from_file(&file.filename, lines);
+            data.split_rows = rows.split_rows();
+            data.lines.extend(rows.addresses().enumerate().filter(|(_, at)| *at != Address::default()));
+            data.rows = Some(rows);
+            data.full_file = true;
+        } else if let Some(patch) = &file.patch {
             let (lines, bytes) = if expanded {
                 (limits::PR_DIFF_MAX_LINES, limits::PR_DIFF_MAX_BYTES)
             } else {
@@ -110,7 +131,9 @@ impl Patch {
             data.large = !expanded && shown.len() < patch.len();
             data.limited = expanded && shown.len() < patch.len();
             let allow_trailing = !data.large && !data.limited;
-            let rows = ReviewRows::build(shown, &file.filename, file_lines, gap_expansions, allow_trailing);
+            let rows =
+                ReviewRows::build(shown, &file.filename, file_lines, gap_expansions, allow_trailing, ignore_whitespace);
+            data.split_rows = rows.split_rows();
             data.lines.extend(rows.addresses().enumerate().filter(|(_, at)| *at != Address::default()));
             data.rows = Some(rows);
         }
@@ -149,9 +172,23 @@ pub(crate) struct PrDiff {
     scope: Scope,
     commit: usize,
     files: Vec<PrFile>,
+    file_entries: Vec<FileEntry>,
     file: Option<usize>,
     /// Preserved across a loading scope switch, when the new scope contains this path.
     preferred_path: Option<String>,
+    pending_target: Option<FileTarget>,
+    filter_query: String,
+    filter_input: Option<Entity<Line>>,
+    _filter_sub: Option<Subscription>,
+    find_open: bool,
+    find_query: String,
+    find_input: Option<Entity<Line>>,
+    _find_sub: Option<Subscription>,
+    find_matches: Vec<usize>,
+    find_at: usize,
+    split_view: bool,
+    ignore_whitespace: bool,
+    full_file: HashSet<String>,
     patch: Patch,
     line: Option<usize>,
     thread: Option<usize>,
@@ -175,6 +212,7 @@ pub(crate) struct PrDiff {
     viewed_error: Option<Note>,
     writing: bool,
     write_error: Option<Note>,
+    info_note: Option<Note>,
     _files: Option<Task<()>>,
     _file_fetch: Option<Task<()>>,
     _viewed: Option<Task<()>>,
@@ -218,6 +256,51 @@ impl PrDiff {
         self.focus.clone()
     }
 
+    pub(crate) fn is_same_pr(&self, repo: &Repo, number: u64) -> bool {
+        self.repo.same_as(repo) && self.detail.summary.number == number
+    }
+
+    pub(crate) fn focus_target(&mut self, target: FileTarget, cx: &mut Context<Self>) {
+        self.pending_target = Some(target);
+        if self.scope != Scope::Whole {
+            self.select_scope(Scope::Whole, cx);
+            return;
+        }
+        if !self.loading && !self.files.is_empty() {
+            self.apply_pending_target();
+            cx.notify();
+        }
+    }
+
+    fn apply_pending_target(&mut self) {
+        let Some(target) = self.pending_target.take() else { return };
+        let Some(file_idx) = self
+            .files
+            .iter()
+            .position(|f| f.filename == target.path || f.previous_filename.as_deref() == Some(target.path.as_str()))
+        else {
+            return;
+        };
+        if !self.filter_query.is_empty() {
+            self.filter_query.clear();
+            self.rebuild_file_entries();
+        }
+        self.choose_file(Some(file_idx));
+        self.area = Area::Patch;
+        if let Some(line) = target.line {
+            let side = target.side.unwrap_or(DiffSide::Right);
+            if let Some(&(row, _)) = self
+                .patch
+                .lines
+                .iter()
+                .find(|(_, at)| side_line(*at, &side) == Some(line))
+                .or_else(|| self.patch.lines.iter().find(|(_, at)| at.right == Some(line) || at.left == Some(line)))
+            {
+                self.select_line(row, None);
+            }
+        }
+    }
+
     pub(crate) fn set_hints(&mut self, km: std::rc::Rc<mu_front::keymap::Keymap>, hints: bool, cx: &mut Context<Self>) {
         if !std::rc::Rc::ptr_eq(&self.km, &km) || self.hints != hints {
             self.km = km;
@@ -248,8 +331,22 @@ impl PrDiff {
             area: Area::Files,
             scope: Scope::Whole,
             files: Vec::new(),
+            file_entries: Vec::new(),
             file: None,
             preferred_path: None,
+            pending_target: None,
+            filter_query: String::new(),
+            filter_input: None,
+            _filter_sub: None,
+            find_open: false,
+            find_query: String::new(),
+            find_input: None,
+            _find_sub: None,
+            find_matches: Vec::new(),
+            find_at: 0,
+            split_view: false,
+            ignore_whitespace: false,
+            full_file: HashSet::new(),
             patch: Patch::default(),
             line: None,
             thread: None,
@@ -272,6 +369,7 @@ impl PrDiff {
             viewed_error: None,
             writing: false,
             write_error: None,
+            info_note: None,
             _files: None,
             _file_fetch: None,
             _viewed: None,
@@ -342,9 +440,149 @@ impl PrDiff {
             truncated.then(|| "GitHub returned only part of the file list. Open the full list on GitHub.".into())
         };
         self.files = files;
-        self.file_list.reset(self.files.len());
+        self.rebuild_file_entries();
+        if self.pending_target.is_some() {
+            self.apply_pending_target();
+            return;
+        }
         let matching = self.preferred_path.take().and_then(|path| self.files.iter().position(|f| f.filename == path));
-        self.choose_file(matching.or_else(|| (!self.files.is_empty()).then_some(0)));
+        let first_visible = self.visible_file_indices().next();
+        self.choose_file(matching.or(first_visible));
+    }
+
+    fn visible_file_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.file_entries.iter().filter_map(|e| match *e {
+            FileEntry::File(i) => Some(i),
+            FileEntry::Dir(_) => None,
+        })
+    }
+
+    fn rebuild_file_entries(&mut self) {
+        let needle = self.filter_query.trim().to_ascii_lowercase();
+        let indices: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| needle.is_empty() || f.filename.to_ascii_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect();
+        let has_dirs = indices.iter().any(|&i| self.files[i].filename.contains('/'));
+        let mut entries = Vec::with_capacity(indices.len());
+        let mut last_dir: Option<&str> = None;
+        for i in indices {
+            if has_dirs {
+                let dir = self.files[i].filename.rsplit_once('/').map_or("", |(d, _)| d);
+                if last_dir != Some(dir) {
+                    if !dir.is_empty() {
+                        entries.push(FileEntry::Dir(dir.to_string()));
+                    }
+                    last_dir = Some(dir);
+                }
+            }
+            entries.push(FileEntry::File(i));
+        }
+        self.file_entries = entries;
+        self.file_list.reset(self.file_entries.len());
+    }
+
+    fn entry_index_for_file(&self, file: usize) -> Option<usize> {
+        self.file_entries.iter().position(|e| matches!(*e, FileEntry::File(i) if i == file))
+    }
+
+    fn ensure_filter_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Line> {
+        if let Some(input) = &self.filter_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| Line::new(&self.t, "Filter files (/)", &self.filter_query, window, cx));
+        let sub = cx.subscribe_in(&input, window, |tile, _, ev: &LineEvent, window, cx| match ev {
+            LineEvent::Changed(text) => {
+                tile.filter_query = text.clone();
+                tile.rebuild_file_entries();
+                if let Some(cur) = tile.file
+                    && tile.entry_index_for_file(cur).is_none()
+                {
+                    let first = tile.visible_file_indices().next();
+                    tile.choose_file(first);
+                }
+                cx.notify();
+            }
+            LineEvent::Enter => {
+                if tile.file.is_none() {
+                    let first = tile.visible_file_indices().next();
+                    tile.choose_file(first);
+                }
+                tile.area = Area::Patch;
+                tile.focus.focus(window, cx);
+                cx.notify();
+            }
+        });
+        self.filter_input = Some(input.clone());
+        self._filter_sub = Some(sub);
+        input
+    }
+
+    fn ensure_find_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Line> {
+        if let Some(input) = &self.find_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| Line::new(&self.t, "Find in diff (Enter: next match)", &self.find_query, window, cx));
+        let sub = cx.subscribe_in(&input, window, |tile, _, ev: &LineEvent, _, cx| match ev {
+            LineEvent::Changed(text) => {
+                tile.find_query = text.clone();
+                tile.recompute_find_matches();
+                if let Some(&row) = tile.find_matches.first() {
+                    tile.find_at = 0;
+                    tile.area = Area::Patch;
+                    tile.select_line(row, None);
+                }
+                cx.notify();
+            }
+            LineEvent::Enter => {
+                if !tile.find_matches.is_empty() {
+                    tile.find_at = (tile.find_at + 1) % tile.find_matches.len();
+                    let row = tile.find_matches[tile.find_at];
+                    tile.area = Area::Patch;
+                    tile.select_line(row, None);
+                    cx.notify();
+                }
+            }
+        });
+        self.find_input = Some(input.clone());
+        self._find_sub = Some(sub);
+        input
+    }
+
+    fn recompute_find_matches(&mut self) {
+        self.find_matches.clear();
+        self.find_at = 0;
+        let needle = self.find_query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        let Some(rows) = &self.patch.rows else { return };
+        for i in 0..rows.len() {
+            if let Some(text) = rows.code_text(i)
+                && text.to_ascii_lowercase().contains(&needle)
+            {
+                self.find_matches.push(i);
+            }
+        }
+    }
+
+    fn visual_row_count(&self) -> usize {
+        if self.split_view { self.patch.split_rows.len() } else { self.patch.row_count() }
+    }
+
+    fn visual_index_for_row(&self, row: usize) -> usize {
+        if self.split_view {
+            if row >= self.patch.row_count() {
+                self.patch.split_rows.len() + (row - self.patch.row_count())
+            } else {
+                self.patch.split_rows.iter().position(|s| s.contains(row)).unwrap_or(0)
+            }
+        } else {
+            row
+        }
     }
 
     fn load_viewed(&mut self, cx: &mut Context<Self>) {
@@ -455,9 +693,12 @@ impl PrDiff {
     fn choose_file(&mut self, file: Option<usize>) {
         self.file = file;
         self.file_error = None;
+        self.info_note = None;
         self.rebuild_patch();
-        if let Some(i) = file {
-            reveal(&self.file_list, i);
+        if let Some(i) = file
+            && let Some(entry) = self.entry_index_for_file(i)
+        {
+            reveal(&self.file_list, entry);
         }
     }
 
@@ -467,8 +708,15 @@ impl PrDiff {
         self.patch = self.selected_file().map_or_else(Patch::default, |file| {
             let file_lines = self.file_contents.get(&(file.filename.clone(), git_ref.clone())).map(|v| v.as_slice());
             let gap_exp = self.gap_expansions.get(&file.filename).unwrap_or(&empty);
-            let mut patch =
-                Patch::new(file, &self.detail.threads, self.expanded.contains(&file.filename), file_lines, gap_exp);
+            let mut patch = Patch::new(
+                file,
+                &self.detail.threads,
+                self.expanded.contains(&file.filename),
+                file_lines,
+                gap_exp,
+                self.ignore_whitespace,
+                self.full_file.contains(&file.filename),
+            );
             for (i, comment) in self.pending_comments().iter().enumerate().filter(|_| self.scope == Scope::Whole) {
                 let a = &comment.anchor;
                 if a.path != file.filename && file.previous_filename.as_ref() != Some(&a.path) {
@@ -481,11 +729,87 @@ impl PrDiff {
             }
             patch
         });
-        self.patch_list.reset(self.patch.row_count() + self.patch.unplaced.len() + self.patch.unplaced_pending.len());
+        self.patch_list.reset(self.visual_row_count() + self.patch.unplaced.len() + self.patch.unplaced_pending.len());
         self.line = self.patch.lines.first().map(|(row, _)| *row);
         self.thread = None;
         self.pending_selected = None;
         self.clear_range();
+        self.recompute_find_matches();
+    }
+
+    fn load_full_file(&mut self, cx: &mut Context<Self>) {
+        if self.draft.is_some() {
+            return;
+        }
+        let Some(file) = self.selected_file() else { return };
+        let path = file.filename.clone();
+        let git_ref = self.current_ref();
+        self.full_file.insert(path.clone());
+        self.file_error = None;
+        if self.file_contents.contains_key(&(path.clone(), git_ref.clone())) {
+            self.rebuild_patch();
+            cx.notify();
+            return;
+        }
+        if self.file_loading.as_ref().is_some_and(|(p, r)| p == &path && r == &git_ref) {
+            return;
+        }
+        self.file_loading = Some((path.clone(), git_ref.clone()));
+        let reply = pr_act::file_contents(&self.service, self.repo.clone(), path.clone(), git_ref.clone());
+        self._file_fetch = Some(cx.spawn(async move |this, cx| {
+            let result = received(reply).await;
+            ux::gone::update(&this, cx, move |tile, cx| {
+                if tile.file_loading.as_ref().is_some_and(|(p, r)| p == &path && r == &git_ref) {
+                    tile.file_loading = None;
+                }
+                match result {
+                    Ok(text) => {
+                        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+                        tile.file_contents.insert((path.clone(), git_ref.clone()), Arc::new(lines));
+                        if tile.selected_file().is_some_and(|f| f.filename == path) && tile.current_ref() == git_ref {
+                            tile.rebuild_patch();
+                        }
+                    }
+                    Err(note) => {
+                        tile.full_file.remove(&path);
+                        tile.file_error = Some(note);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn step_file(&mut self, forward: bool) -> bool {
+        let visible: Vec<usize> = self.visible_file_indices().collect();
+        if visible.is_empty() {
+            return false;
+        }
+        let pos = self.file.and_then(|cur| visible.iter().position(|&i| i == cur)).unwrap_or(0);
+        let next = step(pos, visible.len(), forward);
+        if self.file == Some(visible[next]) {
+            return false;
+        }
+        self.choose_file(Some(visible[next]));
+        true
+    }
+
+    fn copy_selected_lines(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(rows) = &self.patch.rows else { return false };
+        let Some(line) = self.line else { return false };
+        let (lo, hi) = match self.range {
+            Some(start) => (start.min(line), start.max(line)),
+            None => (line, line),
+        };
+        let collected: Vec<String> = (lo..=hi).filter_map(|r| rows.code_text(r)).collect();
+        if collected.is_empty() {
+            return false;
+        }
+        let count = collected.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(collected.join("\n")));
+        self.info_note = Some(Note::info(format!("Copied {}", copy::count(count, "line", "lines"))));
+        true
     }
 
     fn rebuild_patch_preserving_line(&mut self) {
@@ -593,18 +917,15 @@ impl PrDiff {
         self.line = Some(row);
         self.thread = thread;
         self.pending_selected = None;
-        reveal(&self.patch_list, row);
+        reveal(&self.patch_list, self.visual_index_for_row(row));
     }
 
     fn move_cursor(&mut self, forward: bool) -> bool {
         match self.area {
             Area::Files => {
-                let Some(i) = self.file else { return false };
-                let next = step(i, self.files.len(), forward);
-                if next == i {
+                if !self.step_file(forward) {
                     return false;
                 }
-                self.choose_file(Some(next));
             }
             Area::Patch => {
                 let Some(i) = self.patch.lines.iter().position(|(row, _)| Some(*row) == self.line) else {
@@ -780,6 +1101,36 @@ impl PrDiff {
                 self.open_url(cx);
                 false
             }
+            Action::PrDiffFilter => {
+                let input = self.ensure_filter_input(window, cx);
+                let handle = input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                true
+            }
+            Action::PrDiffFind => {
+                self.find_open = true;
+                let input = self.ensure_find_input(window, cx);
+                let handle = input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                true
+            }
+            Action::PrDiffSplit => {
+                self.split_view = !self.split_view;
+                self.patch_list
+                    .reset(self.visual_row_count() + self.patch.unplaced.len() + self.patch.unplaced_pending.len());
+                if let Some(row) = self.line {
+                    reveal(&self.patch_list, self.visual_index_for_row(row));
+                }
+                true
+            }
+            Action::PrDiffWhitespace => {
+                self.ignore_whitespace = !self.ignore_whitespace;
+                self.rebuild_patch_preserving_line();
+                true
+            }
+            Action::PrDiffCopy => self.copy_selected_lines(cx),
+            Action::PrDiffPrevFile => self.step_file(false),
+            Action::PrDiffNextFile => self.step_file(true),
             _ => false,
         };
         if changed {

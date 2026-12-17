@@ -20,14 +20,14 @@ enum Kind {
 }
 
 /// A row as the card draws it: a code row with its gutter, or a note (a file header, a hunk gap, the cut-off).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Row {
     Code { kind: Kind, gutter: String, code: Vec<Piece> },
     Note(String),
 }
 
 /// A run of a code row: its syntax role, if any, and whether it is the changed part of its line.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Piece {
     text: String,
     role: Option<Role>,
@@ -223,6 +223,95 @@ fn highlight_file_lines(file_lines: &[String], lang: &str) -> Vec<Vec<Piece>> {
     file_lines.iter().map(|l| vec![Piece { text: l.clone(), role: None, changed: false }]).collect()
 }
 
+fn normalize_ws(pieces: &[Piece]) -> String {
+    let mut out = String::new();
+    for piece in pieces {
+        for word in piece.text.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn collapse_whitespace_hunk(rows: Vec<(Row, diffview::Address)>) -> Vec<(Row, diffview::Address)> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let del_start = i;
+        while i < rows.len() && matches!(&rows[i].0, Row::Code { kind: Kind::Del, .. }) {
+            i += 1;
+        }
+        let add_start = i;
+        while i < rows.len() && matches!(&rows[i].0, Row::Code { kind: Kind::Add, .. }) {
+            i += 1;
+        }
+        if del_start < add_start && add_start < i {
+            let dels = &rows[del_start..add_start];
+            let adds = &rows[add_start..i];
+            let pairs = dels.len().min(adds.len());
+            let mut matched = vec![false; pairs];
+            for k in 0..pairs {
+                if let (Row::Code { code: dc, .. }, Row::Code { code: ac, .. }) = (&dels[k].0, &adds[k].0)
+                    && normalize_ws(dc) == normalize_ws(ac)
+                {
+                    matched[k] = true;
+                }
+            }
+            for (k, (r, at)) in dels.iter().enumerate() {
+                if !matched.get(k).copied().unwrap_or(false) {
+                    out.push((r.clone(), *at));
+                }
+            }
+            for (k, (r, at)) in adds.iter().enumerate() {
+                if matched.get(k).copied().unwrap_or(false)
+                    && let Row::Code { code, .. } = r
+                {
+                    let clean: Vec<Piece> =
+                        code.iter().map(|p| Piece { text: p.text.clone(), role: p.role, changed: false }).collect();
+                    let addr = diffview::Address { left: dels[k].1.left, right: at.right };
+                    out.push((Row::Code { kind: Kind::Context, gutter: String::new(), code: clean }, addr));
+                } else {
+                    out.push((r.clone(), *at));
+                }
+            }
+        } else if del_start < i {
+            out.extend_from_slice(&rows[del_start..i]);
+        } else {
+            out.push(rows[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SplitRow {
+    Context(usize),
+    Pair { left: Option<usize>, right: Option<usize> },
+    Note(usize),
+    Gap(usize),
+}
+
+impl SplitRow {
+    pub(crate) fn primary_row(&self) -> usize {
+        match *self {
+            Self::Context(i) | Self::Note(i) | Self::Gap(i) => i,
+            Self::Pair { right: Some(i), .. } | Self::Pair { left: Some(i), right: None } => i,
+            Self::Pair { left: None, right: None } => 0,
+        }
+    }
+
+    pub(crate) fn contains(&self, row: usize) -> bool {
+        match *self {
+            Self::Context(i) | Self::Note(i) | Self::Gap(i) => i == row,
+            Self::Pair { left, right } => left == Some(row) || right == Some(row),
+        }
+    }
+}
+
 fn context_item(highlighted: &[Vec<Piece>], new_line: usize, old_offset: isize) -> Option<ReviewItem> {
     let code = highlighted.get(new_line.checked_sub(1)?)?;
     let old_line = new_line.checked_add_signed(old_offset)?;
@@ -241,12 +330,32 @@ pub(crate) struct ReviewRows {
 }
 
 impl ReviewRows {
+    pub(crate) fn from_file(path: &str, file_lines: &[String]) -> Self {
+        let lang = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+        let highlighted = highlight_file_lines(file_lines, lang);
+        let items: Vec<ReviewItem> = highlighted
+            .into_iter()
+            .enumerate()
+            .map(|(i, code)| {
+                let line = i + 1;
+                ReviewItem::Row {
+                    row: Row::Code { kind: Kind::Context, gutter: String::new(), code },
+                    address: diffview::Address { left: Some(line), right: Some(line) },
+                    commentable: false,
+                }
+            })
+            .collect();
+        let width = items.len().max(1).to_string().len();
+        Self { items, width }
+    }
+
     pub(crate) fn build(
         patch: &str,
         path: &str,
         file_lines: Option<&[String]>,
         expansions: &HashMap<usize, GapExpansion>,
         allow_trailing: bool,
+        ignore_whitespace: bool,
     ) -> Self {
         let lang = path.rsplit_once('.').map_or("", |(_, ext)| ext);
         let cx = LayoutCx::new(0, markdown::syntax()).expanded(true);
@@ -288,6 +397,12 @@ impl ReviewRows {
                 address: at,
             })
             .collect();
+
+        if ignore_whitespace {
+            for hunk in &mut hunks {
+                hunk.rows = collapse_whitespace_hunk(std::mem::take(&mut hunk.rows));
+            }
+        }
 
         if !hunks.is_empty() {
             let highlighted = file_lines.map(|lines| highlight_file_lines(lines, lang));
@@ -470,7 +585,69 @@ impl ReviewRows {
         }
     }
 
-    pub(crate) fn render(&self, t: &Theme, index: usize, selected: bool, action: Option<AnyElement>) -> AnyElement {
+    pub(crate) fn code_text(&self, index: usize) -> Option<String> {
+        let ReviewItem::Row { row: Row::Code { code, .. }, .. } = self.items.get(index)? else {
+            return None;
+        };
+        let mut out = String::new();
+        for p in code {
+            out.push_str(&p.text);
+        }
+        Some(out)
+    }
+
+    pub(crate) fn split_rows(&self) -> Vec<SplitRow> {
+        let mut out = Vec::with_capacity(self.items.len());
+        let mut i = 0;
+        while i < self.items.len() {
+            match &self.items[i] {
+                ReviewItem::Gap(_) => {
+                    out.push(SplitRow::Gap(i));
+                    i += 1;
+                }
+                ReviewItem::Row { row: Row::Note(_), .. } => {
+                    out.push(SplitRow::Note(i));
+                    i += 1;
+                }
+                ReviewItem::Row { row: Row::Code { kind: Kind::Context, .. }, .. } => {
+                    out.push(SplitRow::Context(i));
+                    i += 1;
+                }
+                ReviewItem::Row { row: Row::Code { kind: Kind::Del | Kind::Add, .. }, .. } => {
+                    let del_start = i;
+                    while i < self.items.len()
+                        && matches!(self.items[i], ReviewItem::Row { row: Row::Code { kind: Kind::Del, .. }, .. })
+                    {
+                        i += 1;
+                    }
+                    let add_start = i;
+                    while i < self.items.len()
+                        && matches!(self.items[i], ReviewItem::Row { row: Row::Code { kind: Kind::Add, .. }, .. })
+                    {
+                        i += 1;
+                    }
+                    let dels = del_start..add_start;
+                    let adds = add_start..i;
+                    let count = dels.len().max(adds.len());
+                    for k in 0..count {
+                        let left = (k < dels.len()).then_some(del_start + k);
+                        let right = (k < adds.len()).then_some(add_start + k);
+                        out.push(SplitRow::Pair { left, right });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn render(
+        &self,
+        t: &Theme,
+        index: usize,
+        selected: bool,
+        matched: bool,
+        action: Option<AnyElement>,
+    ) -> AnyElement {
         let key = press::item_id("review-row", index);
         let ReviewItem::Row { row: r, address: at, .. } = &self.items[index] else {
             return div().into_any_element();
@@ -495,8 +672,152 @@ impl ReviewRows {
             .child(action_slot)
             .child(number(at.left, if *kind == Kind::Del { t.err } else { t.tertiary }))
             .child(number(at.right, if *kind == Kind::Add { t.ok } else { t.tertiary }));
-        code_row(t, *kind, gutter, code, selected).into_any_element()
+        let mut row = code_row(t, *kind, gutter, code, selected);
+        if matched && !selected {
+            row = row.bg(t.warn.opacity(0.14));
+        }
+        row.into_any_element()
     }
+
+    pub(crate) fn render_split(
+        &self,
+        t: &Theme,
+        split: &SplitRow,
+        selected: impl Fn(usize) -> bool,
+        matched: impl Fn(usize) -> bool,
+        action: Option<AnyElement>,
+    ) -> AnyElement {
+        let width = self.width;
+        let half = |idx: Option<usize>, is_left: bool, act: Option<AnyElement>| -> Div {
+            let Some(i) = idx else {
+                return div().flex().flex_1().min_w_0().bg(t.fill_faint);
+            };
+            let ReviewItem::Row { row: Row::Code { kind, code, .. }, address: at, .. } = &self.items[i] else {
+                return div().flex().flex_1().min_w_0();
+            };
+            let sel = selected(i);
+            let hit = matched(i);
+            let num = if is_left { at.left } else { at.right };
+            let fg = if *kind == Kind::Del {
+                t.err
+            } else if *kind == Kind::Add {
+                t.ok
+            } else {
+                t.tertiary
+            };
+            let digits = num.map_or_else(String::new, |n| n.to_string());
+            let gutter = div()
+                .flex()
+                .flex_none()
+                .items_start()
+                .child(div().flex().flex_none().items_center().justify_center().w(pt(20.0)).children(act))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(pt(metrics::GRID * (width + 1) as f32))
+                        .px(pt(metrics::GRID / 2.))
+                        .text_right()
+                        .text_color(if sel { t.on_selection } else { fg })
+                        .child(digits),
+                );
+            let mut el = code_row(t, *kind, gutter, code, sel).flex_1().min_w_0();
+            if hit && !sel {
+                el = el.bg(t.warn.opacity(0.14));
+            }
+            el
+        };
+        match *split {
+            SplitRow::Note(i) => {
+                let key = press::item_id("review-split-note", i);
+                if let ReviewItem::Row { row: r, .. } = &self.items[i] {
+                    row_el(t, &key, r, i)
+                } else {
+                    div().into_any_element()
+                }
+            }
+            SplitRow::Gap(_) => div().into_any_element(),
+            SplitRow::Context(i) => div()
+                .flex()
+                .w_full()
+                .min_w_0()
+                .child(half(Some(i), true, None))
+                .child(div().flex_none().w(pt(metrics::DIVIDER)).bg(t.separator))
+                .child(half(Some(i), false, action))
+                .into_any_element(),
+            SplitRow::Pair { left, right } => {
+                let (left_act, right_act) = if right.is_some() { (None, action) } else { (action, None) };
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .child(half(left, true, left_act))
+                    .child(div().flex_none().w(pt(metrics::DIVIDER)).bg(t.separator))
+                    .child(half(right, false, right_act))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+/// Renders a review comment body, formatting any ` ```suggestion ` block as a mini diff preview.
+pub(crate) fn render_comment_body(t: &Theme, body: &str) -> AnyElement {
+    if !body.contains("```suggestion") {
+        return small(t).text_color(t.label).child(body.to_string()).into_any_element();
+    }
+    let mut parts: Vec<AnyElement> = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("```suggestion") {
+        let before = rest[..start].trim();
+        if !before.is_empty() {
+            parts.push(small(t).text_color(t.label).child(before.to_string()).into_any_element());
+        }
+        let after_fence = &rest[start + "```suggestion".len()..];
+        let after_nl =
+            after_fence.strip_prefix('\n').or_else(|| after_fence.strip_prefix("\r\n")).unwrap_or(after_fence);
+        if let Some(end) = after_nl.find("```") {
+            let code = after_nl[..end].trim_end_matches('\n');
+            let lines: Vec<AnyElement> = code
+                .lines()
+                .map(|line| {
+                    mono(t)
+                        .w_full()
+                        .px(pt(metrics::GRID))
+                        .bg(t.ok.opacity(0.12))
+                        .text_color(t.label)
+                        .child(format!("+ {line}"))
+                        .into_any_element()
+                })
+                .collect();
+            parts.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(pt(metrics::RADIUS))
+                    .border_1()
+                    .border_color(t.separator)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px(pt(metrics::GRID))
+                            .py(pt(metrics::GRID / 2.))
+                            .bg(t.fill_faint)
+                            .child(small(t).text_color(t.secondary).child("Suggested change")),
+                    )
+                    .children(lines)
+                    .into_any_element(),
+            );
+            rest = &after_nl[end + 3..];
+        } else {
+            parts.push(small(t).text_color(t.label).child(rest[start..].to_string()).into_any_element());
+            rest = "";
+            break;
+        }
+    }
+    let tail = rest.trim();
+    if !tail.is_empty() {
+        parts.push(small(t).text_color(t.label).child(tail.to_string()).into_any_element());
+    }
+    div().flex().flex_col().gap(pt(metrics::GRID)).children(parts).into_any_element()
 }
 
 fn row_el(t: &Theme, _key: &ElementId, r: &Row, _at: usize) -> AnyElement {
@@ -618,7 +939,7 @@ mod tests {
             "@@ -5,2 +5,3 @@ fn a()\n line 5\n+added\n line 6\n@@ -12,2 +13,2 @@ fn b()\n line 12\n-old 13\n+new 13\n";
         let file: Vec<String> = (1..=18).map(|n| format!("file line {n}")).collect();
 
-        let base = ReviewRows::build(patch, "a.rs", None, &HashMap::new(), true);
+        let base = ReviewRows::build(patch, "a.rs", None, &HashMap::new(), true, false);
         let gaps: Vec<(usize, &GapInfo)> = (0..base.len()).filter_map(|i| base.gap(i).map(|g| (i, g))).collect();
         assert_eq!(gaps.len(), 3);
         assert_eq!((gaps[0].1.id, gaps[0].1.hidden, gaps[0].1.can_up, gaps[0].1.can_down), (0, Some(4), true, false));
@@ -629,7 +950,7 @@ mod tests {
         exp.insert(0, GapExpansion { from_top: 0, from_bottom: 2 });
         exp.insert(1, GapExpansion { from_top: 100, from_bottom: 0 });
         exp.insert(2, GapExpansion { from_top: 2, from_bottom: 0 });
-        let expanded = ReviewRows::build(patch, "a.rs", Some(&file), &exp, true);
+        let expanded = ReviewRows::build(patch, "a.rs", Some(&file), &exp, true, false);
 
         let gaps: Vec<&GapInfo> = (0..expanded.len()).filter_map(|i| expanded.gap(i)).collect();
         assert_eq!(gaps.len(), 2);
@@ -648,5 +969,22 @@ mod tests {
             .find(|&i| expanded.address(i) == Some(diffview::Address { left: None, right: Some(6) }))
             .expect("hunk added line 6");
         assert!(expanded.is_commentable(hunk_added));
+    }
+
+    #[test]
+    fn split_rows_ignore_whitespace_and_full_file_work() {
+        let patch = "@@ -1,3 +1,3 @@\n keep\n-  let x = 1;\n+let x = 1;\n-old\n+new\n";
+        let normal = ReviewRows::build(patch, "a.rs", None, &HashMap::new(), false, false);
+        let split = normal.split_rows();
+        assert!(split.iter().any(|r| matches!(r, SplitRow::Pair { left: Some(_), right: Some(_) })));
+        let ws = ReviewRows::build(patch, "a.rs", None, &HashMap::new(), false, true);
+        let ws_split = ws.split_rows();
+        // Whitespace-only edit became context; only the real old->new edit remains paired.
+        let pairs: Vec<_> = ws_split.iter().filter(|r| matches!(r, SplitRow::Pair { .. })).collect();
+        assert_eq!(pairs.len(), 1);
+        let full = ReviewRows::from_file("a.rs", &["fn main() {}".into(), "let a = 1;".into()]);
+        assert_eq!(full.len(), 2);
+        assert_eq!(full.code_text(0).as_deref(), Some("fn main() {}"));
+        assert!(!full.is_commentable(0));
     }
 }

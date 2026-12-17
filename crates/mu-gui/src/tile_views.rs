@@ -1107,11 +1107,12 @@ impl TileView {
                 .min_h_0()
                 .track_focus(&self.focus)
                 .key_context("pull_requests")
-                .on_action(cx.listener(|this, run: &Run, _, cx| {
+                .on_action(cx.listener(|this, run: &Run, window, cx| {
                     if run.ctx == "pull_requests"
                         && let Some(pulls) = &this.pulls
+                        && !pulls.read(cx).query_focused(window, cx)
                     {
-                        pulls.update(cx, |p, cx| p.key(run.name, cx));
+                        pulls.update(cx, |p, cx| p.key(run.name, window, cx));
                     } else {
                         cx.propagate();
                     }

@@ -4,7 +4,7 @@ use super::pr::{
     checks_glyph, issue_colour, issue_icon, issue_word, pr_colour, pr_glyph, pr_word, review_colour, review_glyph,
 };
 use super::{Icon, card, icon, meta, mono, row as list_row, row_fg, separator, small, text, ui};
-use crate::pr_panel::{Command, ReviewTarget, dismissible, unresolved};
+use crate::pr_panel::{CheckLogState, Command, FileTarget, ReviewTarget, dismissible, unresolved};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{buttons, copy, press};
 use crate::zoom::pt;
@@ -16,7 +16,7 @@ use mu_github::{
     CheckConclusion, CheckItem, ChecksRollup, Comment, MergeMethod, Mergeable, PrDetail, PrState, Repo, ReviewDecision,
     ReviewVerdict, Thread,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -45,6 +45,10 @@ pub enum Act {
     Refresh,
     CopyUrl,
     Files,
+    OpenFile(FileTarget),
+    ToggleCheckLog(u64),
+    EditComment(u64, String),
+    DeleteComment(u64),
     Pin(Repo, u64),
     Back,
 }
@@ -84,7 +88,10 @@ impl Act {
             Self::TogglePassing => &keymap::PR_TOGGLE_PASSING,
             Self::Refresh => &keymap::PR_REFRESH,
             Self::CopyUrl => &keymap::PR_COPY_URL,
-            Self::Files => &keymap::PR_FILES,
+            Self::Files | Self::OpenFile(_) => &keymap::PR_FILES,
+            Self::ToggleCheckLog(_) => &keymap::PR_CHECK_LOG,
+            Self::EditComment(..) => &keymap::PR_EDIT_COMMENT,
+            Self::DeleteComment(_) => &keymap::PR_DELETE_COMMENT,
             Self::Review(Command::Conversation) => &keymap::PR_CONVERSATION,
             Self::Review(Command::SendReview) => &keymap::PR_SEND_REVIEW,
             Self::Reply(_) => &keymap::PR_REPLY,
@@ -224,6 +231,8 @@ pub struct Model<'a> {
     pub description_open: bool,
     /// IDs whose hunks and comments are visible.
     pub open_threads: &'a HashSet<String>,
+    pub open_logs: &'a HashSet<u64>,
+    pub check_logs: &'a HashMap<u64, CheckLogState>,
     pub now: SystemTime,
     /// What is in flight (`Merging…`): the buttons wait for it.
     pub busy: Option<&'a str>,
@@ -852,29 +861,78 @@ fn checks(t: &Theme, d: &PrDetail, m: &Model, press: Option<&Press>) -> Div {
             );
         }
         if c.conclusion.is_failure() {
-            col = col.child(div().flex().pl(pt(ty::BODY.line + metrics::GRID)).child(control(
-                t,
-                press::item_id("pr-send-check", i),
-                small_button(t, "Send to agent", Some(Icon::Bot)),
-                Some(t.fill_faint),
-                Act::SendCheck(i),
-                press,
-                m.busy,
-            )));
+            let job_id = c.actions_job_id();
+            let log_open = job_id.is_some_and(|id| m.open_logs.contains(&id));
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(pt(metrics::GRID))
+                    .pl(pt(ty::BODY.line + metrics::GRID))
+                    .child(control(
+                        t,
+                        press::item_id("pr-send-check", i),
+                        small_button(t, "Send to agent", Some(Icon::Bot)),
+                        Some(t.fill_faint),
+                        Act::SendCheck(i),
+                        press,
+                        m.busy,
+                    ))
+                    .children(job_id.map(|id| {
+                        control(
+                            t,
+                            press::item_id("pr-check-log", i),
+                            small_button(t, if log_open { "Hide log" } else { "View log" }, None),
+                            Some(t.fill_faint),
+                            Act::ToggleCheckLog(id),
+                            press,
+                            None,
+                        )
+                    })),
+            );
+            if let Some(id) = job_id
+                && log_open
+            {
+                let content = match m.check_logs.get(&id) {
+                    Some(CheckLogState::Loaded(log)) if log.trim().is_empty() => {
+                        small(t).child("Log is empty").into_any_element()
+                    }
+                    Some(CheckLogState::Loaded(log)) => mono(t).child(log.clone()).into_any_element(),
+                    Some(CheckLogState::Failed(err)) => {
+                        small(t).text_color(t.err).child(err.clone()).into_any_element()
+                    }
+                    Some(CheckLogState::Loading) | None => small(t).child("Loading check log…").into_any_element(),
+                };
+                col = col.child(
+                    div().pl(pt(ty::BODY.line + metrics::GRID)).pt(pt(metrics::GRID)).child(
+                        card(t)
+                            .id(press::item_id("pr-check-log-well", i))
+                            .p(pt(metrics::STACK))
+                            .max_h(pt(ty::CODE.line * 14.))
+                            .overflow_y_scroll()
+                            .child(content),
+                    ),
+                );
+            }
         }
         rows.push(m.item(t, col, Item::check(c)).into_any_element());
         if c.conclusion.is_failure() {
             for (j, annotation) in c.annotations.iter().enumerate() {
+                let target = FileTarget {
+                    path: annotation.path.clone(),
+                    line: Some(annotation.line as usize),
+                    side: Some(mu_github::DiffSide::Right),
+                };
                 let row = plain_row(t)
                     .pl(pt(ty::BODY.line + metrics::GRID))
-                    .child(div().flex_none().child(icon(Icon::ExternalLink, ty::SUBHEADLINE, t.tertiary)))
+                    .child(div().flex_none().child(icon(Icon::FileText, ty::SUBHEADLINE, t.tertiary)))
                     .child(small(t).min_w_0().flex_1().child(annotation.label()));
                 rows.push(control(
                     t,
                     press::item_id2("pr-check-annotation", i, j),
                     m.item(t, row, Item::annotation(c, j)),
                     Some(t.fill_faint),
-                    Act::Open(annotation.url.clone()),
+                    Act::OpenFile(target),
                     press,
                     None,
                 ));
@@ -1052,15 +1110,47 @@ fn comment_text(t: &Theme, c: &Comment) -> Div {
 }
 
 fn comment(t: &Theme, m: &Model, i: usize, c: &Comment, press: Option<&Press>) -> AnyElement {
-    let el = comment_text(t, c).child(div().flex().child(control(
-        t,
-        press::item_id("pr-send-comment", i),
-        small_button(t, "Send to agent", Some(Icon::Bot)),
-        Some(t.fill_faint),
-        Act::SendComment(i),
-        press,
-        m.busy,
-    )));
+    if let Some(id) = c.database_id
+        && let Some(editor) = m.editor(&ReviewTarget::EditConversation(id))
+    {
+        return review_editor(t, m, press, editor, "Edit comment", "Save", Item::comment(c)).into_any_element();
+    }
+    let actions = div()
+        .flex()
+        .flex_wrap()
+        .gap(pt(metrics::GRID))
+        .child(control(
+            t,
+            press::item_id("pr-send-comment", i),
+            small_button(t, "Send to agent", Some(Icon::Bot)),
+            Some(t.fill_faint),
+            Act::SendComment(i),
+            press,
+            m.busy,
+        ))
+        .children(c.database_id.filter(|_| c.viewer_can_update).map(|id| {
+            control(
+                t,
+                press::item_id("pr-edit-comment", i),
+                small_button(t, "Edit", None),
+                Some(t.fill_faint),
+                Act::EditComment(id, c.body.clone()),
+                press,
+                m.busy,
+            )
+        }))
+        .children(c.database_id.filter(|_| c.viewer_can_delete).map(|id| {
+            control(
+                t,
+                press::item_id("pr-delete-comment", i),
+                small_button(t, "Delete", None),
+                Some(t.fill_faint),
+                Act::DeleteComment(id),
+                press,
+                m.busy,
+            )
+        }));
+    let el = comment_text(t, c).child(actions);
     m.item(t, el, Item::comment(c)).into_any_element()
 }
 
@@ -1126,6 +1216,19 @@ fn thread(t: &Theme, d: &PrDetail, th: &Thread, m: &Model, press: Option<&Press>
                 .child(pill(t, if th.is_resolved { "Resolved" } else { "Unresolved" }, t.secondary, t.fill))
                 .children(th.is_outdated.then(|| pill(t, "Outdated", t.secondary, t.fill)))
                 .child(div().flex_1())
+                .child(control(
+                    t,
+                    press::child_id("pr-thread-diff", th.id.clone()),
+                    small_button(t, "Open in diff", None),
+                    Some(t.fill_faint),
+                    Act::OpenFile(FileTarget {
+                        path: th.path.clone(),
+                        line: th.line.or(th.original_line).map(|l| l as usize),
+                        side: Some(th.side),
+                    }),
+                    press,
+                    None,
+                ))
                 .child(send)
                 .child(control(
                     t,

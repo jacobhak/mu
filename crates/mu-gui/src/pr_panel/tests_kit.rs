@@ -137,6 +137,7 @@ pub fn open() -> PrDetail {
             id: "comment-1".into(), database_id: Some(1), author: "tomas-l".into(), created_at: at.into(),
             body: "Glyphs look right. **Commit** chips should use the mono font.".into(),
             path: None, line: None, is_outdated: false,
+            viewer_can_update: false, viewer_can_delete: false,
         }],
         threads: vec![fixture_thread("current", false, false, 48, at), fixture_thread("old", true, true, 12, at)],
         commits: vec![
@@ -173,6 +174,8 @@ fn fixture_thread(id: &str, is_resolved: bool, is_outdated: bool, line: u32, at:
                 path: Some(path.into()),
                 line: Some(line),
                 is_outdated,
+                viewer_can_update: false,
+                viewer_can_delete: false,
             })
             .collect(),
     }

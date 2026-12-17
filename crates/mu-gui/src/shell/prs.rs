@@ -246,8 +246,8 @@ impl Shell {
     /// Updates the menu or routes a prompt to an agent and tells the panel who got it.
     pub(super) fn pr_event(&mut self, session: SessionKey, ev: PrEvent, window: &mut Window, cx: &mut Context<Self>) {
         let note = match ev {
-            PrEvent::Files { repo, detail } => {
-                self.open_pr_diff(session, repo, detail, window, cx);
+            PrEvent::Files { repo, detail, target } => {
+                self.open_pr_diff(session, repo, detail, target, window, cx);
                 return;
             }
             PrEvent::PinChanged(pinned) => {
@@ -284,6 +284,7 @@ impl Shell {
         session: SessionKey,
         repo: Repo,
         detail: Arc<mu_github::PrDetail>,
+        target: Option<crate::pr_panel::FileTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -299,9 +300,25 @@ impl Shell {
         }
         self.ensure_views(window, cx);
         if let Some(held) = self.views.iter().find(|h| h.kind == kind) {
-            let (service, theme) = (self.prs.service.clone(), self.theme.clone());
-            let diff = cx.new(|cx| crate::pr_diff::PrDiff::new(service, repo, Arc::unwrap_or_clone(detail), theme, cx));
-            held.view.update(cx, |v, cx| v.set_pr_diff(diff, cx));
+            let reuse = held.view.read(cx).pr_diff().filter(|diff| {
+                let d = diff.read(cx);
+                d.is_same_pr(&repo, detail.summary.number)
+            });
+            if let Some(diff) = reuse {
+                if let Some(target) = target {
+                    diff.update(cx, |d, cx| d.focus_target(target, cx));
+                }
+            } else {
+                let (service, theme) = (self.prs.service.clone(), self.theme.clone());
+                let diff = cx.new(|cx| {
+                    let mut diff = crate::pr_diff::PrDiff::new(service, repo, Arc::unwrap_or_clone(detail), theme, cx);
+                    if let Some(target) = target {
+                        diff.focus_target(target, cx);
+                    }
+                    diff
+                });
+                held.view.update(cx, |v, cx| v.set_pr_diff(diff, cx));
+            }
         }
         self.after_change(window, cx);
     }
@@ -424,6 +441,38 @@ impl Shell {
             pulls::Event::Results => {
                 if let Some(view) = self.pulls_view(cx) {
                     self.sync_pull_owners(&view, cx);
+                }
+            }
+            pulls::Event::Files(p) => {
+                let session = match self.pr_owner(&p.repo, p.number, &p.head_ref, cx) {
+                    Some(Owner::Tile(key)) => key,
+                    _ => super::UNOWNED_PR,
+                };
+                let repo = p.repo.clone();
+                let number = p.number;
+                if let Some(rx) = crate::pr_act::detail(&self.prs.service, repo.clone(), number) {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let got = rx.await;
+                        crate::ux::gone::update_in(&this, cx, |this, window, cx| match got {
+                            Ok(Ok(detail)) => {
+                                this.open_pr_diff(session, repo, Arc::new(detail), None, window, cx);
+                            }
+                            Ok(Err(err)) => {
+                                if let Some(view) = this.pulls_view(cx) {
+                                    let note = Note::error(crate::ux::copy::sentence(&err.to_string()).into_owned());
+                                    view.update(cx, |p, cx| p.set_note(note, cx));
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(view) = this.pulls_view(cx) {
+                                    view.update(cx, |p, cx| {
+                                        p.set_note(Note::error(format!("GitHub did not answer: {err}")), cx)
+                                    });
+                                }
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             pulls::Event::Open(p) => match self.pr_owner(&p.repo, p.number, &p.head_ref, cx) {

@@ -343,9 +343,11 @@ fn badge_row(t: &Theme) -> Div {
 pub(crate) mod pulls {
     use super::*;
     use crate::pane::Pane;
+    use crate::pr_act;
     use crate::ux::{self, Note, copy, note_line};
+    use crate::views::line::{Line, LineEvent};
     use crate::views::{button, card, meta, row, row_fg, small, ui};
-    use gpui::{Context, Entity, EventEmitter, Render, ScrollHandle, StyleRefinement, Task};
+    use gpui::{Context, Entity, EventEmitter, Render, ScrollHandle, StyleRefinement, Subscription, Task};
     use mu_front::github::{Availability, PrService};
     use mu_front::keymap;
     use mu_front::limits::PR_SEARCH_INTERVAL;
@@ -356,6 +358,7 @@ pub(crate) mod pulls {
     #[derive(Clone)]
     pub(crate) enum Event {
         Open(Box<PrSummary>),
+        Files(Box<PrSummary>),
         Results,
     }
 
@@ -371,16 +374,21 @@ pub(crate) mod pulls {
         t: Theme,
         source: Option<(Arc<PrService>, Availability)>,
         visible: bool,
-        rows: [Vec<Row>; 2],
+        rows: [Vec<Row>; 3],
         filter: usize,
-        at: [usize; 2],
+        at: [usize; 3],
+        query: String,
+        query_input: Option<Entity<Line>>,
+        _query_sub: Option<Subscription>,
         note: Option<Note>,
         loaded: bool,
         loading: bool,
+        searching: bool,
         focused: bool,
         scroll: ScrollHandle,
         pane: Entity<Pane<Self>>,
         task: Option<Task<()>>,
+        search_task: Option<Task<()>>,
     }
 
     impl Pulls {
@@ -391,19 +399,117 @@ pub(crate) mod pulls {
                 visible: false,
                 rows: Default::default(),
                 filter: 0,
-                at: [0; 2],
+                at: [0; 3],
+                query: String::new(),
+                query_input: None,
+                _query_sub: None,
                 note: None,
                 loaded: false,
                 loading: false,
+                searching: false,
                 focused: false,
                 scroll: ScrollHandle::new(),
                 pane: Pane::new("pull-requests", &cx.entity(), Self::draw, cx),
                 task: None,
+                search_task: None,
             }
         }
 
         pub fn set_theme(&mut self, t: Theme, cx: &mut Context<Self>) {
-            self.t = t;
+            self.t = t.clone();
+            if let Some(input) = &self.query_input {
+                input.update(cx, |line, cx| line.set_theme(t, cx));
+            }
+            cx.notify();
+        }
+
+        pub fn query_focused(&self, window: &Window, cx: &App) -> bool {
+            self.query_input.as_ref().is_some_and(|line| line.read(cx).focused(window, cx))
+        }
+
+        fn ensure_query_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Line> {
+            if let Some(input) = &self.query_input {
+                return input.clone();
+            }
+            let input = cx.new(|cx| {
+                Line::new(
+                    &self.t,
+                    "Filter PRs or press 3 + Enter to search GitHub (e.g. repo:org/name)",
+                    &self.query,
+                    window,
+                    cx,
+                )
+            });
+            let sub = cx.subscribe_in(&input, window, |this, _, ev: &LineEvent, _, cx| match ev {
+                LineEvent::Changed(text) => {
+                    this.query = text.clone();
+                    this.at[this.filter] = 0;
+                    this.scroll.set_offset(gpui::Point::default());
+                    cx.notify();
+                }
+                LineEvent::Enter => {
+                    if this.filter != 2 && !this.query.trim().is_empty() {
+                        this.filter = 2;
+                    }
+                    if this.filter == 2 {
+                        this.run_search(cx);
+                    }
+                }
+            });
+            self.query_input = Some(input.clone());
+            self._query_sub = Some(sub);
+            input
+        }
+
+        fn run_search(&mut self, cx: &mut Context<Self>) {
+            let Some((service, availability)) = &self.source else { return };
+            if *availability == Availability::Disabled {
+                self.note = Some(Note::info("GitHub integration is disabled for this profile"));
+                cx.notify();
+                return;
+            }
+            let query = self.query.trim().to_string();
+            let Some(rx) = pr_act::search_prs(service, query, 30) else {
+                self.note = Some(Note::info("Connect a GitHub token to search pull requests"));
+                cx.notify();
+                return;
+            };
+            self.searching = true;
+            self.note = None;
+            cx.notify();
+            self.search_task = Some(cx.spawn(async move |this, cx| {
+                let result = rx.await;
+                ux::gone::update(&this, cx, move |this, cx| {
+                    this.searching = false;
+                    match result {
+                        Ok(Ok(prs)) => {
+                            this.replace_search(prs, cx);
+                        }
+                        Ok(Err(err)) => this.note = Some(Note::error(copy::sentence(&err.to_string()).into_owned())),
+                        Err(err) => this.note = Some(Note::error(format!("GitHub search did not return: {err}"))),
+                    }
+                    cx.notify();
+                });
+            }));
+        }
+
+        fn replace_search(&mut self, prs: Vec<PrSummary>, cx: &mut Context<Self>) {
+            let same = |a: &PrSummary, b: &PrSummary| a.number == b.number && a.repo.same_as(&b.repo);
+            let old = &self.rows[2];
+            self.rows[2] = prs
+                .into_iter()
+                .map(|pr| {
+                    let owner = old.iter().find(|r| same(&pr, &r.pr)).and_then(|r| r.owner.clone());
+                    Row { pr, owner }
+                })
+                .collect();
+            self.at[2] = self.at[2].min(self.rows[2].len().saturating_sub(1));
+            cx.emit(Event::Results);
+            cx.notify();
+        }
+
+        pub fn set_note(&mut self, note: Note, cx: &mut Context<Self>) {
+            self.note = Some(note);
             cx.notify();
         }
 
@@ -422,7 +528,7 @@ pub(crate) mod pulls {
             }
             if !same {
                 self.rows = Default::default();
-                self.at = [0; 2];
+                self.at = [0; 3];
                 self.loaded = false;
                 self.note = None;
             }
@@ -516,11 +622,11 @@ pub(crate) mod pulls {
             }
         }
 
-        pub fn rows(&self) -> &[Vec<Row>; 2] {
+        pub fn rows(&self) -> &[Vec<Row>; 3] {
             &self.rows
         }
 
-        pub fn owners(&mut self, owners: [Vec<Option<String>>; 2], cx: &mut Context<Self>) {
+        pub fn owners(&mut self, owners: [Vec<Option<String>>; 3], cx: &mut Context<Self>) {
             let mut changed = false;
             for (rows, names) in self.rows.iter_mut().zip(owners) {
                 for (row, name) in rows.iter_mut().zip(names) {
@@ -535,8 +641,27 @@ pub(crate) mod pulls {
             }
         }
 
+        fn visible_rows(&self) -> Vec<&Row> {
+            let rows = &self.rows[self.filter];
+            if self.filter == 2 || self.query.trim().is_empty() {
+                return rows.iter().collect();
+            }
+            let needle = self.query.trim().to_ascii_lowercase();
+            rows.iter()
+                .filter(|r| {
+                    let p = &r.pr;
+                    p.title.to_ascii_lowercase().contains(&needle)
+                        || p.repo.slug().to_ascii_lowercase().contains(&needle)
+                        || p.number.to_string().contains(&needle)
+                        || p.head_ref.to_ascii_lowercase().contains(&needle)
+                        || r.owner.as_deref().is_some_and(|o| o.to_ascii_lowercase().contains(&needle))
+                })
+                .collect()
+        }
+
         pub(crate) fn selected(&self) -> Option<&PrSummary> {
-            self.rows[self.filter].get(self.at[self.filter]).map(|r| &r.pr)
+            let visible = self.visible_rows();
+            visible.get(self.at[self.filter]).map(|r| &r.pr)
         }
 
         fn filter(&mut self, filter: usize, cx: &mut Context<Self>) {
@@ -548,29 +673,48 @@ pub(crate) mod pulls {
             }
         }
 
-        pub fn key(&mut self, name: &str, cx: &mut Context<Self>) {
+        pub fn key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
             let i = self.filter;
             match name {
                 "review_requested" => self.filter(0, cx),
                 "my_prs" => self.filter(1, cx),
-                "next" => self.filter(1 - i, cx),
+                "search" => {
+                    self.filter(2, cx);
+                    let input = self.ensure_query_input(window, cx);
+                    let handle = input.read(cx).focus_handle(cx);
+                    handle.focus(window, cx);
+                }
+                "filter" => {
+                    let input = self.ensure_query_input(window, cx);
+                    let handle = input.read(cx).focus_handle(cx);
+                    handle.focus(window, cx);
+                }
+                "next" => self.filter((i + 1) % 3, cx),
                 "up" | "down" => {
+                    let len = self.visible_rows().len();
                     let at = &mut self.at[i];
-                    let next = if name == "up" {
-                        at.saturating_sub(1)
-                    } else {
-                        (*at + 1).min(self.rows[i].len().saturating_sub(1))
-                    };
+                    let next = if name == "up" { at.saturating_sub(1) } else { (*at + 1).min(len.saturating_sub(1)) };
                     if next != *at {
                         *at = next;
                         self.scroll.scroll_to_item(next);
                         cx.notify();
                     }
                 }
-                "refresh" => self.refresh(cx),
+                "refresh" => {
+                    if self.filter == 2 {
+                        self.run_search(cx);
+                    } else {
+                        self.refresh(cx);
+                    }
+                }
                 "open" => {
                     if let Some(pr) = self.selected() {
                         cx.emit(Event::Open(Box::new(pr.clone())));
+                    }
+                }
+                "files" => {
+                    if let Some(pr) = self.selected() {
+                        cx.emit(Event::Files(Box::new(pr.clone())));
                     }
                 }
                 "browser" => {
@@ -584,28 +728,44 @@ pub(crate) mod pulls {
             }
         }
 
-        fn draw(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+            let query_input = self.ensure_query_input(window, cx);
             let weak = cx.weak_entity();
-            let press: Press = Rc::new(move |action, _, cx| {
+            let press: Press = Rc::new(move |action, window, cx| {
                 ux::gone::update(&weak, cx, |this, cx| match action {
-                    Pick::Filter(filter) => this.filter(filter, cx),
+                    Pick::Filter(filter) => {
+                        this.filter(filter, cx);
+                        if filter == 2 && this.rows[2].is_empty() && !this.query.trim().is_empty() {
+                            this.run_search(cx);
+                        }
+                    }
                     Pick::Open(at) => {
                         this.at[this.filter] = at;
-                        this.key("open", cx);
+                        this.key("open", window, cx);
+                        cx.notify();
+                    }
+                    Pick::Files(at) => {
+                        this.at[this.filter] = at;
+                        this.key("files", window, cx);
                         cx.notify();
                     }
                 });
             });
+            let visible: Vec<Row> = self.visible_rows().into_iter().cloned().collect();
+            let counts = [self.rows[0].len(), self.rows[1].len(), self.rows[2].len()];
             let note = self
                 .note
                 .clone()
+                .or_else(|| self.searching.then(|| Note::info("Searching pull requests on GitHub")))
                 .or_else(|| (!self.loaded && self.loading).then(|| Note::info("Reading pull requests from GitHub")));
             list(
                 &self.t,
-                &self.rows,
-                (self.filter, self.at[self.filter]),
+                &visible,
+                counts,
+                (self.filter, self.at[self.filter].min(visible.len().saturating_sub(1))),
                 self.focused,
                 note.as_ref(),
+                Some(query_input),
                 Some((&self.scroll, &press)),
                 SystemTime::now(),
             )
@@ -622,24 +782,32 @@ pub(crate) mod pulls {
     enum Pick {
         Filter(usize),
         Open(usize),
+        Files(usize),
     }
     type Press = Rc<dyn Fn(Pick, &mut Window, &mut App)>;
 
+    #[allow(clippy::too_many_arguments)]
     fn list(
         t: &Theme,
-        groups: &[Vec<Row>; 2],
+        visible: &[Row],
+        counts: [usize; 3],
         (filter, at): (usize, usize),
         focused: bool,
         note: Option<&Note>,
+        query_input: Option<Entity<Line>>,
         controls: Option<(&ScrollHandle, &Press)>,
         now: SystemTime,
     ) -> AnyElement {
         let (scroll, press) = controls.unzip();
-        let filters = ["Review requested", "My open PRs"].into_iter().enumerate().map(|(i, label)| {
+        let filters = ["Review requested", "My open PRs", "Search"].into_iter().enumerate().map(|(i, label)| {
             // gate: allow(raw-button) filter tabs use the list's Tab and number keys
-            let control = button(t, format!("{label} · {}", groups[i].len()), i == filter);
+            let control = button(t, format!("{label} · {}", counts[i]), i == filter);
             let Some(run) = press.cloned() else { return control.into_any_element() };
-            let bind = if i == 0 { &keymap::PR_LIST_REVIEW } else { &keymap::PR_LIST_MINE };
+            let bind = match i {
+                0 => &keymap::PR_LIST_REVIEW,
+                1 => &keymap::PR_LIST_MINE,
+                _ => &keymap::PR_LIST_SEARCH,
+            };
             press::pressable_fill(
                 press::item_id("pull-filter", i),
                 control,
@@ -649,7 +817,7 @@ pub(crate) mod pulls {
             )
             .into_any_element()
         });
-        let rows = groups[filter].iter().enumerate().map(|(i, r)| {
+        let rows = visible.iter().enumerate().map(|(i, r)| {
             let p = &r.pr;
             let selected = i == at;
             let fg = |ink| row_fg(t, selected, focused, ink);
@@ -709,7 +877,21 @@ pub(crate) mod pulls {
                         .items_end()
                         .child(status(check_icon, checks, checks_colour(t, p.checks)))
                         .child(status(review_icon, review, review_colour(t, p.review))),
-                );
+                )
+                .children(press.cloned().map(|run| {
+                    press::pressable_fill(
+                        press::item_id("pull-files", i),
+                        div()
+                            .px(pt(metrics::STACK))
+                            .py(pt(metrics::GRID / 2.))
+                            .rounded(pt(metrics::RADIUS))
+                            .bg(t.fill)
+                            .child(small(t).text_color(fg(t.label)).child("Files")),
+                        Some(t.fill_faint),
+                        press::KeyRoute::Bind(&keymap::PR_LIST_FILES),
+                        move |_, window, cx| run(Pick::Files(i), window, cx),
+                    )
+                }));
             let Some(run) = press.cloned() else { return el.into_any_element() };
             press::pressable_fill(
                 press::item_id("pull-row", i),
@@ -735,16 +917,21 @@ pub(crate) mod pulls {
             .p(pt(metrics::PAD))
             .child(title)
             .child(meta(t).child("Across all sessions and repositories"))
-            .child(div().flex().gap(pt(metrics::STACK)).children(filters))
+            .child(div().flex().flex_wrap().gap(pt(metrics::STACK)).children(filters))
+            .children(query_input)
             .children(note.map(|n| note_line(t, n)))
-            .when(!groups[filter].is_empty(), |d| d.child(body))
-            .child(meta(t).child("↑ ↓ Move   ·   Enter Open PR   ·   O GitHub   ·   Tab Change filter"))
+            .when(!visible.is_empty(), |d| d.child(body))
+            .child(
+                meta(t).child(
+                    "↑ ↓ Move   ·   Enter Open PR   ·   F Files   ·   / Filter   ·   O GitHub   ·   Tab Change tab",
+                ),
+            )
             .into_any_element()
     }
 
     #[cfg(feature = "shots")]
     pub(crate) fn scene(t: &Theme, groups: &[Vec<Row>; 2], now: SystemTime) -> AnyElement {
-        list(t, groups, (0, 0), true, None, None, now)
+        list(t, &groups[0], [groups[0].len(), groups[1].len(), 0], (0, 0), true, None, None, None, now)
     }
 }
 

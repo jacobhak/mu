@@ -124,12 +124,18 @@ pull_requests.down: Down, j
 pull_requests.next: Tab, Shift+Tab
 pull_requests.review_requested: 1
 pull_requests.my_prs: 2
+pull_requests.search: 3
+pull_requests.filter: /
+pull_requests.files: f
 pull_requests.open: Enter
 pull_requests.browser: o
 pull_requests.refresh: g
 pr.toggle_passing: Space
 pr.files: f
+pr.check_log: l
 pr.conversation: C
+pr.edit_comment: E
+pr.delete_comment: Alt+d
 pr.reply: r
 pr.resolve: R
 pr.send_review: F
@@ -158,6 +164,15 @@ pr_diff.resolve: R
 pr_diff.review: S
 pr_diff.discard: D
 pr_diff.delete_comment: d
+pr_diff.edit_comment: e
+pr_diff.file_comment: F
+pr_diff.filter: /
+pr_diff.find: macos:Super+f, Ctrl+F
+pr_diff.split: x
+pr_diff.whitespace: W
+pr_diff.copy: y
+pr_diff.prev_file: {
+pr_diff.next_file: }
 pr_diff_write.approve: Ctrl+1
 pr_diff_write.request_changes: Ctrl+2
 pr_diff_write.review_comment: Ctrl+3
