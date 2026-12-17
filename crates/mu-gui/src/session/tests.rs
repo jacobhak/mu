@@ -2795,6 +2795,63 @@ fn pointer_text_selection_copies_from_live_background_command(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn live_background_bash_job_starts_compact_and_toggles_expanded(cx: &mut TestAppContext) {
+    use crate::views::transcript::{COMPACT_JOB_TAIL, FoldDepth, Touch, job_expanded, job_visible_tail};
+    let (view, vcx) = setup(cx);
+    let status = mu_base::events::SubagentStatus {
+        name: "bg-long".into(),
+        agent: "bash".into(),
+        kind: mu_base::events::JobKind::Bash,
+        state: mu_base::events::SubagentState::Running,
+        tools: 0,
+        last: String::new(),
+        task: "uv run e2e".into(),
+        note: None,
+        started: std::time::SystemTime::now(),
+        ended: None,
+        session: None,
+        cwd: std::path::PathBuf::from("/tmp"),
+        changes: None,
+        ports: Vec::new(),
+        call: None,
+        model: None,
+        delivered: false,
+        progress: None,
+        result_line: None,
+    };
+    event(vcx, &view, AgentEvent::Jobs(vec![status]));
+    let ten_lines = (1..=10).map(|i| format!("warning line {i}")).collect::<Vec<_>>().join("\n");
+    view.update(vcx, |v, _| {
+        v.agent.job_out.insert("bg-long".into(), ten_lines);
+    });
+
+    view.read_with(vcx, |v, _| {
+        assert!(!job_expanded(&v.transcript, "bg-long"));
+        let tail = job_visible_tail(&v.agent, &v.transcript, "bg-long");
+        assert_eq!(tail.len(), COMPACT_JOB_TAIL);
+        assert_eq!(tail.last().map(String::as_str), Some("warning line 10"));
+    });
+
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(Touch::ToggleJob(Rc::from("bg-long")), window, cx);
+    });
+    view.read_with(vcx, |v, _| {
+        assert!(job_expanded(&v.transcript, "bg-long"));
+        let tail = job_visible_tail(&v.agent, &v.transcript, "bg-long");
+        assert_eq!(tail.len(), v.transcript.limits.bash_tail);
+    });
+
+    view.update(vcx, |v, _| {
+        v.toggle_expanded();
+        assert_eq!(v.transcript.depth, FoldDepth::Outline);
+        assert!(!job_expanded(&v.transcript, "bg-long"));
+        v.toggle_expanded();
+        assert_eq!(v.transcript.depth, FoldDepth::Expanded);
+        assert!(job_expanded(&v.transcript, "bg-long"));
+    });
+}
+
+#[gpui::test]
 fn read_tool_result_image_renders_thumbnail_and_requests_quicklook(cx: &mut TestAppContext) {
     use crate::views::transcript::Touch;
     const PNG: &[u8] = &[

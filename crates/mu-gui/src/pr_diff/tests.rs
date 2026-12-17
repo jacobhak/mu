@@ -15,7 +15,7 @@ fn run(tile: &Entity<PrDiff>, cx: &mut VisualTestContext, action: Action) {
 fn exact_sides_and_original_coordinates_select_different_rows() {
     let detail = sample::detail();
     let files = sample::files();
-    let patch = Patch::new(&files.files[2], &detail.threads, false);
+    let patch = Patch::new(&files.files[2], &detail.threads, false, None, &HashMap::new());
     let current = patch.threads.iter().find(|(_, i)| *i == 0).unwrap().0;
     let outdated = patch.threads.iter().find(|(_, i)| *i == 1).unwrap().0;
     let rows = patch.rows.unwrap();
@@ -30,10 +30,10 @@ fn a_large_patch_keeps_whole_utf8_lines_and_is_loaded_explicitly() {
     let mut file = sample::files().files.remove(0);
     file.patch =
         Some(format!("@@ -0,0 +1,{} @@\n{}", limits::PR_DIFF_MAX_LINES, "+line\n".repeat(limits::PR_DIFF_MAX_LINES)));
-    let preview = Patch::new(&file, &[], false);
+    let preview = Patch::new(&file, &[], false, None, &HashMap::new());
     assert!(preview.large);
     assert_eq!(preview.row_count(), limits::PR_DIFF_PREVIEW_LINES);
-    let expanded = Patch::new(&file, &[], true);
+    let expanded = Patch::new(&file, &[], true, None, &HashMap::new());
     assert!(expanded.limited);
     assert_eq!(expanded.row_count(), limits::PR_DIFF_MAX_LINES);
 }
@@ -320,4 +320,89 @@ fn a_reverse_range_is_ordered_and_does_not_cross_a_hunk(cx: &mut TestAppContext)
         let anchor = tile.line_anchor().unwrap();
         assert_eq!((anchor.start, anchor.line, anchor.side), (Some((1, DiffSide::Right)), 2, DiffSide::Right));
     });
+}
+
+#[gpui::test]
+fn expanding_hunk_gap_fetches_file_once_and_blocks_comments_on_expanded_context(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    cx.executor().allow_parking();
+    let detail = sample::detail();
+    let head = detail.summary.head_sha.clone();
+    let file_body = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+    let contents_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = contents_hits.clone();
+    let fake = Fake::spawn(move |req| {
+        if req.path.contains("/files?") {
+            return Resp::ok(
+                &json!([{
+                    "filename": "src/a.rs",
+                    "additions": 1,
+                    "deletions": 0,
+                    "patch": "@@ -10,2 +10,3 @@ fn a()\n line 10\n+added\n line 11\n",
+                    "blob_url": "https://github.com/acme/widget/blob/head/src/a.rs"
+                }])
+                .to_string(),
+            );
+        }
+        if req.path.contains(&format!("/contents/src/a.rs?ref={head}")) {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Resp::ok(&file_body);
+        }
+        if req.path == "/graphql" {
+            return Resp::ok(
+                r#"{"data":{"repository":{"pullRequest":{"files":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            );
+        }
+        Resp::new(404, r#"{"message":"Not Found"}"#)
+    });
+    let client = Client::with_api(Token::new("t").unwrap(), &fake.url).unwrap();
+    let service = PrService::fixed_with(client);
+    let (tile, vcx) = cx.add_window_view(|_, cx| {
+        PrDiff::new(service, detail.summary.repo.clone(), detail.clone(), Theme::build(0), cx)
+    });
+    poll(
+        vcx,
+        |w| w,
+        Duration::from_secs(3),
+        "files loaded",
+        |vcx| tile.read_with(vcx, |t, _| !t.loading && !t.files.is_empty()),
+        |_| "files never loaded".into(),
+    );
+
+    tile.update(vcx, |tile, cx| {
+        tile.area = Area::Patch;
+        tile.expand_gap(0, crate::views::diff::ExpandDir::Up, cx);
+    });
+    poll(
+        vcx,
+        |w| w,
+        Duration::from_secs(3),
+        "file contents loaded",
+        |vcx| tile.read_with(vcx, |t, _| t.file_loading.is_none() && !t.file_contents.is_empty()),
+        |_| "file contents never loaded".into(),
+    );
+    assert_eq!(contents_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    tile.update(vcx, |tile, cx| {
+        let (ctx_row, hunk_row) = {
+            let rows = tile.patch.rows.as_ref().unwrap();
+            let ctx = (0..rows.len())
+                .find(|&i| rows.address(i) == Some(Address { left: Some(1), right: Some(1) }))
+                .expect("expanded context line 1");
+            let hunk = (0..rows.len())
+                .find(|&i| rows.address(i) == Some(Address { left: None, right: Some(11) }))
+                .expect("hunk added line 11");
+            (ctx, hunk)
+        };
+        tile.select_line(ctx_row, None);
+        assert_eq!(tile.line_reason(), Some("Line comments are only available on lines in the diff"));
+
+        tile.select_line(hunk_row, None);
+        assert_eq!(tile.line_reason(), None);
+
+        tile.expand_gap(1, crate::views::diff::ExpandDir::Down, cx);
+        tile.expand_gap(0, crate::views::diff::ExpandDir::All, cx);
+        assert!(tile.patch.rows.as_ref().unwrap().gap(0).is_none());
+    });
+    assert_eq!(contents_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

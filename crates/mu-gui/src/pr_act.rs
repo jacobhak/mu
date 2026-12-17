@@ -27,6 +27,10 @@ pub fn files(service: &PrService, repo: Repo, scope: FileScope) -> Reply<PrFiles
     })
 }
 
+pub fn file_contents(service: &PrService, repo: Repo, path: String, git_ref: String) -> Reply<String> {
+    service.run(move |c| async move { c.file_contents(&repo, &path, &git_ref).await })
+}
+
 pub fn viewed_files(service: &PrService, repo: Repo, number: u64) -> Reply<HashMap<String, ViewedState>> {
     service.run(move |c| async move { c.viewed_files(&repo, number).await })
 }

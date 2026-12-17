@@ -24,6 +24,7 @@ const FILES_PER_PAGE: usize = 100;
 const PR_FILE_LIMIT: usize = 3000;
 const COMMIT_FILE_LIMIT: usize = 3000;
 const COMPARE_FILE_LIMIT: usize = 300;
+const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -138,6 +139,17 @@ impl Client {
     }
 
     async fn send(&self, method: Method, url: &str, body: Option<String>, use_etag: bool) -> Result<Reply> {
+        self.send_with_accept(method, url, body, use_etag, "application/vnd.github+json").await
+    }
+
+    async fn send_with_accept(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<String>,
+        use_etag: bool,
+        accept: &str,
+    ) -> Result<Reply> {
         if let Some(retry_after) = self.rate_limited_for() {
             return Err(Error::RateLimited { retry_after });
         }
@@ -146,7 +158,7 @@ impl Client {
             .http
             .request(method, url)
             .bearer_auth(self.inner.token.expose())
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", accept)
             .header("User-Agent", "mu")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if use_etag {
@@ -350,6 +362,25 @@ impl Client {
         let files = parse_files(&reply.json()?["files"], COMPARE_FILE_LIMIT)?;
         let truncated = files.len() == COMPARE_FILE_LIMIT;
         Ok(PrFiles { files, truncated })
+    }
+
+    /// Raw UTF-8 text of a file at `git_ref`, used for expanding diff context lines on demand.
+    pub async fn file_contents(&self, repo: &Repo, path: &str, git_ref: &str) -> Result<String> {
+        let mut url = self.files_url(repo, &["contents"])?;
+        {
+            let mut segments =
+                url.path_segments_mut().map_err(|_| Error::Transport("invalid GitHub API URL".into()))?;
+            for part in path.split('/').filter(|p| !p.is_empty()) {
+                segments.push(part);
+            }
+        }
+        url.query_pairs_mut().append_pair("ref", git_ref);
+        let reply =
+            self.send_with_accept(Method::GET, url.as_str(), None, true, "application/vnd.github.raw+json").await?;
+        if reply.body.len() > MAX_FILE_BYTES {
+            return Err(Error::Refused("File is too large to expand".into()));
+        }
+        String::from_utf8(reply.body).map_err(|_| Error::Refused("Binary file cannot be expanded".into()))
     }
 
     fn files_url(&self, repo: &Repo, suffix: &[&str]) -> Result<reqwest::Url> {

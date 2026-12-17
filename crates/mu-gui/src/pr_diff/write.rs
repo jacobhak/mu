@@ -62,11 +62,17 @@ impl PrDiff {
         self.range.take().is_some()
     }
 
+    pub(super) fn is_commentable(&self, row: usize) -> bool {
+        self.patch.rows.as_ref().is_some_and(|rows| rows.is_commentable(row))
+    }
+
     pub(super) fn line_reason(&self) -> Option<&'static str> {
         if self.scope != Scope::Whole {
             Some("Line comments are only available in Whole PR")
         } else if self.area != Area::Patch || self.line.is_none_or(|row| self.address(row).is_none()) {
             Some("Select a numbered diff line first")
+        } else if self.line.is_some_and(|row| !self.is_commentable(row)) {
+            Some("Line comments are only available on lines in the diff")
         } else {
             None
         }
@@ -76,8 +82,11 @@ impl PrDiff {
         self.patch.rows.as_ref()?.address(row).filter(|at| at.left.is_some() || at.right.is_some())
     }
 
-    fn range_endpoints(&self, start: usize, end: usize) -> Option<(DiffSide, u32, u32)> {
+    pub(super) fn range_endpoints(&self, start: usize, end: usize) -> Option<(DiffSide, u32, u32)> {
         let (lo, hi) = (start.min(end), start.max(end));
+        if !self.is_commentable(lo) || !self.is_commentable(hi) {
+            return None;
+        }
         let a = self.address(lo)?;
         let b = self.address(hi)?;
         [DiffSide::Right, DiffSide::Left].into_iter().find_map(|side| {
@@ -113,7 +122,7 @@ impl PrDiff {
         // Skip opposite-side lines, but stop at non-numbered rows so a range never crosses a hunk break.
         let mut candidate = row;
         while let Some(next) = if forward { candidate.checked_add(1) } else { candidate.checked_sub(1) } {
-            if self.address(next).is_none() {
+            if self.address(next).is_none() || !self.is_commentable(next) {
                 break;
             }
             if self.range_endpoints(start, next).is_some() {

@@ -107,7 +107,7 @@ When subagent spend is available, the session footer shows it after the session'
 
 - **Screenshot links.** Click a Markdown link to a PNG, JPEG, GIF or WebP to open it in your system’s image viewer. Relative paths start in the agent’s current working directory. A `file:///` link names an absolute path on the agent’s machine. For a remote agent, the app opens a local copy.
 
-- **Live jobs.** Active subagents and background commands stay at the end of the transcript as cards with their state, elapsed time, wrapped command/output well (with character-level text selection), and working directory. Subagent tool history starts folded; open the group to inspect the calls. When a job finishes, its live card disappears and its result stays in history.
+- **Live jobs.** Active subagents and background commands stay at the end of the transcript as cards with their state, elapsed time, and working directory. Background command cards start compact (showing the command and a short capped tail); click a card's header or cycle `Ctrl+O` to expand its full `bash_tail` inside a height-capped scrollable well (with character-level text selection). Subagent tool history starts folded; open the group to inspect the calls. When a job finishes, its live card disappears and its result stays in history.
 
 - **Tool calls.** Groups and details stay folded by default, even while output streams (a folded running group names what is currently running); when **Show Thinking** is off, thinking blocks adjacent to tool calls fold into the same work group. `Ctrl+O` cycles three folding depths: compact (groups and details folded), outline (groups expanded, tool details folded), and expanded (groups and tool details open). Non-zero command exits and partial group failures (for example, **1 of 4 failed**) use warning styling; red alert styling is reserved for tool/system errors, failed subagents, or groups where every call failed. Expand a bash command to see the full command and live output with character-level text selection. Finishing a call doesn’t close details you opened.
 
@@ -239,7 +239,7 @@ The merge button names the selected method. Use its arrow or **Pull Request → 
 
 ### Files Changed
 
-Press `f` in the focused PR panel, or choose **Pull Request → Show Pull Request Files**, to open the PR's Files Changed tile. The tile shows a file list and a diff. With the tile focused, use `↑`/`↓` or `k`/`j` to move, `Enter` to load the selected file's diff, and `Tab` or `Shift+Tab` to switch between the list and the diff. `v` marks the selected file viewed or unviewed on GitHub.
+Press `f` in the focused PR panel, or choose **Pull Request → Show Pull Request Files**, to open the PR's Files Changed tile. The tile shows a file list and a wrapped diff. Click the expand controls on hunk gaps (or after the last hunk) to fetch the file from GitHub and reveal hidden context lines up, down, or in full. With the tile focused, use `↑`/`↓` or `k`/`j` to move, `Enter` to load the selected file's diff, and `Tab` or `Shift+Tab` to switch between the list and the diff. `v` marks the selected file viewed or unviewed on GitHub.
 
 Press `s` to cycle between the whole PR, one commit, and changes since your last review when available. In the one-commit scope, `[` and `]` move between commits. `n` and `p` jump to the next and previous review threads, `Space` folds or unfolds the selection, and `o` opens the selected file on GitHub. Close the tile with `q` or `Esc`.
 
@@ -247,7 +247,7 @@ These commands are in the **PR Diff** menu and appear in the full command palett
 
 ### Writing reviews
 
-In **Files Changed**, select a line in the whole-PR diff and press `c` to write directly beneath it. Use `Shift+↑`/`Shift+↓` or `V` and the movement keys to select a range in the same hunk. `Cmd+Enter` or `Ctrl+Enter` adds the comment to your pending review on GitHub; `Esc` cancels the unsent text. Pending comments are marked inline and survive reopening the app. The panel and diff both show the count. Select a pending comment and press `d` to delete it, or press `D` to discard the whole pending review. Both ask first.
+In **Files Changed**, hover or select a diff line in the whole-PR view and click its inline `+` button, double-click the line, or press `c` to write directly beneath it. Use `Shift+Click`, `Shift+↑`/`Shift+↓`, or `V` and the movement keys to select a range in the same hunk. `Cmd+Enter` or `Ctrl+Enter` adds the comment to your pending review on GitHub; `Esc` cancels the unsent text. Pending comments are marked inline and survive reopening the app. The panel and diff both show the count. Select a pending comment and press `d` to delete it, or press `D` to discard the whole pending review. Both ask first.
 
 Select a thread in the panel or the diff and press `r` for an inline reply, or `R` to resolve or reopen it. Replies post immediately when you send them. In the panel, `C` writes a conversation comment, `F` sends the unresolved threads to the session's agent in one prompt, and `X` asks for a dismissal reason when GitHub permissions allow dismissing the selected review.
 

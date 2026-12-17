@@ -61,6 +61,7 @@ pub(super) struct LiveJob {
     pub state: SubagentState,
     pub kind: JobKind,
     pub snapshot: Rc<JobBlock>,
+    pub expanded: bool,
     output_rows: usize,
 }
 
@@ -312,6 +313,7 @@ impl Node {
 /// Launches keep status badges; the cards follow the transcript in job-list order.
 fn jobs(
     v: &AgentView,
+    st: &TranscriptState,
     tool_rows: &HashMap<String, BlockId>,
     by_call: &HashMap<&str, BlockId>,
 ) -> (HashMap<BlockId, Vec<LiveJob>>, Vec<LiveJob>) {
@@ -326,6 +328,7 @@ fn jobs(
             seconds: run_time(job_secs(j, now)),
             // Usage and activity affect the card's height, independently of its running clock.
             snapshot: Rc::new(v.job_row(j, j.started)),
+            expanded: super::job_expanded(st, &j.name),
             output_rows: v.job_out.get(&j.name).map_or(0, |text| text.lines().count()),
         };
         let anchor = tool_rows.get(&j.name).or_else(|| j.call.as_deref().and_then(|id| by_call.get(id)));
@@ -369,7 +372,7 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
             }
         }
     }
-    let (mut attached, cards) = jobs(v, &launches, &by_call);
+    let (mut attached, cards) = jobs(v, st, &launches, &by_call);
     let active = cards.iter().map(|job| (job.name.clone(), job.clone())).collect();
     let make_entry = |e: &Entry, live: Vec<LiveJob>| {
         let call = match &e.key {

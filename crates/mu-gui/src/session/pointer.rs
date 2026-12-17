@@ -174,6 +174,13 @@ impl SessionView {
                     }
                 }
             }
+            Touch::ToggleJob(name) => {
+                let open = !transcript::job_expanded(&self.transcript, &name);
+                self.transcript.job_folds.insert(name.to_string(), open);
+                self.sync_units();
+                cx.notify();
+                return;
+            }
             Touch::Image(id, index) => {
                 self.preview_transcript_image(id, index, window, cx);
                 return;
@@ -346,7 +353,7 @@ impl SessionView {
                     _ => None,
                 }),
                 TextTarget::Job(name) => self.agent.jobs.iter().find(|j| j.name.as_str() == name.as_ref()).map(|j| {
-                    let tail = transcript::job_output_tail(&self.agent, &j.name, self.transcript.limits.bash_tail);
+                    let tail = transcript::job_visible_tail(&self.agent, &self.transcript, &j.name);
                     extract_command_spans(&j.task, &tail, true, sel.range)
                 }),
             };
