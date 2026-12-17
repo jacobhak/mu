@@ -11,7 +11,9 @@ pub(crate) struct ReviewUpdated(pub(crate) PrDetail);
 impl EventEmitter<ReviewUpdated> for PrDiff {}
 
 pub(super) enum DraftKind {
-    Line { anchor: ReviewLine, row: usize },
+    Line { anchor: ReviewLine, row: usize, single: bool },
+    File { path: String, single: bool },
+    EditPending { id: String, row: usize },
     Reply { thread: String, row: usize, author: String },
     Submit(ReviewEvent),
 }
@@ -19,8 +21,8 @@ pub(super) enum DraftKind {
 impl DraftKind {
     pub(super) fn row(&self) -> Option<usize> {
         match self {
-            Self::Line { row, .. } | Self::Reply { row, .. } => Some(*row),
-            Self::Submit(_) => None,
+            Self::Line { row, .. } | Self::Reply { row, .. } | Self::EditPending { row, .. } => Some(*row),
+            Self::File { .. } | Self::Submit(_) => None,
         }
     }
 }
@@ -43,6 +45,8 @@ fn event_reason(own_pr: bool, writing: bool, event: &ReviewEvent) -> Option<&'st
 impl PrDiff {
     pub(crate) fn writing_focused(&self, window: &Window, cx: &App) -> bool {
         self.draft.as_ref().is_some_and(|d| d.body.focused(window, cx) || d.controls.is_focused(window))
+            || self.filter_input.as_ref().is_some_and(|line| line.read(cx).focused(window, cx))
+            || self.find_input.as_ref().is_some_and(|line| line.read(cx).focused(window, cx))
     }
 
     pub(crate) fn focus_review_input(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -173,6 +177,8 @@ impl PrDiff {
         body.set_placeholder(
             match kind {
                 DraftKind::Line { .. } => "Write a comment",
+                DraftKind::File { .. } => "Write a comment on this file",
+                DraftKind::EditPending { .. } => "Edit pending comment",
                 DraftKind::Reply { .. } => "Write a reply",
                 DraftKind::Submit(_) => "Add a summary",
             },
@@ -181,8 +187,9 @@ impl PrDiff {
         );
         body.focus(window, cx);
         if let Some(row) = kind.row() {
-            self.patch_list.remeasure_items(row..row + 1);
-            super::reveal(&self.patch_list, row);
+            let vis = self.visual_index_for_row(row);
+            self.patch_list.remeasure_items(vis..vis + 1);
+            super::reveal(&self.patch_list, vis);
         }
         self.draft = Some(Draft { kind, body, controls: cx.focus_handle(), control_at: 0 });
         self.write_error = None;
@@ -194,7 +201,8 @@ impl PrDiff {
         let focused = self.writing_focused(window, cx);
         if let Some(draft) = self.draft.take() {
             if let Some(row) = draft.kind.row() {
-                self.patch_list.remeasure_items(row..row + 1);
+                let vis = self.visual_index_for_row(row);
+                self.patch_list.remeasure_items(vis..vis + 1);
             }
             if focused {
                 self.focus.focus(window, cx);
@@ -211,11 +219,24 @@ impl PrDiff {
         let text = draft.body.text(cx);
         let body = text.trim().to_owned();
         let request = match &draft.kind {
-            DraftKind::Line { anchor, .. } if !body.is_empty() => {
-                ReviewWrite::Line { anchor: anchor.clone(), body, head: self.detail.summary.head_sha.clone() }
-            }
+            DraftKind::Line { anchor, single, .. } if !body.is_empty() => ReviewWrite::Line {
+                anchor: anchor.clone(),
+                body,
+                head: self.detail.summary.head_sha.clone(),
+                pending: !*single,
+            },
+            DraftKind::File { path, single } if !body.is_empty() => ReviewWrite::File {
+                path: path.clone(),
+                body,
+                head: self.detail.summary.head_sha.clone(),
+                pending: !*single,
+            },
+            DraftKind::EditPending { id, .. } if !body.is_empty() => ReviewWrite::EditPending { id: id.clone(), body },
             DraftKind::Reply { thread, .. } if !body.is_empty() => ReviewWrite::Reply { thread: thread.clone(), body },
-            DraftKind::Line { .. } | DraftKind::Reply { .. } => return Err(Refusal::new("Write a comment first")),
+            DraftKind::Line { .. }
+            | DraftKind::File { .. }
+            | DraftKind::EditPending { .. }
+            | DraftKind::Reply { .. } => return Err(Refusal::new("Write a comment first")),
             DraftKind::Submit(event) => {
                 if let Some(reason) = event_reason(self.detail.viewer_is_author, self.writing, event) {
                     return Err(Refusal::new(reason));
@@ -241,8 +262,14 @@ impl PrDiff {
         use Action::*;
         Some(match action {
             PrDiffComment => self.line_anchor().and_then(|anchor| {
-                self.open_draft(DraftKind::Line { anchor, row: self.line.expect("anchor needs a line") }, window, cx)
+                self.open_draft(
+                    DraftKind::Line { anchor, row: self.line.expect("anchor needs a line"), single: false },
+                    window,
+                    cx,
+                )
             }),
+            PrDiffFileComment => self.open_file_comment(window, cx),
+            PrDiffEditComment => self.open_edit_pending(window, cx),
             PrDiffRange | PrDiffRangeUp | PrDiffRangeDown if self.draft.is_some() => {
                 Err(Refusal::new("Finish or cancel the current editor first"))
             }
@@ -275,6 +302,17 @@ impl PrDiff {
                     Ok(())
                 }
             },
+            PrDiffCancelWrite if self.find_open => {
+                self.find_open = false;
+                self.find_query.clear();
+                self.find_matches.clear();
+                self.focus.focus(window, cx);
+                Ok(())
+            }
+            PrDiffCancelWrite if self.filter_input.as_ref().is_some_and(|l| l.read(cx).focused(window, cx)) => {
+                self.focus.focus(window, cx);
+                Ok(())
+            }
             PrDiffCancelWrite if self.clear_range() => Ok(()),
             PrDiffCancelWrite => Err(Refusal::new("No review editor is open")),
             _ => return None,
@@ -292,6 +330,70 @@ impl PrDiff {
         } else {
             self.open_draft(DraftKind::Submit(event), window, cx)
         }
+    }
+
+    pub(super) fn file_comment_reason(&self) -> Option<&'static str> {
+        if self.scope != Scope::Whole {
+            Some("File comments are only available in Whole PR")
+        } else if self.selected_file().is_none() {
+            Some("Select a file first")
+        } else {
+            None
+        }
+    }
+
+    fn open_file_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        if let Some(reason) = self.file_comment_reason() {
+            return Err(Refusal::new(reason));
+        }
+        let path = self.selected_file().expect("checked above").filename.clone();
+        self.open_draft(DraftKind::File { path, single: false }, window, cx)
+    }
+
+    fn open_edit_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let i = self.selected_pending().ok_or_else(|| Refusal::new("Select a pending comment first"))?;
+        let comment = &self.pending_comments()[i];
+        let id = comment.id.clone();
+        let existing = comment.body.clone();
+        let row = self.line.unwrap_or(0);
+        self.open_draft(DraftKind::EditPending { id, row }, window, cx)?;
+        if let Some(draft) = &self.draft {
+            draft.body.set_text(&existing, window, cx);
+        }
+        Ok(())
+    }
+
+    pub(super) fn toggle_draft_single(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = &mut self.draft {
+            match &mut draft.kind {
+                DraftKind::Line { single, .. } | DraftKind::File { single, .. } => {
+                    *single = !*single;
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn insert_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rows) = &self.patch.rows else { return };
+        let Some(draft) = &self.draft else { return };
+        let DraftKind::Line { row, .. } = &draft.kind else { return };
+        let (lo, hi) = match self.range {
+            Some(start) => (start.min(*row), start.max(*row)),
+            None => (*row, *row),
+        };
+        let code: Vec<String> = (lo..=hi).filter_map(|r| rows.code_text(r)).collect();
+        let mut current = draft.body.text(cx);
+        if !current.is_empty() && !current.ends_with('\n') {
+            current.push('\n');
+        }
+        current.push_str("```suggestion\n");
+        current.push_str(&code.join("\n"));
+        current.push_str("\n```\n");
+        draft.body.set_text(&current, window, cx);
+        draft.body.focus(window, cx);
+        cx.notify();
     }
 
     fn open_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {

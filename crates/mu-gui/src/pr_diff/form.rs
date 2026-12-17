@@ -97,18 +97,28 @@ impl PrDiff {
     pub(super) fn editor(&self, draft: &Draft, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = &self.t;
         let (heading, label, send) = match &draft.kind {
-            DraftKind::Line { anchor, .. } => {
+            DraftKind::Line { anchor, single, .. } => {
                 let line = anchor.start.as_ref().map_or_else(
                     || format!("line {}", anchor.line),
                     |(start, _)| format!("lines {start}–{}", anchor.line),
                 );
-                (format!("New comment · {line}"), "", "Add to review")
+                (format!("New comment · {line}"), "", if *single { "Post single comment" } else { "Add to review" })
             }
+            DraftKind::File { path, single } => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                (format!("File comment · {name}"), "", if *single { "Post single comment" } else { "Add to review" })
+            }
+            DraftKind::EditPending { .. } => ("Edit pending comment".into(), "", "Save"),
             DraftKind::Reply { author, .. } => {
                 let label = if author.is_empty() { "Reply".into() } else { format!("Reply to @{author}") };
                 (label, "", "Send reply")
             }
             DraftKind::Submit(_) => ("Submit review".into(), "Review summary", "Submit review"),
+        };
+        let is_line = matches!(draft.kind, DraftKind::Line { .. });
+        let single_mode = match draft.kind {
+            DraftKind::Line { single, .. } | DraftKind::File { single, .. } => Some(single),
+            _ => None,
         };
         let submit = matches!(draft.kind, DraftKind::Submit(_));
         let events = decisions(self.detail.viewer_is_author, draft);
@@ -183,7 +193,50 @@ impl PrDiff {
             .gap(pt(metrics::GRID))
             .key_context("PrDiffEditor pr_diff_write")
             .on_action(cx.listener(|tile, key: &FormKey, window, cx| tile.form_key(key.0, window, cx)))
-            .child(ui(t).child(heading))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(pt(metrics::GRID))
+                    .child(ui(t).flex_1().child(heading))
+                    .children(single_mode.map(|single| {
+                        buttons::list_control(
+                            t,
+                            if single { "Single comment" } else { "Pending review" },
+                            single,
+                            |d| d.flex_none(),
+                            |el| {
+                                press::pressable_fill(
+                                    "review-toggle-single",
+                                    el,
+                                    None,
+                                    press::KeyRoute::Bind(Action::PrDiffWrite.bind()),
+                                    cx.listener(|tile, _, _, cx| tile.toggle_draft_single(cx)),
+                                )
+                                .into_any_element()
+                            },
+                        )
+                    }))
+                    .children(is_line.then(|| {
+                        buttons::list_control(
+                            t,
+                            "Suggest",
+                            false,
+                            |d| d.flex_none(),
+                            |el| {
+                                press::pressable_fill(
+                                    "review-insert-suggestion",
+                                    el,
+                                    None,
+                                    press::KeyRoute::Bind(Action::PrDiffComment.bind()),
+                                    cx.listener(|tile, _, window, cx| tile.insert_suggestion(window, cx)),
+                                )
+                                .into_any_element()
+                            },
+                        )
+                    })),
+            )
             .children(submit.then(|| meta(t).child(format!("{} · Visible after you submit", self.pending_label()))))
             .children(submit.then(|| meta(t).child(label)))
             .child(field)

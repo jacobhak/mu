@@ -48,12 +48,18 @@ binds! {
     PR_LIST_NEXT = "pull_requests", "next", ["tab", "shift+tab"];
     PR_LIST_REVIEW = "pull_requests", "review_requested", ["1"];
     PR_LIST_MINE = "pull_requests", "my_prs", ["2"];
+    PR_LIST_SEARCH = "pull_requests", "search", ["3"];
+    PR_LIST_FILTER = "pull_requests", "filter", ["/"];
+    PR_LIST_FILES = "pull_requests", "files", ["f"];
     PR_LIST_OPEN = "pull_requests", "open", ["enter"];
     PR_LIST_BROWSER = "pull_requests", "browser", ["o"];
     PR_LIST_REFRESH = "pull_requests", "refresh", ["g"];
     PR_TOGGLE_PASSING = "pr", "toggle_passing", ["space"];
     PR_FILES = "pr", "files", ["f"];
+    PR_CHECK_LOG = "pr", "check_log", ["l"];
     PR_CONVERSATION = "pr", "conversation", ["C"];
+    PR_EDIT_COMMENT = "pr", "edit_comment", ["E"];
+    PR_DELETE_COMMENT = "pr", "delete_comment", ["alt+d"];
     PR_REPLY = "pr", "reply", ["r"];
     PR_RESOLVE = "pr", "resolve", ["R"];
     PR_SEND_REVIEW = "pr", "send_review", ["F"];
@@ -83,6 +89,15 @@ binds! {
     PR_DIFF_REVIEW = "pr_diff", "review", ["S"];
     PR_DIFF_DISCARD = "pr_diff", "discard", ["D"];
     PR_DIFF_DELETE_COMMENT = "pr_diff", "delete_comment", ["d"];
+    PR_DIFF_EDIT_COMMENT = "pr_diff", "edit_comment", ["e"];
+    PR_DIFF_FILE_COMMENT = "pr_diff", "file_comment", ["F"];
+    PR_DIFF_FILTER = "pr_diff", "filter", ["/"];
+    PR_DIFF_FIND = "pr_diff", "find", ["macos:super+f", "ctrl+f"];
+    PR_DIFF_SPLIT = "pr_diff", "split", ["x"];
+    PR_DIFF_WHITESPACE = "pr_diff", "whitespace", ["W"];
+    PR_DIFF_COPY = "pr_diff", "copy", ["y"];
+    PR_DIFF_PREV_FILE = "pr_diff", "prev_file", ["{"];
+    PR_DIFF_NEXT_FILE = "pr_diff", "next_file", ["}"];
     PR_DIFF_APPROVE = "pr_diff_write", "approve", ["ctrl+1"];
     PR_DIFF_REQUEST_CHANGES = "pr_diff_write", "request_changes", ["ctrl+2"];
     PR_DIFF_REVIEW_COMMENT = "pr_diff_write", "review_comment", ["ctrl+3"];
@@ -116,6 +131,15 @@ pub enum Action {
     PrDiffReview,
     PrDiffDiscard,
     PrDiffDeleteComment,
+    PrDiffEditComment,
+    PrDiffFileComment,
+    PrDiffFilter,
+    PrDiffFind,
+    PrDiffSplit,
+    PrDiffWhitespace,
+    PrDiffCopy,
+    PrDiffPrevFile,
+    PrDiffNextFile,
     PrDiffApprove,
     PrDiffRequestChanges,
     PrDiffReviewComment,
@@ -148,6 +172,15 @@ impl Action {
         Self::PrDiffReview,
         Self::PrDiffDiscard,
         Self::PrDiffDeleteComment,
+        Self::PrDiffEditComment,
+        Self::PrDiffFileComment,
+        Self::PrDiffFilter,
+        Self::PrDiffFind,
+        Self::PrDiffSplit,
+        Self::PrDiffWhitespace,
+        Self::PrDiffCopy,
+        Self::PrDiffPrevFile,
+        Self::PrDiffNextFile,
         Self::PrDiffApprove,
         Self::PrDiffRequestChanges,
         Self::PrDiffReviewComment,
@@ -180,6 +213,15 @@ impl Action {
             Self::PrDiffReview => &PR_DIFF_REVIEW,
             Self::PrDiffDiscard => &PR_DIFF_DISCARD,
             Self::PrDiffDeleteComment => &PR_DIFF_DELETE_COMMENT,
+            Self::PrDiffEditComment => &PR_DIFF_EDIT_COMMENT,
+            Self::PrDiffFileComment => &PR_DIFF_FILE_COMMENT,
+            Self::PrDiffFilter => &PR_DIFF_FILTER,
+            Self::PrDiffFind => &PR_DIFF_FIND,
+            Self::PrDiffSplit => &PR_DIFF_SPLIT,
+            Self::PrDiffWhitespace => &PR_DIFF_WHITESPACE,
+            Self::PrDiffCopy => &PR_DIFF_COPY,
+            Self::PrDiffPrevFile => &PR_DIFF_PREV_FILE,
+            Self::PrDiffNextFile => &PR_DIFF_NEXT_FILE,
             Self::PrDiffApprove => &PR_DIFF_APPROVE,
             Self::PrDiffRequestChanges => &PR_DIFF_REQUEST_CHANGES,
             Self::PrDiffReviewComment => &PR_DIFF_REVIEW_COMMENT,

@@ -30,6 +30,7 @@ pub(super) struct State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewTarget {
     Conversation,
+    EditConversation(u64),
     Reply(String),
     Dismiss(u64),
 }
@@ -258,6 +259,14 @@ impl PrPanel {
         let detail = self.loaded_detail()?;
         let (hint, item) = match &target {
             ReviewTarget::Conversation => ("Write a comment", Item::Action(Command::Conversation)),
+            ReviewTarget::EditConversation(id) => {
+                let comment = detail
+                    .comments
+                    .iter()
+                    .find(|c| c.database_id == Some(*id) && c.viewer_can_update)
+                    .ok_or_else(|| Refusal::new("You cannot edit that comment"))?;
+                ("Edit comment", Item::comment(comment))
+            }
             ReviewTarget::Reply(id) => {
                 Self::review_thread(detail, id)?;
                 ("Write a reply", Item::Thread(id.clone()))
@@ -325,7 +334,7 @@ impl PrPanel {
         let body = text.input.text(cx);
         if body.trim().is_empty() {
             return Err(Refusal::new(match text.target {
-                ReviewTarget::Conversation => "Enter a comment",
+                ReviewTarget::Conversation | ReviewTarget::EditConversation(_) => "Enter a comment",
                 ReviewTarget::Reply(_) => "Enter a reply",
                 ReviewTarget::Dismiss(_) => "Enter a reason for dismissing the review",
             }));
@@ -335,6 +344,14 @@ impl PrPanel {
                 ReviewWrite::Conversation(body),
                 "posting the comment",
                 "Posted the comment",
+                true,
+                window,
+                cx,
+            ),
+            ReviewTarget::EditConversation(id) => self.review_write(
+                ReviewWrite::EditConversation { id: *id, body },
+                "updating the comment",
+                "Updated the comment",
                 true,
                 window,
                 cx,
@@ -371,6 +388,81 @@ impl PrPanel {
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn open_edit_comment(
+        &mut self,
+        id: u64,
+        body: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
+        self.open_review_text(ReviewTarget::EditConversation(id), window, cx)?;
+        if let Some(text) = &self.actions.review_text {
+            text.input.set_text(body, window, cx);
+        }
+        Ok(())
+    }
+
+    pub(super) fn ask_delete_comment(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let d = self.loaded_detail()?;
+        if !d.comments.iter().any(|c| c.database_id == Some(id) && c.viewer_can_delete) {
+            return Err(Refusal::new("You cannot delete that comment"));
+        }
+        let followed = self.followed;
+        let alert = Alert::new(
+            format!("Delete comment on #{}?", d.summary.number),
+            "This deletes the conversation comment on GitHub.",
+            "Delete Comment",
+        );
+        ux::confirm(window, cx, alert, move |this, yes, window, cx| {
+            let done = if this.followed == followed {
+                this.delete_comment(id, yes, window, cx)
+            } else {
+                Err(Refusal::new("The panel is showing a different pull request"))
+            };
+            this.refused(done, cx);
+        });
+        Ok(())
+    }
+
+    fn delete_comment(&mut self, id: u64, yes: Confirmed, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        if self.busy.is_some() {
+            return Err(Refusal::new("Wait for the action that is running"));
+        }
+        let d = self.loaded_detail()?;
+        let src = self.source.as_ref().ok_or_else(|| Refusal::new("There is no pull request"))?;
+        let rx = pr_act::delete_conversation_comment(&src.service, d.summary.repo.clone(), d.summary.number, id, yes)
+            .ok_or_else(|| Refusal::failed("GitHub cannot be reached: there is no token"))?;
+        let followed = self.followed;
+        self.busy = Some("deleting the comment");
+        self.note = Some(Note::info("Deleting the comment…"));
+        self._act = Some(cx.spawn_in(window, async move |this, cx| {
+            let got = rx.await;
+            ux::gone::update_in(&this, cx, |this, _, cx| {
+                this.busy = None;
+                if this.followed != followed {
+                    cx.notify();
+                    return;
+                }
+                this.note = Some(match got {
+                    Ok(Ok(detail)) => {
+                        this.generation += 1;
+                        this._load = None;
+                        this.loading = false;
+                        this.failed = None;
+                        this.set_detail(detail);
+                        this.keep_selection();
+                        cx.emit(PrEvent::MergeOptionsChanged);
+                        Note::info("Deleted the comment")
+                    }
+                    Ok(Err(err)) => error_note(&err),
+                    Err(gone) => unanswered(gone),
+                });
+                cx.notify();
+            });
+        }));
+        Ok(())
     }
 
     fn dismiss_review(

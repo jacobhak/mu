@@ -15,7 +15,7 @@ fn run(tile: &Entity<PrDiff>, cx: &mut VisualTestContext, action: Action) {
 fn exact_sides_and_original_coordinates_select_different_rows() {
     let detail = sample::detail();
     let files = sample::files();
-    let patch = Patch::new(&files.files[2], &detail.threads, false, None, &HashMap::new());
+    let patch = Patch::new(&files.files[2], &detail.threads, false, None, &HashMap::new(), false, false);
     let current = patch.threads.iter().find(|(_, i)| *i == 0).unwrap().0;
     let outdated = patch.threads.iter().find(|(_, i)| *i == 1).unwrap().0;
     let rows = patch.rows.unwrap();
@@ -30,10 +30,10 @@ fn a_large_patch_keeps_whole_utf8_lines_and_is_loaded_explicitly() {
     let mut file = sample::files().files.remove(0);
     file.patch =
         Some(format!("@@ -0,0 +1,{} @@\n{}", limits::PR_DIFF_MAX_LINES, "+line\n".repeat(limits::PR_DIFF_MAX_LINES)));
-    let preview = Patch::new(&file, &[], false, None, &HashMap::new());
+    let preview = Patch::new(&file, &[], false, None, &HashMap::new(), false, false);
     assert!(preview.large);
     assert_eq!(preview.row_count(), limits::PR_DIFF_PREVIEW_LINES);
-    let expanded = Patch::new(&file, &[], true, None, &HashMap::new());
+    let expanded = Patch::new(&file, &[], true, None, &HashMap::new(), false, false);
     assert!(expanded.limited);
     assert_eq!(expanded.row_count(), limits::PR_DIFF_MAX_LINES);
 }
@@ -405,4 +405,190 @@ fn expanding_hunk_gap_fetches_file_once_and_blocks_comments_on_expanded_context(
         assert!(tile.patch.rows.as_ref().unwrap().gap(0).is_none());
     });
     assert_eq!(contents_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn deep_link_split_find_copy_filter_full_file_and_single_or_file_comments(cx: &mut TestAppContext) {
+    let single_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pending_edits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let single_counter = single_posts.clone();
+    let edit_counter = pending_edits.clone();
+    let fake = Fake::spawn(move |req| {
+        if req.method == "GET" && req.path.starts_with("/repos/acme/mu/pulls/214/files") {
+            return Resp::ok(
+                &serde_json::json!([
+                    {
+                        "filename": "src/a.rs",
+                        "additions": 2,
+                        "deletions": 2,
+                        "patch": "@@ -1,3 +1,3 @@\n keep\n-  let x = 1;\n+let x = 1;\n-old_name\n+new_name\n",
+                        "blob_url": "https://github.com/acme/mu/blob/head/src/a.rs"
+                    },
+                    {
+                        "filename": "docs/big.txt",
+                        "additions": 100,
+                        "deletions": 0,
+                        "patch": null,
+                        "blob_url": "https://github.com/acme/mu/blob/head/docs/big.txt"
+                    }
+                ])
+                .to_string(),
+            );
+        }
+        if req.method == "GET" && req.path.starts_with("/repos/acme/mu/contents/docs/big.txt") {
+            return Resp::ok("alpha\nbeta\ngamma\n");
+        }
+        if req.method == "POST" && req.path == "/repos/acme/mu/pulls/214/comments" {
+            single_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Resp::ok("{}");
+        }
+        if req.path == "/graphql" {
+            let body = req.json();
+            let q = body["query"].as_str().unwrap_or("");
+            if q.contains("viewerViewedState") {
+                return Resp::ok(
+                    &serde_json::json!({
+                        "data": {"repository": {"pullRequest": {"files": {
+                            "totalCount": 2, "nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}
+                        }}}}
+                    })
+                    .to_string(),
+                );
+            }
+            if q.contains("updatePullRequestReviewComment") {
+                edit_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Resp::ok(r#"{"data":{"updatePullRequestReviewComment":{"clientMutationId":null}}}"#);
+            }
+            if q.contains("pullRequest(number:$k)") {
+                return Resp::ok(
+                    &json!({"data":{"repository":{"pullRequest":{
+                        "number": 214,
+                        "state": "OPEN",
+                        "id": "PR_214",
+                        "headRefOid": sample::detail().summary.head_sha,
+                        "viewerLatestReview": null,
+                        "reviewThreads": {"nodes": []}
+                    }}}})
+                    .to_string(),
+                );
+            }
+        }
+        Resp::new(404, r#"{"message":"Not Found"}"#)
+    });
+    let mut detail = sample::detail();
+    detail.pending_review = Some(mu_github::PendingReview {
+        id: "REV_1".into(),
+        comments: vec![mu_github::PendingComment {
+            id: "PC_1".into(),
+            anchor: mu_github::ReviewLine { path: "src/a.rs".into(), line: 3, side: DiffSide::Right, start: None },
+            body: "initial".into(),
+        }],
+    });
+    let service = Arc::new(PrService::fixed_with(Client::with_api(Token::new("t").unwrap(), &fake.url).unwrap()));
+    let (tile, vcx) = cx.add_window_view(|_, cx| {
+        let mut t = PrDiff::new(service, Repo::github("acme", "mu"), detail, Theme::build(0), cx);
+        t.focus_target(
+            crate::pr_panel::FileTarget { path: "src/a.rs".into(), line: Some(3), side: Some(DiffSide::Right) },
+            cx,
+        );
+        t
+    });
+    poll(
+        vcx,
+        |w| w,
+        Duration::from_secs(3),
+        "files loaded and target focused",
+        |vcx| tile.read_with(vcx, |t, _| !t.loading && t.files.len() == 2 && t.area == Area::Patch),
+        |_| "files never loaded".into(),
+    );
+
+    // Split + ignore whitespace + find + copy + filter + next/prev file
+    tile.update_in(vcx, |tile, window, cx| {
+        assert_eq!(tile.selected_file().map(|f| f.filename.as_str()), Some("src/a.rs"));
+        tile.action(Action::PrDiffSplit, window, cx);
+        assert!(tile.split_view);
+        tile.action(Action::PrDiffWhitespace, window, cx);
+        assert!(tile.ignore_whitespace);
+        tile.find_query = "new_name".into();
+        tile.recompute_find_matches();
+        assert_eq!(tile.find_matches.len(), 1);
+        assert!(tile.copy_selected_lines(cx));
+        assert!(tile.info_note.is_some());
+
+        // Filter files by directory/name
+        tile.filter_query = "docs/".into();
+        tile.rebuild_file_entries();
+        assert_eq!(tile.visible_file_indices().collect::<Vec<_>>(), vec![1]);
+        tile.filter_query.clear();
+        tile.rebuild_file_entries();
+
+        // Jump to omitted-patch file and load full file
+        assert!(tile.step_file(true));
+        assert_eq!(tile.selected_file().map(|f| f.filename.as_str()), Some("docs/big.txt"));
+        tile.load_full_file(cx);
+    });
+    poll(
+        vcx,
+        |w| w,
+        Duration::from_secs(3),
+        "full file loaded",
+        |vcx| tile.read_with(vcx, |t, _| t.patch.full_file && t.patch.row_count() == 3),
+        |_| "full file never loaded".into(),
+    );
+
+    // Edit existing pending comment on src/a.rs before posting new single comments
+    tile.update_in(vcx, |tile, window, cx| {
+        assert!(tile.step_file(false));
+        tile.area = Area::Patch;
+        tile.pending_selected = Some(0);
+        tile.action(Action::PrDiffEditComment, window, cx);
+        assert_eq!(tile.draft.as_ref().unwrap().body.text(cx), "initial");
+        tile.draft.as_ref().unwrap().body.set_text("revised", window, cx);
+        tile.action(Action::PrDiffWrite, window, cx);
+    });
+    poll(
+        vcx,
+        |w| w,
+        Duration::from_secs(3),
+        "pending comment edited",
+        |vcx| pending_edits.load(std::sync::atomic::Ordering::SeqCst) == 1 && tile.read_with(vcx, |t, _| !t.writing),
+        |_| "pending comment never edited".into(),
+    );
+
+    // Single file comment + single line comment with suggestion
+    tile.update_in(vcx, |tile, window, cx| {
+        assert!(tile.step_file(true));
+        tile.action(Action::PrDiffFileComment, window, cx);
+        tile.toggle_draft_single(cx);
+        tile.draft.as_ref().unwrap().body.set_text("File note", window, cx);
+        tile.action(Action::PrDiffWrite, window, cx);
+    });
+    poll(
+        vcx,
+        |w| w,
+        Duration::from_secs(3),
+        "single file comment posted",
+        |vcx| single_posts.load(std::sync::atomic::Ordering::SeqCst) == 1 && tile.read_with(vcx, |t, _| !t.writing),
+        |_| "single file comment never posted".into(),
+    );
+
+    tile.update_in(vcx, |tile, window, cx| {
+        assert!(tile.step_file(false));
+        tile.area = Area::Patch;
+        let row = tile.patch.lines.last().unwrap().0;
+        tile.select_line(row, None);
+        tile.action(Action::PrDiffComment, window, cx);
+        tile.insert_suggestion(window, cx);
+        assert!(tile.draft.as_ref().unwrap().body.text(cx).contains("```suggestion"));
+        tile.toggle_draft_single(cx);
+        tile.action(Action::PrDiffWrite, window, cx);
+    });
+    poll(
+        vcx,
+        |w| w,
+        Duration::from_secs(3),
+        "single line comment posted",
+        |vcx| single_posts.load(std::sync::atomic::Ordering::SeqCst) == 2 && tile.read_with(vcx, |t, _| !t.writing),
+        |_| "single line comment never posted".into(),
+    );
 }

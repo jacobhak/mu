@@ -344,7 +344,10 @@ Contexts the terminal never reads.
 | `back` | `backspace` | Return from a pinned PR to the session's default PR. |
 | `toggle_passing` | `space` | Toggle the selected description, passing-checks or review thread fold. |
 | `files` | `f` | Open the pull request's Files Changed tile. |
+| `check_log` | `l` | Toggle the inline job log on the selected failing GitHub Actions check. |
 | `conversation` | `C` | Write a conversation comment. |
+| `edit_comment` | `E` | Edit the selected conversation comment when GitHub allows it. |
+| `delete_comment` | `alt+d` | Confirm deleting the selected conversation comment when GitHub allows it. |
 | `reply` | `r` | Reply to the selected review thread. |
 | `resolve` | `R` | Resolve or reopen the selected review thread. |
 | `send_review` | `F` | Send unresolved review threads together to the agent. |
@@ -366,6 +369,9 @@ Contexts the terminal never reads.
 | `next` | `tab`, `shift+tab` | Switch between the two searches. |
 | `review_requested` | `1` | Show PRs requesting your review. |
 | `my_prs` | `2` | Show your open PRs. |
+| `search` | `3` | Search pull requests on GitHub. |
+| `filter` | `/` | Focus the pull request filter or search input. |
+| `files` | `f` | Open Files Changed directly for the selected PR. |
 | `open` | `enter` | Open the owning session, or pin the selected PR if it has no owner. |
 | `browser` | `o` | Open the selected PR on GitHub. |
 | `refresh` | `g` | Refresh both searches. |
@@ -396,6 +402,15 @@ Contexts the terminal never reads.
 | `review` | `S` | Open the submit-review form. |
 | `discard` | `D` | Confirm discarding the pending review. |
 | `delete_comment` | `d` | Confirm deleting the selected pending comment. |
+| `edit_comment` | `e` | Edit the selected pending comment. |
+| `file_comment` | `F` | Write a file-level comment on the selected file. |
+| `filter` | `/` | Filter the file list by path. |
+| `find` | `macos:super+f`, `ctrl+f` | Find text in the current file's diff. |
+| `split` | `x` | Toggle between unified and side-by-side split diff views. |
+| `whitespace` | `W` | Toggle ignoring whitespace-only changes. |
+| `copy` | `y` | Copy the selected diff line or range to the clipboard. |
+| `prev_file` | `{` | Jump to the previous changed file. |
+| `next_file` | `}` | Jump to the next changed file. |
 
 ## pr_diff_write (the diff's review editor)
 

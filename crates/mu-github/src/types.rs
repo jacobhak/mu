@@ -69,6 +69,18 @@ pub struct CheckItem {
     pub annotations: Vec<CheckAnnotation>,
 }
 
+impl CheckItem {
+    /// Extracts the GitHub Actions job ID from a check's details URL (`.../actions/runs/<run>/job/<id>`).
+    pub fn actions_job_id(&self) -> Option<u64> {
+        let url = self.url.as_deref()?;
+        let path = url.split(['?', '#']).next()?;
+        let mut parts = path.rsplit('/');
+        let id = parts.next()?.parse::<u64>().ok()?;
+        let seg = parts.next()?;
+        (seg == "job" || seg == "jobs").then_some(id)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckAnnotation {
     pub path: String,
@@ -181,6 +193,10 @@ pub struct Comment {
     pub path: Option<String>,
     pub line: Option<u32>,
     pub is_outdated: bool,
+    #[serde(default)]
+    pub viewer_can_update: bool,
+    #[serde(default)]
+    pub viewer_can_delete: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

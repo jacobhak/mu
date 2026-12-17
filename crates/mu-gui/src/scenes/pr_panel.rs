@@ -125,6 +125,8 @@ fn bar(
         passing_open: false,
         description_open: focused,
         open_threads: &open_threads,
+        open_logs: &std::collections::HashSet::new(),
+        check_logs: &std::collections::HashMap::new(),
         now: UNIX_EPOCH + Duration::from_secs(1_796_817_600),
         busy: None,
         selected: focused.then_some(&Item::Description),

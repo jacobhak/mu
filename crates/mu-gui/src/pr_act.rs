@@ -31,6 +31,14 @@ pub fn file_contents(service: &PrService, repo: Repo, path: String, git_ref: Str
     service.run(move |c| async move { c.file_contents(&repo, &path, &git_ref).await })
 }
 
+pub fn check_run_log(service: &PrService, repo: Repo, job_id: u64) -> Reply<String> {
+    service.run(move |c| async move { c.check_run_log(&repo, job_id).await })
+}
+
+pub fn search_prs(service: &PrService, query: String, limit: u32) -> Reply<Vec<mu_github::PrSummary>> {
+    service.run(move |c| async move { c.search_prs(&query, limit).await })
+}
+
 pub fn viewed_files(service: &PrService, repo: Repo, number: u64) -> Reply<HashMap<String, ViewedState>> {
     service.run(move |c| async move { c.viewed_files(&repo, number).await })
 }
@@ -48,7 +56,10 @@ pub(crate) enum ReviewWrite {
     Reply { thread: String, body: String },
     Resolve { thread: String, resolved: bool },
     Conversation(String),
-    Line { anchor: mu_github::ReviewLine, body: String, head: String },
+    EditConversation { id: u64, body: String },
+    Line { anchor: mu_github::ReviewLine, body: String, head: String, pending: bool },
+    File { path: String, body: String, head: String, pending: bool },
+    EditPending { id: String, body: String },
     Submit { event: mu_github::ReviewEvent, body: String },
     Dismiss { review: u64, message: String },
 }
@@ -65,15 +76,30 @@ pub(crate) fn review_write(service: &PrService, repo: Repo, number: u64, write: 
             ReviewWrite::Reply { thread, body } => c.reply_to_thread(&thread, &body).await?,
             ReviewWrite::Resolve { thread, resolved } => c.set_thread_resolved(&thread, resolved).await?,
             ReviewWrite::Conversation(body) => c.add_conversation_comment(&repo, number, &body).await?,
-            ReviewWrite::Line { anchor, body, head } => {
+            ReviewWrite::EditConversation { id, body } => c.update_conversation_comment(&repo, id, &body).await?,
+            ReviewWrite::Line { anchor, body, head, pending } => {
                 let detail = c.pr_detail(&repo, number).await?;
                 if detail.summary.head_sha != head {
                     return Err(mu_github::Error::Refused(
                         "The branch changed. Reopen Files Changed before commenting.".into(),
                     ));
                 }
-                c.add_pending_line(&detail, &anchor, &body).await?;
+                if pending {
+                    c.add_pending_line(&detail, &anchor, &body).await?;
+                } else {
+                    c.add_single_line_comment(&detail, &anchor, &body).await?;
+                }
             }
+            ReviewWrite::File { path, body, head, pending } => {
+                let detail = c.pr_detail(&repo, number).await?;
+                if detail.summary.head_sha != head {
+                    return Err(mu_github::Error::Refused(
+                        "The branch changed. Reopen Files Changed before commenting.".into(),
+                    ));
+                }
+                c.add_file_comment(&detail, &path, &body, pending).await?;
+            }
+            ReviewWrite::EditPending { id, body } => c.update_pending_comment(&id, &body).await?,
             ReviewWrite::Submit { event, body } => {
                 let detail = c.pr_detail(&repo, number).await?;
                 c.submit_review(&detail, event, &body).await?;
@@ -106,6 +132,19 @@ pub(crate) fn delete_review_comment(
 ) -> Reply<PrDetail> {
     service.run(move |c| async move {
         c.delete_pending_comment(&id).await?;
+        c.pr_detail(&repo, number).await
+    })
+}
+
+pub(crate) fn delete_conversation_comment(
+    service: &PrService,
+    repo: Repo,
+    number: u64,
+    id: u64,
+    _: crate::ux::Confirmed,
+) -> Reply<PrDetail> {
+    service.run(move |c| async move {
+        c.delete_conversation_comment(&repo, id).await?;
         c.pr_detail(&repo, number).await
     })
 }

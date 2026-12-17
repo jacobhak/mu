@@ -1453,3 +1453,113 @@ async fn file_contents_fetches_raw_text_with_encoded_path_and_ref() {
     assert_eq!(body, "line 1\nline 2\n");
     assert_eq!(c.file_contents(&repo(), "missing.rs", "abc123").await, Err(Error::NotFound));
 }
+
+#[tokio::test]
+async fn new_pr_ux_endpoints_cover_search_logs_and_comment_mutations() {
+    let fake = Fake::start(|req| {
+        if req.path == "/repos/acme/widget/actions/jobs/42/logs" {
+            let lines = (1..=250).map(|n| format!("log line {n}")).collect::<Vec<_>>().join("\n");
+            return Resp::ok(&lines);
+        }
+        if req.method == "POST" && req.path == "/repos/acme/widget/pulls/7/comments" {
+            return Resp::ok("{}");
+        }
+        if req.method == "PATCH" && req.path == "/repos/acme/widget/issues/comments/99" {
+            return Resp::ok("{}");
+        }
+        if req.method == "DELETE" && req.path == "/repos/acme/widget/issues/comments/99" {
+            return Resp::new(204, "");
+        }
+        if req.path == "/graphql" {
+            let body = req.json();
+            let q = body["query"].as_str().unwrap_or("");
+            if q.contains("search(query:$q") {
+                return data(
+                    &json!({
+                        "search": { "nodes": [{
+                            "repository": { "name": "widget", "owner": { "login": "acme" } },
+                            "number": 7, "title": "Fix UX", "url": "https://github.com/acme/widget/pull/7",
+                            "state": "OPEN", "isDraft": false, "headRefName": "fix", "baseRefName": "main",
+                            "headRefOid": "abc", "updatedAt": "2026-01-01T00:00:00Z"
+                        }]}
+                    })
+                    .to_string(),
+                );
+            }
+            if q.contains("updatePullRequestReviewComment") {
+                return data(&json!({"updatePullRequestReviewComment":{"clientMutationId":null}}).to_string());
+            }
+            if q.contains("addPullRequestReview(") || q.contains("addPullRequestReviewThread(") {
+                let name = if q.contains("addPullRequestReviewThread(") {
+                    "addPullRequestReviewThread"
+                } else {
+                    "addPullRequestReview"
+                };
+                return data(&json!({(name):{"clientMutationId":null}}).to_string());
+            }
+        }
+        Resp::new(404, r#"{"message":"Not Found"}"#)
+    })
+    .await;
+    let c = client(&fake);
+    let r = repo();
+    let found = c.search_prs("author:octocat", 10).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].number, 7);
+
+    let log = c.check_run_log(&r, 42).await.unwrap();
+    assert!(log.starts_with("log line 51\n"));
+    assert!(log.ends_with("log line 250"));
+
+    let item = CheckItem {
+        name: "ci".into(),
+        workflow: None,
+        conclusion: CheckConclusion::Failure,
+        url: Some("https://github.com/acme/widget/actions/runs/100/job/42?pr=7".into()),
+        summary: String::new(),
+        started_at: String::new(),
+        completed_at: String::new(),
+        required: false,
+        annotations: Vec::new(),
+    };
+    assert_eq!(item.actions_job_id(), Some(42));
+
+    let mut detail = PrDetail {
+        id: "PR_1".into(),
+        viewer_is_author: false,
+        summary: found[0].clone(),
+        body: String::new(),
+        author: "alice".into(),
+        created_at: String::new(),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        milestone: None,
+        closing_issues: Vec::new(),
+        additions: 1,
+        deletions: 0,
+        changed_files: 1,
+        checks: Vec::new(),
+        reviews: Vec::new(),
+        requested_reviewers: Vec::new(),
+        comments: Vec::new(),
+        threads: Vec::new(),
+        commits: Vec::new(),
+        last_review_commit: None,
+        pending_review: None,
+        allowed_merge_methods: Vec::new(),
+        merge_options: Default::default(),
+        auto_merge: None,
+        is_in_merge_queue: false,
+        omitted: Default::default(),
+    };
+    let anchor =
+        ReviewLine { path: "src/lib.rs".into(), line: 10, side: DiffSide::Right, start: Some((8, DiffSide::Right)) };
+    c.add_single_line_comment(&detail, &anchor, "nit").await.unwrap();
+    c.add_file_comment(&detail, "src/lib.rs", "file note", false).await.unwrap();
+    c.add_file_comment(&detail, "src/lib.rs", "pending file note", true).await.unwrap();
+    detail.pending_review = Some(PendingReview { id: "REV_1".into(), comments: Vec::new() });
+    c.add_file_comment(&detail, "src/lib.rs", "pending file note 2", true).await.unwrap();
+    c.update_pending_comment("C_1", "updated").await.unwrap();
+    c.update_conversation_comment(&r, 99, "edited").await.unwrap();
+    c.delete_conversation_comment(&r, 99).await.unwrap();
+}

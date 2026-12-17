@@ -35,7 +35,7 @@ use gpui::{
 };
 use mu_front::github::{PrService, PrState, PrSummary, Repo, SessionPrs};
 use mu_github::{CheckItem, Comment, Error, MergeMethod, PrDetail, ReviewDecision, StackStep};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -48,6 +48,22 @@ pub struct Source {
     pub key: Option<String>,
 }
 
+/// Optional file and line to jump to when opening Files Changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTarget {
+    pub path: String,
+    pub line: Option<usize>,
+    pub side: Option<mu_github::DiffSide>,
+}
+
+/// Inline check log state for a GitHub Actions job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckLogState {
+    Loading,
+    Loaded(String),
+    Failed(String),
+}
+
 /// What the panel asks of the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrEvent {
@@ -58,6 +74,7 @@ pub enum PrEvent {
     Files {
         repo: Repo,
         detail: std::sync::Arc<PrDetail>,
+        target: Option<FileTarget>,
     },
     /// `prompt` goes to the agent that owns the stack's lowest open PR (`number` on `head`).
     Rebase {
@@ -94,7 +111,10 @@ pub(crate) enum Command {
     Activate,
     TogglePassing,
     Files,
+    CheckLog,
     Conversation,
+    EditComment,
+    DeleteComment,
     Reply,
     Resolve,
     SendReview,
@@ -144,6 +164,9 @@ pub struct PrPanel {
     passing_open: bool,
     description_open: bool,
     open_threads: HashSet<String>,
+    open_logs: HashSet<u64>,
+    check_logs: HashMap<u64, CheckLogState>,
+    log_tasks: HashMap<u64, Task<()>>,
     selected: Option<Item>,
     reveal: bool,
     pending: Option<(Command, AnyWindowHandle)>,
@@ -332,6 +355,9 @@ impl PrPanel {
             passing_open: false,
             description_open: false,
             open_threads: HashSet::new(),
+            open_logs: HashSet::new(),
+            check_logs: HashMap::new(),
+            log_tasks: HashMap::new(),
             selected: None,
             reveal: false,
             pending: None,
@@ -544,6 +570,9 @@ impl PrPanel {
         self.passing_open = false;
         self.description_open = false;
         self.open_threads.clear();
+        self.open_logs.clear();
+        self.check_logs.clear();
+        self.log_tasks.clear();
         self.actions.reset();
         self.pending = None;
         self.scroll.set_offset(gpui::Point::default());
@@ -695,7 +724,14 @@ impl PrPanel {
             Command::Refresh => Some(Act::Refresh),
             Command::CopyUrl => Some(Act::CopyUrl),
             Command::RebaseStack => Some(Act::RebaseStack),
-            Command::Files => Some(Act::Files),
+            Command::Files => Some(self.selected_file_target().map_or(Act::Files, Act::OpenFile)),
+            Command::CheckLog => self
+                .selected_check()
+                .filter(|(_, c)| c.conclusion.is_failure())
+                .and_then(|(_, c)| c.actions_job_id())
+                .map(Act::ToggleCheckLog),
+            Command::EditComment => self.selected_editable_comment().map(|(id, body)| Act::EditComment(id, body)),
+            Command::DeleteComment => self.selected_deletable_comment().map(Act::DeleteComment),
             cmd @ (Command::Conversation
             | Command::Reply
             | Command::Resolve
@@ -798,7 +834,11 @@ impl PrPanel {
             }
             Act::Refresh => self.refresh(cx),
             Act::CopyUrl => self.copy_url(cx),
-            Act::Files => self.open_files(cx),
+            Act::Files => self.open_files(None, cx),
+            Act::OpenFile(target) => self.open_files(Some(target), cx),
+            Act::ToggleCheckLog(job_id) => self.toggle_check_log(job_id, cx),
+            Act::EditComment(id, body) => self.open_edit_comment(id, &body, window, cx),
+            Act::DeleteComment(id) => self.ask_delete_comment(id, window, cx),
             _ if self.busy.is_some() => Err(Refusal::new("Wait for the action that is running")),
             Act::Merge if self.detail.as_ref().is_some_and(|d| d.merge_options.requires_queue) => self.queue(cx),
             Act::Merge => self.ask_merge(window, cx),
@@ -822,9 +862,80 @@ impl PrPanel {
         cx.notify();
     }
 
-    fn open_files(&self, cx: &mut Context<Self>) -> Outcome {
+    fn open_files(&self, target: Option<FileTarget>, cx: &mut Context<Self>) -> Outcome {
         let d = self.loaded_detail()?;
-        cx.emit(PrEvent::Files { repo: d.summary.repo.clone(), detail: std::sync::Arc::new(d.clone()) });
+        cx.emit(PrEvent::Files { repo: d.summary.repo.clone(), detail: std::sync::Arc::new(d.clone()), target });
+        Ok(())
+    }
+
+    fn selected_file_target(&self) -> Option<FileTarget> {
+        let d = self.detail.as_ref()?;
+        match self.selected.as_ref()? {
+            Item::Thread(id) => d.threads.iter().find(|th| th.id == *id).map(|th| FileTarget {
+                path: th.path.clone(),
+                line: th.line.or(th.original_line).map(|l| l as usize),
+                side: Some(th.side),
+            }),
+            Item::Annotation(workflow, name, index, _) => d
+                .checks
+                .iter()
+                .find(|c| c.workflow == *workflow && c.name == *name)
+                .and_then(|c| c.annotations.get(*index))
+                .map(|a| FileTarget {
+                    path: a.path.clone(),
+                    line: Some(a.line as usize),
+                    side: Some(mu_github::DiffSide::Right),
+                }),
+            _ => None,
+        }
+    }
+
+    fn selected_editable_comment(&self) -> Option<(u64, String)> {
+        let d = self.detail.as_ref()?;
+        let item = self.selected.as_ref()?;
+        d.comments
+            .iter()
+            .find(|c| Item::comment(c) == *item && c.viewer_can_update)
+            .and_then(|c| c.database_id.map(|id| (id, c.body.clone())))
+    }
+
+    fn selected_deletable_comment(&self) -> Option<u64> {
+        let d = self.detail.as_ref()?;
+        let item = self.selected.as_ref()?;
+        d.comments.iter().find(|c| Item::comment(c) == *item && c.viewer_can_delete).and_then(|c| c.database_id)
+    }
+
+    fn toggle_check_log(&mut self, job_id: u64, cx: &mut Context<Self>) -> Outcome {
+        if !self.open_logs.insert(job_id) {
+            self.open_logs.remove(&job_id);
+            return Ok(());
+        }
+        if matches!(self.check_logs.get(&job_id), Some(CheckLogState::Loading | CheckLogState::Loaded(_))) {
+            return Ok(());
+        }
+        let d = self.loaded_detail()?;
+        let src = self.source.as_ref().ok_or_else(|| Refusal::new("There is no pull request"))?;
+        let rx = pr_act::check_run_log(&src.service, d.summary.repo.clone(), job_id)
+            .ok_or_else(|| Refusal::failed("GitHub cannot be reached: there is no token"))?;
+        let followed = self.followed;
+        self.check_logs.insert(job_id, CheckLogState::Loading);
+        let task = cx.spawn(async move |this, cx| {
+            let got = rx.await;
+            ux::gone::update(&this, cx, |this, cx| {
+                this.log_tasks.remove(&job_id);
+                if this.followed != followed {
+                    return;
+                }
+                let state = match got {
+                    Ok(Ok(log)) => CheckLogState::Loaded(log),
+                    Ok(Err(err)) => CheckLogState::Failed(copy::sentence(&err.to_string()).into_owned()),
+                    Err(err) => CheckLogState::Failed(format!("GitHub did not answer: {err}")),
+                };
+                this.check_logs.insert(job_id, state);
+                cx.notify();
+            });
+        });
+        self.log_tasks.insert(job_id, task);
         Ok(())
     }
 
@@ -1210,6 +1321,8 @@ impl PrPanel {
             passing_open: self.passing_open,
             description_open: self.description_open,
             open_threads: &self.open_threads,
+            open_logs: &self.open_logs,
+            check_logs: &self.check_logs,
             now: SystemTime::now(),
             busy: self.busy,
             selected: self.selected.as_ref(),
