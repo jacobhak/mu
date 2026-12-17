@@ -1436,3 +1436,20 @@ async fn unreachable_server_is_a_transport_error() {
     let c = Client::with_api(Token::new("t").unwrap(), "http://127.0.0.1:1").unwrap();
     assert!(matches!(c.close(&repo(), 1).await, Err(Error::Transport(_))));
 }
+
+#[tokio::test]
+async fn file_contents_fetches_raw_text_with_encoded_path_and_ref() {
+    let fake = Fake::start(|req| {
+        if req.path == "/repos/acme/widget/contents/dir/my%20file.rs?ref=abc123"
+            && req.header("accept") == Some("application/vnd.github.raw+json")
+        {
+            return Resp::ok("line 1\nline 2\n").header("etag", "\"v1\"");
+        }
+        Resp::new(404, r#"{"message":"Not Found"}"#)
+    })
+    .await;
+    let c = client(&fake);
+    let body = c.file_contents(&repo(), "dir/my file.rs", "abc123").await.unwrap();
+    assert_eq!(body, "line 1\nline 2\n");
+    assert_eq!(c.file_contents(&repo(), "missing.rs", "abc123").await, Err(Error::NotFound));
+}

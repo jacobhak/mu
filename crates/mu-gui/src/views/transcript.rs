@@ -37,6 +37,7 @@ use std::time::{Duration, SystemTime};
 
 /// Applies a disclosure from a row's header and redraws.
 pub type Toggle = Rc<dyn Fn(RowId, &mut Window, &mut App)>;
+type JobToggle = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Global transcript folding depth cycled by Ctrl+O.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -75,6 +76,8 @@ pub enum Touch {
     Text(BlockId, markdown::TextTouch),
     /// Pointer activity inside one live job card's selectable text span.
     JobText(Rc<str>, markdown::TextTouch),
+    /// The header of a live background job card was clicked to expand or collapse its output.
+    ToggleJob(Rc<str>),
     /// The secondary button went down at the point: the context menu.
     Menu(Vec<BlockId>, Point<Pixels>),
     /// A thumbnail was clicked: the entry's image by index.
@@ -100,6 +103,8 @@ pub struct TranscriptState {
     pub depth: FoldDepth,
     /// Explicit outline overrides; an absent group follows its automatic policy.
     pub folds: HashMap<RowId, bool>,
+    /// Explicit expand/collapse overrides for live background job cards by job name.
+    pub job_folds: HashMap<String, bool>,
     /// The blocks the pointer selected, in the selected-text tint.
     pub selected: Rc<HashSet<RowId>>,
     /// Character/word selection inside one block (drawn inline instead of tinting the whole block).
@@ -581,8 +586,14 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
     }
     let command = status.map(|j| j.task.as_str()).unwrap_or("");
     let cwd = status.map(|j| tilde(&j.cwd.to_string_lossy(), cx.v.home()));
-    let tail = job_output_tail(cx.v, &job.name, cx.st.limits.bash_tail);
+    let expanded = job_expanded(cx.st, &job.name);
+    let tail = job_visible_tail(cx.v, cx.st, &job.name);
+    let total_lines = cx.v.job_out.get(&job.name).map_or(0, |out| out.lines().count());
     let select = job_text_select(cx, &job.name);
+    let toggle: Option<JobToggle> = cx.st.pointer.clone().map(|p| {
+        let name: Rc<str> = Rc::from(job.name.as_str());
+        Rc::new(move |window: &mut Window, app: &mut App| p(Touch::ToggleJob(name.clone()), window, app)) as JobToggle
+    });
     bash_card(
         cx.t,
         here,
@@ -591,8 +602,11 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
         &job.seconds,
         command,
         &tail,
+        total_lines,
+        expanded,
         cwd.as_deref().unwrap_or(""),
         select.as_ref(),
+        toggle.as_ref(),
     )
     .into_any_element()
 }
@@ -683,6 +697,20 @@ fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<
         | ToolBlock::Count { .. }
         | ToolBlock::Plan { .. } => return None,
     })
+}
+
+/// Compact tail cap for live background bash cards before the user expands them.
+pub(crate) const COMPACT_JOB_TAIL: usize = 3;
+
+/// Whether a live background job card is expanded.
+pub(crate) fn job_expanded(st: &TranscriptState, name: &str) -> bool {
+    st.job_folds.get(name).copied().unwrap_or(st.depth == FoldDepth::Expanded)
+}
+
+/// Visible tail lines of a live job's captured output, matching its compact or expanded state.
+pub(crate) fn job_visible_tail(v: &AgentView, st: &TranscriptState, name: &str) -> Vec<String> {
+    let cap = if job_expanded(st, name) { st.limits.bash_tail } else { st.limits.bash_tail.min(COMPACT_JOB_TAIL) };
+    job_output_tail(v, name, cap)
 }
 
 /// Tail lines of a live job's captured output, capped to `max` lines.
@@ -1470,7 +1498,7 @@ fn sub_card(t: &Theme, job: &JobBlock) -> Option<Div> {
     )
 }
 
-/// A live background bash command card, styled to match `sub_card` with character-selectable command and output.
+/// A live background bash command card, compact by default and expandable into a height-capped scrollable well.
 #[allow(clippy::too_many_arguments)]
 fn bash_card(
     t: &Theme,
@@ -1480,8 +1508,11 @@ fn bash_card(
     elapsed: &str,
     command: &str,
     output: &[String],
+    total_lines: usize,
+    expanded: bool,
     cwd: &str,
     select: Option<&markdown::TextSelect>,
+    toggle: Option<&JobToggle>,
 ) -> Div {
     let (mark, color, label) = match state {
         SubagentState::Queued => (Icon::Loader, t.secondary, "Queued"),
@@ -1489,11 +1520,13 @@ fn bash_card(
         SubagentState::Done => (Icon::CircleCheck, t.ok, "Done"),
         SubagentState::Failed => (Icon::CircleX, t.warn, "Failed"),
     };
-    let head = div()
+    let head_row = div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap(pt(metrics::STACK))
+        .rounded(pt(metrics::RADIUS))
+        .child(icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, ty::BODY, t.secondary))
         .child(icon(mark, ty::BODY, color))
         .child(ui(t).min_w_0().font_weight(ty::BODY.emphasized).child(name.to_string()))
         .child(
@@ -1506,6 +1539,20 @@ fn bash_card(
         )
         .child(div().flex_1())
         .child(meta(t).child(elapsed.to_string()));
+    let head: AnyElement = match toggle {
+        Some(toggle) => {
+            let toggle = toggle.clone();
+            press::pressable_fill(
+                here.id("toggle"),
+                head_row,
+                Some(t.fill),
+                press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
+                move |_, window, cx| toggle(window, cx),
+            )
+            .into_any_element()
+        }
+        None => head_row.into_any_element(),
+    };
     let mut span = 1u64;
     let well = (!command.is_empty() || !output.is_empty()).then(|| {
         let mut box_ = div()
@@ -1519,6 +1566,9 @@ fn bash_card(
             .gap(pt(metrics::GRID));
         if !command.is_empty() {
             let mut cmd_col = div().flex().flex_col().min_w_0();
+            if !expanded {
+                cmd_col = cmd_col.max_h(pt(ty::CODE.line * 2.0)).overflow_hidden();
+            }
             for (i, line) in command.lines().enumerate() {
                 let shown = if i == 0 { format!("$ {line}") } else { line.to_string() };
                 cmd_col = cmd_col.child(markdown::selectable_mono(t, span, &shown, t.label, select));
@@ -1535,11 +1585,15 @@ fn bash_card(
                 out_col = out_col.child(markdown::selectable_mono(t, span, line, t.secondary, select));
                 span += 1;
             }
-            box_ = box_.child(out_col);
+            if expanded {
+                box_ = box_.child(out_col.id(here.id("well")).max_h(pt(ty::CODE.line * 14.0)).overflow_y_scroll());
+            } else {
+                box_ = box_.child(out_col.max_h(pt(ty::CODE.line * 3.0 + metrics::GRID)).overflow_hidden());
+            }
         }
         box_
     });
-    let footer = div()
+    let mut footer = div()
         .flex()
         .items_center()
         .border_t_1()
@@ -1548,8 +1602,15 @@ fn bash_card(
         .gap(pt(metrics::COLUMN))
         .child(meta(t).flex_none().child("bash"))
         .when(!cwd.is_empty(), |d| {
-            d.child(press::truncated(here.id("cwd"), meta(t).min_w_0().child(cwd.to_string()), cwd.to_string()))
+            d.child(press::truncated(
+                here.id("cwd"),
+                meta(t).flex_1().min_w_0().child(cwd.to_string()),
+                cwd.to_string(),
+            ))
         });
+    if total_lines > 0 {
+        footer = footer.child(meta(t).flex_none().child(crate::ux::copy::count(total_lines, "line", "lines")));
+    }
     div()
         .flex()
         .flex_col()

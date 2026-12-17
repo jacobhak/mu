@@ -46,6 +46,9 @@ impl SessionView {
             cursor.reconcile(&self.agent, &self.transcript, old, &keys);
         }
         self.transcript.folds.retain(|row, _| self.agent.entry(row.anchor).is_some());
+        self.transcript
+            .job_folds
+            .retain(|name, _| self.agent.jobs.iter().any(|j| j.state.is_active() && j.name == *name));
         self.unit_keys = keys;
         self.sync_cursor_style();
         true
@@ -55,6 +58,7 @@ impl SessionView {
         self.cursor = None;
         self.pointer = Default::default();
         self.transcript.folds.clear();
+        self.transcript.job_folds.clear();
         self.transcript.hover = None;
         self.transcript.scroll_anchor = None;
         *self.transcript.live.borrow_mut() = None;

@@ -1,7 +1,8 @@
 use super::{Area, PrDiff, Scope, thread_line, write::DraftKind};
 use crate::pane::Pane;
 use crate::theme::{Theme, metrics, ty};
-use crate::ux::{buttons, note_line, press};
+use crate::ux::{buttons, copy, note_line, press};
+use crate::views::diff::{EXPAND_STEP, ExpandDir, GapInfo};
 use crate::views::{Icon, card, icon, mono, row, row_fg, separator, small, ui};
 use crate::zoom::pt;
 use gpui::prelude::*;
@@ -61,6 +62,7 @@ impl PrDiff {
             .children(
                 self.files_error
                     .iter()
+                    .chain(&self.file_error)
                     .chain(&self.viewed_error)
                     .chain(&self.write_error)
                     .map(|note| note_line(t, note)),
@@ -404,22 +406,45 @@ impl PrDiff {
                 .into_any_element();
         }
         let Some(rows) = &self.patch.rows else { return div().into_any_element() };
+        if let Some(gap) = rows.gap(i) {
+            return self.gap_row(i, gap, cx);
+        }
         let selected = self.area == Area::Patch && (self.line == Some(i) || self.range_selects(i));
-        let row = rows.render(&self.t, i, selected);
+        let commentable = rows.is_commentable(i);
+        let comment_button = commentable.then(|| self.line_comment_button(i, selected, cx)).flatten();
+        let row = rows.render(&self.t, i, selected, comment_button);
         let line = if rows.address(i).is_some_and(|at| at.left.is_some() || at.right.is_some()) {
             press::pressable_fill(
                 press::item_id("select-line", i),
-                div().child(row),
+                div().group("diff-row").w_full().min_w_0().child(row),
                 None,
                 press::KeyRoute::Nav("Move through diff lines"),
-                cx.listener(move |tile, _, window, cx| {
+                cx.listener(move |tile, ev: &ClickEvent, window, cx| {
                     if tile.focus_review_input(window, cx) {
                         return;
                     }
                     tile.focus.focus(window, cx);
+                    if ev.modifiers().shift
+                        && tile.area == Area::Patch
+                        && let Some(anchor) = tile.range.or(tile.line)
+                        && tile.range_endpoints(anchor, i).is_some()
+                    {
+                        tile.range = Some(anchor);
+                        tile.select_line(i, None);
+                        cx.notify();
+                        return;
+                    }
                     tile.area = Area::Patch;
                     tile.clear_range();
                     tile.select_line(i, None);
+                    if ev.click_count() >= 2
+                        && commentable
+                        && tile.line_reason().is_none()
+                        && tile.write_reason().is_none()
+                    {
+                        tile.action(Action::PrDiffComment, window, cx);
+                        return;
+                    }
                     cx.notify();
                 }),
             )
@@ -441,6 +466,133 @@ impl PrDiff {
             .children(
                 self.patch.pending.get(&i).into_iter().flatten().map(|&pending| self.pending_view(pending, i, cx)),
             )
+            .into_any_element()
+    }
+
+    fn line_comment_button(&self, row: usize, selected: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = &self.t;
+        let id = press::item_id("gutter-comment", row);
+        if self.scope != Scope::Whole {
+            if !selected {
+                return None;
+            }
+            let badge =
+                div().flex().items_center().justify_center().size(pt(18.0)).rounded(pt(metrics::RADIUS)).child(icon(
+                    Icon::Plus,
+                    ty::SUBHEADLINE,
+                    t.tertiary,
+                ));
+            return Some(
+                press::tip(press::disabled(t, id, badge), "Line comments are only available in Whole PR")
+                    .into_any_element(),
+            );
+        }
+        if self.draft.is_some() || self.writing {
+            return None;
+        }
+        let badge = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(pt(18.0))
+            .rounded(pt(metrics::RADIUS))
+            .bg(t.accent)
+            .opacity(if selected { 1.0 } else { 0.0 })
+            .group_hover("diff-row", |s| s.opacity(1.0))
+            .child(icon(Icon::Plus, ty::SUBHEADLINE, t.on_selection));
+        Some(
+            press::pressable_fill(
+                id,
+                badge,
+                None,
+                press::KeyRoute::Bind(Action::PrDiffComment.bind()),
+                cx.listener(move |tile, _, window, cx| {
+                    cx.stop_propagation();
+                    if tile.focus_review_input(window, cx) {
+                        return;
+                    }
+                    tile.focus.focus(window, cx);
+                    tile.area = Area::Patch;
+                    if !tile.range_selects(row) {
+                        tile.clear_range();
+                        tile.select_line(row, None);
+                    }
+                    tile.action(Action::PrDiffComment, window, cx);
+                }),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn gap_row(&self, row: usize, gap: &GapInfo, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.t;
+        let loading = self.selected_file().is_some_and(|f| self.is_loading_file(&f.filename));
+        let gap_id = gap.id;
+        let expand_btn = |suffix: &'static str, label: String, dir: ExpandDir| -> AnyElement {
+            let id = press::child_id(press::item_id("expand-gap", row), suffix);
+            let reason = self.editor_reason().or(loading.then_some("Loading context…"));
+            let el = small(t)
+                .px(pt(metrics::GRID))
+                .py(pt(2.0))
+                .rounded(pt(metrics::RADIUS))
+                .bg(t.fill)
+                .text_color(t.label)
+                .child(label);
+            match reason {
+                Some(reason) => press::tip(press::disabled(t, id, el), reason).into_any_element(),
+                None => press::pressable_fill(
+                    id,
+                    el,
+                    Some(t.selection),
+                    press::KeyRoute::Nav("Expand hidden diff context"),
+                    cx.listener(move |tile, _, window, cx| {
+                        tile.focus.focus(window, cx);
+                        tile.expand_gap(gap_id, dir, cx);
+                    }),
+                )
+                .into_any_element(),
+            }
+        };
+        let mut controls = div().flex().flex_wrap().items_center().gap(pt(metrics::GRID)).flex_none();
+        if loading {
+            controls = controls.child(small(t).text_color(t.tertiary).child("Loading context…"));
+        } else if let Some(n) = gap.hidden
+            && n <= EXPAND_STEP
+        {
+            controls = controls.child(expand_btn(
+                "all",
+                format!("Show {}", copy::count(n, "hidden line", "hidden lines")),
+                ExpandDir::All,
+            ));
+        } else {
+            if gap.can_down {
+                controls = controls.child(expand_btn("down", format!("↓ Expand {EXPAND_STEP}"), ExpandDir::Down));
+            }
+            if gap.can_up {
+                controls = controls.child(expand_btn("up", format!("↑ Expand {EXPAND_STEP}"), ExpandDir::Up));
+            }
+            if let Some(n) = gap.hidden {
+                controls = controls.child(expand_btn(
+                    "all",
+                    format!("Show all {}", copy::count(n, "line", "lines")),
+                    ExpandDir::All,
+                ));
+            }
+        }
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(pt(metrics::STACK))
+            .w_full()
+            .min_w_0()
+            .bg(t.fill_faint)
+            .border_y_1()
+            .border_color(t.separator)
+            .px(pt(metrics::STACK))
+            .py(pt(metrics::GRID / 2.0))
+            .child(controls)
+            .children(gap.header.as_ref().map(|h| mono(t).flex_1().min_w_0().text_color(t.tertiary).child(h.clone())))
             .into_any_element()
     }
 

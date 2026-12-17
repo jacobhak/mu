@@ -15,7 +15,7 @@ use crate::pane::Pane;
 use crate::pr_act::{self, FileScope, Reply};
 use crate::theme::Theme;
 use crate::ux::{self, Note, copy};
-use crate::views::diff::ReviewRows;
+use crate::views::diff::{EXPAND_STEP, ExpandDir, GapExpansion, ReviewRows};
 use gpui::{App, Context, Entity, FocusHandle, Focusable, ListAlignment, ListOffset, ListState, Task, Window, px};
 use mu_front::github::{PrService, Repo};
 use mu_front::keymap::Action;
@@ -92,7 +92,13 @@ impl Patch {
         self.rows.as_ref().map_or(0, ReviewRows::len)
     }
 
-    fn new(file: &PrFile, threads: &[Thread], expanded: bool) -> Self {
+    fn new(
+        file: &PrFile,
+        threads: &[Thread],
+        expanded: bool,
+        file_lines: Option<&[String]>,
+        gap_expansions: &HashMap<usize, GapExpansion>,
+    ) -> Self {
         let mut data = Self::default();
         if let Some(patch) = &file.patch {
             let (lines, bytes) = if expanded {
@@ -103,7 +109,8 @@ impl Patch {
             let shown = patch_prefix(patch, lines, bytes);
             data.large = !expanded && shown.len() < patch.len();
             data.limited = expanded && shown.len() < patch.len();
-            let rows = ReviewRows::new(shown, &file.filename);
+            let allow_trailing = !data.large && !data.limited;
+            let rows = ReviewRows::build(shown, &file.filename, file_lines, gap_expansions, allow_trailing);
             data.lines.extend(rows.addresses().enumerate().filter(|(_, at)| *at != Address::default()));
             data.rows = Some(rows);
         }
@@ -154,6 +161,10 @@ pub(crate) struct PrDiff {
     draft: Option<Draft>,
     folded: HashSet<usize>,
     expanded: HashSet<String>,
+    file_contents: HashMap<(String, String), Arc<Vec<String>>>,
+    file_loading: Option<(String, String)>,
+    file_error: Option<Note>,
+    gap_expansions: HashMap<String, HashMap<usize, GapExpansion>>,
     file_list: ListState,
     patch_list: ListState,
     generation: u64,
@@ -165,6 +176,7 @@ pub(crate) struct PrDiff {
     writing: bool,
     write_error: Option<Note>,
     _files: Option<Task<()>>,
+    _file_fetch: Option<Task<()>>,
     _viewed: Option<Task<()>>,
     _write: Option<Task<()>>,
 }
@@ -246,6 +258,10 @@ impl PrDiff {
             range_mode: false,
             draft: None,
             expanded: HashSet::new(),
+            file_contents: HashMap::new(),
+            file_loading: None,
+            file_error: None,
+            gap_expansions: HashMap::new(),
             file_list: ListState::new(0, ListAlignment::Top, px(0.)),
             patch_list: ListState::new(0, ListAlignment::Top, px(0.)),
             generation: 0,
@@ -257,6 +273,7 @@ impl PrDiff {
             writing: false,
             write_error: None,
             _files: None,
+            _file_fetch: None,
             _viewed: None,
             _write: None,
         }
@@ -419,8 +436,25 @@ impl PrDiff {
         self.file.and_then(|i| self.files.get(i))
     }
 
+    fn current_ref(&self) -> String {
+        match self.scope {
+            Scope::Whole | Scope::SinceReview => self.detail.summary.head_sha.clone(),
+            Scope::Commit => self
+                .detail
+                .commits
+                .get(self.commit)
+                .map_or_else(|| self.detail.summary.head_sha.clone(), |c| c.sha.clone()),
+        }
+    }
+
+    fn is_loading_file(&self, path: &str) -> bool {
+        let git_ref = self.current_ref();
+        self.file_loading.as_ref().is_some_and(|(p, r)| p == path && r == &git_ref)
+    }
+
     fn choose_file(&mut self, file: Option<usize>) {
         self.file = file;
+        self.file_error = None;
         self.rebuild_patch();
         if let Some(i) = file {
             reveal(&self.file_list, i);
@@ -428,8 +462,13 @@ impl PrDiff {
     }
 
     fn rebuild_patch(&mut self) {
+        let git_ref = self.current_ref();
+        let empty = HashMap::new();
         self.patch = self.selected_file().map_or_else(Patch::default, |file| {
-            let mut patch = Patch::new(file, &self.detail.threads, self.expanded.contains(&file.filename));
+            let file_lines = self.file_contents.get(&(file.filename.clone(), git_ref.clone())).map(|v| v.as_slice());
+            let gap_exp = self.gap_expansions.get(&file.filename).unwrap_or(&empty);
+            let mut patch =
+                Patch::new(file, &self.detail.threads, self.expanded.contains(&file.filename), file_lines, gap_exp);
             for (i, comment) in self.pending_comments().iter().enumerate().filter(|_| self.scope == Scope::Whole) {
                 let a = &comment.anchor;
                 if a.path != file.filename && file.previous_filename.as_ref() != Some(&a.path) {
@@ -449,10 +488,84 @@ impl PrDiff {
         self.clear_range();
     }
 
+    fn rebuild_patch_preserving_line(&mut self) {
+        let old_addr = self.line.and_then(|row| self.patch.rows.as_ref()?.address(row));
+        self.rebuild_patch();
+        if let Some(addr) = old_addr
+            && let Some(&(row, _)) = self.patch.lines.iter().find(|(_, at)| *at == addr)
+        {
+            self.select_line(row, None);
+        }
+    }
+
+    fn expand_gap(&mut self, gap_id: usize, dir: ExpandDir, cx: &mut Context<Self>) {
+        if self.draft.is_some() {
+            return;
+        }
+        let Some(file) = self.selected_file() else { return };
+        let path = file.filename.clone();
+        let git_ref = self.current_ref();
+        let prev_exp =
+            self.gap_expansions.get(&path).and_then(|m| m.get(&gap_id)).copied().unwrap_or(GapExpansion::ZERO);
+        {
+            let entry = self.gap_expansions.entry(path.clone()).or_default().entry(gap_id).or_default();
+            match dir {
+                ExpandDir::Up => entry.from_bottom = entry.from_bottom.saturating_add(EXPAND_STEP),
+                ExpandDir::Down => entry.from_top = entry.from_top.saturating_add(EXPAND_STEP),
+                ExpandDir::All => {
+                    entry.from_top = usize::MAX / 2;
+                    entry.from_bottom = usize::MAX / 2;
+                }
+            }
+        }
+        self.file_error = None;
+        if self.file_contents.contains_key(&(path.clone(), git_ref.clone())) {
+            self.rebuild_patch_preserving_line();
+            cx.notify();
+            return;
+        }
+        if self.file_loading.as_ref().is_some_and(|(p, r)| p == &path && r == &git_ref) {
+            return;
+        }
+        self.file_loading = Some((path.clone(), git_ref.clone()));
+        let reply = pr_act::file_contents(&self.service, self.repo.clone(), path.clone(), git_ref.clone());
+        self._file_fetch = Some(cx.spawn(async move |this, cx| {
+            let result = received(reply).await;
+            ux::gone::update(&this, cx, move |tile, cx| {
+                if tile.file_loading.as_ref().is_some_and(|(p, r)| p == &path && r == &git_ref) {
+                    tile.file_loading = None;
+                }
+                match result {
+                    Ok(text) => {
+                        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+                        tile.file_contents.insert((path.clone(), git_ref.clone()), Arc::new(lines));
+                        if tile.selected_file().is_some_and(|f| f.filename == path) && tile.current_ref() == git_ref {
+                            tile.rebuild_patch_preserving_line();
+                        }
+                    }
+                    Err(note) => {
+                        if let Some(map) = tile.gap_expansions.get_mut(&path) {
+                            if prev_exp == GapExpansion::default() {
+                                map.remove(&gap_id);
+                            } else {
+                                map.insert(gap_id, prev_exp);
+                            }
+                        }
+                        tile.file_error = Some(note);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if self.scope != scope && self.scope_reason(scope).is_none() {
             self.scope = scope;
             self.expanded.clear();
+            self.gap_expansions.clear();
+            self.file_error = None;
             self.load_files(cx);
         }
     }
@@ -470,6 +583,8 @@ impl PrDiff {
             self.scope = Scope::Commit;
             self.commit = next;
             self.expanded.clear();
+            self.gap_expansions.clear();
+            self.file_error = None;
             self.load_files(cx);
         }
     }
