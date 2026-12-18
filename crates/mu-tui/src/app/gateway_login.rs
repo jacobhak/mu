@@ -184,7 +184,7 @@ mod tests {
             app.start_gateway_login(None);
             push(&mut app, json!({"Done": {"Ok": null}}));
             assert!(!app.gateway_typing());
-            assert_eq!(calls.borrow().last().unwrap(), &(REFRESH_SOURCE.to_string(), json!("gateway")));
+            assert!(calls.borrow().contains(&(REFRESH_SOURCE.to_string(), json!("gateway"))));
             assert!(transcript_text(&app).contains("signed in; /model lists the gateway's models"));
         });
     }

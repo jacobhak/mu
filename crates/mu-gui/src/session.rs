@@ -297,6 +297,8 @@ pub enum SessionEvent {
     CancelStart,
     /// The user confirmed a host in the draft's picker.
     PickedHost(DraftHost),
+    /// A draft's remote disappeared from the roster and fell back to this machine.
+    DraftHostFallback,
     /// A narrowed list for the palette (`/resume`, `/plans`, `/rewind`, `/copy`, `/open`).
     Picker {
         kind: Kind,
@@ -368,6 +370,7 @@ pub struct SessionView {
     /// The bridge's end; `None` until the agent is started.
     session: Option<Session>,
     host: Option<HostProxy>,
+    host_gen: u64,
     host_name: String,
     binding: Option<Binding>,
     /// The session file this tile was asked to resume (kept even if the first resume attempt fails).
@@ -497,6 +500,7 @@ impl SessionView {
             composer,
             session: None,
             host: None,
+            host_gen: 0,
             host_name: host_name.clone(),
             binding: None,
             resume_session: None,
@@ -601,6 +605,7 @@ impl SessionView {
         self.conn = None;
         self.child_usage.clear();
         self.tree_spend = None;
+        self.host_gen += 1;
         self.host = host;
         self.draft = Some(Draft {
             settings,
@@ -1008,12 +1013,17 @@ impl SessionView {
         if d.places == places {
             return;
         }
+        let mut fell_back = false;
         if let DraftHost::Remote(name) = &d.host
             && !places.hosts().contains(&DraftHost::Remote(name.clone()))
         {
             (d.host, d.dir) = (DraftHost::Local, d.local_dir.clone());
+            fell_back = true;
         }
         d.places = places;
+        if fell_back {
+            cx.emit(SessionEvent::DraftHostFallback);
+        }
         cx.notify();
     }
 
@@ -1383,6 +1393,7 @@ impl SessionView {
         let mut output = session.take_output();
         self.child_usage.clear();
         self.tree_spend = None;
+        self.host_gen += 1;
         self.host = Some(session.host());
         self.session = Some(session);
         self.drain_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -2033,6 +2044,27 @@ impl SessionView {
         &self.host_name
     }
 
+    /// The machine this tile currently targets: a remote draft's chosen remote, else the session's host.
+    pub fn effective_host_name(&self) -> &str {
+        match self.draft.as_ref().map(|d| &d.host) {
+            Some(DraftHost::Remote(name)) => name.as_str(),
+            _ => &self.host_name,
+        }
+    }
+
+    /// Replaces the host proxy for a draft (when switching between local and remote) and reloads its commands and models.
+    pub fn set_host(&mut self, host: Option<HostProxy>, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_gen += 1;
+        self.host = host;
+        self.composer.update(cx, |c, cx| {
+            c.clear_models();
+            cx.notify();
+        });
+        self.refresh_commands(window, cx);
+        self.refresh_model_sources(window, cx);
+        cx.notify();
+    }
+
     /// The profile the window this tile is in runs under.
     pub fn home(&self) -> &Home {
         &self.home
@@ -2224,6 +2256,10 @@ impl SessionView {
             ComposerEvent::Preview(n) => self.preview_attachment(*n, cx),
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
             ComposerEvent::ModelsWanted => self.load_models(true, window, cx),
+            ComposerEvent::ModelsOpened => {
+                self.load_models(false, window, cx);
+                self.refresh_model_sources(window, cx);
+            }
             ComposerEvent::PrBadge => cx.emit(SessionEvent::TogglePr),
         }
         self.settle(window, cx);
@@ -2502,6 +2538,12 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn composer_images(&self, cx: &App) -> usize {
         self.composer.read(cx).images().len()
+    }
+
+    /// The model choices currently loaded into the composer's model picker.
+    #[cfg(test)]
+    pub(crate) fn model_choices(&self, cx: &App) -> Vec<String> {
+        self.composer.read(cx).choices.models.clone()
     }
 
     /// The docked question's note or free-text row takes the keystrokes.

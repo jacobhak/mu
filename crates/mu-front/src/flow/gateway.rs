@@ -28,7 +28,7 @@ pub(super) fn account_reply(step: u32, r: Result<Value, String>) -> Vec<Effect> 
                 None => "signed in; /model lists the gateway's models".to_string(),
                 Some(why) => format!("signed in, but {why}"),
             };
-            vec![Effect::Notice(said)]
+            vec![Effect::Notice(said), Effect::RefreshCommands, Effect::RefreshModel]
         }
         _ => Vec::new(),
     }
@@ -203,9 +203,16 @@ mod tests {
         assert!(slot.gateway().is_none());
         assert_eq!(
             slot.reply(tag.clone(), Ok(Value::Null)),
-            [Effect::Notice("signed in; /model lists the gateway's models".into())]
+            [
+                Effect::Notice("signed in; /model lists the gateway's models".into()),
+                Effect::RefreshCommands,
+                Effect::RefreshModel,
+            ]
         );
-        assert_eq!(slot.reply(tag, Ok(json!("no models"))), [Effect::Notice("signed in, but no models".into())]);
+        assert_eq!(
+            slot.reply(tag, Ok(json!("no models"))),
+            [Effect::Notice("signed in, but no models".into()), Effect::RefreshCommands, Effect::RefreshModel]
+        );
     }
 
     #[test]

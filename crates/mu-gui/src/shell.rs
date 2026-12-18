@@ -650,22 +650,58 @@ impl Shell {
     /// A session with no agent: a draft, which shows its settings and starts an agent at its first message. It needs
     /// no session and no bridge, and closing it costs nothing.
     fn new_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
+        let preferred = match &self.hub.read(cx).last_used_host {
+            DraftHost::Remote(name) if self.roster.targets.contains_key(name) => DraftHost::Remote(name.clone()),
+            _ => DraftHost::Local,
+        };
+        self.new_draft_on(preferred, None, window, cx)
+    }
+
+    /// A draft tile targeting `host` (and optional `dir`), wired to that host's `mu host --stdio` process.
+    pub(super) fn new_draft_on(
+        &mut self,
+        host: DraftHost,
+        dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SessionKey {
         let key = self.new_session(window, cx);
-        let host = self.local_host(window, cx);
+        let proxy = self.host_for(&host, window, cx);
         let settings = self.opts.draft.clone();
         if let Some(view) = self.sessions.get(&key).cloned() {
-            view.update(cx, |v, cx| v.make_draft(settings, Some(host), window, cx));
+            view.update(cx, |v, cx| v.make_draft(settings, proxy, window, cx));
         }
         self.feed_places(cx);
-        let preferred = &self.hub.read(cx).last_used_host;
-        if let DraftHost::Remote(name) = preferred
-            && self.roster.targets.contains_key(name)
+        if (host != DraftHost::Local || dir.is_some())
             && let Some(view) = self.sessions.get(&key)
         {
-            let preferred = preferred.clone();
-            view.update(cx, |v, cx| v.set_draft_host(preferred, None, cx));
+            view.update(cx, |v, cx| v.set_draft_host(host, dir, cx));
         }
         key
+    }
+
+    /// The host process proxy for `host`: this machine's host process, or a remote's (`roster.host_commands`, falling
+    /// back to an already-attached session on that remote).
+    fn host_for(&mut self, host: &DraftHost, window: &mut Window, cx: &mut Context<Self>) -> Option<HostProxy> {
+        match host {
+            DraftHost::Local => Some(self.local_host(window, cx)),
+            DraftHost::Remote(name) => self.remote_host(name, window, cx),
+        }
+    }
+
+    /// A remote's host process (`mu host --stdio`), started on first use from `roster.host_commands`.
+    fn remote_host(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<HostProxy> {
+        if let Some(conn) = self.hosts.get(name) {
+            return Some(conn.proxy.clone());
+        }
+        if let Some(cmd) = self.roster.host_commands.get(name).cloned() {
+            let link = Link::new(&self.home, cmd, None);
+            return Some(self.start_host(name.to_string(), HostConn::start(link), window, cx));
+        }
+        self.sessions
+            .values()
+            .find(|v| !v.read(cx).is_draft() && v.read(cx).host_name() == name)
+            .and_then(|v| v.read(cx).host())
     }
 
     /// This machine's host process, started on first use: its proxy answers host calls with no session behind
@@ -675,7 +711,18 @@ impl Shell {
         if let Some(conn) = self.hosts.get(&name) {
             return conn.proxy.clone();
         }
-        match HostConn::local(&self.mu()) {
+        let started = HostConn::local(&self.mu());
+        self.start_host(name, started, window, cx)
+    }
+
+    fn start_host(
+        &mut self,
+        name: String,
+        started: std::io::Result<(HostConn, tokio::sync::mpsc::UnboundedReceiver<HostOut>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HostProxy {
+        match started {
             Ok((conn, mut output)) => {
                 let proxy = conn.proxy.clone();
                 self.hosts.insert(name.clone(), conn);
@@ -1412,6 +1459,16 @@ impl Shell {
             }
             SessionEvent::PickedHost(host) => {
                 self.hub.update(cx, |hub, _| hub.last_used_host = host.clone());
+                let proxy = self.host_for(host, window, cx);
+                if let Some(view) = self.sessions.get(&key).cloned() {
+                    view.update(cx, |v, cx| v.set_host(proxy, window, cx));
+                }
+            }
+            SessionEvent::DraftHostFallback => {
+                let proxy = Some(self.local_host(window, cx));
+                if let Some(view) = self.sessions.get(&key).cloned() {
+                    view.update(cx, |v, cx| v.set_host(proxy, window, cx));
+                }
             }
             SessionEvent::Picker { kind, items } => {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
@@ -2049,12 +2106,13 @@ impl Shell {
     }
 
     /// The host the setup flow's calls go to: this machine's host process when the flow's session is on this machine,
-    /// else the session's own host (its agent).
+    /// else the session's own host (its agent or remote draft host process).
     fn setup_host(&self, cx: &App) -> Option<HostProxy> {
         let session = self.setup_view()?;
         let s = session.read(cx);
-        if s.host_name() == mu_common::host::name()
-            && let Some(conn) = self.hosts.get(s.host_name())
+        let host = s.effective_host_name();
+        if host == mu_common::host::name()
+            && let Some(conn) = self.hosts.get(host)
         {
             return Some(conn.proxy.clone());
         }
@@ -2084,10 +2142,8 @@ impl Shell {
             let cwd = v.cwd().to_path_buf();
             (host, (!cwd.as_os_str().is_empty()).then_some(cwd))
         });
-        let draft = self.new_draft(window, cx);
-        if let (Some((host, dir)), Some(view)) = (place, self.sessions.get(&draft).cloned()) {
-            view.update(cx, |v, cx| v.set_draft_host(host, dir, cx));
-        }
+        let (host, dir) = place.unwrap_or((DraftHost::Local, None));
+        let draft = self.new_draft_on(host, dir, window, cx);
         let old = ViewKind::Session(key);
         let next = ViewKind::Session(draft);
         for (i, tab) in self.tabs.iter_mut().enumerate() {
