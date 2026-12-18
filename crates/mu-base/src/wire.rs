@@ -58,10 +58,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 34: `session_move` on standalone host streams.
 /// 35: `Command::ReloadConfig` (`/reload`).
 /// 36: `ApprovalRequest::secret` and `ApprovalDecision::Allow::secret` for one-time command secrets.
+/// 37: interactive clients share a session, including one hosted by a terminal. `take` is ignored.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 36;
+pub const WIRE: u32 = 37;
 
 /// The first wire that supports `ClientLine::Message` and `AgentLine::Receipt` on agent connections.
 pub const RECEIPT_WIRE: u32 = 33;
@@ -223,8 +224,7 @@ pub enum WireEvent {
     },
 }
 
-/// What a connection does with the session. One connection controls it; any number may observe. Answers to
-/// requests come from every connection (the first wins), and the rest of the commands from the controller.
+/// Interactive connections share the command queue. Observers can answer requests but not issue commands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -257,10 +257,10 @@ pub enum ClientLine {
         /// Stands for one client across its connections: a lost connection's successor is not "another".
         #[serde(default)]
         client: String,
-        /// Take the session from the client that has it, instead of being answered `Busy`.
+        /// Legacy exclusive agents only. Shared agents never displace another client.
         #[serde(default)]
         take: bool,
-        /// `Control` acts on the session (and may take it); `Observe` watches, and answers requests.
+        /// `Control` acts on the session; `Observe` watches and answers requests.
         #[serde(default)]
         role: Role,
         /// Whether this connection notifies its user itself: while one attends, the agent does not.

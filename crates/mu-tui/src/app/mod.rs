@@ -87,7 +87,7 @@ const FRAME: Duration = Duration::from_millis(33);
 /// Shown under whatever the screen holds while the first Ctrl-C waits for the second.
 const CTRL_C_HINT: &str = "  (press Ctrl-C again to exit)";
 /// The composer's placeholder while another connection controls the session.
-const OBSERVING_HINT: &str = "another connection controls this session · typing takes control";
+const OBSERVING_HINT: &str = "watching · this agent is older: restart it to send from here";
 
 pub struct AppInit {
     /// Where the host's state is: this process (`host::local::LocalHost`) or a remote one.

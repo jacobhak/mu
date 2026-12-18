@@ -142,8 +142,8 @@ pub enum Sub {
         #[arg(long)]
         markdown: bool,
     },
-    /// Run the agent of a session with no terminal. It prints `{"session":ID,"socket":PATH}` and serves one
-    /// client at a time on that Unix socket (see docs/remote.md); it keeps running when the client leaves.
+    /// Run an agent without a terminal. It prints `{"session":ID,"socket":PATH}`. Multiple clients can
+    /// share the session over that Unix socket (see docs/remote.md). The agent keeps running when they leave.
     /// `mu agent list` lists the agents running here.
     Agent {
         #[arg(long)]

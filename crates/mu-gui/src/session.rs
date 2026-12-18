@@ -1198,7 +1198,7 @@ impl SessionView {
             return Err(Refusal::new("Connect to the session before moving it"));
         }
         if self.is_observing() {
-            return Err(Refusal::new("Take control of the session before moving it"));
+            return Err(Refusal::new("Restart the agent to move the session: this one only lets a single client send"));
         }
         self.client_id().ok_or_else(|| Refusal::new("Connect to the session before moving it"))
     }
@@ -1435,8 +1435,7 @@ impl SessionView {
         self.settle(window, cx);
     }
 
-    /// Puts `text` in the composer, unsent: the agent list's message goes this way, and sending it asks to take
-    /// control when another connection has the session.
+    /// Puts `text` in the composer, unsent: the agent list's message goes this way.
     pub fn draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |c, cx| c.set_text(text, window, cx));
     }
@@ -1921,10 +1920,10 @@ impl SessionView {
     }
 
     /// Sends `text` to the agent as the user's message: a prompt while it is idle, a follow-up while it runs. A
-    /// session this window only watches, or that has no agent, refuses.
+    /// session this window only watches (an older agent that serves one client), or that has no agent, refuses.
     pub fn send_prompt(&mut self, text: &str) -> Outcome {
         if self.agent.observing {
-            return Err(Refusal::new("This window only watches the agent: take control to message it"));
+            return Err(Refusal::new("Restart the agent to send: this one only lets a single client send"));
         }
         let input = UserInput::from(text.to_string());
         let idle = !self.agent.running;

@@ -8,7 +8,7 @@ use mu_base::config::Configs;
 use mu_base::wire::{ClientAdapter, Role};
 use mu_common::{paths, text::sh_quote};
 pub use mu_front::attach::Link;
-use mu_front::attach::{Join, Refused, Who, Wires, connect, drive, settle_state, since_text};
+use mu_front::attach::{Join, Refused, Who, Wires, connect_shared, drive, settle_state};
 use mu_front::mcp::cmd::split_words;
 use mu_front::unlock::Terminal;
 use mu_tui::host::remote::RemoteHost;
@@ -78,42 +78,6 @@ fn read_line(echo: bool) -> Option<zeroize::Zeroizing<String>> {
     Some(zeroize::Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Before the UI is up: says who has the session and reads one key. `true` for `t`.
-fn ask_key(host: &str, since: i64) -> Result<bool> {
-    eprint!("{host} has this session since {}: [t]ake it over, [q]uit ", since_text(since));
-    let key = read_key()?;
-    eprintln!();
-    Ok(key == b't')
-}
-
-/// One byte from the terminal, without waiting for Enter; `q` for end of input and Ctrl-C.
-fn read_key() -> Result<u8> {
-    // SAFETY: termios is plain data, and fd 0 is stdin.
-    unsafe {
-        let mut saved: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(0, &mut saved) != 0 {
-            bail!("mu: the session is taken: stdin is not a terminal to ask on");
-        }
-        let mut raw = saved;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        libc::tcsetattr(0, libc::TCSANOW, &raw);
-        let key = loop {
-            let mut b = 0u8;
-            match libc::read(0, (&mut b as *mut u8).cast(), 1) {
-                1 if matches!(b, b't' | b'T') => break b't',
-                1 if matches!(b, b'q' | b'Q' | 3) => break b'q',
-                1 => {}
-                n if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-                _ => break b'q',
-            }
-        };
-        libc::tcsetattr(0, libc::TCSANOW, &saved);
-        Ok(key)
-    }
-}
-
 fn same_program(actual: &str, configured: &Path) -> bool {
     let actual = Path::new(actual);
     if !actual.is_absolute() {
@@ -178,7 +142,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
     };
     let outcome = local.block_on(&rt, async move {
         let (notice_tx, notice_rx) = unbounded_channel::<String>();
-        let mut join = Join {
+        let join = Join {
             reconnect: false,
             take: false,
             role: Role::Control,
@@ -186,18 +150,11 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
             host_only: false,
             history: mu_base::wire::History::All,
         };
-        let (first, info): (_, HostInfo) = loop {
-            match connect(&link, &notice_tx, &who, join).await {
-                Ok(c) => break c,
-                Err(Refused::Failed(e)) => bail!("{e}"),
-                Err(Refused::Wire(m)) => bail!("{m}"),
-                Err(Refused::Busy { host, since }) => {
-                    if join.take || !ask_key(&host, since)? {
-                        return Ok(mu_tui::app::RunOutcome::Exit(0));
-                    }
-                    join.take = true;
-                }
-            }
+        let (first, info): (_, HostInfo) = match connect_shared(&link, &notice_tx, &who, join).await {
+            Ok(c) => c,
+            Err(Refused::Failed(e)) => bail!("{e}"),
+            Err(Refused::Wire(m)) => bail!("{m}"),
+            Err(Refused::Busy { host, .. }) => bail!("{host} has this session"),
         };
         let mut first = first;
         settle_state(&mut first, &link, &mut PlainTerminal).await;

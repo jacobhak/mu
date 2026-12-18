@@ -244,6 +244,15 @@ impl Catchup {
         self.waiting.retain(|id, _| adapter.is_parked(*id));
     }
 
+    /// Reopen only the live terminals when their input moves to another connection.
+    pub fn terminals(&self) -> impl Iterator<Item = &str> {
+        self.requests.values().filter(|r| r.pty).map(|r| r.line.as_str())
+    }
+
+    pub fn is_terminal(&self, id: u64) -> bool {
+        self.requests.get(&id).is_some_and(|r| r.pty)
+    }
+
     /// The questions, approvals, reviews and web setups that wait for an answer, oldest first.
     pub fn waiting(&self) -> Vec<Waiting> {
         self.waiting.values().cloned().collect()

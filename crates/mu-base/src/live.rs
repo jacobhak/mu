@@ -42,9 +42,9 @@ pub struct LiveSession {
     /// The agent's state encryption is on and still locked.
     #[serde(default)]
     pub locked: bool,
-    /// The connection that controls an agent, when one is attached.
+    /// First interactive connection, for readers that predate `clients`.
     pub client: Option<ClientInfo>,
-    /// Every connection an agent serves, the controller included.
+    /// All interactive and observing connections.
     #[serde(default)]
     pub clients: Vec<ClientInfo>,
     /// A turn runs in the agent.

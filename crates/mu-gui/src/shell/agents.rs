@@ -1,5 +1,5 @@
 //! The agent list: the poll of `mu agent list` and the session sources, the rows it shows, the observers behind them,
-//! and what its rows ask of the window (open, take over, message, stop). Opening a row makes or finds a session.
+//! and what its rows ask of the window (open, message, stop). Opening a row makes or finds a session.
 use super::*;
 use crate::binding::{self, Phase};
 use crate::settings::config;
@@ -407,7 +407,7 @@ impl Shell {
         let Some(key) = self.jump_rows(cx).get(n).cloned() else {
             return Err(Refusal::new(format!("The agent list has no agent {}.", n + 1)));
         };
-        self.open_agent(&key, false, None, window, cx);
+        self.open_agent(&key, None, window, cx);
         Ok(())
     }
 
@@ -439,41 +439,28 @@ impl Shell {
     }
 
     /// The list's row `key` opens in a session: the one that shows it, else a new one in the focused tile (or the
-    /// tab's first tile when a bar has the focus). `take` takes control, asked first when another connection has it;
+    /// tab's first tile when a bar has the focus). The tile joins as a controller beside any other connection;
     /// `draft` puts text in the session's composer, unsent.
-    pub(super) fn open_agent(
-        &mut self,
-        key: &str,
-        take: bool,
-        draft: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_agent_as(key, take, draft, None, window, cx);
+    pub(super) fn open_agent(&mut self, key: &str, draft: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_agent_as(key, draft, None, window, cx);
     }
 
     /// `open_agent` with a one-off placement: `how` instead of `[gui] open_session`.
     pub(super) fn open_agent_as(
         &mut self,
         key: &str,
-        take: bool,
         draft: Option<String>,
         how: Option<OpenSession>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session = match self.session_of_row(key, cx) {
-            Some(s) => {
-                if take && self.sessions.get(&s).is_some_and(|v| v.read(cx).is_observing()) {
-                    self.take_over_session(s, key, window, cx);
-                }
-                s
-            }
+            Some(s) => s,
             None => {
-                if !take && draft.is_none() && self.bring_forward_elsewhere(key, cx) {
+                if draft.is_none() && self.bring_forward_elsewhere(key, cx) {
                     return;
                 }
-                match self.attach_row(key, take, window, cx) {
+                match self.attach_row(key, window, cx) {
                     Some(s) => s,
                     None => return,
                 }
@@ -486,34 +473,6 @@ impl Shell {
         }
         self.open_session(session, how, window, cx);
         self.after_change(window, cx);
-    }
-
-    /// Reattaches an already-open observer session as controller, taking control immediately.
-    fn take_over_session(&mut self, session: SessionKey, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let local_id = self
-            .roster
-            .local
-            .iter()
-            .find(|r| r.id == key)
-            .map(|r| r.id.clone())
-            .or_else(|| self.sessions.get(&session).and_then(|v| v.read(cx).agent_id().map(str::to_string)));
-        let (link, id) = if let Some(id) = local_id {
-            (launch::link_to(&self.mu(), &id), Some(id))
-        } else if let Some(row) = self.roster.remote.iter().find(|r| watch::row_key(r) == key) {
-            match remote_link(&self.home, row) {
-                Ok(link) => (link, None),
-                Err(why) => {
-                    self.note = Some(why.into());
-                    return;
-                }
-            }
-        } else if let Some(a) = self.saved_remote_of(session, cx).and_then(|s| s.attach) {
-            (attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref()), None)
-        } else {
-            self.note = Some(format!("{key} is not listed any more").into());
-            return;
-        };
-        self.attach_link_taking(session, id, link, window, cx);
     }
 
     /// The session that shows the row `key`: a draft by its key, one the list opened, or one attached to that agent.
@@ -532,13 +491,7 @@ impl Shell {
     }
 
     /// Starts a session on the row `key`: a local agent by its id, a remote row by its attach command.
-    pub(super) fn attach_row(
-        &mut self,
-        key: &str,
-        take: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<SessionKey> {
+    pub(super) fn attach_row(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<SessionKey> {
         if let Some(path) = key.strip_prefix(watch::RECENT_KEY) {
             return Some(self.resume_session(PathBuf::from(path), key, window, cx));
         }
@@ -564,11 +517,7 @@ impl Shell {
         if let Some(saved) = saved {
             self.bind_remote(session, key, saved, cx);
         }
-        if take {
-            self.attach_link_taking(session, id, link, window, cx);
-        } else {
-            self.attach_link(session, id, link, Role::Observe, window, cx);
-        }
+        self.attach_link(session, id, link, Role::Control, window, cx);
         self.restore_composer_draft(session, key, window, cx);
         Some(session)
     }
@@ -746,7 +695,7 @@ impl Shell {
         true
     }
 
-    /// What the list asks of the window: a row opens, is taken over or gets a message, or its turn stops or it ends.
+    /// What the list asks of the window: a row opens or gets a message, or its turn stops or it ends.
     pub(super) fn agents_action(&mut self, outcome: AgentOutcome, window: &mut Window, cx: &mut Context<Self>) {
         match outcome {
             AgentOutcome::Close => {
@@ -777,33 +726,9 @@ impl Shell {
             },
             AgentOutcome::CycleScope => self.cycle_agent_scope(cx),
             AgentOutcome::CycleGroup => self.cycle_agent_group(cx),
-            AgentOutcome::Open(key) => self.open_agent(&key, false, None, window, cx),
-            AgentOutcome::OpenAs(key, how) => self.open_agent_as(&key, false, None, Some(how), window, cx),
-            AgentOutcome::Take(key) => {
-                // Taking an agent another connection controls ends that connection's control: asked first.
-                let controller =
-                    self.roster.local.iter().find(|r| r.id == key).and_then(|r| r.client.clone()).or_else(|| {
-                        self.roster.remote.iter().find(|r| watch::row_key(r) == key).and_then(|r| r.live.client.clone())
-                    });
-                match controller {
-                    Some(c) => {
-                        let detail = format!("{} controls this agent now. Taking it over ends their control.", c.host);
-                        self.confirm(
-                            window,
-                            cx,
-                            "Take over this agent?",
-                            &detail,
-                            "Take Over",
-                            move |this, _, window, cx| {
-                                this.open_agent(&key, true, None, window, cx);
-                                this.after_change(window, cx);
-                            },
-                        );
-                    }
-                    None => self.open_agent(&key, true, None, window, cx),
-                }
-            }
-            AgentOutcome::Message { key, text } => self.open_agent(&key, false, Some(text), window, cx),
+            AgentOutcome::Open(key) => self.open_agent(&key, None, window, cx),
+            AgentOutcome::OpenAs(key, how) => self.open_agent_as(&key, None, Some(how), window, cx),
+            AgentOutcome::Message { key, text } => self.open_agent(&key, Some(text), window, cx),
             AgentOutcome::Cancel(key) => {
                 // A turn that is stopped is lost work: asked first when one runs.
                 let running = self.roster.local.iter().find(|r| r.id == key).is_some_and(|r| r.running);
@@ -951,7 +876,7 @@ impl Shell {
                 Err(e) => self.tell(key, &e, cx),
             },
             "attach" => match self.remote_row(rest) {
-                Ok(row) => self.open_agent(&row, false, None, window, cx),
+                Ok(row) => self.open_agent(&row, None, window, cx),
                 Err(e) => self.tell(key, &e, cx),
             },
             "notify" => {

@@ -123,7 +123,7 @@ impl Shell {
                     });
                     return;
                 }
-                let Some(session) = self.attach_row(row, false, window, cx) else { return };
+                let Some(session) = self.attach_row(row, window, cx) else { return };
                 session
             }
         };
@@ -267,7 +267,7 @@ impl Shell {
                 Some(Owner::Tile(key)) => self.tell_session(key, &prompt, window, cx),
                 Some(Owner::Row(id)) => {
                     let title = self.row_title(&id);
-                    self.open_agent(&id, false, Some(prompt), window, cx);
+                    self.open_agent(&id, Some(prompt), window, cx);
                     Note::info(format!("Opened {title} with the message in its composer, unsent"))
                 }
                 None => self.tell_session(session, &prompt, window, cx),
@@ -480,7 +480,7 @@ impl Shell {
                     self.open_session(key, Some(OpenSession::Tab), window, cx);
                     self.after_change(window, cx);
                 }
-                Some(Owner::Row(id)) => self.open_agent_as(&id, false, None, Some(OpenSession::Tab), window, cx),
+                Some(Owner::Row(id)) => self.open_agent_as(&id, None, Some(OpenSession::Tab), window, cx),
                 None => {
                     let target = mu_base::prlink::PrTarget {
                         host: p.repo.host.clone(),
