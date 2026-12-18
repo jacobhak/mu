@@ -82,6 +82,8 @@ pub(super) struct Inbox {
     pub(super) compact: Option<Option<String>>,
     /// A `/model <sel>` queued mid-turn; applies at the next step boundary (or turn end).
     pub(super) model: Option<String>,
+    /// Wakes streaming backends (such as Claude Code) as soon as a steering message is queued.
+    pub(super) steer_notify: Rc<tokio::sync::Notify>,
 }
 
 pub(super) type SharedInbox = Rc<RefCell<Inbox>>;
@@ -96,6 +98,7 @@ pub(super) fn new_inbox() -> SharedInbox {
         urgent: false,
         compact: None,
         model: None,
+        steer_notify: Rc::new(tokio::sync::Notify::new()),
     }))
 }
 

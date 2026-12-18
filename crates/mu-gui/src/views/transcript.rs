@@ -837,14 +837,14 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here, retry_left: Option<Duration>) -> A
         Block::UserPrompt { text, images, .. } => user(cx, e.id, text, images).into_any_element(),
         Block::Prose { md, linked } => prose(cx, Some(e.id), md, *linked),
         Block::Thinking { md, secs } => thinking(cx, e, md, *secs, here),
-        Block::Notice { text, tone } => notice(cx, Sentence::new(text), *tone),
+        Block::Notice { text, tone } => notice(cx, e.id, Sentence::new(text), *tone),
         Block::Woken { jobs, notify } => woken(cx, *jobs, *notify),
         Block::Retry { attempt, max, reason, delay } => retry(cx, *attempt, *max, reason, *delay, retry_left),
         Block::Compaction(c) => compaction(cx, *c),
         // The agent's list is drawn over the tile (`todo_overlay`), not in the column.
         Block::Todo { .. } => div().into_any_element(),
         Block::ParkedPlan { path, .. } => parked(cx, path),
-        Block::Error { text } => error(cx, Sentence::new(text)),
+        Block::Error { text } => error(cx, e.id, Sentence::new(text)),
         Block::Answered { summary: what, host, answer, .. } => answered(cx, what, host, answer),
         Block::Call(c) => live_terminal(cx, c),
         Block::Job(d @ JobBlock::Details { .. }) => details(cx, e.id, here, d),
@@ -979,11 +979,24 @@ fn thoughts(cx: &Cx<'_>, rows: &[&Entry], shown: bool, here: &Here) -> AnyElemen
         .into_any_element()
 }
 
-fn notice(cx: &Cx<'_>, text: Sentence, tone: NoticeTone) -> AnyElement {
+fn notice(cx: &Cx<'_>, id: BlockId, text: Sentence, tone: NoticeTone) -> AnyElement {
     let t = cx.t;
+    let select = text_select(cx, id);
     let row = match tone {
-        NoticeTone::Info => icon_row(t, Icon::Info, t.tertiary, t.secondary, sentences(text)),
-        NoticeTone::Error => icon_row(t, Icon::CircleAlert, t.err, t.err, sentences(text)),
+        NoticeTone::Info => icon_row(
+            t,
+            Icon::Info,
+            t.tertiary,
+            t.secondary,
+            markdown::selectable_lines_linked(t, id.0, text.as_str(), t.secondary, select.as_ref()),
+        ),
+        NoticeTone::Error => icon_row(
+            t,
+            Icon::CircleAlert,
+            t.err,
+            t.err,
+            markdown::selectable_lines_linked(t, id.0, text.as_str(), t.err, select.as_ref()),
+        ),
     };
     row.into_any_element()
 }
@@ -1035,13 +1048,20 @@ fn parked(cx: &Cx<'_>, path: &std::path::Path) -> AnyElement {
     icon_row(t, Icon::Plan, t.tertiary, t.secondary, sentences(&text)).into_any_element()
 }
 
-fn error(cx: &Cx<'_>, text: Sentence) -> AnyElement {
+fn error(cx: &Cx<'_>, id: BlockId, text: Sentence) -> AnyElement {
     let t = cx.t;
+    let select = text_select(cx, id);
     card(t)
         .w_full()
         .min_w_0()
         .p(pt(metrics::PAD))
-        .child(icon_row(t, Icon::CircleAlert, t.err, t.err, sentences(text)))
+        .child(icon_row(
+            t,
+            Icon::CircleAlert,
+            t.err,
+            t.err,
+            markdown::selectable_lines_linked(t, id.0, text.as_str(), t.err, select.as_ref()),
+        ))
         .into_any_element()
 }
 

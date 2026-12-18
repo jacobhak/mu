@@ -601,9 +601,22 @@ pub fn status(t: &Theme, i: Icon, color: Hsla, line: &Sentence) -> Div {
         .child(ui(t).flex_1().min_w_0().child(line.to_string()))
 }
 
-/// A note under a title: meta type in secondary.
+/// A note under a title: meta type in secondary, with clickable bare URLs.
 pub fn note(t: &Theme, line: &str) -> Div {
-    meta(t).child(line.to_string())
+    if crate::views::markdown::bare_urls(line).is_empty() {
+        meta(t).child(line.to_string())
+    } else {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(line, &mut h);
+        meta(t).child(crate::views::markdown::selectable_plain_linked(
+            t,
+            std::hash::Hasher::finish(&h),
+            1,
+            line,
+            t.secondary,
+            None,
+        ))
+    }
 }
 
 /// A URL the user can open: a link icon and the address in mono, in the accent (it is an interaction).

@@ -1949,17 +1949,16 @@ fn a_window_action_that_cannot_apply_changes_something_or_says_why(cx: &mut Test
         ),
         ("only the agent list", |_| Tab::new(ViewKind::Agents), false),
     ];
-    // New Tab and the splits start a draft: where they apply they change the window, and the journeys run them.
-    let applies_always = ["new_tab"];
+    // New Tab and the splits start a draft: they apply from any focus (including sidebars), and the journeys run them.
+    let applies_always = ["new_tab", "split", "split_right", "split_down"];
     let needs_a_real_window = ["zoom_window"];
     let app_owned = crate::keys::APP_ACTIONS;
-    for (state, make, bar_focused) in states {
-        for name in crate::keys::WINDOW_ACTIONS.iter().copied().filter(|n| {
-            !app_owned.contains(n)
-                && !needs_a_real_window.contains(n)
-                && !applies_always.contains(n)
-                && (bar_focused || !n.starts_with("split"))
-        }) {
+    for (state, make, _bar_focused) in states {
+        for name in crate::keys::WINDOW_ACTIONS
+            .iter()
+            .copied()
+            .filter(|n| !app_owned.contains(n) && !needs_a_real_window.contains(n) && !applies_always.contains(n))
+        {
             shell.update_in(vcx, |s, window, cx| {
                 s.tabs = vec![make(key)];
                 s.active = 0;
@@ -2005,7 +2004,7 @@ fn the_refusals_of_the_window_actions_name_their_reason(cx: &mut TestAppContext)
         tab.set_focus(Focus::Bar(Side::Left));
         s.tabs = vec![tab];
     });
-    for (name, word) in [("close_tile", "sidebar"), ("split", "sidebar"), ("zoom", "sidebar"), ("taller", "width")] {
+    for (name, word) in [("close_tile", "sidebar"), ("zoom", "sidebar"), ("taller", "width")] {
         let note = note_of(name, &shell, vcx).unwrap_or_else(|| panic!("{name} with a sidebar focused says why"));
         assert!(note.contains(word), "{name}: {note}");
         assert!(shell.read_with(vcx, |s, _| s.tabs[0].left_on), "{name} leaves the sidebar shown");
@@ -2503,5 +2502,40 @@ mod opening {
             skip_row.bottom() <= primary.top(),
             "scrolled Skip row must sit above the footer (skip_row={skip_row:?}, primary={primary:?})"
         );
+    }
+
+    #[gpui::test]
+    fn sidebar_focus_allows_new_session_splits_and_session_commands(cx: &mut TestAppContext) {
+        let (shell, _seen, vcx) = app_window(cx);
+        let key = session_tab(&shell, vcx);
+        shell.update_in(vcx, |s, window, cx| {
+            s.show_agent_list(window, cx);
+            s.focus_view(Focus::Bar(Side::Left), window, cx);
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Bar(Side::Left));
+
+        vcx.simulate_keystrokes("cmd-d");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let (note, focused_session, sessions_len) =
+            shell.read_with(vcx, |s, _| (s.note.clone(), s.focused_session(), s.sessions.len()));
+        assert!(note.is_none(), "cmd-d in sidebar must not refuse: {note:?}");
+        assert!(focused_session.is_some() && focused_session != Some(key), "new session is focused");
+        assert!(sessions_len >= 2, "a new session was created");
+
+        let active_key = focused_session.unwrap();
+        let active_view = session_of(&shell, vcx, active_key);
+        let before_thinking = active_view.read_with(vcx, |v, _| v.agent().thinking_default());
+        shell.update_in(vcx, |s, window, cx| s.focus_view(Focus::Bar(Side::Left), window, cx));
+        vcx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::keys::Run { ctx: "chat", name: "toggle_thinking" }), cx);
+        });
+        vcx.run_until_parked();
+        let after_thinking = active_view.read_with(vcx, |v, _| v.agent().thinking_default());
+        assert_ne!(before_thinking, after_thinking, "chat action from sidebar reaches active session");
+
+        let pr_res = shell.update_in(vcx, |s, _, _| s.show_pr());
+        assert_eq!(pr_res, Ok(ViewKind::Pr { session: active_key }));
     }
 }

@@ -132,7 +132,7 @@ impl SessionView {
     }
 
     /// The window's and the session's bound actions. The composer's own keys never reach here.
-    pub(super) fn on_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
         match (run.ctx, run.name) {
             ("chat", "abort") if self.wants_composer() => self.abort(window, cx),
             ("chat", "cycle_thinking") => {
@@ -143,6 +143,12 @@ impl SessionView {
             }
             ("chat", "toggle_thinking") => self.toggle_thinking(),
             ("chat", "toggle_expanded") => self.toggle_expanded(),
+            ("chat", "model_picker") => {
+                self.composer.update(cx, |c, cx| c.toggle_chip(crate::views::composer::Chip::Model, window, cx));
+            }
+            ("chat", "mode_picker") => {
+                self.composer.update(cx, |c, cx| c.toggle_chip(crate::views::composer::Chip::Mode, window, cx));
+            }
             ("chat", "folder_picker") => self.toggle_place(tile::Open::Folder, window, cx),
             ("chat", "host_picker") => self.toggle_place(tile::Open::Host, window, cx),
             ("chat", "toggle_todo") => {
@@ -154,6 +160,9 @@ impl SessionView {
                 if let Some(last) = self.composer.read(cx).images().len().checked_sub(1) {
                     self.preview_attachment(last, cx);
                 }
+            }
+            ("chat", "toggle_grow") => {
+                self.composer.update(cx, |c, cx| c.toggle_grow(cx));
             }
             ("chat", "reply") => self.open_reply(None, window, cx),
             ("chat", "browse_transcript") => self.enter_cursor(),
@@ -525,12 +534,14 @@ impl SessionView {
                 }
             }
             CursorOut::Open(id) => {
-                if self
-                    .agent
-                    .entry(id)
-                    .is_some_and(|entry| crate::views::output::Output::of(entry, self.agent.home()).is_some())
-                {
-                    cx.emit(SessionEvent::OpenBlock(id));
+                if let Some(entry) = self.agent.entry(id) {
+                    if crate::views::output::Output::of(entry, self.agent.home()).is_some() {
+                        cx.emit(SessionEvent::OpenBlock(id));
+                    } else if let Some(url) = crate::cursor::text_of(&entry.block)
+                        .and_then(|t| crate::views::markdown::bare_urls(&t).into_iter().next())
+                    {
+                        cx.open_url(&url);
+                    }
                 }
             }
             CursorOut::QuickLook(id) => self.preview_transcript_image(id, 0, window, cx),

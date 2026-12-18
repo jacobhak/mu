@@ -165,6 +165,7 @@ impl Shell {
             .focused_tile()
             .and_then(|i| tab.tiles.get(&i))
             .and_then(ViewKind::session)
+            .or(tab.last_session)
             .ok_or_else(|| Refusal::new("Focus a session tile first to show its pull request."))?;
         tab.show_pr(session);
         Ok(ViewKind::Pr { session })

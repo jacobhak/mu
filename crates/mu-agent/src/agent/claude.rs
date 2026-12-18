@@ -515,6 +515,7 @@ impl Agent {
 
         let mut interrupt_sent = false;
         let mut urgent_tok = self.call_token(cancel);
+        let steer_notify = self.ports.inbox.borrow().steer_notify.clone();
         let mut assistant_blocks: Vec<Block> = Vec::new();
         let mut seen_tool_ids: HashSet<String> = HashSet::new();
         let mut streamed_text = String::new();
@@ -528,8 +529,12 @@ impl Agent {
                 let u = std::mem::take(&mut ib.urgent);
                 (std::mem::take(&mut ib.steer), u)
             };
+            if !steers.is_empty() {
+                super::inbox::publish(&self.ports.inbox, &self.ports.events);
+            }
             let priority = if urgent { PromptPriority::Now } else { PromptPriority::Next };
             for s in steers {
+                self.emit(AgentEvent::prompt_of(&s));
                 let msg = Message::user_input(&s);
                 self.push(msg.clone());
                 let sid = self.claude.as_ref().and_then(|r| r.session_id.clone());
@@ -553,6 +558,9 @@ impl Agent {
                     }
                     _ = urgent_tok.cancelled(), if !interrupt_sent => {
                         urgent_tok = self.call_token(cancel);
+                        continue;
+                    }
+                    _ = steer_notify.notified(), if !interrupt_sent => {
                         continue;
                     }
                     ev = rt.client.recv() => ev,
@@ -1161,6 +1169,101 @@ done
             assert!(log.contains(r#""request_id":"deny_bash""#) && log.contains(r#""behavior":"deny""#));
             assert!(log.contains(r#""request_id":"deny_agent""#));
             assert!(log.contains("hello from mu disk"));
+
+            a.shutdown_claude().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn claude_mid_turn_steer_wakes_clears_queue_and_emits_prompt() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = std::env::temp_dir().join(format!("mu-claude-steer-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake_bin = dir.join("fake-claude.sh");
+            let script = r#"#!/bin/sh
+TURN=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[{"value":"haiku","displayName":"Haiku"}]}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      TURN=$((TURN + 1))
+      if [ "$TURN" -eq 1 ]; then
+        printf '{"type":"system","subtype":"init","session_id":"cli-steer-1","model":"claude-haiku","tools":[],"mcp_servers":[{"name":"mu","status":"connected","source":"sdk"}]}\n'
+        printf '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"working"}}}\n'
+      else
+        printf '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"steered"}}}\n'
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.01,"session_id":"cli-steer-1","result":"steered"}\n'
+      fi
+      ;;
+  esac
+done
+"#;
+            mu_testutil::write_executable(&fake_bin, script);
+
+            let mut cfg = Configs::default();
+            cfg.mu.claude.enabled = true;
+            cfg.mu.claude.command = Some(fake_bin.display().to_string());
+
+            let (mut a, mut rx) = agent_with(vec![], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.model.model = ModelSpec::claude_code("haiku");
+
+            let inbox = a.ports.inbox.clone();
+            let events = a.ports.events.clone();
+            let (tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let turn_fut = a.turn(Some("start".into()));
+            let feeder = async {
+                // Wait until the first text delta arrives, then send a mid-turn steer while the fake CLI is silent.
+                while let Some(ev) = rx.recv().await {
+                    let is_working = matches!(&ev, AgentEvent::Text(t) if t == "working");
+                    let _ = tx.send(ev);
+                    if is_working {
+                        let _ = super::inbox::inbox_cmd(
+                            Command::Steer("feel free to clone it in this dir".into()),
+                            &inbox,
+                            &events,
+                        );
+                        break;
+                    }
+                }
+                while let Some(ev) = rx.recv().await {
+                    let done = matches!(ev, AgentEvent::TurnEnd { .. });
+                    let _ = tx.send(ev);
+                    if done {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(turn_fut, feeder);
+            let mut evs = Vec::new();
+            while let Ok(ev) = cmd_rx.try_recv() {
+                evs.push(ev);
+            }
+
+            let queues: Vec<_> = evs
+                .iter()
+                .filter_map(|e| match e {
+                    AgentEvent::Queue(q) => Some(q.steer.iter().map(|i| i.text.as_str()).collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                queues,
+                vec![vec!["feel free to clone it in this dir"], vec![]],
+                "mid-turn steer must publish non-empty queue then clear it on delivery"
+            );
+            assert!(
+                evs.iter()
+                    .any(|e| matches!(e, AgentEvent::UserPrompt { text, .. } if text == "feel free to clone it in this dir")),
+                "mid-turn steer must emit UserPrompt for the transcript"
+            );
 
             a.shutdown_claude().await;
             let _ = std::fs::remove_dir_all(&dir);

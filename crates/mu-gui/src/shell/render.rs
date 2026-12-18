@@ -684,7 +684,7 @@ impl Render for Shell {
                         this.menu_slash(&text, window, cx);
                     }
                 } else if (run.ctx == "window" && !app_owned)
-                    || (matches!(run.ctx, "pr" | "pr_write" | "pr_diff" | "pr_diff_write")
+                    || (matches!(run.ctx, "chat" | "pr" | "pr_write" | "pr_diff" | "pr_diff_write")
                         && keys::handled(run.ctx, run.name))
                 {
                     if modal {
@@ -693,6 +693,7 @@ impl Render for Shell {
                         return;
                     }
                     let handled = match run.ctx {
+                        "chat" => this.run_chat_action(run, window, cx),
                         "pr" | "pr_write" => this.run_pr_action(run.name, window, cx),
                         "pr_diff" | "pr_diff_write" => this.run_pr_diff_action(run.name, window, cx),
                         _ => this.window_action(run.name, window, cx),

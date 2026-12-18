@@ -688,7 +688,7 @@ impl Shell {
     }
 
     /// The tile an opened session goes by: the focused one, else the one focused last (while a bar has the focus).
-    fn open_target(&self) -> TileId {
+    pub(super) fn open_target(&self) -> TileId {
         let tab = self.tab();
         tab.focused_tile()
             .or(tab.last_focused_tile)

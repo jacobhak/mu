@@ -2003,17 +2003,37 @@ impl SessionView {
     }
 
     pub(crate) fn reference_actions(&self) -> Vec<palette::Item> {
-        let Some(refs) = &self.transcript.refs else { return Vec::new() };
         let mut seen = std::collections::HashSet::new();
-        self.agent
-            .replies()
-            .iter()
-            .rev()
-            .flat_map(|reply| refs.chips(&self.t, &mu_front::text::markdown::Markdown::new(reply.clone())))
-            .filter(|info| seen.insert(info.url.clone()))
-            .enumerate()
-            .map(|(i, info)| palette::Item::Reference { number: i + 1, info })
-            .collect()
+        let mut out = Vec::new();
+        if let Some(refs) = &self.transcript.refs {
+            for info in self
+                .agent
+                .replies()
+                .iter()
+                .rev()
+                .flat_map(|reply| refs.chips(&self.t, &mu_front::text::markdown::Markdown::new(reply.clone())))
+            {
+                if seen.insert(info.url.clone()) {
+                    out.push(info);
+                }
+            }
+        }
+        for entry in self.agent.entries().iter().rev() {
+            let text = match &entry.block {
+                mu_front::block::Block::Notice { text, .. } | mu_front::block::Block::Error { text } => text.as_str(),
+                _ => continue,
+            };
+            for url in crate::views::markdown::bare_urls(text) {
+                if seen.insert(url.clone()) {
+                    out.push(mu_front::github::RefInfo {
+                        kind: mu_front::github::RefKind::Commit,
+                        title: url.clone(),
+                        url,
+                    });
+                }
+            }
+        }
+        out.into_iter().enumerate().map(|(i, info)| palette::Item::Reference { number: i + 1, info }).collect()
     }
 
     /// The scope's repository or directory changed: every unit is built again, as a reference that was plain text

@@ -1761,12 +1761,13 @@ impl Shell {
     }
 
     fn split(&mut self, axis: Option<Axis>, window: &mut Window, cx: &mut Context<Self>) -> ux::Outcome {
-        if self.tab().focused_tile().is_none() {
-            return Err(Refusal::new("A sidebar has the focus: move to a tile to split it."));
-        }
         let key = self.new_draft(window, cx);
         let kind = ViewKind::Session(key);
         if axis.is_some() {
+            if self.tab().focused_tile().is_none() {
+                let target = self.open_target();
+                self.tab_mut().set_focus(Focus::Tile(target));
+            }
             self.tab_mut().split(axis, kind);
         } else {
             self.place_session(kind, self.opts.gui.open_session, false, window, cx);
@@ -1834,15 +1835,46 @@ impl Shell {
         }
     }
 
-    /// A menu item that runs a slash command (`Rename Session…`, `Fork Session`) in the focused session.
+    /// A menu item that runs a slash command (`Rename Session…`, `Fork Session`) in the active session.
     fn menu_slash(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match self.focused_session().and_then(|k| self.sessions.get(&k)).cloned() {
+        match self.focused_session().or(self.tab().last_session).and_then(|k| self.sessions.get(&k)).cloned() {
             Some(view) => view.update(cx, |v, cx| v.send_slash(text, window, cx)),
             None => {
                 self.note = Some("Focus a session first: the command runs in it.".into());
                 cx.notify();
             }
         }
+    }
+
+    /// Forwards a `chat` action (from a menu or the palette) to the active session when focus is outside it.
+    pub(super) fn run_chat_action(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(key) = self.focused_session().or(self.tab().last_session) else {
+            self.note = Some("Focus a session first: the command runs in it.".into());
+            cx.notify();
+            return true;
+        };
+        let Some(view) = self.sessions.get(&key).cloned() else { return false };
+        let wants_focus = matches!(
+            run.name,
+            "model_picker"
+                | "mode_picker"
+                | "folder_picker"
+                | "host_picker"
+                | "reply"
+                | "browse_transcript"
+                | "edit_external"
+                | "pop_queue"
+        );
+        if wants_focus
+            && self.focused_session() != Some(key)
+            && let Some((&id, _)) = self.tab().tiles.iter().find(|(_, k)| **k == ViewKind::Session(key))
+        {
+            self.tab_mut().set_focus(Focus::Tile(id));
+            self.after_change(window, cx);
+        }
+        view.update(cx, |v, cx| v.on_run(run, window, cx));
+        self.after_change(window, cx);
+        true
     }
 
     /// `None` when `name` is no action of the shell's; else what the action did: a change, or why it did nothing.
@@ -1876,7 +1908,7 @@ impl Shell {
                 }
                 Focus::Tile(_) => self.close_focused(),
             },
-            "stop_agent" => match self.focused_session() {
+            "stop_agent" => match self.focused_session().or(self.tab().last_session) {
                 Some(key) => self.stop_session_agent(key, cx),
                 None => Err(Refusal::new("The focused tile is not a session: there is no agent to stop.")),
             },

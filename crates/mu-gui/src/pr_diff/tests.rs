@@ -409,6 +409,7 @@ fn expanding_hunk_gap_fetches_file_once_and_blocks_comments_on_expanded_context(
 
 #[gpui::test]
 fn deep_link_split_find_copy_filter_full_file_and_single_or_file_comments(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let single_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pending_edits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let single_counter = single_posts.clone();
