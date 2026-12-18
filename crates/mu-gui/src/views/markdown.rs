@@ -234,6 +234,94 @@ fn apply_selection_bg(runs: Vec<TextRun>, range: Range<usize>, bg: Hsla) -> Vec<
     out
 }
 
+/// Bare HTTP/HTTPS URLs found in plain text, in order of appearance.
+pub fn bare_urls(text: &str) -> Vec<String> {
+    links(text).into_iter().filter_map(|u| style::link(&u).map(|s| s.to_string())).collect()
+}
+
+/// Renders one line of plain UI text with clickable bare URLs and optional character-level selection.
+pub fn selectable_plain_linked(
+    t: &Theme,
+    id_seed: u64,
+    span: u64,
+    text: &str,
+    color: Hsla,
+    select: Option<&TextSelect>,
+) -> Div {
+    let shown = if text.is_empty() { " " } else { text };
+    let mut link_ranges: Vec<(Range<usize>, Arc<str>)> = Vec::new();
+    let mut from = 0;
+    for u in links(shown) {
+        let Some(i) = shown[from..].find(&u) else { continue };
+        let r = from + i..from + i + u.len();
+        from = r.end;
+        if let Some(url) = style::link(&u) {
+            link_ranges.push((r, url));
+        }
+    }
+    let mut runs = Vec::new();
+    let mut at = 0;
+    for (r, _) in &link_ranges {
+        if r.start > at {
+            runs.push(TextRun {
+                len: r.start - at,
+                font: font(sans()),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        runs.push(TextRun {
+            len: r.end - r.start,
+            font: font(sans()),
+            color: t.accent,
+            background_color: None,
+            underline: Some(UnderlineStyle { thickness: px(metrics::DIVIDER), color: Some(t.accent), wavy: false }),
+            strikethrough: None,
+        });
+        at = r.end;
+    }
+    if at < shown.len() {
+        runs.push(TextRun {
+            len: shown.len() - at,
+            font: font(sans()),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    if let Some(r) = select.and_then(|s| s.range.and_then(|r| r.span_range(span, shown.len()))) {
+        let lo = clamp_char_boundary(shown, r.start);
+        let hi = clamp_char_boundary(shown, r.end);
+        runs = apply_selection_bg(runs, lo..hi, t.text_selection);
+    }
+    let styled = StyledText::new(shown.to_string()).with_runs(runs);
+    let layout = styled.layout().clone();
+    let at_pos: OffsetAt = Rc::new(move |pos, _| index_in(&layout, pos));
+    let wrap = if link_ranges.is_empty() {
+        div().min_w_0().child(styled)
+    } else {
+        let (ranges, urls): (Vec<_>, Vec<_>) = link_ranges.into_iter().unzip();
+        let id = crate::ux::press::item_id2("plain-link", id_seed as usize, span as usize);
+        let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, window, cx| {
+            open_link(&urls[i], None, window, cx);
+        });
+        div().min_w_0().child(clickable).debug_selector(|| "plain-link-text".to_string())
+    };
+    attach_text_select(wrap, span, Rc::from(shown), at_pos, select)
+}
+
+/// Renders multiline plain UI text with clickable bare URLs and character-level selection (1-based line spans).
+pub fn selectable_lines_linked(t: &Theme, id_seed: u64, text: &str, color: Hsla, select: Option<&TextSelect>) -> Div {
+    div().flex().flex_col().min_w_0().children(
+        text.lines()
+            .enumerate()
+            .map(|(i, line)| selectable_plain_linked(t, id_seed, (i + 1) as u64, line, color, select)),
+    )
+}
+
 /// Renders a single line/block of monospace text with character-level selection support.
 pub fn selectable_mono(t: &Theme, span: u64, text: &str, color: Hsla, select: Option<&TextSelect>) -> Div {
     let shown = if text.is_empty() { " " } else { text };

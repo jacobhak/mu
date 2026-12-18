@@ -877,6 +877,8 @@ impl AgentView {
                 self.push_block(Block::Woken { jobs, notify });
             }
             AgentEvent::UserPrompt { text, images, command } => {
+                self.finish_thinking();
+                self.end_text_block();
                 let images = images.iter().map(|i| ImageRef::of(&self.blobs, i)).collect();
                 self.push_block(Block::UserPrompt { text, command, images });
             }

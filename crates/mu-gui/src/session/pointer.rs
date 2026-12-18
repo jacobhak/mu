@@ -350,6 +350,12 @@ impl SessionView {
                         let cmd = task.join("\n");
                         Some(extract_command_spans(&cmd, output_tail.as_deref().unwrap_or(&[]), false, sel.range))
                     }
+                    Block::Notice { text, .. } | Block::Error { text } => {
+                        let s = crate::ux::Sentence::new(text);
+                        let spans: Vec<(u64, &str)> =
+                            s.as_str().lines().enumerate().map(|(i, line)| ((i + 1) as u64, line)).collect();
+                        Some(markdown::extract_plain(&spans, sel.range))
+                    }
                     _ => None,
                 }),
                 TextTarget::Job(name) => self.agent.jobs.iter().find(|j| j.name.as_str() == name.as_ref()).map(|j| {

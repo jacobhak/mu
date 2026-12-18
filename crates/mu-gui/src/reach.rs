@@ -57,7 +57,13 @@ const PALETTE_ONLY: &[(&[Id], &str)] = &[
         "the agent list's own keys and header buttons",
     ),
     (
-        &[("chat", "pop_queue"), ("chat", "edit_external"), ("chat", "toggle_todo"), ("chat", "preview_attachment")],
+        &[
+            ("chat", "pop_queue"),
+            ("chat", "edit_external"),
+            ("chat", "toggle_todo"),
+            ("chat", "preview_attachment"),
+            ("chat", "toggle_grow"),
+        ],
         "composer and overlay actions, on the session's keys",
     ),
     (&[("chat", "browse_transcript")], "keyboard navigation of the session transcript"),
@@ -67,9 +73,6 @@ const PALETTE_ONLY: &[(&[Id], &str)] = &[
 /// stands behind them.
 const COMPOSER_KEYS: &[&str] = &[
     "queue",
-    "model_picker",
-    "mode_picker",
-    "toggle_grow",
     "jobs",
     "job_cancel",
     "job_next",

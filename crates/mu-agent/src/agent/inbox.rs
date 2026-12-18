@@ -125,6 +125,7 @@ pub(super) fn steer_input(input: UserInput, inbox: &SharedInbox, events: &EventT
         let follow: Vec<UserInput> = ib.follow_up.drain(..).collect();
         ib.steer.extend(follow);
         ib.steer.push_back(input);
+        ib.steer_notify.notify_one();
     }
     publish(inbox, events);
 }
@@ -150,6 +151,7 @@ pub(super) fn promote_queued(inbox: &SharedInbox, events: &EventTx) -> bool {
         }
         let follow: Vec<UserInput> = ib.follow_up.drain(..).collect();
         ib.steer.extend(follow);
+        ib.steer_notify.notify_one();
     }
     publish(inbox, events);
     true
@@ -166,7 +168,11 @@ pub(super) fn publish(inbox: &SharedInbox, events: &EventTx) {
 /// Queue and stop commands act on the inbox at once, mid-turn or between turns. Any other command is handed back.
 pub(super) fn inbox_cmd(c: Command, inbox: &SharedInbox, events: &EventTx) -> Result<(), Command> {
     match c {
-        Command::Steer(i) => inbox.borrow_mut().steer.push_back(i),
+        Command::Steer(i) => {
+            let mut ib = inbox.borrow_mut();
+            ib.steer.push_back(i);
+            ib.steer_notify.notify_one();
+        }
         Command::FollowUp(i) => inbox.borrow_mut().follow_up.push_back(i),
         Command::PopQueue => {
             let popped = {

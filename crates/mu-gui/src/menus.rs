@@ -336,6 +336,8 @@ pub const MENUS: &[Menu] = &[
             i("Stop Agent", k("window", "stop_agent")),
             i("Rename Session…", Target::Slash("rename")),
             i("Fork Session", Target::Slash("fork")),
+            i("Choose Model…", k("chat", "model_picker")),
+            i("Choose Permission Mode…", k("chat", "mode_picker")),
             i("Choose Folder…", k("chat", "folder_picker")),
             i("Choose Host…", k("chat", "host_picker")),
             i("Quote from Transcript", k("chat", "reply")),
@@ -486,6 +488,51 @@ mod tests {
                     Target::System(op) => assert_eq!(System::of(op.name()), Some(op)),
                     Target::Slash(name) => {
                         assert!(slash_text(name).is_some(), "{}: /{name} is not a command", item.label)
+                    }
+                    Target::Text(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Every non-OS-hide menu item (keyed action or app/window system op) is reachable from the command palette.
+    #[test]
+    fn every_menu_action_is_in_the_command_palette() {
+        let km = keys::defaults();
+        let items = crate::palette::actions_for(&km, true, true);
+        let in_palette = |ctx: &str, name: &str| {
+            items
+                .iter()
+                .any(|it| matches!(it, crate::palette::Item::Action { ctx: c, name: n, .. } if *c == ctx && *n == name))
+        };
+        for m in MENUS {
+            for item in m.items {
+                match item.target {
+                    Target::Key(ctx, name) => {
+                        assert!(
+                            in_palette(ctx, name),
+                            "{} / {} ({ctx}.{name}) missing from palette",
+                            m.title,
+                            item.label
+                        );
+                    }
+                    Target::System(System::Hide | System::HideOthers | System::ShowAll | System::Zoom) => {}
+                    Target::System(op) => {
+                        assert!(
+                            in_palette("menu", op.name()),
+                            "{} / {} (menu.{}) missing from palette",
+                            m.title,
+                            item.label,
+                            op.name()
+                        );
+                    }
+                    Target::Slash(name) => {
+                        assert!(
+                            crate::palette::APP_COMMANDS.contains(&name),
+                            "{} / {} (/{name}) missing from APP_COMMANDS",
+                            m.title,
+                            item.label
+                        );
                     }
                     Target::Text(_) => {}
                 }

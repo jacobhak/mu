@@ -3478,4 +3478,63 @@ mod artifacts {
         draw(vcx);
         assert!(pane::draws("artifact") > built, "a move of the highlight builds it");
     }
+
+    #[gpui::test]
+    fn notice_urls_are_clickable_selectable_and_in_palette_references(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let msg = "Baseten API keys: create one at https://app.baseten.co/settings/api_keys";
+        view.update_in(vcx, |v, _, cx| {
+            v.notice(msg);
+            cx.notify();
+        });
+        draw(vcx);
+
+        assert!(vcx.debug_bounds("plain-link-text").is_some(), "notice URL renders as a clickable link");
+
+        let refs = view.read_with(vcx, |v, _| v.reference_actions());
+        assert!(
+            refs.iter().any(|it| matches!(
+                it,
+                crate::palette::Item::Reference { info, .. } if info.url == "https://app.baseten.co/settings/api_keys"
+            )),
+            "notice URL is exposed to the command palette for keyboard-first opening: {refs:?}"
+        );
+
+        let block_id = view.read_with(vcx, |v, _| v.agent.entries().last().expect("notice entry").id);
+        let url_start = msg.find("https://").unwrap();
+        let url_end = msg.len();
+        view.update_in(vcx, |v, window, cx| {
+            v.touch(
+                crate::views::transcript::Touch::Text(
+                    block_id,
+                    crate::views::markdown::TextTouch::Down {
+                        span: 1,
+                        offset: url_start,
+                        click_count: 1,
+                        word: url_start..url_end,
+                        len: msg.len(),
+                    },
+                ),
+                window,
+                cx,
+            );
+            v.touch(
+                crate::views::transcript::Touch::Text(
+                    block_id,
+                    crate::views::markdown::TextTouch::Over {
+                        span: 1,
+                        offset: url_end,
+                        word: url_start..url_end,
+                        len: msg.len(),
+                    },
+                ),
+                window,
+                cx,
+            );
+        });
+        let copied = view.update_in(vcx, |v, _, cx| v.copy_selection(cx));
+        assert!(copied, "text selection inside a notice can be copied");
+        let clip = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(clip.as_deref(), Some("https://app.baseten.co/settings/api_keys"));
+    }
 }

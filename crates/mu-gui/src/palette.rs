@@ -236,13 +236,24 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("pop_queue", "Session: edit queued message"),
     ("toggle_thinking", "Session: toggle thinking blocks"),
     ("toggle_expanded", "Session: toggle tool output"),
+    ("model_picker", "Session: choose model"),
+    ("mode_picker", "Session: choose permission mode"),
     ("folder_picker", "Session: choose folder"),
     ("host_picker", "Session: choose host"),
     ("toggle_todo", "Session: toggle todo list"),
     ("browse_transcript", "Session: browse transcript"),
     ("preview_attachment", "Session: preview attached image"),
+    ("toggle_grow", "Session: toggle tall composer"),
     ("reply", "Session: pick a reply to quote"),
     ("edit_external", "Session: edit prompt in external editor"),
+];
+
+/// App and window menu actions that are not keymap binds, kept in 1:1 parity with `menus::MENUS`.
+const MENU_ACTIONS: &[(&str, &str)] = &[
+    ("updates", "Software Updates…"),
+    ("usage", "Usage"),
+    ("minimize", "Window: minimize"),
+    ("full_screen", "Window: toggle full screen"),
 ];
 
 /// The full palette's sections, in the order they are drawn.
@@ -520,6 +531,7 @@ pub fn actions_for(km: &Keymap, mac: bool, pr_diff_focused: bool) -> Vec<Item> {
             label: action_label(b.ctx, b.name),
             keys: crate::keys::primary_label(km, b, mac),
         })
+        .chain(MENU_ACTIONS.iter().map(|&(name, label)| Item::Action { ctx: "menu", name, label, keys: String::new() }))
         .collect()
 }
 
@@ -771,7 +783,10 @@ mod tests {
             let Item::Action { name, label, .. } = it else { panic!("only actions") };
             assert!(!label.is_empty(), "window.{name} has no palette label");
         }
-        assert_eq!(items.len(), keymap::all().filter(|b| crate::keys::handled(b.ctx, b.name)).count());
+        assert_eq!(
+            items.len(),
+            keymap::all().filter(|b| crate::keys::handled(b.ctx, b.name)).count() + MENU_ACTIONS.len()
+        );
     }
 
     #[test]
