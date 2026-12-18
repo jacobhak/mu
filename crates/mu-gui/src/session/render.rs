@@ -92,23 +92,86 @@ impl SessionView {
         self.list.scroll_to_reveal_item(i);
     }
 
+    fn active_jobs(&self) -> usize {
+        self.agent.jobs.iter().filter(|j| j.state.is_active()).count()
+    }
+
     /// The transcript's region: the units are a virtual list, which builds those in view, anchored at the bottom, and
     /// keeps following the end until the reader scrolls. The padding is the column's; under the last unit it leaves
     /// room for the pill. Drawn by the transcript's pane, when this view notifies.
     pub(super) fn draw_transcript(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
-        let units =
-            list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_unit(ix, window, cx)))
-                .size_full()
-                .px(pt(metrics::PAD))
-                .pt(pt(metrics::PAD))
-                .pb(pt(below))
-                .into_any_element();
+        // A bottom-following ListState anchors past the last item, so bounds_for_item cannot measure this turn.
+        let jobs = self.active_jobs();
+        let turn = (jobs > 0)
+            .then(|| {
+                let start = self
+                    .unit_keys
+                    .iter()
+                    .rposition(|k| k.row().is_some_and(|r| r.kind == transcript::RowKind::Turn))?;
+                let end = self.unit_keys.iter().rposition(|k| !k.is_live_job())?;
+                Some((start, end))
+            })
+            .flatten();
+        let edges = Rc::new(std::cell::Cell::new((None, None)));
+        let measured = edges.clone();
+        let units = list(
+            self.list.clone(),
+            cx.processor(move |this, ix: usize, window, cx| {
+                let unit = this.render_unit(ix, window, cx);
+                let Some((start, end)) = turn.filter(|(start, end)| ix == *start || ix == *end) else { return unit };
+                let measured = measured.clone();
+                let probe = gpui::canvas(
+                    move |bounds, _, _| {
+                        let (mut top, mut bottom) = measured.get();
+                        if ix == start {
+                            top = Some(bounds.top());
+                        }
+                        if ix == end {
+                            bottom = Some(bounds.bottom());
+                        }
+                        measured.set((top, bottom));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0();
+                div().relative().w_full().child(unit).child(probe).into_any_element()
+            }),
+        )
+        .size_full()
+        .px(pt(metrics::PAD))
+        .pt(pt(metrics::PAD))
+        .pb(pt(below))
+        .into_any_element();
         // The list takes up the end again only in its layout, after the scroll that got there, and a scroll notifies
         // the pane, not this view: once laid out, a reader who left or reached the end changes what the window holds.
         let (state, browsing, weak) = (self.list.clone(), self.agent.browsing(), cx.weak_entity());
+        let current = self.transcript.job_layout;
         let settle = gpui::canvas(
             move |_, window, cx| {
+                let (top, bottom) = edges.take();
+                if jobs > 0 && state.is_following_tail() {
+                    let zoom = crate::zoom::factor(window);
+                    let size = state.viewport_bounds().size;
+                    let height = f32::from(size.height) / zoom;
+                    let used = match (turn, top, bottom) {
+                        (None, _, _) => 0.,
+                        (_, Some(a), Some(b)) => f32::from(b - a) / zoom,
+                        _ => height,
+                    };
+                    let layout = transcript::JobLayout::fit(f32::from(size.width) / zoom, height, used, jobs);
+                    if layout != current {
+                        let weak = weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            ux::gone::update(&weak, cx, |this, cx| {
+                                this.transcript.job_layout = layout;
+                                this.sync_units();
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
                 if state.is_following_tail() == browsing {
                     window.defer(cx, move |_, cx| {
                         ux::gone::update(&weak, cx, |this, cx| {
@@ -284,7 +347,24 @@ impl Render for SessionView {
             transcript_area =
                 transcript_area.child(div().absolute().inset_0().bg(backdrop.opacity(1.0 - crate::views::DIM_OPACITY)));
         }
-        let floating = dim(&c, div().child(render_composer(&c, self.composer.read(cx), &self.agent)));
+        let count = self.active_jobs();
+        let badge = (count > 0 && self.transcript.job_layout == transcript::JobLayout::Count).then(|| {
+            ux::press::pressable_fill(
+                "active-jobs",
+                transcript::job_count(c.t, count),
+                Some(c.t.fill),
+                ux::press::KeyRoute::Bind(&keymap::JOBS),
+                cx.listener(|_, _, _, cx| cx.emit(SessionEvent::OpenView("jobs"))),
+            )
+        });
+        let floating = dim(
+            &c,
+            div()
+                .flex()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(render_composer(&c, self.composer.read(cx), &self.agent)))
+                .children(badge),
+        );
         let body = div()
             .relative()
             .flex()

@@ -1,5 +1,7 @@
 //! The bottom-anchored transcript. Outline keys describe the virtual list; the visible rows draw their
 //! content from AgentView.
+mod density;
+pub use density::{JobLayout, job_count};
 mod outline;
 pub mod presentation;
 
@@ -105,6 +107,7 @@ pub struct TranscriptState {
     pub folds: HashMap<RowId, bool>,
     /// Explicit expand/collapse overrides for live background job cards by job name.
     pub job_folds: HashMap<String, bool>,
+    pub job_layout: JobLayout,
     /// The blocks the pointer selected, in the selected-text tint.
     pub selected: Rc<HashSet<RowId>>,
     /// Character/word selection inside one block (drawn inline instead of tinting the whole block).
@@ -235,12 +238,16 @@ enum What {
     Tool(BlockId, u64, Rc<Presentation>),
     Group(Rc<Heading>, u64),
     Job(LiveJob),
+    Chips(Vec<LiveJob>),
     Thoughts { rows: Vec<(BlockId, u64)>, shown: bool },
     Thinking(u64, bool),
     Prose(u64),
 }
 
 impl UnitKey {
+    pub fn is_live_job(&self) -> bool {
+        matches!(self.what, What::Job(_) | What::Chips(_))
+    }
     /// Source IDs for the legacy pointer API. Synthetic headings have no entry of their own.
     pub fn ids(&self) -> Vec<BlockId> {
         if self.own.is_empty() { self.sources.to_vec() } else { self.own.to_vec() }
@@ -342,6 +349,7 @@ pub fn render_unit(
             Block::Job(JobBlock::BashResult { .. }) => "block-bash",
             _ => "block",
         },
+        None if matches!(key.what, What::Prose(_)) => "block-reply",
         _ => "block",
     };
     el.debug_selector(move || name.to_string())
@@ -378,6 +386,14 @@ fn draw_unit(
         What::Tool(_, _, p) => e.map_or_else(|| div().into_any_element(), |e| tool_row(cx, here, key, e, p, cursor)),
         What::Group(h, _) => group_row(cx, here, key, e, h, cursor, hidden_marks),
         What::Job(job) => job_row(cx, here, job),
+        What::Chips(jobs) => div()
+            .flex()
+            .gap(pt(metrics::STACK))
+            .children(jobs.iter().map(|job| {
+                let here = Here { group: format!("job-{}", job.name), on: false };
+                div().flex_1().min_w_0().child(density::compact(cx, &here, job, JobLayout::Chips, None))
+            }))
+            .into_any_element(),
         What::Thoughts { rows, shown } => {
             let rows: Vec<_> = rows.iter().filter_map(|(id, _)| cx.v.entry(*id)).collect();
             thoughts(cx, &rows, *shown, here)
@@ -578,10 +594,23 @@ fn has_command_well(block: &Block) -> bool {
 fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
     let status = cx.v.jobs.iter().find(|j| j.name == job.name && j.state.is_active());
     let now = SystemTime::now();
+    let toggle: Option<JobToggle> = cx.st.pointer.clone().map(|p| {
+        let name: Rc<str> = Rc::from(job.name.as_str());
+        Rc::new(move |window: &mut Window, app: &mut App| p(Touch::ToggleJob(name.clone()), window, app)) as JobToggle
+    });
+    let max_height = match job.layout {
+        JobLayout::Card(height) | JobLayout::Preview(height) => Some(height),
+        _ => None,
+    };
+    if job.layout == JobLayout::Line
+        || (matches!(job.layout, JobLayout::Preview(_)) && !(job.expanded && job.kind == JobKind::Bash))
+    {
+        return density::compact(cx, here, job, job.layout, toggle);
+    }
     if job.kind == JobKind::Subagent {
         let row = status.map(|j| cx.v.job_row(j, now));
         if let Some(card) = sub_card(cx.t, row.as_ref().unwrap_or(job.snapshot.as_ref())) {
-            return card.into_any_element();
+            return card.when_some(max_height, |d, h| d.max_h(pt(h)).overflow_hidden()).into_any_element();
         }
     }
     let command = status.map(|j| j.task.as_str()).unwrap_or("");
@@ -590,10 +619,6 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
     let tail = job_visible_tail(cx.v, cx.st, &job.name);
     let total_lines = cx.v.job_out.get(&job.name).map_or(0, |out| out.lines().count());
     let select = job_text_select(cx, &job.name);
-    let toggle: Option<JobToggle> = cx.st.pointer.clone().map(|p| {
-        let name: Rc<str> = Rc::from(job.name.as_str());
-        Rc::new(move |window: &mut Window, app: &mut App| p(Touch::ToggleJob(name.clone()), window, app)) as JobToggle
-    });
     bash_card(
         cx.t,
         here,
@@ -607,6 +632,7 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
         cwd.as_deref().unwrap_or(""),
         select.as_ref(),
         toggle.as_ref(),
+        max_height,
     )
     .into_any_element()
 }
@@ -1533,6 +1559,7 @@ fn bash_card(
     cwd: &str,
     select: Option<&markdown::TextSelect>,
     toggle: Option<&JobToggle>,
+    max_height: Option<f32>,
 ) -> Div {
     let (mark, color, label) = match state {
         SubagentState::Queued => (Icon::Loader, t.secondary, "Queued"),
@@ -1606,12 +1633,16 @@ fn bash_card(
                 span += 1;
             }
             if expanded {
-                box_ = box_.child(out_col.id(here.id("well")).max_h(pt(ty::CODE.line * 14.0)).overflow_y_scroll());
+                box_ = box_.child(out_col.flex_none());
             } else {
                 box_ = box_.child(out_col.max_h(pt(ty::CODE.line * 3.0 + metrics::GRID)).overflow_hidden());
             }
         }
-        box_
+        if expanded {
+            box_.id(here.id("well")).max_h(pt(ty::CODE.line * 16.0)).min_h_0().overflow_y_scroll().into_any_element()
+        } else {
+            box_.into_any_element()
+        }
     });
     let mut footer = div()
         .flex()
@@ -1639,9 +1670,10 @@ fn bash_card(
         .bg(t.fill_faint)
         .rounded(pt(metrics::CARD_RADIUS))
         .p(pt(metrics::INDENT))
-        .child(head)
+        .when_some(max_height, |d, h| d.max_h(pt(h)).overflow_hidden())
+        .child(div().flex_none().child(head))
         .children(well)
-        .child(footer)
+        .when(max_height.is_none_or(|h| h > ty::CODE.line * 6.0), |d| d.child(footer.flex_none()))
 }
 
 /// A job's detail rows under it: its task, agent, run time and directory, the last activity and the output's tail.

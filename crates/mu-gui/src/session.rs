@@ -527,7 +527,7 @@ impl SessionView {
             reply: None,
             pointer: pointer::Pointer::default(),
             opened: Vec::new(),
-            transcript: TranscriptState::default(),
+            transcript: TranscriptState { job_layout: transcript::JobLayout::Count, ..Default::default() },
             list: {
                 // Anchored at the bottom, and following the end until the reader scrolls up.
                 let list = ListState::new(0, ListAlignment::Bottom, px(OVERDRAW));
@@ -2426,7 +2426,11 @@ impl SessionView {
         if self.draft.is_some() {
             return Err(Refusal::new("This tile has no agent yet: send a message to start one"));
         }
+        let message = matches!(c, Command::Prompt(_) | Command::Steer(_) | Command::FollowUp(_));
         if !self.ended && self.session.as_ref().is_some_and(|s| s.send(c)) {
+            if message {
+                self.jump_to_end();
+            }
             Ok(())
         } else {
             Err(Refusal::failed("Not connected: the message was not sent"))
