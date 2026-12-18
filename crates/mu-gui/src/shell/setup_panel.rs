@@ -46,7 +46,7 @@ impl Shell {
     ) {
         let Some((host, cwd, mode)) = self.sessions.get(&key).map(|v| {
             let v = v.read(cx);
-            (v.host_name().to_string(), v.cwd().to_path_buf(), v.agent().status.mode.clone())
+            (v.effective_host_name().to_string(), v.cwd().to_path_buf(), v.agent().status.mode.clone())
         }) else {
             self.note = Some("the session this was asked in is closed, so nothing was started".into());
             cx.notify();
@@ -249,10 +249,13 @@ impl Shell {
                     }
                 }
                 Act::RefreshModel => {
-                    // A draft has no agent whose model could change.
-                    if let Some(v) = view.filter(|v| !v.read(cx).is_draft()) {
-                        v.update(cx, |s, _| {
-                            s.command(Command::RefreshModel);
+                    if let Some(v) = view {
+                        v.update(cx, |s, cx| {
+                            if !s.is_draft() {
+                                s.command(Command::RefreshModel);
+                            }
+                            s.load_models(false, window, cx);
+                            s.refresh_model_sources(window, cx);
                         });
                     }
                 }
@@ -272,7 +275,10 @@ impl Shell {
                 }
                 Act::RefreshCommands => {
                     if let Some(v) = view {
-                        v.update(cx, |s, cx| s.refresh_commands(window, cx));
+                        v.update(cx, |s, cx| {
+                            s.refresh_commands(window, cx);
+                            s.refresh_model_sources(window, cx);
+                        });
                     }
                 }
                 Act::OpenMemory(path) => {

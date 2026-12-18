@@ -111,6 +111,8 @@ pub enum ComposerEvent {
     Chose(Chip, String),
     /// The model chip was opened with no list: the session reads it again and opens the picker.
     ModelsWanted,
+    /// The model chip was opened with a cached list: the session refreshes sources in the background.
+    ModelsOpened,
     /// The session bar's PR badge was pressed: the window opens or closes the PR panel.
     PrBadge,
 }
@@ -296,6 +298,17 @@ impl ComposerView {
         self.choices.roles = roles;
         self.role_values =
             rows.roles.iter().filter_map(|r| r.value.as_ref().map(|v| (format!("@{}", r.name), v.clone()))).collect();
+    }
+
+    /// Drops the model chip's rows when the tile switches to another host.
+    pub fn clear_models(&mut self) {
+        self.choices.models.clear();
+        self.choices.roles = 0;
+        self.role_values.clear();
+        if self.chip == Some(Chip::Model) {
+            self.chip = None;
+            self.chip_query.clear();
+        }
     }
 
     /// The configured `provider/model[:level]` for a `@role`, if the host's model list had one.
@@ -497,6 +510,9 @@ impl ComposerView {
         self.open_chip(open.then_some(which), cx);
         if open {
             window.focus(&self.chip_focus, cx);
+            if which == Chip::Model {
+                cx.emit(ComposerEvent::ModelsOpened);
+            }
         } else {
             self.input.focus(window, cx);
         }

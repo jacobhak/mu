@@ -1123,11 +1123,10 @@ impl Shell {
             let known = if known.is_empty() { "none can start agents".to_string() } else { known.join(", ") };
             return self.tell(key, &format!("No remote named {name} can start an agent here ({known})."), cx);
         }
-        let draft = self.new_draft_tab(window, cx);
-        if let Some(view) = self.sessions.get(&draft) {
-            let host = DraftHost::Remote(name.to_string());
-            view.update(cx, |v, cx| v.set_draft_host(host, folder.map(PathBuf::from), cx));
-        }
+        let host = DraftHost::Remote(name.to_string());
+        let draft = self.new_draft_on(host, folder.map(PathBuf::from), window, cx);
+        self.push_tab(ViewKind::Session(draft));
+        self.after_change(window, cx);
     }
 
     /// `/remote notify`: the source's `notify` command, with the text on its stdin. What it prints is the answer.

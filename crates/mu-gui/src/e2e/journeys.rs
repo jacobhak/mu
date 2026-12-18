@@ -1522,6 +1522,63 @@ fn the_remote_command_starts_notifies_and_stops_an_agent_on_a_remote(cx: &mut Te
     app.wait_for("the agent to stop", |_| env.agents().is_empty());
 }
 
+/// `/remote new` and switching a draft's host refresh the model picker from that host's `mu host --stdio`.
+#[gpui::test]
+fn remote_new_refreshes_the_model_picker(cx: &mut TestAppContext) {
+    use crate::views::session::row_id;
+
+    let far_home = mu_testutil::tmp();
+    std::fs::write(far_home.path().join("models.toml"), "[models.\"remote/remote-only\"]\ncontext_window = 100000\n")
+        .expect("remote models.toml");
+    let mu_bin = mu_bin().display().to_string();
+    let far_row = json!({
+        "remote": "far",
+        "new": ["true"],
+        "host": [
+            "env",
+            format!("MU_TEST_HOME={}", far_home.path().display()),
+            format!("MU_HOME={}", far_home.path().display()),
+            format!("HOME={}", far_home.path().display()),
+            mu_bin,
+            "host",
+            "--stdio",
+        ],
+    });
+    let sources = json!([["/usr/bin/printf", "%s\\n", far_row.to_string()]]);
+    let env = Env::new(&format!("[sessions]\nsources = {sources}\n"), model());
+    std::fs::write(env.home.join("models.toml"), "[models.\"local/local-only\"]\ncontext_window = 100000\n")
+        .expect("local models.toml");
+
+    let mut app = App::launch(cx);
+    let local_view = app.session();
+    app.wait_for("the local draft's model picker", |app| {
+        app.vcx.read_entity(&local_view, |v, cx| v.model_choices(cx).iter().any(|m| m == "local/local-only"))
+    });
+    app.wait_for("the remote to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "far"))
+    });
+
+    send(&mut app, "/remote new far");
+    let remote_view = app.newest_session();
+    app.wait_for("the remote draft's model picker to refresh from far", |app| {
+        app.vcx.read_entity(&remote_view, |v, cx| {
+            let models = v.model_choices(cx);
+            models.iter().any(|m| m == "remote/remote-only") && !models.iter().any(|m| m == "local/local-only")
+        })
+    });
+
+    // Switching the draft back to this machine refreshes the picker back to local models.
+    app.click("place-host");
+    app.wait_for("the host pop-up", |app| app.bounds(row_id(0)).is_some());
+    app.click(row_id(0));
+    app.wait_for("the model picker to refresh back to local", |app| {
+        app.vcx.read_entity(&remote_view, |v, cx| {
+            let models = v.model_choices(cx);
+            models.iter().any(|m| m == "local/local-only") && !models.iter().any(|m| m == "remote/remote-only")
+        })
+    });
+}
+
 /// A tile on a remote's agent comes back after a restart, attached, with its conversation.
 #[gpui::test]
 fn a_remote_tile_is_restored_after_a_restart(cx: &mut TestAppContext) {

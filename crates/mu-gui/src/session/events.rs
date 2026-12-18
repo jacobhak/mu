@@ -139,10 +139,14 @@ impl SessionView {
     /// The `/` menu's entries, from the host: again when the directory changes (its paths complete from it).
     pub fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host.clone() else { return };
+        let host_gen = self.host_gen;
         self.load_models(false, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(COMPLETIONS, serde_json::Value::Null).await;
             ux::gone::update_in(&this, cx, |this, window, cx| {
+                if this.host_gen != host_gen {
+                    return;
+                }
                 match reply.and_then(|v| serde_json::from_value::<Completions>(v).map_err(|e| e.to_string())) {
                     Ok(c) => {
                         if let Some(e) = c.error {
@@ -167,30 +171,92 @@ impl SessionView {
     /// Reads the model chip's list from the host. A read that fails leaves the chip with nothing to open, so
     /// `open` (the chip was asked for) says why, and opens the picker once the list is there.
     pub fn load_models(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else { return };
+        let Some(host) = self.host.clone() else {
+            if open {
+                self.notice("Cannot list models for this host");
+            }
+            return;
+        };
+        let host_gen = self.host_gen;
         cx.spawn_in(window, async move |this, cx| {
-            let rows = host
+            let mut rows = host
                 .call(MODEL_ROWS, serde_json::Value::Null)
                 .await
                 .and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string()));
-            ux::gone::update_in(&this, cx, |this, window, cx| match rows {
-                Ok(rows) => {
-                    let listed = this.composer.update(cx, |c, cx| {
-                        c.set_models(&rows);
-                        let listed = !c.choices.models.is_empty();
-                        if open && listed {
-                            c.toggle_chip(Chip::Model, window, cx);
+            // When opening an empty picker, refresh model sources before giving up so newly logged-in providers appear.
+            if open && rows.as_ref().is_ok_and(|r| Choices::models_of(r).0.is_empty()) {
+                let sources = host
+                    .call(REFRESH_SOURCES, serde_json::Value::Null)
+                    .await
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).map_err(|e| e.to_string()));
+                match sources {
+                    Ok(sources) if !sources.is_empty() => {
+                        let mut tasks = Vec::with_capacity(sources.len());
+                        for source in sources {
+                            let host = host.clone();
+                            tasks.push(cx.spawn(async move |_| {
+                                let res = host.call(REFRESH_SOURCE, serde_json::json!(source)).await;
+                                (source, res)
+                            }));
                         }
-                        cx.notify();
-                        listed
-                    });
-                    if open && !listed {
-                        this.notice("No models available; use /login to configure a provider");
+                        let mut refresh_errors = Vec::new();
+                        for task in tasks {
+                            let (source, res) = task.await;
+                            if let Err(e) = res {
+                                refresh_errors.push(format!("Cannot refresh the model source {source}: {e}"));
+                            }
+                        }
+                        if !refresh_errors.is_empty() {
+                            ux::gone::update(&this, cx, |this, cx| {
+                                if this.host_gen != host_gen {
+                                    return;
+                                }
+                                for err in refresh_errors {
+                                    this.error(&err);
+                                }
+                                cx.notify();
+                            });
+                        }
+                        rows = host
+                            .call(MODEL_ROWS, serde_json::Value::Null)
+                            .await
+                            .and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string()));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        ux::gone::update(&this, cx, |this, cx| {
+                            if this.host_gen != host_gen {
+                                return;
+                            }
+                            this.error(&format!("Cannot refresh the model sources: {e}"));
+                            cx.notify();
+                        });
                     }
                 }
-                Err(e) if open => this.error(&format!("Cannot list models: {e}")),
-                // gate: allow(swallowed-error) the list is read in the background: only a user's open of the chip reports it
-                Err(_) => {}
+            }
+            ux::gone::update_in(&this, cx, |this, window, cx| {
+                if this.host_gen != host_gen {
+                    return;
+                }
+                match rows {
+                    Ok(rows) => {
+                        let listed = this.composer.update(cx, |c, cx| {
+                            c.set_models(&rows);
+                            let listed = !c.choices.models.is_empty();
+                            if open && listed {
+                                c.toggle_chip(Chip::Model, window, cx);
+                            }
+                            cx.notify();
+                            listed
+                        });
+                        if open && !listed {
+                            this.notice("No models available; use /login to configure a provider");
+                        }
+                    }
+                    Err(e) if open => this.error(&format!("Cannot list models: {e}")),
+                    // gate: allow(swallowed-error) the list is read in the background: only a user's open of the chip reports it
+                    Err(_) => {}
+                }
             });
         })
         .detach();
@@ -200,6 +266,7 @@ impl SessionView {
     /// host, rebuilding the model chip's list as each source finishes.
     pub fn refresh_model_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host.clone() else { return };
+        let host_gen = self.host_gen;
         cx.spawn_in(window, async move |this, cx| {
             let sources = host.call(REFRESH_SOURCES, serde_json::Value::Null).await;
             let sources = sources.and_then(|v| serde_json::from_value::<Vec<String>>(v).map_err(|e| e.to_string()));
@@ -207,6 +274,9 @@ impl SessionView {
                 Ok(sources) => sources,
                 Err(e) => {
                     ux::gone::update(&this, cx, |this, cx| {
+                        if this.host_gen != host_gen {
+                            return;
+                        }
                         this.error(&format!("Cannot refresh the model sources: {e}"));
                         cx.notify();
                     });
@@ -220,6 +290,9 @@ impl SessionView {
                     let refreshed = host.call(REFRESH_SOURCE, serde_json::json!(source)).await;
                     let rows = host.call(MODEL_ROWS, serde_json::Value::Null).await;
                     ux::gone::update(&this, cx, |this, cx| {
+                        if this.host_gen != host_gen {
+                            return;
+                        }
                         if let Err(e) = refreshed {
                             this.error(&format!("Cannot refresh the model source {source}: {e}"));
                         }

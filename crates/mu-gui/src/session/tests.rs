@@ -2410,6 +2410,71 @@ fn bare_model_command_retries_the_model_list_and_opens_the_picker(cx: &mut TestA
     });
 }
 
+/// Opening the model picker when `model_rows` is empty refreshes model sources before reporting no models.
+#[gpui::test]
+fn opening_empty_model_picker_refreshes_model_sources_before_giving_up(cx: &mut TestAppContext) {
+    use crate::bridge::{HostProxy, SessionIn};
+    use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRow, ModelRows, REFRESH_SOURCE, REFRESH_SOURCES};
+    let (view, vcx) = setup(cx);
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), Some(HostProxy::new(tx)), window, cx);
+    });
+    let empty = serde_json::to_value(ModelRows::default()).unwrap();
+    let populated = serde_json::to_value(ModelRows {
+        roles: Vec::new(),
+        rows: vec![ModelRow { id: "claude-code/sonnet".into(), kind: ModelKind::Listed }],
+        error: None,
+    })
+    .unwrap();
+
+    // Initial load at draft creation: no providers logged in yet.
+    vcx.run_until_parked();
+    while let Ok(SessionIn::HostCall { name, reply, .. }) = calls.try_recv() {
+        let answer = match name.as_str() {
+            MODEL_ROWS => Ok(empty.clone()),
+            REFRESH_SOURCES => Ok(serde_json::json!([])),
+            _ => Ok(serde_json::Value::Null),
+        };
+        let _ = reply.send(answer);
+    }
+    vcx.run_until_parked();
+
+    // Now the user logs in a provider on the host and opens `/model`: cached rows are empty until REFRESH_SOURCE runs.
+    let mut refreshed = false;
+    view.update_in(vcx, |v, window, cx| v.slash("model", window, cx));
+    for _ in 0..8 {
+        vcx.run_until_parked();
+        let mut any = false;
+        while let Ok(SessionIn::HostCall { name, reply, .. }) = calls.try_recv() {
+            any = true;
+            let answer = match name.as_str() {
+                MODEL_ROWS => Ok(if refreshed { populated.clone() } else { empty.clone() }),
+                REFRESH_SOURCES => Ok(serde_json::json!(["claude-code"])),
+                REFRESH_SOURCE => {
+                    refreshed = true;
+                    Ok(serde_json::Value::Null)
+                }
+                _ => Ok(serde_json::Value::Null),
+            };
+            let _ = reply.send(answer);
+        }
+        if !any {
+            break;
+        }
+    }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(refreshed, "opening an empty model picker must refresh model sources");
+    assert!(vcx.debug_bounds("chip-choice-0").is_some(), "the picker opens once sources find models");
+    view.read_with(vcx, |v, _| {
+        assert!(
+            !notices(v).iter().any(|n| n.contains("No models available")),
+            "should not report no models when refresh found them: {:?}",
+            notices(v)
+        );
+    });
+}
+
 /// The agent's todo list is drawn over the tile, not in the transcript, and its header folds it.
 #[gpui::test]
 fn the_todo_list_is_an_overlay_that_folds(cx: &mut TestAppContext) {
