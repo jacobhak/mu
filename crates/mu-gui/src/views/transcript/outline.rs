@@ -63,6 +63,7 @@ pub(super) struct LiveJob {
     pub snapshot: Rc<JobBlock>,
     pub expanded: bool,
     output_rows: usize,
+    pub layout: super::JobLayout,
 }
 
 impl LiveJob {
@@ -329,6 +330,7 @@ fn jobs(
             // Usage and activity affect the card's height, independently of its running clock.
             snapshot: Rc::new(v.job_row(j, j.started)),
             expanded: super::job_expanded(st, &j.name),
+            layout: super::JobLayout::Natural,
             output_rows: v.job_out.get(&j.name).map_or(0, |text| text.lines().count()),
         };
         let anchor = tool_rows.get(&j.name).or_else(|| j.call.as_deref().and_then(|id| by_call.get(id)));
@@ -432,7 +434,11 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
         section.push(node);
     }
     finish_turn(&mut roots, prompt, section, &active);
-    roots.extend(cards.into_iter().map(|job| Node::new(What::Job(job))));
+    match st.job_layout {
+        super::JobLayout::Count => {}
+        super::JobLayout::Chips if !cards.is_empty() => roots.push(Node::new(What::Chips(cards))),
+        layout => roots.extend(cards.into_iter().map(|job| Node::new(What::Job(LiveJob { layout, ..job })))),
+    }
     roots
 }
 
@@ -655,6 +661,15 @@ fn flatten(
     let top = match *prev {
         None => 0.0,
         Some(_) if turn => metrics::TURN_GAP,
+        Some(_)
+            if matches!(
+                node.what,
+                What::Chips(_)
+                    | What::Job(LiveJob { layout: super::JobLayout::Preview(_) | super::JobLayout::Line, .. })
+            ) =>
+        {
+            metrics::STACK
+        }
         Some(true) if node.compact => metrics::GRID,
         Some(_) => metrics::PARA_GAP,
     };

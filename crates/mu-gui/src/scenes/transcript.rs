@@ -82,6 +82,14 @@ pub fn scenes() -> Vec<Scene> {
     vec![
         Scene {
             area: "Transcript",
+            name: "Vertical compression",
+            width: 1600.,
+            height: 920.,
+            light: false,
+            build: responsive,
+        },
+        Scene {
+            area: "Transcript",
             name: "Background commands",
             width: 560.,
             height: 460.,
@@ -737,6 +745,70 @@ fn every_kind(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     draw(t, &v, &TranscriptState::default(), false)
 }
 
+fn responsive(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    use crate::views::text_field;
+    let data = [
+        ("bg_151", "cargo build --release -p mu", "Compiling mu-common v0.1.0", 534),
+        ("bg_189", "cargo test -p mu-gui", "test session::tests::ctrl_o ... ok", 68),
+        ("ReviewDiff", "Reading session.rs", "Checking the session tests", 42),
+    ];
+    let tile = |height| {
+        let mut events = vec![
+            AgentEvent::UserPrompt { text: "Which tests are left?".into(), images: vec![], command: None },
+            AgentEvent::Text("The session tests passed. I’m still waiting for the GUI tests on macOS.".into()),
+        ];
+        {
+            let mut jobs = Vec::new();
+            for (i, (name, task, out, seconds)) in data.iter().copied().enumerate() {
+                let mut j = if i == 2 { sub(name, SubagentState::Running, None, None) } else { bash_job(name) };
+                j.task = task.into();
+                j.state = SubagentState::Running;
+                j.started = SystemTime::now() - Duration::from_secs(seconds);
+                j.ended = None;
+                j.last = task.into();
+                j.note = None;
+                jobs.push(j);
+                events.push(AgentEvent::JobOutput {
+                    id: name.into(),
+                    tail: format!("Building workspace\nRunning checks\n{out}"),
+                });
+            }
+            events.push(AgentEvent::Jobs(jobs));
+        }
+        let v = build(false, events);
+        let job_layout =
+            transcript::JobLayout::fit(510., height - metrics::PAD * 2. - metrics::CONTROL_H, 0., data.len());
+        let st = TranscriptState { job_layout, ..Default::default() };
+        let composer = div()
+            .flex()
+            .items_center()
+            .p(pt(metrics::PAD))
+            .gap(pt(metrics::STACK))
+            .child(div().flex_1().child(text_field(t, "", "Message mu…", true)))
+            .when(job_layout == transcript::JobLayout::Count, |d| d.child(transcript::job_count(t, data.len())));
+        div()
+            .flex()
+            .flex_col()
+            .w(pt(510.))
+            .h(pt(height))
+            .flex_none()
+            .bg(t.window)
+            .border_1()
+            .border_color(t.border)
+            .child(div().flex_1().min_h_0().child(draw(t, &v, &st, true)))
+            .child(composer)
+    };
+    let col = || div().flex().flex_col().gap(pt(metrics::PAD));
+    div()
+        .size_full()
+        .flex()
+        .gap(pt(metrics::PAD))
+        .p(pt(metrics::PAD))
+        .child(tile(880.))
+        .child(col().child(tile(510.)).child(tile(356.)))
+        .child(col().child(tile(286.)).child(tile(240.)))
+        .into_any_element()
+}
 fn background_commands(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let long = SubagentStatus {
         name: "bg-1".into(),

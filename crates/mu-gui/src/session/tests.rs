@@ -2916,6 +2916,169 @@ fn live_background_bash_job_starts_compact_and_toggles_expanded(cx: &mut TestApp
     });
 }
 
+/// `count` running jobs, alternately background commands and subagents, each named `job-N`.
+fn many_running_jobs(count: usize) -> Vec<mu_base::events::SubagentStatus> {
+    use mu_base::events::JobKind;
+    (0..count)
+        .map(|i| {
+            let mut s = subagent_on_host();
+            s.name = format!("job-{i}");
+            s.session = None;
+            s.cwd = PathBuf::from("/repo");
+            s.task = format!("task number {i}");
+            if i % 2 == 0 {
+                s.kind = JobKind::Bash;
+                s.agent = "bash".into();
+            }
+            s
+        })
+        .collect()
+}
+
+fn draw(vcx: &mut VisualTestContext) {
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn assert_prompt_and_reply_in_view(view: &Entity<SessionView>, vcx: &mut VisualTestContext) {
+    let (viewport, layout) = view.read_with(vcx, |v, _| (v.list.viewport_bounds(), v.transcript.job_layout));
+    for name in ["block-prompt", "block-reply"] {
+        let b = vcx.debug_bounds(name).unwrap_or_else(|| panic!("{name} missing in {layout:?}"));
+        assert!(
+            b.size.height > px(0.) && b.top() >= viewport.top() && b.bottom() <= viewport.bottom(),
+            "{name} {b:?} outside {viewport:?} in {layout:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn a_prompt_and_its_streaming_reply_stay_in_view_while_many_jobs_run(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let jobs = many_running_jobs(60);
+    event(vcx, &view, AgentEvent::Jobs(jobs.clone()));
+    for job in jobs.iter().filter(|j| j.kind == mu_base::events::JobKind::Bash) {
+        let tail = (0..8).map(|n| format!("{} line {n}", job.name)).collect::<Vec<_>>().join("\n");
+        event(vcx, &view, AgentEvent::JobOutput { id: job.name.clone(), tail });
+    }
+    draw(vcx);
+    event(vcx, &view, AgentEvent::user_prompt("please check everything"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    draw(vcx);
+    view.read_with(vcx, |v, _| assert!(v.agent.running));
+    for text in ["Checking", " the session tests."] {
+        event(vcx, &view, AgentEvent::Text(text.into()));
+        draw(vcx);
+        assert_prompt_and_reply_in_view(&view, vcx);
+        event(vcx, &view, AgentEvent::JobOutput { id: "job-0".into(), tail: "more output".into() });
+    }
+}
+
+#[gpui::test]
+fn live_jobs_compress_and_recover_as_the_tile_resizes(cx: &mut TestAppContext) {
+    use transcript::JobLayout;
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(gpui::size(px(660.), px(1100.)));
+    event(vcx, &view, AgentEvent::user_prompt("Which tests are left?"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Text("Only the session tests.".into()));
+    event(vcx, &view, AgentEvent::Jobs(many_running_jobs(3)));
+    event(
+        vcx,
+        &view,
+        AgentEvent::JobOutput { id: "job-0".into(), tail: "a line\na second line\nthe last line".into() },
+    );
+    draw(vcx);
+    let chrome = view.read_with(vcx, |v, _| px(1100.) - v.list.viewport_bounds().size.height);
+    for (height, expected) in [(950., 3), (490., 3), (320., 3), (235., 1), (185., 0), (950., 3)] {
+        vcx.simulate_resize(gpui::size(px(660.), chrome + px(height)));
+        // The list measures the turn, then redraws at the density it can fit.
+        for _ in 0..3 {
+            draw(vcx);
+        }
+        for _ in 0..2 {
+            draw(vcx);
+            assert_prompt_and_reply_in_view(&view, vcx);
+            assert_eq!(vcx.debug_bounds("active-job-count").is_some(), expected == 0);
+            view.read_with(vcx, |v, _| {
+                assert_eq!(v.unit_keys.iter().filter(|k| k.is_live_job()).count(), expected, "height {height}");
+                let layout = v.transcript.job_layout;
+                assert!(
+                    matches!(
+                        (height as usize, layout),
+                        (950, JobLayout::Card(_))
+                            | (490, JobLayout::Preview(_))
+                            | (320, JobLayout::Line)
+                            | (235, JobLayout::Chips)
+                            | (185, JobLayout::Count)
+                    ),
+                    "height {height}: {layout:?}"
+                );
+            });
+        }
+    }
+}
+
+#[gpui::test]
+fn live_jobs_yield_to_a_growing_reply(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(gpui::size(px(660.), px(650.)));
+    event(vcx, &view, AgentEvent::user_prompt("Which tests are left?"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Jobs(many_running_jobs(3)));
+    event(vcx, &view, AgentEvent::Text("The tests are running.".into()));
+    for _ in 0..3 {
+        draw(vcx);
+    }
+    let initial = view.read_with(vcx, |v, _| v.transcript.job_layout);
+    assert!(matches!(initial, transcript::JobLayout::Preview(_)));
+    event(vcx, &view, AgentEvent::Text(" The session tests are still waiting for the build to finish.".repeat(10)));
+    for _ in 0..3 {
+        draw(vcx);
+    }
+    assert_prompt_and_reply_in_view(&view, vcx);
+    view.read_with(vcx, |v, _| {
+        assert!(matches!(
+            v.transcript.job_layout,
+            transcript::JobLayout::Line | transcript::JobLayout::Chips | transcript::JobLayout::Count
+        ))
+    });
+}
+
+#[gpui::test]
+fn sending_while_browsing_with_many_running_jobs_shows_the_prompt_and_reply(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (session, _rx) = Session::channel();
+    view.update(vcx, |v, _| v.session = Some(session));
+    event(vcx, &view, AgentEvent::Replay(true));
+    for i in 0..200 {
+        event(vcx, &view, AgentEvent::Notice(format!("earlier note {i}")));
+    }
+    event(vcx, &view, AgentEvent::Replay(false));
+    let status = mu_base::events::StatusSnapshot { model_id: "anthropic/haiku-5.5".into(), ..Default::default() };
+    event(vcx, &view, AgentEvent::Status(status));
+    event(vcx, &view, AgentEvent::Jobs(many_running_jobs(60)));
+    draw(vcx);
+    view.update(vcx, |v, _| {
+        v.list.pause_following_tail();
+        v.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: gpui::px(0.) });
+    });
+    draw(vcx);
+    view.read_with(vcx, |v, _| assert!(!v.list.is_following_tail(), "the reader is browsing"));
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.composer.update(cx, |c, cx| c.set_text("while browsing", window, cx)));
+    });
+    vcx.simulate_keystrokes("enter");
+    view.read_with(vcx, |v, _| assert!(v.agent.running, "the enter submitted: {:?}", notices(v).last()));
+    event(vcx, &view, AgentEvent::user_prompt("while browsing"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Text("reply streaming".into()));
+    draw(vcx);
+    view.read_with(vcx, |v, _| {
+        assert!(v.list.is_following_tail(), "sending brings the reader back to the end");
+    });
+    assert_prompt_and_reply_in_view(&view, vcx);
+}
+
 #[gpui::test]
 fn read_tool_result_image_renders_thumbnail_and_requests_quicklook(cx: &mut TestAppContext) {
     use crate::views::transcript::Touch;
