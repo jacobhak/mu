@@ -1742,6 +1742,42 @@ fn a_wire_mismatch_banner_retries_and_updates_the_remote(cx: &mut TestAppContext
     app.wait_for("the banner to go", |app| app.vcx.read_entity(&view, |v, _| !v.dock_line().contains("is behind")));
 }
 
+#[gpui::test]
+fn ask_footer_keeps_other_and_skip_beside_submit(cx: &mut TestAppContext) {
+    let _env = Env::new(
+        "",
+        Arc::new(|body| {
+            if is_title_request(body) {
+                text_reply("A title")
+            } else if body.contains("history: (skipped)") {
+                text_reply("History decision skipped")
+            } else {
+                tool_reply(
+                    "history",
+                    "ask",
+                    &json!({"questions": [{
+                        "id": "history", "question": "When should older messages load?",
+                        "context": "The full history is available on the host.",
+                        "options": [{"label": "On demand"}, {"label": "On open"}]
+                    }]}),
+                )
+            }
+        }),
+    );
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "configure history");
+    app.wait_for("the ask footer", |app| app.bounds("dock-row-3").is_some());
+    let submit = app.bounds("dock-primary").unwrap();
+    for id in ["dock-row-2", "dock-row-3"] {
+        assert_eq!(app.bounds(id).unwrap().center().y, submit.center().y);
+    }
+    app.click("dock-row-3");
+    app.wait_for("Skip to reach the model", |app| {
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("History decision skipped"))
+    });
+}
+
 /// The fake model for the artifact journeys: `show images` asks about three pictures, `show page` asks about a
 /// document, a page and a file; the user's answer is repeated back.
 fn artifact_model() -> Say {
