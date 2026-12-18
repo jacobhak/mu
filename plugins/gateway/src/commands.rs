@@ -258,7 +258,15 @@ pub fn login_spec(provider: Option<&str>) -> Result<LoginSpec, String> {
     let argv = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| a.to_string_lossy().into_owned());
     let env: Vec<(String, String)> = match state::backend() {
         Backend::Omp => {
-            sealed_state::envs().into_iter().map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned())).collect()
+            let mut env: Vec<(String, String)> = sealed_state::envs()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned()))
+                .collect();
+            // `mu host` spawns the login command directly and may only have MU_PROFILE set, while omp reads OMP_PROFILE.
+            if let Some(p) = mu_common::paths::profile() {
+                env.push(("OMP_PROFILE".into(), p));
+            }
+            env
         }
         Backend::Pi => Vec::new(),
     };

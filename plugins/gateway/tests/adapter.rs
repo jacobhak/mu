@@ -21,11 +21,15 @@ struct Mu {
 
 impl Mu {
     fn start(tag: &str, sealed: bool) -> Self {
+        Self::start_with_profile(tag, sealed, None)
+    }
+
+    fn start_with_profile(tag: &str, sealed: bool, profile: Option<&str>) -> Self {
         let dir = std::env::temp_dir().join(format!("apg-adapter-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mu-gateway"))
-            .arg("mu-plugin")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mu-gateway"));
+        cmd.arg("mu-plugin")
             .env("HOME", &dir)
             .env("MU_GATEWAY_HOME", dir.join("gw"))
             .env("XDG_RUNTIME_DIR", &dir)
@@ -35,9 +39,11 @@ impl Mu {
             .env_remove("PI_CODING_AGENT_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::inherit());
+        if let Some(profile) = profile {
+            cmd.env("MU_PROFILE", profile);
+        }
+        let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
         let (tx, lines) = mpsc::channel::<Value>();
         let stdout = child.stdout.take().unwrap();
@@ -172,4 +178,25 @@ fn a_sealed_mu_gets_omps_plaintext_credentials_through_core_secrets() {
     assert!(!token.exists(), "the plaintext token is gone from the volume");
     assert!(mu.secrets_calls.iter().any(|c| c["op"] == "get" && c["name"] == "agent.db"));
     mu.shutdown();
+}
+
+#[test]
+fn login_under_mu_profile_passes_omp_profile_in_env() {
+    let mut mu = Mu::start_with_profile("login-profile", false, Some("work"));
+    assert_eq!(mu.call(1, "initialize", json!({}))["result"], json!({}));
+
+    let r = mu.call(2, "provider/login", json!({"provider": "anthropic"}));
+    assert_eq!(r["result"]["env"]["OMP_PROFILE"], "work", "omp login must target the active MU_PROFILE: {r}");
+    mu.shutdown();
+
+    let mut sealed = Mu::start_with_profile("login-profile-sealed", true, Some("work"));
+    assert_eq!(sealed.call(1, "initialize", json!({}))["result"], json!({}));
+
+    let r = sealed.call(2, "provider/login", json!({"provider": "anthropic"}));
+    assert_eq!(
+        r["result"]["env"]["OMP_PROFILE"], "work",
+        "sealed omp login must also target the active MU_PROFILE: {r}"
+    );
+    assert!(r["result"]["env"]["PI_CONFIG_DIR"].is_string(), "sealed omp login keeps its mirror dir: {r}");
+    sealed.shutdown();
 }
