@@ -3,10 +3,15 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 sdk=${1:-iphonesimulator}
+usage="usage: $0 [iphonesimulator|iphoneos] [--no-app]"
 case $sdk in
     iphonesimulator) target=aarch64-apple-ios-sim; signing=YES ;;
     iphoneos) target=aarch64-apple-ios; signing=NO ;;
-    *) echo "usage: $0 [iphonesimulator|iphoneos]" >&2; exit 2 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+case ${2:-} in
+    ''|--no-app) ;;
+    *) echo "$usage" >&2; exit 2 ;;
 esac
 out="$root/build"
 cd "$root/rust"
@@ -24,6 +29,7 @@ cp "target/$target/debug/libmu_ios_spike.a" "$out/lib/"
 cargo run --quiet --locked --features bindgen --bin uniffi-bindgen -- \
     generate --library "$out/lib/libmu_ios_spike.a" --language swift --out-dir "$out/generated"
 cp "$out/generated/mu_ios_spikeFFI.modulemap" "$out/generated/module.modulemap"
+if [[ ${2:-} = --no-app ]]; then exit 0; fi
 
 cd "$root"
 xcodebuild -quiet -project MuSpike.xcodeproj -target MuSpike -configuration Debug \

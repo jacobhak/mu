@@ -517,6 +517,11 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     var smokeListed: [String] { shown.agents.map(\.id) }
     var smokeFooter: String? { footerSection.flatMap { tableView(tableView, titleForFooterInSection: $0) } }
 
+    func openSample(id: String) {
+        guard let agent = agents.first(where: { $0.id == id }) else { return }
+        open(agent, smoke: false)
+    }
+
     func smokeSelect(id: String) {
         for (section, block) in blocks.enumerated() {
             guard case .agents(let group) = block, let row = agents(group).firstIndex(where: { $0.id == id }) else { continue }
