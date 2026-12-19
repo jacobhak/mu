@@ -304,7 +304,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     #if DEBUG
-    private func explore() {
+    private func explore(opening agent: String? = nil) {
         guard !working else { return }
         view.endEditing(true)
         working = true
@@ -316,7 +316,8 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             switch result {
             case .success(let overview):
                 let list = AgentsViewController(agents: overview.agents.map(\.agent), scope: "sample", initial: overview)
-                self.navigationController?.pushViewController(list, animated: true)
+                self.navigationController?.pushViewController(list, animated: agent == nil)
+                if let agent { list.openSample(id: agent) }
             case .failure(let error):
                 presentError(error, from: self, title: "Could not open sample workspace")
             }
@@ -331,6 +332,12 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         if !smokeStarted, let stage = UserDefaults.standard.string(forKey: "MuSampleSmoke") {
             smokeStarted = true
             SampleSmoke.run(from: self, stage: stage)
+            return
+        }
+        // UI tests start in a sample agent; once only, so going back stays on this screen.
+        if !smokeStarted, let agent = UserDefaults.standard.string(forKey: "MuSampleAgent") {
+            smokeStarted = true
+            explore(opening: agent)
             return
         }
         #endif

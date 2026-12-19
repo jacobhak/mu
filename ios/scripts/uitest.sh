@@ -19,11 +19,10 @@ for test in "$@"; do filters+=("-only-testing:MuSpikeUITests/$test"); done
 
 rm -rf "$out"
 mkdir -p "$out/screenshots"
-scripts/build.sh iphonesimulator
-
 udid=$(xcrun simctl create "mu-ios-uitest-$$" "$device")
 trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid"' EXIT
 xcrun simctl boot "$udid"
+scripts/build.sh iphonesimulator --no-app
 xcrun simctl bootstatus "$udid" -b >/dev/null
 
 rc=0

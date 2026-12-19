@@ -9,11 +9,18 @@ final class ConversationFlowUITests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launch()
     }
 
+    /// Enters through the Connect screen and the agent list; the other tests launch straight into their agent.
     func testFailedToolDetails() {
-        openNotesSync()
+        app.launch()
+        let sample = app.buttons["sampleWorkspace"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 20), "Explore sample workspace is not on the Connect screen")
+        sample.tap()
+        let row = app.cells["agent-notes-sync"]
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        row.tap()
+        minimizeQuestion()
         let table = app.tables["transcript"]
         XCTAssertTrue(table.waitForExistence(timeout: 20))
         shot("19-opened")
@@ -136,12 +143,7 @@ final class ConversationFlowUITests: XCTestCase {
     }
 
     func testLiveJobTail() {
-        let sample = app.buttons["sampleWorkspace"]
-        XCTAssertTrue(sample.waitForExistence(timeout: 20))
-        sample.tap()
-        let orders = app.cells["agent-orders-pagination"]
-        XCTAssertTrue(orders.waitForExistence(timeout: 20))
-        orders.tap()
+        launch(agent: "orders-pagination")
         let card = app.buttons["liveJobToggle"]
         XCTAssertTrue(card.waitForExistence(timeout: 20))
         XCTAssertTrue(card.label.contains("dev-server"))
@@ -309,15 +311,19 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["toast"].waitForExistence(timeout: 5), "copying gave no confirmation")
     }
 
+    private func launch(agent: String) {
+        app.launchArguments = ["-MuSampleAgent", agent]
+        app.launch()
+    }
+
     private func openNotesSync() {
-        let sample = app.buttons["sampleWorkspace"]
-        XCTAssertTrue(sample.waitForExistence(timeout: 20), "Explore sample workspace is not on the Connect screen")
-        sample.tap()
-        let row = app.cells["agent-notes-sync"]
-        XCTAssertTrue(row.waitForExistence(timeout: 20))
-        row.tap()
+        launch(agent: "notes-sync")
+        minimizeQuestion()
+    }
+
+    private func minimizeQuestion() {
         let minimize = app.buttons["minimizeQuestion"]
-        XCTAssertTrue(minimize.waitForExistence(timeout: 10))
+        XCTAssertTrue(minimize.waitForExistence(timeout: 20))
         minimize.tap()
         XCTAssertTrue(app.buttons["showPending"].waitForExistence(timeout: 5))
     }
