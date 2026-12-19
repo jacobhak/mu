@@ -76,7 +76,7 @@ fn cancelled_failover_never_starts_a_candidate() {
             Some(ModelChain { models: vec![a.model.model.id.clone(), "a/b".into()], index: 0, threshold_ms: 30_000 });
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert!(matches!(a.stream_failover(&cancel, false).await.0, Err(ProviderError::Aborted)));
+        assert!(matches!(a.stream_failover(&cancel, false, None).await.0, Err(ProviderError::Aborted)));
         assert_eq!(a.model.chain.as_ref().unwrap().index, 0);
     });
 }
@@ -198,7 +198,7 @@ fn failed_candidate_message_is_not_committed() {
                 index: 0,
                 threshold_ms: 30_000,
             });
-            assert!(a.stream_failover(&CancellationToken::new(), false).await.0.is_err());
+            assert!(a.stream_failover(&CancellationToken::new(), false, None).await.0.is_err());
             assert_eq!(a.model.model.id, original);
             assert_eq!(a.model.chain.as_ref().unwrap().index, 0);
             assert_eq!(a.model.live_thinking.get(), Thinking::Off);
@@ -223,7 +223,7 @@ fn non_rate_limit_errors_do_not_start_failover() {
                 index: 0,
                 threshold_ms: 30_000,
             });
-            assert!(a.stream_failover(&CancellationToken::new(), false).await.0.is_err());
+            assert!(a.stream_failover(&CancellationToken::new(), false, None).await.0.is_err());
             assert!(!drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Failover { .. })));
             assert_eq!(a.model.model.id, original);
             assert_eq!(a.model.chain.as_ref().unwrap().index, 0);

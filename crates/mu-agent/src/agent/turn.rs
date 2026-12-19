@@ -298,9 +298,14 @@ impl Agent {
         let mut st = LoopState::default();
         loop {
             self.apply_pending_model();
-            if self.model.model.is_claude_code() {
-                return self.run_claude_loop(cancel).await;
-            }
+            let claude_limit = if self.model.model.is_claude_code() {
+                match self.run_claude_loop(cancel).await {
+                    Ok(flow) => return flow,
+                    Err(limit) => Some(limit),
+                }
+            } else {
+                None
+            };
             if self.model.model.is_antigravity() {
                 return self.run_antigravity_loop(cancel).await;
             }
@@ -338,7 +343,7 @@ impl Agent {
             }
             // Held until the reply ends: a reply that turns out to be a dismissal is never shown.
             let answering_reminder = self.messages.ends_with_reminder();
-            let (reply, dismissed) = self.stream_failover(cancel, answering_reminder).await;
+            let (reply, dismissed) = self.stream_failover(cancel, answering_reminder, claude_limit).await;
             let msg = match reply {
                 Ok(m) => m,
                 Err(ProviderError::Aborted) => return Flow::Aborted,
@@ -418,6 +423,7 @@ impl Agent {
         &mut self,
         cancel: &CancellationToken,
         answering_reminder: bool,
+        mut claude_limit: Option<String>,
     ) -> (Result<Message, ProviderError>, bool) {
         self.sync_reloaded_config();
         let chain = self.model.chain.clone();
@@ -438,7 +444,10 @@ impl Agent {
                 return (Err(ProviderError::Aborted), false);
             }
             let threshold = chain.as_ref().map(|c| std::time::Duration::from_millis(c.threshold_ms));
-            let result = self.stream_reply(cancel, answering_reminder, &candidate, threshold).await;
+            let result = match claude_limit.take() {
+                Some(msg) => (Err(ProviderError::RateLimit { msg, retry_after: None }), false),
+                None => self.stream_reply(cancel, answering_reminder, &candidate, threshold).await,
+            };
             if cancel.is_cancelled() {
                 if let Some((old, level)) = override_level
                     && self.model.live_thinking.get() == level

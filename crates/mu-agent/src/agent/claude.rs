@@ -227,6 +227,14 @@ fn extract_usage_totals(res: &mu_claude::ResultFrame) -> CumulativeUsage {
     u
 }
 
+fn claude_rate_limit(detail: &str) -> bool {
+    let message = detail.trim();
+    matches!(message, "You've hit your 5-hour limit" | "You've hit your weekly limit" | "rate_limit_error")
+        || message.starts_with("You've hit your 5-hour limit · resets ")
+        || message.starts_with("You've hit your weekly limit · resets ")
+        || message.starts_with("API Error: 429 ")
+}
+
 impl Agent {
     /// Tear down any live Claude Code subprocess and clean up its temp prompt file.
     pub(super) async fn shutdown_claude(&mut self) {
@@ -471,20 +479,34 @@ impl Agent {
         Ok(need_handoff)
     }
 
-    /// Main turn loop for `RuntimeKind::ClaudeCode` models.
-    pub(super) async fn run_claude_loop(&mut self, cancel: &CancellationToken) -> Flow {
+    fn claude_message(&self, content: Vec<Block>, usage: Usage, stop_reason: StopReason) -> Message {
+        Message::Assistant {
+            content,
+            api: self.model.model.api.as_str().into(),
+            provider: self.model.model.provider.clone(),
+            model: self.model.model.wire_id.clone(),
+            usage,
+            stop_reason,
+            error_message: None,
+            response_id: None,
+            timestamp: now_ms(),
+        }
+    }
+
+    /// Only a rate limit yields control to the provider failover loop.
+    pub(super) async fn run_claude_loop(&mut self, cancel: &CancellationToken) -> Result<Flow, String> {
         if self.run.allow.as_ref().is_none_or(|a| a.iter().any(|n| n.starts_with("mcp__"))) {
             self.ports.plugins.list_missing_until(cancel).await;
         }
         if cancel.is_cancelled() {
-            return Flow::Aborted;
+            return Ok(Flow::Aborted);
         }
 
         let need_handoff = match self.ensure_claude_runtime(false).await {
             Ok(h) => h,
             Err(e) => {
                 self.error(format!("error: {e}"));
-                return Flow::Failed;
+                return Ok(Flow::Failed);
             }
         };
 
@@ -492,7 +514,7 @@ impl Agent {
             Some(m) => m.clone(),
             None => {
                 self.error("error: no user prompt to send to Claude Code");
-                return Flow::Failed;
+                return Ok(Flow::Failed);
             }
         };
 
@@ -505,12 +527,12 @@ impl Agent {
 
         let handle = match self.claude.as_ref() {
             Some(r) => r.handle.clone(),
-            None => return Flow::Failed,
+            None => return Ok(Flow::Failed),
         };
         if let Err(e) = handle.send_user(&wire_msg).await {
             self.error(format!("error: failed to send prompt to Claude Code: {e}"));
             self.shutdown_claude().await;
-            return Flow::Failed;
+            return Ok(Flow::Failed);
         }
 
         let mut interrupt_sent = false;
@@ -544,7 +566,7 @@ impl Agent {
 
             let next_ev = {
                 let Some(rt) = self.claude.as_mut() else {
-                    return Flow::Failed;
+                    return Ok(Flow::Failed);
                 };
                 tokio::select! {
                     biased;
@@ -570,7 +592,7 @@ impl Agent {
             let Some(ev) = next_ev else {
                 self.shutdown_claude().await;
                 self.error("error: Claude Code subprocess closed unexpectedly");
-                return Flow::Failed;
+                return Ok(Flow::Failed);
             };
 
             match ev {
@@ -585,7 +607,7 @@ impl Agent {
                     if !mu_connected {
                         self.error("error: Claude Code did not connect to mu's in-process MCP server");
                         self.shutdown_claude().await;
-                        return Flow::Failed;
+                        return Ok(Flow::Failed);
                     }
                 }
                 Inbound::Event(StreamFrame::StreamEvent { event, parent_tool_use_id: None }) => {
@@ -645,7 +667,11 @@ impl Agent {
                                 Some("tool_use") => {
                                     let id = b.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                                     let raw_name = b.get("name").and_then(Value::as_str).unwrap_or("");
-                                    let name = raw_name.strip_prefix(MCP_PREFIX).unwrap_or(raw_name).to_string();
+                                    // mu records its calls at execution, before their results, even if the CLI turn fails.
+                                    if raw_name.starts_with(MCP_PREFIX) {
+                                        continue;
+                                    }
+                                    let name = raw_name.to_string();
                                     let arguments = b.get("input").cloned().unwrap_or_else(|| json!({}));
                                     if !id.is_empty() && seen_tool_ids.insert(id.clone()) {
                                         assistant_blocks.push(Block::ToolCall { id, name, arguments });
@@ -704,10 +730,14 @@ impl Agent {
                         };
                         let redacted = secrets::redact(&detail, &self.cwd).text;
                         if cancel.is_cancelled() || res.subtype == "error_during_execution" && interrupt_sent {
-                            return Flow::Aborted;
+                            return Ok(Flow::Aborted);
+                        }
+                        if !is_auth_err && self.model.chain.is_some() && claude_rate_limit(&detail) {
+                            self.drop_claude();
+                            return Err(redacted);
                         }
                         self.error(format!("error: {redacted}"));
-                        return Flow::Failed;
+                        return Ok(Flow::Failed);
                     }
 
                     // Build canonical assistant message if we didn't get structured blocks.
@@ -744,17 +774,7 @@ impl Agent {
 
                     let stop = if cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Stop };
                     if !reply_blocks.is_empty() || usage_delta.cost.total > 0.0 {
-                        let msg = Message::Assistant {
-                            content: reply_blocks,
-                            api: self.model.model.api.as_str().into(),
-                            provider: self.model.model.provider.clone(),
-                            model: self.model.model.wire_id.clone(),
-                            usage: usage_delta,
-                            stop_reason: stop,
-                            error_message: None,
-                            response_id: None,
-                            timestamp: now_ms(),
-                        };
+                        let msg = self.claude_message(reply_blocks, usage_delta, stop);
                         self.record_reply(msg, stop);
                     }
 
@@ -783,10 +803,10 @@ impl Agent {
                     }
 
                     if cancel.is_cancelled() {
-                        return Flow::Aborted;
+                        return Ok(Flow::Aborted);
                     }
                     if self.ports.inbox.borrow().stop {
-                        return Flow::Stopped;
+                        return Ok(Flow::Stopped);
                     }
                     // Deliver steering, finished background jobs, or `mu notify` notes that arrived as the turn ended.
                     let before = self.messages.len();
@@ -801,7 +821,7 @@ impl Agent {
                             if let Err(e) = handle.send_user(&wire).await {
                                 self.error(format!("error: failed to send follow-up to Claude Code: {e}"));
                                 self.shutdown_claude().await;
-                                return Flow::Failed;
+                                return Ok(Flow::Failed);
                             }
                         }
                         seen_tool_ids.clear();
@@ -809,12 +829,12 @@ impl Agent {
                         urgent_tok = self.call_token(cancel);
                         continue;
                     }
-                    return Flow::Done;
+                    return Ok(Flow::Done);
                 }
                 Inbound::Exited { stderr_tail, .. } => {
                     self.claude = None;
                     if cancel.is_cancelled() {
-                        return Flow::Aborted;
+                        return Ok(Flow::Aborted);
                     }
                     let msg = if stderr_tail.is_empty() {
                         "Claude Code exited unexpectedly".to_string()
@@ -822,7 +842,7 @@ impl Agent {
                         format!("Claude Code exited: {}", secrets::redact(&stderr_tail, &self.cwd).text)
                     };
                     self.error(format!("error: {msg}"));
-                    return Flow::Failed;
+                    return Ok(Flow::Failed);
                 }
                 Inbound::Event(_) => {}
             }
@@ -965,6 +985,8 @@ impl Agent {
                 let out = if let Some(aid) = agent_id {
                     self.run_claude_subagent_tool(&aid, &tool_use_id, &name, args, &call_cancel).await
                 } else {
+                    let call = Block::ToolCall { id: tool_use_id.clone(), name: name.clone(), arguments: args.clone() };
+                    self.push(self.claude_message(vec![call], Usage::default(), StopReason::ToolUse));
                     let (args, stop) = self.open_tool(&tool_use_id, &name, args).await;
                     let out = self.run_opened(&tool_use_id, &name, args, stop, None, &call_cancel).await;
                     self.push_result(&tool_use_id, &name, &out);
@@ -1077,6 +1099,15 @@ mod tests {
         assert!(workstation > boundary, "workstation must come after boundary");
         assert!(mode > boundary, "mode prompt must come after boundary");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_limits_exclude_overload_and_tool_diagnostics() {
+        assert!(claude_rate_limit("You've hit your weekly limit · resets Monday"));
+        assert!(claude_rate_limit("API Error: 429 {\"type\":\"rate_limit_error\"}"));
+        assert!(claude_rate_limit("rate_limit_error"));
+        assert!(!claude_rate_limit("API Error: 529 overloaded_error"));
+        assert!(!claude_rate_limit("tool failed: API Error: 429 from a different service"));
     }
 
     #[test]
