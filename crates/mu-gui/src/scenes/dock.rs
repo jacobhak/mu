@@ -39,6 +39,7 @@ pub fn scenes() -> Vec<Scene> {
         build,
     };
     vec![
+        s("question, session history", 600., true, session_history),
         s("command secret", 280.0, false, command_secret_scene),
         s("approval, bash with a grant", 300.0, true, approval_push),
         s("approval, typed pattern", 300.0, false, approval_pattern),
@@ -49,9 +50,9 @@ pub fn scenes() -> Vec<Scene> {
         s("approval, in an unfocused tile", 390.0, false, approval_unfocused),
         s("approval, one of three waiting", 300.0, false, approval_queued),
         s("question, single with previews", 420.0, false, question_single),
-        s("question, several answers", 340.0, false, question_several),
-        s("question, yes or no", 300.0, false, question_confirm),
-        s("question, typed answer", 340.0, false, question_typed),
+        s("question, several answers", 440.0, false, question_several),
+        s("question, yes or no", 340.0, false, question_confirm),
+        s("question, typed answer", 400.0, false, question_typed),
         s("question, note on an option", 400.0, false, question_note),
         s("questions, review of the answers", 300.0, false, question_review),
         s("plan review, document in the dock", 560.0, false, plan_in_dock),
@@ -277,6 +278,37 @@ fn approval_queued(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 }
 
 // ---------------------------------------------------------------- questions
+
+fn session_history(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let mut q = question(
+        "Session history",
+        "What should happen to older messages?",
+        Some(
+            "Opening a long session on the phone can take several seconds. Most of that time goes into loading messages you can’t see yet. The full history is still available on the host.",
+        ),
+        vec![
+            opt(
+                "Load as you scroll",
+                Some("Open the latest 50 messages immediately. Scrolling back needs a connection to the host."),
+                None,
+            ),
+            opt(
+                "Download in the background",
+                Some("Start with the latest 50, then fetch the rest. You can read offline once the download finishes."),
+                None,
+            ),
+            opt(
+                "Load everything up front",
+                Some("Keep the current delay, but make the entire session searchable as soon as it opens."),
+                None,
+            ),
+        ],
+    );
+    q.recommended = Some(0);
+    q.skippable = true;
+    let (tx, _) = oneshot::channel();
+    frame(t, &shown(Dock::Ask(Box::new(AskState::new(vec![q], tx)))), true, false)
+}
 
 fn question_single(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let (tx, _rx) = oneshot::channel();

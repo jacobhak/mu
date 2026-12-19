@@ -2451,8 +2451,8 @@ mod opening {
 
         let panel = vcx.debug_bounds("floating-panel").expect("floating panel is drawn");
         let frame = vcx.debug_bounds("dock-frame").expect("dock frame is drawn");
-        let row0 = vcx.debug_bounds("dock-row-0").expect("first option row is drawn");
-        let primary = vcx.debug_bounds("dock-primary").expect("Next button is drawn");
+        let selected = vcx.debug_bounds("dock-row-3").expect("recommended option is drawn");
+        let primary = vcx.debug_bounds("dock-primary").expect("Submit button is drawn");
         let composer = vcx.debug_bounds("composer-field").expect("composer is drawn");
 
         // The floating panel draws its own header, so SessionView must not draw a second tile header inside it.
@@ -2463,11 +2463,10 @@ mod opening {
             );
         }
 
-        // Options must remain visible (non-zero height) and the footer must stay inside dock-frame above composer.
-        assert!(row0.size.height > gpui::px(20.0), "first option row must not collapse (row0={row0:?})");
+        assert!(selected.size.height > gpui::px(20.0), "the highlighted option must not collapse");
         assert!(
-            row0.top() >= frame.top() && row0.top() < primary.top(),
-            "first option row must lie inside dock-frame above the footer (row0={row0:?}, frame={frame:?}, primary={primary:?})"
+            selected.top() >= frame.top() && selected.bottom() <= primary.top(),
+            "highlighted option must fit above the footer ({selected:?}, {frame:?}, {primary:?})"
         );
         assert!(
             primary.bottom() <= frame.bottom(),
@@ -2482,7 +2481,7 @@ mod opening {
             "composer must stay inside floating panel (composer={composer:?}, panel={panel:?})"
         );
 
-        // Navigating from recommended (index 3) to Skip (index 5) keeps the footer inside dock-frame and scrolls it into view.
+        // Skip is fixed in the footer even when the choices scroll.
         for _ in 0..2 {
             vcx.simulate_keystrokes("down");
         }
@@ -2490,15 +2489,25 @@ mod opening {
         // scroll_to_item computes the new scroll offset during paint; the next frame lays out at that offset.
         vcx.update(|window, cx| window.draw(cx).clear(cx));
         let frame = vcx.debug_bounds("dock-frame").expect("dock frame is drawn");
-        let primary = vcx.debug_bounds("dock-primary").expect("Next button is drawn");
+        let primary = vcx.debug_bounds("dock-primary").expect("Submit button is drawn");
         assert!(
             primary.bottom() <= frame.bottom(),
             "dock primary button stays inside dock-frame after navigating down (primary={primary:?}, frame={frame:?})"
         );
-        let skip_row = vcx.debug_bounds("dock-row-5").expect("Skip row is drawn");
+        let skip = vcx.debug_bounds("dock-row-5").expect("Skip button is drawn");
+        assert_eq!(skip.center().y, primary.center().y);
+        assert!(skip.right() <= primary.left());
+
+        for _ in 0..5 {
+            vcx.simulate_keystrokes("up");
+        }
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let first = vcx.debug_bounds("dock-row-0").expect("first option is drawn");
+        assert!(first.size.height > gpui::px(20.0));
         assert!(
-            skip_row.bottom() <= primary.top(),
-            "scrolled Skip row must sit above the footer (skip_row={skip_row:?}, primary={primary:?})"
+            first.top() >= frame.top() && first.bottom() <= primary.top(),
+            "first option scrolled into view: {first:?}"
         );
     }
 

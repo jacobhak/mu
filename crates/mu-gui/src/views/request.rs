@@ -1,6 +1,5 @@
-//! The dock: the request on screen or the connection's state, raised above the composer. Its top line leads (with
-//! `1 of 3` trailing when several requests wait), its context and reasons are meta lines, its choices are rows and
-//! its actions are buttons (Cancel leading, one primary trailing). A field typed in takes the keys with its own
+//! The dock: the request on screen or the connection's state, raised above the composer.
+//! A field typed in takes the keys with its own
 //! ring, so the dock's ring waits while one does. The dock is never dimmed: a waiting request stays readable in an
 //! unfocused tile.
 
@@ -8,7 +7,7 @@ use super::dock;
 #[cfg(feature = "shots")]
 use super::popover;
 use super::{Icon, ViewCtx, card, checkbox, dock_frame, icon, markdown, meta, mono, row, row_fg, scroll_list};
-use super::{caret_byte, shortcut, small, text, text_area, text_field, ui};
+use super::{caret_byte, prose, shortcut, small, text, text_area, text_field, ui};
 use crate::keys;
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::Sentence;
@@ -339,6 +338,32 @@ enum Kind {
     Confirm,
 }
 
+fn ask_head(c: &ViewCtx, a: &AskState, queue: Queue, scroll: Option<&gpui::ScrollHandle>) -> Div {
+    let t = c.t;
+    let q = a.question();
+    let heading = match (dock::ask_place(a), q.header.as_deref()) {
+        (Some((k, n)), Some(h)) => Some(format!("Question {k} of {n} · {h}")),
+        (Some((k, n)), None) => Some(format!("Question {k} of {n}")),
+        (None, h) => h.map(str::to_owned),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(pt(metrics::STACK))
+        .when(heading.is_some() || queue.is_some(), |d| d.child(top_line(c, queue, meta(t).children(heading))))
+        .child(text(t, ty::TITLE2).font_weight(ty::TITLE3.emphasized).child(q.question.clone()))
+        .when_some(q.context.as_deref().filter(|s| !s.trim().is_empty()), |d, ctx| {
+            d.child(
+                div()
+                    .id("ask-context")
+                    .max_h(pt(ty::PROSE.line * 4.0))
+                    .overflow_y_scroll()
+                    .when_some(scroll, |d, h| d.track_scroll(h))
+                    .child(prose(t).child(ctx.to_string())),
+            )
+        })
+}
+
 fn ask(
     c: &ViewCtx,
     a: &AskState,
@@ -358,25 +383,7 @@ fn ask(
     let sel = a.select();
     let pos = dock::ask_place(a);
     let cur = sel.rows().get(sel.sel).copied();
-    let heading = match (pos, q.header.as_deref()) {
-        (Some((k, n)), Some(h)) => format!("Question {k} of {n} · {h}"),
-        (Some((k, n)), None) => format!("Question {k} of {n}"),
-        (None, Some(h)) => h.to_string(),
-        (None, None) => String::new(),
-    };
-    let mut head =
-        div().flex().flex_col().flex_none().gap(pt(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
-    if let Some(ctx) = q.context.as_deref().filter(|s| !s.trim().is_empty()) {
-        head = head.child(
-            div()
-                .id("ask-context")
-                .max_h(pt(metrics::ROW_H * 4.0))
-                .overflow_y_scroll()
-                .when_some(scroll, |d, h| d.track_scroll(h))
-                .child(meta(t).child(ctx.to_string())),
-        );
-    }
-    head = head.child(text(t, ty::HEADLINE).child(q.question.clone()));
+    let head = ask_head(c, a, queue, scroll).flex_none();
 
     let kind = if q.multi {
         Kind::Multi
@@ -385,7 +392,7 @@ fn ask(
     } else {
         Kind::Single
     };
-    let mut rows = scroll_list("ask-rows", Some(sel.sel)).flex_shrink(1.0).min_w_0().min_h_0();
+    let mut rows = scroll_list("ask-rows", sel.highlighted()).flex_shrink(1.0).min_w_0().min_h_0();
     for (i, o) in q.options.iter().enumerate() {
         let state = OptionState {
             selected: cur == Some(Row::Item(i)),
@@ -394,19 +401,38 @@ fn ask(
         };
         rows = rows.child(pressable(option_row(c, kind, i, o, state), ("dock-row", i), Press::Row(i), click));
     }
-    let mut at = q.options.len();
-    if let Some(label) = sel.free.as_deref() {
-        let free = free_row(c, label, &sel.text, cur == Some(Row::Free), sel.mode == Mode::Text);
-        rows = rows.child(pressable(free, ("dock-row", at), Press::Row(at), click));
-        at += 1;
-    }
-    if let Some(label) = sel.skip.as_deref() {
-        let on_skip = cur == Some(Row::Skip);
-        let skip = row(t, on_skip, c.focused)
-            .py(pt(metrics::GRID))
-            .child(ui(t).text_color(row_fg(t, on_skip, c.focused, t.label)).child(label.to_string()));
-        rows = rows.child(pressable(skip, ("dock-row", at), Press::Row(at), click));
-    }
+    let extra = |i, label: &str, selected| {
+        // gate: allow(raw-button) picker rows navigated with the arrow keys
+        pressable(super::button(t, label.to_owned(), selected), ("dock-row", i), Press::Row(i), click)
+    };
+    let at = q.options.len();
+    let free = sel
+        .free
+        .as_deref()
+        .filter(|_| cur == Some(Row::Free))
+        .map(|label| free_row(c, label, &sel.text, true, sel.mode == Mode::Text));
+    let actions = div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .justify_between()
+        .gap(pt(metrics::STACK))
+        .child(
+            div()
+                .flex()
+                .gap(pt(metrics::STACK))
+                .when(sel.free.is_some(), |d| d.child(extra(at, "Other…", cur == Some(Row::Free))))
+                .when_some(sel.skip.as_deref(), |d, label| {
+                    d.child(extra(at + usize::from(sel.free.is_some()), label, cur == Some(Row::Skip)))
+                }),
+        )
+        .child(picker_buttons(
+            c,
+            if pos.is_some_and(|(k, _)| k > 1) { &["Cancel", "Back"] } else { &["Cancel"] },
+            Some(if pos.is_some() { "Next" } else { "Submit" }),
+            true,
+            click,
+        ));
     // The highlighted option's preview sits beside the list. Without one, `rows` sits directly in the vertical
     // column so flexbox shrinks its height along the main axis and scrolls it instead of overflowing.
     let preview = match cur {
@@ -431,7 +457,6 @@ fn ask(
     let note = sel.note.text();
     let note_on = sel.mode == Mode::Note;
     let note = (note_on || !note.is_empty()).then(|| note_field(c, &note, caret_byte(&sel.note), note_on).flex_none());
-    let leading: &[&str] = if pos.is_some_and(|(k, _)| k > 1) { &["Back"] } else { &[] };
     div()
         .flex()
         .flex_col()
@@ -440,8 +465,9 @@ fn ask(
         .gap(pt(metrics::STACK))
         .child(head)
         .child(body)
+        .children(free)
         .children(note)
-        .child(footer(c, leading, Some("Next"), click))
+        .child(actions)
 }
 
 /// A question whose options have artifacts, as the decision strip: the question and its buttons, then the options with
@@ -459,24 +485,7 @@ fn ask_strip(
     let q = a.question();
     let sel = a.select();
     let pos = dock::ask_place(a);
-    let heading = match (pos, q.header.as_deref()) {
-        (Some((k, n)), Some(h)) => format!("Question {k} of {n} · {h}"),
-        (Some((k, n)), None) => format!("Question {k} of {n}"),
-        (None, Some(h)) => h.to_string(),
-        (None, None) => String::new(),
-    };
-    let mut head = div().flex().flex_col().gap(pt(metrics::GRID)).child(top_line(c, queue, small(t).child(heading)));
-    if let Some(ctx) = q.context.as_deref().filter(|s| !s.trim().is_empty()) {
-        head = head.child(
-            div()
-                .id("ask-context")
-                .max_h(pt(metrics::ROW_H * 4.0))
-                .overflow_y_scroll()
-                .when_some(scroll, |d, h| d.track_scroll(h))
-                .child(meta(t).child(ctx.to_string())),
-        );
-    }
-    head = head.child(text(t, ty::HEADLINE).child(q.question.clone()));
+    let head = ask_head(c, a, queue, scroll);
     let leading: &[&str] = if pos.is_some_and(|(k, _)| k > 1) { &["Back"] } else { &[] };
     let top = div()
         .flex()
@@ -536,27 +545,44 @@ struct OptionState {
 
 fn option_row(c: &ViewCtx, kind: Kind, i: usize, o: &AskOption, state: OptionState) -> Div {
     let t = c.t;
-    let selected = state.selected;
-    let fg = |normal| row_fg(t, selected, c.focused, normal);
-    let mut name =
-        div().flex().flex_wrap().items_center().gap(pt(metrics::GRID)).child(div().min_w_0().child(o.label.clone()));
-    if state.recommended {
-        name = name.child(small(t).text_color(fg(t.secondary)).child("Recommended"));
-    }
-    let mut label = div().flex_1().min_w_0().flex().flex_col().child(name);
-    if let Some(d) = o.description.as_deref().filter(|d| !d.is_empty()) {
-        label = label.child(small(t).text_color(fg(t.secondary)).child(d.to_string()));
-    }
-    let mut r = row(t, selected, c.focused).py(pt(metrics::GRID));
-    if kind == Kind::Multi {
-        r = r.child(checkbox(t, state.checked, selected && c.focused));
-    }
-    r = r.child(label);
-    match kind {
-        Kind::Single => r.child(shortcut(t, &keys::pick_hint(i)).text_color(fg(t.secondary))),
-        Kind::Confirm => r.child(shortcut(t, &keys::hint(&keys::answer(i == 0))).text_color(fg(t.secondary))),
-        Kind::Multi => r,
-    }
+    let name = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(pt(metrics::STACK))
+        .child(text(t, ty::HEADLINE).min_w_0().child(o.label.clone()))
+        .when(state.recommended, |d| d.child(small(t).child("Recommended")));
+    let label = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(name)
+        .when_some(o.description.as_ref().filter(|s| !s.is_empty()), |d, desc| d.child(prose(t).child(desc.clone())));
+    let marker = ui(t)
+        .flex_none()
+        .flex()
+        .justify_center()
+        .items_center()
+        .min_h(pt(ty::BODY.line))
+        .min_w(pt(ty::BODY.line))
+        .rounded(pt(metrics::RADIUS))
+        .when(state.selected, |d| d.bg(t.label).text_color(t.window));
+    let marker = match kind {
+        Kind::Multi => marker.child(checkbox(t, state.checked, false).when(state.selected, |s| s.text_color(t.window))),
+        Kind::Confirm => marker.child(keys::hint(&keys::answer(i == 0))),
+        Kind::Single => marker.child(keys::pick_hint(i)),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_start()
+        .gap(pt(metrics::STACK))
+        .py(pt(metrics::GRID))
+        .border_t_1()
+        .border_color(t.separator)
+        .child(marker)
+        .child(label)
 }
 
 fn ask_review(c: &ViewCtx, a: &AskState, queue: Queue, click: Option<&Click>) -> Div {
