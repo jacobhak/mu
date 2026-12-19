@@ -516,9 +516,12 @@ mod tests {
         let first = s.append("c", "one\n", cwd).expect("the first chunk goes at once");
         assert_eq!(first["status"], "in_progress");
         assert_eq!(first["content"][0]["content"]["text"], "one\n");
+        // Sent in the future, so no stall of this thread can end the interval.
+        let sent = Instant::now() + Duration::from_secs(3600);
+        s.calls.get_mut("c").unwrap().sent = Some(sent);
         assert!(s.append("c", "two\n", cwd).is_none(), "held back inside the interval");
         assert!(s.next_due().is_some());
-        let later = Instant::now() + EVERY * 2;
+        let later = sent + EVERY * 2;
         let due = s.due(later, cwd);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0]["content"][0]["content"]["text"], "one\ntwo\n", "the whole text, not the delta");

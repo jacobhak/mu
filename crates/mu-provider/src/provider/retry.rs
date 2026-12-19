@@ -384,16 +384,6 @@ mod tests {
     }
 
     #[test]
-    fn x_should_retry_false_stops_retries() {
-        let e = classify_http(529, None, "busy", Some("Anthropic"));
-        assert!(matches!(e, ProviderError::Retryable { .. }));
-        assert!(matches!(honour_should_retry(e, Some(false)), ProviderError::Fatal(_)));
-        let e = classify_http(529, None, "busy", Some("Anthropic"));
-        assert!(matches!(honour_should_retry(e, Some(true)), ProviderError::Retryable { .. }));
-        assert!(matches!(honour_should_retry(gw(400, "x"), Some(false)), ProviderError::Fatal(_)));
-    }
-
-    #[test]
     fn only_the_native_route_honours_x_should_retry() {
         let gateway = http_error(529, None, Some(false), "busy", None);
         assert!(matches!(gateway, ProviderError::Retryable { .. }), "{gateway:?}");

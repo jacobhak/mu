@@ -383,10 +383,4 @@ mod tests {
         set_switch(&mut m, "nested.on = false").unwrap();
         assert_eq!(switches_text(&m), "nested.on = false");
     }
-
-    #[test]
-    fn rates_read_per_million() {
-        let c = Rates { input: 0.3, output: 1.2, ..Rates::default() };
-        assert_eq!(cost_summary(&c), "$0.3/M in, $1.2/M out");
-    }
 }

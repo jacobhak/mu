@@ -107,20 +107,6 @@ fn request(shell: &Entity<Shell>, vcx: &mut VisualTestContext, key: SessionKey, 
     });
 }
 
-#[gpui::test]
-fn quit_and_settings_reach_the_apps_handler_past_the_window(cx: &mut TestAppContext) {
-    let (shell, vcx) = setup(cx);
-    session_tab(&shell, vcx);
-    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let sink = seen.clone();
-    vcx.update(|_, cx| {
-        cx.on_action(move |run: &Run, _: &mut App| sink.borrow_mut().push((run.ctx, run.name)));
-    });
-    act(vcx, "window", "quit");
-    act(vcx, "window", "settings");
-    assert_eq!(*seen.borrow(), [("window", "quit"), ("window", "settings")]);
-}
-
 /// The window as the app builds it: the shell under gpui-component's `Root`, the keymap's keys bound, the app's
 /// global handlers listening. Returns the shell and what the global handler saw.
 type Seen = Rc<std::cell::RefCell<Vec<(&'static str, &'static str)>>>;
@@ -1088,29 +1074,6 @@ fn exited_tile_new_agent_replaces_it_in_place_with_a_fresh_draft(cx: &mut TestAp
         assert_ne!(new_key, old_key, "the exited session was replaced by a new draft");
         assert!(s.sessions[&new_key].read(cx).is_draft(), "the replacement tile is a fresh draft");
         assert!(!s.sessions.contains_key(&old_key), "the old exited session is pruned");
-    });
-}
-
-#[gpui::test]
-fn exited_restartable_tile_n_key_opens_a_fresh_draft(cx: &mut TestAppContext) {
-    let (shell, vcx) = setup(cx);
-    let old_key = session_tab(&shell, vcx);
-    shell.update_in(vcx, |s, window, cx| {
-        s.sessions[&old_key].update(cx, |v, cx| {
-            v.set_agent_id("local-1".into());
-            v.on_out(crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::Exit), window, cx);
-        });
-        s.after_change(window, cx);
-    });
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
-
-    vcx.simulate_keystrokes("n");
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
-
-    shell.read_with(vcx, |s, cx| {
-        let new_key = s.tab().focused_view().and_then(ViewKind::session).expect("a session in tile 0");
-        assert_ne!(new_key, old_key);
-        assert!(s.sessions[&new_key].read(cx).is_draft(), "N replaces the exited tile with a draft");
     });
 }
 

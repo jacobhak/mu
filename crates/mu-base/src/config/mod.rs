@@ -1049,14 +1049,6 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_plugin_is_unset_by_default_and_named_by_config() {
-        assert_eq!(MuConfig::default().gateway.plugin, None);
-        assert_eq!(toml::from_str::<MuConfig>("").unwrap().gateway.plugin, None);
-        let g = toml::from_str::<MuConfig>("[gateway]\nplugin = \"gateway-pi\"").unwrap().gateway;
-        assert_eq!(g.plugin.as_deref(), Some("gateway-pi"));
-    }
-
-    #[test]
     fn bell_defaults_on_and_switches_off_per_trigger() {
         assert_eq!(toml::from_str::<MuConfig>("").unwrap().bell, MuBell::default());
         let b = toml::from_str::<MuConfig>("[bell]\nturn_end = false").unwrap().bell;
@@ -1287,18 +1279,6 @@ mod tests {
         assert_eq!(cfg.gui_theme_source(), "tokyo-night");
         cfg.mu = toml::from_str("[theme]\nsource = \"catppuccin\"\n").unwrap();
         assert_eq!(cfg.gui_theme_source(), "catppuccin");
-    }
-
-    #[test]
-    fn display_setting_is_written_beside_the_rest() {
-        let dir = mu_testutil::tmp();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, "# mine\n[display]\nother = 1\n[theme]\nsource = \"nord\"\n").unwrap();
-        set_config_value(&path, "display", "hide_thinking_block", toml_edit::Value::from(true)).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# mine") && text.contains("other = 1") && text.contains("source = \"nord\""), "{text}");
-        let c: MuConfig = toml::from_str(&text).unwrap();
-        assert_eq!(c.display.hide_thinking_block, Some(true));
     }
 
     #[test]

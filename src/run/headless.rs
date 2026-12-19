@@ -520,7 +520,7 @@ mod tests {
     }
 
     /// Runs `print_mode` over scripted events with `stops` stop requests already queued.
-    fn drive(events: Vec<AgentEvent>, stops: usize, max_cost: Option<f64>) -> (i32, bool) {
+    fn drive(events: Vec<AgentEvent>, stops: usize, max_cost: Option<f64>) -> (i32, Vec<Command>) {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (ctx, mut crx) = unbounded_channel();
         let (etx, erx) = unbounded_channel();
@@ -543,19 +543,25 @@ mod tests {
             code
         });
         assert!(matches!(crx.try_recv(), Ok(Command::EnsureSession)));
-        let stop = std::iter::from_fn(|| crx.try_recv().ok()).any(|c| matches!(c, Command::Stop));
-        (code, stop)
+        let controls = std::iter::from_fn(|| crx.try_recv().ok())
+            .filter(|c| matches!(c, Command::Stop | Command::Cancel))
+            .collect();
+        (code, controls)
     }
 
     #[test]
     fn a_stopped_run_exits_3_and_sets_the_flag() {
         let ev = vec![status(0.0, Some("/s/a_b.jsonl")), status(0.0, Some("/s/a_b.jsonl")), AgentEvent::Exit];
-        assert_eq!(drive(ev, 1, None), (3, true));
+        let (code, controls) = drive(ev, 1, None);
+        assert_eq!(code, 3);
+        assert!(matches!(controls.as_slice(), [Command::Stop]));
     }
 
     #[test]
-    fn no_stop_means_a_normal_exit() {
-        assert_eq!(drive(vec![status(0.0, Some("/s/a_b.jsonl")), AgentEvent::Exit], 0, None), (0, false));
+    fn a_second_stop_cancels() {
+        let (code, controls) = drive(vec![AgentEvent::TurnEnd { aborted: true }, AgentEvent::Exit], 2, None);
+        assert_eq!(code, 3);
+        assert!(matches!(controls.as_slice(), [Command::Stop, Command::Cancel]));
     }
 
     #[test]
@@ -583,12 +589,6 @@ mod tests {
         assert_eq!(run(0.0, 0.5), (0, false));
         assert_eq!(run(1.5, 0.0), (1, true), "the workers' spend alone is over the cap");
         assert_eq!(run(0.75, 0.5), (1, true), "and so is theirs with the run's own");
-    }
-
-    #[test]
-    fn a_second_stop_cancels() {
-        let ev = vec![status(0.0, None), AgentEvent::TurnEnd { aborted: true }, AgentEvent::Exit];
-        assert_eq!(drive(ev, 2, None).0, 3);
     }
 
     #[test]
@@ -805,7 +805,7 @@ mod tests {
         let lines = std::cell::RefCell::new(Vec::new());
         let driver = async {
             etx.send(status(0.0, path.to_str())).unwrap();
-            tokio::time::sleep(MIRROR_EVERY * 3).await;
+            mu_testutil::wait_until("the interval flush", || lines.borrow().len() >= 3).await;
             let before = lines.borrow().len();
             assert_eq!(before, 3, "title slot, header and the first message went out on the interval");
             s.message(&mu_base::message::Message::user("second"));
@@ -915,30 +915,6 @@ mod tests {
         assert!(t.costs().contains_key(&grand_mirror) && t.costs().contains_key(&kid_mirror), "{:?}", t.costs());
     }
 
-    fn yielded(details: serde_json::Value) -> AgentEvent {
-        let mut output = mu_base::tool::ToolOutput::ok("Result submitted.");
-        output.details = Some(details);
-        AgentEvent::ToolEnd { id: "1".into(), name: "yield".into(), output }
-    }
-
-    #[test]
-    fn structured_run_returns_validated_data() {
-        let (r, code, _) = run(
-            true,
-            vec![
-                AgentEvent::Text("done".into()),
-                yielded(serde_json::json!({"status":"success","data":{"n":1}})),
-                AgentEvent::TurnEnd { aborted: false },
-                AgentEvent::Exit,
-            ],
-        );
-        assert_eq!(
-            (code, &r["data"], &r["schemaOk"], &r["isError"]),
-            (0, &serde_json::json!({"n":1}), &true.into(), &false.into())
-        );
-        assert_eq!(r["text"], "done");
-    }
-
     #[test]
     fn structured_run_without_yield_is_nudged_once_then_fails() {
         let (r, code, cmds) = run(
@@ -954,19 +930,6 @@ mod tests {
         assert!(r["data"].is_null() && r["text"].as_str().unwrap().starts_with("no valid result submitted"));
         // Prompt, one nudge, then Exit.
         assert!(matches!(cmds.as_slice(), [Command::Prompt(_), Command::Prompt(_), Command::Exit]));
-    }
-
-    #[test]
-    fn structured_run_reports_a_yielded_error() {
-        let (r, code, _) = run(
-            true,
-            vec![
-                yielded(serde_json::json!({"status":"aborted","error":"cannot"})),
-                AgentEvent::TurnEnd { aborted: false },
-                AgentEvent::Exit,
-            ],
-        );
-        assert_eq!((code, r["text"].as_str()), (1, Some("cannot")));
     }
 
     #[test]

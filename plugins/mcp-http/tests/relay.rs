@@ -538,7 +538,7 @@ async fn bad_headers_are_rejected_without_echoing_the_value() {
 
 /// Manual: serves the test MCP server for two minutes, for measuring the bridge's RSS.
 #[tokio::test(flavor = "current_thread")]
-#[ignore]
+#[ignore = "manual: serves the MCP fixture for bridge RSS measurement"]
 async fn serve_for_measurement() {
     let url = start_server(Arc::new(Shared::default())).await;
     println!("URL={url}");

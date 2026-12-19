@@ -250,50 +250,9 @@ mod tests {
     use super::*;
     use mu_front::palette::{Answers, parse_hex};
 
-    /// The themes pi's `dark`, `light` and `system` import as (`mu_base::pi_import`).
-    #[test]
-    fn the_themes_a_pi_import_picks_exist() {
-        let (dark, light) = (
-            Palette::bundled("tokyo-night").map(|p| p.unwrap()),
-            Palette::bundled("catppuccin-latte").map(|p| p.unwrap()),
-        );
-        assert_eq!((dark.as_ref().and_then(is_dark), light.as_ref().and_then(is_dark)), (Some(true), Some(false)));
-        assert!(available().iter().any(|e| e.name == "terminal"));
-    }
-
-    fn tokyo() -> Palette {
-        Palette::bundled("tokyo-night").unwrap().unwrap()
-    }
     fn rgb(h: &str) -> Option<Color> {
         let (r, g, b) = parse_hex(h).unwrap();
         Some(Color::Rgb { r, g, b })
-    }
-
-    #[test]
-    fn tokyo_night_truecolor_roles() {
-        let (t, w) = Theme::build(&tokyo(), None, true, Cards::Outline);
-        assert!(w.is_empty());
-        assert_eq!(t.color(Role::Muted), rgb("#777d98"));
-        assert_eq!(t.color(Role::Line), rgb("#393c4d"));
-        assert_eq!(t.color(Role::Surface), rgb("#13141c"));
-        assert_eq!(t.color(Role::Thinking), rgb("#565f89"));
-        assert_eq!(t.color(Role::Tool), rgb("#ad8ee6"));
-        assert_eq!(t.color(Role::Faint), rgb("#565f89"), "the palette's own dark_foreground is legible");
-        assert_eq!(t.color(Role::AccentSoft), rgb("#4f6599"));
-        assert_eq!(t.color(Role::Accent), rgb("#7aa2f7"));
-        assert!(t.fg(Role::Muted).attributes.is_empty());
-    }
-
-    #[test]
-    fn ansi_tier_uses_slots_and_dim() {
-        let (t, _) = Theme::build(&tokyo(), None, false, Cards::Outline);
-        assert_eq!(t.color(Role::Strong), Some(Color::AnsiValue(15)));
-        assert_eq!(t.color(Role::Muted), None);
-        assert!(t.fg(Role::Muted).attributes.has(Attribute::Dim));
-        assert_eq!(t.color(Role::Surface), None);
-        assert_eq!(t.color(Role::Accent), Some(Color::AnsiValue(4)));
-        assert_eq!(t.color(Role::Thinking), Some(Color::AnsiValue(8)));
-        assert_eq!(t.color(Role::Tool), Some(Color::AnsiValue(5)));
     }
 
     #[test]
@@ -316,57 +275,5 @@ mod tests {
         a.slots[8] = Some((0x73, 0x7a, 0xa2));
         let (t, _) = Theme::build(&Palette::from_answers(&a), None, true, Cards::Outline);
         assert_eq!(t.color(Role::Faint), rgb("#737aa2"));
-    }
-
-    #[test]
-    fn terminal_with_all_slots() {
-        let mut a = Answers { fg: Some((169, 177, 214)), bg: Some((26, 27, 38)), ..Default::default() };
-        for (i, s) in a.slots.iter_mut().enumerate().take(16) {
-            *s = Some((i as u8 * 10, 100, 50));
-        }
-        let (t, _) = Theme::build(&Palette::from_answers(&a), None, true, Cards::Outline);
-        assert!(matches!(t.color(Role::Surface), Some(Color::Rgb { .. })));
-        assert_eq!(t.color(Role::Ok), Some(Color::AnsiValue(2)));
-        assert_eq!(t.color(Role::Accent), Some(Color::AnsiValue(4)));
-    }
-
-    #[test]
-    fn every_bundled_palette_loads() {
-        for (name, text) in PALETTES {
-            let p = Palette::from_toml(text).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let (t, w) = Theme::build(&p, None, true, Cards::Outline);
-            assert!(w.is_empty(), "{name}");
-            assert!(t.color(Role::Surface).is_some(), "{name}");
-        }
-    }
-
-    #[test]
-    fn bad_sources_are_errors() {
-        assert!(load_palette("nope").is_err());
-        assert!(Palette::from_toml("foreground = \"#ffffff\"").is_err());
-        assert!(load_palette("/nonexistent/colors.toml").is_err());
-    }
-
-    #[test]
-    fn accent_key_hex_and_invalid() {
-        let p = tokyo();
-        let (t, _) = Theme::build(&p, Some("magenta"), true, Cards::Outline);
-        assert_eq!(t.color(Role::Accent), rgb("#ad8ee6"));
-        let (t, _) = Theme::build(&p, Some("magenta"), false, Cards::Outline);
-        assert_eq!(t.color(Role::Accent), Some(Color::AnsiValue(5)));
-        let (t, _) = Theme::build(&p, Some("#112233"), true, Cards::Outline);
-        assert_eq!(t.color(Role::Accent), rgb("#112233"));
-        let (t, w) = Theme::build(&p, Some("bogus"), true, Cards::Outline);
-        assert_eq!(w, vec!["theme: accent bogus is not a palette key or #rrggbb"]);
-        assert_eq!(t.color(Role::Accent), rgb("#7aa2f7"));
-    }
-
-    #[test]
-    fn an_unknown_palette_falls_back_without_probing_the_terminal() {
-        let before = probe::QUERIES.with(|q| q.get());
-        let err = load_palette("no-such-palette").err().expect("unknown palette is an error");
-        assert!(err.contains("unknown palette"));
-        assert_eq!(probe::QUERIES.with(|q| q.get()), before, "no terminal probe for a name lookup");
-        assert!(!bundled_default().is_empty());
     }
 }

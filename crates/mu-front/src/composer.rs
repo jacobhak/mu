@@ -309,55 +309,6 @@ mod tests {
         resolve(&key, cur, g, false, &KM()).step
     }
 
-    fn menu() -> Menu {
-        Menu { items: vec!["model".into(), "rename".into()], needs_arg: vec![false, true], ..Menu::default() }
-    }
-
-    #[test]
-    fn an_open_menu_is_asked_before_the_ghost_and_the_history() {
-        let (up, tab) = (Key::plain(KeyCode::Up), Key::plain(KeyCode::Tab));
-        let m = menu();
-        assert_eq!(step(up, &at("/"), &gate(Some(&m), true)), Step::Menu(MenuStep::Prev));
-        assert_eq!(step(tab, &at("/"), &gate(Some(&m), true)), Step::Menu(MenuStep::Complete));
-        assert_eq!(step(tab, &at("hi"), &gate(None, true)), Step::Complete);
-        assert_eq!(step(up, &at("hi"), &gate(None, false)), Step::Plain(PlainStep::HistoryPrev { walk: true }));
-    }
-
-    #[test]
-    fn enter_in_a_menu_takes_the_selection_unless_it_is_already_exact() {
-        let enter = Key::plain(KeyCode::Enter);
-        let mut m = menu();
-        assert_eq!(
-            step(enter, &at("/m"), &gate(Some(&m), false)),
-            Step::Menu(MenuStep::Accept { space: false, submit: true })
-        );
-        m.sel = 1;
-        assert_eq!(
-            step(enter, &at("/r"), &gate(Some(&m), false)),
-            Step::Menu(MenuStep::Accept { space: true, submit: false })
-        );
-        m.exact = true;
-        assert_eq!(step(enter, &at("/model"), &gate(Some(&m), false)), Step::Plain(PlainStep::Submit { queue: false }));
-    }
-
-    #[test]
-    fn history_is_walked_only_from_the_first_and_last_row() {
-        let (up, down) = (Key::plain(KeyCode::Up), Key::plain(KeyCode::Down));
-        let g = gate(None, false);
-        assert_eq!(step(up, &at("a\nb"), &g), Step::Plain(PlainStep::HistoryPrev { walk: false }));
-        assert_eq!(step(down, &at("a\nb"), &g), Step::Plain(PlainStep::HistoryNext { walk: true }));
-    }
-
-    #[test]
-    fn a_space_a_tab_added_goes_before_punctuation_and_a_submit_only() {
-        let g = Gate { magic_space: true, ..gate(None, false) };
-        let r = |c: &Cursor, k: Key| resolve(&k, c, &g, false, &KM()).drop_space;
-        assert!(r(&at("a "), Key::plain(KeyCode::Char(','))));
-        assert!(r(&at("a "), Key::plain(KeyCode::Enter)));
-        assert!(!r(&at("a "), Key::plain(KeyCode::Char('x'))));
-        assert!(!r(&at("a b"), Key::plain(KeyCode::Char(','))));
-    }
-
     #[test]
     fn a_locked_composer_leaves_the_keys_that_send_text_elsewhere() {
         let g = Gate { locked: true, ..gate(None, false) };

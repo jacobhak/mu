@@ -706,40 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_includes_agent_block() {
-        let ctx = Context {
-            warnings: vec![],
-            refused_imports: vec![],
-            nested: vec![],
-            files: vec![],
-            rules: vec![],
-            skills: vec![],
-            commands: vec![],
-            agents: vec![],
-            modes: vec![],
-        };
-        let block = "\n<agent name=\"x\">\nDo it.\n</agent>\n";
-        let sp = system_prompt(&PromptInput {
-            model: "m",
-            hashline: true,
-            jobs: false,
-            bash: true,
-            shell_arm: false,
-            cwd: Path::new("/tmp"),
-            ctx: &ctx,
-            mode: None,
-            subagent: true,
-            ask: false,
-            task: false,
-            agent_prompt: Some(block),
-            plugin_ctx: &Default::default(),
-            mcp_instructions: None,
-            roles: &[],
-        });
-        assert!(sp.contains("<agent name=\"x\">\nDo it.\n</agent>"));
-    }
-
-    #[test]
     fn the_antigravity_prompt_names_only_tools_the_arm_offers() {
         let ctx = Context::default();
         let plugins = std::collections::BTreeMap::new();

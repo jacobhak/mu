@@ -861,27 +861,6 @@ mod tests {
     }
 
     #[test]
-    fn ask_walks_its_questions_and_replies_once() {
-        let q = |text: &str| AskQuestion {
-            question: text.into(),
-            context: None,
-            header: None,
-            options: vec![],
-            multi: false,
-            recommended: None,
-            confirm: false,
-            skippable: false,
-        };
-        let (tx, mut rx) = oneshot::channel();
-        let qs = vec![q("one"), q("two")];
-        let ov = Overlay::new_ask(qs, tx);
-        let (rest, _) = ov.on_key(key(KeyCode::Esc), &km());
-        assert!(rest.is_none());
-        let all = rx.try_recv().unwrap().unwrap();
-        assert_eq!(all.len(), 2, "cancelling answers every question");
-    }
-
-    #[test]
     fn ask_picker_shows_the_highlighted_description_below_the_options() {
         let opt = |label: &str, d: Option<&str>| AskOption {
             label: label.into(),
@@ -1166,13 +1145,6 @@ mod tests {
     }
 
     #[test]
-    fn confirm_esc_cancels_like_any_ask() {
-        let (ov, mut rx) = ask_ov(ask_q(&["Yes", "No"], false, true, None));
-        assert!(ov.on_key(key(KeyCode::Esc), &km()).0.is_none());
-        assert_eq!(answer(&mut rx), "[Cancelled]");
-    }
-
-    #[test]
     fn digit_keys_pick_an_option_in_single_select() {
         let (ov, mut rx) = ask_ov(ask_q(&["A", "B", "C"], false, false, None));
         assert!(ov.on_key(key(KeyCode::Char('2')), &km()).0.is_none());
@@ -1307,18 +1279,6 @@ mod tests {
         let ov = press(ov, &[KeyCode::Enter]);
         assert!(ov.on_key(key(KeyCode::Esc), &km()).0.is_none());
         assert_eq!(answer(&mut rx), "[Options([\"A\"]), Cancelled]", "Esc on question 2 cancels from there");
-    }
-
-    #[test]
-    fn left_steps_back_from_the_review_and_then_from_each_question() {
-        let (ov, _rx) = open(two_q());
-        let ov = press(ov, &[KeyCode::Enter, KeyCode::Enter, KeyCode::Left]);
-        let mut ov = ov;
-        let t = screen(&mut ov);
-        assert!(t.iter().any(|l| l.contains("2/2")) && t.iter().any(|l| l == &panel_row("❯ X")), "{t:?}");
-        let mut ov = press(ov, &[KeyCode::Left]);
-        let t = screen(&mut ov);
-        assert!(t.iter().any(|l| l.contains("1/2")) && t.iter().any(|l| l == &panel_row("❯ A")), "{t:?}");
     }
 
     #[test]

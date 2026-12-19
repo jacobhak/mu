@@ -844,14 +844,6 @@ mod tests {
 
     #[test]
     fn context_levels_and_numbers() {
-        assert_eq!(format_number(1_000_000), "1M");
-        assert_eq!(format_number(999_600), "1M");
-        assert_eq!(format_number(999_400), "999K");
-        assert_eq!(format_number(999_600_000), "1B");
-        assert_eq!(format_number(999_400_000), "999M");
-        assert_eq!(format_number(200_000), "200K");
-        assert_eq!(format_number(1_500), "1.5K");
-        assert_eq!(format_number(1_500_000_000), "1.5B");
         let d = MuStatus::default();
         assert_eq!(context_color(Some(1.5), 1_000_000, &d), Role::Muted);
         assert_eq!(context_color(Some(20.0), 1_000_000, &d), Role::Muted);

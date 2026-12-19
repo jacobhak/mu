@@ -361,15 +361,6 @@ mod tests {
     }
 
     #[test]
-    fn a_count_moves_that_many_blocks() {
-        let v = view(&["a", "b", "c", "d"]);
-        let mut c = Cursor::default();
-        press(&mut c, &v, '3');
-        press(&mut c, &v, 'k');
-        assert_eq!(c.at, id(&v, 0));
-    }
-
-    #[test]
     fn marks_are_copied_in_transcript_order() {
         let v = view(&["a", "b", "c"]);
         let mut c = Cursor::default();

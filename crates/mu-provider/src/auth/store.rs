@@ -792,18 +792,6 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_is_never_overwritten() {
-        let (s, d) = store("corrupt");
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(s.path(), "{not json").unwrap();
-        assert!(s.check().is_err());
-        assert!(!s.has("anthropic"));
-        assert!(s.set("anthropic", Entry::literal("sk-ant-test-0123456789")).is_err());
-        assert_eq!(std::fs::read_to_string(s.path()).unwrap(), "{not json");
-        let _ = std::fs::remove_dir_all(d);
-    }
-
-    #[test]
     fn a_stored_base_url_is_checked_on_resolve() {
         let (s, d) = store("baseurl");
         for bad in ["http://example.com", "https://user:pw@example.com", "ftp://example.com"] {

@@ -107,7 +107,7 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `fold` | `z` | Sessions: fold or expand the selected group (or expand "Show more"). |
 | `open_port` | `o` | Jobs: forward the job's listening ports and open the first in the browser. |
 
-A transcript opened from either tab is context `jobs_view`:
+### jobs_view (a transcript opened from either tab)
 
 | Action | Default | |
 |---|---|---|
@@ -119,7 +119,9 @@ A transcript opened from either tab is context `jobs_view`:
 | `follow` | `f` | Pause or resume following. |
 | `kill` | `x` | Cancel the job being viewed. |
 
-The message prompt (Sessions, `message`) is context `jobs_input`; it sends with `submit` from `editor`:
+### jobs_input (the Sessions message prompt)
+
+Send with `submit` from `editor`.
 
 | Action | Default | |
 |---|---|---|
@@ -128,7 +130,9 @@ The message prompt (Sessions, `message`) is context `jobs_input`; it sends with 
 | `clear` | `ctrl+u` | |
 | `delete_word_back` | `ctrl+w` | |
 
-Confirmations (kill all, terminate) read context `jobs_confirm`; any other key cancels:
+### jobs_confirm (kill all, terminate)
+
+Any other key cancels.
 
 | Action | Default | |
 |---|---|---|
@@ -294,7 +298,9 @@ The document review (context `review`). Typing feedback uses the `editor` keys (
 | `confirm` | `enter` | Take the selected action. |
 | `open_in_tile` | `o` | The desktop app: show the document in a tile of its own. |
 
-The embedded terminal (context `terminal`); every other key goes to the command.
+### terminal (the embedded terminal)
+
+Every other key goes to the command.
 
 | Action | Default | |
 |---|---|---|
@@ -426,7 +432,7 @@ In the diff review form, `Tab`/`Shift+Tab` move between the text and buttons. On
 
 In the PR edit form, `Tab`/`Shift+Tab` move between fields, `↑`/`↓` and `Enter` choose from a picker, `Esc` closes the picker or cancels editing, and `Cmd+Enter`/`Ctrl+Enter` saves. On the form buttons, `←`/`→` move between buttons and `Enter`/`Space` activate the selected button. In a merge commit field, `Esc` returns focus to the panel without discarding the text.
 
-## wizards (login, custom providers, MCP)
+## wizard (login, custom providers, MCP)
 
 | Action | Default | |
 |---|---|---|

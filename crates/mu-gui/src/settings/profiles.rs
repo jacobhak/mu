@@ -224,21 +224,21 @@ fn the_keys_follow_the_window_the_user_is_in(cx: &mut TestAppContext) {
     let mut b = a.open_window(cx, Some("other"));
     bring_forward(&mut a);
     a.press("ctrl-alt-q");
-    a.wait_for("a settled window", |_| true);
+    a.drain();
     assert_eq!(tabs(&mut a), 1, "the default profile does not bind that key");
     a.press("cmd-t");
     a.wait_for("a new tab", |a| tabs(a) == 2);
 
     bring_forward(&mut b);
     b.press("cmd-t");
-    b.wait_for("a settled window", |_| true);
+    b.drain();
     assert_eq!(tabs(&mut b), 1, "the other profile unbinds the default key");
     b.press("ctrl-alt-q");
     b.wait_for("a new tab", |b| tabs(b) == 2);
 
     bring_forward(&mut a);
     a.press("ctrl-alt-q");
-    a.wait_for("a settled window", |_| true);
+    a.drain();
     assert_eq!(tabs(&mut a), 2, "the default profile's window is bound as it was");
     a.press("cmd-t");
     a.wait_for("a new tab", |a| tabs(a) == 3);
@@ -279,7 +279,7 @@ fn the_menu_bar_shows_the_window_the_user_is_in(cx: &mut TestAppContext) {
     let mut b = a.open_window(cx, Some("other"));
     let shown = |app: &mut App| app.vcx.update(|_, cx| menus::shown(cx)).expect("the menus are set");
     bring_forward(&mut a);
-    a.wait_for("a settled window", |_| true);
+    a.drain();
     let here = shown(&mut a);
     bring_forward(&mut b);
     b.press("ctrl-shift-b");

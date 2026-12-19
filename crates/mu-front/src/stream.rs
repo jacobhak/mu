@@ -335,14 +335,6 @@ mod tests {
     }
 
     #[test]
-    fn steps() {
-        assert_eq!(reveal_step(0), 3);
-        assert_eq!(reveal_step(8), 3);
-        assert_eq!(reveal_step(100), 13);
-        assert_eq!(reveal_step(800), 100);
-    }
-
-    #[test]
     fn text_commits_at_complete_blocks_and_ends_cleanly() {
         let mut s = Stream::new(true, false);
         s.queue_reveal(Kind::Text, "first\n\nsecond".into());

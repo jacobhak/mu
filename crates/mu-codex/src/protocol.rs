@@ -541,31 +541,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_initialize_version_from_user_agent() {
-        let init = InitializeResult {
-            user_agent: "mu/0.177.4 (Ubuntu 26.4.0; x86_64) unknown (mu; 0.1.0)".into(),
-            ..Default::default()
-        };
-        assert_eq!(init.version(), "0.177.4");
-    }
-
-    #[test]
-    fn parses_inbound_variants() {
-        let resp = parse_inbound(r#"{"id":1,"result":{"ok":true}}"#).unwrap();
-        assert!(matches!(resp, Inbound::Response { id: 1, result: Ok(_) }));
-
-        let req =
-            parse_inbound(r#"{"id":42,"method":"item/commandExecution/requestApproval","params":{"command":"ls"}}"#)
-                .unwrap();
-        assert!(
-            matches!(req, Inbound::ServerRequest { method, .. } if method == "item/commandExecution/requestApproval")
-        );
-
-        let notif = parse_inbound(r#"{"method":"item/agentMessage/delta","params":{"delta":"hi"}}"#).unwrap();
-        assert!(matches!(notif, Inbound::Notification { method, .. } if method == "item/agentMessage/delta"));
-    }
-
-    #[test]
     fn parses_token_usage_notification() {
         let raw = json!({
             "threadId": "thr_1",

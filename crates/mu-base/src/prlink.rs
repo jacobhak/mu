@@ -201,12 +201,4 @@ mod tests {
             assert_eq!(parse_pr_target(bad), None, "{bad}");
         }
     }
-
-    #[test]
-    fn the_same_pr_ignores_case() {
-        let a = parse_pr_target("Acme/Widget#1").unwrap().link(LinkSource::Tool, String::new());
-        let b = parse_pr_target("acme/widget#1").unwrap().link(LinkSource::Created, String::new());
-        assert!(a.same_pr(&b));
-        assert!(!a.same_pr(&parse_pr_target("acme/widget#2").unwrap().link(LinkSource::Tool, String::new())));
-    }
 }

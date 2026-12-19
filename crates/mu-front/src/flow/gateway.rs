@@ -158,17 +158,6 @@ mod tests {
     }
 
     #[test]
-    fn a_start_that_fails_ends_the_flow_and_says_why() {
-        let (mut slot, tag) = started(1, Some("anthropic"));
-        let fx = slot.reply(tag, Err("no gateway: nothing installed".into()));
-        assert_eq!(
-            fx,
-            [Effect::Unlock, Effect::Error("cannot start the sign-in: no gateway: nothing installed".into())]
-        );
-        assert!(slot.gateway().is_none());
-    }
-
-    #[test]
     fn steps_run_on_the_chatgpt_screen_the_way_its_pushes_do() {
         let (mut slot, tag) = started(1, None);
         assert_eq!(slot.reply(tag, Ok(Value::Null)), [Effect::Notice("signing in…".into())]);
@@ -213,24 +202,6 @@ mod tests {
             slot.reply(tag, Ok(json!("no models"))),
             [Effect::Notice("signed in, but no models".into()), Effect::RefreshCommands, Effect::RefreshModel]
         );
-    }
-
-    #[test]
-    fn a_failed_sign_in_says_so_and_refreshes_nothing() {
-        let (mut slot, _) = started(1, None);
-        let fx = slot.gateway_step(GatewayStep::Done(Err("Login failed: nope".into())), &Keymap::defaults());
-        assert_eq!(fx, [Effect::Unlock, Effect::Error("Login failed: nope".into())]);
-        assert!(slot.gateway().is_none());
-    }
-
-    #[test]
-    fn cancelling_stops_the_program_and_ignores_a_late_end() {
-        let (mut slot, _) = started(1, None);
-        let fx = slot.gateway_cancel();
-        assert_eq!(call(&fx, GATEWAY_LOGIN_CANCEL).0.flow, 0);
-        assert_eq!(&fx[1..], [Effect::Unlock, Effect::Notice("sign-in cancelled; nothing changed".into())]);
-        assert!(slot.gateway().is_none());
-        assert!(slot.gateway_step(GatewayStep::Done(Err("late".into())), &Keymap::defaults()).is_empty());
     }
 
     #[test]

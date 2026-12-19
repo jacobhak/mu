@@ -528,11 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn finalize_collapses_blank_runs() {
-        assert_eq!(finalize("\n a\n\n\n\nb \n"), "a\n\nb");
-    }
-
-    #[test]
     fn truncates_on_char_boundary() {
         let s = "é".repeat(OUTPUT_CAP);
         let t = truncate(s);

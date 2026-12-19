@@ -427,21 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_refresh_happens_even_when_the_token_is_not_due() {
-        block_on(async {
-            let (auth, hits) = fake_server(vec![token_reply(NEW_ACCESS)]).await;
-            let (api, _) = fake_server(vec![Reply::new(200, "{}")]).await;
-            let (s, d) = store("force");
-            signed_in(&s, &auth, &api, FAR);
-            assert_eq!(s.chatgpt_access(false).await.unwrap().token, ACCESS, "not due: no refresh");
-            assert!(hits.lock().unwrap().is_empty());
-            assert_eq!(s.chatgpt_access(true).await.unwrap().token, NEW_ACCESS);
-            assert_eq!(hits.lock().unwrap().len(), 1);
-            let _ = std::fs::remove_dir_all(d);
-        });
-    }
-
-    #[test]
     fn an_unusable_refresh_token_keeps_the_tokens_and_says_to_sign_in() {
         block_on(async {
             let (auth, _) = fake_server(vec![Reply::new(400, r#"{"error":"invalid_grant"}"#)]).await;

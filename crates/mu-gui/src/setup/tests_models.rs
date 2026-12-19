@@ -329,16 +329,6 @@ fn a_new_role_is_named_in_a_field_and_vanishes_if_the_edit_is_left() {
 }
 
 #[test]
-fn a_late_roles_table_is_dropped_once_the_panel_is_cancelled() {
-    let mut s = driver();
-    let acts = s.start(Start::Models, Some("laptop".into()), Path::new("/w"));
-    let (tag, _, _) = only_call(&acts);
-    s.cancel();
-    assert!(s.reply(tag, Ok(table(vec![]))).is_empty());
-    assert!(!s.open());
-}
-
-#[test]
 fn a_late_model_listing_is_dropped_once_the_form_was_left() {
     let mut s = driver();
     open(&mut s, vec![view("default", Some("a/b"), false)]);

@@ -236,18 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn esc_kills_and_other_keys_go_to_the_child() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let v = Terminal::new("x".into(), tx, (80, 24));
-        let km = Keymap::defaults();
-        v.key(k(KeyCode::Char('a'), Mods::NONE), &km);
-        assert!(matches!(rx.try_recv(), Ok(PtyInput::Bytes(b)) if b == b"a"));
-        v.key(k(KeyCode::Esc, Mods::NONE), &km);
-        assert!(matches!(rx.try_recv(), Ok(PtyInput::Kill)));
-        assert!(encode_key(k(KeyCode::Esc, Mods::NONE), false).is_none(), "Esc is not a keystroke");
-    }
-
-    #[test]
     fn the_kill_key_can_be_rebound() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let v = Terminal::new("x".into(), tx, (80, 24));

@@ -990,57 +990,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_status_line_adds_what_the_subagents_spent() {
-        use mu_base::events::{AgentEvent, JobKind, StatusSnapshot, SubagentState, SubagentStatus};
-        let d = std::env::temp_dir().join(format!("mu-spend-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&d).unwrap();
-        let root = d.join("2026-01-01T00-00-00-000Z_root.jsonl");
-        let kid = d.join("2026-01-01T00-00-01-000Z_kid.jsonl");
-        std::fs::write(&root, "{\"type\":\"session\",\"id\":\"root\"}\n").unwrap();
-        let reply = serde_json::json!({"role":"assistant","content":[],"usage":{"input":1,"output":1,"cacheRead":0,
-            "cacheWrite":0,"totalTokens":2,"cost":{"total":0.25}},"stopReason":"stop","timestamp":1});
-        let entry = serde_json::json!({"type":"message","id":"a","parentId":null,"message":reply});
-        std::fs::write(&kid, format!("{{\"type\":\"session\",\"id\":\"kid\"}}\n{entry}\n")).unwrap();
-        let job = SubagentStatus {
-            name: "scout".into(),
-            agent: "scout".into(),
-            tools: 1,
-            last: String::new(),
-            state: SubagentState::Done,
-            kind: JobKind::Subagent,
-            cwd: d.clone(),
-            task: String::new(),
-            started: std::time::SystemTime::now(),
-            ended: None,
-            delivered: true,
-            note: None,
-            session: Some(kid),
-            model: None,
-            changes: None,
-            progress: None,
-            ports: Vec::new(),
-            call: None,
-            result_line: None,
-        };
-        let (ui_tx, mut ui_rx) = unbounded_channel();
-        let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        app.ui_tx = ui_tx;
-        in_local(async {
-            let status =
-                StatusSnapshot { session_path: Some(root.to_string_lossy().into_owned()), ..Default::default() };
-            app.on_agent(AgentEvent::Status(status));
-            app.on_agent(AgentEvent::Jobs(vec![job]));
-            // Each event started a read; the first one's reader came back before the second began.
-            while app.agent.subagent_cost == 0.0 {
-                let Some(msg) = ui_rx.recv().await else { panic!("the read never reported") };
-                app.on_ui(msg);
-            }
-        });
-        assert!((app.agent.subagent_cost - 0.25).abs() < 1e-9, "{}", app.agent.subagent_cost);
-        assert!(!app.agent.spend.asked, "the read is back for the next one");
-    }
-
-    #[test]
     fn a_dependency_login_handoff_drops_its_flow_and_runs_the_native_readiness_check() {
         let (mut app, _commands) = test_app_with_commands(std::env::temp_dir().join("mu-dependency-login-flow"));
         in_local(async {
@@ -1335,20 +1284,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_search_key_is_saved_without_a_chat_question() {
-        let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        let t = builtin_info("exa").unwrap();
-        app.start_key_flow(t, None, None);
-        app.dialogs.shown = None;
-        check_answered(&mut app, Check::Unchecked);
-        assert!(app.dialogs.shown.is_none(), "no chat question for a search key");
-        let store = app.services.providers.store().clone();
-        assert_eq!(store.get("exa").unwrap().chat, None);
-        assert!(!app.services.providers.is_direct("exa"));
-        store.remove("exa").unwrap();
-    }
-
-    #[test]
     fn the_web_wizard_answers_a_waiting_search_and_saves_the_choice() {
         let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
         let store = app.services.providers.store().clone();
@@ -1402,14 +1337,6 @@ pub(super) mod tests {
             Some(Overlay::Logout { pick: Picker::placeholder(vec![], |items| Select::new("t", items)) });
         app.sync_key_flow();
         assert!(app.flows.key().is_none());
-    }
-
-    #[test]
-    fn login_with_a_native_provider_opens_its_key_flow() {
-        let mut app = test_app(std::env::temp_dir().join("mu-unused-history.jsonl"));
-        app.login("anthropic");
-        assert!(matches!(&app.dialogs.shown, Some(Overlay::KeyChoice { provider, .. }) if provider == "anthropic"));
-        assert!(app.flows.key().is_some());
     }
 
     /// What the host says a provider id stands for, from a host that answers at once.

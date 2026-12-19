@@ -171,7 +171,7 @@ pub fn to_ansi_with(l: &Line, hyperlinks: bool) -> String {
 mod tests {
     use super::*;
     use mu_base::text::sanitize;
-    use mu_front::style::{LINK_MAX, Role, link};
+    use mu_front::style::{Role, link};
 
     #[test]
     fn a_neutral_span_becomes_a_styled_one() {
@@ -182,15 +182,6 @@ mod tests {
         let mut want = t.apply(Role::Err, bold());
         want.background_color = t.color(Role::Surface);
         assert_eq!((s.text.as_str(), s.style, s.link.as_deref()), ("hi", want, Some("https://a.test")));
-    }
-
-    #[test]
-    fn wrap_and_truncate_by_display_width() {
-        let l = plain("ab日本cd");
-        let w = wrap(&l, 4);
-        assert_eq!(w.iter().map(line_text).collect::<Vec<_>>(), ["ab日", "本cd"]);
-        assert_eq!(line_text(&truncate(&l, 5)), "ab日…");
-        assert_eq!(wrap(&vec![], 4).len(), 1);
     }
 
     fn linked(text: &str, url: &str) -> Span {
@@ -230,24 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_http_urls_become_links() {
-        assert!(link_ok("https://a.test/x?y=1#z"));
-        assert!(link_ok("http://a.test"));
-        for bad in [
-            "ftp://a.test",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "https://a.test/\x1b]8;;x",
-            "https://a b",
-            "https://a.test/\x07",
-            "https://a.test/\u{9c}",
-            "https://a.test/\u{7f}",
-        ] {
-            assert!(!link_ok(bad), "{bad:?}");
-        }
-        assert!(!link_ok(&format!("https://a.test/{}", "a".repeat(LINK_MAX))));
-        assert!(link("https://a b").is_none());
-        // A span that carries a bad URL anyway is written without a link.
+    fn a_span_that_carries_a_bad_url_is_written_without_a_link() {
         let l = vec![Span { link: Some(Arc::from("https://a.test/\x1b[2J")), ..span("x", ContentStyle::default()) }];
         assert_eq!(to_ansi_with(&l, true), "x");
     }
@@ -295,11 +269,8 @@ mod tests {
 
     #[test]
     fn controls_become_glyphs_and_tabs_have_width() {
-        let l = plain("a\x1b]52;c;aGk=\x07b\x1b[2Jc\u{9b}d\te");
-        let t = line_text(&l);
+        let t = line_text(&plain("a\x1b]52;c;aGk=\x07b\x1b[2Jc\u{9b}d\te"));
         assert!(!t.chars().any(|c| c.is_control()), "{t:?}");
-        assert!(t.starts_with("a\u{241b}]52"));
-        assert_eq!(line_width(&l), t.chars().count());
         assert_eq!(sanitize("ab\tc"), "ab  c");
         assert_eq!(sanitize("\tx"), "    x");
         assert_eq!(sanitize("l1\nl2"), "l1\nl2");

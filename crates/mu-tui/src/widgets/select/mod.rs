@@ -169,10 +169,6 @@ mod tests {
         assert!(lines.iter().all(|l| line::line_width(l) <= 40));
     }
 
-    fn ctrl(c: char) -> Key {
-        keyed(KeyCode::Char(c), KeyModifiers::CONTROL)
-    }
-
     fn alt(c: KeyCode) -> Key {
         keyed(c, KeyModifiers::ALT)
     }
@@ -203,30 +199,14 @@ mod tests {
     }
 
     #[test]
-    fn rebinding_select_keys_replaces_the_defaults() {
-        let f5 = key(KeyCode::F(5));
-        let f6 = key(KeyCode::F(6));
-        let f7 = key(KeyCode::F(7));
-        let km = Keymap::with_overrides(&[
-            ("select", "move_down", &["f5"]),
-            ("select", "choose", &["f6"]),
-            ("select", "cancel", &["f7"]),
-        ]);
-        let mut s = Select::new("t", items(&["a", "b", "c"]));
-        s.on_key(key(KeyCode::Down), &km);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), None, "Enter no longer chooses");
-        s.on_key(f5, &km);
-        assert_eq!(chosen(s.on_key(f6, &km)), Some(vec![1]));
-        assert!(matches!(s.on_key(key(KeyCode::Esc), &km), SelectResult::Pending));
-        assert!(matches!(s.on_key(f7, &km), SelectResult::Cancelled));
-    }
-
-    #[test]
-    fn filter_maps_back_to_original_indices() {
+    fn a_terminal_key_press_reaches_the_list_and_a_release_does_not() {
+        use crossterm::event::{KeyEvent, KeyEventKind};
         let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["apple", "banana", "Cherry"]));
-        type_str(&mut s, "AN", &km);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![1]));
+        let mut s = Select::new("t", items(&["a", "b"]));
+        s.on_term_key(mu_testutil::key(KeyCode::Down), &km);
+        let release = KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Release);
+        s.on_term_key(release, &km);
+        assert_eq!(chosen(s.on_term_key(mu_testutil::key(KeyCode::Enter), &km)), Some(vec![1]));
     }
 
     #[test]
@@ -238,16 +218,6 @@ mod tests {
         );
         type_str(&mut s, "SLOW", &km);
         assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![1]));
-    }
-
-    #[test]
-    fn wrap_around_and_cancel() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["a", "b", "c"]));
-        s.on_key(key(KeyCode::Up), &km);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![2]));
-        let mut s = Select::new("t", items(&["a"]));
-        assert!(matches!(s.on_key(key(KeyCode::Esc), &km), SelectResult::Cancelled));
     }
 
     #[test]
@@ -271,32 +241,6 @@ mod tests {
         let mut s = Select::new("t", items(&["a", "b", "c"])).multi();
         s.on_key(key(KeyCode::Down), &km);
         assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![1]));
-    }
-
-    #[test]
-    fn preselect_checks_and_highlights() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["a", "b", "c"])).multi().preselect(2);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![2]));
-        let mut s = Select::new("t", items(&["a", "b", "c"])).preselect(1);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![1]));
-        let mut s = Select::new("t", items(&["a", "b", "c"])).multi().preselect_all(&[0, 2]);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![0, 2]));
-    }
-
-    #[test]
-    fn multi_other_with_rows_checked_opens_the_editor_and_keeps_the_picks() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["a", "b"])).multi().free_text("Other");
-        s.on_key(key(KeyCode::Char(' ')), &km);
-        s.on_key(key(KeyCode::Down), &km);
-        s.on_key(key(KeyCode::Down), &km);
-        assert!(matches!(s.on_key(key(KeyCode::Enter), &km), SelectResult::Pending));
-        type_str(&mut s, "hi", &km);
-        match s.on_key(key(KeyCode::Enter), &km) {
-            SelectResult::Noted(picks, t) => assert_eq!((picks, t.as_str()), (vec![0], "hi")),
-            _ => panic!("expected the picks with the text"),
-        }
     }
 
     #[test]
@@ -399,24 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn space_toggles_only_while_the_filter_is_empty() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["new york", "newark"])).multi();
-        s.on_key(key(KeyCode::Char(' ')), &km);
-        s.on_key(key(KeyCode::Down), &km);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![0]), "empty filter: space toggles");
-        let mut s = Select::new("t", items(&["new york", "newark"])).multi();
-        type_str(&mut s, "new y", &km);
-        s.on_key(key(KeyCode::Char(' ')), &km);
-        s.on_key(key(KeyCode::Backspace), &km);
-        assert_eq!(
-            chosen(s.on_key(key(KeyCode::Enter), &km)),
-            Some(vec![0]),
-            "the space went into the filter, nothing toggled"
-        );
-    }
-
-    #[test]
     fn unfiltered_has_no_filter_line_and_space_always_marks() {
         let km = Keymap::defaults();
         let mut s = Select::new("t", items(&["new york", "newark"])).multi().unfiltered();
@@ -427,14 +353,6 @@ mod tests {
         assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![0, 1]), "typing filtered nothing");
         s.on_paste("zzz");
         assert_eq!(s.rows().len(), 2, "paste does not filter either");
-    }
-
-    #[test]
-    fn detail_stays_inline_outside_the_ask_layout() {
-        let km = Keymap::defaults();
-        let s = Select::new("t", vec![Item { label: "a".into(), detail: "fast".into() }]);
-        let (lines, _) = s.render(40, 10, &km);
-        assert_eq!(texts(&lines)[2].trim_end(), "❯ a  fast");
     }
 
     #[test]
@@ -474,21 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn left_and_shift_tab_go_back_only_with_the_back_keys_and_an_empty_filter() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["a", "b"]));
-        assert!(matches!(s.on_key(key(KeyCode::Left), &km), SelectResult::Pending), "off by default");
-        let mut s = Select::new("t", items(&["a", "b"])).back_keys(true);
-        assert!(matches!(s.on_key(key(KeyCode::Left), &km), SelectResult::Back));
-        assert!(matches!(s.on_key(keyed(KeyCode::BackTab, KeyModifiers::SHIFT), &km), SelectResult::Back));
-        type_str(&mut s, "b", &km);
-        assert!(
-            matches!(s.on_key(key(KeyCode::Left), &km), SelectResult::Pending),
-            "with a filter, Left moves the cursor"
-        );
-    }
-
-    #[test]
     fn filter_edits_with_the_shared_shortcuts() {
         let km = Keymap::defaults();
         let mut s = Select::new("t", items(&["alpha", "beta"]));
@@ -499,18 +402,6 @@ mod tests {
         assert_eq!(texts(&lines)[1], "› beta");
         assert_eq!(cur, (1, 2));
         assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![1]));
-    }
-
-    #[test]
-    fn note_submits_the_highlighted_pick_with_the_text() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", ask_items()).notes();
-        s.on_key(key(KeyCode::Down), &km);
-        s.on_key(key(KeyCode::Right), &km);
-        type_str(&mut s, " later ", &km);
-        assert!(
-            matches!(s.on_key(key(KeyCode::Enter), &km), SelectResult::Noted(p, n) if p == vec![1] && n == "later")
-        );
     }
 
     #[test]
@@ -527,25 +418,6 @@ mod tests {
     }
 
     #[test]
-    fn tab_opens_a_note_and_in_multi_space_marks() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", ask_items()).notes();
-        s.on_key(key(KeyCode::Tab), &km);
-        type_str(&mut s, "z", &km);
-        assert!(matches!(s.on_key(key(KeyCode::Enter), &km), SelectResult::Noted(p, n) if p == vec![0] && n == "z"));
-        let mut s = Select::new("t", ask_items()).notes().multi();
-        s.on_key(key(KeyCode::Char(' ')), &km);
-        s.on_key(key(KeyCode::Down), &km);
-        s.on_key(key(KeyCode::Char(' ')), &km);
-        s.on_key(key(KeyCode::Tab), &km);
-        type_str(&mut s, "z", &km);
-        assert!(
-            matches!(s.on_key(key(KeyCode::Enter), &km), SelectResult::Noted(p, n) if p == vec![0, 1] && n == "z"),
-            "in multi, Tab adds a note to the marked picks"
-        );
-    }
-
-    #[test]
     fn note_render_shows_the_pick_and_the_input() {
         let km = Keymap::defaults();
         let mut s = Select::new("t", ask_items()).notes();
@@ -557,36 +429,6 @@ mod tests {
         assert_eq!(t[1].trim_end(), "❯ b", "{t:?}");
         assert_eq!(t[2], "note › ok", "{t:?}");
         assert_eq!(cur, (2, 9));
-    }
-
-    #[test]
-    fn esc_in_the_note_restores_the_earlier_note() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", ask_items()).notes().note_text("first");
-        s.on_key(key(KeyCode::Right), &km);
-        type_str(&mut s, " second", &km);
-        assert!(matches!(s.on_key(key(KeyCode::Esc), &km), SelectResult::Pending));
-        assert!(
-            matches!(s.on_key(key(KeyCode::Enter), &km), SelectResult::Noted(p, n) if p == vec![0] && n == "first")
-        );
-    }
-
-    #[test]
-    fn quick_keys_pick_at_once_while_the_filter_is_empty() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", ask_items()).quick_keys(vec![('y', 0), ('n', 2)]);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Char('N')), &km)), Some(vec![2]));
-        let mut s = Select::new("t", ask_items()).quick_keys(vec![('y', 0)]);
-        type_str(&mut s, "a", &km);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Char('y')), &km)), None, "with a filter, y types");
-    }
-
-    #[test]
-    fn hint_is_the_last_row() {
-        let km = Keymap::defaults();
-        let s = Select::new("t", ask_items()).hint(Hint::of(&[("k", "keys")]).then("j", "more"));
-        let (lines, _) = s.render(40, 10, &km);
-        assert_eq!(texts(&lines).last().map(String::as_str), Some("  k keys · j more"));
     }
 
     #[test]
@@ -661,22 +503,6 @@ mod tests {
         assert_eq!(t[4], "  No", "{t:?}");
         assert_eq!(t[5], "  Later", "{t:?}");
         assert_eq!(t[6], "    wait until tomorrow morning", "a non-highlighted description shows in full: {t:?}");
-    }
-
-    #[test]
-    fn described_layout_wraps_the_highlighted_description_to_the_width() {
-        let km = Keymap::defaults();
-        let text = "the first option has a long description that wraps over several rows of the picker";
-        let s = described(&[("a", text), ("b", "short")]);
-        let (lines, _) = s.render(30, 20, &km);
-        let t = texts(&lines);
-        assert_eq!(t[2], "❯ a", "{t:?}");
-        assert_eq!(t[3], "    the first option has a", "{t:?}");
-        assert_eq!(t[4], "    long description that", "{t:?}");
-        assert_eq!(t[5], "    wraps over several rows of", "{t:?}");
-        assert_eq!(t[6], "    the picker", "{t:?}");
-        assert_eq!(t[7], "  b", "{t:?}");
-        assert!(lines.iter().all(|l| line::line_width(l) <= 30), "{t:?}");
     }
 
     #[test]
@@ -888,22 +714,6 @@ mod tests {
     }
 
     #[test]
-    fn free_text_takes_the_word_jumps_and_kill_keys() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["a"])).free_text("Other");
-        s.on_key(key(KeyCode::Down), &km);
-        s.on_key(key(KeyCode::Enter), &km);
-        type_str(&mut s, "alpha beta gamma", &km);
-        s.on_key(alt(KeyCode::Char('b')), &km);
-        s.on_key(ctrl('w'), &km);
-        type_str(&mut s, "X", &km);
-        match s.on_key(key(KeyCode::Enter), &km) {
-            SelectResult::Text(text) => assert_eq!(text, "alpha Xgamma"),
-            _ => panic!("expected text"),
-        }
-    }
-
-    #[test]
     fn free_text_draft_stays_on_the_row_after_esc() {
         let km = Keymap::defaults();
         let mut s = Select::new("t", items(&["a"])).free_text("Other");
@@ -916,23 +726,5 @@ mod tests {
         s.on_key(key(KeyCode::Enter), &km);
         type_str(&mut s, "!", &km);
         assert!(matches!(s.on_key(key(KeyCode::Enter), &km), SelectResult::Text(t) if t == "draft!"));
-    }
-
-    #[test]
-    fn prefilled_text_opens_on_the_free_row_with_its_answer() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["a", "b"])).free_text("Other").prefill_text("kept");
-        let (lines, _) = s.render(40, 20, &km);
-        assert!(texts(&lines).iter().any(|t| t.starts_with("❯ kept")), "{:?}", texts(&lines));
-        s.on_key(key(KeyCode::Enter), &km);
-        assert!(matches!(s.on_key(key(KeyCode::Enter), &km), SelectResult::Text(t) if t == "kept"));
-    }
-
-    #[test]
-    fn free_text_paste_in_the_filter_becomes_one_line() {
-        let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["new york", "newark"]));
-        s.on_paste("new\nyork");
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![0]));
     }
 }

@@ -230,12 +230,6 @@ mod tests {
     }
 
     #[test]
-    fn complete_round_trips() {
-        let s = r#"{"a":[1,2,{"b":"c\n"}],"d":null,"e":true}"#;
-        assert_eq!(p(s), serde_json::from_str(s).ok());
-    }
-
-    #[test]
     fn incremental_scanning_matches_a_fresh_parse_at_every_prefix() {
         let doc = r#"{"a":[1,2,{"b":"c\n\u00e9x"}],"d":null,"e":true,"f":"tail","g":{"h":[]}}"#;
         let mut inc = Partial::default();

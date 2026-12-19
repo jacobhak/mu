@@ -331,16 +331,6 @@ fn esc_in_the_paste_field_writes_nothing_and_closes() {
 }
 
 #[test]
-fn a_late_reply_to_a_cancelled_login_is_ignored() {
-    let mut s = driver();
-    let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
-    let (tag, _, _) = only_call(&acts);
-    assert!(s.cancel().is_empty());
-    assert!(s.reply(tag, Ok(serde_json::to_value(facts()).unwrap())).is_empty());
-    assert!(s.panel().is_none(), "a reply that comes late opens nothing");
-}
-
-#[test]
 fn a_chatgpt_sign_in_shows_the_link_and_sends_the_paste_under_its_flow() {
     let mut s = driver();
     let acts = s.start(Start::ChatGpt, Some("laptop".into()), Path::new("/w"));

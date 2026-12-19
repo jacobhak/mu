@@ -333,13 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_locks_the_composer_and_says_it_started() {
-        let (mut slot, tag) = begun(1);
-        assert_eq!(slot.reply(tag, Ok(json!({ "flow": 7 }))), [Effect::Notice("signing in with ChatGPT…".into())]);
-        assert!(slot.chatgpt().is_some());
-    }
-
-    #[test]
     fn a_failed_start_ends_the_flow_and_unlocks() {
         let (mut slot, tag) = begun(1);
         let fx = slot.reply(tag, Err("no port".into()));

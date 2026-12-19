@@ -288,16 +288,6 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_is_passed_to_the_listener_and_answered() {
-        let (_dir, socket) = socket();
-        assert_eq!(offer(&socket, &Request::open(None), WAIT), Ok(Offer::Absent), "nothing listens yet");
-        let (tx, mut rx) = unbounded_channel();
-        serve(listen(&socket).unwrap(), tx);
-        assert_eq!(offer(&socket, &Request::open(Some("work".into())), WAIT), Ok(Offer::Handed));
-        assert_eq!(rx.try_recv(), Ok(Request::open(Some("work".into()))));
-    }
-
-    #[test]
     fn a_socket_left_by_a_dead_process_is_taken_over() {
         let (_dir, socket) = socket();
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();

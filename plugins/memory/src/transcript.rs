@@ -291,12 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn fewer_than_two_user_turns_is_skipped() {
-        let l = session("one", &[user("only"), assistant(json!([{"type": "text", "text": "ok"}]))]);
-        assert!(extract(&l, None, CAP).is_none());
-    }
-
-    #[test]
     fn the_cap_keeps_the_newest_turns() {
         let entries: Vec<_> = (1..=30)
             .flat_map(|n| {

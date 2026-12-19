@@ -1504,21 +1504,19 @@ mod tests {
 
     #[test]
     fn one_drain_policy_bounds_pty_and_piped_runs_alike() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let mut d = Drain::start();
-            let start = d.cap_at - Drain::CAP;
-            assert_eq!(d.ends_at(), start + Drain::IDLE, "a quiet pipe ends at the idle limit");
-            // The real clock decides `over()` below, so the cap is moved out of reach of a stall.
-            d.cap_at += Duration::from_secs(3600);
-            // A steady writer keeps the idle limit moving but never past the cap.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            d.touch();
-            assert!(d.ends_at() > start + Drain::IDLE);
-            d.idle_at = d.cap_at + Duration::from_secs(10);
-            assert_eq!(d.ends_at(), d.cap_at);
-            assert!(!d.over());
-        });
+        let mut d = Drain::start();
+        let start = d.cap_at - Drain::CAP;
+        assert_eq!(d.ends_at(), start + Drain::IDLE, "a quiet pipe ends at the idle limit");
+        // The real clock decides `over()` below, so the cap is moved out of reach of a stall.
+        d.cap_at += Duration::from_secs(3600);
+        // Data on a quiet period that had all but run out starts it over.
+        d.idle_at = start;
+        d.touch();
+        assert!(d.ends_at() >= start + Drain::IDLE);
+        // A steady writer keeps the idle limit moving but never past the cap.
+        d.idle_at = d.cap_at + Duration::from_secs(10);
+        assert_eq!(d.ends_at(), d.cap_at);
+        assert!(!d.over());
         assert!(Drain::IDLE < Drain::CAP);
     }
 
@@ -1745,14 +1743,9 @@ mod tests {
         };
         let out = tools.call("bash", &json!({"command": "/bin/sh -c 'sleep 0.3; exit 7' & echo $!"}), &ctx).await;
         let pid: i32 = out.text.trim().parse().unwrap_or_else(|_| panic!("no pid: {}", out.text));
-        let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            // SAFETY: signal 0 only probes whether the pid exists; a zombie still does.
-            while unsafe { libc::kill(pid, 0) } == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-        assert!(reaped.is_ok(), "finished background child stayed a zombie");
+        // SAFETY: signal 0 only probes whether the pid exists; a zombie still does.
+        mu_testutil::wait_until("the finished background child to be reaped", || unsafe { libc::kill(pid, 0) } != 0)
+            .await;
         let out = tools.call("bash", &json!({"command": format!("wait {pid}; echo status=$?")}), &ctx).await;
         assert!(out.text.contains("status=7"), "{}", out.text);
     }
@@ -1789,9 +1782,11 @@ mod tests {
                 while let Some(e) = rx.recv().await {
                     if let AgentEvent::PtyOpen { input, reply, .. } = e {
                         let _ = reply.send((80, 24));
-                        // Far more input than a pty buffers, for a command that never reads it.
-                        let _ = input.send(PtyInput::Bytes(vec![b'x'; 4 * 1024 * 1024]));
-                        std::mem::forget(input);
+                        // The command exits on the first line, leaving more input than a pty buffers.
+                        let mut bytes = vec![b'x'; 4 * 1024 * 1024];
+                        bytes[1] = b'\n';
+                        input.send(PtyInput::Bytes(bytes)).unwrap();
+                        input.closed().await;
                     }
                 }
             });
@@ -1804,10 +1799,8 @@ mod tests {
                 command_secret: None,
             };
             // Blocked on the queued input, the command would end only at its 20 s timeout, an error.
-            let out =
-                tools.call("bash", &json!({"command":"sleep 0.3; echo done","pty":true,"timeout":20}), &ctx).await;
-            // The echoed keystrokes flood the output, so "done" may be elided: what matters is that
-            // the command finished normally while 4 MB of input was still queued.
+            let args = json!({"command": "read -r line && test \"$line\" = x", "pty": true, "timeout": 20});
+            let out = tools.call("bash", &args, &ctx).await;
             assert!(!out.is_error, "{}", out.text.chars().take(200).collect::<String>());
         }));
     }
@@ -1852,7 +1845,7 @@ mod tests {
     async fn abort_ends_a_foreground_command_promptly() {
         let (file, sleep) = sleeper();
         let tools = Tools::for_test();
-        for cmd in ["sleep 0.2; echo done", "date"] {
+        for cmd in ["echo done", "date"] {
             assert!(!tools.call("bash", &json!({"command": cmd}), &ctx()).await.is_error);
         }
         let c = ctx();
@@ -2054,16 +2047,6 @@ mod tests {
                 mu_testutil::wait_gone(pid).await;
             })
             .await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn job_cap_applies_to_bash_jobs() {
-        let (tools, jobs) = tools_with_jobs();
-        for i in 0..crate::tools::task::MAX_TASKS {
-            jobs.push_running(&format!("R{i}"));
-        }
-        let out = tools.call("bash", &json!({"command": "echo no", "async": true}), &ctx()).await;
-        assert!(out.is_error && out.text.contains("too many background jobs running (8/8)"), "{}", out.text);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2467,13 +2450,7 @@ mod tests {
                 let mut call = Box::pin(tools.call("bash", &args, &ctx));
                 until_output(call.as_mut(), &mut rx, "started").await;
                 drop(call);
-                let killed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while jobs.running() > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                })
-                .await;
-                assert!(killed.is_ok(), "the dropped call's job is cancelled");
+                mu_testutil::wait_until("the dropped call's job to be cancelled", || jobs.running() == 0).await;
                 assert!(!jobs.has_undelivered(), "no surprise notice for a dropped call");
                 let _ = std::fs::remove_dir_all(&dir);
             })

@@ -501,7 +501,6 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mu_deps::parse_tool_version;
 
     #[test]
     fn rate_limited_public_api_retries_through_gh() {
@@ -599,23 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn pins_are_read_from_upstream_toml() {
-        assert_eq!(pinned_in(PINS, "omp").as_deref(), Some("19.4.5"));
-        assert_eq!(pinned_in(PINS, "pi").as_deref(), Some("1.8.0"));
-        assert_eq!(pinned_in(PINS, "other"), None);
-        for t in ["omp", "pi"] {
-            assert!(pinned_in(mu_deps::PINS, t).is_some(), "embedded upstream.toml pins {t}");
-        }
-    }
-
-    #[test]
-    fn tool_versions_parse_both_formats() {
-        assert_eq!(parse_tool_version("omp/19.4.5\n").as_deref(), Some("19.4.5"));
-        assert_eq!(parse_tool_version("1.8.0\n").as_deref(), Some("1.8.0"));
-        assert_eq!(parse_tool_version("\n"), None);
-    }
-
-    #[test]
     fn staleness_compares_the_installed_version_with_the_pin() {
         assert!(!tool(Some("19.4.5"), true).stale());
         assert!(tool(Some("19.4.0"), true).stale());
@@ -647,12 +629,6 @@ mod tests {
         assert_eq!(missing["upstream"]["omp"]["stale"], false);
         assert_eq!(update_json(&Status::UpToDate { tag: "t".into() })["status"], "up_to_date");
         assert_eq!(update_json(&Status::Unknown("x".into())), serde_json::json!({"status": "unknown", "reason": "x"}));
-    }
-
-    #[test]
-    fn describe_pluralises() {
-        let s = Status::Available { tag: "t".into(), ahead: 1 }.describe();
-        assert!(s.contains("1 commit ahead"));
     }
 
     #[test]

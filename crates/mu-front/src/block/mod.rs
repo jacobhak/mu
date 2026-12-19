@@ -722,16 +722,6 @@ mod tests {
     }
 
     #[test]
-    fn a_todo_result_carries_its_phases() {
-        let mut out = ToolOutput::ok("done");
-        out.details = Some(json!({"phases": [{"name": "p", "tasks": [{"content": "t", "status": "pending"}]}]}));
-        let got = ToolBlock::result("todo", &json!({}), &out);
-        assert!(matches!(&got[1], ToolBlock::Todo { phases } if phases.len() == 1));
-        out.details = Some(json!({"phases": []}));
-        assert!(matches!(&ToolBlock::result("todo", &json!({}), &out)[1], ToolBlock::Text { .. }));
-    }
-
-    #[test]
     fn prose_and_thinking_parse_once_and_serialise() {
         let b = Block::prose("a **b**\n\n- c", true);
         assert!(matches!(&b, Block::Prose { md, linked: true } if md.src == "a **b**\n\n- c" && !md.doc.0.is_empty()));

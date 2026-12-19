@@ -503,14 +503,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn prune_skips_when_a_session_file_cannot_be_read() {
-        use std::os::unix::fs::PermissionsExt;
+    fn prune_skips_when_references_cannot_be_read() {
         let (p, [_, orphan, _]) = profile_with_blobs();
         let bad = p.join("sessions/x/bad.jsonl");
         std::fs::write(&bad, "{}").unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::read(&bad).is_ok() {
-            return; // running as root: permissions do not apply
+        std::fs::set_permissions(&bad, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&bad).is_ok() {
+            // Privileged runners bypass mode bits; force a directory read error instead.
+            std::os::unix::fs::symlink("inbox", p.join("inbox")).unwrap();
         }
         assert_eq!(prune_blobs(&p, std::time::SystemTime::now()), 0);
         assert!(orphan.exists());

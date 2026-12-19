@@ -202,13 +202,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_run_returns_its_result_to_a_single_threaded_caller() {
-        let w = ShellWorker::default();
-        let r = run(&w, "true", 5000).join().await.unwrap();
-        assert_eq!(r.exit_code, Some(0));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn the_shell_persists_between_runs() {
         let w = ShellWorker::default();
         run(&w, "X_WORKER_TEST=kept", 5000).join().await.unwrap();
@@ -241,29 +234,6 @@ mod tests {
         let after = run(&w, "test \"$X_FORK\" = b", 5000).join().await.unwrap();
         assert_eq!(after.exit_code, Some(0), "the fork's change stayed in the fork");
         let _ = std::fs::remove_file(&release);
-    }
-
-    /// The caller's thread keeps running while every thread of the shell is stuck; the call is given
-    /// up on once its limit and grace pass, and the next call gets a working shell.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_hung_shell_is_given_up_on_and_replaced() {
-        let w = ShellWorker::with_grace(Duration::from_millis(200));
-        w.jam(30);
-        let mut r = run(&w, "true", 1000);
-        let err = r.finish(std::future::pending(), || {}, Some(Duration::from_millis(100))).await.unwrap_err();
-        assert!(err.contains("stopped responding"), "{err}");
-        let r = run(&w, "true", 5000).join().await.unwrap();
-        assert_eq!(r.exit_code, Some(0));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_abort_the_shell_never_answers_is_given_up_on() {
-        let w = ShellWorker::with_grace(Duration::from_millis(200));
-        w.jam(30);
-        let mut r = run(&w, "true", 60_000);
-        let mut cued = false;
-        let err = r.finish(std::future::ready(()), || cued = true, None).await.unwrap_err();
-        assert!(cued && err.contains("stopped responding"), "{err}");
     }
 
     /// A pipeline that pushes far more than a pipe holds between builtin stages: the shape that

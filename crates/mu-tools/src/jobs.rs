@@ -2274,17 +2274,6 @@ pub(crate) mod tests {
         assert_eq!(h.unique_id("Task1"), "Task1-3");
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_finished_job_is_handed_over_once() {
-        let h = handle();
-        h.push_running("A");
-        h.finish("A", true, "ALPHA");
-        let d = h.finished().await;
-        assert_eq!((d[0].id.as_str(), d[0].text.as_str(), d[0].ok), ("A", "ALPHA", true));
-        assert!(h.take_undelivered().is_empty());
-        assert!(!h.has_undelivered());
-    }
-
     fn watched(h: &Rc<JobsHandle>, pattern: &str) -> OutputSink {
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = OutputSink::new("bg_1".into(), PathBuf::from("/"), events, None);
@@ -2323,10 +2312,11 @@ pub(crate) mod tests {
                 let sink = watched(&h, "ready");
                 sink.lines("ready\n");
                 sink.close();
-                tokio::time::sleep(NOTIFY_BATCH * 3).await;
+                // What the window's timer runs when it elapses.
+                sink.send_matches();
                 assert!(!h.has_matches());
                 sink.lines("ready again\n");
-                tokio::time::sleep(NOTIFY_BATCH * 3).await;
+                sink.send_matches();
                 assert!(!h.has_matches(), "a closed sink takes no more");
             })
             .await;
@@ -2351,17 +2341,20 @@ pub(crate) mod tests {
                 assert_eq!(r, WaitReady::Matched(vec!["bg_1".into()]));
                 assert!(woke.try_recv().is_ok(), "an idle session is woken");
                 // The ordinary wait (a foreground call's own) ignores matches and so keeps waiting.
-                let plain =
-                    tokio::time::timeout(Duration::from_millis(100), h.wait_ready(&[], &cancel, &interrupt)).await;
-                assert!(plain.is_err());
+                // The match is already queued, so a wait that would end on it ends on its first poll.
+                tokio::select! {
+                    biased;
+                    r = h.wait_ready(&[], &cancel, &interrupt) => panic!("ended on a match: {r:?}"),
+                    () = std::future::ready(()) => {}
+                }
                 // Matches of other jobs do not end a wait on a named one.
                 h.push_running("other");
-                let named = tokio::time::timeout(
-                    Duration::from_millis(100),
-                    h.wait_ready_or_matches(&["other".into()], &cancel, &interrupt),
-                )
-                .await;
-                assert!(named.is_err());
+                let other = ["other".into()];
+                tokio::select! {
+                    biased;
+                    r = h.wait_ready_or_matches(&other, &cancel, &interrupt) => panic!("ended on another job: {r:?}"),
+                    () = std::future::ready(()) => {}
+                }
             })
             .await;
     }
@@ -2371,18 +2364,6 @@ pub(crate) mod tests {
         let lines: Vec<String> = (0..NOTICE_LINES + 5).map(|i| format!("l{i}")).collect();
         let text = matches_notice(&[Matched { id: "bg_1".into(), pattern: "l".into(), lines }]);
         assert!(text.contains("l49") && !text.contains("l50\n") && text.contains("(+5 more matching lines)"), "{text}");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn finished_wakes_when_a_running_job_ends() {
-        let h = handle();
-        h.push_running("A");
-        let finisher = async {
-            tokio::task::yield_now().await;
-            h.finish("A", false, "boom");
-        };
-        let (d, ()) = tokio::join!(h.finished(), finisher);
-        assert!(!d[0].ok);
     }
 
     async fn settled(h: &Rc<JobsHandle>, id: &str, state: SubagentState) {

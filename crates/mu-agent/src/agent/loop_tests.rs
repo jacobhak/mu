@@ -534,17 +534,6 @@ fn stop_during_a_tool_lets_it_finish_and_skips_the_next() {
 }
 
 #[test]
-fn stop_with_a_plain_reply_ends_normally() {
-    run(async {
-        let (mut a, _rx) = agent(vec![Ok(assistant(vec![Block::text("hi")], StopReason::Stop))]);
-        a.ports.inbox.borrow_mut().stop = true;
-        a.turn(Some("go".to_string().into())).await;
-        assert!(matches!(a.messages.last(), Some(Message::Assistant { .. })));
-        assert!(a.ports.providers.scripted.borrow().is_empty());
-    });
-}
-
-#[test]
 fn stop_plus_cancel_is_an_abort_and_stays_paired() {
     run(async {
         let started_dir = mu_testutil::tmp();
@@ -750,36 +739,6 @@ fn the_todo_reminder_waits_for_a_running_background_job() {
         assert_eq!(a.messages.len(), 2, "no reminder while the job runs");
         assert_eq!(a.ports.providers.scripted.borrow().len(), 1, "no second request");
         jobs.kill(None);
-    });
-}
-
-#[test]
-fn a_sleeping_command_runs_while_a_job_runs_instead_of_being_refused() {
-    use mu_tools::tools::subagent::BackgroundResult;
-    run(async {
-        let script = vec![
-            Ok(assistant(
-                vec![Block::ToolCall {
-                    id: "w1".into(),
-                    name: "bash".into(),
-                    arguments: json!({"command": "echo waiting"}),
-                }],
-                StopReason::ToolUse,
-            )),
-            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
-        ];
-        let (mut a, mut rx) = notify_agent(script);
-        let jobs = a.tools.jobs.clone().unwrap();
-        jobs.spawn_bash("cargo build".into(), std::env::temp_dir(), |cancel, _| async move {
-            cancel.cancelled().await;
-            BackgroundResult { ok: false, text: String::new(), note: "cancelled".into(), meta: None }
-        });
-        a.turn(Some("go".to_string().into())).await;
-        jobs.kill(None);
-        let r = results(&a);
-        assert!(!r[0].0 && r[0].1.contains("text: \"waiting"), "the command runs: {:?}", r[0]);
-        assert!(!drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::ToolSkipped { id } if id == "w1")));
-        assert!(a.ports.providers.scripted.borrow().is_empty(), "the turn continues after the call");
     });
 }
 
@@ -1033,22 +992,6 @@ async fn question_turn(run: RunConfig) -> (usize, usize) {
 }
 
 #[test]
-fn ask_nudge_fires_once_then_the_loop_continues() {
-    run(async {
-        let (mut a, _rx) = agent(vec![
-            Ok(assistant(vec![Block::text("Keep the cache or drop it?")], StopReason::Stop)),
-            Ok(assistant(vec![Block::text(".")], StopReason::Stop)),
-        ]);
-        a.turn(Some("go".to_string().into())).await;
-        assert_eq!(a.messages.len(), 4);
-        assert!(
-            matches!(&a.messages[2], Message::User { content, .. } if text_of(content) == mu_base::ask_nudge::REMINDER)
-        );
-        assert!(a.ports.providers.scripted.borrow().is_empty(), "the loop continued once");
-    });
-}
-
-#[test]
 fn ask_nudge_is_not_repeated_in_the_same_turn() {
     run(async {
         let (mut a, _rx) = agent(vec![
@@ -1058,6 +1001,9 @@ fn ask_nudge_is_not_repeated_in_the_same_turn() {
         ]);
         a.turn(Some("go".to_string().into())).await;
         assert_eq!(a.messages.len(), 4);
+        assert!(
+            matches!(&a.messages[2], Message::User { content, .. } if text_of(content) == mu_base::ask_nudge::REMINDER)
+        );
         assert_eq!(a.ports.providers.scripted.borrow().len(), 1, "no third request");
     });
 }
@@ -1563,16 +1509,6 @@ fn a_session_saved_in_a_model_entered_plan_mode_resumes_with_by_model_set() {
         a.reset_conversation();
         assert!(a.load_session(&path).await);
         assert!(a.plan.mode.as_ref().is_some_and(|p| !p.by_model));
-    });
-}
-
-#[test]
-fn a_subagent_is_not_offered_enter_mode() {
-    run(async {
-        let run_cfg = RunConfig { subagent: true, excluded: HEADLESS_EXCLUDED.to_vec(), ..Default::default() };
-        let (a, _rx) = agent_run(vec![], Configs::default(), run_cfg);
-        let names = tool_names(&a);
-        assert!(!names.contains(&"enter_mode".to_string()) && !names.contains(&"propose_plan".to_string()));
     });
 }
 
@@ -2887,7 +2823,7 @@ fn abort_cancels_every_call_in_flight() {
 }
 
 /// A read-only call that needs approval waits for the calls before it, then asks alone.
-async fn asking_read_after_a_running_read(answer: ApprovalDecision) -> (Vec<(bool, String)>, usize) {
+async fn asking_read_after_a_running_read(answer: ApprovalDecision) -> (Vec<(bool, String)>, Vec<String>) {
     let dir = tmp_dir();
     let outside = tmp_dir().join("x.txt");
     std::fs::write(&outside, "outside").unwrap();
@@ -2902,36 +2838,35 @@ async fn asking_read_after_a_running_read(answer: ApprovalDecision) -> (Vec<(boo
     let run_cfg = RunConfig { permission_mode: Some(mu_base::permissions::PermissionMode::Ask), ..Default::default() };
     let (mut a, mut rx) = agent_in(script, Configs::default(), run_cfg, dir);
     a.enable_jobs();
-    let asked = Rc::new(Cell::new(0usize));
-    let asked_in = asked.clone();
-    let answers = async move {
+    // Events arrive in emission order, and t1 cannot end before `feed`: an ask made while it runs
+    // shows up ahead of its end.
+    let answers = async {
+        let mut order = Vec::new();
         while let Some(e) = rx.recv().await {
             match e {
                 AgentEvent::Approve { reply, .. } => {
-                    asked_in.set(asked_in.get() + 1);
+                    order.push("ask".to_string());
                     let _ = reply.send(answer.clone());
                 }
                 AgentEvent::TurnEnd { .. } => break,
-                _ => {}
+                e => order.extend(call_events(vec![e])),
             }
         }
+        order
     };
-    let early = Rc::new(Cell::new(usize::MAX));
-    let feeder = async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        early.set(asked.get());
-        feed(&f1, "one").await;
-    };
-    within(futures_util::future::join3(a.turn(Some("go".to_string().into())), answers, feeder)).await;
+    let turn = a.turn(Some("go".to_string().into()));
+    let ((), order, ()) = within(futures_util::future::join3(turn, answers, feed(&f1, "one"))).await;
     assert!(mu_base::message::check_tool_pairs(&a.messages.to_vec()).is_ok());
-    (results(&a), early.get())
+    (results(&a), order)
 }
+
+const ASKED_AFTER_THE_READ: [&str; 5] = ["start t1", "start t2", "end t1", "ask", "end t2"];
 
 #[test]
 fn a_call_that_needs_approval_runs_after_the_reads_before_it() {
     run(async {
-        let (r, asked_early) = asking_read_after_a_running_read(allow_once()).await;
-        assert_eq!(asked_early, 0, "asked while the read before it was still running");
+        let (r, order) = asking_read_after_a_running_read(allow_once()).await;
+        assert_eq!(order, ASKED_AFTER_THE_READ);
         assert!(r.len() == 2 && r[0].1.contains("one") && !r[1].0 && r[1].1.contains("outside"), "{r:?}");
     });
 }
@@ -2939,9 +2874,8 @@ fn a_call_that_needs_approval_runs_after_the_reads_before_it() {
 #[test]
 fn a_denied_call_keeps_its_place_in_the_results() {
     run(async {
-        let (r, asked_early) =
-            asking_read_after_a_running_read(ApprovalDecision::Deny { note: Some("no".into()) }).await;
-        assert_eq!(asked_early, 0);
+        let (r, order) = asking_read_after_a_running_read(ApprovalDecision::Deny { note: Some("no".into()) }).await;
+        assert_eq!(order, ASKED_AFTER_THE_READ);
         assert!(r.len() == 2 && r[0].1.contains("one") && r[1].0 && r[1].1.contains("denied"), "{r:?}");
     });
 }

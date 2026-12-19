@@ -416,7 +416,9 @@ mod tests {
             let p = Palette::bundled(name).unwrap().unwrap_or_else(|e| panic!("{name}: {e}"));
             let (t, w) = Paints::build(&p, None, true);
             assert!(w.is_empty(), "{name}");
-            assert!(t.paint(Role::Surface).is_some(), "{name}");
+            for (role, paint) in t.paint.iter().enumerate() {
+                assert!(paint.is_some(), "{name}: role {role}");
+            }
         }
     }
 
@@ -497,6 +499,7 @@ mod tests {
 
     #[test]
     fn the_default_palette_is_tokyo_night() {
-        assert!(Palette::bundled_default().has("background") && !Palette::bundled_default().is_empty());
+        let colors = |p: &Palette| Paints::build(p, None, true).0.paint;
+        assert_eq!(colors(&Palette::bundled_default()), colors(&tokyo()));
     }
 }

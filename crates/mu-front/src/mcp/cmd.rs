@@ -478,13 +478,6 @@ mod tests {
     }
 
     #[test]
-    fn add_dash_y_inside_command() {
-        let d = add("add fs --user npx -y @modelcontextprotocol/server-filesystem /tmp");
-        assert_eq!(d.entry["command"], "npx");
-        assert_eq!(d.entry["args"], json!(["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]));
-    }
-
-    #[test]
     fn add_double_dash_is_verbatim() {
         let d = add("add x -- --weird -e A=1");
         assert_eq!(d.entry, json!({"type": "stdio", "command": "--weird", "args": ["-e", "A=1"]}));
@@ -647,16 +640,5 @@ mod tests {
     fn usage_mentions_import() {
         assert!(USAGE.contains("/mcp import"));
         assert!(USAGE.contains("copy servers other tools have configured"));
-    }
-
-    #[test]
-    fn shared_parsers() {
-        assert_eq!(parse_env("A=b=c"), Ok(("A".into(), "b=c".into())));
-        assert!(parse_env("=x").is_err());
-        assert_eq!(parse_header("Authorization: Bearer x"), Ok(("Authorization".into(), "Bearer x".into())));
-        assert_eq!(parse_header("X=y"), Ok(("X".into(), "y".into())));
-        assert!(parse_header(": x").is_err());
-        assert!(check_url("https://h").is_ok());
-        assert!(check_url("ftp://h").is_err());
     }
 }

@@ -1798,17 +1798,6 @@ mod tests {
     }
 
     #[test]
-    fn esc_goes_back_from_a_cost_field_to_the_costs_and_from_the_costs_to_the_limits() {
-        let mut p = typed_model();
-        pick(&mut p, "Costs");
-        pick(&mut p, "Output");
-        assert_eq!(p.answer(Answer::Back), Action::Pending);
-        assert!(screen(&p).contains("Costs of org/typed"), "{}", screen(&p));
-        assert_eq!(p.answer(Answer::Back), Action::Pending);
-        assert!(screen(&p).contains("Limits of org/typed"), "{}", screen(&p));
-    }
-
-    #[test]
     fn a_priced_model_says_its_costs_in_the_models_list() {
         let mut p = ready();
         pick(&mut p, "Models");

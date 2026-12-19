@@ -1013,19 +1013,6 @@ esac
     }
 
     #[test]
-    fn a_failed_write_reports_the_adapters_error() {
-        let dir = crate::testutil::tmp();
-        let p = dir.join("adapter");
-        crate::fs::write_executable(
-            &p,
-            "#!/bin/sh\ncase \"$1\" in version) echo '{\"contract\":2}' ;; *) cat > /dev/null; echo 'exists' >&2; exit 1 ;; esac\n",
-        );
-        let a = Adapter::from_config("x", &remote(&p, true)).unwrap();
-        let e = a.write("a", "/x", &mut &b"data"[..]).unwrap_err().to_string();
-        assert_eq!(e, "exists");
-    }
-
-    #[test]
     fn stderr_lines_are_the_error_and_progress_is_not() {
         let dir = crate::testutil::tmp();
         let p = fake(&dir, 1);

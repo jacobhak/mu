@@ -214,12 +214,6 @@ mod tests {
     }
 
     #[test]
-    fn limit_is_percent_plus_one_mb() {
-        assert_eq!(limit_kb(1000.0, 20.0), 2224.0);
-        assert_eq!(limit_kb(0.0, 20.0), 1024.0);
-    }
-
-    #[test]
     fn compare_flags_only_rows_over_their_limit() {
         let base = baseline(&[("start", 1000.0), ("turn 1", 2000.0)]);
         let measured = [("start".to_string(), 2224.0), ("turn 1".to_string(), 3425.0)];

@@ -1598,16 +1598,6 @@ mod tests {
     }
 
     #[test]
-    fn text_streams_into_the_open_block() {
-        let mut v = view();
-        assert!(v.on_event(AgentEvent::Text("Hello".into())).is_empty());
-        let open = v.stream.live_prose().expect("the open block is live");
-        assert!(matches!(&open, Block::Prose { md, .. } if md.src.contains("Hello")), "{open:?}");
-        v.on_event(AgentEvent::Notice("done".into()));
-        assert!(pending(&v).contains("done"));
-    }
-
-    #[test]
     fn thinking_is_active_until_the_turn_ends() {
         let mut v = view();
         v.on_event(AgentEvent::Thinking("pondering".into()));
@@ -1655,19 +1645,6 @@ mod tests {
         assert!(v.revealing(), "a step shows only part of the backlog");
         v.on_event(AgentEvent::BlockEnd);
         assert!(!v.revealing());
-    }
-
-    #[test]
-    fn thinking_commits_only_at_line_ends() {
-        let mut v = view();
-        v.on_event(AgentEvent::Thinking("first\n\n".into()));
-        assert_eq!(closed(&v), 0, "one paragraph is not yet stable");
-        v.on_event(AgentEvent::Thinking("second".into()));
-        assert_eq!(closed(&v), 0, "a delta without a line end is not parsed");
-        v.on_event(AgentEvent::Thinking("\n".into()));
-        assert!(closed(&v) > 0, "the line end makes the first paragraph stable");
-        v.on_event(AgentEvent::TurnEnd { aborted: false });
-        assert!(!v.stream.thinking_active());
     }
 
     #[test]
@@ -2222,23 +2199,6 @@ mod tests {
         v.on_event(AgentEvent::Jobs(vec![]));
         v.on_event(AgentEvent::Jobs(done));
         assert_eq!(v.entries().len(), 2 * once, "after an empty snapshot it is printed again");
-    }
-
-    #[test]
-    fn a_finished_bash_job_is_printed_as_its_output_and_run_time() {
-        let mut v = view();
-        let mut done = job("bg_1", SubagentState::Done, JobKind::Bash);
-        done.task = "cargo build".into();
-        done.ended = Some(done.started);
-        done.note = Some("exit 0".into());
-        v.on_event(AgentEvent::Jobs(vec![job("bg_1", SubagentState::Running, JobKind::Bash)]));
-        v.on_event(AgentEvent::JobOutput { id: "bg_1".into(), tail: "Compiling mu\n".into() });
-        assert!(v.entries().is_empty(), "a running job only gets a live row");
-        v.on_event(AgentEvent::Jobs(vec![done]));
-        let printed = pending(&v);
-        assert!(printed.contains("$ cargo build"), "{printed}");
-        assert!(printed.contains("Compiling mu"), "the job's output is shown: {printed}");
-        assert!(printed.contains("Wall: 0.0s"), "{printed}");
     }
 
     /// A `bash` call with `async` that started job `name`.

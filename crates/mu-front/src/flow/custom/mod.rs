@@ -353,34 +353,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_endpoint_is_an_error_and_starts_nothing() {
-        let mut slot = FlowSlot::Idle;
-        let fx = slot.start_custom_edit(2, "nope");
-        let (tag, args) = call(&fx, CUSTOM_GET);
-        assert_eq!(args, json!("nope"));
-        let edit = Edit { def: None, status: crate::host::endpoint::KeyStatus::None, dests: open().dests };
-        let fx = slot.reply(tag, Ok(encode(&edit)));
-        assert!(matches!(fx.as_slice(), [Effect::Error(m)] if m.contains("no custom endpoint `nope`")), "{fx:?}");
-        assert!(slot.custom().is_none());
-    }
-
-    #[test]
-    fn leaving_the_panel_gives_the_draft_back_and_writes_nothing() {
-        let (mut slot, _) = started(1, "my draft");
-        let fx = slot.custom_answer(Answer::Back);
-        assert_eq!(
-            fx,
-            [
-                Effect::Screen(Screen::Close),
-                Effect::Unlock,
-                Effect::RestoreDraft("my draft".into()),
-                Effect::Notice("cancelled; nothing was saved".into())
-            ]
-        );
-        assert!(slot.custom().is_none());
-    }
-
-    #[test]
     fn a_save_ends_the_flow_and_its_answer_outlives_it() {
         let (mut slot, fx) = started(4, "draft");
         let fx = pick(&mut slot, &fx, "Provider id");

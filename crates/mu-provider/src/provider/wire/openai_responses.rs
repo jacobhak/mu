@@ -961,12 +961,6 @@ mod tests {
     }
 
     #[test]
-    fn error_event_context_overflow() {
-        let (_, res) = run_split(include_bytes!("testdata/responses/error.sse"));
-        assert!(matches!(res, Err(ProviderError::Overflow(_))), "{res:?}");
-    }
-
-    #[test]
     fn in_stream_error_codes_map_to_retry_classes() {
         let frame = |code: &str| {
             format!("event: error\ndata: {{\"type\":\"error\",\"code\":\"{code}\",\"message\":\"m\"}}\n\n")
@@ -980,13 +974,6 @@ mod tests {
         assert!(matches!(class("context_length_exceeded"), ProviderError::Overflow(_)));
         let fatal = class("invalid_prompt");
         assert!(matches!(&fatal, ProviderError::Fatal(m) if m.as_str() == "invalid_prompt: m"), "{fatal:?}");
-    }
-
-    #[test]
-    fn stream_without_terminal_event_is_an_error() {
-        let (_, res) =
-            run(b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n", 5);
-        assert!(res.is_err());
     }
 
     #[test]

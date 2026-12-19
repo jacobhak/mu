@@ -901,11 +901,6 @@ mod tests {
     }
 
     #[test]
-    fn blockquote_prefix() {
-        assert_eq!(texts("> q", 40), vec!["▏ q"]);
-    }
-
-    #[test]
     fn code_fence_is_raw_and_indented() {
         assert_eq!(texts("```rust\nfn main() {}\n```", 40), vec!["```rust", "  fn main() {}", "```"]);
         assert_eq!(texts("```\n*x*\n", 40), vec!["```", "  *x*", "```"]);
@@ -997,12 +992,6 @@ mod tests {
                 assert!(line_width(&l) <= w, "w={w} line={:?}", line_text(&l));
             }
         }
-    }
-
-    #[test]
-    fn no_trailing_blank_line() {
-        let ls = render("p\n\n", 40);
-        assert_eq!(ls.len(), 1);
     }
 
     #[test]

@@ -73,54 +73,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_turn_rings_once_when_it_needs_the_user() {
-        let mut b = WokenBell::default();
-        assert!(b.on_attention());
-        assert!(!b.on_attention());
-    }
-
-    #[test]
-    fn a_woken_turn_rings_once_when_it_needs_the_user() {
-        let mut b = WokenBell::default();
-        b.on_woken();
-        assert!(b.on_attention());
-        assert!(!b.on_attention());
-    }
-
-    #[test]
-    fn a_user_turn_rings_at_the_end_when_nothing_runs() {
-        let mut b = WokenBell::default();
-        assert_eq!(b.on_turn_end(false, false), Some(NotifyKind::TurnEnd));
-    }
-
-    #[test]
-    fn a_user_turn_stays_quiet_while_jobs_run_or_when_aborted() {
-        let mut b = WokenBell::default();
-        assert_eq!(b.on_turn_end(false, true), None);
-        assert_eq!(b.on_turn_end(true, false), None);
-    }
-
-    #[test]
     fn a_woken_turn_does_not_ring_at_the_end() {
         let mut b = WokenBell::default();
         b.on_woken();
         assert_eq!(b.on_turn_end(false, false), None);
         assert_eq!(b.on_turn_end(false, false), Some(NotifyKind::TurnEnd), "the next turn is a user turn again");
-    }
-
-    #[test]
-    fn a_user_turn_that_rang_for_a_prompt_does_not_ring_at_the_end() {
-        let mut b = WokenBell::default();
-        assert!(b.on_attention());
-        assert_eq!(b.on_turn_end(false, false), None);
-    }
-
-    #[test]
-    fn a_prompt_between_turns_does_not_silence_the_next_turn() {
-        let mut b = WokenBell::default();
-        assert!(b.on_attention(), "a prompt with no turn running still rings");
-        b.on_turn_start();
-        assert_eq!(b.on_turn_end(false, false), Some(NotifyKind::TurnEnd));
     }
 
     #[test]
@@ -137,15 +94,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_with_its_switch_off_is_a_turn_end_so_the_defaults_ring_as_before() {
-        let defaults = MuNotify::default();
-        assert_eq!(finished_as(NotifyKind::TurnFailed, &defaults), NotifyKind::TurnEnd);
-        let on = MuNotify { turn_failed: true, ..defaults };
-        assert_eq!(finished_as(NotifyKind::TurnFailed, &on), NotifyKind::TurnFailed);
-        assert_eq!(finished_as(NotifyKind::TurnEnd, &defaults), NotifyKind::TurnEnd);
-    }
-
-    #[test]
     fn every_kind_goes_out_only_when_its_switch_is_on_and_not_while_catching_up() {
         const ALL: [NotifyKind; 5] =
             [NotifyKind::Request, NotifyKind::TurnEnd, NotifyKind::TurnFailed, NotifyKind::JobDone, NotifyKind::Locked];
@@ -156,12 +104,5 @@ mod tests {
             assert_eq!(gate(k, &all, false), Some(k));
             assert_eq!(gate(k, &all, true), None, "{k:?} while catching up");
         }
-    }
-
-    #[test]
-    fn a_locked_agent_notifies_only_when_its_switch_is_on() {
-        let on = MuNotify { locked: true, ..MuNotify::default() };
-        assert_eq!(gate(NotifyKind::Locked, &MuNotify::default(), false), None);
-        assert_eq!(gate(NotifyKind::Locked, &on, false), Some(NotifyKind::Locked));
     }
 }

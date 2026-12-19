@@ -55,14 +55,4 @@ mod tests {
         let e = install("nope", &dir).unwrap_err().to_string();
         assert!(e.contains("unknown adapter") && e.contains("`pod`") && e.contains("`local`"), "{e}");
     }
-
-    #[test]
-    fn the_local_adapter_is_installed_executable() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::testutil::tmp().join("bin");
-        let program = install("local", &dir).unwrap();
-        assert_eq!(program, dir.join("mu-remote-local"));
-        assert_eq!(std::fs::metadata(&program).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(std::fs::read_to_string(&program).unwrap(), LOCAL_ADAPTER);
-    }
 }

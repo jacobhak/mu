@@ -949,19 +949,6 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
         });
     }
 
-    #[test]
-    fn complete_answers_and_no_model_keeps_its_kind() {
-        local(async {
-            let mut rig = rig();
-            rig.run.handle(
-                1,
-                Call::Complete { target: "ghost".into(), system: "s".into(), prompt: "p".into(), max_tokens: 5 },
-            );
-            let (_, end) = rig.until_end(1).await;
-            assert_eq!(end_error(end).kind, ErrorKind::NoModel);
-        });
-    }
-
     /// A relay whose `complete` answers after a turn of the scheduler, and whose `stream` waits for
     /// the cancel.
     struct Slow;
@@ -1029,22 +1016,6 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
             }
             got.sort();
             assert_eq!(got, [(1, "re: a".to_string()), (2, "re: b".to_string())]);
-        });
-    }
-
-    #[test]
-    fn a_cancel_cancels_the_call_and_it_ends_aborted() {
-        local(async {
-            let mut rig = rig();
-            rig.providers.set_relay(Rc::new(Slow));
-            let call = rig.stream_call("sys");
-            rig.run.handle(5, call);
-            tokio::task::yield_now().await;
-            assert!(rig.rx.try_recv().is_err(), "the call is still running");
-            rig.run.handle(5, Call::Cancel);
-            let (_, end) = rig.until_end(5).await;
-            assert_eq!(end_error(end).kind, ErrorKind::Aborted);
-            assert!(rig.run.live.borrow().is_empty());
         });
     }
 

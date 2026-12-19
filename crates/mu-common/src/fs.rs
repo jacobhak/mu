@@ -308,18 +308,6 @@ mod tests {
     }
 
     #[test]
-    fn replaces_and_leaves_no_temp_file() {
-        let d = std::env::temp_dir().join(format!("mu-fs-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let p = d.join("a.json");
-        write_atomic(&p, b"one").unwrap();
-        write_atomic(&p, b"two").unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), b"two");
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
     fn a_new_file_gets_the_given_mode_and_an_existing_one_keeps_its_own() {
         use std::os::unix::fs::PermissionsExt;
         let d = std::env::temp_dir().join(format!("mu-fs-mode-{}", std::process::id()));

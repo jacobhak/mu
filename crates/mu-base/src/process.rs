@@ -162,7 +162,8 @@ async fn run_capture_until(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::CommandExt;
+    use std::io::BufRead;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     #[test]
     fn spawn_grouped_makes_the_child_its_own_group_leader() {
@@ -195,14 +196,18 @@ mod tests {
     fn terminates_a_stubborn_group() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "trap '' TERM; sleep 30 & wait"])
+            .args(["-c", "trap '' TERM; sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        // The pid line comes after the trap is set and the grandchild has started.
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let grandchild: i32 = line.trim().parse().unwrap();
         rt.block_on(terminate_group(child.id() as i32));
-        let st = child.wait().unwrap();
-        assert!(!st.success());
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        rt.block_on(mu_testutil::wait_until("the stubborn grandchild to be gone", || !running(grandchild)));
     }
 
     fn runtime() -> tokio::runtime::Runtime {

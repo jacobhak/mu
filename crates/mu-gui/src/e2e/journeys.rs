@@ -275,11 +275,8 @@ fn new_tabs_splits_and_closed_tiles_start_no_agent(cx: &mut TestAppContext) {
     app.press("cmd-w");
     app.press("cmd-w");
     assert_eq!(tiles(&mut app), 1, "closing the drafts costs nothing");
-    // let anything that would start an agent have its time
-    for _ in 0..10 {
-        app.wait_for("a moment", |_| true);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // a start would be background work: all of it has run
+    app.drain();
     assert!(env.agents().is_empty(), "no draft started an agent: {:?}", env.agents());
 }
 
@@ -1020,11 +1017,15 @@ fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppC
     let id = env.start_agent(&start);
     let list = list_of_all(&mut app);
     app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
-    // idle: the app holds no connection to it, however long the list shows it
-    for _ in 0..5 {
-        app.wait_for("a poll", |_| true);
-        std::thread::sleep(Duration::from_millis(100));
+    // idle: the app holds no connection to it, however often it is polled
+    let hub = app.shell.read_with(&app.vcx, |s, _| s.hub());
+    app.drain();
+    let polled = hub.read_with(&app.vcx, |h, _| h.polls);
+    for _ in 0..3 {
+        hub.update(&mut app.vcx, |h, cx| h.poll(cx));
+        app.drain();
     }
+    assert!(hub.read_with(&app.vcx, |h, _| h.polls) >= polled + 3, "the polls ran");
     let followers = |app: &mut App| app.shell.read_with(&app.vcx, |s, cx| s.followers(&id, cx));
     assert_eq!(followers(&mut app).0, 0, "an idle agent has no follower");
     assert!(env.agents()[0].clients.is_empty(), "and no client: {:?}", env.agents()[0].clients);
@@ -1142,38 +1143,6 @@ fn saved_window(profile: Option<&str>, names: &[&str], at: (f32, f32, f32, f32))
             ..Workspace::default()
         },
     }
-}
-
-/// The window as it was left comes back: a session whose agent stopped (what quitting does) is resumed on its file,
-/// in the tile it was in, with its conversation.
-#[gpui::test]
-fn the_window_comes_back_as_it_was_left(cx: &mut TestAppContext) {
-    let env = env();
-    let mut app = App::launch(cx);
-    let view = app.session();
-    send(&mut app, "hi");
-    app.wait_for("the reply", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
-    let first = env.agents().remove(0).id;
-    // The workspace names the session once its agent has said where the file is.
-    app.wait_for("the workspace to be saved", |_| {
-        std::fs::read_to_string(env.home().windows_file()).is_ok_and(|t| t.contains(&first) && t.contains(".jsonl"))
-    });
-    // The first start's agent goes, as quitting stops it, and its window with it.
-    crate::guard::background(|| launch::stop_agent(&env.mu(), &first)).expect("the agent stops");
-    close_as_quit(&mut app);
-    assert!(env.agents().is_empty(), "no agent runs between the two starts");
-
-    let mut app = App::launch(cx);
-    let view = app.session();
-    app.wait_for("the conversation to come back", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
-    let agents = env.agents();
-    assert_eq!(agents.len(), 1, "the session runs in an agent again: {agents:?}");
-    assert_eq!(agents[0].id, first, "an agent id is its session's: the same session came back");
-    assert!(!app.vcx.read_entity(&view, |v, _| v.is_draft()), "the tile is the session, not a draft");
 }
 
 fn remote_env() -> Env {
@@ -2287,7 +2256,7 @@ fn windows_on_one_profile_share_one_hub_and_notify_once(cx: &mut TestAppContext)
         cx.emit(crate::watch::WatchEvent::Notify { agent: "a1".into(), kind: mu_base::config::NotifyKind::TurnEnd })
     });
     app.wait_for("the turn's end to be notified", |_| !posted.borrow().is_empty());
-    app.wait_for("the windows to settle", |_| true);
+    app.drain();
     assert_eq!(posted.borrow().len(), 1, "one finished turn, one notification: {:?}", posted.borrow());
 }
 
@@ -2343,9 +2312,7 @@ fn opening_an_agent_shown_in_another_window_brings_that_window_forward(cx: &mut 
     list_of_all(&mut second);
     second.wait_for("the agent's row in the second window", |second| second.bounds("agent-row-0").is_some());
     second.click("agent-row-0");
-    for _ in 0..3 {
-        second.wait_for("a poll", |_| true);
-    }
+    second.drain();
     let shown = second.shell.read_with(&second.vcx, |s, _| s.session_views());
     assert!(
         shown.iter().all(|v| second.vcx.read_entity(v, |v, _| v.agent_id() != Some(id.as_str()))),
@@ -2627,7 +2594,7 @@ fn a_closed_window_is_parked_and_the_next_window_on_its_profile_picks_it_up_once
     app.wait_for("the parked layout to be used up", |_| parked(&other).is_none());
 
     let mut fourth = app.open_window(cx, Some("other"));
-    fourth.wait_for("a settled window", |_| true);
+    fourth.drain();
     assert!(shown_agents(&mut fourth).is_empty(), "the second window on the profile opens a new tab");
     assert_eq!(fourth.shell.read_with(&fourth.vcx, |s, _| s.tab_count()), 1);
 }

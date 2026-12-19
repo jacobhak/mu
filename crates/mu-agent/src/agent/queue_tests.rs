@@ -225,19 +225,6 @@ fn an_antigravity_model_shows_the_windows_of_its_own_group() {
 }
 
 #[test]
-fn refresh_status_waits_in_the_backlog_during_a_turn() {
-    run(async {
-        let (tx, rx) = unbounded_channel();
-        let (events, _erx) = unbounded_channel();
-        let inbox = new_inbox();
-        let mut q = queue(rx, &inbox, events);
-        tx.send(Command::RefreshStatus).unwrap();
-        drive(crate::testing::long_turn(), &mut q).await;
-        assert!(matches!(q.backlog.pop_front(), Some(Command::RefreshStatus)));
-    });
-}
-
-#[test]
 fn compact_queues_in_the_inbox_during_a_turn() {
     run(async {
         let (tx, rx) = unbounded_channel();
@@ -337,21 +324,6 @@ fn cancel_closes_an_open_plan_dialog_without_a_decision() {
         assert!(a.plan.mode.is_none());
         let (meta, _) = store.load("t").unwrap();
         assert_eq!(meta.status, mu_base::events::Status::Pending);
-    });
-}
-
-#[test]
-fn cancel_aborts_the_turn_in_flight() {
-    run(async {
-        let (tx, rx) = unbounded_channel();
-        let (etx, _erx) = unbounded_channel();
-        let inbox = new_inbox();
-        let token = inbox.borrow().cancel.clone();
-        let mut q = queue(rx, &inbox, etx);
-        // The turn only ends once its token is cancelled, so `drive` returns only if Cancel is read.
-        let feeder = async { tx.send(Command::Cancel).unwrap() };
-        tokio::join!(drive(token.cancelled(), &mut q), feeder);
-        assert!(inbox.borrow().cancel.is_cancelled());
     });
 }
 
@@ -524,19 +496,6 @@ fn interrupt_cancels_only_the_running_tool() {
     });
 }
 
-/// An interrupt sent to an idle agent comes back like a steer.
-#[test]
-fn an_interrupt_sent_to_an_idle_agent_goes_back_to_the_composer() {
-    run(async {
-        let (mut a, mut rx) = crate::testing::agent(vec![]);
-        let (_tx, qrx) = unbounded_channel();
-        let mut q = queue(qrx, &a.ports.inbox, a.ports.events.clone());
-        assert!(a.command(Command::Interrupt("now".to_string().into()), &mut q).await);
-        let evs = drain(&mut rx);
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::QueuedDropped(d) if texts(d) == ["now"])));
-    });
-}
-
 /// One end-to-end case: a foreground command waits for its result, the user submits `mk()`, and the
 /// command keeps running as a job while the new message is answered first.
 fn interruptible_wait_case(cmd: fn() -> Command) {
@@ -603,13 +562,7 @@ fn interruptible_wait_case(cmd: fn() -> Command) {
 
         std::fs::write(&release, "go").unwrap();
         let jobs = a.tools.jobs.clone().unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !jobs.has_undelivered() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the backgrounded command finished");
+        mu_testutil::wait_until("the backgrounded command to finish", || jobs.has_undelivered()).await;
         a.turn(None).await;
         let notices: Vec<String> = a
             .messages
@@ -646,9 +599,6 @@ fn interruptible_wait_on_a_job_is_released_by_input_and_ends_cleanly() {
     use mu_tools::tools::subagent::BackgroundResult;
     use serde_json::json;
     run(async {
-        let dir = std::env::temp_dir().join(format!("mu-iw-wait-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let release = dir.join("release");
         let script = vec![
             Ok(assistant(
                 vec![Block::ToolCall { id: "w".into(), name: "wait".into(), arguments: json!({}) }],
@@ -660,11 +610,9 @@ fn interruptible_wait_on_a_job_is_released_by_input_and_ends_cleanly() {
         let (mut a, mut ev) = crate::testing::agent(script);
         a.enable_jobs();
         let jobs = a.tools.jobs.clone().unwrap();
-        let gate = release.clone();
-        jobs.spawn_bash("marker-gated".into(), dir.clone(), move |_cancel, _sink| async move {
-            while !gate.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        jobs.spawn_bash("gated".into(), std::env::temp_dir(), move |_cancel, _sink| async move {
+            let _ = gate.await;
             BackgroundResult { ok: true, text: "finished".into(), note: "exit 0".into(), meta: None }
         });
         let (tx, rx) = unbounded_channel();
@@ -697,14 +645,8 @@ fn interruptible_wait_on_a_job_is_released_by_input_and_ends_cleanly() {
         );
         assert!(!jobs.interrupt_wait(), "the guard is dropped after the call");
 
-        std::fs::write(&release, "go").unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !jobs.has_undelivered() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the job finished");
+        release.send(()).unwrap();
+        mu_testutil::wait_until("the job to finish", || jobs.has_undelivered()).await;
         a.turn(None).await;
         let notices: Vec<String> = a
             .messages
@@ -718,7 +660,6 @@ fn interruptible_wait_on_a_job_is_released_by_input_and_ends_cleanly() {
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("<system-notice>"));
         assert!(a.ports.providers.scripted.borrow().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 

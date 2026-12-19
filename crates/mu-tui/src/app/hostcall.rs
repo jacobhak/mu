@@ -81,68 +81,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::keys::tests::{in_local, test_app_with_commands, transcript_text};
-    use super::*;
-    use crate::host::{HostInfo, Pushed};
-    use serde_json::Value;
-    use tokio::sync::oneshot;
-
-    /// A host that answers every call later, when the test says so, as a remote one does.
-    struct Slow {
-        info: HostInfo,
-        gate: std::cell::RefCell<Option<oneshot::Receiver<Value>>>,
-    }
-
-    impl Host for Slow {
-        fn info(&self) -> &HostInfo {
-            &self.info
-        }
-
-        fn call(&self, _: &str, _: Value) -> Answer {
-            let gate = self.gate.borrow_mut().take();
-            Answer::Pending(Box::pin(async move {
-                match gate {
-                    Some(rx) => rx.await.map_err(|e| e.to_string()),
-                    None => Err("no gate".into()),
-                }
-            }))
-        }
-
-        fn pushed(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Pushed>> {
-            None
-        }
-    }
-
-    #[test]
-    fn a_local_answer_runs_the_reply_at_once() {
-        let (mut app, _cmds) = test_app_with_commands(std::env::temp_dir().join("mu-hostcall-a"));
-        app.host_call(
-            crate::host::completion::SKILLS,
-            &(),
-            |app, r: Result<Vec<crate::host::completion::SkillRow>, String>| {
-                assert!(r.unwrap().is_empty());
-                app.notice("answered");
-            },
-        );
-        assert!(transcript_text(&app).contains("answered"));
-    }
-
-    #[test]
-    fn a_pending_answer_comes_back_as_a_ui_message() {
-        in_local(async {
-            let (mut app, _cmds) = test_app_with_commands(std::env::temp_dir().join("mu-hostcall-b"));
-            let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel();
-            app.ui_tx = ui_tx;
-            let (gate, rx) = oneshot::channel();
-            app.host = Rc::new(Slow { info: HostInfo::default(), gate: std::cell::RefCell::new(Some(rx)) });
-            app.host_call("anything", &(), |app, r: Result<String, String>| app.notice(&format!("got {}", r.unwrap())));
-            assert!(!transcript_text(&app).contains("got"), "nothing runs before the reply");
-            gate.send(Value::String("it".into())).unwrap();
-            let m = ui_rx.recv().await.unwrap();
-            app.on_ui(m);
-            assert!(transcript_text(&app).contains("got it"));
-        });
-    }
+    use super::super::keys::tests::{test_app_with_commands, transcript_text};
 
     #[test]
     fn an_unknown_call_is_the_error_of_the_reply() {

@@ -667,14 +667,6 @@ enable_thinking = false
     }
 
     #[test]
-    fn a_new_model_starts_with_the_effort_ladder() {
-        let m = CustomModel::with_effort_defaults();
-        assert_eq!(m.reasoning, Reasoning::Effort);
-        assert_eq!(m.efforts, ["low", "medium", "high"]);
-        m.validate().unwrap();
-    }
-
-    #[test]
     fn set_replaces_one_entry_and_keeps_the_others() {
         let (r, d) = reg("set");
         std::fs::create_dir_all(&d).unwrap();

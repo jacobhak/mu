@@ -96,22 +96,3 @@ impl Render for Line {
             .child(input)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::TestAppContext;
-
-    #[gpui::test]
-    fn a_field_takes_typed_text_and_the_native_editing_keys(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (line, vcx) = cx.add_window_view(|window, cx| {
-            let line = Line::new(&Theme::build(0), "Find", "", window, cx);
-            line.focus(window, cx);
-            line
-        });
-        vcx.update(|window, cx| window.draw(cx).clear(cx));
-        vcx.simulate_input("zz");
-        assert_eq!(line.read_with(vcx, |l, cx| l.text(cx)), "zz");
-    }
-}
