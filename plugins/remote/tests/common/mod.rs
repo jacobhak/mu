@@ -558,9 +558,7 @@ impl Term {
     /// Types into the composer once the UI is drawn, then presses Enter.
     pub fn command(&mut self, line: &str) {
         self.wait_for("type here");
-        self.send(line);
-        std::thread::sleep(Duration::from_millis(300));
-        self.send("\r");
+        self.send(&format!("{line}\r"));
     }
 
     pub fn send(&mut self, bytes: &str) {

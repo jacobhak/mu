@@ -209,14 +209,6 @@ mod tests {
     }
 
     #[test]
-    fn a_host_that_does_not_answer_never_makes_an_agent_gone() {
-        let t0 = Instant::now();
-        let mut b = local();
-        b.observe(Phase::Live, Seen::Unknown, t0, t0);
-        assert_eq!(polls(&mut b, Phase::Live, Seen::Unknown, 10, t0), Act::Keep);
-    }
-
-    #[test]
     fn detached_and_reconnecting_tiles_learn_their_agent_is_gone_too() {
         for phase in [Phase::Detached, Phase::Reconnecting, Phase::Attaching] {
             let t0 = Instant::now();

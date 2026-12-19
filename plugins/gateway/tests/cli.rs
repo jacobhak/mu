@@ -44,6 +44,7 @@ fn endpoint_without_start_prints_null_when_no_daemon_runs() {
 fn endpoint_without_start_is_per_profile() {
     let s = Scratch::new("profile");
     let o = s.run(&["endpoint", "--no-start", "--profile", "nosuch"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "null\n");
 }
 

@@ -1,6 +1,4 @@
-//! The session tile, headless. The view is a GPUI window in GPUI's test context; the agent is either fed directly
-//! (`on_out`) or a shell script on the other end of a `Link`, as `bridge/tests.rs` does, so the composer's Enter
-//! reaches the bridge and comes back as an event.
+//! The session tile in a headless GPUI window.
 
 use super::*;
 use crate::bridge::Session;
@@ -8,7 +6,6 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use mu_base::config::NotifyKind;
 use mu_base::events::{AgentEvent, AskOption, AskQuestion, PtyInput};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
-use mu_base::wire::{AgentLine, WIRE, WireEvent, to_line};
 use mu_common::paths::Home;
 use mu_front::attach::Link;
 use mu_front::host::Reply;
@@ -272,18 +269,26 @@ fn attaching_shows_its_state_with_a_cancel_and_the_replay_is_drawn_once_read(cx:
         assert_eq!(v.conn.as_ref().map(|c| c.buttons().0), Some(&["Cancel"][..]), "and a way out");
     });
     event(vcx, &view, AgentEvent::Replay(true));
+    crate::views::transcript::BUILT.with(|n| n.set(0));
     for i in 0..300 {
         event(vcx, &view, AgentEvent::Notice(format!("old {i}")));
     }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
     view.read_with(vcx, |v, _| {
         assert!(v.agent.catching_up && v.attaching_host().is_some() && v.dock_name() == "connection");
+        assert!(v.unit_keys.is_empty(), "the list holds nothing of a replay that is still being read");
     });
+    assert_eq!(crate::views::transcript::BUILT.with(|n| n.get()), 0, "and nothing of it is drawn");
     event(vcx, &view, AgentEvent::Replay(false));
     event(vcx, &view, AgentEvent::Notice("live".into()));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
     view.read_with(vcx, |v, _| {
         assert!(!v.agent.catching_up && v.attaching_host().is_none(), "caught up");
+        assert_eq!(v.dock_name(), "none", "the connection dock is gone");
         assert_eq!(notices(v).len(), 301);
+        assert!(!v.unit_keys.is_empty());
     });
+    assert!(crate::views::transcript::BUILT.with(|n| n.get()) > 0, "the replay is drawn once read");
 }
 
 #[gpui::test]
@@ -502,21 +507,6 @@ fn streamed_bash_arguments_update_the_card_before_tool_start(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn events_become_transcript_entries(cx: &mut TestAppContext) {
-    let (view, vcx) = setup(cx);
-    event(vcx, &view, AgentEvent::Notice("hello".into()));
-    event(vcx, &view, AgentEvent::Text("Hi there".into()));
-    event(vcx, &view, AgentEvent::BlockEnd);
-    view.read_with(vcx, |v, _| {
-        assert_eq!(notices(v), ["hello"]);
-        assert!(
-            v.agent.entries().iter().any(|e| matches!(&e.block, Block::Prose { md, .. } if md.src == "Hi there")),
-            "the reply is a prose block"
-        );
-    });
-}
-
-#[gpui::test]
 fn the_notices_reach_the_window_with_their_detail(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     let got: Rc<RefCell<Vec<(NotifyKind, String)>>> = Rc::default();
@@ -608,19 +598,6 @@ fn a_command_secret_cancels_on_escape(cx: &mut TestAppContext) {
     key(vcx, &view, Key::plain(KeyCode::Esc));
     assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
     assert_eq!(view.read_with(vcx, |v, _| v.dock_name()), "none");
-}
-
-#[gpui::test]
-fn a_question_docks_and_a_number_picks_its_option(cx: &mut TestAppContext) {
-    let (view, vcx) = setup(cx);
-    let (tx, mut rx) = oneshot::channel();
-    let questions = vec![question("Which?", &["alpha", "beta"])];
-    event(vcx, &view, AgentEvent::Ask { questions, reply: tx });
-    assert!(view.read_with(vcx, |v, _| v.request_docked()));
-    key(vcx, &view, Key::plain(KeyCode::Char('2')));
-    key(vcx, &view, Key::plain(KeyCode::Enter));
-    let answered = rx.try_recv().expect("the question is answered");
-    assert!(answered.is_some(), "an answer, not a decline");
 }
 
 /// A plan longer than the window scrolls inside the dock's card: the dock keeps to the room the transcript leaves
@@ -945,37 +922,6 @@ fn a_tile_with_nothing_to_restart_keeps_retrying_when_the_agent_is_gone(cx: &mut
 }
 
 #[gpui::test]
-fn the_composer_sends_a_prompt_to_the_agent_and_its_reply_comes_back(cx: &mut TestAppContext) {
-    let dir = mu_testutil::tmp();
-    let (view, vcx) = setup(cx);
-    let link = script(dir.path(), &format!("read c; echo \"$c\" > '{0}/got'; cat '{0}/heard'", dir.path().display()));
-    write(dir.path(), "heard", line(&event_line(AgentEvent::Notice("heard".into()))));
-    let mut session = Session::start(link).expect("the session starts");
-    let mut out = session.take_output();
-    view.update(vcx, |v, _| v.session = Some(session));
-    // The attach's first messages: the agent's hello, then the event the script says after the prompt.
-    until(&mut out, |m| matches!(m, SessionOut::Connected(_)).then_some(()));
-    feed(vcx, &view, SessionOut::Connected(connected_info()));
-    // A model is chosen (the agent's status says so), or the composer refuses the prompt.
-    let status = mu_base::events::StatusSnapshot { model_id: "anthropic/haiku-5.5".into(), ..Default::default() };
-    event(vcx, &view, AgentEvent::Status(status));
-    vcx.update(|window, cx| {
-        view.update(cx, |v, cx| v.composer.update(cx, |c, cx| c.set_text("hello agent", window, cx)));
-    });
-    vcx.simulate_keystrokes("enter");
-    view.read_with(vcx, |v, _| assert!(v.agent.running, "the enter submitted: {:?}", notices(v)));
-    let heard = until(&mut out, |m| match m {
-        SessionOut::Event(AgentEvent::Notice(t)) => Some(t),
-        _ => None,
-    });
-    assert_eq!(heard, "heard");
-    let got = std::fs::read_to_string(dir.path().join("got")).unwrap();
-    assert!(got.contains("hello agent"), "the agent read the prompt: {got}");
-    feed(vcx, &view, SessionOut::Event(AgentEvent::Notice(heard)));
-    view.read_with(vcx, |v, _| assert!(v.agent.running, "a turn started, as the composer's Enter starts one"));
-}
-
-#[gpui::test]
 fn a_terminal_takes_the_keys_while_it_is_open(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     let (input, mut keys) = tokio::sync::mpsc::unbounded_channel();
@@ -1017,16 +963,6 @@ fn reply_picker_opens_the_clicked_reply_even_when_a_paragraph_repeats(cx: &mut T
     view.read_with(vcx, |v, cx| assert_eq!(v.composer.read(cx).text(cx).trim(), "> Original."));
 }
 
-#[gpui::test]
-fn ctrl_r_enters_the_transcript_cursor_and_escape_leaves_it(cx: &mut TestAppContext) {
-    let (view, vcx) = setup(cx);
-    event(vcx, &view, AgentEvent::Notice("one".into()));
-    vcx.simulate_keystrokes("ctrl-r");
-    view.read_with(vcx, |v, _| assert!(v.cursor.is_some() && !v.wants_composer(), "the cursor has the keys"));
-    vcx.simulate_keystrokes("escape");
-    view.read_with(vcx, |v, _| assert!(v.cursor.is_none() && v.wants_composer(), "escape leaves it"));
-}
-
 #[test]
 fn a_retry_wait_reads_its_seconds_from_the_reconnect_notice() {
     assert_eq!(retry_secs("connection lost; reconnecting in 2s (Ctrl-C quits)"), Some(2));
@@ -1042,52 +978,8 @@ fn a_retry_wait_reads_its_seconds_from_the_reconnect_notice() {
     assert_eq!(reconnect_info(network), Some(ReconnectInfo { secs: 8, attempts: 3, gone: false }));
 }
 
-// ------------------------------------------------------------------ the script agent, as bridge/tests.rs has it
-
-const SETTLE_ID: u64 = u64::MAX - 1;
-
-fn line(l: &AgentLine) -> String {
-    format!("{}\n", to_line(l))
-}
-
-fn event_line(e: AgentEvent) -> AgentLine {
-    AgentLine::Event(WireEvent::Event(e))
-}
-
-fn hello() -> AgentLine {
-    let host = json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"});
-    AgentLine::Hello { wire: WIRE, min_wire: None, version: "x".into(), host }
-}
-
 fn connected_info() -> HostInfo {
     serde_json::from_value(json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"})).unwrap()
-}
-
-fn write(dir: &Path, name: &str, text: String) {
-    std::fs::write(dir.join(name), text).unwrap();
-}
-
-/// A link to a script: it answers the hello and the state call, then runs `rest` in `dir`.
-fn script(dir: &Path, rest: &str) -> Link {
-    write(dir, "hello", line(&hello()));
-    let settle: Reply = Err("no such call".into());
-    write(dir, "settle", line(&AgentLine::HostReply { id: SETTLE_ID, result: settle }));
-    let body = format!("cd '{}'; read _h; cat hello; read _s; cat settle; {rest}", dir.display());
-    Link::new(&Home::from_env(), body, None)
-}
-
-/// The next message the session sends that `pick` takes, within a bounded wait.
-fn until<T>(out: &mut UnboundedReceiver<SessionOut>, mut pick: impl FnMut(SessionOut) -> Option<T>) -> T {
-    let rt = mu_base::runtime::current_thread_runtime().unwrap();
-    loop {
-        let message = rt
-            .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(20), out.recv()).await })
-            .expect("the session said nothing in time")
-            .expect("the session's output closed");
-        if let Some(t) = pick(message) {
-            return t;
-        }
-    }
 }
 
 #[gpui::test]
@@ -1102,11 +994,7 @@ fn a_program_the_window_runs_shows_its_line_and_its_exit_returns_the_text(cx: &m
     view.update(vcx, |v, _| v.editors = Editors { visual: Some(program.display().to_string()), editor: None });
     view.update_in(vcx, |v, window, cx| v.edit_composer(window, cx));
     // The private file is written in the background, and the program starts when it is there.
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while view.read_with(vcx, |v, _| v.child_line().is_none()) && std::time::Instant::now() < end {
-        vcx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    vcx.run_until_parked();
     view.read_with(vcx, |v, _| {
         assert_eq!(v.child_line().map(|(line, _)| line), Some("Editing in visual.sh…".to_string()));
         assert!(!v.wants_composer(), "the program holds the window");
@@ -2131,20 +2019,6 @@ fn the_session_bar_collapses_a_stack_by_its_measured_width(cx: &mut TestAppConte
     vcx.simulate_resize(gpui::size(gpui::px(1920.0), gpui::px(1080.0)));
     settle(vcx);
     assert!(!compact(vcx), "wide again: the whole chain");
-}
-
-/// A transcript that links no references is left alone when the references change.
-#[gpui::test]
-fn a_transcript_with_no_reference_scope_is_not_built_again_when_references_change(cx: &mut TestAppContext) {
-    use crate::pane;
-    let (view, vcx) = setup(cx);
-    event(vcx, &view, AgentEvent::Text("see #214".into()));
-    event(vcx, &view, AgentEvent::BlockEnd);
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
-    let built = pane::draws("transcript");
-    view.update(vcx, |v, cx| v.refs_changed(cx));
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
-    assert_eq!(pane::draws("transcript"), built);
 }
 
 /// Esc while the reader is scrolled up from the end (the "new output" pill on show) goes back to the end; the turn

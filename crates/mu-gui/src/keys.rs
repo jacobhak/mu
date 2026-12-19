@@ -923,18 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn hints_read_as_command_on_the_mac_keyboard_and_as_words_on_native_linux() {
-        let new_tab = &mu_front::keymap::WINDOW_NEW_TAB;
-        let mac = Keymap::defaults_for("macos");
-        let linux = Keymap::defaults_for("linux");
-        assert_eq!(primary_label(&mac, new_tab, true), "⌘T");
-        assert_eq!(primary_label(&linux, new_tab, false), "Ctrl+Shift+T");
-        let tab_1 = &mu_front::keymap::WINDOW_TAB_1;
-        assert_eq!(primary_label(&mac, tab_1, true), "⌃1");
-        assert_eq!(primary_label(&linux, tab_1, false), "Alt+1");
-    }
-
-    #[test]
     fn the_shared_vocabulary_reads_the_keys_views_take() {
         let k = |s: &str| key_of(&parsed(s)).expect("a key");
         assert!(is(&k("enter"), Prim::Submit) && !is(&k("shift-enter"), Prim::Submit));

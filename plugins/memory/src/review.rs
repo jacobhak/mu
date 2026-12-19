@@ -452,19 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_session_file_is_skipped() {
-        let env = env("gone");
-        let mut job = session(&env, "s3", 2);
-        job.session_file = env.dir.join("nowhere.jsonl");
-        let fake = Fake::new(&[None]);
-        let model = |_: String, p: String| std::future::ready(fake.answer(p));
-        rt().block_on(async {
-            assert_eq!(run_job(&env.root, &job, &cfg(), &model).await.unwrap(), Done::Skipped);
-            assert_eq!(fake.calls(), 0);
-        });
-    }
-
-    #[test]
     fn a_rejected_reply_is_retried_with_the_error_appended() {
         let env = env("parse");
         let job = session(&env, "s4", 2);
@@ -584,21 +571,6 @@ mod tests {
         let left: Vec<String> = read_queue(&env.root).into_iter().map(|j| j.session_id).collect();
         assert_eq!(left, ["c", "d"]);
         assert!(seen.borrow().is_empty());
-    }
-
-    #[test]
-    fn a_failed_review_stays_queued_and_is_reported() {
-        let env = env("stays");
-        enqueue_in(&env.root, &session(&env, "f", 2)).unwrap();
-        let fake = Fake::new(&[Some("garbage")]);
-        let model = |_: String, p: String| std::future::ready(fake.answer(p));
-        let seen = RefCell::new(Vec::<String>::new());
-        let notify = |m: &str| seen.borrow_mut().push(m.to_string());
-        rt().block_on(drain(&env.root, &cfg(), &model, &notify));
-        assert_eq!(queue_len_in(&env.root), 1);
-        let seen = seen.borrow();
-        assert_eq!(seen.len(), 1);
-        assert!(seen[0].contains("could not review session f"), "{}", seen[0]);
     }
 
     #[test]

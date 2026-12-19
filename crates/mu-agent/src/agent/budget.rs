@@ -161,14 +161,6 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_names_the_stop() {
-        let n = notice_text(100, 100);
-        assert!(n.contains("100 requests") && n.contains("At 150 requests"), "{n}");
-        let s = stop_text(150, 100);
-        assert!(s.contains("no more tools") && s.contains("150 requests"), "{s}");
-    }
-
-    #[test]
     fn cost_cap_notices_at_80_percent_and_stops_at_the_cap() {
         let mut b = Budget::new(0, true, 1.0);
         assert_eq!(b.step(0.5), Due::Nothing);

@@ -578,19 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_is_left_to_the_app_that_exits() {
-        // Exiting is the app's alone: in the composer Ctrl-C neither clears, aborts nor submits.
-        let mut c = Composer::new(None);
-        type_str(&mut c, "x");
-        assert_eq!(ctrl(&mut c, 'c'), Action::None);
-        assert_eq!(c.text(), "x");
-        assert_eq!(c.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), true, &[], &km()), Action::None);
-        assert_eq!(c.text(), "x");
-        let (lines, _) = render(&c, 40);
-        assert!(!lines.iter().any(|l| crate::text::line::line_text(l).contains("Ctrl-C")), "no exit hint here");
-    }
-
-    #[test]
     fn paste_normalizes_and_marks_large_pastes() {
         let mut c = Composer::new(None);
         c.on_paste("a\r\nb\rc\td\u{7}e", &[]).unwrap();

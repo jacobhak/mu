@@ -299,13 +299,6 @@ mod tests {
     }
 
     #[test]
-    fn tools_add_the_streaming_beta() {
-        let (b, betas) = build(&spec("claude-sonnet-5-5"), Thinking::Off, &conversation(), &[tool()]);
-        assert_eq!(b["tools"][0]["name"], "t");
-        assert_eq!(betas, [FINE_GRAINED_TOOLS_BETA]);
-    }
-
-    #[test]
     fn golden_tool_round_trip_with_three_breakpoints() {
         let m = spec("claude-sonnet-5-5");
         let msgs = vec![

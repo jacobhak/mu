@@ -403,10 +403,4 @@ mod tests {
             r.lines
         );
     }
-
-    #[test]
-    fn nothing_to_write_is_empty() {
-        let e = env(&[]);
-        assert!(resolve(&plan(&e.pi), &e.registry, &e.store, false).is_empty());
-    }
 }

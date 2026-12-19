@@ -349,22 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn scroll_and_focus_follow_the_rows_the_ui_reports() {
-        let km = Keymap::defaults();
-        let mut r = Review::new(request(false), None, vec![]);
-        r.body_len = 80;
-        r.body_h = 10;
-        r.on_key(key(KeyCode::Tab), &km);
-        assert_eq!(r.focus, Focus::Body);
-        r.on_key(key(KeyCode::End), &km);
-        assert_eq!(r.scroll, 70);
-        r.on_key(key(KeyCode::Down), &km);
-        assert_eq!(r.focus, Focus::Actions);
-        r.on_key(key(KeyCode::Up), &km);
-        assert_eq!(r.focus, Focus::Body);
-    }
-
-    #[test]
     fn refine_takes_text_and_esc_leaves_it() {
         let km = Keymap::defaults();
         let mut r = Review::new(request(false), None, vec![]);
@@ -375,6 +359,7 @@ mod tests {
         assert!(matches!(r.on_key(key(KeyCode::Esc), &km), ReviewResult::Pending));
         assert!(!r.editing);
         r.on_key(key(KeyCode::Enter), &km);
+        assert!(matches!(r.on_key(key(KeyCode::Enter), &km), ReviewResult::Pending), "feedback is required");
         r.on_key(key(KeyCode::Char('x')), &km);
         let c = decided(r.on_key(key(KeyCode::Enter), &km));
         assert_eq!((c.id.as_str(), c.text.as_deref()), ("refine", Some("x")));
@@ -391,6 +376,11 @@ mod tests {
         r.on_key(key(KeyCode::Char('h')), &km);
         let c = decided(r.on_key(key(KeyCode::Enter), &km));
         assert_eq!((c.id.as_str(), c.text.as_deref()), ("execute", Some("h")));
+        let mut req = request(false);
+        req.actions[0].input = ActionInput::Optional;
+        let mut r = Review::new(req, None, vec![]);
+        r.on_key(key(KeyCode::Char('n')), &km);
+        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).text, None, "the note is optional");
     }
 
     #[test]
@@ -402,6 +392,8 @@ mod tests {
         let mut r = Review::new(request(false), None, tiers());
         r.on_key(key(KeyCode::Left), &km);
         assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).model.as_deref(), Some("@smol"));
+        let mut r = Review::new(request(false), None, tiers().into_iter().take(1).collect());
+        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).model, None, "one tier offers no choice");
         let mut r = Review::new(request(false), None, tiers());
         for _ in 0..3 {
             r.on_key(key(KeyCode::Down), &km);

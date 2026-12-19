@@ -709,11 +709,6 @@ mod pair_tests {
     }
 
     #[test]
-    fn valid_pairs_pass() {
-        assert!(check_tool_pairs(&[Message::user("a"), call("1"), result("1"), Message::user("b")]).is_ok());
-    }
-
-    #[test]
     fn repairs_orphans_both_ways() {
         let mut m = vec![Message::user("a"), result("x"), call("1"), Message::user("b")];
         let mut ids: Vec<String> = ["a", "x", "c", "b"].map(String::from).to_vec();

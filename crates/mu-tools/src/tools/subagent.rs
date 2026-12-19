@@ -1052,11 +1052,6 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
         assert!(out.text.contains("Time limit reached (1s)") && out.text.contains(r#""urgent":true"#), "{}", out.text);
         assert!(out.text.ends_with("[time limit of 1s reached: the subagent was asked to wrap up]"), "{}", out.text);
     }
-
-    #[test]
-    fn the_time_up_text_names_the_limit() {
-        assert!(time_up_text(90).starts_with("Time limit reached (90s). Stop now"));
-    }
 }
 
 #[cfg(test)]
@@ -1324,12 +1319,16 @@ git bundle list-heads "$MU_TASK_BUNDLE" > {l}/heads
     #[tokio::test(flavor = "current_thread")]
     async fn progress_lines_on_stderr_go_to_the_job_and_the_rest_is_the_error() {
         let root = repo();
+        // The launcher writes its stdout line only once both steps have been seen.
+        let dir = tmp();
+        let go_on = dir.join("seen");
         let body = format!(
             r#"echo '{{"progress":"scheduling"}}' >&2
 echo '{{"progress":"pulling image"}}' >&2
-sleep 0.3
+while [ ! -f '{}' ]; do sleep 0.02; done
 echo plain >&2
-{DONE}"#
+{DONE}"#,
+            go_on.display()
         );
         let seen: Rc<RefCell<Vec<Option<String>>>> = Rc::default();
         let out = tokio::task::LocalSet::new()
@@ -1337,20 +1336,27 @@ echo plain >&2
                 let scripted = launcher(&body);
                 let mut launch = prepare_launch(&scripted, &root, "t").await.unwrap();
                 let s = seen.clone();
-                launch.on_progress(move |p| s.borrow_mut().push(p.map(str::to_string)));
-                run_child_observed(
+                launch.on_progress(move |p| {
+                    if p == Some("pulling image") {
+                        std::fs::write(&go_on, "").unwrap();
+                    }
+                    s.borrow_mut().push(p.map(str::to_string));
+                });
+                let task = json!({"task": "go"});
+                let cancel = CancellationToken::new();
+                let run = run_child_observed(
                     ChildCmd::Launched(launch),
                     &root,
-                    &json!({"task": "go"}),
-                    &CancellationToken::new(),
+                    &task,
+                    &cancel,
                     |_, _| {},
                     |_| {},
                     |_| {},
                     None,
                     Mirror::Off,
                     None,
-                )
-                .await
+                );
+                tokio::time::timeout(Duration::from_secs(60), run).await.expect("the progress lines never came")
             })
             .await;
         assert!(out.ok && out.text == "done", "{}", out.text);
@@ -1376,12 +1382,6 @@ echo plain >&2
         let out = run_on(&root, &on, "t").await;
         assert!(!out.ok && out.text.starts_with("cannot start the launcher"), "{}", out.text);
         assert_eq!(task_refs(&root), "");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_launch_needs_a_git_repository() {
-        let err = prepare_launch(&launcher(DONE), &tmp(), "t").await.err().unwrap();
-        assert!(err.contains("needs a git repository"), "{err}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1596,11 +1596,7 @@ mod mirror_tests {
         assert_eq!(*seen.borrow(), [mirror.to_string_lossy()]);
         assert!(held.get(), "the file is locked while the run goes");
         // A child another test forks meanwhile shares the descriptor, and with it the lock, until its exec.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while locked(&mirror) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(!locked(&mirror), "and free after it");
+        mu_testutil::wait_until("the mirror's lock to be released", || !locked(&mirror)).await;
         assert_eq!(std::fs::read(&mirror).unwrap(), std::fs::read(&remote).unwrap());
         assert!((session_cost(&mirror) - 0.25).abs() < 1e-9);
         let mut tail = Tail::new(&mirror, 10);

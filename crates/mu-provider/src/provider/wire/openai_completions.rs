@@ -1293,7 +1293,7 @@ data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}
 
     /// One short real turn. Needs `BASETEN_API_KEY`; skipped (passes) without it.
     #[tokio::test(flavor = "current_thread")]
-    #[ignore]
+    #[ignore = "contract: calls the real Baseten API; set BASETEN_API_KEY"]
     async fn contract_native_baseten() {
         use futures_util::StreamExt;
         let Ok(key) = std::env::var("BASETEN_API_KEY") else {

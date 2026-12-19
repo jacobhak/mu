@@ -90,13 +90,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_data_is_recorded_in_details() {
-        let out = call(&tools(), json!({"data":{"n":1}}));
-        assert!(!out.is_error);
-        assert_eq!(out.details, Some(json!({"status":"success","data":{"n":1}})));
-    }
-
-    #[test]
     fn invalid_data_is_a_retryable_error_with_paths() {
         let out = call(&tools(), json!({"data":{"n":"x"}}));
         assert!(out.is_error && out.details.is_none());

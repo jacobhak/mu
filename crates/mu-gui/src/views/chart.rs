@@ -377,33 +377,112 @@ mod tests {
         assert!(long.contains('-') && long.contains(':'), "{long}");
     }
 
+    /// A painted solid quad: its colour, centre and size in points.
+    #[derive(PartialEq)]
+    struct Quad {
+        color: Hsla,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    }
+
+    fn painted(cx: &mut TestAppContext, args: serde_json::Value) -> Vec<Quad> {
+        let chart = parse(&args).expect("valid chart");
+        let (_, vcx) = cx.add_window_view(|_, _| Host { theme: Theme::build(0), chart });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let quad = |color, b: Bounds<gpui::ScaledPixels>| {
+                let (w, h) = (b.size.width.0 / scale, b.size.height.0 / scale);
+                Quad { color, x: b.origin.x.0 / scale + w / 2.0, y: b.origin.y.0 / scale + h / 2.0, w, h }
+            };
+            // GPUI paints a rounded shape in strips with the same bounds but different masks.
+            let mut shapes = Vec::new();
+            for q in window.painted_quads() {
+                if let Some(color) = q.background.as_solid() {
+                    let shape = quad(color, q.bounds);
+                    if !shapes.contains(&shape) {
+                        shapes.push(shape);
+                    }
+                }
+            }
+            shapes
+        })
+    }
+
+    /// The centres of the `size`-point square quads of series `index`, left to right: its dots at `DOT_SIZE`, its
+    /// legend mark at 8.
+    fn marks(quads: &[Quad], index: usize, size: f32) -> Vec<(f32, f32)> {
+        let color = series_color(&Theme::build(0), index);
+        let square = |q: &&Quad| q.color == color && (q.w - size).abs() < 0.6 && (q.h - size).abs() < 0.6;
+        let mut at: Vec<(f32, f32)> = quads.iter().filter(square).map(|q| (q.x, q.y)).collect();
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        at
+    }
+
+    /// Lines are paths, which the test window does not report: what is checked is the dots, legend marks and bars.
     #[gpui::test]
-    fn every_chart_kind_renders_without_panic(cx: &mut TestAppContext) {
-        let cases = [
+    fn every_chart_kind_paints_its_data(cx: &mut TestAppContext) {
+        let line = painted(
+            cx,
             json!({"kind": "line", "title": "Throughput", "series": [
                 {"name": "read", "points": [[0, 1], [1, 3], [2, 2]]},
                 {"name": "write", "points": [[0, 2], [1, 1], [2, 4]]}
             ]}),
+        );
+        let (read, write) = (marks(&line, 0, DOT_SIZE), marks(&line, 1, DOT_SIZE));
+        assert_eq!((read.len(), write.len()), (3, 3));
+        assert!(read[1].1 < read[2].1 && read[2].1 < read[0].1, "a larger value is higher: {read:?}");
+        assert!(write[2].1 < write[0].1 && write[0].1 < write[1].1, "a larger value is higher: {write:?}");
+        assert_eq!(read[2].1, write[0].1, "both series draw 2 at the same height");
+        assert_eq!((marks(&line, 0, 8.0).len(), marks(&line, 1, 8.0).len()), (1, 1), "the legend");
+
+        let scatter = painted(
+            cx,
             json!({"kind": "scatter", "height": 8, "series": [
                 {"name": "samples", "points": [[0, 1], [1, 1], [2, 3]]}
             ]}),
+        );
+        let dots = marks(&scatter, 0, DOT_SIZE);
+        assert_eq!(dots.len(), 3);
+        assert!(dots[0].0 < dots[1].0 && dots[1].0 < dots[2].0, "{dots:?}");
+        assert!((dots[0].1 - dots[1].1).abs() < 0.6 && dots[2].1 < dots[1].1, "{dots:?}");
+
+        let time = painted(
+            cx,
             json!({"kind": "time", "title": "Latency", "series": [
                 {"name": "p95", "points": [["2025-01-01T00:00:00Z", 12], ["2025-01-02T00:00:00Z", 18]]}
             ]}),
+        );
+        let dots = marks(&time, 0, DOT_SIZE);
+        assert_eq!(dots.len(), 2);
+        assert!(dots[0].0 < dots[1].0 && dots[1].1 < dots[0].1, "{dots:?}");
+
+        let bar = painted(
+            cx,
             json!({"kind": "bar", "title": "Crates", "bars": [
                 {"label": "mu-gui", "value": 42},
                 {"label": "mu-tui", "value": 31},
                 {"label": "zero", "value": 0}
             ]}),
-            json!({"kind": "spark", "title": "CPU", "values": [1, 5, 2, 8, 3]}),
-            json!({"kind": "spark", "values": [7]}),
-            json!({"kind": "line", "series": [{"points": [[5, 5]]}]}),
-        ];
+        );
+        let widths = |index| {
+            let color = series_color(&Theme::build(0), index);
+            let fills = bar.iter().filter(|q| q.color == color && q.w > 0.0 && q.h > 0.0);
+            fills.map(|q| q.w).collect::<Vec<_>>()
+        };
+        let (gui, tui) = (widths(0), widths(1));
+        assert_eq!((gui.len(), tui.len()), (1, 1));
+        assert!((tui[0] / gui[0] - 31.0 / 42.0).abs() < 0.02, "bars are to scale: {tui:?} {gui:?}");
+        assert!(widths(2).is_empty(), "a zero has no bar");
 
-        for args in cases {
-            let chart = parse(&args).expect("valid chart");
-            let (_, vcx) = cx.add_window_view(|_, _| Host { theme: Theme::build(0), chart });
-            vcx.run_until_parked();
+        let one = [json!({"kind": "spark", "values": [7]}), json!({"kind": "line", "series": [{"points": [[5, 5]]}]})];
+        for args in one {
+            assert_eq!(marks(&painted(cx, args), 0, DOT_SIZE).len(), 1, "one value is a dot");
         }
+        let spark = painted(cx, json!({"kind": "spark", "title": "CPU", "values": [1, 5, 2, 8, 3]}));
+        assert!(marks(&spark, 0, DOT_SIZE).is_empty(), "several values are a line, not dots");
     }
 }

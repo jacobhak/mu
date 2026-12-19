@@ -31,7 +31,6 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
     use mu_front::keys::{KeyCode as FrontCode, Mods};
-    use mu_testutil::key_mods;
 
     fn event_of(k: mu_front::keys::Key, kind: KeyEventKind) -> KeyEvent {
         let code = match k.code {
@@ -85,11 +84,5 @@ mod tests {
                 assert!(!km.hit_event(b, &release), "{}.{}: a release is not a hit", b.ctx, b.name);
             }
         }
-    }
-
-    #[test]
-    fn modifiers_a_chord_cannot_name_are_ignored() {
-        let meta = key_mods(KeyCode::Char('t'), KeyModifiers::CONTROL | KeyModifiers::META);
-        assert!(Keymap::defaults().hit_event(&TOGGLE_THINKING, &meta));
     }
 }

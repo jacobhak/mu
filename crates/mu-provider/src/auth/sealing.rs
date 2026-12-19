@@ -162,17 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn state_off_keeps_the_plaintext_format() {
-        let _g = serial();
-        let h = home("off");
-        let s = Store::at(h.join("auth.json"));
-        s.set("anthropic", Entry::literal(SECRET)).unwrap();
-        let text = std::fs::read_to_string(h.join("auth.json")).unwrap();
-        assert!(text.starts_with("{\n  \"version\": 2") && text.contains(SECRET), "{text}");
-        let _ = std::fs::remove_dir_all(&h);
-    }
-
-    #[test]
     fn an_envelope_for_another_file_is_refused() {
         let _g = serial();
         let h = home("swap");

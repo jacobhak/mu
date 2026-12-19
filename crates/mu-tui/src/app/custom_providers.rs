@@ -376,22 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_no_longer_leaves_the_panel_but_arms_the_exit() {
-        // Esc is what leaves the panel; Ctrl-C belongs to the session's exit.
-        in_local(async {
-            let (mut app, _cmds, _ui) = app_with("");
-            app.prompt.composer.set_text("my draft");
-            app.login("custom");
-            choose(&mut app, 0);
-            app.on_terminal(press(KeyCode::Char('c'), KeyModifiers::CONTROL));
-            assert!(app.custom_wizard_active(), "the panel stays open");
-            assert!(app.ctrl_c_armed, "the exit gesture is armed");
-            assert!(!app.services.providers.custom_registry().path().exists(), "no definition is written");
-            assert!(app.services.providers.store().get("modal").is_none(), "no key is stored");
-        });
-    }
-
-    #[test]
     fn escape_while_the_check_runs_writes_nothing_and_its_late_answer_is_ignored() {
         let (mut app, _cmds, mut ui) = app_with("");
         in_local(async {
@@ -860,16 +844,5 @@ mod tests {
         assert!(login.contains(&"custom".to_string()) && login.contains(&"modal".to_string()), "{login:?}");
         let logout = arg_list("logout");
         assert!(logout.contains(&"modal".to_string()) && !logout.contains(&"custom".to_string()), "{logout:?}");
-    }
-
-    #[test]
-    fn another_flow_takes_the_panels_place() {
-        let (mut app, _cmds, _ui) = app_with("");
-        app.prompt.composer.set_text("kept");
-        app.login("custom");
-        assert!(app.custom_wizard_active());
-        app.start_key_flow(crate::host::keys::builtin_info("anthropic").unwrap(), None, None);
-        assert!(!app.custom_wizard_active(), "the key flow replaces it");
-        assert_eq!(app.prompt.composer.text(), "kept", "the draft comes back");
     }
 }

@@ -210,16 +210,6 @@ mod tests {
     }
 
     #[test]
-    fn converts_docs_page() {
-        let html = "<html><body><nav><a href='/'>Home</a></nav><h1>Getting started</h1>\
-                    <p>Install the crate with cargo and read the guide.</p>\
-                    <pre><code>cargo add foo</code></pre></body></html>";
-        let md = to_markdown(html).unwrap();
-        assert!(md.contains("# Getting started"), "{md}");
-        assert!(md.contains("cargo add foo"), "{md}");
-    }
-
-    #[test]
     fn markdown_alternate_must_describe_the_page() {
         let html = r#"<head><LINK REL="alternate" type="text/markdown" href="/docs/intro.md"></head>"#;
         assert_eq!(

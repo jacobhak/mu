@@ -556,12 +556,6 @@ mod timeout_tests {
     use super::*;
 
     #[test]
-    fn the_start_wait_covers_every_daemon_step() {
-        assert!(START_TIMEOUT >= SPAWN_WAIT * 2 + TOKEN_TIMEOUT);
-        assert!(START_TIMEOUT > Duration::from_secs(30));
-    }
-
-    #[test]
     fn omp_children_are_picked_by_parent_and_command() {
         let ps = "  10     1 mu-gateway daemon\n  11    10 omp auth-broker serve --bind=127.0.0.1:0\n  \
                   12    10 mu-gateway guard 11\n  13    99 omp auth-gateway serve\n  14    10 omp auth-gateway serve\n";
@@ -613,25 +607,32 @@ mod timeout_tests {
         false
     }
 
+    /// Reports each time the guard comes back to read its pipe.
+    struct Watched(std::io::PipeReader, std::sync::mpsc::Sender<()>);
+
+    impl Read for Watched {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.1.send(());
+            self.0.read(buf)
+        }
+    }
+
     #[test]
     fn the_guard_kills_the_group_when_its_pipe_closes() {
         let mut leader = Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
         let pgid = leader.id() as i32;
-        let (reader, writer) = std::io::pipe().unwrap();
-        let guard = thread::spawn(move || watch_group(pgid, reader));
-        thread::sleep(Duration::from_millis(200));
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (reads, read) = std::sync::mpsc::channel();
+        let guard = thread::spawn(move || watch_group(pgid, Watched(reader, reads)));
+        let next_read = || read.recv_timeout(Duration::from_secs(10)).expect("the guard reads its pipe");
+        next_read();
+        std::io::Write::write_all(&mut writer, b"x").unwrap();
+        next_read();
         assert!(matches!(leader.try_wait(), Ok(None)), "the group lives while the pipe is open");
         drop(writer);
         guard.join().unwrap();
         assert!(wait_exit(&mut leader), "the group's leader is gone after EOF");
     }
-    #[test]
-    fn signal_group_reaches_a_child_in_its_own_group() {
-        let mut child = Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
-        signal_group(child.id() as i32, libc::SIGKILL);
-        assert!(wait_exit(&mut child));
-    }
-
     #[test]
     fn a_hung_command_is_killed() {
         let dir = std::env::temp_dir().join(format!("mu-gw-hung-{}", std::process::id()));

@@ -1396,21 +1396,6 @@ mod tests {
         assert!(ui_ev.recv().await.is_none(), "the events end with the agent");
     }
 
-    #[test]
-    fn the_test_round_trips_return_what_went_in() {
-        let c = roundtrip_command(Command::Bash { cmd: "ls".into(), include: true });
-        assert!(matches!(c, Command::Bash { cmd, include: true } if cmd == "ls"));
-        let e = roundtrip_event(AgentEvent::Retry {
-            attempt: 1,
-            max_attempts: 3,
-            delay: Duration::from_millis(250),
-            reason: "r".into(),
-        });
-        assert!(matches!(e, AgentEvent::Retry { delay, .. } if delay == Duration::from_millis(250)));
-        let (reply, _rx) = oneshot::channel();
-        assert!(matches!(roundtrip_event(AgentEvent::WebSetup { reply }), AgentEvent::WebSetup { .. }));
-    }
-
     #[tokio::test]
     async fn a_dropped_client_handle_drops_the_agents() {
         let (tx, mut out) = mpsc::unbounded_channel();

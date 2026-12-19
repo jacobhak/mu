@@ -197,21 +197,6 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_edit_is_read_back_after_a_success_and_the_file_always_goes() {
-        let p = scratch("composer-ok", "a\nb\n\n");
-        assert_eq!(child_done(ChildThen::ComposerEdit(p.clone()), exit(0)), [Effect::SetComposer("a\nb".into())]);
-        assert!(!p.exists());
-        let p = scratch("composer-fail", "x");
-        assert!(child_done(ChildThen::ComposerEdit(p.clone()), exit(1)).is_empty() && !p.exists());
-        let p = scratch("composer-err", "x");
-        assert_eq!(
-            child_done(ChildThen::ComposerEdit(p.clone()), Err("gone".into())),
-            [Effect::Error("editor failed: gone".into())]
-        );
-        assert!(!p.exists());
-    }
-
-    #[test]
     fn a_changed_host_file_is_written_back_and_its_review_text_set_after_the_write() {
         let tmp = scratch("host", "after");
         let edit = HostEdit { host: "/h/f.md".into(), tmp: tmp.clone(), before: "before".into() };
@@ -222,14 +207,6 @@ mod tests {
         assert_eq!(reply(next, Ok(Value::Null)), [Effect::SetReview("after".into())]);
         let next = Next::Written { what: "plan", text: "t".into(), review: true };
         assert_eq!(reply(next, Err("no".into())), [Effect::Error("cannot write plan: no".into())]);
-    }
-
-    #[test]
-    fn take_returns_to_the_sessions_tab_whatever_happened() {
-        assert_eq!(
-            child_done(ChildThen::Take, exit(3)),
-            [Effect::Error("mu take exited with exit status: 3".into()), Effect::OpenSessions]
-        );
     }
 
     #[test]

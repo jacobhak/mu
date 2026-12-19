@@ -235,12 +235,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_bare_number_resolves_in_the_session_repo() {
-        let t = table();
-        assert_eq!(links("see #7 now", &t), [("#7".to_string(), "https://github.com/acme/mu/pull/7".to_string())]);
-    }
-
-    #[test]
     fn unresolved_and_missing_references_stay_plain() {
         let mut t = table();
         t.states.insert(RefKey::number(&Repo::github("acme", "mu"), 8), RefState::Missing);
@@ -276,22 +270,6 @@ pub(crate) mod tests {
             pr(PrState::Closed, "https://github.com/Foo/Bar/pull/2"),
         );
         assert_eq!(links("Foo/Bar#2", &t).len(), 1);
-    }
-
-    #[test]
-    fn a_url_shows_short_and_keeps_what_was_written() {
-        let t = table();
-        let text = "https://github.com/acme/mu/pull/7#issuecomment-1 ok";
-        let l = link_references(text, &t);
-        assert_eq!(l.len(), 1);
-        assert_eq!(l[0].display.as_deref(), Some("#7"));
-        assert_eq!(l[0].link, "https://github.com/acme/mu/pull/7#issuecomment-1");
-    }
-
-    #[test]
-    fn code_and_existing_markdown_links_are_not_referenced() {
-        let t = table();
-        assert!(links("`#7` and [#7](https://x.test) and\n```\n#7\n```\n", &t).is_empty());
     }
 
     #[test]

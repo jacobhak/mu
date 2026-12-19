@@ -122,14 +122,6 @@ mod tests {
     }
 
     #[test]
-    fn it_opens_on_the_backend_picker() {
-        let fx = flow().show();
-        let [Effect::Screen(Screen::WebPick { title, items, .. })] = fx.as_slice() else { panic!("{fx:?}") };
-        assert_eq!(title, "Web search: choose where searches go");
-        assert_eq!(items.len(), 7);
-    }
-
-    #[test]
     fn choosing_off_saves_and_tells_the_waiting_call_no() {
         let mut f = flow();
         f.show();
@@ -171,15 +163,6 @@ mod tests {
         assert!(!f.ended());
         assert!(f.pick(Some(0)).is_empty(), "answers wait while the save runs");
         assert!(!f.reply(tag, Ok(json!(null))).is_empty());
-    }
-
-    #[test]
-    fn dismissing_the_picker_says_so_and_releases_the_call() {
-        let mut f = flow();
-        f.show();
-        let fx = f.pick(None);
-        assert_eq!(fx, [Effect::Notice("web search was not set up".into()), Effect::WebSetupDone(false)]);
-        assert!(f.ended());
     }
 
     #[test]

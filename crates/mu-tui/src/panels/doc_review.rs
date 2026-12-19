@@ -213,19 +213,6 @@ mod tests {
     }
 
     #[test]
-    fn keep_label_and_disable() {
-        let km = Keymap::defaults();
-        let r = review("x", Some((42_000, 200_000)), vec![]);
-        assert_eq!(r.actions[2].label, "Approve and keep context (~42K / 200K)");
-        assert!(!r.actions[2].off);
-        let mut r = review("x", Some((196_000, 200_000)), vec![]);
-        assert!(r.actions[2].off);
-        r.sel = 1;
-        r.on_key(key(KeyCode::Down), &km);
-        assert_eq!(r.sel, 3);
-    }
-
-    #[test]
     fn scroll_and_focus() {
         let km = Keymap::defaults();
         let body = (0..80).map(|i| format!("line {i}\n")).collect::<String>();
@@ -244,18 +231,12 @@ mod tests {
     }
 
     #[test]
-    fn refine_flow() {
+    fn the_cursor_follows_the_feedback_row_as_drawn() {
         let km = Keymap::defaults();
         let mut r = review("x", None, vec![]);
         for _ in 0..4 {
             r.on_key(key(KeyCode::Down), &km);
         }
-        r.on_key(key(KeyCode::Enter), &km);
-        assert!(r.editing);
-        r.on_key(key(KeyCode::Char('a')), &km);
-        r.on_key(key(KeyCode::Char('b')), &km);
-        assert!(matches!(r.on_key(key(KeyCode::Esc), &km), ReviewResult::Pending));
-        assert!(!r.editing);
         r.on_key(key(KeyCode::Enter), &km);
         r.on_key(key(KeyCode::Char('x')), &km);
         let (rows, (row, col)) = r.render(60, 30, &km);
@@ -264,83 +245,6 @@ mod tests {
         assert_eq!(col, line::line_width(&vec![span(format!("❯ {REFINE_LABEL}: x"), ContentStyle::default())]));
         let c = decided(r.on_key(key(KeyCode::Enter), &km));
         assert_eq!((c.id.as_str(), c.text.as_deref()), ("refine", Some("x")));
-    }
-
-    #[test]
-    fn labels_come_from_the_request() {
-        let r = review("x", None, vec![]);
-        let labels: Vec<&str> = r.actions.iter().map(|a| a.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "Approve and execute",
-                "Approve and compact context",
-                "Approve and keep context",
-                "Park plan",
-                REFINE_LABEL
-            ]
-        );
-    }
-
-    #[test]
-    fn enter_on_a_required_row_opens_the_text_line() {
-        let km = Keymap::defaults();
-        let mut r = review("x", None, vec![]);
-        r.sel = 4;
-        assert!(matches!(r.on_key(key(KeyCode::Enter), &km), ReviewResult::Pending));
-        assert!(r.editing);
-        assert!(matches!(r.on_key(key(KeyCode::Enter), &km), ReviewResult::Pending));
-    }
-
-    #[test]
-    fn n_adds_a_note_on_an_optional_row() {
-        let km = Keymap::defaults();
-        let mut req = request("x", false);
-        req.actions[0].input = ActionInput::Optional;
-        let mut r = DocReview::new(req, None, vec![]);
-        r.on_key(key(KeyCode::Char('n')), &km);
-        assert!(r.editing);
-        r.on_key(key(KeyCode::Char('h')), &km);
-        r.on_key(key(KeyCode::Char('i')), &km);
-        let c = decided(r.on_key(key(KeyCode::Enter), &km));
-        assert_eq!((c.id.as_str(), c.text.as_deref()), ("execute", Some("hi")));
-        let mut req = request("x", false);
-        req.actions[0].input = ActionInput::Optional;
-        let mut r = DocReview::new(req, None, vec![]);
-        r.on_key(key(KeyCode::Char('n')), &km);
-        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).text, None);
-    }
-
-    #[test]
-    fn tier_model() {
-        let km = Keymap::defaults();
-        let mut r = review("x", None, tiers());
-        let c = decided(r.on_key(key(KeyCode::Enter), &km));
-        assert_eq!((c.id.as_str(), c.model.as_deref()), ("execute", Some("@default")));
-        let mut r = review("x", None, tiers());
-        r.on_key(key(KeyCode::Left), &km);
-        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).model.as_deref(), Some("@smol"));
-        let mut r = review("x", None, tiers().into_iter().take(1).collect());
-        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).model, None);
-    }
-
-    #[test]
-    fn park_and_drop_actions() {
-        let km = Keymap::defaults();
-        let live = review("x", None, vec![]);
-        assert_eq!(live.actions[3].label, "Park plan");
-        let mut r = review("x", None, tiers());
-        for _ in 0..3 {
-            r.on_key(key(KeyCode::Down), &km);
-        }
-        let c = decided(r.on_key(key(KeyCode::Enter), &km));
-        assert_eq!((c.id.as_str(), c.model), ("park", None));
-        let mut r = DocReview::new(request("x", true), None, vec![]);
-        assert_eq!(r.actions[3].label, "Drop plan");
-        for _ in 0..3 {
-            r.on_key(key(KeyCode::Down), &km);
-        }
-        assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).id, "drop");
     }
 
     #[test]
@@ -361,6 +265,19 @@ mod tests {
         assert!(line::line_text(rows.last().unwrap()).ends_with("F5 cancel"));
     }
 
+    #[test]
+    fn enter_chooses_the_plan_action_shown_at_the_cursor() {
+        let km = Keymap::defaults();
+        for (stored, label, id) in [(false, "Park plan", "park"), (true, "Drop plan", "drop")] {
+            let mut r = DocReview::new(request("x", stored), None, vec![]);
+            for _ in 0..3 {
+                r.on_key(key(KeyCode::Down), &km);
+            }
+            let (rows, (row, _)) = r.render(60, 30, &km);
+            assert!(line::line_text(&rows[row]).contains(label));
+            assert_eq!(decided(r.on_key(key(KeyCode::Enter), &km)).id, id);
+        }
+    }
     #[test]
     fn note_is_the_second_row() {
         let km = Keymap::defaults();

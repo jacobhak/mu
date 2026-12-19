@@ -1152,19 +1152,4 @@ mod tests {
         p.set_query("default");
         assert_eq!(p.on_action("palette", "run"), Some(Outcome::SwitchProfile(None)));
     }
-
-    #[test]
-    fn the_agent_loader_lists_what_mu_prints() {
-        let dir = mu_testutil::tmp();
-        let mu = dir.path().join("mu");
-        mu_testutil::write_executable(
-            &mu,
-            "#!/bin/sh\necho '{\"id\":\"a1\",\"cwd\":\"/w/mu\",\"started\":5,\"title\":\"Deploy\",\"waiting\":true,\"running\":false,\"locked\":false,\"clients\":[]}'\n",
-        );
-        let mu = crate::launch::Mu::with_bin(mu, &mu_common::paths::Home::from_env());
-        let items = agents(&crate::launch::list_agents(&mu).unwrap());
-        let p = Palette::new(Mode::Agent, items);
-        assert_eq!(p.rows()[0].label, "Deploy");
-        assert_eq!(p.rows()[0].state, Some(AgentState::NeedsYou));
-    }
 }

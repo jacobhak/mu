@@ -549,6 +549,13 @@ impl App {
         poll(self, |app| &mut app.vcx, WAIT, what, done, Self::describe);
     }
 
+    /// Runs everything that is queued, background work included, and draws a frame: what a check that nothing more
+    /// happens looks after. No time passes, so timers do not fire.
+    pub fn drain(&mut self) {
+        self.vcx.run_until_parked();
+        self.vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
     /// What the first tile shows, for a failed wait.
     fn describe(&mut self) -> String {
         let views = self.shell.read_with(&self.vcx, |s, _| s.session_views());

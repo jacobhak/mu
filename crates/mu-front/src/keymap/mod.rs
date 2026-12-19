@@ -274,8 +274,25 @@ mod tests {
     #[test]
     fn every_bind_is_documented() {
         let docs = include_str!("../../../../docs/keys.md");
+        let mut documented = std::collections::HashSet::new();
+        let mut context = "";
+        let mut context_column = false;
+        for line in docs.lines() {
+            if line.starts_with("##") {
+                context = line.split_whitespace().nth(1).unwrap();
+                context_column = false;
+            } else if line.starts_with("| Context |") {
+                context_column = true;
+            } else if let Some(row) = line.strip_prefix("| `") {
+                let mut cells = row.split('|').map(str::trim);
+                let ctx = if context_column { cells.next().unwrap().trim_matches('`') } else { context };
+                for action in cells.next().unwrap().split(", ") {
+                    documented.insert((ctx, action.trim_matches('`')));
+                }
+            }
+        }
         for b in all() {
-            assert!(docs.contains(&format!("`{}`", b.name)), "docs/keys.md does not mention {}.{}", b.ctx, b.name);
+            assert!(documented.contains(&(b.ctx, b.name)), "docs/keys.md lacks {}.{}", b.ctx, b.name);
         }
     }
 

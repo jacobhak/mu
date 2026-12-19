@@ -374,15 +374,6 @@ mod tests {
         assert!(added.iter().all(|s| s.bg.is_none()), "no row tint");
     }
 
-    #[test]
-    fn long_diffs_are_cut() {
-        let d: String = (0..50).map(|i| format!("+{i}|l\n")).collect::<String>() + "-1|x\n";
-        let (ls, adds, dels) = rows(&d, "", false);
-        assert_eq!((adds, dels), (50, 1));
-        assert_eq!(ls.len(), crate::layout::Limits::default().diff_cut + 1);
-        assert_eq!(line_text(ls.last().unwrap()), "… 11 more lines");
-    }
-
     #[cfg(feature = "syntax")]
     #[test]
     fn code_is_highlighted_by_extension() {

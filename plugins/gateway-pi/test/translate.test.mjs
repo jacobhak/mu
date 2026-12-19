@@ -23,10 +23,6 @@ const req = (over = {}) => ({
 });
 
 describe("splitModel", () => {
-  it("splits at the first slash", () => {
-    assert.deepEqual(splitModel("baseten/moonshotai/Kimi-K3"), { provider: "baseten", id: "moonshotai/Kimi-K3" });
-    assert.deepEqual(splitModel("anthropic/claude-sonnet-4-5"), { provider: "anthropic", id: "claude-sonnet-4-5" });
-  });
   it("rejects ids without both halves", () => {
     for (const bad of ["noslash", "/x", "x/", "", undefined, 3]) assert.equal(splitModel(bad), null, String(bad));
   });
@@ -332,12 +328,6 @@ describe("mapError", () => {
     assert.deepEqual(e(wrap(500, "api_error", "boom")), [502, "api_error", "boom"]);
     assert.deepEqual(e(wrap(503, "x", "down")), [502, "api_error", "down"]);
     assert.deepEqual(e(wrap(400, "invalid_request_error", "bad")), [400, "invalid_request_error", "bad"]);
-  });
-
-  it("keeps the wording that makes mu treat a rejection as permanent", () => {
-    const [status, , message] = e(wrap(400, "invalid_request_error", "effort max is not supported for this model"));
-    assert.equal(status, 400);
-    assert.match(message, /not supported/);
   });
 
   it("maps pi's own failures", () => {

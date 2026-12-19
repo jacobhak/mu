@@ -23,14 +23,10 @@ use gpui::{
     Subscription, WeakEntity, Window, deferred, div,
 };
 use gpui_component::input::InputEvent;
-#[cfg(test)]
-use mu_base::events::Command;
 use mu_base::events::QueueState;
 use mu_base::message::{Image, UserInput};
 use mu_front::agent_view::AgentView;
 use mu_front::block::ImageRef;
-#[cfg(test)]
-use mu_front::composer::route::Delivery;
 use mu_front::composer::route::{self, Route, RouteCx};
 use mu_front::composer::{Action, Composer, Menu, ghost_after};
 use mu_front::host::complete::Entry;
@@ -91,7 +87,7 @@ impl Choices {
     }
 }
 
-/// What the composer tells the session. The app runs it: `command_for` gives the command a route sends.
+/// What the composer tells the session.
 pub enum ComposerEvent {
     /// Text was submitted (Enter, or Ctrl+Q for a follow-up): a prompt, a `/` command or a `!` line.
     Submitted(Route),
@@ -115,18 +111,6 @@ pub enum ComposerEvent {
     ModelsOpened,
     /// The session bar's PR badge was pressed: the window opens or closes the PR panel.
     PrBadge,
-}
-
-/// The command a submitted route sends. `None` for the routes the app runs itself (commands, the wizard, no model).
-#[cfg(test)]
-pub fn command_for(route: &Route) -> Option<Command> {
-    match route {
-        Route::Send { input, delivery: Delivery::Prompt, .. } => Some(Command::Prompt(input.clone())),
-        Route::Send { input, delivery: Delivery::Steer, .. } => Some(Command::Steer(input.clone())),
-        Route::Send { input, delivery: Delivery::FollowUp, .. } => Some(Command::FollowUp(input.clone())),
-        Route::Bash { cmd, include } => Some(Command::Bash { cmd: cmd.clone(), include: *include }),
-        _ => None,
-    }
 }
 
 /// The composer as the session shows it: the typed text, the commands and choices it completes from, and what
@@ -1527,22 +1511,6 @@ mod tests {
         assert_eq!(typed_char("ab", "abcd"), None);
         assert_eq!(typed_char("ab", "xab"), None);
         assert_eq!(typed_char("", "é"), Some('é'));
-    }
-
-    #[test]
-    fn a_route_sends_the_command_it_names() {
-        let rc = RouteCx { wizard: false, model_chosen: true, running: true, follow_up: false };
-        let sent = |r: &Route| command_for(r);
-        assert!(matches!(sent(&route::route(user("hi"), &rc)), Some(Command::Steer(i)) if i.text == "hi"));
-        let rc = RouteCx { running: false, ..rc };
-        assert!(matches!(sent(&route::route(user("hi"), &rc)), Some(Command::Prompt(i)) if i.text == "hi"));
-        assert!(matches!(
-            sent(&route::route(user("!ls"), &rc)),
-            Some(Command::Bash { cmd, include: true }) if cmd == "ls"
-        ));
-        for command in ["/roles", "/model"] {
-            assert!(sent(&route::route(user(command), &rc)).is_none(), "commands run in the app");
-        }
     }
 
     #[test]

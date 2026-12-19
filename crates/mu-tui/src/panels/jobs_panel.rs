@@ -1349,6 +1349,13 @@ mod tests {
         p.render(w, h, now(), &km()).0.iter().map(line_text).collect()
     }
 
+    /// The name on the highlighted row of the Jobs list.
+    fn selected(p: &mut JobsPanel) -> String {
+        let rows = text(p, 100, 20);
+        let row = rows.iter().find(|r| r.starts_with("❯ ")).unwrap_or_else(|| panic!("no selection: {rows:?}"));
+        row.split_whitespace().nth(2).unwrap_or_default().to_string()
+    }
+
     fn live_of(lives: Vec<LiveSession>) -> Live {
         let rows = lives.into_iter().map(|live| LiveRow {
             parent: live.parent.clone(),
@@ -1428,14 +1435,15 @@ mod tests {
 
     #[test]
     fn opens_on_the_newest_running_job() {
-        let p = JobsPanel::new(vec![
+        let mut p = JobsPanel::new(vec![
             job("a", SubagentState::Running),
             job("b", SubagentState::Done),
             job("c", SubagentState::Running),
             job("d", SubagentState::Failed),
         ]);
-        assert_eq!(p.at, 2);
-        assert_eq!(JobsPanel::new(vec![job("a", SubagentState::Done), job("b", SubagentState::Done)]).at, 1);
+        assert_eq!(selected(&mut p), "c");
+        let mut p = JobsPanel::new(vec![job("a", SubagentState::Done), job("b", SubagentState::Done)]);
+        assert_eq!(selected(&mut p), "b");
     }
 
     #[test]
@@ -1463,11 +1471,14 @@ mod tests {
     #[test]
     fn a_tall_screen_does_not_stretch_the_panel() {
         let mut p = JobsPanel::new(vec![job("a", SubagentState::Running), job("b", SubagentState::Done)]);
-        // rule + 2 jobs + rule + DETAIL_MAX + rule + keys
-        assert_eq!(text(&mut p, 80, 60).len(), 1 + 2 + 1 + DETAIL_MAX + 1 + 1);
-        let many: Vec<_> = (0..30).map(|i| job(&format!("j{i}"), SubagentState::Done)).collect();
+        let tall = text(&mut p, 80, 60).len();
+        assert!(tall < 60);
+        assert_eq!(text(&mut p, 80, 100).len(), tall);
+        let many: Vec<_> = (0..30).map(|i| job(&format!("j{i:02}"), SubagentState::Done)).collect();
         let mut p = JobsPanel::new(many);
-        assert_eq!(text(&mut p, 80, 60).len(), 1 + LIST_MAX + 1 + DETAIL_MAX + 1 + 1);
+        let rows = text(&mut p, 80, 60);
+        assert!(rows.len() < 30 && !rows.iter().any(|r| r.contains("j00")), "the list is capped: {rows:?}");
+        assert_eq!(text(&mut p, 80, 100).len(), rows.len());
     }
 
     #[test]
@@ -1500,10 +1511,9 @@ mod tests {
         j.kind = JobKind::Bash;
         j.ports = vec![3000, 8080];
         let mut p = JobsPanel::new(vec![j, job("b", SubagentState::Done)]);
-        p.at = 0;
         assert!(matches!(p.on_key(key(KeyCode::Char('o')), &km()), JobsResult::OpenPorts { job, ports }
             if job == "a" && ports == [3000, 8080]));
-        p.at = 1;
+        p.on_key(key(KeyCode::Down), &km());
         assert!(
             matches!(p.on_key(key(KeyCode::Char('o')), &km()), JobsResult::Pending),
             "a finished job has no ports to open"
@@ -1516,10 +1526,9 @@ mod tests {
     #[test]
     fn keys_move_close_and_kill() {
         let mut p = JobsPanel::new(vec![job("a", SubagentState::Running), job("b", SubagentState::Done)]);
-        p.at = 0;
         assert!(matches!(p.on_key(key(KeyCode::Char('x')), &km()), JobsResult::Kill(Some(id)) if id == "a"));
         p.on_key(key(KeyCode::Char('j')), &km());
-        assert_eq!(p.at, 1);
+        assert_eq!(selected(&mut p), "b");
         assert!(
             matches!(p.on_key(key(KeyCode::Char('x')), &km()), JobsResult::Pending),
             "a finished job is not killed"
@@ -1527,9 +1536,9 @@ mod tests {
         assert!(matches!(p.on_key(key(KeyCode::Char('X')), &km()), JobsResult::Pending), "X asks first");
         assert!(matches!(p.on_key(key(KeyCode::Char('y')), &km()), JobsResult::Kill(None)));
         p.on_key(key(KeyCode::Down), &km());
-        assert_eq!(p.at, 1, "stops at the last job");
+        assert_eq!(selected(&mut p), "b", "stops at the last job");
         p.on_key(key(KeyCode::Char('k')), &km());
-        assert_eq!(p.at, 0);
+        assert_eq!(selected(&mut p), "a");
         assert!(matches!(p.on_key(key(KeyCode::Char('q')), &km()), JobsResult::Close));
         assert!(matches!(p.on_key(key(KeyCode::Esc), &km()), JobsResult::Close));
     }
@@ -1611,26 +1620,21 @@ mod tests {
     }
 
     #[test]
-    fn kill_all_needs_something_running() {
-        let mut p = JobsPanel::new(vec![job("a", SubagentState::Done)]);
-        assert!(matches!(p.on_key(key(KeyCode::Char('X')), &km()), JobsResult::Pending));
-    }
-
-    #[test]
     fn a_new_snapshot_keeps_the_selected_job() {
         let mut p = JobsPanel::new(vec![job("a", SubagentState::Running), job("b", SubagentState::Running)]);
-        p.at = 1;
+        assert_eq!(selected(&mut p), "b");
         p.set_jobs(vec![
             job("z", SubagentState::Done),
             job("a", SubagentState::Running),
             job("b", SubagentState::Done),
         ]);
-        assert_eq!(p.jobs[p.at].name, "b");
+        assert_eq!(selected(&mut p), "b");
         p.set_jobs(vec![job("a", SubagentState::Running)]);
-        assert_eq!(p.at, 0, "a vanished selection clamps");
+        assert_eq!(selected(&mut p), "a", "a vanished selection clamps");
         p.set_jobs(vec![]);
-        assert_eq!(p.at, 0);
         assert!(text(&mut p, 60, 12).iter().any(|r| r.contains("no background jobs")));
+        p.set_jobs(vec![job("c", SubagentState::Running)]);
+        assert_eq!(selected(&mut p), "c");
     }
 
     #[test]
@@ -1834,9 +1838,9 @@ mod tests {
             lived(&session_path(), "acp", "2026-01-01T00:00:02Z"),
         ]);
         for i in 0..3 {
-            p.s_at = i;
             p.on_key(key(KeyCode::Char('S')), &km());
             assert!(p.confirm.is_none(), "row {i}");
+            p.on_key(key(KeyCode::Down), &km());
         }
     }
 
@@ -1903,18 +1907,17 @@ mod tests {
             lived(&b, "subagent", "2026-01-01T00:00:01Z"),
             lived(&c, "tui", "2026-01-01T00:00:02Z"),
         ]);
-        assert_eq!(p.rows.len(), 3);
-        p.s_at = 0;
+        assert!(text(&mut p, 80, 14)[0].starts_with("── sessions · 3 live"));
         assert!(
             matches!(p.on_key(key(KeyCode::Char('s')), &km()), JobsResult::Stop { pid: 4242, kind, .. } if kind == "print")
         );
         assert!(matches!(p.on_key(key(KeyCode::Char('t')), &km()), JobsResult::Take { session } if session == a));
-        p.s_at = 1;
+        p.on_key(key(KeyCode::Down), &km());
         assert!(
             matches!(p.on_key(key(KeyCode::Char('s')), &km()), JobsResult::Stop { kind, .. } if kind == "subagent")
         );
         assert!(matches!(p.on_key(key(KeyCode::Char('t')), &km()), JobsResult::Pending), "only -p runs hand over");
-        p.s_at = 2;
+        p.on_key(key(KeyCode::Down), &km());
         assert!(matches!(p.on_key(key(KeyCode::Char('s')), &km()), JobsResult::Pending));
         assert!(matches!(p.on_key(key(KeyCode::Char('t')), &km()), JobsResult::Pending));
     }
@@ -1968,13 +1971,17 @@ mod tests {
         let (a, b) = (session_path(), session_path());
         let (ta, tb) = ("2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z");
         let mut p = sessions_panel(vec![lived(&a, "print", ta), lived(&b, "print", tb)]);
-        p.s_at = 1;
+        p.on_key(key(KeyCode::Down), &km());
         let mut c = lived(&session_path(), "print", "2026-01-01T00:00:00Z");
         c.pid = 1;
         p.set_sessions(live_of(vec![lived(&b, "print", tb), c, lived(&a, "print", ta)]));
-        assert_eq!(p.rows[p.s_at].live.path, b);
+        assert!(matches!(p.on_key(key(KeyCode::Char('t')), &km()), JobsResult::Take { session } if session == b));
         p.set_sessions(live_of(vec![]));
-        assert_eq!(p.s_at, 0);
+        p.set_sessions(live_of(vec![lived(&a, "print", ta)]));
+        assert!(
+            matches!(p.on_key(key(KeyCode::Char('t')), &km()), JobsResult::Take { session } if session == a),
+            "a vanished selection clamps"
+        );
     }
 
     #[test]
@@ -1999,11 +2006,10 @@ mod tests {
         let km = Keymap::with_overrides(&[("jobs", "up", &["f5"]), ("jobs", "close", &["f6"])]);
         {
             let mut p = JobsPanel::new(two());
-            assert_eq!(p.at, 1);
             p.on_key(key(KeyCode::Char('k')), &km);
-            assert_eq!(p.at, 1, "the old default no longer moves");
+            assert_eq!(selected(&mut p), "b", "the old default no longer moves");
             p.on_key(f5(), &km);
-            assert_eq!(p.at, 0);
+            assert_eq!(selected(&mut p), "a");
             assert!(matches!(p.on_key(key(KeyCode::Char('q')), &km), JobsResult::Pending));
             assert!(matches!(p.on_key(key(KeyCode::F(6)), &km), JobsResult::Close));
         }

@@ -299,12 +299,28 @@ fn a_failed_turn_is_an_error_response_not_end_turn() {
 fn tool_calls_carry_locations_diffs_and_streamed_output() {
     let (mut acp, cwd, _) = setup(vec![
         tool_use("t1", "write", json!({"path": "hello.txt", "content": "hi\n"})),
-        tool_use("t2", "bash", json!({"command": "echo one; sleep 1; echo two"})),
+        // The command ends only once the test has seen its first line.
+        tool_use(
+            "t2",
+            "bash",
+            json!({"command": "echo one; while [ ! -e go ]; do sleep 0.05; done; echo two", "timeout": 30}),
+        ),
         text("done"),
     ]);
     acp.init(json!({}));
     let (sid, _) = acp.new_session(&cwd);
-    let r = acp.prompt(&sid, "go");
+    let id = acp.next;
+    acp.next += 1;
+    let params = json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]});
+    acp.send(json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params}));
+    acp.wait_for("output of the running command", 20, |m| {
+        let u = &m["params"]["update"];
+        u["toolCallId"] == "t2" && u["status"] == "in_progress" && call_text(u).contains("one")
+    });
+    std::fs::write(cwd.join("go"), "").unwrap();
+    let response = |m: &Value| m["id"] == json!(id) && m["method"].is_null();
+    acp.wait_for("the prompt's response", 30, response);
+    let r = acp.log.iter().find(|m| response(m)).unwrap();
     assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
     assert_eq!(std::fs::read_to_string(cwd.join("hello.txt")).unwrap(), "hi\n");
     let ups = acp.updates();
@@ -493,7 +509,11 @@ fn ask_is_offered_only_to_a_client_that_takes_forms() {
 #[test]
 fn a_background_job_is_a_tool_call_until_it_ends() {
     let (mut acp, cwd, _) = setup(vec![
-        tool_use("b1", "bash", json!({"command": "echo job-out; sleep 1", "async": true})),
+        tool_use(
+            "b1",
+            "bash",
+            json!({"command": "echo job-out; while [ ! -e go ]; do sleep 0.05; done", "async": true, "timeout": 60}),
+        ),
         text("started"),
         text("noted"),
     ]);
@@ -501,6 +521,11 @@ fn a_background_job_is_a_tool_call_until_it_ends() {
     let (sid, _) = acp.new_session(&cwd);
     let r = acp.prompt(&sid, "run it in the background");
     assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    acp.wait_for("the running job", 20, |m| {
+        let u = &m["params"]["update"];
+        u["sessionUpdate"] == "tool_call" && u["toolCallId"].as_str().is_some_and(|id| id.starts_with("job:"))
+    });
+    std::fs::write(cwd.join("go"), "").unwrap();
     acp.wait_for("the job finishing", 20, |m| {
         let u = &m["params"]["update"];
         u["sessionUpdate"] == "tool_call_update"

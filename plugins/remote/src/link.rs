@@ -685,7 +685,10 @@ echo '{"type":"exit","code":0,"stderr":"","seq":3}'"#;
             cancel: CancellationToken::new(),
         };
         let out = RefCell::new(Vec::new());
-        let end = tokio::task::LocalSet::new().run_until(link.run(&mut |l| out.borrow_mut().push(l.to_string()))).await;
+        let local = tokio::task::LocalSet::new();
+        let mut push = |l: &str| out.borrow_mut().push(l.to_string());
+        let run = local.run_until(link.run(&mut push));
+        let end = tokio::time::timeout(Duration::from_secs(30), run).await.expect("the run ends");
         drop(tx);
         Ran { end, out: out.into_inner(), connects: connects.get() }
     }
@@ -712,7 +715,7 @@ echo '{"type":"exit","code":0,"stderr":"","seq":3}'"#;
     async fn a_dropped_stream_resumes_with_no_line_lost_or_repeated() {
         let log = tmp();
         let first = format!(
-            "{h}IFS= read -r b; printf '%s\\n%s\\n' \"$a\" \"$b\" > {l}/in1\n{}\n{}\n{}\nsleep 0.2",
+            "{h}IFS= read -r b; printf '%s\\n%s\\n' \"$a\" \"$b\" > {l}/in1\n{}\n{}\n{}",
             tool("a", 1),
             tool("b", 2),
             tool("c", 3),
@@ -746,10 +749,12 @@ echo '{"type":"exit","code":0,"stderr":"","seq":3}'"#;
     async fn an_answer_sent_while_the_stream_is_down_is_replayed_after_the_reconnect() {
         let log = tmp();
         // The first connection never says `resume` and dies: mu's lines are only kept.
-        let first = "sleep 0.1".to_string();
+        let first = "IFS= read -r a".to_string();
+        // Both replayed lines are read before the exit; `cat` keeps anything extra until the launcher closes.
         let second = format!(
-            "echo '{{\"type\":\"resume\",\"after\":1}}'\nexec 3<&0; IFS= read -r a; cat <&3 > {l}/in2 &\n{}\nsleep 0.5\n{}\n\
-             echo '{{\"type\":\"exit\",\"code\":0,\"stderr\":\"\",\"seq\":3}}'",
+            "echo '{{\"type\":\"resume\",\"after\":1}}'\nIFS= read -r a; IFS= read -r b; IFS= read -r c\n\
+             printf '%s\\n' \"$b\" \"$c\" > {l}/in2\n{}\n{}\n\
+             echo '{{\"type\":\"exit\",\"code\":0,\"stderr\":\"\",\"seq\":3}}'\ncat >> {l}/in2",
             tool("a", 1),
             tool("b", 2),
             l = log.display()
@@ -768,7 +773,7 @@ echo '{"type":"exit","code":0,"stderr":"","seq":3}'"#;
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_gap_in_the_numbers_drops_the_connection_and_asks_again() {
-        let first = format!("{}{}\n{}\nsleep 0.2", hello(0), tool("a", 1), tool("c", 3));
+        let first = format!("{}{}\n{}", hello(0), tool("a", 1), tool("c", 3));
         let second = format!(
             "{}{}\n{}\n{}\n{}",
             hello(1),
@@ -823,19 +828,8 @@ echo '{"type":"exit","code":0,"stderr":"","seq":3}'"#;
             from_mu: rx,
             cancel: cancel.clone(),
         };
-        let seen = Cell::new(0);
-        let end = tokio::task::LocalSet::new()
-            .run_until(async {
-                let stopper = async {
-                    while seen.get() == 0 {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    cancel.cancel();
-                };
-                let mut count = |_: &str| seen.set(seen.get() + 1);
-                tokio::join!(link.run(&mut count), stopper).0
-            })
-            .await;
+        // The first line out shows the stream is up.
+        let end = tokio::task::LocalSet::new().run_until(link.run(&mut |_| cancel.cancel())).await;
         assert_eq!(end, End::Cancelled);
     }
 
@@ -918,11 +912,17 @@ echo '{"type":"exit","code":0,"stderr":"","seq":3}'"#;
                 let end = link.run(&mut |l| out.borrow_mut().push(l.to_string())).await;
                 assert_eq!(end, End::Exit { code: 3, stderr: "boom".into() });
                 assert_eq!(out.borrow().len(), 1);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                let acked = wire::ack(2);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while p.got.borrow()[0].last() != Some(&acked) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the worker gets the final acknowledgement");
                 let got = p.got.borrow();
                 assert_eq!(got[0][0], wire::resume(0));
                 assert_eq!(got[0][1], r#"{"task":"go","seq":1}"#);
-                assert_eq!(got[0].last().map(String::as_str), Some(wire::ack(2).as_str()), "acknowledged at the end");
                 drop(tx);
             })
             .await;

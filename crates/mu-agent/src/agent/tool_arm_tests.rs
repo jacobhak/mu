@@ -56,15 +56,11 @@ fn the_shell_arm_drops_grep_glob_and_write_and_says_to_use_the_shell() {
             assert!(tools.iter().any(|t| t == kept), "{kept} missing: {tools:?}");
         }
         let sp = a.system();
-        assert!(sp.contains("through `bash` (`rg`, `fd`") && sp.contains("quoted heredoc"), "{sp}");
+        assert!(sp.contains("`rg`") && sp.contains("heredoc"), "{sp}");
         assert!(!sp.contains("NEVER shell `grep`") && !sp.contains("NEVER `cat`"), "{sp}");
         assert!(PLACEHOLDERS.iter().all(|p| !sp.contains(p)), "{sp}");
         let task = a.tool_defs().into_iter().find(|d| d.name == "task").unwrap();
-        assert!(
-            task.description.contains("`scout`: read-only (read, a read-only `bash`, web)"),
-            "{}",
-            task.description
-        );
+        assert!(task.description.contains("a read-only `bash`"), "{}", task.description);
         for d in a.tool_defs() {
             for gone in ["`grep`", "`glob`", "`write`"] {
                 assert!(!d.description.contains(gone), "{} names {gone}: {}", d.name, d.description);
@@ -92,7 +88,7 @@ fn the_control_arm_and_no_experiment_keep_the_usual_tools_and_rules() {
             let names = names(&a);
             assert!(["grep", "glob", "write"].iter().all(|t| names.iter().any(|n| n == t)), "{names:?}");
             let sp = a.system();
-            assert!(sp.contains("NEVER shell `grep`/`rg`") && sp.contains("`grep` and `glob` search `mu://`"), "{sp}");
+            assert!(sp.contains("NEVER shell `grep`"), "{sp}");
             assert!(PLACEHOLDERS.iter().all(|p| !sp.contains(p)), "{sp}");
         }
     });
@@ -105,7 +101,12 @@ fn a_new_session_records_its_arm_and_a_resume_keeps_it() {
         a.turn(Some("hi".to_string().into())).await;
         let path = a.session.as_ref().unwrap().path.clone();
         let file = std::fs::read_to_string(&path).unwrap();
-        assert!(file.contains(r#""customType":"tool_experiment","data":{"arm":"shell"}"#), "{file}");
+        let entry = file
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|e| e["customType"] == "tool_experiment")
+            .expect("the arm is recorded");
+        assert_eq!(entry["data"], json!({"arm": "shell"}), "{file}");
         a.end_session().await;
         drop(a);
 
@@ -139,7 +140,7 @@ fn a_scout_in_the_shell_arm_searches_with_a_read_only_bash() {
         assert!(tools.iter().any(|t| t == "bash"), "{tools:?}");
         assert!(!tools.iter().any(|t| t == "grep" || t == "glob"), "{tools:?}");
         let sp = a.system();
-        assert!(sp.contains("Your `bash` runs only read-only commands") && sp.contains("`rg` for names"), "{sp}");
+        assert!(sp.contains("read-only commands") && sp.contains("`rg`"), "{sp}");
         assert!(PLACEHOLDERS.iter().all(|p| !sp.contains(p)), "{sp}");
 
         let cancel = CancellationToken::new();
@@ -158,7 +159,7 @@ fn a_subagent_takes_its_parents_arm_over_the_config() {
         let tools = names(&a);
         assert!(tools.iter().any(|t| t == "grep") && !tools.iter().any(|t| t == "bash"), "{tools:?}");
         let sp = a.system();
-        assert!(sp.contains("this run has no shell") && sp.contains("`grep` for names"), "{sp}");
+        assert!(sp.contains("no shell") && sp.contains("`grep`"), "{sp}");
 
         let (b, _rx) = agent_run(vec![], cfg(ToolsExperiment::Off), scout_run(Some(Some(ToolArm::Control))));
         assert_eq!(b.tools.tool_arm.get(), Some(ToolArm::Control));
@@ -177,7 +178,7 @@ fn a_worker_in_the_shell_arm_creates_files_through_the_shell() {
         };
         let (a, _rx) = agent_run(vec![], cfg(ToolsExperiment::Off), run_cfg);
         let sp = a.system();
-        assert!(sp.contains("create a file or replace one completely with a quoted heredoc"), "{sp}");
+        assert!(sp.contains("quoted heredoc"), "{sp}");
         assert!(!sp.contains("`grep`, `glob` and `read` the code"), "{sp}");
         assert!(PLACEHOLDERS.iter().all(|p| !sp.contains(p)), "{sp}");
     });

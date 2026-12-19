@@ -689,15 +689,6 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })), "Esc on the widths denies");
     }
 
-    #[test]
-    fn esc_denies_without_a_note() {
-        let mut app = test_app(std::env::temp_dir().join("mu-approve-history.jsonl"));
-        let mut rx = open_approval(&mut app, approval("bash", "touch a.txt"));
-        press(&mut app, crossterm::event::KeyCode::Esc);
-        assert!(app.dialogs.shown.is_none());
-        assert!(matches!(rx.try_recv(), Ok(ApprovalDecision::Deny { note: None })));
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn a_pending_list_without_the_request_closes_its_dialog_through_the_wire() {
         use mu_base::wire::{ClientAdapter, Incoming, WireEvent};

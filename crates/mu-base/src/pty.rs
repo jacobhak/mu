@@ -427,17 +427,43 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn awaiting_input_sees_echo_off_and_a_blocked_read_but_not_a_busy_command() {
-        async fn probe(command: &str) -> bool {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+        /// Runs `command` and returns once it has printed `ready`.
+        async fn ready(command: &str) -> Pty {
             let pty = spawn(command, &std::env::temp_dir(), 80, 24, &[]).unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            let r = pty.io.awaiting_input().await;
-            pty.io.signal(libc::SIGKILL);
-            r
+            let mut seen = Vec::new();
+            let mut buf = [0; 1024];
+            tokio::time::timeout(LIMIT, async {
+                while !seen.windows(5).any(|w| w == b"ready") {
+                    let n = pty.io.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "the command ended before it was ready");
+                    seen.extend_from_slice(&buf[..n]);
+                }
+            })
+            .await
+            .expect("the command to be ready");
+            pty
         }
-        assert!(probe("stty -echo; sleep 30").await, "echo off");
-        assert!(!probe("sleep 30").await, "a command that reads nothing");
+        async fn kill(mut pty: Pty) {
+            pty.io.signal(libc::SIGKILL);
+            pty.child.wait().await.unwrap();
+        }
+        let pty = ready("stty -echo; echo ready; exec sleep 30").await;
+        assert!(pty.io.awaiting_input().await, "echo off");
+        kill(pty).await;
+        let pty = ready("echo ready; exec sleep 30").await;
+        assert!(!pty.io.awaiting_input().await, "a command that reads nothing");
+        kill(pty).await;
         if cfg!(target_os = "linux") {
-            assert!(probe("cat").await, "a process blocked in read on the terminal");
+            let pty = ready("echo ready; exec cat").await;
+            tokio::time::timeout(LIMIT, async {
+                while !pty.io.awaiting_input().await {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a process blocked in read on the terminal");
+            kill(pty).await;
         }
     }
 
@@ -457,11 +483,6 @@ mod tests {
     #[test]
     fn strips_csi() {
         assert_eq!(clean("\x1b[31mred\x1b[0m\r\n"), "red\n");
-    }
-
-    #[test]
-    fn carriage_return_overwrites() {
-        assert_eq!(clean("10%\r50%\r100%\r\ndone\n"), "100%\ndone\n");
     }
 
     #[test]

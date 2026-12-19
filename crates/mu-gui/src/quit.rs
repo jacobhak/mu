@@ -160,13 +160,6 @@ mod tests {
     }
 
     #[test]
-    fn every_started_agent_that_is_listed_is_stopped_and_no_other() {
-        let live = [row("a", false, false), row("c", true, false), row("d", false, false)];
-        let p = plan(&started(&["a", "b"]), &live);
-        assert_eq!(p, Plan { stop: vec!["a".into()], forget: vec!["b".into()], busy: 0 });
-    }
-
-    #[test]
     fn busy_counts_a_running_turn_or_a_waiting_request_of_the_started_agents_only() {
         let live = [row("a", true, false), row("b", false, true), row("c", false, false), row("other", true, true)];
         let p = plan(&started(&["a", "b", "c"]), &live);

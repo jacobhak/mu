@@ -5,6 +5,7 @@ use mu_base::wire::{ClientLine, MIN_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand,
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -498,21 +499,23 @@ fn sigterm_ends_the_agent_and_removes_its_socket() {
 fn attach_copies_lines_between_stdio_and_the_socket() {
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
+    // A socket pair as its stdio, so a silent `attach` times the reads out instead of hanging them.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut attach = mu(&home, &cwd)
         .args(["attach", "--stdio", &agent.session[..8]])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(Stdio::from(OwnedFd::from(theirs.try_clone().unwrap())))
+        .stdout(Stdio::from(OwnedFd::from(theirs)))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stdin = attach.stdin.take().unwrap();
-    let stdout = attach.stdout.take().unwrap();
-    let mut c = Client::over(Box::new(BufReader::new(stdout)), Box::new(stdin));
+    let mut c = Client::over(Box::new(BufReader::new(ours.try_clone().unwrap())), Box::new(ours));
     let hello = c.hello();
     assert!(hello.get("hello").is_some(), "{hello}");
     c.until(caught_up);
     c.send(&ClientLine::Detach);
     drop(c);
+    wait_until("attach to end", || attach.try_wait().unwrap().is_some());
     let out = attach.wait_with_output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
@@ -877,13 +880,14 @@ fn a_detached_agent_prints_its_id_and_survives_sighup() {
     assert!(home.join("logs").join(format!("agent-{id}.log")).is_file());
 
     unsafe { libc::kill(pid.0, libc::SIGHUP) };
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(unsafe { libc::kill(pid.0, 0) }, 0, "SIGHUP did not end it");
+    // A whole turn after the signal: an agent that took it as a stop would have exited instead.
     let mut c = Client::connect(&home.join("run").join(format!("{id}.sock")));
     c.hello();
     c.until(caught_up);
     c.command(AgentCommand::Prompt("hi".into()));
-    c.until(|v| event_is(v, "TurnEnd"));
+    let seen = c.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["Text"] == "hello from the fake"), "{seen:?}");
+    assert!(!exited(pid.0), "SIGHUP did not end it");
     c.command(AgentCommand::Exit);
     c.until(|v| event_is(v, "Exit"));
 }
@@ -1327,7 +1331,7 @@ struct Term {
 
 impl Term {
     fn spawn(mut command: Command) -> Term {
-        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::fd::FromRawFd;
         let (mut m, mut s) = (-1, -1);
         let ws = libc::winsize { ws_row: 50, ws_col: 220, ws_xpixel: 0, ws_ypixel: 0 };
         // SAFETY: valid out-pointers; the descriptors are fresh and owned below.
@@ -1977,8 +1981,11 @@ fn an_agent_nobody_uses_stops_after_idle_stop_but_not_while_a_client_is_attached
     let mut c = Client::connect(&agent.socket);
     c.hello();
     c.until(caught_up);
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(agent.child.try_wait().unwrap().is_none(), "a connected client keeps it running");
+    // A second agent started later with the same idle limit must expire first.
+    let mut unused = Agent::start(&home, &cwd, &[]);
+    assert!(unused.wait_exit().success());
+    c.command(AgentCommand::Prompt("still there?".into()));
+    c.until(|v| event_is(v, "TurnEnd"));
     c.send(&ClientLine::Detach);
     assert!(agent.wait_exit().success(), "the idle agent ends");
     assert!(!agent.socket.exists());

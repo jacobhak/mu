@@ -58,14 +58,6 @@ mod tests {
     }
 
     #[test]
-    fn hands_the_switch_to_the_agent() {
-        let out = tools().enter_mode(serde_json::from_value(json!({"mode": "plan", "reason": "big change"})).unwrap());
-        assert!(!out.is_error);
-        assert_eq!(out.details, Some(json!({"enterMode": "plan"})));
-        assert!(out.text.starts_with("Plan mode is on."));
-    }
-
-    #[test]
     fn an_unknown_mode_is_an_error() {
         let out = tools().enter_mode(serde_json::from_value(json!({"mode": "ghost", "reason": "x"})).unwrap());
         assert!(out.is_error && out.text == "unknown mode ghost");

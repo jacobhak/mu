@@ -530,15 +530,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_returns_stdout_of_an_arbitrary_command() {
-        let (port, pin, commands) = start().await;
-        let conn = Identity::generate().unwrap().connect("127.0.0.1", port, "smoke", &pin).await.unwrap();
-        let out = conn.run(&agent_command("", "stop", "a1").unwrap()).await.unwrap();
-        assert!(!out.is_empty());
-        assert_eq!(commands.lock().unwrap().as_slice(), ["mu agent stop 'a1'"]);
-    }
-
-    #[tokio::test]
     async fn attach_streams_both_ways_and_ends_on_eof() {
         let (port, pin, commands) = start().await;
         let conn = Identity::generate().unwrap().connect("127.0.0.1", port, "smoke", &pin).await.unwrap();

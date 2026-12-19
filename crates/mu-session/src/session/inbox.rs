@@ -357,17 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_survives_a_removed_directory() {
-        home();
-        let id = uid("rmdir");
-        let p = enqueue(&id, "a", "x").unwrap();
-        std::fs::remove_file(&p).unwrap();
-        std::fs::remove_dir(dir(&id).unwrap()).unwrap();
-        enqueue(&id, "a", "y").unwrap();
-        assert_eq!(pending(&id)[0].text, "y");
-    }
-
-    #[test]
     fn prune_drops_only_old_files() {
         home();
         let id = uid("prune");

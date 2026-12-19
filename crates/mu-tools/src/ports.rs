@@ -149,6 +149,7 @@ pub fn lsof_ports(text: &str, pids: &HashSet<u32>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read};
 
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0\n\
@@ -201,38 +202,47 @@ mod tests {
         assert!(lsof_ports(text, &HashSet::new()).is_empty());
     }
 
-    /// Run as a child by `a_real_listener_is_found`: listens, says where in `MU_PORTS_FILE`, and waits
-    /// to be killed. The port goes through a file because the test harness captures stdout.
+    /// Run as a child by `a_real_listener_is_found`: listens, prints the port, and holds it until
+    /// stdin closes.
     #[test]
+    #[ignore = "fixture process of a_real_listener_is_found"]
     fn listener_child() {
-        let Some(file) = std::env::var_os("MU_PORTS_FILE") else { return };
+        if std::env::var_os("MU_PORTS_CHILD").is_none() {
+            return;
+        }
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std::fs::write(file, l.local_addr().unwrap().port().to_string()).unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        println!("MU_PORT={}", l.local_addr().unwrap().port());
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
     }
 
     #[test]
     fn a_real_listener_is_found() {
         use std::os::unix::process::CommandExt;
-        let dir = mu_testutil::tmp();
-        let file = dir.path().join("port");
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "ports::tests::listener_child", "--test-threads=1"])
-            .env("MU_PORTS_FILE", &file)
-            .stdout(Stdio::null())
+            .args(["--exact", "ports::tests::listener_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("MU_PORTS_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut waited = 0;
-        while !file.exists() && waited < 200 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            waited += 1;
-        }
-        let port: u16 = std::fs::read_to_string(&file).expect("the child never listened").trim().parse().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Reads to EOF, so the child's closing report never meets a closed pipe.
+        let reader = std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                // The harness writes the test's name on the same line first.
+                if let Some((_, port)) = line.split_once("MU_PORT=") {
+                    let _ = tx.send(port.parse::<u16>().unwrap());
+                }
+            }
+        });
+        let port = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the child never listened");
         let found = listening(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        reader.join().unwrap();
         assert!(found.contains(&port), "{port} not in {found:?}");
         assert!(listening(child.id()).is_empty(), "nothing is left once it is gone");
     }

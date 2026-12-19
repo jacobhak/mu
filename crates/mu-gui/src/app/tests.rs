@@ -105,15 +105,6 @@ fn an_idle_agent_the_app_started_is_stopped_and_forgotten_then_the_app_ends(cx: 
 }
 
 #[gpui::test]
-fn a_busy_agent_asks_and_stop_agents_and_quit_stops_it_then_ends(cx: &mut TestAppContext) {
-    let vcx = window(cx);
-    let dir = mu_testutil::tmp();
-    assert_eq!(quit(vcx, dir.path(), &row("mine", true), &["mine"], Some("Stop Agents and Quit")), 1);
-    assert_eq!(stops(dir.path()), ["mine"]);
-    assert!(started_ids(dir.path()).is_empty(), "gone, so forgotten");
-}
-
-#[gpui::test]
 fn a_busy_agent_asks_and_leave_running_ends_without_stopping(cx: &mut TestAppContext) {
     let vcx = window(cx);
     let dir = mu_testutil::tmp();

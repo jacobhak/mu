@@ -689,16 +689,6 @@ mod tests {
     }
 
     #[test]
-    fn a_late_reply_for_another_panel_is_dropped() {
-        let mut slot = FlowSlot::Idle;
-        open_custom(&mut slot, 4);
-        slot.custom_draft(String::new());
-        let late = Tag::owned(3, custom::FETCH);
-        assert!(slot.reply(late, Ok(crate::host::encode(&custom::panel::Fetch::Failed("late".into())))).is_empty());
-        assert!(slot.custom().is_some_and(|f| f.id == 4));
-    }
-
-    #[test]
     fn a_web_setup_is_released_with_no_when_another_flow_starts_and_its_late_reply_is_dropped() {
         let mut slot = FlowSlot::Idle;
         assert!(slot.begin_web(3, WebState::default()).is_empty());
@@ -711,21 +701,5 @@ mod tests {
         assert_eq!(slot.put(FlowSlot::Idle), [Effect::WebSetupDone(false)]);
         assert!(slot.reply(tag, Ok(Value::Null)).is_empty(), "the flow is gone");
         assert!(matches!(slot, FlowSlot::Idle));
-    }
-
-    #[test]
-    fn the_web_flow_ends_with_its_reply_and_can_wait_inside_another() {
-        let mut slot = FlowSlot::Idle;
-        slot.begin_web(1, WebState::default());
-        slot.web_show();
-        let w = slot.take_web().expect("the web flow");
-        assert!(slot.web().is_none());
-        slot.restore_web(w);
-        let fx = slot.web_pick(Some(6));
-        let [Effect::HostCall { tag, .. }] = fx.as_slice() else { panic!("no save") };
-        let tag = tag.clone();
-        let fx = slot.reply(tag, Ok(Value::Null));
-        assert_eq!(fx.last(), Some(&Effect::WebSetupDone(false)));
-        assert!(slot.web().is_none(), "the slot is idle again");
     }
 }

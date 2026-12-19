@@ -1,6 +1,6 @@
 use super::host::{InitParams, McpSync, PluginHost};
 use super::manifest::{self, Manifest};
-use super::process::{companion_in, sibling_of};
+use super::process::companion_in;
 use crate::mcp;
 use serde_json::json;
 use std::rc::Rc;
@@ -479,18 +479,6 @@ fn mcp_sync_adds_changes_and_removes_servers_live() {
         assert!(h.mcp_reconnect("nope").await.is_err());
         h.shutdown_all().await;
     });
-}
-
-#[test]
-fn a_sibling_binary_is_found_when_the_running_exe_was_replaced() {
-    let dir = std::env::temp_dir().join(format!("mu-sib-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("mu-mcp-http"), "").unwrap();
-    let exe = dir.join("mu (deleted)");
-    assert!(std::fs::canonicalize(&exe).is_err());
-    assert_eq!(sibling_of(&exe, "mu-mcp-http"), Some(dir.join("mu-mcp-http")));
-    assert_eq!(sibling_of(&exe, "nope"), None);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

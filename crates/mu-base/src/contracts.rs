@@ -56,10 +56,12 @@ mod tests {
     }
 
     #[test]
-    fn the_json_line_is_stable() {
+    fn the_json_names_every_number() {
         assert_eq!(
-            json().to_string(),
-            r#"{"wire":37,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}"#
+            json(),
+            serde_json::json!({
+                "wire": 37, "min_wire": 26, "launcher": 2, "agents": 1, "attach": 1, "sources": 2, "helper": 1
+            })
         );
     }
 }

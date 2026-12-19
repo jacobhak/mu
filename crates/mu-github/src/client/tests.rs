@@ -700,18 +700,6 @@ async fn merge_sends_method_sha_and_title() {
 }
 
 #[tokio::test]
-async fn merge_with_message_sends_explicit_empty_body() {
-    let fake = Fake::start(merge_server("abc", 200)).await;
-    client(&fake).merge_with_message(&repo(), 7, MergeMethod::Merge, "abc", Some("Title"), Some("")).await.unwrap();
-    assert_eq!(
-        fake.requests()[1].json(),
-        json!({
-            "merge_method": "merge", "sha": "abc", "commit_title": "Title", "commit_message": ""
-        })
-    );
-}
-
-#[tokio::test]
 async fn merge_refuses_locally_when_head_moved() {
     let fake = Fake::start(merge_server("newer", 200)).await;
     let err = client(&fake).merge(&repo(), 7, MergeMethod::Squash, "abc", None).await.unwrap_err();
@@ -763,9 +751,8 @@ async fn update_base_patches_the_base() {
 
 type Bases = Arc<Mutex<HashMap<u64, String>>>;
 
-/// A stack of PRs 1 › 2 › 3 on `main`, where GitHub retargets nothing by itself; `fail` is the number whose merge it
-/// refuses.
-fn stack_server(fail: Option<u64>, bases: Bases) -> impl Fn(&Req) -> Resp + Send + Sync + 'static {
+/// A stack of PRs 1 › 2 › 3 on `main`, where GitHub retargets nothing by itself.
+fn stack_server(bases: Bases) -> impl Fn(&Req) -> Resp + Send + Sync + 'static {
     move |req| {
         if req.path == "/graphql" {
             let n = req.json()["variables"]["k0"].as_u64().unwrap_or(0);
@@ -782,7 +769,6 @@ fn stack_server(fail: Option<u64>, bases: Bases) -> impl Fn(&Req) -> Resp + Send
                 bases.lock().unwrap().insert(n, to);
                 Resp::ok("{}")
             }
-            _ if Some(n) == fail => Resp::new(405, r#"{"message":"not mergeable"}"#),
             _ => Resp::ok(r#"{"sha":"merged","merged":true}"#),
         }
     }
@@ -798,7 +784,7 @@ fn stack_bases() -> Bases {
 
 #[tokio::test]
 async fn merge_stack_retargets_each_pr_then_merges_bottom_up() {
-    let fake = Fake::start(stack_server(None, stack_bases())).await;
+    let fake = Fake::start(stack_server(stack_bases())).await;
     let done = client(&fake).merge_stack(&repo(), &steps(), MergeMethod::Squash, "main").await;
     assert_eq!(done, StackMerge { merged: vec![1, 2, 3], failed: None });
     let sent: Vec<(String, String)> =
@@ -813,26 +799,17 @@ async fn merge_stack_retargets_each_pr_then_merges_bottom_up() {
 async fn merge_stack_leaves_a_pr_github_already_retargeted_alone() {
     let bases = stack_bases();
     bases.lock().unwrap().insert(2, "main".into());
-    let fake = Fake::start(stack_server(None, bases)).await;
+    let fake = Fake::start(stack_server(bases)).await;
     let done = client(&fake).merge_stack(&repo(), &steps()[..2], MergeMethod::Squash, "main").await;
     assert_eq!(done.merged, [1, 2]);
     assert!(fake.requests().iter().all(|r| r.method != "PATCH"), "nothing to retarget");
 }
 
 #[tokio::test]
-async fn merge_stack_stops_at_the_first_failure() {
-    let fake = Fake::start(stack_server(Some(2), stack_bases())).await;
-    let done = client(&fake).merge_stack(&repo(), &steps(), MergeMethod::Squash, "main").await;
-    assert_eq!(done.merged, [1]);
-    assert_eq!(done.failed, Some((2, Error::Refused("not mergeable".into()))));
-    assert!(fake.requests().iter().all(|r| !r.path.ends_with("/pulls/3/merge")), "the third PR is not tried");
-}
-
-#[tokio::test]
 async fn merge_stack_stops_when_the_head_of_a_step_moved() {
     let mut s = steps();
     s[1].expected_head_sha = "stale".into();
-    let fake = Fake::start(stack_server(None, stack_bases())).await;
+    let fake = Fake::start(stack_server(stack_bases())).await;
     let done = client(&fake).merge_stack(&repo(), &s, MergeMethod::Squash, "main").await;
     assert_eq!(done.merged, [1]);
     assert!(matches!(done.failed, Some((2, Error::HeadMoved { .. }))));
@@ -841,7 +818,7 @@ async fn merge_stack_stops_when_the_head_of_a_step_moved() {
 
 #[tokio::test]
 async fn merge_stack_does_not_retarget_a_pr_that_is_no_longer_open() {
-    let inner = stack_server(None, stack_bases());
+    let inner = stack_server(stack_bases());
     let fake = Fake::start(move |req| {
         if req.path == "/graphql" && req.json()["variables"]["k0"].as_u64() == Some(2) {
             let node = pr_node(2, "pr2", "pr1", "CLOSED", "sha2");

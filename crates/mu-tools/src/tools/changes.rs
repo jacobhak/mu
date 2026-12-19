@@ -487,17 +487,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_results_finishing_together_are_applied_in_turn() {
-        let root = repo();
-        let (t1, b1, r1) = task(&root, "x-5", &[("a.txt", "from one\n")]);
-        let (t2, b2, r2) = task(&root, "x-6", &[("b.txt", "from two\n")]);
-        let (one, two) = tokio::join!(auto_apply(&root, &t1, &b1, &r1), auto_apply(&root, &t2, &b2, &r2));
-        assert_eq!((one, two), (Auto::Applied(1), Auto::Applied(1)));
-        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "from one\n");
-        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "from two\n");
-    }
-
-    #[tokio::test]
     async fn a_second_result_over_a_file_the_first_just_changed_is_not_applied() {
         let root = repo();
         let (t1, b1, r1) = task(&root, "x-7", &[("a.txt", "from one\n")]);

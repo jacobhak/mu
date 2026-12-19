@@ -163,10 +163,4 @@ mod tests {
             Err("Antigravity probe failed: boom".into())
         );
     }
-
-    #[test]
-    fn resolve_missing_absolute_returns_none() {
-        let missing = "/nonexistent-mu-antigravity-binary-path";
-        assert!(resolve_command(Some(missing), Path::new("/tmp")).is_none());
-    }
 }

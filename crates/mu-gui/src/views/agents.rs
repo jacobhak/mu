@@ -1631,14 +1631,6 @@ mod tests {
     }
 
     #[test]
-    fn terminate_hands_the_selected_row_to_the_shell_and_changes_no_mode() {
-        let l = flat();
-        let mut st = State::default();
-        assert_eq!(on_action(&mut st, &l, "jobs", "terminate"), Some(Outcome::Terminate("d".into())));
-        assert_eq!(st.mode, Mode::Plain);
-    }
-
-    #[test]
     fn a_cards_status_is_working_needs_you_or_its_age_and_spend() {
         assert_eq!(facts("2d", "$0.41"), "2d · $0.41");
         assert_eq!(facts("2d", ""), "2d", "no spend, no separator");

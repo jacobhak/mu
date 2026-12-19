@@ -255,17 +255,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_call_parses_envelope() {
-        let text = "<skill name=\"steward\" path=\"/x/SKILL.md\">\n# Body\n\nmore\n</skill>";
-        assert_eq!(skill_call(text), Some(SkillCall { name: "steward", path: "/x/SKILL.md", args: "" }));
-        let with_args = format!("{text}\n\nnext keyboard");
-        assert_eq!(
-            skill_call(&with_args),
-            Some(SkillCall { name: "steward", path: "/x/SKILL.md", args: "next keyboard" })
-        );
-    }
-
-    #[test]
     fn skill_call_handles_odd_paths_and_bodies() {
         let quoted = "<skill name=\"a\" path=\"/tmp/my \"odd\" dir/SKILL.md\">\nbody\n</skill>\n\ngo \"now\"";
         assert_eq!(

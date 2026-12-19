@@ -97,7 +97,7 @@ struct Far {
 }
 
 impl Far {
-    fn new(trusted: bool) -> Option<Far> {
+    fn new(trusted: bool) -> Far {
         let mu = mu_bin();
         let remote = home_with_key(&serve(vec![sse(common::ANSWER), sse(common::ANSWER), sse(common::ANSWER)]));
         let (cwd, client, remote_state, dir) = (tmp(), tmp(), tmp(), tmp());
@@ -138,7 +138,7 @@ esac
         common::write_executable(&adapter, script);
         let config = format!("[remote.far]\nadapter = '{}'\ntrusted = {trusted}\n", adapter.display());
         std::fs::write(client.join("mu-remote.toml"), config).unwrap();
-        Some(Far { mu, client, remote, remote_state, cwd, dir })
+        Far { mu, client, remote, remote_state, cwd, dir }
     }
 
     /// `mu-remote` on the client machine.
@@ -199,7 +199,7 @@ esac
 
 #[test]
 fn a_client_starts_an_agent_on_the_remote_connects_and_later_rejoins_it() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     let mut term = Term::spawn(far.cmd(&[]));
     wait_until("the agent to have a client", || far.client_host().is_some());
     let agents = far.agents();
@@ -225,7 +225,7 @@ fn a_client_starts_an_agent_on_the_remote_connects_and_later_rejoins_it() {
 
 #[test]
 fn the_stream_the_adapter_carries_holds_no_plaintext_event() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     std::fs::write(far.dir.join("capture"), "").unwrap();
     let mut term = Term::spawn(far.cmd(&[]));
     wait_until("the agent to have a client", || far.client_host().is_some());
@@ -244,14 +244,14 @@ fn the_stream_the_adapter_carries_holds_no_plaintext_event() {
             assert!(line.starts_with('"') && line.ends_with('"'), "{way}: a line that is not a sealed one: {line}");
         }
     }
-    std::thread::sleep(Duration::from_secs(1));
+    wait_until("the turn to end", || far.agents()[0]["running"] != json!(true));
     term.command("/detach");
     assert!(term.wait_exit().success(), "{}", term.text());
 }
 
 #[test]
 fn the_bridge_key_is_pinned_on_first_contact_shows_what_key_prints_and_a_change_is_refused() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     let mut term = Term::spawn(far.cmd(&[]));
     wait_until("the agent to have a client", || far.client_host().is_some());
     let id = far.first_id();
@@ -296,7 +296,7 @@ fn the_bridge_key_is_pinned_on_first_contact_shows_what_key_prints_and_a_change_
 
 #[test]
 fn resuming_a_session_that_no_agent_has_runs_start_with_it() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     let mut term = Term::spawn(far.cmd(&["--resume", "no-such-session"]));
     wait_until("the start call", || far.calls("start") == 1);
     assert!(far.log().iter().any(|l| l == "far|1|start --kind agent --resume no-such-session"), "{:?}", far.log());
@@ -305,7 +305,7 @@ fn resuming_a_session_that_no_agent_has_runs_start_with_it() {
 
 #[test]
 fn a_reconnect_does_not_take_the_session_from_the_client_that_has_it() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     let term = Term::spawn(far.cmd(&[]));
     wait_until("the agent to have a client", || far.client_host().is_some());
     let id = far.first_id();
@@ -332,7 +332,7 @@ fn a_reconnect_does_not_take_the_session_from_the_client_that_has_it() {
 
 #[test]
 fn attaching_by_hand_to_a_busy_agent_asks_and_takes_over_only_on_t() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     let agent = Agent::start(&far.remote, &far.cwd, &[]);
     let mut alpha = Client::connect(&agent.socket);
     alpha.hello("alpha", false);
@@ -356,7 +356,7 @@ fn attaching_by_hand_to_a_busy_agent_asks_and_takes_over_only_on_t() {
 #[test]
 fn a_main_agent_is_refused_on_an_untrusted_remote_and_the_adapter_never_starts_one() {
     for args in [&[][..], &["-c"][..], &["--resume", "abc"][..]] {
-        let Some(far) = Far::new(false) else { return };
+        let far = Far::new(false);
         let o = far.cmd(args).stdin(Stdio::null()).output().unwrap();
         assert!(!o.status.success());
         let err = String::from_utf8_lossy(&o.stderr);
@@ -372,7 +372,7 @@ fn a_main_agent_is_refused_on_an_untrusted_remote_and_the_adapter_never_starts_o
 
 #[test]
 fn an_unreachable_default_remote_is_refused_with_the_adapters_error() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     let config = std::fs::read_to_string(far.config()).unwrap();
     std::fs::write(far.config(), format!("default_remote = 'far'\n{config}")).unwrap();
     std::fs::write(far.dir.join("down"), "").unwrap();
@@ -385,7 +385,7 @@ fn an_unreachable_default_remote_is_refused_with_the_adapters_error() {
 
 #[test]
 fn new_starts_an_agent_and_prints_its_row_and_an_untrusted_remote_is_refused() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     let o = far.mr().args(["new", "far"]).stdin(Stdio::null()).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8_lossy(&o.stdout);
@@ -397,7 +397,7 @@ fn new_starts_an_agent_and_prints_its_row_and_an_untrusted_remote_is_refused() {
     assert_eq!(row["attach"].as_array().unwrap()[1..], ["connect", "far", row["id"].as_str().unwrap()]);
     assert_eq!(row["stop"].as_array().unwrap()[1..], ["stop", "far", row["id"].as_str().unwrap()]);
 
-    let Some(untrusted) = Far::new(false) else { return };
+    let untrusted = Far::new(false);
     let o = untrusted.mr().args(["new", "far"]).stdin(Stdio::null()).output().unwrap();
     assert!(!o.status.success() && o.stdout.is_empty());
     assert!(String::from_utf8_lossy(&o.stderr).contains("not trusted"), "{:?}", o.stderr);
@@ -406,7 +406,7 @@ fn new_starts_an_agent_and_prints_its_row_and_an_untrusted_remote_is_refused() {
 
 #[test]
 fn rows_list_the_agents_of_a_trusted_remote_with_host_hint_and_attach() {
-    let Some(far) = Far::new(true) else { return };
+    let far = Far::new(true);
     let agent = Agent::start(&far.remote, &far.cwd, &[]);
     let o = far.mr().arg("rows").output().unwrap();
     assert!(o.status.success());
@@ -465,8 +465,8 @@ fn set_client_key(far: &Far, key: &Path) {
 }
 
 /// A remote whose agents encrypt their state under an SSH key; `notified` collects what `notify_command` got.
-fn ssh_far(key: &Identity) -> Option<Far> {
-    let far = Far::new(true)?;
+fn ssh_far(key: &Identity) -> Far {
+    let far = Far::new(true);
     set_client_key(&far, &key.private);
     // `[notify] locked` is off by default: the tests that expect the locked notice switch it on.
     let config = format!(
@@ -474,7 +474,7 @@ fn ssh_far(key: &Identity) -> Option<Far> {
         far.dir.display()
     );
     std::fs::write(far.remote.join("config.toml"), config).unwrap();
-    Some(far)
+    far
 }
 
 fn attach_continuing(far: &Far) -> Term {
@@ -513,7 +513,7 @@ fn locked_rows(far: &Far) -> (Value, Value) {
 #[test]
 fn the_first_attach_sets_up_an_ssh_state_key_and_a_restarted_agent_is_locked_until_a_recipient_unlocks_it() {
     let key = identity(1, None);
-    let Some(far) = ssh_far(&key) else { return };
+    let far = ssh_far(&key);
     let old = first_attach(&far, &key);
     let state = std::fs::read_to_string(far.remote.join("keys/state.key")).unwrap();
     assert!(!state.contains("PRIVATE KEY") && state.contains("recipients"), "{state}");
@@ -558,7 +558,7 @@ fn the_first_attach_sets_up_an_ssh_state_key_and_a_restarted_agent_is_locked_unt
 #[test]
 fn an_encrypted_key_asks_for_its_passphrase_and_wrong_ones_leave_the_agent_locked() {
     let key = identity(3, Some("hunter2"));
-    let Some(far) = ssh_far(&key) else { return };
+    let far = ssh_far(&key);
     let old = first_attach(&far, &key);
     let _agent = restart_locked(&far, &old);
 
@@ -589,7 +589,7 @@ fn an_encrypted_key_asks_for_its_passphrase_and_wrong_ones_leave_the_agent_locke
 #[test]
 fn a_reconnect_to_an_agent_that_restarted_locked_unlocks_it_when_the_key_needs_no_passphrase() {
     let key = identity(4, None);
-    let Some(far) = ssh_far(&key) else { return };
+    let far = ssh_far(&key);
     let mut term = Term::spawn(far.cmd(&[]));
     term.wait_for("[y/N]");
     term.send("y\r");

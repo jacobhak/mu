@@ -167,19 +167,13 @@ mod tests {
         assert!(load("big.md", at(&d)).unwrap_err().contains("too large"));
         std::fs::write(d.join("odd.png"), b"not a picture").unwrap();
         assert_eq!(load("odd.png", at(&d)).unwrap().kind, ArtifactKind::Link, "a name is not a type");
-        let _ = std::fs::remove_dir_all(d);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_unreadable_file_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = dir();
-        let f = d.join("secret.md");
-        std::fs::write(&f, "x").unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::read(&f).is_ok() {
-            return; // running as root
+        let secret = d.join("secret.md");
+        std::fs::write(&secret, "x").unwrap();
+        std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&secret).is_ok() {
+            // Privileged runners bypass mode bits; a symlink loop still fails lookup.
+            std::fs::remove_file(&secret).unwrap();
+            std::os::unix::fs::symlink("secret.md", &secret).unwrap();
         }
         assert!(load("secret.md", at(&d)).unwrap_err().contains("secret.md"));
         let _ = std::fs::remove_dir_all(d);

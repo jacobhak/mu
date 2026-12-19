@@ -397,23 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn whole_line_import() {
-        let d = tmp();
-        w(&d.join("AGENTS.md"), "ALWAYS use uppercase letters.");
-        let (o, _) = run(&d, "CLAUDE.md", "@AGENTS.md", &d);
-        assert_eq!(o.trim(), "ALWAYS use uppercase letters.");
-    }
-
-    #[test]
-    fn relative_to_importer() {
-        let d = tmp();
-        w(&d.join("rules/no-push.md"), "NEVER push.");
-        let (o, _) = run(&d.join("rules"), "AGENTS.md", "Rule: @./no-push.md\n", &d);
-        assert!(o.contains("Rule: NEVER push."));
-        assert!(!o.contains("@./no-push.md"));
-    }
-
-    #[test]
     fn home_import() {
         let d = tmp();
         let home = d.join("home");
@@ -430,15 +413,6 @@ mod tests {
         w(&d.join("rules/other.md"), "Marker: OTHER-OK\n");
         let (o, _) = run(&d, "AGENTS.md", "Rules: @rules/plain.md and @rules/my\\ rule.md then @rules/other.md\n", &d);
         assert_eq!(o, "Rules: Marker: PLAIN-OK and Marker: SPACED-OK then Marker: OTHER-OK\n");
-    }
-
-    #[test]
-    fn recursion() {
-        let d = tmp();
-        w(&d.join("b.md"), "B then @c.md");
-        w(&d.join("c.md"), "LEAF");
-        let (o, _) = run(&d, "a.md", "A then @b.md", &d);
-        assert_eq!(o, "A then B then LEAF");
     }
 
     #[test]

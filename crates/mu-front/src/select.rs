@@ -615,11 +615,9 @@ mod tests {
         s.on_key(key(KeyCode::Char(' ')), &km);
         s.on_key(key(KeyCode::Down), &km);
         assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![0]), "empty filter: space toggles");
-        let mut s = Select::new("t", items(&["new york", "newark"])).multi();
+        let mut s = Select::new("t", items(&["newark", "new york"])).multi();
         type_str(&mut s, "new y", &km);
-        s.on_key(key(KeyCode::Char(' ')), &km);
-        s.on_key(key(KeyCode::Backspace), &km);
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![0]), "the space went into the filter");
+        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![1]), "the space went into the filter");
     }
 
     #[test]
@@ -704,8 +702,8 @@ mod tests {
     #[test]
     fn paste_in_the_filter_becomes_one_line() {
         let km = Keymap::defaults();
-        let mut s = Select::new("t", items(&["new york", "newark"]));
+        let mut s = Select::new("t", items(&["newark", "new york"]));
         s.on_paste("new\nyork");
-        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![0]));
+        assert_eq!(chosen(s.on_key(key(KeyCode::Enter), &km)), Some(vec![1]));
     }
 }

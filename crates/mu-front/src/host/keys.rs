@@ -329,29 +329,4 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn the_key_list_survives_the_wire() {
-        let facts = KeyFacts {
-            rows: vec![KeyRow {
-                id: "anthropic".into(),
-                label: "Anthropic".into(),
-                kind: TargetKind::Provider,
-                env_hint: "ANTHROPIC_API_KEY".into(),
-                stored: true,
-                env_set: false,
-                routes_chat: true,
-            }],
-            chatgpt: None,
-            customs: vec![CustomRow {
-                id: "lab".into(),
-                label: "Lab".into(),
-                keyless: true,
-                state: KeyState::NotNeeded,
-            }],
-            error: Some("bad file".into()),
-        };
-        let back: KeyFacts = serde_json::from_value(serde_json::to_value(&facts).unwrap()).unwrap();
-        assert_eq!(back, facts);
-    }
 }

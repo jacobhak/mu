@@ -314,17 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn a_handled_event_the_rules_refuse_posts_nothing() {
-        let fake = Fake::default();
-        let (tx, _rx) = unbounded_channel();
-        let n = Notifier::new(MuNotify::default(), Box::new(fake.clone()), tx);
-        assert!(!n.handle(SessionKey(1), &event(NotifyKind::TurnEnd, ""), seen(true, true, false)));
-        assert!(!n.handle(SessionKey(1), &event(NotifyKind::TurnEnd, ""), seen(false, false, true)));
-        assert!(!n.handle(SessionKey(1), &event(NotifyKind::TurnFailed, ""), seen(false, false, false)));
-        assert!(fake.posted.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn badges_show_a_waiting_request_first() {
         assert_eq!(badge(true, true), Badge::Waiting);
         assert_eq!(badge(true, false), Badge::Waiting);

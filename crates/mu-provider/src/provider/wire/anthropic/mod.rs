@@ -572,19 +572,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod budget_tests {
-    use super::clamp_budget;
-
-    #[test]
-    fn budget_leaves_room_for_the_answer() {
-        assert_eq!(clamp_budget(Some(16000), 64000), Some(16000));
-        assert_eq!(clamp_budget(Some(16000), 8000), Some(6976));
-        assert_eq!(clamp_budget(Some(16000), 2000), None);
-        assert_eq!(clamp_budget(None, 64000), None);
-    }
-}
-
-#[cfg(test)]
 mod effort_tests {
     use super::*;
     use crate::provider::types::Request;

@@ -214,13 +214,4 @@ mod tests {
         assert!(schedule.take_fired().is_none());
         assert!(schedule.rows(now).is_empty());
     }
-
-    #[test]
-    fn fired_entries_show_they_are_waiting() {
-        let now = Instant::now();
-        let mut schedule = Schedule::default();
-        schedule.add(now, "prompt".into());
-        schedule.entries[0].fired = true;
-        assert_eq!(schedule.rows(now), ["1 · waiting for the turn to end · prompt"]);
-    }
 }

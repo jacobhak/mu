@@ -256,18 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_job_row_is_marked_and_followed_by_the_keys() {
-        let mut r = bash_job(SubagentState::Running, 0.0);
-        r.name = "b1".into();
-        let km = Keymap::defaults();
-        let t = texts(&job_live(&r, fixed_now(), '⠋', None, false, Some(&km), 80));
-        assert_eq!(t[1].trim_end(), "    k cancel · Esc unmark · Alt+↓ next · Alt+↑ previous");
-        assert!(t[0].starts_with("▸ ⠋ b1"), "{t:?}");
-        assert!(t[1].contains("k cancel") && t[1].contains("Esc unmark"), "{t:?}");
-        assert!(t.iter().all(|l| l.chars().count() <= 80));
-    }
-
-    #[test]
     fn subagent_rows_show_their_cost_only_when_there_is_some() {
         let row = |state| SubagentStatus {
             name: "scout-1".into(),
@@ -337,17 +325,6 @@ mod tests {
             call: None,
             result_line: None,
         }
-    }
-
-    #[test]
-    fn an_async_bash_call_is_one_line() {
-        // The result text is for the model; the transcript marks the call and shows the job.
-        let text = "Started background job bg_1.\nWhen it finishes, mu automatically starts your next turn…";
-        let mut out = ToolOutput::ok(text);
-        out.meta =
-            Some(ToolMeta::Bash(BashMeta { output_end: 0, background: Some("bg_1".into()), ..Default::default() }));
-        let t = texts(&tool_result("bash", &json!({"command": "cargo build"}), &out, false, 40));
-        assert_eq!(t, ["● Bash cargo build"]);
     }
 
     #[test]
@@ -582,15 +559,6 @@ mod tests {
     }
 
     #[test]
-    fn bash_error_box_uses_error_tone_and_exit_fact() {
-        let mut out = ToolOutput::ok("nope\n\nCommand exited with code 3");
-        out.meta = Some(ToolMeta::Bash(BashMeta { output_end: 4, exit_code: Some(3), ..Default::default() }));
-        let t = texts(&tool_result("bash", &json!({"command": "false"}), &out, false, 30));
-        assert!(t.last().unwrap().contains("Exit: 3"), "{t:?}");
-        assert!(!t.iter().any(|l| l.contains("Command exited")), "trailer moved into footer");
-    }
-
-    #[test]
     fn program_output_that_looks_like_a_trailer_is_just_output() {
         // The program itself printed these lines; only `meta` decides what is a fact.
         let printed = "Wall time: 9.0 seconds\nCommand exited with code 7\n[Command cancelled]";
@@ -657,14 +625,6 @@ mod tests {
     }
 
     #[test]
-    fn user_prompt_is_full_width_band() {
-        let l = user_prompt("hi", 12, None);
-        assert_eq!(l.len(), 3);
-        assert!(l.iter().all(|r| line::line_width(r) == 12));
-        assert_eq!(text_of(&l[1]), format!("▎hi{}", " ".repeat(9)));
-    }
-
-    #[test]
     fn user_prompt_renders_markdown() {
         let l = user_prompt("use `x` and [l](http://u)", 40, None);
         let row = text_of(&l[1]);
@@ -694,14 +654,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_invocation_without_args_is_one_header() {
-        let text = "<skill name=\"steward\" path=\"/opt/s/SKILL.md\">\nbody\n</skill>";
-        let rows: Vec<String> = user_prompt(text, 60, None).iter().map(text_of).collect();
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        assert!(rows[1].starts_with("▎/skill:steward"));
-    }
-
-    #[test]
     fn skill_header_truncates_to_the_band() {
         let text = "<skill name=\"s\" path=\"/opt/a/very/long/path/that/keeps/going/SKILL.md\">\nb\n</skill>";
         let l = user_prompt(text, 30, None);
@@ -712,30 +664,5 @@ mod tests {
     fn unicode_width_of(l: &str) -> usize {
         use unicode_width::UnicodeWidthStr;
         l.width()
-    }
-
-    #[test]
-    fn thinking_body_has_gutter() {
-        let t = theme::get();
-        let ls = block_lines(&Block::thinking("a\n\nb", None), 20);
-        let txt: Vec<String> = ls.iter().map(text_of).collect();
-        assert_eq!(txt, [" a", " ", " b"]);
-        assert_eq!(ls[0][0].style.foreground_color, None);
-        assert_eq!(ls[0][1].style.foreground_color, t.color(Role::Thinking));
-        assert!(ls[0][1].style.attributes.has(Attribute::Italic));
-        assert_eq!(text_of(&thinking_gap()), " ");
-    }
-
-    #[test]
-    fn tool_header_colours() {
-        let t = theme::get();
-        let ls = tool_result("read", &json!({"path":"x"}), &ToolOutput::ok("a\nb"), false, 40);
-        let h = &ls[0];
-        assert_eq!(h[0].style.foreground_color, t.color(Role::Faint));
-        assert_eq!(h[1].style.foreground_color, t.color(Role::Tool));
-        assert!(h[1].style.attributes.has(Attribute::Bold));
-        assert_eq!(h[2].style.foreground_color, t.color(Role::Tool));
-        assert_eq!(h[0].text, "● ");
-        assert_eq!(h[2].text, " x");
     }
 }

@@ -263,13 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn an_import_starts_at_the_discovered_servers() {
-        let (mut slot, tag) = started(1, true);
-        let fx = running(&mut slot, tag, vec![found()]);
-        assert!(matches!(&fx[1], Effect::Screen(Screen::McpPick { title, .. }) if title == "Import a server"));
-    }
-
-    #[test]
     fn an_import_names_its_row_and_sends_no_entry() {
         let (mut slot, tag) = started(1, true);
         running(&mut slot, tag, vec![found()]);

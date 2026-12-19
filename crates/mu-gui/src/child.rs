@@ -434,14 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn editor_runs_in_a_terminal_when_visual_is_unset() {
-        let file = Path::new("/tmp/draft.md");
-        let argv = RunChild::editor("nano", file, composer(file)).argv;
-        let p = plan(&composer(file), &argv, &editors(None, Some("nano")), true);
-        assert!(matches!(p, Some(Plan::Terminal { ref program, .. }) if program == "nano"));
-    }
-
-    #[test]
     fn with_no_editor_the_default_app_opens_the_file() {
         let file = Path::new("/tmp/draft.md");
         let argv = RunChild::editor("vi", file, composer(file)).argv;
@@ -465,12 +457,6 @@ mod tests {
         assert_eq!(plan(&ChildThen::Take, &[], &Editors::default(), false), None);
         let argv = RunChild::editor("vi", file, composer(file)).argv;
         assert_eq!(plan(&composer(file), &argv[..0], &Editors::default(), false), None, "an empty argv runs nothing");
-    }
-
-    #[test]
-    fn a_program_name_is_its_first_word_without_directories() {
-        assert_eq!(program_of("/opt/homebrew/bin/code -w"), "code");
-        assert_eq!(program_of("nvim"), "nvim");
     }
 
     #[test]

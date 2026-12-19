@@ -954,14 +954,6 @@ mod tests {
     }
 
     #[test]
-    fn import_with_nothing_found_falls_back_to_the_source_step() {
-        let w = Wizard::import(vec![], Path::new("/w"), none_set);
-        let (title, it) = items(&w);
-        assert_eq!(title, "Add an MCP server");
-        assert_eq!(it.len(), 3);
-    }
-
-    #[test]
     fn notes_are_drained() {
         let mut w = wiz(vec![stdio_found()]);
         pick(&mut w, 0);

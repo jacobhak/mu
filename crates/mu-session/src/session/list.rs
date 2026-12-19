@@ -199,11 +199,20 @@ pub fn list_recent_in(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>, l
             None => return vec![],
         },
     };
-    let mut files: Vec<PathBuf> = dirs.iter().flat_map(|d| jsonl_files(d)).collect();
+    let files = dirs.iter().flat_map(|d| jsonl_files(d)).collect();
+    recent(files, only_cwd, limit, read_info)
+}
+
+fn recent(
+    mut files: Vec<PathBuf>,
+    only_cwd: Option<&Path>,
+    limit: usize,
+    read: impl FnMut(PathBuf) -> Option<SessionInfo>,
+) -> Vec<SessionInfo> {
     files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     files
         .into_iter()
-        .filter_map(read_info)
+        .filter_map(read)
         .filter(|s| only_cwd.is_none_or(|w| s.cwd.as_deref() == Some(w)))
         .take(limit)
         .collect()
@@ -300,22 +309,29 @@ mod tests {
 
     #[test]
     fn list_recent_reads_only_what_it_returns() {
-        home();
+        let tmp = mu_testutil::tmp();
+        let home = paths::Home::at(tmp.path());
         let cwd = Path::new("/opt/recent");
-        let mut made = Vec::new();
-        for _ in 0..6 {
-            let mut s = SessionFile::create(cwd, None).unwrap();
-            s.message(&Message::user("hello"));
-            made.push(s.path.clone());
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let got = list_recent(cwd, Some(cwd), 3);
-        assert_eq!(got.len(), 3);
+        let dir = home.session_dir(cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = serde_json::json!({"type": "session", "cwd": cwd});
+        let made: Vec<PathBuf> = (1..=4)
+            .map(|day| {
+                let path = dir.join(format!("2026-01-0{day}T00-00-00-000Z_{day}.jsonl"));
+                std::fs::write(&path, format!("{header}\n")).unwrap();
+                path
+            })
+            .collect();
+        let mut reads = 0;
+        let got = recent(made.clone(), Some(cwd), 3, |path| {
+            reads += 1;
+            read_info(path)
+        });
+        assert_eq!(reads, 3);
         // Newest first, by file name.
-        assert_eq!(got[0].path, made[5]);
-        assert_eq!(got[2].path, made[3]);
+        assert_eq!(got.iter().map(|s| &s.path).collect::<Vec<_>>(), [&made[3], &made[2], &made[1]]);
         assert_eq!(got[0].cwd.as_deref(), Some(cwd));
-        assert!(list_recent(cwd, Some(Path::new("/opt/other")), 3).is_empty());
-        assert!(list_recent(cwd, None, 100).len() >= 6);
+        assert!(list_recent_in(&home, cwd, Some(Path::new("/opt/other")), 3).is_empty());
+        assert_eq!(list_recent_in(&home, cwd, None, 100).len(), 4);
     }
 }

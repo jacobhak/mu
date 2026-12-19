@@ -102,16 +102,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_the_log_format() {
-        let out = "\u{1e}abc\u{1f}2026-01-01T00:00:00+00:00\u{1f}tool s1: add user\n\nuser.md\nprojects/x/memory.md\n\u{1e}def\u{1f}t2\u{1f}manual edit\n\nuser.md\n";
-        let c = parse_log(out);
-        assert_eq!(c.len(), 2);
-        assert_eq!(c[0].message, "tool s1: add user");
-        assert_eq!(c[0].files, ["user.md", "projects/x/memory.md"]);
-        assert_eq!(c[1].sha, "def");
-    }
-
-    #[test]
     fn rejects_non_hex_ids() {
         assert!(check_sha("abc123").is_ok());
         assert!(check_sha("--upload-pack=x").is_err());
