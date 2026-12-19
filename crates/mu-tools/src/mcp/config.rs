@@ -223,11 +223,10 @@ pub(super) fn connection_key(s: &McpServer) -> Value {
     json!({"kind": kind, "auth": s.auth})
 }
 
-/// pi's user-level `mcp.json`. It rides along with omp's real agent dir, so a caller that names some other agent
-/// dir (a test, say) never reads the developer's `~/.pi`; `None` too when pi's dir is omp's (read once).
+/// pi's user-level `mcp.json`, only when loading mu's active configuration dir; arbitrary agent dirs stay isolated.
 fn pi_user_file(agent: &Path) -> Option<PathBuf> {
     let pi = mu_common::paths::pi_agent_dir();
-    (agent == mu_common::paths::omp_agent_dir() && pi != agent).then(|| pi.join("mcp.json"))
+    (agent == mu_common::paths::profile_home() && pi != agent).then(|| pi.join("mcp.json"))
 }
 
 /// Whether `file` is one of pi's own (read-only for mu, and its `timeout` counts seconds, not milliseconds).
@@ -253,8 +252,13 @@ fn pi_entry(entry: Value) -> Result<Value, String> {
 }
 
 pub fn candidate_files(cwd: &Path, agent: &Path) -> Vec<PathBuf> {
-    let mut files = vec![cwd.join(".omp/mcp.json"), cwd.join(".omp/.mcp.json"), cwd.join(".pi/mcp.json")];
+    let mut files =
+        vec![cwd.join(".mu/mcp.json"), cwd.join(".omp/mcp.json"), cwd.join(".omp/.mcp.json"), cwd.join(".pi/mcp.json")];
     files.extend([agent.join("mcp.json"), agent.join(".mcp.json")]);
+    let omp_agent = mu_common::paths::omp_agent_dir();
+    if agent == mu_common::paths::profile_home() && omp_agent != agent {
+        files.extend([omp_agent.join("mcp.json"), omp_agent.join(".mcp.json")]);
+    }
     files.extend(pi_user_file(agent));
     files.extend([cwd.join("mcp.json"), cwd.join(".mcp.json")]);
     files
@@ -291,6 +295,10 @@ pub fn load_all_with(cwd: &Path, agent: &Path, get_env: &dyn Fn(&str) -> Option<
     let mut out: Vec<Entry> = Vec::new();
     let mut keys: Vec<Value> = Vec::new();
     let mut agent_files = vec![agent.join("mcp.json"), agent.join(".mcp.json")];
+    let omp_agent = mu_common::paths::omp_agent_dir();
+    if agent == mu_common::paths::profile_home() && omp_agent != agent {
+        agent_files.extend([omp_agent.join("mcp.json"), omp_agent.join(".mcp.json")]);
+    }
     agent_files.extend(pi_user_file(agent));
     for file in candidate_files(cwd, agent) {
         let pi = is_pi_file(cwd, agent, &file);
@@ -421,6 +429,24 @@ mod tests {
         for (file, digest, _) in untrusted_files(cwd, agent) {
             trust::trust(&file, &digest).unwrap();
         }
+    }
+
+    #[test]
+    fn arbitrary_agent_dirs_do_not_read_global_omp_or_pi_configs() {
+        mu_testutil::home();
+        let d = tmp();
+        let home = mu_common::paths::home();
+        write(&home.join(".omp/agent/mcp.json"), r#"{"mcpServers":{"omp":{"command":"foreign"}}}"#);
+        write(&home.join(".pi/agent/mcp.json"), r#"{"mcpServers":{"pi":{"command":"foreign"}}}"#);
+        let cwd = d.join("project");
+        let agent = d.join("custom-agent");
+        write(&agent.join("mcp.json"), r#"{"mcpServers":{"own":{"command":"local"}}}"#);
+        let files = candidate_files(&cwd, &agent);
+        assert!(!files.contains(&home.join(".omp/agent/mcp.json")));
+        assert!(!files.contains(&home.join(".pi/agent/mcp.json")));
+        let (servers, _) = load_all(&cwd, &agent);
+        assert_eq!(servers.iter().map(|s| s.server.name.as_str()).collect::<Vec<_>>(), ["own"]);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

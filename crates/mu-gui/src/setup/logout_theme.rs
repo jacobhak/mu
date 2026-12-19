@@ -17,7 +17,7 @@ pub(super) struct Removing {
     label: String,
     id: String,
     custom: bool,
-    /// The key routed chat, so its models go through the gateway again without it.
+    /// The key routed chat, so its models now require a configured gateway without it.
     was_chat: bool,
 }
 
@@ -100,7 +100,7 @@ impl Setup {
                 Act::RefreshModel,
             ],
             Ok(true) if was_chat => vec![
-                Act::Say(format!("Removed the {label} key; {provider}/* models go through the gateway again")),
+                Act::Say(format!("Removed the {label} key; {provider}/* models now require a configured gateway")),
                 Act::RefreshModel,
             ],
             Ok(true) => vec![Act::Say(format!("Removed the {label} key"))],

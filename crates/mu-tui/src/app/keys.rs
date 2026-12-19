@@ -10,7 +10,7 @@ use crate::host::keys::{KeyFacts, KeyInfo, LogoutList, TargetKind};
 use crate::keymap::{self, KeymapExt as _};
 use crate::term::clipboard;
 use crate::term::input::key_of;
-use crate::widgets::overlay::{KeyOption, LoginTarget, McpPick};
+use crate::widgets::overlay::{KeyOption, McpPick};
 use crate::widgets::picker::Picker;
 use crate::widgets::select::{Item, Select};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -309,6 +309,9 @@ impl App {
         if provider == "custom" {
             return self.start_custom_wizard();
         }
+        if provider == "setup" {
+            return self.start_dependency_setup();
+        }
         // `/login custom <id>` edits an endpoint that is already defined.
         if let Some(id) = provider.strip_prefix("custom ").map(str::trim)
             && !id.is_empty()
@@ -333,9 +336,43 @@ impl App {
     fn show_login(&mut self) {
         let fx = self.flows.active.yield_screen();
         self.run_effects(fx);
-        self.with_api_key_rows(move |app, rows| {
-            app.dialogs.shown =
-                Some(Overlay::Login { pick: Picker::from_rows(rows, |items| Select::new("Log in", items)) });
+        self.flows.login_seq += 1;
+        let seq = self.flows.login_seq;
+        self.host_call(host::keys::KEY_ROWS, &(), move |app, r: Result<KeyFacts, String>| {
+            if app.flows.login_seq != seq {
+                return;
+            }
+            let facts = r.unwrap_or_else(|e| KeyFacts { error: Some(e), ..Default::default() });
+            if let Some(e) = &facts.error {
+                app.error(e);
+            }
+            let rows = mu_front::host::keys::login_items(&facts, Vec::new())
+                .into_iter()
+                .map(|i| (Item { label: i.label, detail: i.detail }, i.target))
+                .collect();
+            app.open_overlay(Overlay::Login { pick: Picker::from_rows(rows, |items| Select::new("Log in", items)) });
+
+            app.host_call(host::gateway_login::GATEWAY_LOGINS, &(), move |app, gw: Result<Vec<LoginRow>, String>| {
+                if app.flows.login_seq != seq {
+                    return;
+                }
+                let Some(Overlay::Login { pick }) = app.dialogs.shown.as_ref() else { return };
+                let selected = pick.highlighted().cloned();
+                let selected_idx = selected.as_ref().and_then(|target| {
+                    mu_front::host::keys::login_items(&facts, gw.as_ref().cloned().unwrap_or_default())
+                        .iter()
+                        .position(|i| &i.target == target)
+                });
+                let rows: Vec<_> = mu_front::host::keys::login_items(&facts, gw.unwrap_or_default())
+                    .into_iter()
+                    .map(|i| (Item { label: i.label, detail: i.detail }, i.target))
+                    .collect();
+                let mut sel = Select::new("Log in", rows.iter().map(|(item, _)| item.clone()).collect());
+                if let Some(index) = selected_idx {
+                    sel = sel.preselect(index);
+                }
+                app.dialogs.shown = Some(Overlay::Login { pick: Picker::from_rows(rows, |_| sel) });
+            });
         });
     }
 
@@ -528,10 +565,12 @@ impl App {
         self.run_effects(fx);
     }
 
-    /// The API-key rows that open `/login`: the chat providers, ChatGPT and the search services, then
-    /// each custom endpoint (its key state, or that it takes none), then the row that adds one. A
-    /// `providers.toml` that does not read is reported, and its endpoints are left out.
-    pub(super) fn with_api_key_rows(&mut self, then: impl FnOnce(&mut App, Vec<(Item, LoginTarget)>) + 'static) {
+    /// The API-key rows used by tests that verify the host's listing.
+    #[cfg(test)]
+    pub(super) fn with_api_key_rows(
+        &mut self,
+        then: impl FnOnce(&mut App, Vec<(Item, crate::widgets::overlay::LoginTarget)>) + 'static,
+    ) {
         self.host_call(host::keys::KEY_ROWS, &(), move |app, r: Result<KeyFacts, String>| {
             let facts = r.unwrap_or_else(|e| KeyFacts { error: Some(e), ..Default::default() });
             if let Some(e) = &facts.error {
@@ -651,7 +690,7 @@ impl App {
             }
             Ok(true) if was_chat => {
                 app.notice(&format!(
-                    "removed the {} key; {}/* models go through the gateway again",
+                    "removed the {} key; {}/* models now require a configured gateway",
                     target.label, target.id
                 ));
                 app.send(Command::RefreshModel);
@@ -669,7 +708,8 @@ pub(super) mod tests {
     use crate::host::keys::builtin_info;
     use crate::render::Renderer;
     use crate::text::line::line_text;
-    use crate::widgets::overlay::OverlayEvent;
+    use crate::widgets::overlay::{LoginTarget, OverlayEvent};
+    use crate::widgets::select::SelectView;
     use mu_base::auth::Check;
     use mu_front::dialogs::Dialogs;
     use mu_provider::auth::store::Entry;
@@ -792,6 +832,9 @@ pub(super) mod tests {
                 model_request_seq: 0,
                 pick_deliver: false,
                 active: FlowSlot::Idle,
+                dependencies: None,
+                dependency_seq: 0,
+                login_seq: 0,
                 web_waiter: None,
                 web_seq: 0,
                 key_flow_seq: 0,
@@ -995,6 +1038,115 @@ pub(super) mod tests {
         });
         assert!((app.agent.subagent_cost - 0.25).abs() < 1e-9, "{}", app.agent.subagent_cost);
         assert!(!app.agent.spend.asked, "the read is back for the next one");
+    }
+
+    #[test]
+    fn a_dependency_login_handoff_drops_its_flow_and_runs_the_native_readiness_check() {
+        let (mut app, _commands) = test_app_with_commands(std::env::temp_dir().join("mu-dependency-login-flow"));
+        in_local(async {
+            app.flows.dependencies = Some(mu_front::flow::dependencies::Flow::for_runtime("claude"));
+            app.run_dependency_wants(vec![mu_front::flow::dependencies::Want::Login(LoginTarget::ClaudeCode)]);
+            assert!(app.flows.dependencies.is_none(), "the completed dependency flow must not hijack later overlays");
+            assert!(transcript_text(&app).contains("Checking Claude Code CLI readiness"));
+        });
+    }
+
+    #[test]
+    fn login_rows_open_before_gateway_list_and_keep_the_selected_target() {
+        use crate::host::{Answer, Host, HostInfo, Pushed};
+        use tokio::sync::oneshot;
+
+        struct PendingGateways {
+            inner: Rc<dyn Host>,
+            answer: std::cell::RefCell<Option<oneshot::Receiver<crate::host::Reply>>>,
+        }
+        impl Host for PendingGateways {
+            fn info(&self) -> &HostInfo {
+                self.inner.info()
+            }
+            fn is_remote(&self) -> bool {
+                self.inner.is_remote()
+            }
+            fn call(&self, name: &str, args: serde_json::Value) -> Answer {
+                if name == crate::host::gateway_login::GATEWAY_LOGINS {
+                    let rx = self.answer.borrow_mut().take().expect("one gateway request");
+                    Answer::Pending(Box::pin(async move { rx.await.unwrap_or_else(|e| Err(e.to_string())) }))
+                } else {
+                    self.inner.call(name, args)
+                }
+            }
+            fn pushed(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Pushed>> {
+                None
+            }
+        }
+
+        let (mut app, _commands) = test_app_with_commands(std::env::temp_dir().join("mu-login-gateway-update"));
+        let local = app.host.clone();
+        let (gateway_tx, gateway_rx) = oneshot::channel();
+        app.host = Rc::new(PendingGateways { inner: local, answer: std::cell::RefCell::new(Some(gateway_rx)) });
+        let (ui_tx, mut ui_rx) = unbounded_channel();
+        app.ui_tx = ui_tx;
+        in_local(async {
+            app.show_login();
+            assert!(matches!(app.dialogs.shown, Some(Overlay::Login { .. })), "native rows show before gateway rows");
+            let km = app.keys.clone();
+            let select = app.dialogs.shown.as_mut().unwrap().select_mut().unwrap();
+            select.on_term_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &km);
+            let selected = match app.dialogs.shown.as_ref().unwrap() {
+                Overlay::Login { pick } => pick.highlighted().cloned(),
+                _ => unreachable!(),
+            };
+            gateway_tx
+                .send(Ok(crate::host::encode(&vec![LoginRow {
+                    id: Some("anthropic".into()),
+                    label: "Claude subscription".into(),
+                }])))
+                .unwrap();
+            app.on_ui(ui_rx.recv().await.unwrap());
+            let after = match app.dialogs.shown.as_ref().unwrap() {
+                Overlay::Login { pick } => pick.highlighted().cloned(),
+                _ => unreachable!(),
+            };
+            assert_eq!(after, selected, "gateway rows must not move the user's selection to another action");
+        });
+    }
+
+    #[test]
+    fn dependencies_slash_opens_the_management_picker() {
+        let (mut app, _commands) = test_app_with_commands(std::env::temp_dir().join("mu-dependencies-command"));
+        let (ui_tx, mut ui_rx) = unbounded_channel();
+        app.ui_tx = ui_tx;
+        in_local(async {
+            app.submit("/dependencies".into(), false);
+            while app.dialogs.shown.is_none() {
+                app.on_ui(ui_rx.recv().await.expect("dependency list reply"));
+            }
+            let Some(Overlay::Dependencies { sel, confirming: false }) = app.dialogs.shown.as_ref() else {
+                panic!("/dependencies should open its management picker");
+            };
+            let lines = sel.render(60, 12, &app.keys).0;
+            let text: Vec<_> = lines.iter().map(crate::text::line::line_text).collect();
+            assert!(text.iter().any(|line| line.contains("Dependencies")), "{text:?}");
+        });
+    }
+
+    #[test]
+    fn login_setup_opens_the_setup_entry() {
+        let (mut app, _commands) = test_app_with_commands(std::env::temp_dir().join("mu-dependency-setup-entry"));
+        let (ui_tx, mut ui_rx) = unbounded_channel();
+        app.ui_tx = ui_tx;
+        in_local(async {
+            app.login("setup");
+            while app.dialogs.shown.is_none() {
+                app.on_ui(ui_rx.recv().await.expect("dependency list reply"));
+            }
+            let Some(Overlay::Dependencies { sel, confirming: false }) = app.dialogs.shown.as_ref() else {
+                panic!("setup should open its own picker");
+            };
+            let lines = sel.render(60, 12, &app.keys).0;
+            let text: Vec<_> = lines.iter().map(crate::text::line::line_text).collect();
+            assert!(text.iter().any(|line| line.contains("Set up a provider")), "{text:?}");
+        });
     }
 
     #[test]
@@ -1367,7 +1519,8 @@ pub(super) mod tests {
             pump(&mut app, &mut rx).await; // remove_key
             assert!(store.get("openai").is_none());
             assert!(
-                transcript_text(&app).contains("removed the OpenAI key; openai/* models go through the gateway again")
+                transcript_text(&app)
+                    .contains("removed the OpenAI key; openai/* models now require a configured gateway")
             );
             app.logout("openai");
             pump(&mut app, &mut rx).await;
@@ -1377,13 +1530,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_deferred_login_list_has_the_key_rows() {
+    fn a_deferred_login_list_opens_before_gateway_rows_arrive() {
         let (mut app, mut rx) = deferred_app();
         in_local(async {
             app.show_login();
             assert!(app.dialogs.shown.is_none());
             pump(&mut app, &mut rx).await; // key_rows
-            assert!(app.dialogs.shown.is_none(), "the gateway's sign-ins are asked for before the list opens");
+            assert!(matches!(app.dialogs.shown, Some(Overlay::Login { .. })), "native sign-in rows show immediately");
             pump(&mut app, &mut rx).await; // gateway_logins
             let Some(Overlay::Login { pick }) = &app.dialogs.shown else { panic!("no login list") };
             let labels: Vec<&LoginTarget> = pick.values().iter().collect();
@@ -1744,11 +1897,9 @@ pub(super) mod tests {
         in_local(async {
             app.request_models();
             assert!(app.dialogs.shown.is_none(), "the rows are not here before the host answers");
-            settle(&mut app, &mut ui, "model picker and gateway note", |app| {
-                matches!(app.dialogs.shown, Some(Overlay::Model { .. }))
-                    && transcript_text(app).contains("gateway models unavailable")
-            })
-            .await;
+            settle(&mut app, &mut ui, "model picker", |app| matches!(app.dialogs.shown, Some(Overlay::Model { .. })))
+                .await;
+            pump_all(&mut app, &mut ui).await;
             settle(&mut app, &mut ui, "modal rows", |app| {
                 matches!(&app.dialogs.shown, Some(Overlay::Model { pick, .. }) if pick.values().contains(&"modal/x/b".to_string()))
             })
@@ -1756,7 +1907,11 @@ pub(super) mod tests {
             let Some(Overlay::Model { pick, .. }) = &app.dialogs.shown else { panic!("no model picker") };
             assert!(pick.values().contains(&"@default".to_string()));
             assert!(pick.values().contains(&"modal/x/b".to_string()));
-            assert!(transcript_text(&app).contains("gateway models unavailable"), "{}", transcript_text(&app));
+            assert!(
+                !transcript_text(&app).contains("gateway models unavailable"),
+                "no gateway is chosen, so none is asked: {}",
+                transcript_text(&app)
+            );
 
             app.dialogs.shown = None;
             app.open_model_roles(Some("default".into()));

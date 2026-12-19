@@ -378,9 +378,9 @@ mod tests {
     }
 
     fn project_server(dir: &std::path::Path, name: &str) {
-        std::fs::create_dir_all(dir.join(".omp")).unwrap();
+        std::fs::create_dir_all(dir.join(".mu")).unwrap();
         let body = json!({"mcpServers": {name: {"type": "stdio", "command": "demo-cmd"}}});
-        std::fs::write(dir.join(".omp/mcp.json"), body.to_string()).unwrap();
+        std::fs::write(dir.join(".mu/mcp.json"), body.to_string()).unwrap();
     }
 
     fn ok<T: serde::Serialize>(v: T) -> Result<Value, String> {
@@ -396,7 +396,7 @@ mod tests {
                 r.app.mcp_cmd("list");
                 settle(&mut r, says("mcp:mu-t-list")).await;
                 let t = transcript_text(&r.app);
-                assert!(t.contains("mcp:mu-t-list · stdio · project · demo-cmd · (untrusted)"), "{t}");
+                assert!(t.contains("mcp:mu-t-list · stdio · project (.mu/mcp.json) · demo-cmd · (untrusted)"), "{t}");
 
                 r.app.mcp_cmd("");
                 settle(&mut r, |app| app.dialogs.shown.is_some()).await;
@@ -421,12 +421,12 @@ mod tests {
                 settle(&mut r, says("applied it")).await;
                 let t = transcript_text(&r.app);
                 assert!(t.contains("added mcp:mu-t-add to"), "{t}");
-                assert!(std::fs::read_to_string(r.dir.join(".omp/mcp.json")).unwrap().contains("mu-t-add"));
+                assert!(std::fs::read_to_string(r.dir.join(".mu/mcp.json")).unwrap().contains("mu-t-add"));
                 assert!(matches!(r.cmds.try_recv(), Ok(Command::RefreshTools)));
 
                 r.app.mcp_cmd("remove mu-t-add");
                 settle(&mut r, says("removed mcp:mu-t-add from")).await;
-                assert!(!std::fs::read_to_string(r.dir.join(".omp/mcp.json")).unwrap().contains("mu-t-add"));
+                assert!(!std::fs::read_to_string(r.dir.join(".mu/mcp.json")).unwrap().contains("mu-t-add"));
                 assert_eq!(r.seen.borrow().iter().filter(|(n, _)| n == hmcp::MCP_APPLY).count(), 2);
                 std::fs::remove_dir_all(&r.dir).unwrap();
             });

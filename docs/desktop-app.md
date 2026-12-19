@@ -31,6 +31,8 @@ On a first launch the app opens one window with one tab (a later launch, with wi
 
 **The host.** Setting up providers, reading Settings, the start-up offers and the review and files views need the agent's host, not an agent. For this machine the app starts `mu host --stdio` with the first tile and answers those calls from it, so they work in a draft, with no agent, and while a turn runs. For an agent on another machine they go through that agent's own connection, which answers host calls concurrently with running turns. The host holds no session and exits with the app.
 
+**Optional dependencies.** `/dependencies` opens the host's dependency manager in the setup panel; `/login` includes **Set up an app or gateway…** for the guided provider flow. Actions show their host plan and require native confirmation before running. Progress can be cancelled with Esc, and a failed run can be retried. External CLIs are never installed by mu: the panel shows vendor guidance and rechecks after you install one. These commands act on the session's host, including a remote host.
+
 New drafts start on the host last chosen or used to start a session in this profile while the app is running. If that host is unavailable, the draft starts on this machine.
 
 **One I/O thread.** Every connection the app makes (a session, an observer, the host) is a task on one I/O thread, so the thread count does not grow with the number of agents listed.

@@ -18,4 +18,4 @@ Compare the [desktop guide](../desktop-app.md). **Adapted** means the mobile wor
 | Change review | Adapted: branch or working tree diff, navigation between changes, selected excerpts with line numbers in the session draft, folder browser and file view. |
 | GitHub | Deferred: linked references, pull request list, checks, threads, commits, files changed, comments, reviews, editing, merge and stack operations. |
 | Notifications | Deferred: background delivery, scheduled prompts and GitHub notifications. |
-| Host and client settings | Deferred: web search, MCP, memory, roles and model sets, theme, notification preferences and configurable keybindings. |
+| Host and client settings | Deferred: dependency management, web search, MCP, memory, roles and model sets, theme, notification preferences and configurable keybindings. |

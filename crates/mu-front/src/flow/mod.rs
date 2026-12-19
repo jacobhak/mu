@@ -5,6 +5,7 @@
 //! set up, so no caller cleans up after it.
 pub mod chatgpt;
 pub mod custom;
+pub mod dependencies;
 pub mod gateway;
 pub mod key;
 pub mod mcp;

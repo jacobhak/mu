@@ -76,8 +76,10 @@ fn tool_names(info: &McpInfo) -> String {
 fn level_of(l: &Local, e: &Entry, user_file: &std::path::Path) -> String {
     if e.file == user_file {
         "user".to_string()
+    } else if e.file == l.cwd().join(".mu/mcp.json") {
+        "project (.mu/mcp.json)".to_string()
     } else if e.file.starts_with(l.cwd()) {
-        "project".to_string()
+        e.file.strip_prefix(l.cwd()).unwrap_or(&e.file).display().to_string()
     } else {
         e.file.display().to_string()
     }
@@ -98,7 +100,7 @@ fn state_of(l: &Local, e: &Entry) -> String {
 
 fn servers(l: &Rc<Local>, args: Value) -> Answer {
     ready(args, |with_found: bool| {
-        let agent = paths::omp_agent_dir();
+        let agent = paths::profile_home();
         let cwd = l.cwd();
         let (all, warnings) = config::load_all(&cwd, &agent);
         let user_file = agent.join("mcp.json");
@@ -149,7 +151,7 @@ fn apply(l: &Rc<Local>, args: Value) -> Answer {
     pending(args, |show_warnings: bool| {
         let (plugins, cwd) = (l.plugins.clone(), l.cwd());
         async move {
-            let (servers, warnings) = config::load(&cwd, &paths::omp_agent_dir());
+            let (servers, warnings) = config::load(&cwd, &paths::profile_home());
             let sync = plugins.mcp_sync(servers).await;
             if !sync.added.is_empty() || !sync.changed.is_empty() {
                 plugins.list_missing_until(&CancellationToken::new()).await;
@@ -197,7 +199,7 @@ fn trust_files(l: &Rc<Local>, args: Value) -> Answer {
     ready(args, |files: Option<Vec<(PathBuf, String)>>| {
         let files = match files {
             Some(f) => f,
-            None => config::untrusted_files(&l.cwd(), &paths::omp_agent_dir())
+            None => config::untrusted_files(&l.cwd(), &paths::profile_home())
                 .into_iter()
                 .map(|(file, digest, _)| (file, digest))
                 .collect(),
@@ -212,7 +214,7 @@ fn trust_files(l: &Rc<Local>, args: Value) -> Answer {
 fn untrust(l: &Rc<Local>, args: Value) -> Answer {
     ready(args, |(): ()| {
         let cwd = l.cwd();
-        for file in config::candidate_files(&cwd, &paths::omp_agent_dir()) {
+        for file in config::candidate_files(&cwd, &paths::profile_home()) {
             if trust::is_project_file(&cwd, &file) {
                 trust::untrust(&file);
             }
@@ -242,23 +244,28 @@ fn env_set(_: &Rc<Local>, args: Value) -> Answer {
 /// Writes the server; an imported one takes the entry the listing kept for its row.
 fn add(l: &Rc<Local>, args: Value) -> Answer {
     ready(args, |(level, name, entry): (Level, String, NewEntry)| {
-        let entry =
+        let (entry, imported) =
             match entry {
-                NewEntry::Typed(entry) => entry,
-                NewEntry::Found(row) => {
+                NewEntry::Typed(entry) => (entry, false),
+                NewEntry::Found(row) => (
                     l.mcp.found.borrow().get(row).map(|f| f.entry.clone()).ok_or_else(|| {
                         format!("no discovered server is listed as {}; list the servers again", row + 1)
-                    })?
-                }
+                    })?,
+                    true,
+                ),
             };
-        store::add(level, &l.cwd(), &paths::omp_agent_dir(), &name, entry)
+        if imported {
+            store::add_import(level, &l.cwd(), &paths::profile_home(), &name, entry)
+        } else {
+            store::add(level, &l.cwd(), &paths::profile_home(), &name, entry)
+        }
     })
 }
 
 fn remove(l: &Rc<Local>, args: Value) -> Answer {
-    ready(args, |name: String| store::remove(&l.cwd(), &paths::omp_agent_dir(), &name))
+    ready(args, |name: String| store::remove(&l.cwd(), &paths::profile_home(), &name))
 }
 
 fn set_enabled(l: &Rc<Local>, args: Value) -> Answer {
-    ready(args, |(name, on): (String, bool)| store::set_enabled(&l.cwd(), &paths::omp_agent_dir(), &name, on))
+    ready(args, |(name, on): (String, bool)| store::set_enabled(&l.cwd(), &paths::profile_home(), &name, on))
 }

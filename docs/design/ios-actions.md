@@ -226,6 +226,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | /rename | SessionViewController.promptRename | Set a session title. |
 | /login /logout settings.Accounts | excluded | Device SSH identity cannot manage provider OAuth or API keys. |
 | /web settings.WebSearch | excluded | Host search provider configuration is not exposed. |
+| /dependencies setup.Dependencies | excluded | The mobile client cannot install, activate or remove tools on the host. |
 | /mcp settings.Mcp | excluded | No host MCP server configuration or reconnect panel. |
 | /context | excluded | No slash command for inspecting context usage. |
 | /roles /modelset settings.Models | excluded | Picking a model cannot edit host roles or model sets. |

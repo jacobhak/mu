@@ -5,6 +5,7 @@
 pub mod runtimes;
 use anyhow::{Result, bail};
 use mu_common::paths;
+use mu_deps::{pinned_in, probe_version};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -259,58 +260,10 @@ pub fn startup_notice() -> Option<String> {
 }
 
 /// The upstream tools `mu` installs next to itself, with the script that fetches each at a pin.
-const UPSTREAM: [(&str, &str); 2] =
-    [("omp", include_str!("../scripts/fetch-omp.sh")), ("pi", include_str!("../scripts/fetch-pi.sh"))];
-const UPSTREAM_PINS: &str = include_str!("../upstream.toml");
-
-/// The version `upstream.toml` pins for `tool`.
-fn pinned_in(toml: &str, tool: &str) -> Option<String> {
-    let prefix = format!("{tool} = \"");
-    toml.lines().find_map(|l| l.trim().strip_prefix(&prefix)?.split('"').next().map(str::to_string))
-}
+const UPSTREAM: [(&str, &str); 2] = [("omp", mu_deps::FETCH_OMP), ("pi", mu_deps::FETCH_PI)];
 
 fn upstream_path(tool: &str) -> std::path::PathBuf {
     paths::mu_home().join("bin").join(tool)
-}
-
-/// `omp --version` prints `omp/<ver>`; `pi --version` prints `<ver>`.
-fn parse_tool_version(out: &str) -> Option<String> {
-    let v = out.lines().next()?.trim();
-    let v = v.strip_prefix("omp/").unwrap_or(v);
-    (!v.is_empty()).then(|| v.to_string())
-}
-
-/// Runs `<bin> --version`, killing it after a few seconds.
-fn probe_version(bin: &std::path::Path) -> Option<String> {
-    let mut child = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut out, &mut s);
-        s
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) if st.success() => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20))
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            _ => return None,
-        }
-    }
-    parse_tool_version(&reader.join().ok()?)
 }
 
 /// One installed-or-not upstream tool against its pin.
@@ -362,7 +315,7 @@ fn upstream_status() -> Vec<Upstream> {
                 tool,
                 version: installed.then(|| probe_version(&path)).flatten(),
                 installed,
-                pinned: pinned_in(UPSTREAM_PINS, tool),
+                pinned: pinned_in(mu_deps::PINS, tool),
                 path,
             }
         })
@@ -432,8 +385,12 @@ fn run_upstream(which: Option<&str>) -> Result<i32> {
     let mut code = 0;
     for (tool, script) in tools {
         let path = upstream_path(tool);
+        if let Ok(target) = std::fs::read_link(&path) {
+            println!("{tool}: {} is a link to {}; leaving it alone", path.display(), target.display());
+            continue;
+        }
         let pin =
-            pinned_in(UPSTREAM_PINS, tool).ok_or_else(|| anyhow::anyhow!("upstream.toml has no pin for {tool}"))?;
+            pinned_in(mu_deps::PINS, tool).ok_or_else(|| anyhow::anyhow!("upstream.toml has no pin for {tool}"))?;
         let before = path.is_file().then(|| probe_version(&path)).flatten();
         if before.as_deref() == Some(pin.as_str()) {
             println!("{tool} is at its pin {pin}");
@@ -544,6 +501,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mu_deps::parse_tool_version;
 
     #[test]
     fn rate_limited_public_api_retries_through_gh() {
@@ -646,7 +604,7 @@ mod tests {
         assert_eq!(pinned_in(PINS, "pi").as_deref(), Some("1.8.0"));
         assert_eq!(pinned_in(PINS, "other"), None);
         for t in ["omp", "pi"] {
-            assert!(pinned_in(UPSTREAM_PINS, t).is_some(), "embedded upstream.toml pins {t}");
+            assert!(pinned_in(mu_deps::PINS, t).is_some(), "embedded upstream.toml pins {t}");
         }
     }
 

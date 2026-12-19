@@ -54,7 +54,7 @@ pub fn load(cwd: &std::path::Path) -> Loaded {
     let cfgs = config::Configs::load();
     let ctx = context::Context::load_for(cwd, &cfgs);
     let (manifests, mut warnings) = plugin::manifest::discover(&paths::mu_home().join("plugins"));
-    let (servers, mcp_warnings) = mu_tools::mcp::config::load(cwd, &paths::omp_agent_dir());
+    let (servers, mcp_warnings) = mu_tools::mcp::config::load(cwd, &paths::profile_home());
     warnings.extend(mcp_warnings);
     Loaded { cfgs, ctx, manifests, servers, warnings }
 }

@@ -537,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_opens_at_once_with_a_configured_model_and_no_gateway() {
+    fn the_picker_opens_at_once_with_a_configured_model_and_asks_no_unchosen_gateway() {
         let (mut app, _cmds, mut ui) = app_with("");
         let modal = CustomProvider {
             models: BTreeMap::from([("x/b".to_string(), CustomModel::default())]),
@@ -551,8 +551,11 @@ mod tests {
             assert!(
                 matches!(&app.dialogs.shown, Some(Overlay::Model { pick, .. }) if pick.values().contains(&"modal/x/b".to_string()))
             );
-            settle(&mut app, &mut ui, |a| transcript_text(a).contains("gateway models unavailable")).await;
-            assert!(screen(&app).contains("modal/x/b"), "a failed refresh keeps the rows");
+            while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(50), ui.recv()).await {
+                app.on_ui(m);
+            }
+            assert!(!transcript_text(&app).contains("gateway models unavailable"), "{}", transcript_text(&app));
+            assert!(screen(&app).contains("modal/x/b"), "the rows stay");
             assert!(matches!(&app.dialogs.shown, Some(Overlay::Model { .. })));
         });
     }

@@ -348,10 +348,15 @@ final class ConversationFlowUITests: XCTestCase {
             let to = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.75 : 0.25))
             from.press(forDuration: 0.1, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2)
         }
-        for _ in 0..<5 where !shown() { step(older: olderFirst) }
-        for _ in 0..<5 where !shown() { step(older: !olderFirst) }
-        if !shown() { shot("99-not-found") }
-        XCTAssertTrue(shown(), "could not scroll to \(element)", file: file, line: line)
+        for older in [olderFirst, !olderFirst] {
+            for _ in 0..<5 {
+                if shown() { return }
+                step(older: older)
+            }
+        }
+        if shown() { return }
+        shot("99-not-found")
+        XCTFail("could not scroll to \(element)", file: file, line: line)
     }
 
     private func menu(_ title: String) {

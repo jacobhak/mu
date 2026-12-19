@@ -1,0 +1,20 @@
+[package]
+name = "mu-deps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mu-antigravity.workspace = true
+mu-base.workspace = true
+mu-claude.workspace = true
+mu-codex.workspace = true
+mu-common.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+mu-testutil.workspace = true
+
+[lints]
+workspace = true

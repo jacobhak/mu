@@ -339,7 +339,12 @@ impl Providers {
             let base = r.base_url.unwrap_or_else(|| def.base_url.to_string());
             return Ok(Route { base, auth: Auth::for_def(def, &r.key), def: Some(DirectProvider::Builtin(def)) });
         }
-        let ep = self.endpoint().await?;
+        let ep = self.endpoint().await.map_err(|e| match e {
+            ProviderError::Fatal(why) => {
+                ProviderError::Fatal(format!("model `{}` goes through the gateway: {why}", m.id))
+            }
+            other => other,
+        })?;
         Ok(Route { base: ep.base, auth: Auth::Bearer(ep.token), def: None })
     }
 
@@ -1468,6 +1473,28 @@ mod other_native_route_tests {
         assert!(!spec.native && spec.api == Api::AnthropicMessages);
         let (spec, _) = p.resolve("modal/some/model").unwrap();
         assert!(!spec.native);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_model_with_no_gateway_fails_naming_the_model() {
+        let (p, d) = providers("anthropic", "test-key", "http://127.0.0.1:1");
+        let (spec, _) = p.resolve("openai/gpt-5.5").unwrap();
+        let msgs = [Message::user("hi")];
+        let req = Request {
+            model: &spec,
+            thinking: Rc::new(Cell::new(Thinking::Off)),
+            system: "sys",
+            tools: &[],
+            messages: &msgs,
+            max_tokens: Some(1000),
+            session_id: None,
+        };
+        let e = p.stream(&req, &CancellationToken::new(), &mut |_| {}).await.unwrap_err();
+        assert!(
+            matches!(&e, ProviderError::Fatal(m) if m.contains("openai/gpt-5.5") && m.contains("goes through the gateway")),
+            "{e:?}"
+        );
         let _ = std::fs::remove_dir_all(d);
     }
 }

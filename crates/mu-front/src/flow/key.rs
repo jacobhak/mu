@@ -140,10 +140,10 @@ fn chat_rows(target: &KeyInfo, current: Option<bool>) -> Vec<Row> {
         row(label, if current == Some(on) { "current".to_string() } else { detail.to_string() }, KeyOption::Chat(on))
     };
     vec![
-        one(format!("Yes: {id}/* chat models use this key"), "billed per token instead of your gateway login", true),
+        one(format!("Yes: {id}/* chat models use this key"), "billed per token", true),
         one(
             "No: web search and other chosen uses only".into(),
-            &format!("{id}/* chat keeps going through the gateway"),
+            &format!("{id}/* chat requires a configured gateway"),
             false,
         ),
     ]
@@ -429,9 +429,9 @@ pub(super) fn account_reply(step: u32, note: &str, r: Result<Value, String>) -> 
             let fx = match decode::<bool>(r) {
                 Ok(true) => {
                     let msg = if on {
-                        format!("{id}/* models now use your API key (billed per token) instead of the gateway.")
+                        format!("{id}/* models now use your API key (billed per token).")
                     } else {
-                        format!("{id}/* chat models go through the gateway again; the key stays for web search")
+                        format!("{id}/* chat models now require a configured gateway; the key stays for web search")
                     };
                     vec![Effect::Notice(msg), Effect::RefreshModel]
                 }
@@ -716,12 +716,7 @@ mod tests {
         let fx = slot.reply(tag.clone(), Ok(json!(true)));
         assert_eq!(
             fx,
-            [
-                Effect::Notice(
-                    "openai/* models now use your API key (billed per token) instead of the gateway.".into()
-                ),
-                Effect::RefreshModel
-            ]
+            [Effect::Notice("openai/* models now use your API key (billed per token).".into()), Effect::RefreshModel]
         );
         assert_eq!(slot.reply(tag.clone(), Ok(json!(false))), [Effect::Notice("no OPENAI key is stored".into())]);
         assert_eq!(

@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
-    /// `<agentDir>/mcp.json`
+    /// `<profileHome>/mcp.json`
     User,
-    /// `<cwd>/.omp/mcp.json`
+    /// `<cwd>/.mu/mcp.json`
     Project,
 }
 

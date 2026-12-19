@@ -267,6 +267,7 @@ pub enum Row {
     Custom,
     AddCustom,
     LogIn,
+    Dependencies,
     LogOut,
     Role,
     Sets,
@@ -288,6 +289,7 @@ impl Row {
         match self {
             Row::ChatGpt => Start::ChatGpt,
             Row::ApiKey | Row::Custom | Row::AddCustom | Row::LogIn => Start::Login,
+            Row::Dependencies => Start::Dependencies,
             Row::LogOut => Start::Logout,
             Row::Role => Start::Models,
             Row::Sets => Start::ModelSets,
