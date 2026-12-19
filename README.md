@@ -29,7 +29,7 @@ mu also adds a few things omp doesn't have:
 Early and experimental: started in October 2026 and changing quickly.
 
 - No stable version. Releases are scheduled independently of maintenance; each release is a build of `main`, tagged `mu-YYYYMMDD-<sha>` and published once the release checks pass. Config, flags and plugin interfaces can change without notice.
-- Providers: Anthropic, OpenAI and Baseten work with an API key you add in mu (`/login`, `mu auth add <provider>`), and OpenAI models also run on your ChatGPT plan (`/login`). Neither involves a gateway. Every other provider, and subscription logins, go through the `mu-gateway` plugin that ships with mu, which needs the omp CLI (`install.sh --with-omp`, about 300 MB; sign in from `/login`). Details in [Providers](docs/providers.md).
+- [Providers](docs/providers.md): use ChatGPT sign-in, an Anthropic, OpenAI or Baseten API key, or a custom endpoint without installing another app. Claude Code, Codex and Antigravity use their own CLIs. For other providers, mu can connect through an optional gateway.
 - Prebuilt for Linux x86_64 and macOS arm64; other platforms are untested.
 - No support promised. Issues and PRs are welcome but may go unanswered.
 
@@ -45,7 +45,7 @@ scripts/install.sh --from-source .            # build and install a checkout
 
 The installer verifies the download against the release's checksums and, where available, its build attestation. It puts `mu`, `mu-remote`, `mu-gateway` and the plugins under `~/.mu` and links `mu`, `mu-remote` and `mu-gateway` into `~/.local/bin`. `mu-remote`: remotes (agents and tasks on other machines); see [plugins/remote/README.md](plugins/remote/README.md). A private fork needs an authenticated `gh` for `install.sh` and `mu update`.
 
-Then start `mu` and run `/login` to add a key or sign in with ChatGPT (see Status above for which providers need what). For the gateway, install with `--with-omp` (`curl … | bash -s -- --with-omp`). Web search and fetch need no gateway, and MCP OAuth is done by mu itself (`/mcp login <name>`).
+Start `mu`, run `/login` to connect a provider, then `/model` to choose a model. Use `/dependencies` to manage [optional tools](docs/dependencies.md) or `mu doctor` to check your setup. Web search, fetch and MCP sign-in (`/mcp login <name>`) need no gateway.
 
 ### Updating
 

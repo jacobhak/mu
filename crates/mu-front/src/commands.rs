@@ -33,7 +33,7 @@ impl Command {
     }
 }
 
-pub static COMMANDS: [Command; 45] = [
+pub static COMMANDS: [Command; 46] = [
     cmd("exit", "Exit mu"),
     cmd("quit", "Exit mu"),
     cmd("detach", "Leave the agent running and close this client").busy_ok(),
@@ -50,6 +50,7 @@ pub static COMMANDS: [Command; 45] = [
     cmd("login", "Sign in with ChatGPT, add an API key, or add a custom endpoint").busy_ok(),
     cmd("logout", "Remove a stored API key, or sign out of ChatGPT").busy_ok(),
     cmd("web", "Choose the web search backend").busy_ok(),
+    cmd("dependencies", "Manage optional apps and gateways on this host").busy_ok(),
     cmd("thinking", "Set the thinking level").busy_ok(),
     cmd("permissions", "Show or set tool permissions: ask, edits or yolo").busy_ok(),
     cmd("compact", "Compact the context [focus]; runs at the next step if busy").busy_ok(),
@@ -169,6 +170,7 @@ mod tests {
                 "login",
                 "logout",
                 "web",
+                "dependencies",
                 "thinking",
                 "permissions",
                 "compact",

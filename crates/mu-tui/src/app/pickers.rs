@@ -582,6 +582,7 @@ impl App {
             OverlayEvent::Login(LoginTarget::ChatGpt) => self.chatgpt_row(),
             OverlayEvent::Login(LoginTarget::Gateway(id)) => self.start_gateway_login(id),
             OverlayEvent::Login(LoginTarget::ClaudeCode) => self.claude_code_login(),
+            OverlayEvent::Login(LoginTarget::Setup) => self.start_dependency_setup(),
             OverlayEvent::Login(LoginTarget::Antigravity) => self.antigravity_login(),
             OverlayEvent::Login(LoginTarget::Codex) => self.codex_login(),
             OverlayEvent::Login(LoginTarget::CustomProvider(None)) => self.start_custom_wizard(),
@@ -597,6 +598,12 @@ impl App {
             OverlayEvent::Logout(provider) => self.logout(&provider),
             OverlayEvent::Mcp(pick, row) => self.on_mcp_pick(pick, row),
             OverlayEvent::Web(row) => self.on_web_pick(row),
+            OverlayEvent::Dependency(row, confirming) => {
+                if let Some(flow) = self.flows.dependencies.as_mut() {
+                    let fx = if confirming { flow.confirmed(row == Some(1)) } else { flow.pick(row) };
+                    self.run_dependency_wants(fx);
+                }
+            }
             OverlayEvent::Custom(pick) => self.on_custom_pick(pick),
             OverlayEvent::Copy(t) => self.copy_text(t, "nothing to copy"),
             OverlayEvent::Open(path) => self.open_cmd(&path),

@@ -58,10 +58,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 34: `session_move` on standalone host streams.
 /// 35: `Command::ReloadConfig` (`/reload`).
 /// 36: `ApprovalRequest::secret` and `ApprovalDecision::Allow::secret` for one-time command secrets.
+/// 37: host calls `dependencies`, `dependency_plan`, `dependency_run` and `dependency_cancel`, and the pushed `dependency_step`.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 36;
+pub const WIRE: u32 = 37;
 
 /// The first wire that supports `ClientLine::Message` and `AgentLine::Receipt` on agent connections.
 pub const RECEIPT_WIRE: u32 = 33;

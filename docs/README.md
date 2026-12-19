@@ -13,6 +13,7 @@
 - [Agent Client Protocol](acp.md): `mu --acp`
 - [Remote use](remote.md): `mu agent`, `mu --attach`: the agent on one machine, the terminal UI on another; the launcher, attach and session-source contracts for programs that reach other machines
 - [Remote contracts](remote-contracts.md): the versioned contracts a program that reaches other machines is built on (`mu contracts`)
+- [Optional dependencies](dependencies.md): omp, pi, Claude Code, Codex, Antigravity, the prediction weights and MCP commands: `mu dependencies`, `mu doctor`, which gateway runs, and the host calls a front end uses
 - [Providers](providers.md): API keys for Anthropic, OpenAI and Baseten, custom vLLM/OpenAI-compatible endpoints (`mu providers`), Sign in with ChatGPT, `mu auth`, `/login`, routing and thinking per provider, what needs a gateway plugin
 - [Model roles](model-roles.md): what each role is for, and where to see and set them
 - [Custom agents](custom-agents.md)

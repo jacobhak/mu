@@ -10,6 +10,7 @@ pub mod chatgpt;
 pub mod config;
 pub mod contracts;
 pub mod custom;
+pub mod dependencies;
 pub mod events;
 pub mod git;
 pub mod image;

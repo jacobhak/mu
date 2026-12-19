@@ -11,6 +11,7 @@ use crate::views::setup::{Common, Hit, Panel, Row, Status, Tone, custom, mcp, of
 use mu_base::chatgpt::PROVIDER_ID;
 use mu_common::secret::Secret;
 use mu_front::flow::custom::panel::{Answer as CustomAnswer, Want};
+use mu_front::flow::dependencies as dependency_flow;
 use mu_front::flow::key::{KeyOption, Offer as KeyOfferStep};
 use mu_front::flow::{Effect, FlowSlot, Screen, Tag, key};
 use mu_front::host::chatgpt as chatgpt_host;
@@ -71,6 +72,8 @@ pub enum Start {
     TrustOffer,
     /// `/mcp import`.
     McpImport,
+    /// `/dependencies`: optional runtimes, gateways and prediction data.
+    Dependencies,
 }
 
 /// A startup offer: what another tool has to copy, or the project's MCP servers that wait for trust.
@@ -125,6 +128,7 @@ pub enum Ask {
     RemoveKey(KeyInfo),
     SignOut,
     RevertMemory(String),
+    Dependencies,
 }
 
 // Arguments can hold a typed key, so `Debug` names the call and shows none of them.
@@ -195,6 +199,7 @@ enum Pick {
     CustomForm {
         fields: usize,
     },
+    Dependencies,
 }
 
 /// What deletes from the secret field.
@@ -324,6 +329,8 @@ pub struct Setup {
     models_refresh: u64,
     /// Active button of a non-list button row (`Field`, `Link`, `Diff`).
     button_focus: ButtonFocus,
+    dependencies: Option<dependency_flow::Flow>,
+    dependency_epoch: u64,
 }
 
 impl Setup {
@@ -350,6 +357,8 @@ impl Setup {
             aim: None,
             models_refresh: 0,
             button_focus: ButtonFocus::default(),
+            dependencies: None,
+            dependency_epoch: 0,
         }
     }
 
@@ -360,6 +369,7 @@ impl Setup {
             || self.pending.is_some()
             || self.asking.is_some()
             || !matches!(self.slot, FlowSlot::Idle)
+            || self.dependencies.is_some()
     }
 
     /// Starts a command's flow on `host`, in `cwd` (what `/mcp add` reads its directory from).
@@ -376,6 +386,7 @@ impl Setup {
             Start::Logout => self.logout_list(),
             Start::Theme => self.start_theme(),
             Start::Login => self.login_list(),
+            Start::Dependencies => self.start_dependencies(dependency_flow::Flow::new(dependency_flow::Entry::Manage)),
             Start::ImportOffer | Start::TrustOffer => {
                 let seq = self.next();
                 self.pending = Some((seq, Pending::Offer(start)));
@@ -404,7 +415,15 @@ impl Setup {
 
     /// The host's answer to a call of the driver's or of a flow.
     pub fn reply(&mut self, tag: Tag, r: Result<Value, String>) -> Vec<Act> {
-        let mut acts = if tag.flow == 0 && tag.step == OWN {
+        let mut acts = if tag.flow == 0
+            && tag.step == OWN
+            && let Some((epoch, token)) = tag.note.strip_prefix("dependency:").and_then(|n| n.split_once(':'))
+            && let (Ok(epoch), Ok(token)) = (epoch.parse::<u64>(), token.parse::<u64>())
+            && epoch == self.dependency_epoch
+        {
+            let wants = self.dependencies.as_mut().map_or_else(Vec::new, |flow| flow.reply(token, r));
+            self.dependency_wants(wants)
+        } else if tag.flow == 0 && tag.step == OWN {
             self.own_reply(&tag.note, r)
         } else if tag.flow == 0 && matches!(tag.step, REFRESH_SOURCES_STEP | REFRESH_SOURCE_STEP | REFRESH_ROWS_STEP) {
             self.models_refresh_reply(tag.step, &tag.note, r)
@@ -441,6 +460,14 @@ impl Setup {
 
     /// A value the host pushed: a sign-in's link, a line it reports, or its end.
     pub fn pushed(&mut self, p: Pushed) -> Vec<Act> {
+        if p.name == mu_front::host::dependencies::DEPENDENCY_STEP {
+            let step = match serde_json::from_value::<mu_front::host::dependencies::Step>(p.data) {
+                Ok(step) => step,
+                Err(e) => return self.fail(format!("Unreadable dependency progress from the host: {e}")),
+            };
+            let wants = self.dependencies.as_mut().map_or_else(Vec::new, |flow| flow.step(step));
+            return self.dependency_wants(wants);
+        }
         if p.name.starts_with("mcp_login_") {
             return self.mcp_pushed(p);
         }
@@ -528,40 +555,45 @@ impl Setup {
                 }
                 None => Vec::new(),
             },
-            Pick::Login(targets) => match targets.get(i).cloned() {
-                Some(LoginTarget::ChatGpt) if self.chatgpt_signed_in => {
-                    let rows = signin::account_rows(true);
-                    let (menu, options): (Vec<Row>, Vec<KeyOption>) = rows.into_iter().unzip();
-                    self.pick = Some(Pick::ChatGpt(options));
-                    self.screen = Some(login::menu("ChatGPT sign-in", menu, self.host.clone()));
-                    Vec::new()
+            Pick::Dependencies => {
+                let wants = self.dependencies.as_mut().map_or_else(Vec::new, |flow| flow.pick(Some(i)));
+                self.dependency_wants(wants)
+            }
+            Pick::Login(targets) => {
+                self.held = None;
+                match targets.get(i).cloned() {
+                    Some(LoginTarget::Setup) => {
+                        self.start_dependencies(dependency_flow::Flow::new(dependency_flow::Entry::Setup))
+                    }
+                    Some(LoginTarget::ChatGpt) if self.chatgpt_signed_in => {
+                        let rows = signin::account_rows(true);
+                        let (menu, options): (Vec<Row>, Vec<KeyOption>) = rows.into_iter().unzip();
+                        self.pick = Some(Pick::ChatGpt(options));
+                        self.screen = Some(login::menu("ChatGPT sign-in", menu, self.host.clone()));
+                        Vec::new()
+                    }
+                    Some(LoginTarget::ChatGpt) => self.begin_chatgpt(),
+                    Some(LoginTarget::Gateway(provider)) => self.begin_gateway(provider),
+                    Some(LoginTarget::ApiKey(id)) => self.target_call(id, Then::Open),
+                    Some(LoginTarget::CustomProvider(Some(id))) => {
+                        let seq = self.next();
+                        let fx = self.slot.start_custom_edit(seq, &id);
+                        self.apply(fx)
+                    }
+                    Some(LoginTarget::CustomProvider(None)) => {
+                        let seq = self.next();
+                        let fx = self.slot.start_custom(seq);
+                        self.apply(fx)
+                    }
+                    Some(t @ (LoginTarget::ClaudeCode | LoginTarget::Antigravity | LoginTarget::Codex)) => self
+                        .start_dependencies(dependency_flow::Flow::for_runtime(match t {
+                            LoginTarget::ClaudeCode => "claude",
+                            LoginTarget::Codex => "codex",
+                            _ => "antigravity",
+                        })),
+                    None => Vec::new(),
                 }
-                Some(LoginTarget::ChatGpt) => self.begin_chatgpt(),
-                Some(LoginTarget::Gateway(provider)) => self.begin_gateway(provider),
-                Some(LoginTarget::ApiKey(id)) => self.target_call(id, Then::Open),
-                Some(LoginTarget::CustomProvider(Some(id))) => {
-                    let seq = self.next();
-                    let fx = self.slot.start_custom_edit(seq, &id);
-                    self.apply(fx)
-                }
-                Some(LoginTarget::CustomProvider(None)) => {
-                    let seq = self.next();
-                    let fx = self.slot.start_custom(seq);
-                    self.apply(fx)
-                }
-                Some(t @ (LoginTarget::ClaudeCode | LoginTarget::Antigravity | LoginTarget::Codex)) => {
-                    self.pick = None;
-                    let (name, what) = match t {
-                        LoginTarget::ClaudeCode => (CLAUDE_PROBE, "Claude Code CLI"),
-                        LoginTarget::Codex => (CODEX_PROBE, "Codex app-server"),
-                        _ => (ANTIGRAVITY_PROBE, "Antigravity ACP"),
-                    };
-                    let mut acts = vec![Act::Say(format!("Checking {what} readiness…"))];
-                    acts.extend(self.ask(Pending::Probe(t), name, Value::Null));
-                    acts
-                }
-                None => Vec::new(),
-            },
+            }
             Pick::ChatGpt(options) => match options.get(i).cloned() {
                 Some(KeyOption::SignIn) => self.begin_chatgpt(),
                 Some(KeyOption::SignOut) => self.ask_sign_out(),
@@ -634,6 +666,10 @@ impl Setup {
             return Vec::new();
         }
         self.button_focus.reset();
+        if self.dependencies.is_some() {
+            let wants = self.dependencies.as_mut().map_or_else(Vec::new, |flow| flow.pick(None));
+            return self.dependency_wants(wants);
+        }
         if self.typed.is_none()
             && let Some(Panel::List(l)) = &mut self.screen
             && !l.filter.is_empty()
@@ -722,7 +758,8 @@ impl Setup {
                 self.login_list()
             }
             Some(
-                Pick::Login(_)
+                Pick::Dependencies
+                | Pick::Login(_)
                 | Pick::Logout(_)
                 | Pick::McpServers(_)
                 | Pick::Import(_)
@@ -920,6 +957,11 @@ impl Setup {
         if let Some(t) = &self.typed {
             return Some(self.decorate(self.typed_panel(t)));
         }
+        if self.dependencies.is_some() {
+            return self.screen.clone().or_else(|| {
+                Some(self.decorate(Panel::Loading(Common { title: "Dependencies".into(), ..Common::default() })))
+            });
+        }
         self.open().then(|| self.decorate(Panel::Loading(Common { title: self.flow_title(), ..Common::default() })))
     }
 
@@ -1082,6 +1124,10 @@ impl Setup {
             Pending::Login => match decode::<KeyFacts>(r) {
                 Ok(facts) => {
                     self.chatgpt_signed_in = facts.chatgpt.as_ref().is_some_and(|c| c.signed_in);
+                    let rows = login::rows(&facts, Vec::new());
+                    let targets = rows.iter().map(|(_, t)| t.clone()).collect();
+                    let panel = login::picker(rows, 0, facts.error.as_deref(), self.host.clone());
+                    self.show(panel, Pick::Login(targets));
                     self.held = Some(facts);
                     let seq = self.next();
                     self.pending = Some((seq, Pending::Gateways));
@@ -1100,9 +1146,19 @@ impl Setup {
                         (Vec::new(), Some(error.map_or(why.clone(), |first| format!("{first}\n{why}"))))
                     }
                 };
+                let selected = match (&self.screen, &self.pick) {
+                    (Some(Panel::List(list)), Some(Pick::Login(targets))) => targets
+                        .get(list.selected)
+                        .and_then(|_| list.rows.get(list.selected).map(|row| row.label.clone())),
+                    _ => None,
+                };
                 let rows = login::rows(&facts, gateway);
+                let selected_index = selected
+                    .as_ref()
+                    .and_then(|label| rows.iter().position(|(row, _)| &row.label == label))
+                    .unwrap_or(0);
                 let targets = rows.iter().map(|(_, t)| t.clone()).collect();
-                let p = login::picker(rows, 0, error.as_deref(), self.host.clone());
+                let p = login::picker(rows, selected_index, error.as_deref(), self.host.clone());
                 self.show(p, Pick::Login(targets));
                 Vec::new()
             }
@@ -1468,7 +1524,13 @@ impl Setup {
     /// The platform alert's answer. A dismissed alert leaves the panel where it was.
     pub fn confirmed(&mut self, yes: Option<Confirmed>) -> Vec<Act> {
         let Some(ask) = self.asking.take() else { return Vec::new() };
-        let Some(yes) = yes else { return Vec::new() };
+        let Some(yes) = yes else {
+            if ask == Ask::Dependencies {
+                let wants = self.dependencies.as_mut().map_or_else(Vec::new, |flow| flow.confirmed(false));
+                return self.dependency_wants(wants);
+            }
+            return Vec::new();
+        };
         match ask {
             Ask::RemoveServer(name) => {
                 self.screen = None;
@@ -1481,6 +1543,10 @@ impl Setup {
             Ask::RemoveKey(target) => self.remove_key(target, yes),
             Ask::SignOut => self.sign_out(yes),
             Ask::RevertMemory(sha) => self.memory_revert(sha, yes),
+            Ask::Dependencies => {
+                let wants = self.dependencies.as_mut().map_or_else(Vec::new, |flow| flow.confirmed(true));
+                self.dependency_wants(wants)
+            }
         }
     }
 
@@ -1497,6 +1563,85 @@ impl Setup {
             "The tokens are dropped and revoked. You sign in again to use it.".into(),
             "Sign Out",
         )
+    }
+
+    fn start_dependencies(&mut self, flow: dependency_flow::Flow) -> Vec<Act> {
+        self.dependency_epoch = self.next();
+        self.dependencies = Some(flow);
+        let wants = self.dependencies.as_mut().expect("dependency flow set").start();
+        self.dependency_wants(wants)
+    }
+
+    fn dependency_wants(&mut self, wants: Vec<dependency_flow::Want>) -> Vec<Act> {
+        let mut acts = Vec::new();
+        for want in wants {
+            match want {
+                dependency_flow::Want::Call { token, name, args } => {
+                    acts.push(self.call(
+                        Tag::unowned(OWN).noted(&format!("dependency:{}:{token}", self.dependency_epoch)),
+                        name,
+                        args,
+                    ));
+                }
+                dependency_flow::Want::Pick { title, context, rows } => {
+                    let rows = rows.into_iter().map(|r| login::row(&r.label, &r.detail, false)).collect();
+                    let mut panel = login::menu(&title, rows, self.host.clone());
+                    if let Panel::List(list) = &mut panel {
+                        list.common.notes.push(context);
+                    }
+                    self.show(panel, Pick::Dependencies);
+                }
+                dependency_flow::Want::Confirm { title, detail, ok } => {
+                    self.asking = Some(Ask::Dependencies);
+                    acts.push(Act::Confirm { title, detail, ok });
+                }
+                dependency_flow::Want::Say(text) => acts.push(Act::Say(text)),
+                dependency_flow::Want::Fail(text) => acts.push(Act::Fail(text)),
+                dependency_flow::Want::Login(target) => {
+                    self.dependencies = None;
+                    acts.extend(self.dependency_login(target));
+                }
+                dependency_flow::Want::Refresh => {
+                    acts.push(Act::RefreshModel);
+                    acts.push(Act::RefreshCommands);
+                }
+                dependency_flow::Want::Closed => {
+                    self.dependencies = None;
+                    self.screen = None;
+                    self.pick = None;
+                }
+            }
+        }
+        acts
+    }
+
+    fn dependency_login(&mut self, target: LoginTarget) -> Vec<Act> {
+        match target {
+            LoginTarget::Gateway(provider) => self.begin_gateway(provider),
+            LoginTarget::ApiKey(id) => self.target_call(id, Then::Open),
+            LoginTarget::CustomProvider(Some(id)) => {
+                let seq = self.next();
+                let fx = self.slot.start_custom_edit(seq, &id);
+                self.apply(fx)
+            }
+            LoginTarget::CustomProvider(None) => {
+                let seq = self.next();
+                let fx = self.slot.start_custom(seq);
+                self.apply(fx)
+            }
+            LoginTarget::ChatGpt => self.begin_chatgpt(),
+            LoginTarget::Setup => self.start_dependencies(dependency_flow::Flow::new(dependency_flow::Entry::Setup)),
+            t @ (LoginTarget::ClaudeCode | LoginTarget::Antigravity | LoginTarget::Codex) => {
+                let (name, what) = match t {
+                    LoginTarget::ClaudeCode => (CLAUDE_PROBE, "Claude Code CLI"),
+                    LoginTarget::Codex => (CODEX_PROBE, "Codex app-server"),
+                    _ => (ANTIGRAVITY_PROBE, "Antigravity ACP"),
+                };
+                let mut acts = vec![Act::Say(format!("Checking {what} readiness…"))];
+                acts.extend(self.ask(Pending::Probe(t), name, Value::Null));
+                acts
+            }
+        }
     }
 
     fn next(&mut self) -> u64 {

@@ -26,6 +26,7 @@ fn s(name: &'static str, light: bool, build: Build) -> Scene {
 pub fn scenes() -> Vec<Scene> {
     vec![
         // 7c: the login picker, the key flow's steps, and logging out.
+        s("setup: dependencies", false, |t, _, _| panel(t, dependencies_panel())),
         s("setup: log in", true, |t, _, _| panel(t, login::sample::picker_panel())),
         s("setup: log in rejected", false, |t, _, _| panel(t, login::sample::rejected())),
         s("setup: API key menu", false, |t, _, _| panel(t, login::sample::menu_panel())),
@@ -140,6 +141,20 @@ fn unscrimmed(t: &Theme, p: Panel) -> AnyElement {
 
 fn row(label: &str, detail: &str, check: bool) -> Row {
     login::row(label, detail, check)
+}
+
+fn dependencies_panel() -> Panel {
+    let rows = vec![
+        row("omp", "gateway for provider sign-ins · not installed", false),
+        row("Claude Code", "in use · your own CLI", false),
+        row("SmolLM2", "optional prediction model · not installed", false),
+        row("Set up a provider…", "sign in, or install another app or gateway", false),
+    ];
+    let mut panel = login::menu("Dependencies", rows, Some("devbox".into()));
+    if let Panel::List(list) = &mut panel {
+        list.common.notes.push("Nothing is installed or changed until you confirm its plan.".into());
+    }
+    panel
 }
 
 fn custom_form() -> Panel {
@@ -502,7 +517,7 @@ fn offers_context_trust() -> Panel {
 
 fn offers_trust() -> Panel {
     offers::trust(
-        vec![vec![".omp/mcp.json".into(), "  filesystem: npx -y @modelcontextprotocol/server-filesystem .".into()]],
+        vec![vec![".mu/mcp.json".into(), "  filesystem: npx -y @modelcontextprotocol/server-filesystem .".into()]],
         vec![
             row("Trust", "start them; asked again if the file's servers change", false),
             row("Not now", "they stay off; /mcp trust starts them later", false),

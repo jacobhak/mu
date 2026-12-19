@@ -1653,6 +1653,7 @@ impl SessionView {
             ("usage", true) => cx.emit(SessionEvent::OpenView("usage")),
             ("usage", false) => self.notice("Usage: /usage"),
             ("login", true) => cx.emit(SessionEvent::Setup(setup::Start::Login)),
+            ("dependencies", true) => cx.emit(SessionEvent::Setup(setup::Start::Dependencies)),
             ("login", false) if arg == "chatgpt" => cx.emit(SessionEvent::Setup(setup::Start::ChatGpt)),
             ("web", true) => cx.emit(SessionEvent::Setup(setup::Start::Web)),
             ("logout", true) => cx.emit(SessionEvent::Setup(setup::Start::Logout)),

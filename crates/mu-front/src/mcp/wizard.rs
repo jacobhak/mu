@@ -155,7 +155,7 @@ impl Wizard {
                 title: "Save to".into(),
                 items: vec![
                     PickItem { label: "User".into(), detail: "all your projects".into() },
-                    PickItem { label: "Project".into(), detail: "this directory only (.omp/mcp.json)".into() },
+                    PickItem { label: "Project".into(), detail: "this directory only (.mu/mcp.json)".into() },
                 ],
             },
             Phase::Name => match &self.default_name {

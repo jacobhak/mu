@@ -80,6 +80,8 @@ fn subcommand(sub: Sub) -> Result<i32> {
         Sub::Update { runtime: Some(name), .. } => update::runtimes::install(&name),
         Sub::Update { check, json, force, tag, upstream, .. } => update::run(check, force, tag, json, upstream),
         Sub::Auth { cmd } => cli::auth::run(cmd),
+        Sub::Dependencies { cmd } => cli::dependencies::run(cmd),
+        Sub::Doctor { json } => cli::doctor::run(json),
         Sub::Providers { cmd } => cli::providers::run(cmd),
         Sub::Web { cmd } => cli::web::run(cmd),
         Sub::Models { cmd } => cli::models::run(cmd),

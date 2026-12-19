@@ -37,12 +37,18 @@ pub fn load(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<ContextFile> {
 pub fn load_refusing(cwd: &Path, home: &Path, agent_dir: &Path, refused: &mut Vec<RefusedImport>) -> Vec<ContextFile> {
     let mut near_first = Vec::new();
     let mut took_omp = false;
+    let mut took_mu = false;
     for dir in cwd.ancestors() {
         if cwd.starts_with(home) && dir == home {
             break;
         }
         if dir != cwd && dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
             continue;
+        }
+        let mu = (!took_mu).then(|| non_empty(&dir.join(".mu/AGENTS.md"))).flatten();
+        if let Some(f) = mu {
+            took_mu = true;
+            near_first.push(f);
         }
         let omp = (!took_omp).then(|| non_empty(&dir.join(".omp/AGENTS.md"))).flatten();
         if let Some(f) = omp {
@@ -56,6 +62,8 @@ pub fn load_refusing(cwd: &Path, home: &Path, agent_dir: &Path, refused: &mut Ve
     }
     near_first.reverse();
     near_first.extend(non_empty(&agent_dir.join("AGENTS.md")));
+    let omp_agent = (agent_dir == mu_common::paths::profile_home()).then(mu_common::paths::omp_agent_dir);
+    near_first.extend(omp_agent.as_deref().and_then(|d| non_empty(&d.join("AGENTS.md"))));
     let pi = pi_dir(home, agent_dir);
     near_first.extend(pi.as_deref().and_then(dir_instructions));
     let mut roots = vec![cwd.to_path_buf(), agent_dir.to_path_buf(), home.join(".omp"), mu_common::paths::mu_home()];
@@ -187,9 +195,13 @@ fn frontmatter_as<'a, T: serde::de::DeserializeOwned + Default>(path: &Path, tex
 fn skill_roots(cwd: &Path, home: &Path, agent_dir: &Path, claude_user: bool) -> Vec<(PathBuf, bool)> {
     let dirs = walk(cwd, home);
     let mut roots: Vec<(PathBuf, bool)> = Vec::new();
+    roots.extend(dirs.iter().map(|d| (d.join(".mu/skills"), false)));
     roots.extend(dirs.iter().map(|d| (d.join(".omp/skills"), false)));
     roots.extend(dirs.iter().map(|d| (d.join(".pi/skills"), true)));
     roots.push((agent_dir.join("skills"), false));
+    if let Some(omp_agent) = (agent_dir == mu_common::paths::profile_home()).then(mu_common::paths::omp_agent_dir) {
+        roots.push((omp_agent.join("skills"), false));
+    }
     roots.extend(pi_dir(home, agent_dir).map(|d| (d.join("skills"), true)));
     roots.extend(dirs.iter().map(|d| (d.join(".claude/skills"), false)));
     if claude_user {
@@ -329,10 +341,14 @@ fn string_list(v: &serde_yaml_ng::Value) -> Option<Vec<String>> {
     Some(items.into_iter().filter(|x| !x.is_empty()).collect())
 }
 
-/// omp-format custom agents: `<dir>/.omp/agents/*.md` (nearest first), then `<agent_dir>/agents/*.md`.
+/// Nearest project first, then the active profile and legacy user agents.
 pub fn discover_agents(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<AgentDef> {
-    let mut roots: Vec<PathBuf> = walk(cwd, home).iter().map(|d| d.join(".omp/agents")).collect();
+    let mut roots: Vec<PathBuf> =
+        walk(cwd, home).iter().flat_map(|d| [d.join(".mu/agents"), d.join(".omp/agents")]).collect();
     roots.push(agent_dir.join("agents"));
+    if agent_dir == mu_common::paths::profile_home() {
+        roots.push(mu_common::paths::omp_agent_dir().join("agents"));
+    }
     let mut out: Vec<AgentDef> = Vec::new();
     for root in roots {
         let Ok(rd) = std::fs::read_dir(&root) else { continue };
@@ -382,11 +398,18 @@ pub fn discover_commands(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<Slash
     let dirs = walk(cwd, home);
     let mut roots: Vec<(PathBuf, bool)> = Vec::new();
     let mut add = |p: PathBuf| roots.push((p, false));
+    dirs.iter().for_each(|d| add(d.join(".mu/commands")));
     dirs.iter().for_each(|d| add(d.join(".omp/commands")));
     add(agent_dir.join("commands"));
+    if agent_dir == mu_common::paths::profile_home() {
+        add(mu_common::paths::omp_agent_dir().join("commands"));
+    }
     dirs.iter().for_each(|d| add(d.join(".claude/commands")));
     dirs.iter().for_each(|d| add(d.join(".omp/prompts")));
     add(agent_dir.join("prompts"));
+    if agent_dir == mu_common::paths::profile_home() {
+        add(mu_common::paths::omp_agent_dir().join("prompts"));
+    }
     roots.extend(dirs.iter().map(|d| (d.join(".pi/prompts"), true)));
     roots.extend(pi_dir(home, agent_dir).map(|d| (d.join("prompts"), true)));
     for d in dirs.iter().map(PathBuf::as_path).chain([home]) {
@@ -570,12 +593,18 @@ impl Context {
     pub fn load_all(cwd: &Path, home: &Path, agent_dir: &Path, claude_user: bool, mode_dir: &Path) -> Self {
         let mut rules = Vec::new();
         let user = std::fs::read_to_string(agent_dir.join("RULES.md")).ok();
-        let project = walk(cwd, home).into_iter().find_map(|d| std::fs::read_to_string(d.join(".omp/RULES.md")).ok());
+        let omp_agent = (agent_dir == mu_common::paths::profile_home()).then(mu_common::paths::omp_agent_dir);
+        let legacy_user = omp_agent.as_deref().and_then(|d| std::fs::read_to_string(d.join("RULES.md")).ok());
+        let project = walk(cwd, home).into_iter().find_map(|d| {
+            std::fs::read_to_string(d.join(".mu/RULES.md"))
+                .or_else(|_| std::fs::read_to_string(d.join(".omp/RULES.md")))
+                .ok()
+        });
         // pi's APPEND_SYSTEM.md adds instructions to every request, as omp's RULES.md does.
         let pi_user = pi_dir(home, agent_dir).and_then(|d| std::fs::read_to_string(d.join("APPEND_SYSTEM.md")).ok());
         let pi_project =
             walk(cwd, home).into_iter().find_map(|d| std::fs::read_to_string(d.join(".pi/APPEND_SYSTEM.md")).ok());
-        for r in [user, project, pi_user, pi_project].into_iter().flatten() {
+        for r in [user, legacy_user, project, pi_user, pi_project].into_iter().flatten() {
             if !r.trim().is_empty() {
                 rules.push(r.trim_end().to_string());
             }
@@ -604,7 +633,7 @@ impl Context {
         Self::load_all(
             cwd,
             &home,
-            &mu_common::paths::omp_agent_dir(),
+            &mu_common::paths::profile_home(),
             cfg.omp.skills.enable_claude_user,
             &mu_common::paths::profile_home().join("modes"),
         )
@@ -642,6 +671,27 @@ mod tests {
         let ctx = Context::load_for(&root, &mu_base::config::Configs::default());
         assert!(ctx.files.iter().any(|f| f.content == "SWITCHED-HERE"));
         assert!(ctx.rules.iter().any(|r| r == "RULE-HERE"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn mu_native_project_agents_and_instructions_are_discovered() {
+        let root = std::env::temp_dir().join(format!("mu-native-context-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let project = home.join("project");
+        let agent = root.join("profile/agent");
+        fs::create_dir_all(project.join(".mu/agents")).unwrap();
+        fs::create_dir_all(agent.join("agents")).unwrap();
+        fs::write(project.join(".mu/AGENTS.md"), "PROJECT-MU").unwrap();
+        fs::write(project.join(".mu/agents/writer.md"), "---\nname: writer\ndescription: project agent\n---\nWRITE")
+            .unwrap();
+        fs::write(agent.join("agents/reviewer.md"), "---\nname: reviewer\ndescription: profile agent\n---\nREVIEW")
+            .unwrap();
+        let files = load(&project, &home, &agent);
+        assert!(files.iter().any(|f| f.content == "PROJECT-MU"));
+        let agents = discover_agents(&project, &home, &agent);
+        assert!(agents.iter().any(|a| a.name == "writer"));
+        assert!(agents.iter().any(|a| a.name == "reviewer"));
         fs::remove_dir_all(&root).ok();
     }
 

@@ -173,8 +173,35 @@ fn load_one(dir: &Path) -> Result<Manifest, String> {
     })
 }
 
-/// Manifests under `root/*/plugin.toml`, sorted by name; invalid ones become warnings.
+/// User plugins take precedence over the gateway adapters bundled with the desktop app.
 pub fn discover(root: &Path) -> (Vec<Manifest>, Vec<String>) {
+    let exe = std::env::current_exe().ok();
+    let bundled = exe.as_deref().and_then(Path::parent).filter(|dir| dir.join("mu-gui").is_file()).map(|dir| {
+        #[cfg(target_os = "macos")]
+        let dir = dir.join("../Resources");
+        dir.join("mu-gateways")
+    });
+    discover_with(root, bundled.as_deref())
+}
+
+fn discover_with(root: &Path, bundled: Option<&Path>) -> (Vec<Manifest>, Vec<String>) {
+    let (mut out, mut warnings) = discover_dir(root);
+    if let Some(dir) = bundled {
+        for name in ["gateway", "gateway-pi"] {
+            if root.join(name).exists() || out.iter().any(|m| m.name == name) || !dir.join(name).is_dir() {
+                continue;
+            }
+            match load_one(&dir.join(name)) {
+                Ok(m) => out.push(m),
+                Err(e) => warnings.push(format!("bundled plugin {name}: skipped ({e})")),
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    (out, warnings)
+}
+
+fn discover_dir(root: &Path) -> (Vec<Manifest>, Vec<String>) {
     let mut out = Vec::new();
     let mut warnings = Vec::new();
     let Ok(rd) = std::fs::read_dir(root) else { return (out, warnings) };
@@ -196,6 +223,26 @@ pub fn discover(root: &Path) -> (Vec<Manifest>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_desktop_home_can_use_both_adapters_without_shadowing_user_plugins() {
+        let temp = mu_testutil::tmp();
+        let root = temp.join("plugins");
+        let bundled = temp.join("mu-gateways");
+        for name in ["gateway", "gateway-pi"] {
+            let dir = bundled.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("plugin.toml"), format!("name = '{name}'\ncommand = ['mu-gateway']")).unwrap();
+        }
+        let (found, warnings) = discover_with(&root, Some(&bundled));
+        assert_eq!(found.len(), 2, "{warnings:?}");
+        let user = root.join("gateway");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("plugin.toml"), "name = 'gateway'\ncommand = ['mine']").unwrap();
+        let (found, warnings) = discover_with(&root, Some(&bundled));
+        assert_eq!(found.len(), 2, "{warnings:?}");
+        assert_eq!(found[0].command, ["mine"]);
+    }
 
     #[test]
     fn lifetimes() {

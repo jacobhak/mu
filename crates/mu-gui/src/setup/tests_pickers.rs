@@ -107,7 +107,7 @@ fn a_key_that_routed_chat_sends_the_models_back_to_the_gateway() {
     let acts = yes(&mut s, &acts, "Remove Key");
     let acts = answer(&mut s, &acts, json!(true));
     assert!(
-        say(&acts, "go through the gateway again") && acts.iter().any(|a| matches!(a, Act::RefreshModel)),
+        say(&acts, "require a configured gateway") && acts.iter().any(|a| matches!(a, Act::RefreshModel)),
         "{acts:?}"
     );
 }

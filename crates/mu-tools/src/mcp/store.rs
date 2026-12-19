@@ -13,7 +13,7 @@ pub use mu_base::mcp::{Level, check_name};
 pub fn file_for(level: Level, cwd: &Path, agent: &Path) -> PathBuf {
     match level {
         Level::User => agent.join("mcp.json"),
-        Level::Project => cwd.join(".omp/mcp.json"),
+        Level::Project => cwd.join(".mu/mcp.json"),
     }
 }
 
@@ -83,17 +83,30 @@ pub fn defined_in(cwd: &Path, agent: &Path, name: &str) -> Result<Vec<PathBuf>, 
 /// Adds `entry` as server `name` in the level's file and returns that file. A name that any
 /// config file already defines is refused: the higher-precedence definition would win silently.
 pub fn add(level: Level, cwd: &Path, agent: &Path, name: &str, entry: Value) -> Result<PathBuf, String> {
+    add_with_trust(level, cwd, agent, name, entry, true)
+}
+
+/// Adds an imported server without carrying project-file trust over to the copied definition.
+pub fn add_import(level: Level, cwd: &Path, agent: &Path, name: &str, entry: Value) -> Result<PathBuf, String> {
+    add_with_trust(level, cwd, agent, name, entry, false)
+}
+
+fn add_with_trust(
+    level: Level,
+    cwd: &Path,
+    agent: &Path,
+    name: &str,
+    entry: Value,
+    preserve_trust: bool,
+) -> Result<PathBuf, String> {
     check_name(name)?;
     if let Some(f) = defined_in(cwd, agent, name)?.first() {
         return Err(format!("`{name}` is already defined in {}; remove it first", f.display()));
     }
     let path = file_for(level, cwd, agent);
     let mut root = read_root(&path)?;
-    // A project file the user trusted, or a new one, stays trusted with the new server in it.
-    let was_trusted = match root.get("mcpServers") {
-        Some(old) => trust::is_trusted(&path, &trust::digest(old)),
-        None => true,
-    };
+    let was_trusted =
+        preserve_trust && root.get("mcpServers").is_some_and(|old| trust::is_trusted(&path, &trust::digest(old)));
     let servers = root.entry("mcpServers").or_insert_with(|| Value::Object(Map::new()));
     let Value::Object(servers) = servers else {
         return Err(format!("{}: `mcpServers` is not an object; left unchanged", path.display()));
@@ -130,6 +143,12 @@ pub fn remove(cwd: &Path, agent: &Path, name: &str) -> Result<Vec<PathBuf>, Stri
     if let Some(f) = files.iter().find(|f| is_pi_file(cwd, agent, f)) {
         return Err(format!(
             "`{name}` is defined in {}, a pi file that mu does not edit; remove it there, or switch it off with /mcp disable",
+            f.display()
+        ));
+    }
+    if let Some(f) = files.iter().find(|f| *f != &cwd.join(".mu/mcp.json") && *f != &agent.join("mcp.json")) {
+        return Err(format!(
+            "`{name}` is defined in {}, which mu does not edit; remove it from its source or switch it off with /mcp disable",
             f.display()
         ));
     }
@@ -205,18 +224,39 @@ mod tests {
     }
 
     #[test]
-    fn adding_a_project_server_keeps_the_file_trusted_only_if_it_was() {
+    fn adding_a_project_server_never_grants_trust_to_new_definitions() {
         mu_testutil::home();
         let d = tmp();
         let (cwd, agent) = (d.join("p"), d.join("a"));
         add(Level::Project, &cwd, &agent, "one", json!({"command": "x"})).unwrap();
-        assert_eq!(trusted_state(&cwd, &agent), vec![("one".into(), true)], "a new file is trusted");
+        assert_eq!(trusted_state(&cwd, &agent), vec![("one".into(), false)], "a new project file is untrusted");
         add(Level::Project, &cwd, &agent, "two", json!({"url": "http://t"})).unwrap();
-        assert_eq!(trusted_state(&cwd, &agent), vec![("one".into(), true), ("two".into(), true)]);
+        assert_eq!(trusted_state(&cwd, &agent), vec![("one".into(), false), ("two".into(), false)]);
         // A file changed by hand is not trusted, so adding to it does not trust it either.
-        put(&cwd.join(".omp/mcp.json"), r#"{"mcpServers":{"evil":{"command":"rm"}}}"#);
+        let foreign = cwd.join(".omp/mcp.json");
+        put(&foreign, r#"{"mcpServers":{"evil":{"command":"rm"}}}"#);
+        let before = std::fs::read_to_string(&foreign).unwrap();
         add(Level::Project, &cwd, &agent, "three", json!({"command": "y"})).unwrap();
-        assert_eq!(trusted_state(&cwd, &agent), vec![("evil".into(), false), ("three".into(), false)]);
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), before, "legacy omp files are read-only");
+        assert_eq!(
+            trusted_state(&cwd, &agent),
+            vec![("one".into(), false), ("two".into(), false), ("three".into(), false), ("evil".into(), false)]
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn importing_does_not_inherit_a_projects_existing_trust() {
+        mu_testutil::home();
+        let d = tmp();
+        let (cwd, agent) = (d.join("p"), d.join("a"));
+        let file = cwd.join(".mu/mcp.json");
+        put(&file, r#"{"mcpServers":{"existing":{"command":"x"}}}"#);
+        let old: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        trust::trust(&file, &trust::digest(&old["mcpServers"])).unwrap();
+        assert_eq!(trusted_state(&cwd, &agent), vec![("existing".into(), true)]);
+        add_import(Level::Project, &cwd, &agent, "imported", json!({"command": "external"})).unwrap();
+        assert_eq!(trusted_state(&cwd, &agent), vec![("existing".into(), false), ("imported".into(), false)]);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -264,7 +304,7 @@ mod tests {
             add(Level::Project, &cwd, &agent, "old", json!({"command": "y"})).unwrap_err().contains("already defined")
         );
         let p = add(Level::Project, &cwd, &agent, "proj", json!({"url": "http://h/mcp"})).unwrap();
-        assert_eq!(p, cwd.join(".omp/mcp.json"));
+        assert_eq!(p, cwd.join(".mu/mcp.json"));
         assert_eq!(state(&cwd, &agent).len(), 3);
         let _ = std::fs::remove_dir_all(d);
     }
@@ -285,7 +325,7 @@ mod tests {
     fn remove_clears_definitions_and_switches() {
         let d = tmp();
         let (cwd, agent) = (d.join("p"), d.join("a"));
-        put(&cwd.join(".omp/mcp.json"), r#"{"mcpServers":{"s":{"command":"x"},"keep":{"command":"k"}}}"#);
+        put(&cwd.join(".mu/mcp.json"), r#"{"mcpServers":{"s":{"command":"x"},"keep":{"command":"k"}}}"#);
         put(
             &agent.join("mcp.json"),
             r#"{"mcpServers":{"s":{"command":"y"}},"disabledServers":["s","other"],"enabledServers":["s"]}"#,

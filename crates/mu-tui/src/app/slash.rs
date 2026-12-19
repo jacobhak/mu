@@ -7,6 +7,7 @@ use crate::term::clipboard;
 use crate::text::markdown;
 use crate::widgets::complete::SubArgs;
 use crate::widgets::overlay::OverlayEvent;
+use crate::widgets::select::{Item, Select};
 use mu_base::image;
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
@@ -150,6 +151,89 @@ impl App {
         self.commit(vec![styled("── new session".to_string(), |_| dim())]);
     }
 
+    pub(super) fn cmd_dependencies(&mut self, _: &str) {
+        use mu_front::flow::dependencies::{Entry, Flow};
+        self.flows.dependency_seq += 1;
+        let mut flow = Flow::new(Entry::Manage);
+        let fx = flow.start();
+        self.flows.dependencies = Some(flow);
+        self.run_dependency_wants(fx);
+    }
+
+    pub(super) fn start_dependency_setup(&mut self) {
+        use mu_front::flow::dependencies::{Entry, Flow};
+        self.flows.dependency_seq += 1;
+        let mut flow = Flow::new(Entry::Setup);
+        let fx = flow.start();
+        self.flows.dependencies = Some(flow);
+        self.run_dependency_wants(fx);
+    }
+
+    pub(super) fn run_dependency_wants(&mut self, wants: Vec<mu_front::flow::dependencies::Want>) {
+        use mu_front::flow::dependencies::Want;
+        for want in wants {
+            match want {
+                Want::Call { token, name, args } => {
+                    let seq = self.flows.dependency_seq;
+                    self.host_call(name, &args, move |app, r: Result<serde_json::Value, String>| {
+                        if app.flows.dependency_seq == seq {
+                            let fx = app.flows.dependencies.as_mut().map_or_else(Vec::new, |f| f.reply(token, r));
+                            app.run_dependency_wants(fx);
+                        }
+                    });
+                }
+                Want::Say(text) => self.notice(&text),
+                Want::Fail(text) => self.error(&text),
+                Want::Login(target) => {
+                    self.flows.dependencies = None;
+                    self.flows.dependency_seq += 1;
+                    self.login_target(target);
+                }
+                Want::Refresh => self.send(Command::RefreshModel),
+                Want::Closed => {
+                    self.flows.dependencies = None;
+                    self.flows.dependency_seq += 1;
+                }
+                Want::Pick { title, context, rows } => {
+                    let items = rows.into_iter().map(|r| Item { label: r.label, detail: r.detail }).collect();
+                    self.open_overlay(Overlay::Dependencies {
+                        sel: Select::new(&title, items).context(&context),
+                        confirming: false,
+                    });
+                }
+                Want::Confirm { title, detail, ok } => {
+                    let items = vec![
+                        Item { label: "Cancel".into(), detail: "nothing changes".into() },
+                        Item { label: ok.into(), detail: "run this plan".into() },
+                    ];
+                    let context = format!(
+                        "Plan facts · {} up / {} down\n\n{detail}",
+                        self.keys.label(&crate::keymap::SELECT_CONTEXT_UP),
+                        self.keys.label(&crate::keymap::SELECT_CONTEXT_DOWN),
+                    );
+                    self.open_overlay(Overlay::Dependencies {
+                        sel: Select::new(&title, items).preselect(0).context(&context),
+                        confirming: true,
+                    });
+                }
+            }
+        }
+    }
+
+    fn login_target(&mut self, target: crate::widgets::overlay::LoginTarget) {
+        use crate::widgets::overlay::LoginTarget;
+        match target {
+            LoginTarget::Setup => self.start_dependency_setup(),
+            LoginTarget::ChatGpt => self.start_chatgpt(),
+            LoginTarget::Gateway(provider) => self.start_gateway_login(provider),
+            LoginTarget::ClaudeCode => self.claude_code_login(),
+            LoginTarget::Antigravity => self.antigravity_login(),
+            LoginTarget::Codex => self.codex_login(),
+            LoginTarget::CustomProvider(None) => self.start_custom_wizard(),
+            LoginTarget::CustomProvider(Some(id)) => self.start_custom_edit(&id),
+            LoginTarget::ApiKey(id) => self.login(&id),
+        }
+    }
     pub(super) fn cmd_model(&mut self, arg: &str) {
         if arg.is_empty() {
             self.request_models();

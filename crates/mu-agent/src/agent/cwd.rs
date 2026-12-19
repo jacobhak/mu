@@ -115,7 +115,7 @@ impl Agent {
 
         // Plugins read the directory from the session params; `mcp_sync` hashes configs with it.
         self.sync_plugin_session();
-        let (servers, warnings) = mu_tools::mcp::config::load(&new, &paths::omp_agent_dir());
+        let (servers, warnings) = mu_tools::mcp::config::load(&new, &paths::profile_home());
         let sync = self.ports.plugins.mcp_sync(servers).await;
         // A model-initiated switch is mid-turn: the loop lists missing tools, cancellably, before its next request.
         if why != Why::Model && (!sync.added.is_empty() || !sync.changed.is_empty()) {

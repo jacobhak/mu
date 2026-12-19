@@ -56,6 +56,7 @@ pub fn actions(m: &Model) -> Vec<Msg> {
                     out.push(Msg::OpenAt(Row::Custom, item));
                 }
                 out.push(Msg::Open(Row::AddCustom));
+                out.push(Msg::Open(Row::Dependencies));
                 if let Some(Ok(s)) = &m.facts.startup {
                     let any = s.import_offer.is_some() || s.pi_import_offer.is_some();
                     if any {
@@ -403,6 +404,15 @@ fn accounts(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div {
             "guided: address, key, models",
             cur.next_selected(),
         )];
+        second.push(open(
+            t,
+            ask,
+            m,
+            Row::Dependencies,
+            "Optional dependencies…",
+            "runtime CLIs, gateways and prediction data",
+            cur.next_selected(),
+        ));
         // What omp or pi has that can be copied, when the host found something.
         if let Some(Ok(s)) = &m.facts.startup {
             let found: Vec<&str> =

@@ -21,6 +21,7 @@ pub mod completion;
 pub mod context;
 pub mod custom;
 pub mod cwd;
+pub mod dependencies;
 pub mod files;
 pub mod gateway_login;
 pub mod history;

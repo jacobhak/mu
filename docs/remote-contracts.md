@@ -23,10 +23,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 36 | - |
+| - | wire | 37 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":36,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":37,"min_wire":26,"launcher":2,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (A: the launcher; D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -35,7 +35,9 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
 
-Wire history: 36 adds optional `secret` (`{label, env, cwd, host}`) on `ApprovalRequest` and optional `secret` on `ApprovalDecision::Allow`, so a `bash` call can request a one-time masked credential from the UI and pass it only to that command's environment.
+Wire history: 37 adds the host calls `dependencies` (`()`, answers the list of optional programs and data on the host with their state), `dependency_plan` (`{id, action}`, answers the plan: its `plan` id, the facts the host will act on, `runnable` and guidance), `dependency_run` (`{plan}`, answers `()` once the run started) and `dependency_cancel` (`()`), and the pushed `dependency_step`. A client sends only an id and an action, then the plan id; it never sends a command, a URL or a path. The host runs exactly the plan it stored, plans again with fresh facts first and refuses with "the plan changed since it was shown: plan again" when they differ ("changed since shown"), and runs a plan once. External tools (Claude Code, Codex, Antigravity) are guidance only: their plan is not `runnable` and `dependency_run` refuses it. `dependency_step` pushes `{"Output": line}` for each line the fetch prints and `{"Done": {"Ok": summary}}` or `{"Done": {"Err": reason}}` at the end. An older agent answers these calls with an error.
+
+36 adds optional `secret` (`{label, env, cwd, host}`) on `ApprovalRequest` and optional `secret` on `ApprovalDecision::Allow`, so a `bash` call can request a one-time masked credential from the UI and pass it only to that command's environment.
 
 35 adds `Command::ReloadConfig` (`/reload`) so a client can ask a running agent to reload `config.toml` and `models.toml` from disk.
 

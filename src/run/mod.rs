@@ -437,7 +437,7 @@ fn named_agent(cli: &Cli, ctx: &context::Context) -> Result<Option<context::Agen
     let Some(name) = &cli.agent else { return Ok(None) };
     match ctx.agents.iter().find(|a| &a.name == name) {
         Some(d) => Ok(Some(d.clone())),
-        None => bail!("unknown agent `{name}`; looked in .omp/agents and {}/agents", paths::omp_agent_dir().display()),
+        None => bail!("unknown agent `{name}`; use .mu/agents or {}/agents", paths::profile_home().display()),
     }
 }
 

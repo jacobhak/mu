@@ -6820,6 +6820,7 @@ dependencies = [
  "mu-claude",
  "mu-codex",
  "mu-common",
+ "mu-deps",
  "mu-front",
  "mu-provider",
  "mu-session",
@@ -6957,6 +6958,19 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "zeroize",
+]
+
+[[package]]
+name = "mu-deps"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mu-antigravity",
+ "mu-base",
+ "mu-claude",
+ "mu-codex",
+ "mu-common",
+ "mu-testutil",
 ]
 
 [[package]]
@@ -7212,6 +7226,7 @@ dependencies = [
  "mu-claude",
  "mu-codex",
  "mu-common",
+ "mu-deps",
  "mu-front",
  "mu-provider",
  "mu-session",

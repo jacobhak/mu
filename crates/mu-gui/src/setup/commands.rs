@@ -15,6 +15,7 @@ impl Setup {
         self.status = None;
         self.cwd = cwd.to_path_buf();
         match name {
+            "dependencies" => self.start(Start::Dependencies, self.host.clone(), cwd),
             "theme" => match crate::theme::palette_names().into_iter().find(|n| *n == arg) {
                 Some(name) => vec![Act::Theme(name), Act::SaveTheme(name)],
                 None => self.fail(format!("Unknown theme: {arg}")),
@@ -32,6 +33,9 @@ impl Setup {
                     .fail("Usage: /roles [@role]; use /model <provider/model or @role> to change this session".into()),
             },
             "login" if arg == "chatgpt" => self.begin_chatgpt(),
+            "login" if matches!(arg, "claude" | "codex" | "antigravity") => {
+                self.start_dependencies(mu_front::flow::dependencies::Flow::for_runtime(arg))
+            }
             "login" => self.target_call(arg.to_string(), Then::CommandLogin(arg.to_string())),
             "logout" => self.logout_pick(arg.to_string()),
             "modelset" => {

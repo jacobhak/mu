@@ -208,6 +208,9 @@ for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory mu-remote; do
   cp "$stage/bin/$b" "$home/bin/.$b.new"
   mv -f "$home/bin/.$b.new" "$home/bin/$b"
 done
+# Both gateway plugin manifests ship always: a plugin is inert without its backend, and installing a backend later
+# (`mu dependencies install omp`) takes effect in running sessions with no reinstall. Which gateway runs is chosen
+# by `[gateway] plugin`, else by the only backend installed under $MU_HOME/bin; a copy elsewhere on PATH is not a choice.
 for p in gateway gateway-pi web predict memory; do
   [ -d "$stage/plugins/$p" ] || continue
   # Swap in whole: a half-copied plugin directory is never visible, and the old one is kept on failure.
@@ -218,22 +221,29 @@ for p in gateway gateway-pi web predict memory; do
   mv "$dest.new" "$dest"
   rm -rf "$dest.old"
 done
-# The gateway plugin's omp: opt-in, kept current once present.
-gateway=0
-if [ "$with_omp" = 1 ] || [ -e "$home/bin/omp" ]; then
-  gateway=1
-  omp_ver="$(sed -n 's/^omp = "\(.*\)"/\1/p' "$stage/upstream.toml")"
-  "$stage/scripts/fetch-omp.sh" "$omp_ver" "$home/bin/omp"
-fi
-# The gateway-pi plugin's pi: the same.
-if [ "$with_pi" = 1 ] || [ -e "$home/bin/pi" ]; then
-  gateway=1
-  pi_ver="$(sed -n 's/^pi = "\(.*\)"/\1/p' "$stage/upstream.toml")"
-  "$stage/scripts/fetch-pi.sh" "$pi_ver" "$home/bin/pi"
-fi
-if [ "$gateway" = 0 ]; then
-  echo "install: no gateway plugin backend installed (subscription logins and providers without an API key need one); run install.sh --with-omp or --with-pi to add it"
-fi
+# The gateway backends (omp, pi) are downloaded only when asked for (--with-omp, --with-pi) or already installed by
+# mu under $MU_HOME/bin, which keeps them current. A link there is someone else's program and is left alone. A failed
+# fetch never undoes the core install: a refresh of an installed backend only warns; an explicit request is reported
+# and makes the exit status 1 once everything else is in place.
+optional_failed=0
+optional() {
+  local tool="$1" asked="$2" dest="$home/bin/$1" ver
+  if [ -L "$dest" ]; then
+    echo "install: $dest is a link; leaving $tool alone"
+    return 0
+  fi
+  [ "$asked" = 1 ] || [ -e "$dest" ] || return 0
+  ver="$(sed -n "s/^$tool = \"\(.*\)\"/\1/p" "$stage/upstream.toml")"
+  if "$stage/scripts/fetch-$tool.sh" "$ver" "$dest"; then return 0; fi
+  if [ "$asked" = 1 ]; then
+    echo "install: $tool $ver could not be installed (mu itself is); retry with \`mu dependencies install $tool\`" >&2
+    optional_failed=1
+  else
+    echo "install: $tool could not be updated to $ver (kept as it was); retry with \`mu dependencies update $tool\`" >&2
+  fi
+}
+optional omp "$with_omp"
+optional pi "$with_pi"
 # The memory plugin used to be a Bun daemon; its socket and lock are all it left in $MU_HOME/memory.
 rm -f "$home/bin/mu-memory-daemon" "$home/memory/sock" "$home/memory/lock"
 rmdir "$home/memory" 2>/dev/null || true
@@ -288,3 +298,4 @@ fi
 
 # 6. Report
 echo "installed $("$home/bin/mu" --version)"
+exit "$optional_failed"
