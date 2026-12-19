@@ -1219,6 +1219,26 @@ mod tests {
     use mu_base::events::EventTx;
     use serde_json::json;
 
+    fn bash_meta(out: &ToolOutput) -> &BashMeta {
+        let Some(ToolMeta::Bash(meta)) = &out.meta else { panic!("no bash metadata: {}", out.text) };
+        meta
+    }
+
+    fn command_output(out: &ToolOutput) -> &str {
+        let meta = bash_meta(out);
+        assert!(!meta.failed(), "{}", out.text);
+        &out.text[..meta.output_end]
+    }
+
+    fn job_output(done: &crate::jobs::Done) -> &str {
+        assert!(done.ok, "{}", done.text);
+        &done.text[..done.meta.as_ref().expect("bash metadata").output_end]
+    }
+
+    fn wall_note(out: &ToolOutput) -> String {
+        bash_meta(out).wall_secs.map(|s| format!("\n\nWall time: {s:.1} seconds")).unwrap_or_default()
+    }
+
     /// A fresh process-group slot, as a job's sink hands one to `run_background`.
     fn pgid() -> Arc<AtomicU32> {
         Arc::new(AtomicU32::new(0))
@@ -1742,7 +1762,7 @@ mod tests {
             command_secret: None,
         };
         let out = tools.call("bash", &json!({"command": "/bin/sh -c 'sleep 0.3; exit 7' & echo $!"}), &ctx).await;
-        let pid: i32 = out.text.trim().parse().unwrap_or_else(|_| panic!("no pid: {}", out.text));
+        let pid: i32 = command_output(&out).trim().parse().unwrap_or_else(|_| panic!("no pid: {}", out.text));
         // SAFETY: signal 0 only probes whether the pid exists; a zombie still does.
         mu_testutil::wait_until("the finished background child to be reaped", || unsafe { libc::kill(pid, 0) } != 0)
             .await;
@@ -1759,7 +1779,7 @@ mod tests {
         let ctx = ctx();
         let cmd = format!("/bin/sleep 0.2 | {last} & echo $!");
         let out = tools.call("bash", &json!({"command": cmd}), &ctx).await;
-        let pid: i32 = out.text.trim().parse().unwrap_or_else(|_| panic!("no pid: {}", out.text));
+        let pid: i32 = command_output(&out).trim().parse().unwrap_or_else(|_| panic!("no pid: {}", out.text));
         let os_pid = mu_testutil::pid_in(&file).await;
         if os_pid != pid {
             kill_pid(os_pid);
@@ -1826,7 +1846,7 @@ mod tests {
         let quiet = tools.call("bash", &json!({"command": "true"}), &ctx).await;
         let Some(ToolMeta::Bash(q)) = &quiet.meta else { panic!() };
         assert_eq!((q.output_end, q.exit_code), (0, None));
-        assert_eq!(quiet.text, "(no output, exit code 0)");
+        assert_eq!(quiet.text, format!("(no output, exit code 0){}", wall_note(&quiet)));
     }
 
     /// A command that prints nothing says whether it succeeded; a failed one keeps the code.
@@ -1834,9 +1854,9 @@ mod tests {
     async fn a_silent_command_reports_its_exit_code() {
         let tools = Tools::for_test();
         let out = tools.call("bash", &json!({"command": "true"}), &ctx()).await;
-        assert_eq!(out.text, "(no output, exit code 0)");
+        assert_eq!(out.text, format!("(no output, exit code 0){}", wall_note(&out)));
         let out = tools.call("bash", &json!({"command": "exit 3"}), &ctx()).await;
-        assert_eq!(out.text, "(no output)\n\nCommand exited with code 3");
+        assert_eq!(out.text, format!("(no output){}\n\nCommand exited with code 3", wall_note(&out)));
     }
 
     /// Aborting a foreground command ends the call promptly and kills the command, also after
@@ -1861,7 +1881,7 @@ mod tests {
         assert!(m.cancelled, "{}", out.text);
         mu_testutil::wait_gone(pid.get()).await;
         let next = tools.call("bash", &json!({"command": "echo after"}), &ctx()).await;
-        assert_eq!(next.text.trim(), "after");
+        assert_eq!(command_output(&next).trim(), "after");
     }
 
     /// A shell whose threads are all stuck (a builtin blocked in a syscall) does not freeze the caller:
@@ -1875,7 +1895,8 @@ mod tests {
             tools.shell().jam(30);
             let out = tools.call("bash", &json!({"command": "true", "timeout": 1}), &ctx()).await;
             assert!(out.is_error && out.text.contains("stopped responding"), "{}", out.text);
-            assert_eq!(tools.call("bash", &json!({"command": "echo back"}), &ctx()).await.text.trim(), "back");
+            let back = tools.call("bash", &json!({"command": "echo back"}), &ctx()).await;
+            assert_eq!(command_output(&back).trim(), "back");
 
             tools.shell().jam(30);
             let c = ctx();
@@ -1888,7 +1909,8 @@ mod tests {
             let (out, ()) = tokio::join!(tools.call("bash", &cmd, &c), abort);
             let Some(ToolMeta::Bash(m)) = &out.meta else { panic!("no meta: {:?}", out.text) };
             assert!(m.cancelled, "{}", out.text);
-            assert_eq!(tools.call("bash", &json!({"command": "echo again"}), &ctx()).await.text.trim(), "again");
+            let again = tools.call("bash", &json!({"command": "echo again"}), &ctx()).await;
+            assert_eq!(command_output(&again).trim(), "again");
         })
         .await
         .expect("the caller was frozen by a hung shell");
@@ -2053,7 +2075,7 @@ mod tests {
     async fn async_runs_in_the_foreground_without_jobs() {
         let tools = Tools::for_test();
         let out = tools.call("bash", &json!({"command": "echo fg", "async": true}), &ctx()).await;
-        assert_eq!(out.text.trim(), "fg");
+        assert_eq!(command_output(&out).trim(), "fg");
         assert!(matches!(&out.meta, Some(ToolMeta::Bash(BashMeta { background: None, .. }))), "{:?}", out.meta);
     }
 
@@ -2070,8 +2092,7 @@ mod tests {
                 let (job, c) = (json!({"command": r#"printf '%s\n%s' "$PWD" "$MU_SNAP_V""#, "async": true}), ctx());
                 tools.call("bash", &job, &c).await;
                 let done = finished(&jobs).await;
-                assert!(done[0].ok, "{}", done[0].text);
-                assert_eq!(done[0].text, "/usr\nl1\nl2 \"q\" \\ $x `t` a=b\t");
+                assert_eq!(job_output(&done[0]), "/usr\nl1\nl2 \"q\" \\ $x `t` a=b\t");
             })
             .await;
     }
@@ -2086,7 +2107,7 @@ mod tests {
                 let (job, c) = (json!({"command": r#"printf '[%s]' "${HOME-unset}""#, "async": true}), ctx());
                 tools.call("bash", &job, &c).await;
                 let done = finished(&jobs).await;
-                assert_eq!(done[0].text, "[unset]");
+                assert_eq!(job_output(&done[0]), "[unset]");
             })
             .await;
     }
@@ -2108,10 +2129,10 @@ mod tests {
         assert!(!tools.call("bash", &json!({"command": "cd /usr"}), &ctx()).await.is_error);
         tools.set_cwd(new.clone());
         let out = tools.call("bash", &pwd, &ctx()).await;
-        assert_eq!(out.text.trim(), new.to_string_lossy(), "{}", out.text);
+        assert_eq!(command_output(&out).trim(), new.to_string_lossy(), "{}", out.text);
         // It stays there: the move is made once, not before every call.
         tools.call("bash", &json!({"command": "cd /usr"}), &ctx()).await;
-        assert_eq!(tools.call("bash", &pwd, &ctx()).await.text.trim(), "/usr");
+        assert_eq!(command_output(&tools.call("bash", &pwd, &ctx()).await).trim(), "/usr");
         let _ = (std::fs::remove_dir_all(&old), std::fs::remove_dir_all(&new));
     }
 
@@ -2126,10 +2147,10 @@ mod tests {
                 tools.call("bash", &json!({"command": "cd /usr"}), &ctx()).await;
                 tools.set_cwd(new.clone());
                 let fg = tools.call("bash", &json!({"command": "pwd"}), &ctx()).await;
-                assert_eq!(fg.text.trim(), new.to_string_lossy(), "{}", fg.text);
+                assert_eq!(command_output(&fg).trim(), new.to_string_lossy(), "{}", fg.text);
                 tools.call("bash", &json!({"command": "pwd", "async": true}), &ctx()).await;
                 let done = finished(&jobs).await;
-                assert_eq!(done[0].text.trim(), new.to_string_lossy(), "{}", done[0].text);
+                assert_eq!(job_output(&done[0]).trim(), new.to_string_lossy(), "{}", done[0].text);
                 let _ = std::fs::remove_dir_all(&new);
             })
             .await;
@@ -2145,7 +2166,7 @@ mod tests {
                 let job = json!({"command": r#"printf '%s' "$PWD""#, "async": true, "cwd": "/"});
                 tools.call("bash", &job, &ctx()).await;
                 let done = finished(&jobs).await;
-                assert_eq!(done[0].text, "/");
+                assert_eq!(job_output(&done[0]), "/");
             })
             .await;
     }
@@ -2167,8 +2188,7 @@ mod tests {
                 let (job, c) = (json!({"command": probe, "async": true}), ctx());
                 tools.call("bash", &job, &c).await;
                 let done = finished(&jobs).await;
-                assert!(done[0].ok, "{}", done[0].text);
-                assert_eq!(done[0].text.trim(), "bash nologin");
+                assert_eq!(job_output(&done[0]).trim(), "bash nologin");
             })
             .await;
         let _ = std::fs::remove_dir_all(&home);
@@ -2206,8 +2226,7 @@ mod tests {
                 let (_, out) = tokio::join!(tools.call("bash", &busy, &c1), start);
                 assert!(!out.text.contains("was not inherited"), "{}", out.text);
                 let done = finished(&jobs).await;
-                assert!(done[0].ok, "{}", done[0].text);
-                assert_eq!(done[0].text, "/usr kept", "state from before the busy command: {}", done[0].text);
+                assert_eq!(job_output(&done[0]), "/usr kept", "state from before the busy command: {}", done[0].text);
             })
             .await;
     }

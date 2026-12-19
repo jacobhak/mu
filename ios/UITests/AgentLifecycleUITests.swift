@@ -1,6 +1,21 @@
 import XCTest
 
 final class AgentLifecycleUITests: XCTestCase {
+    func testCompactAgentGroups() {
+        let app = sample()
+        let idle = app.cells["agent-release-docs"]
+        XCTAssertTrue(idle.waitForExistence(timeout: 10))
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "44-agent-groups"
+        shot.lifetime = .keepAlways
+        add(shot)
+        let first = app.cells["agent-notes-sync"].frame
+        let last = app.cells["agent-dash-dark"].frame
+        XCTAssertLessThan(first.minY - app.navigationBars.firstMatch.frame.maxY, first.height)
+        XCTAssertLessThan(idle.frame.minY - last.maxY, first.height)
+        XCTAssertGreaterThanOrEqual(first.height, 44)
+    }
+
     func testRestartRefusalKeepsTheAgentAndAnErrorInTheList() {
         let app = sample()
         let notes = app.cells["agent-notes-sync"]

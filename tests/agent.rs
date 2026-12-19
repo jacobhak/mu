@@ -2194,8 +2194,11 @@ fn canceling_a_hosted_turn_closes_the_approval_on_all_clients() {
     let mut phone = Client::connect(&socket.unwrap());
     phone.send(&hello_line(WIRE, "phone", false));
     phone.until(|v| v["event"].get("Approve").is_some());
+    let prompts = term.text().matches("type here").count();
     phone.command(AgentCommand::Cancel);
     phone.until(|v| v["event"]["Pending"]["ids"] == json!([]));
+    // The phone can see Pending before the hosting terminal has dismissed its approval.
+    wait_until("the terminal composer after cancellation", || term.text().matches("type here").count() > prompts);
     term.command("after cancel");
     phone.until(|v| v["event"]["Event"]["UserPrompt"]["text"] == "after cancel");
     assert!(!cwd.join("not-approved").exists());
