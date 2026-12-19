@@ -202,7 +202,7 @@ impl Shell {
     fn stop_closed(&mut self, closed: &[Closed], cx: &mut Context<Self>) {
         for c in closed {
             if self.listed_idle(&c.row) && !self.agent_shown(&c.row, cx) {
-                let done = self.stop_agent_of(&c.row, cx);
+                let done = self.stop_listed_agent(&c.row, cx).map(|job| self.report_job(job, cx));
                 self.refused(done);
             }
         }
@@ -318,6 +318,11 @@ impl Shell {
         let mut all_rows = watch::rows(&self.roster, facts, &shown, &home, now);
         for r in all_rows.iter_mut().filter(|r| !r.recent) {
             r.pr = self.pr_mark(&r.key);
+            if let Some((host, id)) = r.key.rsplit_once('/')
+                && self.hub.read(cx).pending_stop(&(host.into(), id.into()))
+            {
+                r.title = format!("Stop queued · {}", r.title);
+            }
         }
         // Include parked draft sessions (displaced when switching sessions) so switching away from a draft never loses it.
         for &key in &self.parked_drafts {
@@ -834,7 +839,7 @@ impl Shell {
                         },
                     );
                 } else {
-                    let done = self.stop_agent_of(&key, cx);
+                    let done = self.stop_agent_of(&key, window, cx);
                     self.refused(done);
                 }
             }
@@ -856,7 +861,12 @@ impl Shell {
     }
 
     /// The tile menu's `Stop Agent`: the agent of the session `key` exits.
-    pub(super) fn stop_session_agent(&mut self, key: SessionKey, cx: &mut Context<Self>) -> ux::Outcome {
+    pub(super) fn stop_session_agent(
+        &mut self,
+        key: SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ux::Outcome {
         let Some(view) = self.sessions.get(&key) else {
             return Err(Refusal::new("This session has no agent to stop."));
         };
@@ -867,7 +877,7 @@ impl Shell {
         if s.phase() == Phase::Exited {
             return Err(Refusal::new("This session's agent is not running."));
         }
-        self.stop_agent_of(&target.row_key(), cx)
+        self.stop_agent_of(&target.row_key(), window, cx)
     }
 
     /// The agent `key` names: this machine's, by id (an agent no row lists yet, one a tile just started, is still
@@ -935,7 +945,7 @@ impl Shell {
             "new" => self.remote_new(key, rest, window, cx),
             "updates" => self.software_updates(cx),
             "update" => self.remote_update(key, rest, window, cx),
-            "stop" | "cancel" => match self.remote_row(rest) {
+            "stop" | "cancel" => match self.remote_row(rest, verb == "stop") {
                 Ok(row) if verb == "cancel" => {
                     let detail = "The agent's turn stops where it is. The agent stays.";
                     self.confirm(window, cx, "Stop this turn?", detail, "Stop Turn", move |this, _, _, cx| {
@@ -945,12 +955,12 @@ impl Shell {
                     });
                 }
                 Ok(row) => {
-                    let done = self.stop_agent_of(&row, cx);
+                    let done = self.stop_agent_of(&row, window, cx);
                     self.refused(done);
                 }
                 Err(e) => self.tell(key, &e, cx),
             },
-            "attach" => match self.remote_row(rest) {
+            "attach" => match self.remote_row(rest, false) {
                 Ok(row) => self.open_agent(&row, false, None, window, cx),
                 Err(e) => self.tell(key, &e, cx),
             },
@@ -959,7 +969,7 @@ impl Shell {
                 if text.is_empty() {
                     return self.tell(key, "Usage: /remote notify <id> <text>", cx);
                 }
-                match self.remote_row(id) {
+                match self.remote_row(id, false) {
                     Ok(row) => self.notify_remote(key, &row, text.to_string(), cx),
                     Err(e) => self.tell(key, &e, cx),
                 }
@@ -1087,7 +1097,7 @@ impl Shell {
 
     /// The list key of the remote agent `id` names: its id as the source gave it, that with its remote in front
     /// (`dev-vm/abc`), or the start of either when only one agent has it.
-    fn remote_row(&self, typed: &str) -> Result<String, String> {
+    fn remote_row(&self, typed: &str, include_offline: bool) -> Result<String, String> {
         if typed.is_empty() {
             return Err("Name an agent: its id, or `remote/id`".into());
         }
@@ -1095,6 +1105,7 @@ impl Shell {
             self.roster
                 .remote
                 .iter()
+                .chain(self.roster.remote_unlisted.iter().filter(|_| include_offline))
                 .filter(|r| matches(&r.agent_id()) || matches(&watch::row_key(r)))
                 .map(watch::row_key)
                 .collect()
@@ -1149,8 +1160,70 @@ impl Shell {
         .detach();
     }
 
-    /// `S`: the agent exits, for a local agent, or the row's own stop on another machine.
-    fn stop_agent_of(&mut self, key: &str, cx: &mut Context<Self>) -> ux::Outcome {
+    fn stop_agent_of(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> ux::Outcome {
+        let tile = self.session_of_row(key, cx).filter(|_| self.opts.gui.close_tile_on_stop);
+        let job = if let Some((host, id)) = key.rsplit_once('/') {
+            let name = (host.to_string(), id.to_string());
+            if self.roster.remote.iter().any(|r| watch::remote_key(r) == name) {
+                self.remote_action(&name, "stop")?;
+            }
+            self.hub.update(cx, |h, cx| h.queue_stop(name, cx))
+        } else {
+            self.stop_listed_agent(key, cx)?
+        };
+        let generation = self.profile_generation;
+        let row = key.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            ux::gone::update_in(&this, cx, |this, window, cx| {
+                if this.profile_generation != generation {
+                    return;
+                }
+                if let Err(why) = result {
+                    this.note = Some(why.into());
+                    cx.notify();
+                } else if let Some(key) = tile
+                    && this.sessions.get(&key).and_then(|v| v.read(cx).row_key()).as_ref() == Some(&row)
+                {
+                    this.close_stopped_tile(key, window, cx);
+                }
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    /// A stop can finish after the user has switched tabs or focused another tile.
+    fn close_stopped_tile(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let tile =
+            self.tabs.iter().enumerate().find_map(|(i, tab)| {
+                tab.tiles.iter().find(|(_, k)| **k == ViewKind::Session(key)).map(|(id, _)| (i, *id))
+            });
+        if let Some((i, id)) = tile {
+            let tab = &mut self.tabs[i];
+            if tab.tiles.len() > 1 {
+                let focus = tab.focus;
+                tab.set_focus(Focus::Tile(id));
+                if let Err(why) = tab.close_tile() {
+                    self.note = Some(why.into());
+                } else if focus != Focus::Tile(id) {
+                    tab.set_focus(focus);
+                }
+            } else if self.tabs.len() > 1 {
+                self.tabs.remove(i);
+                self.active = (self.active - usize::from(i < self.active)).min(self.tabs.len() - 1);
+            } else {
+                return self.new_agent_in_tile(key, window, cx);
+            }
+        }
+        if self.float == Some(key) {
+            self.float = None;
+        }
+        self.after_change(window, cx);
+    }
+
+    /// Automatic stops on idle tile close must not be replayed later when the agent might be busy.
+    fn stop_listed_agent(&self, key: &str, cx: &mut Context<Self>) -> ux::Outcome<Task<Result<(), String>>> {
         let job = match self.agent_target(key, cx)? {
             AgentTarget::Local(id) => {
                 let mu = self.mu();
@@ -1164,8 +1237,7 @@ impl Shell {
                 guard::spawn(cx.background_executor(), move || run_blocking(&home, &argv).map(drop))
             }
         };
-        self.report_job(job, cx);
-        Ok(())
+        Ok(job)
     }
 
     /// `s`: the turn stops, for a local agent, or the row's own cancel on another machine. Asked first only when a

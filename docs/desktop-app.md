@@ -56,6 +56,10 @@ Observers are slim: they ask for no history and keep only the agent's state, nev
 
 Closing a tile detaches it from the agent. If it was the last tile showing an agent listed as idle, the app asks whether to stop it. **Stop Agent** leaves the conversation on disk to resume; **Keep Running** leaves the agent available to [attach to](remote.md). Closing several such tiles together produces one prompt. In Settings > Appearance > Opening Sessions, `[gui] close_agent` can be `ask` (default), `keep`, or `stop`. The setting does not stop agents missing from the latest listing or known to be busy. Closing a window and quitting follow the separate rules below.
 
+**Stop Agent** closes the agent’s tile by default. If it was the only tile in the window, a new draft takes its place. To keep the conversation open instead, turn off **Stop Agent closes its tile** in Settings > Appearance > Opening Sessions (`[gui] close_tile_on_stop = false`). This also applies to `S` in the agent list and `/remote stop`.
+
+If a remote is unreachable, the app saves the stop request in that profile and marks the agent **Stop queued** in the list. The agent can keep working until the remote answers. Even after an app restart, when the profile is open again, the app checks for that exact agent, stops it if still listed, and clears the request if it’s gone.
+
 **Quit** is Cmd+Q, the menu's Quit or `ctrl+x ctrl+c`. On Linux, closing the last window quits the same way. On macOS, closing the last window does not quit: the app stays in the Dock with its agents running, and the Dock icon opens a window again, on the profile the last one had, with its layout. The profile of the window used last keeps its agent list's polls and observers, so its notifications still arrive; another profile's stop with its last window. Quit reads `mu agent list` under every profile a window is open on, and:
 
 - stops the agents listed in each of those profiles' `started.json`, each under its own profile, and no other: agents you started in a shell or that another app started are left running;

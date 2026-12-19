@@ -48,6 +48,9 @@ pub fn write_switch(path: &Path, sw: Switch, on: bool) -> Result<(), String> {
         }],
         Switch::StatusWrap => vec![Edit { table: &["status"], key: "wrap", value: Some(Setting::Bool(on)) }],
         Switch::NumberHints => vec![Edit { table: &["gui"], key: "number_hints", value: Some(Setting::Bool(on)) }],
+        Switch::CloseTileOnStop => {
+            vec![Edit { table: &["gui"], key: "close_tile_on_stop", value: Some(Setting::Bool(on)) }]
+        }
         Switch::ShortcutHints => {
             vec![Edit { table: &["gui"], key: "shortcut_hints", value: Some(Setting::Bool(on)) }]
         }
@@ -215,6 +218,7 @@ mod tests {
         write_field(&path, Field::ProjectRows, "0").unwrap();
         write_switch(&path, Switch::NumberHints, false).unwrap();
         write_switch(&path, Switch::ShortcutHints, false).unwrap();
+        write_switch(&path, Switch::CloseTileOnStop, false).unwrap();
         write_choice(&path, Choice::OpenSession, Choice::OpenSession.next("fit")).unwrap();
         write_choice(&path, Choice::AskLayout, Choice::AskLayout.next("tile")).unwrap();
         write_field(&path, Field::MinTileWidth, " 640 ").unwrap();
@@ -232,6 +236,7 @@ mod tests {
         assert_eq!(cfg.gui.agent_group, AgentGroup::Project);
         assert_eq!(cfg.gui.jump_counts, JumpCount::OnScreen);
         assert_eq!((cfg.gui.project_rows, cfg.gui.number_hints, cfg.gui.shortcut_hints), (0, false, false));
+        assert!(!cfg.gui.close_tile_on_stop);
         assert_eq!(Choice::AgentList.next("project"), "all", "the last word wraps to the first");
         assert!(write_field(&path, Field::ProjectRows, "-1").unwrap_err().contains("0"));
         done(&path);

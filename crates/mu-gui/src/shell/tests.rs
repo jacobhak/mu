@@ -718,19 +718,17 @@ fn remote_tile(shell: &Entity<Shell>, vcx: &mut VisualTestContext, mark: &std::p
 }
 
 #[gpui::test]
-fn stop_agent_in_a_tile_on_a_remote_agent_runs_the_rows_stop(cx: &mut TestAppContext) {
+fn a_remote_row_without_a_stop_action_keeps_its_tile(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     let dir = mu_testutil::tmp();
-    let mark = dir.path().join("stopped");
-    remote_tile(&shell, vcx, &mark, false);
-    let note = shell.update_in(vcx, |s, window, cx| {
-        s.note = None;
+    let key = remote_tile(&shell, vcx, &dir.path().join("stopped"), false);
+    shell.update_in(vcx, |s, window, cx| {
+        s.roster.actions.clear();
         s.window_action("stop_agent", window, cx);
-        s.note.as_ref().map(ToString::to_string)
+        assert!(s.note.as_ref().unwrap().to_string().contains("no stop"));
     });
-    assert_eq!(note, None, "a remote tile has an agent to stop");
     vcx.run_until_parked();
-    assert!(mark.exists(), "the row's stop ran");
+    assert!(shell.read_with(vcx, |s, _| s.sessions.contains_key(&key)));
 }
 
 fn close_tile(shell: &Entity<Shell>, vcx: &mut VisualTestContext) {

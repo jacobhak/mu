@@ -458,7 +458,8 @@ impl Shell {
                 )
             });
         // With nothing else to say, the right of the bar names the three keys that open everything else.
-        let idle_keys = (self.note.is_none() && pending.is_empty())
+        let note = self.note.clone().or_else(|| self.hub.read(cx).stop_error().map(|why| why.to_owned().into()));
+        let idle_keys = (note.is_none() && pending.is_empty())
             .then(|| {
                 use mu_front::keymap::{WINDOW_AGENT_PALETTE, WINDOW_FULL_PALETTE, WINDOW_SPLIT};
                 [("Commands", &WINDOW_FULL_PALETTE), ("Agents", &WINDOW_AGENT_PALETTE), ("New Session", &WINDOW_SPLIT)]
@@ -477,7 +478,7 @@ impl Shell {
             .px(pt(metrics::PAD))
             .child(left)
             .when(!pending.is_empty(), |d| d.child(div().text_color(t.accent).child(format!("{pending} …"))))
-            .when_some(self.note.clone(), |d, n| d.child(div().child(n.to_string())))
+            .when_some(note, |d, n| d.child(div().child(n.to_string())))
             .child(match idle_keys {
                 Some(keys) => press::truncated(
                     "status-keys",

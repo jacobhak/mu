@@ -1493,7 +1493,7 @@ impl Shell {
             SessionEvent::NewAgent => self.new_agent_in_tile(key, window, cx),
             SessionEvent::RestartAgent => self.restart_agent(key, window, cx),
             SessionEvent::StopAgent => {
-                let done = self.stop_session_agent(key, cx);
+                let done = self.stop_session_agent(key, window, cx);
                 self.refused(done);
             }
             SessionEvent::Remote(arg) => self.remote_command(key, arg, window, cx),
@@ -1909,7 +1909,7 @@ impl Shell {
                 Focus::Tile(_) => self.close_focused(),
             },
             "stop_agent" => match self.focused_session().or(self.tab().last_session) {
-                Some(key) => self.stop_session_agent(key, cx),
+                Some(key) => self.stop_session_agent(key, window, cx),
                 None => Err(Refusal::new("The focused tile is not a session: there is no agent to stop.")),
             },
             "focus_next" => self.cycle_focus(true),
@@ -2795,7 +2795,7 @@ fn maintain_blocking(
 }
 
 /// A row action's command, run to its end on a runtime of its own (on a background thread).
-fn run_blocking(home: &Home, argv: &[String]) -> Result<String, String> {
+pub(crate) fn run_blocking(home: &Home, argv: &[String]) -> Result<String, String> {
     run_blocking_with(home, argv, None)
 }
 

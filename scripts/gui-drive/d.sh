@@ -3,6 +3,7 @@
 # Every action first checks that mu-gui is the frontmost process and stops when it is not. X Y are pixels of a
 # `shot` image (scaled to 1700 wide), turned into screen points through the window's place and size.
 set -eu
+[ -n "${GUI_DRIVE_AWAKE:-}" ] || GUI_DRIVE_AWAKE=1 exec caffeinate -d -i -u bash "$0" "$@"
 here="$(cd "$(dirname "$0")" && pwd)"
 front() {
   osascript -e 'tell application "System Events" to get name of first process whose frontmost is true'

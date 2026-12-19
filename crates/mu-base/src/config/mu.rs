@@ -70,6 +70,8 @@ pub struct MuGui {
     pub zoom: u16,
     #[serde(deserialize_with = "lenient")]
     pub close_agent: CloseAgent,
+    /// Whether Stop Agent also closes the agent's tile.
+    pub close_tile_on_stop: bool,
     /// Which keyboard layout the app's shortcuts follow on Linux; macOS always uses its own.
     #[serde(deserialize_with = "lenient")]
     pub keyboard: Keyboard,
@@ -89,6 +91,7 @@ impl Default for MuGui {
             ask_layout: AskLayout::Tile,
             zoom: 100,
             close_agent: CloseAgent::Ask,
+            close_tile_on_stop: true,
             keyboard: Keyboard::Mac,
         }
     }
@@ -240,9 +243,11 @@ mod gui_tests {
                 ask_layout: AskLayout::Tile,
                 zoom: 125,
                 close_agent: CloseAgent::Ask,
+                close_tile_on_stop: true,
                 keyboard: Keyboard::Mac,
             }
         );
+        assert!(!read("[gui]\nclose_tile_on_stop = false").close_tile_on_stop);
         assert_eq!(read("").keyboard, Keyboard::Mac);
         assert_eq!(read("[gui]\nkeyboard = \"native\"").keyboard, Keyboard::Native);
         assert_eq!(read("[gui]\nkeyboard = \"dvorak\"").keyboard, Keyboard::Mac);

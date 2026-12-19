@@ -6,6 +6,8 @@
 //! agent a window shows is that window's: the followers cover the agents none of the profile's windows shows, so one
 //! event is one notification however many windows the profile has.
 
+mod stops;
+
 use crate::guard;
 use crate::launch::{self, AgentRow};
 use crate::notify::{Event, Notifier, Seen};
@@ -52,6 +54,7 @@ pub struct Hub {
     sources: Vec<Vec<String>>,
     /// Last-known agent rows, including unlisted rows, owned by the command that supplied them.
     remote_history: BTreeMap<Vec<String>, Vec<LiveRow>>,
+    stops: stops::Stops,
     polling: bool,
     poll_asked: Option<Instant>,
     /// When the session files were last scanned for the list's "Recent" (a scan reads every project's directory, so
@@ -118,6 +121,7 @@ impl Hub {
         let released = home.clone();
         cx.on_release(move |_, cx| crate::history::Store::close(cx, &released)).detach();
         Self {
+            stops: Default::default(),
             home,
             roster: Roster::default(),
             last_used_host: DraftHost::default(),
@@ -279,6 +283,7 @@ impl Hub {
         if self.polling {
             return;
         }
+        self.load_stops(cx);
         self.polling = true;
         self.poll_asked = Some(Instant::now());
         #[cfg(test)]
@@ -340,6 +345,7 @@ impl Hub {
         self.roster.trusted_hosts = remote.host_commands.keys().cloned().collect();
         self.roster.host_commands = remote.host_commands;
         self.roster.maintain = remote.maintain;
+        self.reconcile_stops(cx);
         self.check_software(cx);
         let tiled: Vec<String> =
             self.members.iter().filter_map(WeakEntity::upgrade).flat_map(|s| s.read(cx).tiled_agents(cx)).collect();
