@@ -22,6 +22,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		A00000000000000000000014 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		A00000000000000000000013 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A00000000000000000000101 /* MuSpikeUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MuSpikeUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000010 /* mu_ios_spike.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = mu_ios_spike.swift; path = build/generated/mu_ios_spike.swift; sourceTree = SOURCE_ROOT; };
@@ -64,6 +65,7 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000041 /* App */,
+				A00000000000000000000014 /* Debug.xcconfig */,
 				A00000000000000000000102 /* UITests */,
 				A00000000000000000000010 /* mu_ios_spike.swift */,
 				A00000000000000000000042 /* Products */,
@@ -229,6 +231,7 @@
 		};
 		A00000000000000000000082 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = A00000000000000000000014 /* Debug.xcconfig */;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
@@ -236,7 +239,6 @@
 				INFOPLIST_FILE = App/Info.plist;
 				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/build/lib";
 				OTHER_LDFLAGS = "-lmu_ios_spike";
-				PRODUCT_BUNDLE_IDENTIFIER = dev.mu.spike;
 				PRODUCT_NAME = MuSpike;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/build/generated";
