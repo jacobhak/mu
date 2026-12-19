@@ -1,7 +1,7 @@
 import XCTest
 
 /// The conversation on the sample workspace with real touches: turns and work groups fold and unfold through three
-/// depths, calls open to their details, JSON is compressed, markdown reads as rich text, find walks matches into
+/// depths, calls open to their details, JSON is compressed, markdown reads as rich text and grids, find walks matches into
 /// folded groups, and blocks are selected and quoted together.
 final class ConversationFlowUITests: XCTestCase {
     private var app: XCUIApplication!
@@ -154,7 +154,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertLessThanOrEqual(reply.frame.maxY, table.frame.maxY + 1, "the decision dock obscures the latest reply")
         XCUIDevice.shared.press(.home)
         app.activate()
-        XCTAssertTrue(app.buttons["model"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["attach"].wait(for: \.isEnabled, toEqual: true, timeout: 15))
         XCTAssertTrue(reply.isHittable, "reconnect started above the current reply")
         XCTAssertLessThanOrEqual(reply.frame.maxY, table.frame.maxY + 1)
         XCTAssertFalse(app.buttons["latest"].exists)
@@ -254,6 +254,48 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertFalse(said.contains("##") || said.contains("`"), "markdown marks are still showing: \(said)")
         shot("23-markdown")
 
+    }
+
+    func testMarkdownTable() throws {
+        openNotesSync()
+        menu("Find in Conversation")
+        let field = app.textFields["findField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.typeText("remotebody")
+        XCTAssertEqual(app.staticTexts["findCount"].label, "1 of 1")
+        let table = app.tables["transcript"]
+        func visibleCell(_ value: String) throws -> CGRect {
+            let snapshot = try table.snapshot()
+            func frame(in node: XCUIElementSnapshot) -> CGRect? {
+                if node.elementType == .textView, (node.value as? String) == value { return node.frame }
+                for child in node.children {
+                    if let rect = frame(in: child) { return rect }
+                }
+                return nil
+            }
+            let rect = try XCTUnwrap(frame(in: snapshot), value)
+            XCTAssertFalse(rect.isEmpty)
+            XCTAssertTrue(snapshot.frame.contains(rect), "\(value): \(rect) outside \(snapshot.frame)")
+            return rect
+        }
+        let match = try visibleCell("Overwrites remoteBody")
+        shot("23-markdown-scrolled")
+        let heading = table.textViews.matching(NSPredicate(format: "value == 'What the server holds at push time'")).firstMatch
+        XCTAssertTrue(heading.frame.intersects(table.frame))
+        app.buttons["findClose"].tap()
+        let kept = try visibleCell("Overwrites remoteBody")
+        XCTAssertEqual(kept.minX, match.minX, accuracy: 1, "closing Find lost the horizontal position")
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let start = origin.withOffset(CGVector(dx: table.frame.minX + 30, dy: kept.midY))
+        let end = origin.withOffset(CGVector(dx: table.frame.maxX - 30, dy: kept.midY))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        let first = try visibleCell("Tunnel commute on the phone")
+        let second = table.textViews.matching(NSPredicate(format: "value BEGINSWITH 'A newer copy saved'")).firstMatch
+        XCTAssertEqual(first.minY, second.frame.minY, accuracy: 1)
+        XCTAssertEqual(heading.frame.minX, second.frame.minX, accuracy: 1)
+        let after = table.textViews.matching(NSPredicate(format: "value BEGINSWITH 'Only the first row'")).firstMatch
+        XCTAssertLessThanOrEqual(after.frame.maxX, table.frame.maxX, "the table pushed surrounding prose offscreen")
+        shot("23-markdown-table")
     }
 
     func testFindInConversation() {

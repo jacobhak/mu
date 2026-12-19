@@ -66,12 +66,12 @@ enum SampleSmoke {
                 guard !snap.running else { return }
                 if stage == "diff" {
                     reviewing = true
-                    guard let button = pane.view.findButton("review"), button.window != nil, button.bounds.width >= 44 else {
+                    guard let review = pane.navigationItem.rightBarButtonItem?.customView?.findButton("review"), review.isEnabled else {
                         timer.invalidate()
-                        SmokeConfig.fail("Review is not visible")
+                        SmokeConfig.fail("Review is not offered")
                         return
                     }
-                    button.sendActions(for: .touchUpInside)
+                    review.sendActions(for: .touchUpInside)
                     return
                 }
                 pane.smokeCompose(prompt)

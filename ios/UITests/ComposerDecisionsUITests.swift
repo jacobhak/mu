@@ -13,11 +13,8 @@ final class ComposerDecisionsUITests: XCTestCase {
     func testModelSheetSearchesTheWholeCatalogueAndSwitches() {
         launch()
         open("release-docs")
-        let model = app.buttons["model"]
-        XCTAssertTrue(model.waitForExistence(timeout: 20), "model control did not appear")
-        let input = app.textViews["input"]
-        XCTAssertGreaterThanOrEqual(model.frame.minY, input.frame.maxY, "session settings belong below the draft")
-        shot("19-session-bar")
+        let model = menuItem(NSPredicate(format: "label BEGINSWITH %@", "Model: "))
+        shot("19-session-menu")
         model.tap()
         let picker = app.tables["picker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 10), "model sheet did not open")
@@ -31,10 +28,8 @@ final class ComposerDecisionsUITests: XCTestCase {
         XCTAssertFalse(app.cells["pick-demo/mini"].exists, "search did not narrow the list")
         shot("21-models-found")
         row.tap()
-        let changed = NSPredicate(format: "label CONTAINS %@", "Lab 58")
-        XCTAssertEqual(XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: changed, object: model)], timeout: 15), .completed,
-                       "the model control never showed the chosen model")
         XCTAssertTrue(picker.waitForNonExistence(timeout: 10), "the sheet stayed open after choosing")
+        _ = menuItem(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Model: ", "Lab 58"))
     }
 
     func testCommandSheetRunsAModeAndLeavesIt() {
@@ -57,13 +52,17 @@ final class ComposerDecisionsUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: draft, object: input)], timeout: 10), .completed,
                        "a command that takes text did not land in the composer")
         app.buttons["send"].tap()
-        let mode = app.buttons["mode"]
-        XCTAssertTrue(mode.waitForExistence(timeout: 15), "the mode did not turn on")
-        XCTAssertEqual(mode.label, "Mode: focus")
+        let leave = menuItem(NSPredicate(format: "label == %@", "Leave focus mode"))
         shot("23-mode-on")
-        mode.tap()
-        app.buttons["Leave focus mode"].tap()
-        XCTAssertTrue(mode.waitForNonExistence(timeout: 15), "the mode did not turn off")
+        leave.tap()
+        let commands = app.buttons["Commands…"]
+        for _ in 0..<10 {
+            app.buttons["attach"].tap()
+            XCTAssertTrue(commands.waitForExistence(timeout: 5))
+            if !leave.exists { return }
+            dismissMenu()
+        }
+        XCTFail("the mode did not turn off")
     }
 
     func testQueueSteerAndMultilineEditor() {
@@ -86,12 +85,12 @@ final class ComposerDecisionsUITests: XCTestCase {
         let send = app.buttons["send"]
         XCTAssertTrue(send.isEnabled)
         XCTAssertEqual(send.label, "Steer")
-        XCTAssertTrue(app.buttons["queueAfterTurn"].isHittable)
         send.press(forDuration: 1.0)
         let steerNow = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Steer now")).firstMatch
         XCTAssertTrue(steerNow.waitForExistence(timeout: 5), "touch and hold on Send does not offer Steer")
         shot("25-send-menu")
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Queue after this turn")).firstMatch.tap()
+        dismissMenu()
+        menuItem(NSPredicate(format: "label BEGINSWITH %@", "Queue after this turn")).tap()
 
         let queue = app.buttons["queue"]
         XCTAssertTrue(queue.waitForExistence(timeout: 15), "the message was not queued")
@@ -114,6 +113,43 @@ final class ComposerDecisionsUITests: XCTestCase {
         app.buttons["clearQueueSheet"].tap()
         XCTAssertTrue(picker.waitForNonExistence(timeout: 10), "Clear All did not close the queue sheet")
         XCTAssertTrue(queue.waitForNonExistence(timeout: 15), "Clear All left the queue")
+    }
+
+    func testBusyComposerIsOnlyAttachDraftAndRoundSend() {
+        launch()
+        open("notes-sync")
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        input.tap()
+        input.typeText("Keep both copies, then tell the person which edit was made on which device")
+        let attach = app.buttons["attach"]
+        let send = app.buttons["send"]
+        let stop = app.buttons["interrupt"]
+        XCTAssertTrue(attach.isHittable && send.isHittable && stop.isHittable)
+        XCTAssertEqual(send.frame.width, send.frame.height, accuracy: 1, "Send is not round: \(send.frame)")
+        XCTAssertLessThanOrEqual(stop.frame.maxY, input.frame.minY, "Stop crowds the draft")
+        XCTAssertGreaterThan(input.frame.width, app.frame.width * 0.6, "controls crowd the draft: \(input.frame)")
+        for id in ["queueAfterTurn", "model", "thinking", "mode"] {
+            XCTAssertFalse(app.buttons[id].exists, "\(id) is still outside the menu")
+        }
+        XCTAssertTrue(app.navigationBars.buttons["review"].isHittable)
+        shot("26b-composer-busy")
+        _ = menuItem(NSPredicate(format: "label BEGINSWITH %@", "Queue after this turn"))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Model: ")).firstMatch.exists)
+        shot("26c-composer-menu")
+    }
+
+    func testIdleComposerHasNoRowBesideTheDraft() {
+        launch()
+        open("release-docs")
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.buttons["attach"].wait(for: \.isEnabled, toEqual: true, timeout: 10))
+        XCTAssertTrue(app.buttons["interrupt"].waitForNonExistence(timeout: 10))
+        let gap = input.frame.minY - app.tables["transcript"].frame.maxY
+        XCTAssertLessThan(gap, 24, "something still takes a row between the transcript and the draft")
+        shot("26d-composer-idle")
+        XCTAssertTrue(app.buttons["review"].isHittable)
     }
 
     func testAttachmentPreviewZoomsAndRemoves() {
@@ -148,12 +184,9 @@ final class ComposerDecisionsUITests: XCTestCase {
         input.tap()
         input.typeText("release questions")
         app.buttons["send"].tap()
-        // The composer still has the keyboard, which folds the question away until asked for.
-        let show = app.buttons["showPending"]
-        XCTAssertTrue(show.waitForExistence(timeout: 30), "the agent's questions never arrived")
-        show.tap()
         let expand = app.buttons["expandQuestion"]
-        XCTAssertTrue(expand.waitForExistence(timeout: 30), "three questions offer no room to answer them")
+        XCTAssertTrue(expand.waitForExistence(timeout: 30), "new questions stayed hidden behind the composer")
+        XCTAssertFalse(app.buttons["showPending"].exists)
         shot("29-inline-questions")
         expand.tap()
         let sheet = app.otherElements["questionSheet"]
@@ -208,6 +241,24 @@ final class ComposerDecisionsUITests: XCTestCase {
         app.buttons["allowDetail"].tap()
         let done = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Both tests pass"))
         XCTAssertTrue(done.firstMatch.waitForExistence(timeout: 30), "allowing from the sheet did not run the tests")
+    }
+
+    // An open menu is a snapshot, even if a model or mode change finishes while it's visible.
+    private func menuItem(_ predicate: NSPredicate) -> XCUIElement {
+        let item = app.buttons.matching(predicate).firstMatch
+        let attach = app.buttons["attach"]
+        XCTAssertTrue(attach.waitForExistence(timeout: 20))
+        for _ in 0..<10 {
+            attach.tap()
+            if item.waitForExistence(timeout: 3) { return item }
+            dismissMenu()
+        }
+        XCTFail("the attachment menu never offered \(predicate)")
+        return item
+    }
+
+    private func dismissMenu() {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.15)).tap()
     }
 
     private func launch(seedAttachment: Bool = false) {

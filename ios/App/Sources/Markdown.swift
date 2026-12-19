@@ -1,9 +1,26 @@
 import UIKit
 
-/// Assistant text as readable rich text: headings, lists, quotes, bold, links, inline code and fenced code blocks.
+/// Assistant text as readable rich text: headings, lists, quotes, tables, bold, links, inline code and fenced code blocks.
 enum Markdown {
-    static func render(_ text: String, color: UIColor = .label) -> NSAttributedString {
-        let out = NSMutableAttributedString()
+    enum Part {
+        case text(NSAttributedString)
+        /// Rows of equally many cells; the first is the header.
+        case table([[NSAttributedString]])
+    }
+
+    /// The displayed strings in order, one per text part and one per table cell, for Find.
+    static func segments(_ text: String) -> [String] {
+        parts(text).flatMap { part -> [String] in
+            switch part {
+            case .text(let value): return [value.string]
+            case .table(let rows): return rows.flatMap { row in row.map(\.string) }
+            }
+        }
+    }
+
+    static func parts(_ text: String, color: UIColor = .label) -> [Part] {
+        var parts: [Part] = []
+        var out = NSMutableAttributedString()
         var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         if lines.last == "" { lines.removeLast() }
         var paragraph = ""
@@ -15,6 +32,12 @@ enum Markdown {
             paragraph = ""
             hardBreak = false
             escapedBreak = false
+        }
+        func flushText() {
+            flushParagraph()
+            if out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
+            if out.length > 0 { parts.append(.text(out)) }
+            out = NSMutableAttributedString()
         }
         var i = 0
         while i < lines.count {
@@ -40,6 +63,11 @@ enum Markdown {
                 flushParagraph()
                 let nextBlank = i + 1 >= lines.count || lines[i + 1].trimmingCharacters(in: .whitespaces).isEmpty
                 out.append(block(raw, color: color, last: nextBlank))
+            } else if let found = table(lines, at: i, color: color) {
+                flushText()
+                parts.append(.table(found.rows))
+                i = found.end
+                continue
             } else {
                 if !paragraph.isEmpty {
                     if escapedBreak { paragraph.removeLast() }
@@ -51,9 +79,65 @@ enum Markdown {
             }
             i += 1
         }
-        flushParagraph()
-        if out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
-        return out
+        flushText()
+        return parts
+    }
+
+    private static func table(_ lines: [String], at start: Int, color: UIColor) -> (rows: [[NSAttributedString]], end: Int)? {
+        guard start + 1 < lines.count, let header = cells(lines[start]), let delimiter = cells(lines[start + 1]),
+              header.count == delimiter.count else { return nil }
+        var alignments: [NSTextAlignment] = []
+        for cell in delimiter {
+            let left = cell.hasPrefix(":")
+            let right = cell.hasSuffix(":")
+            let dashes = cell.dropFirst(left ? 1 : 0).dropLast(right ? 1 : 0)
+            guard !dashes.isEmpty, dashes.allSatisfy({ $0 == "-" }) else { return nil }
+            alignments.append(left && right ? .center : right ? .right : left ? .left : .natural)
+        }
+        let body = UIFont.preferredFont(forTextStyle: .body)
+        func row(_ values: [String], font: UIFont) -> [NSAttributedString] {
+            alignments.indices.map { column in
+                let style = NSMutableParagraphStyle()
+                style.alignment = alignments[column]
+                return inline(column < values.count ? values[column] : "", base: font, color: color, style: style)
+            }
+        }
+        var rows = [row(header, font: bold(body))]
+        var end = start + 2
+        while end < lines.count {
+            let trimmed = lines[end].trimmingCharacters(in: .whitespaces)
+            guard fence(trimmed) == nil, heading(trimmed) == nil, listItem(trimmed) == nil, !trimmed.hasPrefix(">"),
+                  let values = cells(trimmed) else { break }
+            rows.append(row(values, font: body))
+            end += 1
+        }
+        return (rows, end)
+    }
+
+    private static func cells(_ line: String) -> [String]? {
+        guard line.contains("|") else { return nil }
+        let line = line.trimmingCharacters(in: .whitespaces)
+        var cells = [""]
+        var escaped = false
+        for character in line {
+            if escaped {
+                if character != "|" { cells[cells.count - 1].append("\\") }
+                cells[cells.count - 1].append(character)
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else if character == "|" {
+                cells.append("")
+            } else {
+                cells[cells.count - 1].append(character)
+            }
+        }
+        if escaped { cells[cells.count - 1].append("\\") }
+        guard cells.count > 1 else { return nil }
+        cells = cells.map { $0.trimmingCharacters(in: .whitespaces) }
+        if line.hasPrefix("|") { cells.removeFirst() }
+        if line.hasSuffix("|"), cells.last == "" { cells.removeLast() }
+        return cells.isEmpty ? nil : cells
     }
 
     private static func fence(_ line: String) -> (marker: Character, count: Int, rest: String)? {
