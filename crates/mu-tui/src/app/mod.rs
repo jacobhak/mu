@@ -237,6 +237,9 @@ struct Flows {
     model_request_seq: u64,
     pick_deliver: bool,
     active: FlowSlot,
+    dependencies: Option<mu_front::flow::dependencies::Flow>,
+    dependency_seq: u64,
+    login_seq: u64,
     /// The `web_search` call that waits for a `/web` setup to end.
     web_waiter: Option<tokio::sync::oneshot::Sender<bool>>,
     /// Tells a late `/web` answer from another setup's.
@@ -388,6 +391,9 @@ pub async fn run(init: AppInit) -> RunOutcome {
             model_request_seq: 0,
             pick_deliver: false,
             active: FlowSlot::Idle,
+            dependencies: None,
+            dependency_seq: 0,
+            login_seq: 0,
             web_waiter: None,
             web_seq: 0,
             key_flow_seq: 0,

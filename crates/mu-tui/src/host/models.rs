@@ -215,12 +215,15 @@ fn plan_tiers(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     })
 }
 
-/// `()`: what a refresh asks, one `REFRESH_SOURCE` call each: the gateway, then every custom
-/// endpoint that discovers. A `providers.toml` that does not read is shown by the picker; there is
+/// `()`: what a refresh asks, one `REFRESH_SOURCE` call each: the gateway when one is chosen, then every
+/// custom endpoint that discovers. A `providers.toml` that does not read is shown by the picker; there is
 /// nothing to fetch from it.
 fn refresh_sources(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
-        let mut out = vec!["gateway".to_string()];
+        let mut out = Vec::new();
+        if l.plugins.gateway_available() {
+            out.push("gateway".to_string());
+        }
         if l.providers.cfg().mu.claude.enabled {
             out.push(mu_base::models::CLAUDE_CODE_PROVIDER.to_string());
         }
@@ -242,6 +245,7 @@ fn refresh_sources(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     pending(args, |source: String| {
         let providers = l.providers.clone();
+        let gateway_chosen = l.plugins.gateway_available();
         async move {
             if source == mu_base::models::CLAUDE_CODE_PROVIDER {
                 let cfg = &providers.cfg();
@@ -296,6 +300,9 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 return Ok(None);
             }
             let Some(id) = source.strip_prefix("custom:") else {
+                if !gateway_chosen {
+                    return Ok(None);
+                }
                 return Ok(providers
                     .gateway_models()
                     .await

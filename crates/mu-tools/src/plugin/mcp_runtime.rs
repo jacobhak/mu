@@ -450,7 +450,7 @@ impl PluginHost {
             .ok_or_else(|| format!("no MCP server {name}"))?;
         let m = slot.as_mcp().expect("an mcp slot");
         let cwd = self.shared.init.borrow().cwd.clone();
-        let (entries, _) = mcp::config::load_all(std::path::Path::new(&cwd), &mu_common::paths::omp_agent_dir());
+        let (entries, _) = mcp::config::load_all(std::path::Path::new(&cwd), &mu_common::paths::profile_home());
         let mut relist = !m.listed.get();
         match entries.into_iter().find(|e| e.server.name == name) {
             Some(e) if !e.trusted => {

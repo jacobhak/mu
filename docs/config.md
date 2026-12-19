@@ -96,7 +96,7 @@ attention = true      # a running turn asks you something or needs an approval o
 lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"
 
 # [gateway]
-# plugin = "gateway-pi"  # the installed plugin that serves as the gateway; unset, the first loaded plugin with `provider = "gateway"`. A name that is not loaded, or has no `provider = "gateway"`, is an error; MU_GATEWAY_URL and MU_GATEWAY_TOKEN still bypass it
+# plugin = "gateway-pi"  # the installed plugin that serves as the gateway; unset, the only plugin whose backend (omp or pi) is installed in `~/.mu/bin`; with several and none named, no gateway is used (`mu dependencies activate omp` writes the choice). A name that is not loaded, or has no `provider = "gateway"`, is an error; MU_GATEWAY_URL and MU_GATEWAY_TOKEN still bypass it
 
 # [claude]               # local Claude Code CLI runtime (`claude-code/<alias-or-id>` models, requires claude >= 2.1.332)
 # enabled = true         # false hides claude-code/* models and disables probing/spawning

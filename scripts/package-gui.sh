@@ -52,6 +52,7 @@ ${icon:+  <key>CFBundleIconFile</key><string>$icon</string>}
 </dict>
 </plist>
 PLIST
+    stage_gateways "$root" "$app/Contents/Resources/mu-gateways"
     codesign --force --deep -s - "$app"
     tar -C "$root/dist" -czf "$root/dist/mu-gui-darwin-arm64.tar.gz" mu.app
     echo "dist/mu.app"
@@ -61,6 +62,7 @@ PLIST
     trap 'rm -rf "$tmp"' EXIT
     d="$tmp/mu-gui"
     mkdir -p "$d"
+    stage_gateways "$root" "$d/mu-gateways"
     for b in "${bins[@]}"; do
       cp "$rel/$b" "$d/$b"
     done

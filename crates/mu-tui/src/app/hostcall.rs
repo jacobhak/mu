@@ -68,6 +68,12 @@ impl App {
                 self.on_mcp_login_pushed(p)
             }
             crate::host::gateway_login::GATEWAY_STEP => self.on_gateway_pushed(p),
+            mu_base::dependencies::DEPENDENCY_STEP => {
+                if let Ok(step) = decode::<mu_base::dependencies::Step>(Ok(p.data)) {
+                    let fx = self.flows.dependencies.as_mut().map_or_else(Vec::new, |f| f.step(step));
+                    self.run_dependency_wants(fx);
+                }
+            }
             _ => {}
         }
     }

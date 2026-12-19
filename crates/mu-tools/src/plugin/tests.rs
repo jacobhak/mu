@@ -721,12 +721,88 @@ fn gateway_host(configured: Option<&str>, plugins: &[(&str, Option<&str>)]) -> (
 }
 
 #[test]
-fn the_gateway_defaults_to_the_first_plugin_that_provides_it() {
+fn the_only_installed_gateway_plugin_is_used_without_config() {
     run(async {
-        let (h, dir) = gateway_host(None, &[("tools", None), ("gw-a", Some("gateway")), ("gw-b", Some("gateway"))]);
+        let (h, dir) = gateway_host(None, &[("tools", None), ("gw-a", Some("gateway"))]);
+        assert!(h.gateway_available());
         assert_eq!(h.provider_endpoint("gateway").await.unwrap().0, "http://gw-a");
         h.shutdown_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn several_gateway_plugins_without_a_choice_start_none_and_name_the_candidates() {
+    run(async {
+        let (h, dir) = gateway_host(None, &[("tools", None), ("gw-a", Some("gateway")), ("gw-b", Some("gateway"))]);
+        assert!(!h.gateway_available() && !h.has_gateway_plugin());
+        let e = h.provider_endpoint("gateway").await.unwrap_err();
+        assert!(e.contains("no gateway chosen") && e.contains("gw-a, gw-b") && e.contains("[gateway] plugin"), "{e}");
+        assert_eq!(h.gateway_logins().await.unwrap(), vec![]);
+        assert!(h.slot(1).proc.borrow().is_none() && h.slot(2).proc.borrow().is_none(), "no plugin was started");
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn no_gateway_plugin_says_how_to_get_one_or_use_a_key() {
+    run(async {
+        let (h, dir) = gateway_host(None, &[("tools", None)]);
+        assert!(!h.gateway_available());
+        let e = h.provider_endpoint("gateway").await.unwrap_err();
+        assert!(
+            e.contains("mu auth add") && e.contains("mu dependencies install omp") && e.contains("MU_GATEWAY_URL"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+/// Both shipped gateway manifests (`mu-gateway`, `mu-gateway --backend pi`), as the installer lays them down.
+fn shipped_gateways(configured: Option<&str>) -> Rc<PluginHost> {
+    let mk = |name: &str, command: &[&str]| Manifest {
+        name: name.into(),
+        command: command.iter().map(|s| s.to_string()).collect(),
+        lifetime: manifest::Lifetime::Session,
+        hooks: vec![],
+        required_hooks: vec![],
+        provider: Some("gateway".into()),
+        tools: vec![],
+        timeout: std::time::Duration::from_secs(300),
+        dir: std::env::temp_dir(),
+    };
+    let manifests = vec![
+        mk("gateway", &["mu-gateway", "mu-plugin"]),
+        mk("gateway-pi", &["mu-gateway", "--backend", "pi", "mu-plugin"]),
+    ];
+    let (ntx, _nrx) = mpsc::unbounded_channel();
+    let h = PluginHost::new(manifests, vec![], ntx, Default::default());
+    h.set_gateway_plugin(configured.map(Into::into));
+    h
+}
+
+/// One test, because it changes `$MU_HOME/bin` of the shared test home.
+#[test]
+fn with_both_manifests_shipped_the_installed_backend_decides_and_a_second_one_asks_for_a_choice() {
+    run(async {
+        let bin = mu_common::paths::mu_home().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (omp, pi) = (bin.join("omp"), bin.join("pi"));
+        let _ = (std::fs::remove_file(&omp), std::fs::remove_file(&pi));
+        let h = shipped_gateways(None);
+        assert!(!h.gateway_available(), "no backend under bin: an omp on PATH is not a choice");
+        let e = h.provider_endpoint("gateway").await.unwrap_err();
+        assert!(e.contains("no gateway backend is installed") && e.contains("mu dependencies install"), "{e}");
+        std::fs::write(&omp, "").unwrap();
+        assert!(h.gateway_available(), "installing the backend is live: the same host now resolves it");
+        assert_eq!(h.provider_slot("gateway").unwrap().name(), "gateway");
+        std::fs::write(&pi, "").unwrap();
+        assert!(!h.gateway_available(), "two backends and no choice: none is guessed");
+        let e = h.provider_endpoint("gateway").await.unwrap_err();
+        assert!(e.contains("no gateway chosen") && e.contains("gateway, gateway-pi"), "{e}");
+        let chosen = shipped_gateways(Some("gateway-pi"));
+        assert_eq!(chosen.provider_slot("gateway").unwrap().name(), "gateway-pi");
+        let _ = (std::fs::remove_file(&omp), std::fs::remove_file(&pi));
     });
 }
 

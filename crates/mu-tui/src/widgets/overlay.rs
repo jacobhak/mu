@@ -107,6 +107,11 @@ pub enum Overlay {
     Web {
         sel: Select,
     },
+    /// A `/dependencies` screen or plan confirmation.
+    Dependencies {
+        sel: Select,
+        confirming: bool,
+    },
     /// A screen of the custom-endpoint panel.
     Custom {
         sel: Select,
@@ -228,6 +233,7 @@ macro_rules! picker_select {
             Overlay::Mcp { sel, .. }
             | Overlay::Custom { sel }
             | Overlay::Web { sel }
+            | Overlay::Dependencies { sel, .. }
             | Overlay::ModelImport { sel, .. }
             | Overlay::McpTrust { sel, .. }
             | Overlay::ContextTrust { sel, .. }
@@ -280,6 +286,8 @@ pub enum OverlayEvent {
     Mcp(McpPick, Option<usize>),
     /// A `/web` wizard picker closed: the row chosen, or `None` when dismissed.
     Web(Option<usize>),
+    /// A `/dependencies` picker or confirmation closed.
+    Dependency(Option<usize>, bool),
     /// A step of the custom-endpoint panel: the row chosen, the text typed into a field, or
     /// `None` when it was dismissed.
     Custom(PanelPick),
@@ -472,6 +480,7 @@ impl Overlay {
             Overlay::Reply { st } => st.render(w, free_rows(rows, used), km),
             Overlay::Jobs { st } => st.render(w, free_rows(rows, used), std::time::SystemTime::now(), km),
             Overlay::Usage { st } => st.render(w, free_rows(rows, used), jiff::Timestamp::now().as_millisecond()),
+            Overlay::Dependencies { sel, confirming: true } => sel.render(w, free_rows(rows, used), km),
             Overlay::Ask(a) => {
                 let avail = free_rows(rows, used);
                 if w < 4 || avail < 6 || a.on_review() {
@@ -560,6 +569,11 @@ impl Overlay {
                 SelectResult::Pending => (Some(Overlay::Web { sel }), None),
                 SelectResult::Chosen(i) => (None, Some(OverlayEvent::Web(i.first().copied()))),
                 _ => (None, Some(OverlayEvent::Web(None))),
+            },
+            Overlay::Dependencies { mut sel, confirming } => match sel.on_term_key(k, km) {
+                SelectResult::Pending => (Some(Overlay::Dependencies { sel, confirming }), None),
+                SelectResult::Chosen(i) => (None, Some(OverlayEvent::Dependency(i.first().copied(), confirming))),
+                _ => (None, Some(OverlayEvent::Dependency(None, confirming))),
             },
             Overlay::Custom { mut sel } => match sel.on_term_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::Custom { sel }), None),
@@ -1362,5 +1376,56 @@ mod tests {
         let ov = press(ov, &[KeyCode::Enter, KeyCode::Enter]);
         assert!(ov.on_key(key(KeyCode::Enter), &km()).0.is_none());
         assert_eq!(answer(&mut rx), r#"[Options(["X", "Y"]), Options(["P"])]"#);
+    }
+
+    #[test]
+    fn dependency_plan_confirmation_defaults_to_cancel_and_scrolls_long_facts_at_narrow_width() {
+        let detail = [
+            "Host: worker.example · MU_HOME ~/.mu",
+            "Source: https://example.invalid/releases/tool.tar.gz",
+            "Pin: v1.2.3 · destination: ~/.mu/bin/tool",
+            "Verification: SHA-256 against the release sums; partial downloads are discarded.",
+            "Impacts: writes [gateway] plugin = omp; the gateway restarts; billing routes do not change.",
+        ]
+        .join("\n");
+        let ov = Overlay::Dependencies {
+            sel: Select::new(
+                "Install omp on worker.example?",
+                vec![
+                    Item { label: "Cancel".into(), detail: "nothing changes".into() },
+                    Item { label: "Install".into(), detail: "run this plan".into() },
+                ],
+            )
+            .preselect(0)
+            .context(&detail),
+            confirming: true,
+        };
+        let (rest, event) = ov.on_key(key(KeyCode::Enter), &km());
+        assert!(rest.is_none());
+        assert!(matches!(event, Some(OverlayEvent::Dependency(Some(0), true))));
+
+        let context = format!("Plan facts · PgUp up / PgDn down\n\n{detail}");
+        let mut ov = Overlay::Dependencies {
+            sel: Select::new(
+                "Install omp on worker.example?",
+                vec![Item { label: "Cancel".into(), detail: "nothing changes".into() }],
+            )
+            .context(&context),
+            confirming: true,
+        };
+        let first = ov.render(32, 10, 0, &km()).0;
+        let first_text: Vec<_> = first.iter().map(crate::text::line::line_text).collect();
+        assert!(first_text.iter().any(|line| line.contains("Plan facts")), "{first_text:?}");
+        assert!(first.iter().all(|line| crate::text::line::line_width(line) <= 32));
+        let mut seen = first_text.join(" ");
+        for _ in 0..30 {
+            ov = ov.on_key(key(KeyCode::PageDown), &km()).0.expect("picker stays open");
+            let lines = ov.render(32, 10, 0, &km()).0;
+            assert!(lines.iter().all(|line| crate::text::line::line_width(line) <= 32));
+            seen.push_str(&lines.iter().map(crate::text::line::line_text).collect::<Vec<_>>().join(" "));
+        }
+        assert!(seen.contains("Source:"), "{seen}");
+        assert!(seen.contains("Verification:"), "{seen}");
+        assert!(seen.contains("Impacts:"), "{seen}");
     }
 }

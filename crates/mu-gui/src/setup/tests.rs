@@ -89,9 +89,30 @@ fn open_login(s: &mut Setup) {
     let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
     let reply = serde_json::to_value(facts()).unwrap();
     let acts = answer(s, &acts, reply);
-    assert_eq!(only_call(&acts).1, GATEWAY_LOGINS, "the gateway's sign-ins are read before the picker shows");
+    assert_eq!(only_call(&acts).1, GATEWAY_LOGINS);
+    assert!(matches!(s.panel(), Some(Panel::List(_))), "native choices show while gateway sign-ins load");
     let acts = answer(s, &acts, json!([]));
     assert!(acts.is_empty());
+}
+
+#[test]
+fn a_delayed_gateway_login_reply_preserves_the_native_selection() {
+    let mut s = driver();
+    let acts = s.start(Start::Login, Some("laptop".into()), Path::new("/w"));
+    let gateway = answer(&mut s, &acts, serde_json::to_value(facts()).unwrap());
+    assert_eq!(only_call(&gateway).1, GATEWAY_LOGINS);
+    let before = match s.panel() {
+        Some(Panel::List(list)) => list.rows[list.selected].label.clone(),
+        other => panic!("native login picker should be visible: {other:?}"),
+    };
+    s.step(1);
+    let selected = match s.panel() {
+        Some(Panel::List(list)) => list.rows[list.selected].label.clone(),
+        other => panic!("native login picker should stay visible: {other:?}"),
+    };
+    assert_ne!(before, selected);
+    answer(&mut s, &gateway, json!([]));
+    assert!(matches!(s.panel(), Some(Panel::List(list)) if list.rows[list.selected].label == selected));
 }
 
 fn open_login_with_gateway(s: &mut Setup) {
@@ -127,7 +148,7 @@ fn the_gateways_sign_ins_are_rows_after_chatgpt() {
 }
 
 #[test]
-fn the_local_runtimes_are_listed_and_their_row_says_how_ready_they_are() {
+fn runtime_login_rows_enter_the_optional_dependency_flow() {
     let mut s = driver();
     open_login_with_gateway(&mut s);
     let rows = picker_rows(&s);
@@ -136,26 +157,8 @@ fn the_local_runtimes_are_listed_and_their_row_says_how_ready_they_are() {
     assert_eq!(rows.last().map(String::as_str), Some("+ Add a custom endpoint…"));
 
     let acts = s.choose(Some(at("Claude Code")));
-    assert!(acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains("Checking Claude Code"))), "{acts:?}");
-    assert_eq!(only_call(&acts).1, mu_front::host::models::CLAUDE_PROBE);
-    assert!(matches!(s.panel(), Some(Panel::Loading(_))), "the panel waits while the probe runs");
-    let missing = mu_claude::Readiness::NotInstalled { command: "claude".into() };
-    let acts = answer(&mut s, &acts, serde_json::to_value(missing).unwrap());
-    assert!(acts.iter().any(|a| matches!(a, Act::Fail(t) if t.contains("`claude` not found"))), "{acts:?}");
-    assert!(s.panel().is_none(), "then closes");
-
-    open_login_with_gateway(&mut s);
-    let acts = s.choose(Some(at("Antigravity")));
-    assert_eq!(only_call(&acts).1, mu_front::host::models::ANTIGRAVITY_PROBE);
-    let ready = mu_antigravity::Readiness::Ready {
-        path: "/opt/homebrew/bin/agy".into(),
-        version: "1.0.0".into(),
-        tier: None,
-        models: vec![],
-    };
-    let acts = answer(&mut s, &acts, serde_json::to_value(ready).unwrap());
-    assert!(acts.iter().any(|a| matches!(a, Act::Say(t) if t.contains("Antigravity ready"))), "{acts:?}");
-    assert!(acts.iter().any(|a| matches!(a, Act::RefreshCommands)), "refreshes model chip after probe: {acts:?}");
+    assert_eq!(only_call(&acts).1, mu_front::host::dependencies::DEPENDENCIES);
+    assert!(matches!(s.panel(), Some(Panel::Loading(_))), "the dependency state loads on the panel");
 }
 
 #[test]
@@ -588,4 +591,28 @@ fn esc_while_a_key_is_checked_ends_the_flow_and_the_late_verdict_is_dropped() {
         let late = s.reply(tag, Ok(json!({"Valid": null})));
         assert!(calls(&late).is_empty() && !s.open(), "{late:?}");
     }
+}
+
+#[test]
+fn dependencies_run_on_the_setup_host_and_use_the_dependency_picker() {
+    use mu_front::host::dependencies::DEPENDENCIES;
+
+    let mut s = driver();
+    let acts = s.start(Start::Dependencies, Some("devbox".into()), Path::new("/w"));
+    let (tag, name, _) = only_call(&acts);
+    assert_eq!(name, DEPENDENCIES);
+    assert_eq!(tag.note, "dependency:1:1");
+    let acts = s.reply(
+        tag,
+        Ok(json!([{
+            "id": "omp", "label": "omp", "purpose": "gateway", "source": "pinned", "state": "missing",
+            "enabled": false, "actions": ["install"], "guidance": []
+        }])),
+    );
+    assert!(acts.is_empty());
+    assert!(
+        matches!(s.panel(), Some(Panel::List(ref l)) if l.common.title == "Dependencies" && l.common.host.as_deref() == Some("devbox"))
+    );
+    s.choose(Some(0));
+    assert!(matches!(s.panel(), Some(Panel::List(ref l)) if l.common.title == "omp"));
 }

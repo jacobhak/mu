@@ -4,7 +4,9 @@ pub mod agents;
 pub mod attach;
 pub mod auth;
 mod chatgpt_login;
+pub mod dependencies;
 pub mod docs;
+pub mod doctor;
 pub mod models;
 pub mod predict;
 pub mod providers;
@@ -53,7 +55,7 @@ pub struct Cli {
     /// Run as a subagent: read one JSON task on stdin, write NDJSON results.
     #[arg(long, hide = true)]
     pub headless: bool,
-    /// Run `-p` as a custom agent from `.omp/agents` or `<agent dir>/agents`.
+    /// Run `-p` as a custom agent from `.mu/agents` or the profile's `agents` directory.
     #[arg(long, requires = "print")]
     pub agent: Option<String>,
     /// Abort `-p` once the session has cost more than this many USD.
@@ -101,6 +103,19 @@ pub enum Sub {
     Auth {
         #[command(subcommand)]
         cmd: auth::Cmd,
+    },
+    /// Optional programs and data (omp, pi, Claude Code, Codex, Antigravity, prediction weights): `mu dependencies
+    /// list|check|install|update|remove|activate`. Nothing is downloaded until you approve the facts it shows.
+    Dependencies {
+        #[command(subcommand)]
+        cmd: Option<dependencies::Cmd>,
+    },
+    /// Where mu runs from, which gateway it uses, and what in the config does not work, with the fixes. Exit
+    /// codes: 0 no errors, 1 something the config asks for does not work.
+    Doctor {
+        /// Print one JSON object: version, mu_home, profile, config, gateway, findings.
+        #[arg(long)]
+        json: bool,
     },
     /// Custom OpenAI-compatible endpoints (vLLM, Modal, ...): `mu providers list|add|models|rm`. Their models
     /// are selected as `<id>/<model id>`, without omp.

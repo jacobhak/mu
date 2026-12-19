@@ -25,6 +25,8 @@ fn mu(home: &Path, cwd: &Path) -> Command {
         .env("PATH", home.join("empty-bin"))
         .env_remove("MU_PROFILE")
         .env_remove("OMP_PROFILE")
+        .env_remove("PI_PROFILE")
+        .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("MU_GATEWAY_URL")
         .env_remove("MU_THEME")
         .env_remove("ANTHROPIC_API_KEY");
@@ -116,6 +118,66 @@ impl Drop for HostProc {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn host_mcp_writes_survive_restart_without_an_omp_home() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let mut host = HostProc::start(&home, &cwd);
+    host.hello(true);
+    for (id, level, path) in [(1, "User", home.join("mcp.json")), (2, "Project", cwd.join(".mu/mcp.json"))] {
+        let entry = json!({"Typed": {"command":format!("missing-{id}")}});
+        let result = host.call(id, "mcp_add", json!([level, format!("server{id}"), entry]));
+        assert_eq!(result["Ok"], json!(path), "{result}");
+        assert!(path.exists());
+    }
+    drop(host);
+    let mut host = HostProc::start(&home, &cwd);
+    host.hello(true);
+    let rows = host.call(3, "mcp_servers", json!(false));
+    assert_eq!(rows["Ok"]["servers"].as_array().unwrap().len(), 2, "{rows}");
+    let deps = host.call(4, "dependencies", Value::Null);
+    let entries = deps["Ok"].as_array().unwrap();
+    assert!(entries.iter().any(|d| d["id"] == "mcp:server1"));
+    assert!(!entries.iter().any(|d| d["id"] == "mcp:server2"), "untrusted project server");
+    assert!(!cwd.join(".omp").exists() && !home.join(".omp").exists());
+}
+
+#[test]
+fn remote_activation_is_confirmed_once_and_visible_on_the_same_connection() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    std::fs::create_dir(home.join("bin")).unwrap();
+    for id in ["omp", "pi"] {
+        mu_testutil::write_executable(home.join("bin").join(id), "#!/bin/sh\necho 1.0.0\n");
+    }
+    let mut host = HostProc::start(&home, &cwd);
+    host.hello(true);
+    let plan = host.call(1, "dependency_plan", json!({"id":"pi", "action":"activate"}));
+    assert!(plan["Ok"]["facts"]["host"].as_str().is_some_and(|s| s.contains(&*home.display().to_string())), "{plan}");
+    assert!(!home.join("config.toml").exists());
+    let args = json!({"plan":plan["Ok"]["plan"]});
+    host.send(json!({"host":{"id":2,"call":"dependency_run","args":args}}));
+    let (mut done, mut accepted) = (false, false);
+    for _ in 0..12 {
+        let line = host.next().unwrap();
+        if line["hostReply"]["id"] == 2 {
+            assert!(line["hostReply"]["result"].get("Ok").is_some(), "{line}");
+            accepted = true;
+        } else if let Some(result) = line["pushed"]["data"].get("Done") {
+            assert_eq!(line["pushed"]["name"], "dependency_step");
+            assert!(result.get("Ok").is_some(), "{line}");
+            done = true;
+        }
+        if done && accepted {
+            break;
+        }
+    }
+    assert!(done && accepted);
+    assert!(host.call(3, "dependency_run", args).get("Err").is_some());
+    let deps = host.call(4, "dependencies", Value::Null);
+    let active: Vec<_> =
+        deps["Ok"].as_array().unwrap().iter().filter(|d| d["enabled"] == true).map(|d| &d["id"]).collect();
+    assert_eq!(active, ["pi"], "{deps}");
 }
 
 #[test]

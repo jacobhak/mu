@@ -129,6 +129,7 @@ pub enum LoginTarget {
     CustomProvider(Option<String>),
     /// A sign-in through the gateway plugin, for this provider id (`None`: the plugin's own picker).
     Gateway(Option<String>),
+    Setup,
     /// Local Claude Code CLI runtime readiness check.
     ClaudeCode,
     /// Local Antigravity CLI ACP runtime readiness check.
@@ -207,6 +208,7 @@ pub fn login_items(facts: &KeyFacts, gateway: Vec<crate::host::gateway_login::Lo
     rows.push(item("Claude Code", "local Claude Code CLI runtime", LoginTarget::ClaudeCode));
     rows.push(item("Antigravity", "local Antigravity ACP runtime", LoginTarget::Antigravity));
     rows.push(item("Codex", "local Codex app-server runtime", LoginTarget::Codex));
+    rows.push(item("Set up an app or gateway…", "installation and sign-in options", LoginTarget::Setup));
     rows.push(item("+ Add a custom endpoint…", "guided: address, key, models", LoginTarget::CustomProvider(None)));
     rows
 }
@@ -322,6 +324,7 @@ mod tests {
                 row("Claude Code", "local Claude Code CLI runtime", LoginTarget::ClaudeCode),
                 row("Antigravity", "local Antigravity ACP runtime", LoginTarget::Antigravity),
                 row("Codex", "local Codex app-server runtime", LoginTarget::Codex),
+                row("Set up an app or gateway…", "installation and sign-in options", LoginTarget::Setup),
                 row("+ Add a custom endpoint…", "guided: address, key, models", LoginTarget::CustomProvider(None)),
             ]
         );

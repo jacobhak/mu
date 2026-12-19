@@ -32,6 +32,7 @@ pub struct Local {
     pub(super) mcp_login: super::mcp_login::Held,
     pub(super) gateway: super::gateway_login::Held,
     pub(super) mcp: super::mcp::Held,
+    pub(super) dependencies: super::dependencies::Held,
 }
 
 impl Local {
@@ -114,6 +115,7 @@ impl LocalHost {
         super::cwd::register(&mut registry);
         super::context::register(&mut registry);
         super::review::register(&mut registry);
+        super::dependencies::register(&mut registry);
         Self {
             local: Rc::new(Local {
                 providers,
@@ -129,6 +131,7 @@ impl LocalHost {
                 mcp_login: Default::default(),
                 gateway: Default::default(),
                 mcp: Default::default(),
+                dependencies: Default::default(),
             }),
             info,
             handlers: registry.0,
@@ -140,6 +143,21 @@ impl LocalHost {
     pub fn with_session_sources(mut self, sources: Vec<Vec<String>>) -> Self {
         Rc::get_mut(&mut self.local).expect("the host is not shared yet").sessions =
             super::sessions::Held::new(sources);
+        self
+    }
+
+    /// Answers the dependency calls from `engine` instead of this machine's; set before the first call.
+    pub fn with_dependency_engine(mut self, engine: mu_deps::Engine) -> Self {
+        Rc::get_mut(&mut self.local).expect("the host is not shared yet").dependencies.engine =
+            std::sync::Arc::new(engine);
+        self
+    }
+
+    /// Reads what the config says about the dependencies with `inputs` instead of the profile's config; set
+    /// before the first call.
+    pub fn with_dependency_inputs(mut self, inputs: impl Fn(&Path) -> mu_deps::Inputs + Send + Sync + 'static) -> Self {
+        Rc::get_mut(&mut self.local).expect("the host is not shared yet").dependencies.inputs =
+            std::sync::Arc::new(inputs);
         self
     }
 
@@ -202,9 +220,12 @@ mod tests {
     }
 
     fn host() -> TestHost {
-        use mu_base::config::Configs;
         let (ntx, _nrx) = unbounded_channel();
-        let plugins = PluginHost::new(vec![], vec![], ntx, Default::default());
+        host_with(PluginHost::new(vec![], vec![], ntx, Default::default()), |h| h)
+    }
+
+    fn host_with(plugins: Rc<PluginHost>, configure: impl FnOnce(LocalHost) -> LocalHost) -> TestHost {
+        use mu_base::config::Configs;
         let gateway = mu_provider::provider::endpoint::GatewaySource::new(plugins.gateway_start())
             .with_plugin(plugins.gateway_peek(), plugins.gateway_prices());
         let auth_dir = mu_testutil::tmp();
@@ -228,8 +249,9 @@ mod tests {
             mcp_login: Default::default(),
             gateway: Default::default(),
             mcp: Default::default(),
+            dependencies: Default::default(),
         });
-        TestHost { host: h, _dirs: [auth_dir, profile_dir] }
+        TestHost { host: configure(h), _dirs: [auth_dir, profile_dir] }
     }
 
     /// An SSH ed25519 identity from a seed: its private key text and its public key line.
@@ -564,6 +586,18 @@ mod tests {
     }
 
     #[test]
+    fn without_a_chosen_gateway_models_and_logins_never_ask_one() {
+        use crate::host::gateway_login::GATEWAY_LOGINS;
+        use crate::host::models::{REFRESH_SOURCE, REFRESH_SOURCES};
+        let h = host();
+        let sources: Vec<String> = serde_json::from_value(ready(&h, REFRESH_SOURCES, Value::Null).unwrap()).unwrap();
+        assert!(!sources.iter().any(|s| s == "gateway"), "{sources:?}");
+        assert_eq!(ready(&h, GATEWAY_LOGINS, Value::Null).unwrap(), json!([]));
+        let Answer::Pending(f) = h.call(REFRESH_SOURCE, json!("gateway")) else { panic!("a refresh is asynchronous") };
+        assert_eq!(mu_testutil::block_on(f).unwrap(), Value::Null, "no gateway error for a gateway nobody chose");
+    }
+
+    #[test]
     fn a_provider_key_is_checked_against_the_stored_url_and_the_client_names_none() {
         use crate::host::keys::{entry_of, pinned_base_url};
         let h = host();
@@ -576,5 +610,246 @@ mod tests {
         assert_eq!(pinned_base_url(store, "anthropic", typed()).base_url.as_deref(), Some("https://proxy.example/v1"));
         store.set("openai", Entry::literal("k")).unwrap();
         assert_eq!(pinned_base_url(store, "openai", typed()).base_url, None);
+    }
+
+    mod dependencies {
+        use super::*;
+        use mu_base::dependencies::{
+            Action, DEPENDENCIES, DEPENDENCY_CANCEL, DEPENDENCY_PLAN, DEPENDENCY_RUN, DEPENDENCY_STEP, Dependency,
+            Plan, PlanRequest, RunRequest, State, Step,
+        };
+        use mu_deps::{Engine, Inputs, Runtime, Scripts};
+        use mu_testutil::{block_on_local, write_executable};
+        use mu_tools::plugin::manifest::{Lifetime, Manifest};
+
+        const PINS: &str = "omp = \"2.0.0\"\npi = \"3.0.0\"\n";
+
+        /// A host over a temp `MU_HOME` with fake fetch scripts: they write a program that reports the version.
+        struct Deps {
+            h: TestHost,
+            home: PathBuf,
+            rx: UnboundedReceiver<Pushed>,
+            _dir: mu_testutil::TempDir,
+        }
+
+        fn deps_with(plugins: Rc<PluginHost>, omp_script: Option<&str>) -> Deps {
+            let dir = mu_testutil::tmp();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            let config = home.join("config.toml");
+            let engine = Engine {
+                config_path: config.clone(),
+                mu_home: home.clone(),
+                host: "testhost".into(),
+                predict_bin: home.join("bin/mu-predict"),
+                scripts: Scripts {
+                    omp: omp_script.map_or_else(
+                        || {
+                            "printf '#!/bin/sh\\necho omp/%s\\n' \"$1\" > \"$2\"; chmod +x \"$2\"; echo fetched-omp"
+                                .to_string()
+                        },
+                        str::to_string,
+                    ),
+                    pi: "printf '#!/bin/sh\\necho %s\\n' \"$1\" > \"$2\"; chmod +x \"$2\"; echo fetched-pi".into(),
+                },
+                pins: PINS.into(),
+                platform: Some("linux-x64"),
+                gateway_url: false,
+                path: vec![home.join("path")],
+            };
+            let root = dir.path().to_path_buf();
+            let inputs = move |_: &Path| {
+                // Commands that exist nowhere, so this machine's own claude/codex never leaks in.
+                let gone =
+                    |n: &str| Runtime { enabled: true, used: true, command: Some(root.join(n).display().to_string()) };
+                let gateway_plugin = std::fs::read_to_string(&config)
+                    .ok()
+                    .and_then(|t| t.parse::<toml::Table>().ok())
+                    .and_then(|t| t.get("gateway")?.get("plugin")?.as_str().map(str::to_string));
+                Inputs {
+                    gateway_plugin,
+                    claude: gone("no-claude"),
+                    codex: gone("no-codex"),
+                    antigravity: gone("no-agy"),
+                    config_dir: root.clone(),
+                    ..Inputs::default()
+                }
+            };
+            let h = host_with(plugins, |h| h.with_dependency_engine(engine).with_dependency_inputs(inputs));
+            let rx = h.host.pushed().unwrap();
+            Deps { h, home, rx, _dir: dir }
+        }
+
+        fn deps() -> Deps {
+            let (ntx, _nrx) = unbounded_channel();
+            deps_with(PluginHost::new(vec![], vec![], ntx, Default::default()), None)
+        }
+
+        async fn call(h: &LocalHost, name: &str, args: Value) -> Result<Value, String> {
+            match h.call(name, args) {
+                Answer::Ready(r) => r,
+                Answer::Pending(f) => f.await,
+            }
+        }
+
+        async fn plan(d: &Deps, id: &str, action: Action) -> Result<Plan, String> {
+            let r = call(&d.h, DEPENDENCY_PLAN, json!(PlanRequest { id: id.into(), action })).await?;
+            Ok(serde_json::from_value(r).unwrap())
+        }
+
+        async fn run(d: &Deps, plan: &str) -> Result<Value, String> {
+            call(&d.h, DEPENDENCY_RUN, json!(RunRequest { plan: plan.into() })).await
+        }
+
+        async fn next(d: &mut Deps) -> Step {
+            let p = d.rx.recv().await.expect("the host pushes until the run is done");
+            assert_eq!(p.name, DEPENDENCY_STEP);
+            serde_json::from_value(p.data).unwrap()
+        }
+
+        /// The lines of a run and how it ended.
+        async fn finished(d: &mut Deps) -> (Vec<String>, Result<String, String>) {
+            let mut lines = Vec::new();
+            loop {
+                match next(d).await {
+                    Step::Output(l) => lines.push(l),
+                    Step::Done(r) => return (lines, r),
+                }
+            }
+        }
+
+        fn bin(d: &Deps, name: &str, body: &str) {
+            write_executable(d.home.join("bin").join(name), format!("#!/bin/sh\n{body}\n"));
+        }
+
+        fn state(list: &[Dependency], id: &str) -> State {
+            list.iter().find(|d| d.id == id).unwrap().state
+        }
+
+        async fn list(d: &Deps) -> Vec<Dependency> {
+            serde_json::from_value(call(&d.h, DEPENDENCIES, Value::Null).await.unwrap()).unwrap()
+        }
+
+        #[test]
+        fn the_list_follows_what_is_installed() {
+            block_on_local(async {
+                let d = deps();
+                assert_eq!(state(&list(&d).await, "omp"), State::Missing);
+                bin(&d, "omp", "echo omp/2.0.0");
+                assert_eq!(state(&list(&d).await, "omp"), State::Ok);
+            });
+        }
+
+        #[test]
+        fn a_run_needs_the_plan_the_host_stored_and_the_same_facts() {
+            block_on_local(async {
+                let d = deps();
+                let e = run(&d, "omp-install-0").await.unwrap_err();
+                assert!(e.contains("unknown plan"), "{e}");
+                let p = plan(&d, "omp", Action::Install).await.unwrap();
+                let e = run(&d, "omp-install-stale").await.unwrap_err();
+                assert!(e.contains("unknown plan"), "{e}");
+
+                // Another backend appears between the plan and the run: what the plan said no longer holds.
+                bin(&d, "pi", "echo 3.0.0");
+                let e = run(&d, &p.plan).await.unwrap_err();
+                assert!(e.contains("changed since it was shown"), "{e}");
+                assert!(!d.home.join("bin/omp").exists());
+                assert!(run(&d, &p.plan).await.unwrap_err().contains("unknown plan"), "a refused plan is dropped");
+            });
+        }
+
+        #[test]
+        fn an_external_tool_has_a_plan_to_read_and_nothing_to_run() {
+            block_on_local(async {
+                let d = deps();
+                let p = plan(&d, "claude", Action::Install).await.unwrap();
+                assert!(!p.runnable && !p.guidance.is_empty());
+                let e = run(&d, &p.plan).await.unwrap_err();
+                assert!(e.contains("not installed by mu"), "{e}");
+            });
+        }
+
+        #[test]
+        fn a_plan_runs_once_and_its_steps_are_pushed() {
+            block_on_local(async {
+                let mut d = deps();
+                let p = plan(&d, "omp", Action::Install).await.unwrap();
+                assert!(p.runnable);
+                assert_eq!(run(&d, &p.plan).await.unwrap(), Value::Null);
+                let (lines, result) = finished(&mut d).await;
+                assert!(lines.contains(&"fetched-omp".to_string()), "{lines:?}");
+                assert!(result.is_ok(), "{result:?}");
+                assert!(d.home.join("bin/omp").is_file());
+                assert_eq!(state(&list(&d).await, "omp"), State::Ok);
+                assert!(run(&d, &p.plan).await.unwrap_err().contains("unknown plan"));
+            });
+        }
+
+        #[test]
+        fn a_second_backend_keeps_the_first_as_the_gateway_live() {
+            let dir = mu_testutil::tmp();
+            let manifest = |name: &str| Manifest {
+                name: name.into(),
+                command: vec!["true".into()],
+                lifetime: Lifetime::Session,
+                hooks: vec![],
+                required_hooks: vec![],
+                provider: Some("gateway".into()),
+                tools: vec![],
+                timeout: std::time::Duration::from_secs(1),
+                dir: dir.path().to_path_buf(),
+            };
+            let (ntx, _nrx) = unbounded_channel();
+            let plugins =
+                PluginHost::new(vec![manifest("gateway"), manifest("gateway-pi")], vec![], ntx, Default::default());
+            block_on_local(async {
+                let mut d = deps_with(plugins.clone(), None);
+                assert!(!plugins.gateway_available(), "two gateway plugins and no choice");
+                bin(&d, "pi", "echo 3.0.0");
+                let p = plan(&d, "omp", Action::Install).await.unwrap();
+                run(&d, &p.plan).await.unwrap();
+                let (_, result) = finished(&mut d).await;
+                assert!(result.is_ok(), "{result:?}");
+                let config = std::fs::read_to_string(d.home.join("config.toml")).unwrap();
+                assert!(config.contains("[gateway]") && config.contains("plugin = \"gateway-pi\""), "{config}");
+                assert!(plugins.gateway_available(), "the choice is live without a restart");
+            });
+        }
+
+        #[test]
+        fn cancelling_a_run_ends_it_with_cancelled() {
+            let (ntx, _nrx) = unbounded_channel();
+            block_on_local(async {
+                let plugins = PluginHost::new(vec![], vec![], ntx, Default::default());
+                let mut d = deps_with(plugins, Some("echo started; exec tail -f /dev/null"));
+                let p = plan(&d, "omp", Action::Install).await.unwrap();
+                run(&d, &p.plan).await.unwrap();
+                assert_eq!(next(&mut d).await, Step::Output("started".into()));
+                let e = run(&d, &p.plan).await.unwrap_err();
+                assert!(e.contains("unknown plan"), "{e}");
+                call(&d.h, DEPENDENCY_CANCEL, Value::Null).await.unwrap();
+                assert_eq!(finished(&mut d).await, (vec![], Err("cancelled".to_string())));
+                assert!(!d.home.join("bin/omp").exists());
+                call(&d.h, DEPENDENCY_CANCEL, Value::Null).await.unwrap();
+            });
+        }
+
+        #[test]
+        fn only_one_run_goes_at_a_time() {
+            block_on_local(async {
+                let (ntx, _nrx) = unbounded_channel();
+                let plugins = PluginHost::new(vec![], vec![], ntx, Default::default());
+                let mut d = deps_with(plugins, Some("echo started; exec tail -f /dev/null"));
+                let first = plan(&d, "omp", Action::Install).await.unwrap();
+                run(&d, &first.plan).await.unwrap();
+                assert_eq!(next(&mut d).await, Step::Output("started".into()));
+                let second = plan(&d, "omp", Action::Install).await.unwrap();
+                let e = run(&d, &second.plan).await.unwrap_err();
+                assert!(e.contains("already running"), "{e}");
+                call(&d.h, DEPENDENCY_CANCEL, Value::Null).await.unwrap();
+                assert_eq!(finished(&mut d).await.1, Err("cancelled".to_string()));
+            });
+        }
     }
 }

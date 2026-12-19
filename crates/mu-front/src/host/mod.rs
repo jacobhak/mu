@@ -18,6 +18,7 @@ pub mod context;
 pub mod credential;
 pub mod custom;
 pub mod cwd;
+pub mod dependencies;
 pub mod endpoint;
 pub mod files;
 pub mod gateway_login;

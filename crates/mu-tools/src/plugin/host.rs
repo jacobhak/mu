@@ -35,6 +35,21 @@ pub(super) struct Shared {
     pub(super) interactive: Cell<bool>,
 }
 
+/// Whether the backend a gateway plugin runs is installed: `mu-gateway` runs omp, or the program `--backend` names,
+/// from `$MU_HOME/bin`. Any other plugin has no backend of mu's to check.
+fn backend_installed(m: &Manifest, home: &std::path::Path) -> bool {
+    let runs_gateway =
+        m.command.first().and_then(|c| std::path::Path::new(c).file_name()).is_some_and(|n| n == "mu-gateway");
+    if !runs_gateway {
+        return true;
+    }
+    let backend = m.command.iter().position(|a| a == "--backend").and_then(|i| m.command.get(i + 1));
+    match backend.map_or("omp", String::as_str) {
+        b @ ("omp" | "pi") => std::fs::symlink_metadata(home.join("bin").join(b)).is_ok(),
+        _ => true,
+    }
+}
+
 /// What a slot runs: a native plugin from its manifest, or an MCP server with its own state.
 pub(super) enum Kind {
     Native { manifest: Manifest },
@@ -605,9 +620,13 @@ impl PluginHost {
         Ok(args)
     }
 
-    /// The one gateway plugin: the configured name, else the first with `provider = "gateway"`. Every
-    /// gateway call resolves through here so they cannot disagree.
-    fn provider_slot(&self, kind: &str) -> Result<Rc<Slot>, String> {
+    /// The one gateway plugin: the configured name, else the only loaded plugin with `provider = "gateway"` (so a
+    /// single installed gateway keeps working without config). Both gateway plugins ship with mu whether or not their
+    /// backend does, so among several candidates only those whose backend is installed under `$MU_HOME/bin` count (a
+    /// copy on `PATH` is not a choice). Several of those and no name is an error, never the first one: that would
+    /// pick whose credentials and billing a request uses. Every gateway call resolves through here so they cannot
+    /// disagree.
+    pub(super) fn provider_slot(&self, kind: &str) -> Result<Rc<Slot>, String> {
         let dir = mu_common::paths::mu_home().join("plugins");
         let slots = self.slots.borrow();
         let found = || {
@@ -616,17 +635,36 @@ impl PluginHost {
         };
         let configured = self.shared.gateway_plugin.borrow().clone();
         let Some(name) = configured else {
-            return slots
+            let candidates: Vec<&Rc<Slot>> =
+                slots.iter().filter(|s| s.native().and_then(|m| m.provider.as_deref()) == Some(kind)).collect();
+            let ready: Vec<&Rc<Slot>> = candidates
                 .iter()
-                .find(|s| s.native().and_then(|m| m.provider.as_deref()) == Some(kind))
-                .cloned()
-                .ok_or_else(|| {
-                    format!(
-                        "no gateway: no plugin in {} provides `{kind}` (loaded: {}); install a gateway plugin there or set MU_GATEWAY_URL and MU_GATEWAY_TOKEN",
-                        dir.display(),
-                        found()
-                    )
-                });
+                .copied()
+                .filter(|s| s.native().is_none_or(|m| backend_installed(m, &mu_common::paths::mu_home())))
+                .collect();
+            if !candidates.is_empty() && ready.is_empty() {
+                let names: Vec<String> = candidates.iter().map(|s| s.name()).collect();
+                return Err(format!(
+                    "no gateway backend is installed: {} are present but omp or pi is not under {}; install one with `mu dependencies install omp` or `mu dependencies install pi`, or add a key with `mu auth add <provider>`, or set MU_GATEWAY_URL and MU_GATEWAY_TOKEN",
+                    names.join(", "),
+                    mu_common::paths::mu_home().join("bin").display()
+                ));
+            }
+            return match ready.as_slice() {
+                [only] => Ok((*only).clone()),
+                [] => Err(format!(
+                    "no gateway is set up: a model that no API key or sign-in in mu serves needs one. Add a key with `mu auth add <provider>` or /login, or install a gateway backend (`mu dependencies install omp` or `mu dependencies install pi`), or set MU_GATEWAY_URL and MU_GATEWAY_TOKEN (no plugin in {} provides `{kind}`; loaded: {})",
+                    dir.display(),
+                    found()
+                )),
+                many => {
+                    let names: Vec<String> = many.iter().map(|s| s.name()).collect();
+                    Err(format!(
+                        "no gateway chosen: {} each provide `{kind}`; set `[gateway] plugin = \"<name>\"` in config.toml to pick one, or set MU_GATEWAY_URL and MU_GATEWAY_TOKEN",
+                        names.join(", ")
+                    ))
+                }
+            };
         };
         let slot = slots.iter().find(|s| s.native().is_some() && s.name() == name).ok_or_else(|| {
             format!(
@@ -700,6 +738,11 @@ impl PluginHost {
                 Ok(v.to_string())
             })
         })
+    }
+
+    /// Some gateway is chosen: `MU_GATEWAY_URL`, or a plugin by `[gateway] plugin` or as the only one installed.
+    pub fn gateway_available(&self) -> bool {
+        mu_provider::gateway::env_endpoint().is_some() || self.provider_slot("gateway").is_ok()
     }
 
     /// A gateway plugin is installed and `MU_GATEWAY_URL` does not bypass it: asking it to sign in can work.

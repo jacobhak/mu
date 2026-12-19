@@ -13,7 +13,14 @@ case "$(uname -s)/$(uname -m)" in
   *) echo "install.test: unsupported platform, skipped"; exit 0 ;;
 esac
 
-mkdir -p "$tmp/bin" "$tmp/rel/mu/bin"
+mkdir -p "$tmp/bin" "$tmp/rel/mu/bin" "$tmp/rel/mu/plugins/gateway" "$tmp/rel/mu/plugins/gateway-pi" "$tmp/rel/mu/scripts"
+printf 'name = "gateway"\n' > "$tmp/rel/mu/plugins/gateway/plugin.toml"
+printf 'name = "gateway-pi"\n' > "$tmp/rel/mu/plugins/gateway-pi/plugin.toml"
+printf 'omp = "1"\npi = "1"\n' > "$tmp/rel/mu/upstream.toml"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nprintf x > "$2"\n' > "$tmp/rel/mu/scripts/fetch-omp.sh"
+cp "$tmp/rel/mu/scripts/fetch-omp.sh" "$tmp/rel/mu/scripts/fetch-pi.sh"
+chmod +x "$tmp/rel/mu/scripts/fetch-omp.sh" "$tmp/rel/mu/scripts/fetch-pi.sh"
 printf '#!/bin/sh\necho "mu 0 (test)"\n' > "$tmp/rel/mu/bin/mu"
 chmod +x "$tmp/rel/mu/bin/mu"
 tar -C "$tmp/rel" -czf "$tmp/rel/mu-$plat.tar.gz" mu
@@ -70,4 +77,37 @@ echo keep > "$gui"
 out=$(run) || fail "installed app, no gui asset: install failed: $out"
 case "$out" in *"keeping the installed one"*) ;; *) fail "installed app, no gui asset: no notice: $out" ;; esac
 [ "$(cat "$gui")" = keep ] || fail "installed app, no gui asset: the app was changed"
+# Both gateway manifests ship, and no backend is downloaded or mentioned, unless asked for or already installed.
+rm -rf "${tmp:?}/home"
+out=$(run) || fail "no backend: install failed: $out"
+case "$out" in *omp* | *optional*) fail "no backend: said something about omp: $out" ;; esac
+[ -f "$tmp/home/plugins/gateway/plugin.toml" ] && [ -f "$tmp/home/plugins/gateway-pi/plugin.toml" ] || fail "no backend: a gateway manifest is missing"
+{ [ -e "$tmp/home/bin/omp" ] || [ -e "$tmp/home/bin/pi" ]; } && fail "no backend: a backend was downloaded"
+# An installed backend is kept current; the other manifest stays, and an unrequested plugin directory is never removed.
+: > "$tmp/home/bin/omp"
+out=$(run) || fail "omp present: install failed: $out"
+[ "$(cat "$tmp/home/bin/omp")" = x ] || fail "omp present: not refreshed"
+[ ! -e "$tmp/home/bin/pi" ] || fail "omp present: pi was downloaded"
+[ -d "$tmp/home/plugins/gateway-pi" ] || fail "omp present: the pi manifest was removed"
+# A link is somebody else's program: never replaced.
+rm -f "$tmp/home/bin/omp"
+echo theirs > "$tmp/theirs"
+ln -s "$tmp/theirs" "$tmp/home/bin/omp"
+out=$(run) || fail "linked omp: install failed: $out"
+case "$out" in *"is a link; leaving omp alone"*) ;; *) fail "linked omp: no notice: $out" ;; esac
+[ "$(cat "$tmp/theirs")" = theirs ] || fail "linked omp: the target was overwritten"
+# An optional fetch that fails does not undo the core install: a refresh only warns; a request exits 1 after installing mu.
+rm -f "$tmp/home/bin/omp"
+: > "$tmp/home/bin/omp"
+printf '#!/bin/sh\nexit 1\n' > "$tmp/rel/mu/scripts/fetch-omp.sh"
+tar -C "$tmp/rel" -czf "$tmp/rel/mu-$plat.tar.gz" mu
+if command -v sha256sum > /dev/null; then sum=$(sha256sum "$tmp/rel/mu-$plat.tar.gz" | awk '{print $1}')
+else sum=$(shasum -a 256 "$tmp/rel/mu-$plat.tar.gz" | awk '{print $1}'); fi
+printf '%s  mu-%s.tar.gz\n' "$sum" "$plat" > "$tmp/rel/SHA256SUMS"
+out=$(run) || fail "failed refresh: install failed: $out"
+case "$out" in *"could not be updated"*) ;; *) fail "failed refresh: no warning: $out" ;; esac
+rm -f "$tmp/home/bin/omp"
+if out=$(MU_HOME="$tmp/home" "$here/install.sh" --with-omp 2>&1); then fail "failed request: exited 0: $out"; fi
+case "$out" in *"installed mu"*) ;; *) fail "failed request: mu was not reported installed: $out" ;; esac
+case "$out" in *"mu dependencies install omp"*) ;; *) fail "failed request: no retry hint: $out" ;; esac
 echo "install.test: ok"

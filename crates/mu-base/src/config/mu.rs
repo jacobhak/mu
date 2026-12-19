@@ -694,8 +694,8 @@ pub struct MuMcp {
     pub lifetime: String,
 }
 
-/// `[gateway]`: `plugin` names the installed plugin that serves as the gateway; unset, the first
-/// loaded plugin with `provider = "gateway"`.
+/// `[gateway]`: `plugin` names the installed plugin that serves as the gateway; unset, the only
+/// loaded plugin with `provider = "gateway"` (several and none named: no gateway).
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuGateway {
