@@ -19,11 +19,14 @@ const ANSWER: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"
 /// Serves `replies` in order from a background thread (the fake's task needs a live runtime).
 /// Returns its base URL.
 fn serve(replies: Vec<Reply>) -> String {
+    serve_recording(replies).0
+}
+
+fn serve_recording(replies: Vec<Reply>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         block_on(async move {
-            let (base, _) = fake_server(replies).await;
-            tx.send(base).unwrap();
+            tx.send(fake_server(replies).await).unwrap();
             std::future::pending::<()>().await;
         })
     });
@@ -108,18 +111,55 @@ fn headless_runs_the_task_payload_and_reports_its_result() {
     assert_eq!(result["isError"], false);
 }
 
+#[test]
+fn task_continues_on_its_fallback_after_claude_code_hits_the_session_limit() {
+    let (base, seen) = serve_recording(vec![sse(ANSWER)]);
+    let home = home_with_key(&base);
+    let cwd = mu_testutil::tmp();
+    let cli = home.join("claude");
+    mu_testutil::write_executable(
+        &cli,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      id=${line#*'"request_id":"'}
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "${id%%\"*}" ;;
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"system","subtype":"init","session_id":"cli","mcp_servers":[{"name":"mu","status":"connected"}]}'
+      printf '%s\n' '{"type":"control_request","request_id":"read1","request":{"subtype":"mcp_message","server_name":"mu","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.txt"},"_meta":{"claudecode/toolUseId":"tu1"}}}}}' ;;
+    *'"request_id":"read1"'*)
+      printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"You've hit your 5-hour limit · resets 9pm (UTC)\"}" ;;
+  esac
+done
+"#,
+    );
+    std::fs::write(cwd.join("sample.txt"), "already read by Claude").unwrap();
+    std::fs::write(home.join("config.toml"), format!("[claude]\nenabled=true\ncommand='{}'\n", cli.display())).unwrap();
+    std::fs::write(
+        home.join("models.toml"),
+        format!("[sets.main]\ntask='claude-code/sonnet'\n[failover.sets.main]\ntask=['{MODEL}']\n"),
+    )
+    .unwrap();
+    let payload = json!({"agent": "task", "task": "read the sample"}).to_string();
+    let o = run_with_stdin(mu(&home, &cwd).args(["--headless", "--model", "@task"]), &payload);
+    assert!(o.status.success(), "{} {}", stdout(&o), stderr(&o));
+    let output = stdout(&o);
+    let events: Vec<serde_json::Value> = output.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events.last().unwrap()["text"], "hello from the fake");
+    assert_eq!(events.iter().filter(|e| e["type"] == "tool" && e["name"] == "read").count(), 1);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("read the sample"));
+    assert!(requests[0].contains("already read by Claude"));
+    assert!(!requests[0].contains("5-hour limit"));
+}
+
 /// A scout payload carries no agent file. Without a built-in one it ran the main agent's prompt and
 /// was told to use a shell it does not have.
 #[test]
 fn a_scout_gets_its_own_prompt_and_no_shell() {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        block_on(async move {
-            tx.send(fake_server(vec![sse(ANSWER)]).await).unwrap();
-            std::future::pending::<()>().await;
-        })
-    });
-    let (base, seen) = rx.recv().unwrap();
+    let (base, seen) = serve_recording(vec![sse(ANSWER)]);
     let home = home_with_key(&base);
     let cwd = mu_testutil::tmp();
     let payload = json!({"agent": "scout", "task": "say hello"}).to_string();
