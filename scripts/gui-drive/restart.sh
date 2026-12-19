@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # restart.sh: stops the driven app and its agents, sets up a fresh private home and launches the app in front.
 set -u
+[ -n "${GUI_DRIVE_AWAKE:-}" ] || GUI_DRIVE_AWAKE=1 exec caffeinate -d -i -u bash "$0" "$@"
 D=$HOME/gui-drive
 MUB=$D/mu.app/Contents/MacOS
 here="$(cd "$(dirname "$0")" && pwd)"

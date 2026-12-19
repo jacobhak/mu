@@ -69,6 +69,7 @@ impl Prefs {
             Switch::StatusWrap => self.status.wrap,
             Switch::NumberHints => self.gui.number_hints,
             Switch::ShortcutHints => self.gui.shortcut_hints,
+            Switch::CloseTileOnStop => self.gui.close_tile_on_stop,
         }
     }
 }
@@ -175,6 +176,7 @@ pub enum Switch {
     StatusWrap,
     NumberHints,
     ShortcutHints,
+    CloseTileOnStop,
 }
 
 /// A number edited in place.

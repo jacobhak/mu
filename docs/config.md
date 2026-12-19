@@ -87,6 +87,7 @@ attention = true      # a running turn asks you something or needs an approval o
 # shortcut_hints = true       # show the primary keyboard shortcut beside buttons, tabs, menu rows and in the status bar
 # open_session = "fit"        # where a session opened from the list, the palette or the number keys goes: "fit" (a new column beside the others while each stays min_tile_width wide, else a new tab), "replace" (the focused tile), "split" (a split of the focused tile) or "tab" (a new tab); a session a tile already shows is focused instead
 # close_agent = "ask"         # closing the last tile of a listed idle agent: "ask" (default), "keep" it running, or "stop" it; busy agents keep running
+# close_tile_on_stop = true   # Stop Agent also closes the agent's tile; false keeps the tile
 # ask_layout = "tile"         # where an ask option's artifact (an image, a document or a page) is shown: "tile" (it fills the session's tile, with the question under it) or "beside" (a pane beside the session's tile that follows the highlighted option)
 # min_tile_width = 500        # with open_session = "fit": the narrowest a tile may get, in points (at least 200 in Settings)
 # keyboard = "mac"            # Linux desktop shortcuts: "mac" (Super is Command) or "native" (Linux); restart to change

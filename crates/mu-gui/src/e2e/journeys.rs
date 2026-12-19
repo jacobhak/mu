@@ -245,6 +245,24 @@ fn the_agent_list_filters_and_terminates(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn stop_agent_closes_only_its_split_without_an_idle_prompt(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let first = app.session();
+    app.press("ctrl-x 3");
+    let second = app.newest_session();
+    send(&mut app, "hello");
+    app.wait_for("the agent to reply", |app| {
+        app.vcx.read_entity(&second, |v, _| v.transcript_text().contains("hello from the fake"))
+    });
+    second.update_in(&mut app.vcx, |_, _, cx| cx.emit(crate::session::SessionEvent::StopAgent));
+    app.wait_for("the split to close", |app| app.shell.read_with(&app.vcx, |s, _| s.session_views().len() == 1));
+    assert_eq!(app.session(), first);
+    assert!(!app.vcx.has_pending_prompt());
+    assert!(env.agents().is_empty());
+}
+
+#[gpui::test]
 fn new_tabs_splits_and_closed_tiles_start_no_agent(cx: &mut TestAppContext) {
     let env = env();
     let mut app = App::launch(cx);
@@ -1423,8 +1441,11 @@ fn the_sidebar_keeps_remote_agents_when_the_host_disconnects(cx: &mut TestAppCon
     let rows = shown(&app);
     assert!(rows.contains(&key), "a failed remote listing hid {key} from the sidebar: {rows:?}");
 
-    crate::guard::background(|| launch::stop_agent(&env.mu(), &id)).unwrap();
+    view.update_in(&mut app.vcx, |_, _, cx| cx.emit(crate::session::SessionEvent::StopAgent));
+    app.wait_for("the offline tile to close", |app| app.session().read_with(&app.vcx, |v, _| v.is_draft()));
+    assert_eq!(env.agents().len(), 1, "the remote is still unreachable");
     std::fs::remove_file(offline).unwrap();
+    app.wait_for("the queued stop to reach the remote", |_| env.agents().is_empty());
     app.wait_for("a successful empty listing to clear the row", |app| reachable(app) && !shown(app).contains(&key));
 }
 
@@ -1520,6 +1541,7 @@ fn the_remote_command_starts_notifies_and_stops_an_agent_on_a_remote(cx: &mut Te
     send(&mut app, &format!("/remote stop {id}"));
     assert!(!app.vcx.has_pending_prompt(), "stopping a remote agent asks no confirmation");
     app.wait_for("the agent to stop", |_| env.agents().is_empty());
+    assert_eq!(app.shell.read_with(&app.vcx, |s, _| s.tab_count()), 1);
 }
 
 /// `/remote new` and switching a draft's host refresh the model picker from that host's `mu host --stdio`.
@@ -2022,8 +2044,8 @@ fn a_detached_tile_whose_agent_is_gone_says_it_exited(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn stop_agent_in_a_tile_stops_its_remote_agent(cx: &mut TestAppContext) {
-    let env = remote_env();
+fn stop_agent_can_keep_the_remote_tile_open(cx: &mut TestAppContext) {
+    let env = Env::with_remote("[gui]\nclose_tile_on_stop = false\n", model());
     let mut app = App::launch(cx);
     draft_on(&mut app, "here", env.work.path());
     let view = app.session();
@@ -2035,6 +2057,7 @@ fn stop_agent_in_a_tile_stops_its_remote_agent(cx: &mut TestAppContext) {
     view.update_in(&mut app.vcx, |_, _, cx| cx.emit(crate::session::SessionEvent::StopAgent));
     app.wait_for("the remote agent to stop", |_| env.agents().is_empty());
     app.wait_for("the exited dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited")));
+    assert_eq!(app.session(), view);
 }
 
 /// Stopping a remote agent leaves the tile in `Exited` with `Restart`; pressing Return runs `new --resume <id>` on
