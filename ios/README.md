@@ -18,9 +18,22 @@ The sample uses the normal screens and protocol with a scripted host in memory. 
 
 ## Run on a device
 
-Use `ios/scripts/build.sh iphoneos` to prepare the device library and Swift bindings. The script checks linking without signing. For a Mac without Rust, copy `ios/App`, `ios/MuSpike.xcodeproj`, `ios/build/generated` and `ios/build/lib` together, preserving their relative paths. The library is specific to the device SDK, not interchangeable with the simulator build.
+Use `ios/scripts/build.sh iphoneos` to prepare the device library and Swift bindings. The script checks linking without signing. For a Mac without Rust, copy `ios/App`, `ios/MuSpike.xcodeproj`, `ios/Debug.xcconfig`, `ios/build/generated` and `ios/build/lib` together, preserving their relative paths. The library is specific to the device SDK, not interchangeable with the simulator build.
 
-Open `MuSpike.xcodeproj` in Xcode. Select the **MuSpike** target, **Signing & Capabilities → Debug**, and your development team. Use a unique bundle identifier if prompted. Select the paired iPhone or iPad as the run destination and press **⌘R**. Xcode may require Developer Mode on the device. Keep account and signing settings local.
+Create `ios/build/Signing.xcconfig` with your Apple development team ID instead of selecting a team in the project editor:
+
+```xcconfig
+DEVELOPMENT_TEAM[sdk=iphoneos*] = YOUR_TEAM_ID
+```
+
+Xcode and `xcodebuild` read this git-ignored file for Debug builds. If you need a unique bundle ID, add `PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*] = your.bundle.id` there too. Keep the same ID when updating an existing install.
+
+Open `MuSpike.xcodeproj`, select the paired iPhone or iPad and press **⌘R**. Xcode may require Developer Mode on the device. To build a signed app from the repository root instead:
+
+```sh
+xcodebuild -project ios/MuSpike.xcodeproj -target MuSpike -configuration Debug \
+    -sdk iphoneos -arch arm64 SYMROOT="$PWD/ios/build/xcode" build
+```
 
 ## Connect
 
