@@ -23,8 +23,8 @@ pub struct Local {
     /// Counts working-directory switches, so a slow context load that lost the race is dropped.
     cwd_seq: Cell<u64>,
     pub profile_home: PathBuf,
-    /// Where a handler's background task sends values the UI did not ask for.
-    pub push: UnboundedSender<Pushed>,
+    /// The default for `Local::push`, which handlers use instead.
+    push: UnboundedSender<Pushed>,
     /// The files this connection offered the UI for editing.
     pub handed_out: HandedOut,
     pub(super) sessions: super::sessions::Held,
@@ -44,6 +44,12 @@ impl Local {
         self.ctx.borrow().clone()
     }
 
+    /// Where the running call's pushed values go. A handler takes it while the call or its pending future
+    /// runs, before spawning: a spawned task does not see a `call_with_push` sender.
+    pub fn push(&self) -> UnboundedSender<Pushed> {
+        CALL_PUSH.try_with(Clone::clone).unwrap_or_else(|_| self.push.clone())
+    }
+
     /// Moves to `cwd`; returns the switch number to pass to `set_ctx`.
     pub fn set_cwd(&self, cwd: PathBuf) -> u64 {
         *self.cwd.borrow_mut() = cwd;
@@ -59,6 +65,19 @@ impl Local {
             *self.ctx.borrow_mut() = Rc::new(ctx);
         }
         current
+    }
+}
+
+tokio::task_local! {
+    static CALL_PUSH: UnboundedSender<Pushed>;
+}
+
+/// Calls a host in this process, sending what this call pushes, also from the tasks it starts, to `push`
+/// instead of the host's `pushed` stream. A remote host's pushes are not redirected.
+pub fn call_with_push(host: &dyn Host, name: &str, args: Value, push: UnboundedSender<Pushed>) -> Answer {
+    match CALL_PUSH.sync_scope(push.clone(), || host.call(name, args)) {
+        Answer::Pending(f) => Answer::Pending(Box::pin(CALL_PUSH.scope(push, f))),
+        ready => ready,
     }
 }
 
@@ -783,6 +802,29 @@ mod tests {
                 assert!(d.home.join("bin/omp").is_file());
                 assert_eq!(state(&list(&d).await, "omp"), State::Ok);
                 assert!(run(&d, &p.plan).await.unwrap_err().contains("unknown plan"));
+            });
+        }
+
+        #[test]
+        fn a_run_called_with_its_own_sender_pushes_only_there() {
+            block_on_local(async {
+                let mut d = deps();
+                let p = plan(&d, "omp", Action::Install).await.unwrap();
+                let (tx, mut rx) = unbounded_channel();
+                let args = json!(RunRequest { plan: p.plan });
+                let Answer::Pending(f) = call_with_push(&d.h.host, DEPENDENCY_RUN, args, tx) else {
+                    panic!("a run is asynchronous")
+                };
+                f.await.unwrap();
+                let mut steps = Vec::new();
+                // Ends when the run's task drops the last sender.
+                while let Some(pushed) = rx.recv().await {
+                    assert_eq!(pushed.name, DEPENDENCY_STEP);
+                    steps.push(serde_json::from_value::<Step>(pushed.data).unwrap());
+                }
+                assert!(steps.contains(&Step::Output("fetched-omp".into())), "{steps:?}");
+                assert!(matches!(steps.last(), Some(Step::Done(Ok(_)))), "{steps:?}");
+                assert!(d.rx.try_recv().is_err(), "nothing reached the host's own stream");
             });
         }
 

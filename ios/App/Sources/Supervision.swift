@@ -14,16 +14,16 @@ extension Snapshot {
     }
 
     var failedJobs: Int { jobDetails.filter { $0.state == "failed" }.count }
-    var runningJobs: Int { jobDetails.filter { $0.state == "running" || $0.state == "queued" }.count }
+    var runningJobs: Int { jobDetails.filter(\.isActive).count }
 }
 
 private func taskSymbol(_ status: String) -> (name: String, color: UIColor) {
     switch status {
     case "completed": return ("checkmark.circle.fill", .systemGreen)
     case "in_progress": return ("circle.dotted.circle", .tintColor)
-    case "blocked": return ("exclamationmark.octagon.fill", .systemOrange)
-    case "abandoned": return ("xmark.circle", .tertiaryLabel)
-    default: return ("circle", .secondaryLabel)
+    case "blocked": return ("exclamationmark.circle", .systemRed)
+    case "abandoned": return ("slash.circle", .tertiaryLabel)
+    default: return ("circle.dashed", .tertiaryLabel)
     }
 }
 
@@ -37,7 +37,7 @@ final class TodoViewController: UITableViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "Progress"
+        updateTitle()
         tableView.accessibilityIdentifier = "todoList"
         tableView.allowsSelection = false
         navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak self] _ in
@@ -47,33 +47,43 @@ final class TodoViewController: UITableViewController {
     }
 
     func update(_ s: Snapshot) {
+        guard phases != s.todo else { return }
         phases = s.todo
         counts = s.todoCounts
-        title = counts.total == 0 ? "Progress" : "Progress · \(counts.done) of \(counts.total)"
+        updateTitle()
         if isViewLoaded { tableView.reloadData() }
     }
 
+    private func updateTitle() {
+        title = counts.total == 0 ? "Progress" : "Progress · \(counts.done) of \(counts.total)"
+    }
+
     override func numberOfSections(in tableView: UITableView) -> Int { phases.count }
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? { phases[section].name }
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        phases.count > 1 ? phases[section].name : nil
+    }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { phases[section].tasks.count }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let task = phases[indexPath.section].tasks[indexPath.row]
-        let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+        let cell = tableView.dequeueReusableCell(withIdentifier: "todoTask")
+            ?? UITableViewCell(style: .subtitle, reuseIdentifier: "todoTask")
         var content = cell.defaultContentConfiguration()
         content.text = task.content
         content.textProperties.numberOfLines = 0
-        content.textProperties.color = task.status == "pending" || task.status == "in_progress" || task.status == "blocked"
-            ? .label : .secondaryLabel
-        if task.status == "in_progress" { content.textProperties.font = .preferredFont(forTextStyle: .headline) }
+        content.textProperties.color = task.status == "in_progress" ? .label : .secondaryLabel
+        content.textProperties.font = .preferredFont(forTextStyle: task.status == "in_progress" ? .headline : .subheadline)
         if !task.blocker.isEmpty { content.secondaryText = "Blocked: " + task.blocker }
         content.secondaryTextProperties.numberOfLines = 0
         let symbol = taskSymbol(task.status)
         content.image = UIImage(systemName: symbol.name)
         content.imageProperties.tintColor = symbol.color
+        content.imageProperties.reservedLayoutSize = CGSize(width: 20, height: 20)
         cell.contentConfiguration = content
         cell.accessibilityIdentifier = "task-\(task.status)"
-        cell.accessibilityLabel = "\(task.content), \(task.status.replacingOccurrences(of: "_", with: " "))"
+        var label = "\(task.content), \(task.status.replacingOccurrences(of: "_", with: " "))"
+        if !task.blocker.isEmpty { label += ": \(task.blocker)" }
+        cell.accessibilityLabel = label
         return cell
     }
 }
@@ -81,15 +91,20 @@ final class TodoViewController: UITableViewController {
 /// One job's recent output and facts, read-only. A running job can be stopped when this device controls the session.
 final class JobOutputViewController: UIViewController {
     private let model: SessionModel
+    private let stops: JobStops
     private let name: String
+    private var lastJob: JobDetail?
     private let header = UILabel()
+    private let stateIcon = UIImageView()
     private let output = UITextView()
-    private var stopItem: UIBarButtonItem?
-    private var canStop = false
+    private let stopSpinner = UIActivityIndicatorView(style: .medium)
+    private var stopItems: [UIBarButtonItem] = []
 
-    init(model: SessionModel, name: String) {
+    init(model: SessionModel, stops: JobStops, job: JobDetail) {
         self.model = model
-        self.name = name
+        self.stops = stops
+        name = job.name
+        lastJob = job
         super.init(nibName: nil, bundle: nil)
         title = name
     }
@@ -104,75 +119,192 @@ final class JobOutputViewController: UIViewController {
         header.adjustsFontForContentSizeCategory = true
         header.textColor = .secondaryLabel
         header.accessibilityIdentifier = "jobHeader"
+        stateIcon.contentMode = .center
+        stateIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .body)
+        stateIcon.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        let summary = UIStackView(arrangedSubviews: [stateIcon, header])
+        summary.alignment = .top
+        summary.spacing = 8
+        let outputLabel = UILabel()
+        outputLabel.text = "Output"
+        outputLabel.font = .preferredFont(forTextStyle: .headline)
+        outputLabel.adjustsFontForContentSizeCategory = true
+        outputLabel.accessibilityTraits.insert(.header)
         output.isEditable = false
-        output.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        output.font = inspectionCodeFont()
         output.adjustsFontForContentSizeCategory = true
         output.alwaysBounceVertical = true
-        output.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        output.backgroundColor = .secondarySystemBackground
+        output.layer.cornerRadius = 10
+        output.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         output.accessibilityIdentifier = "jobOutput"
-        let stack = UIStackView(arrangedSubviews: [header, output])
+        let stack = UIStackView(arrangedSubviews: [summary, outputLabel, output])
         stack.axis = .vertical
         stack.spacing = 8
+        stack.setCustomSpacing(16, after: summary)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
+            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12),
             stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -16),
         ])
-        let stop = UIBarButtonItem(title: "Stop", primaryAction: UIAction { [weak self] _ in self?.confirmStop() })
+        let stop = UIBarButtonItem(title: "Stop", primaryAction: UIAction { [weak self] _ in
+            guard let self else { return }
+            confirmStopJob(name, model: model, stops: stops, from: self)
+        })
         stop.tintColor = .systemRed
         stop.accessibilityIdentifier = "stopJob"
-        stopItem = stop
-        if let s = model.latest { update(s) }
+        stopSpinner.hidesWhenStopped = true
+        stopSpinner.isAccessibilityElement = true
+        stopSpinner.accessibilityLabel = "Stopping job"
+        stopSpinner.accessibilityIdentifier = "stoppingJob"
+        let spinnerSize = stopSpinner.intrinsicContentSize
+        let spinnerSlot = UIView(frame: CGRect(origin: .zero, size: spinnerSize))
+        spinnerSlot.widthAnchor.constraint(equalToConstant: spinnerSize.width).isActive = true
+        spinnerSlot.heightAnchor.constraint(equalToConstant: spinnerSize.height).isActive = true
+        stopSpinner.frame = spinnerSlot.bounds
+        spinnerSlot.addSubview(stopSpinner)
+        stopItems = [stop, UIBarButtonItem(customView: spinnerSlot)]
+        update(model.latest)
     }
 
-    func update(_ s: Snapshot) {
-        guard let job = s.jobDetails.first(where: { $0.name == name }) else {
+    func update(_ s: Snapshot?) {
+        guard isViewLoaded else { return }
+        if let s, s.ready { lastJob = s.jobDetails.first { $0.name == name } }
+        guard let job = lastJob else {
+            stateIcon.image = nil
             header.text = "This job is no longer listed."
-            navigationItem.rightBarButtonItem = nil
+            stopSpinner.stopAnimating()
+            navigationItem.rightBarButtonItems = nil
             return
         }
-        header.text = jobFacts(job)
+        let symbol = jobStatusSymbol(job)
+        stateIcon.image = UIImage(systemName: symbol.name)
+        stateIcon.tintColor = symbol.color
+        let stopping = stops.isStopping(name)
+        header.text = [jobFacts(job), stops.failure(name)].compactMap { $0 }.joined(separator: "\n")
         let atEnd = output.contentOffset.y + output.bounds.height >= output.contentSize.height - 24
         var text = job.tail.joined(separator: "\n")
         if text.isEmpty {
-            text = job.state == "running" ? "No output yet." : (job.result.isEmpty ? "No output was kept." : job.result)
+            text = [job.result, job.output, job.progress].first { !$0.isEmpty }
+                ?? (job.isActive ? "No output yet." : "No output was kept.")
         }
         if output.text != text {
+            let offset = output.contentOffset
             output.text = text
-            if atEnd { output.scrollRangeToVisible(NSRange(location: max(0, output.textStorage.length - 1), length: 1)) }
+            if atEnd {
+                output.scrollRangeToVisible(NSRange(location: max(0, output.textStorage.length - 1), length: 1))
+            } else {
+                output.setContentOffset(offset, animated: false)
+            }
         }
-        canStop = s.control && s.ready && (job.state == "running" || job.state == "queued")
-        navigationItem.rightBarButtonItem = canStop ? stopItem : nil
+        stopItems.first?.isEnabled = !stopping
+        if stopping { stopSpinner.startAnimating() } else { stopSpinner.stopAnimating() }
+        navigationItem.rightBarButtonItems = stopping || stops.canStop(name, in: s) ? stopItems : nil
+    }
+}
+
+extension JobDetail {
+    var isActive: Bool { state == "running" || state == "queued" }
+}
+
+func jobStatusSymbol(_ job: JobDetail) -> (name: String, color: UIColor) {
+    switch job.state {
+    case "queued": return ("clock", .tertiaryLabel)
+    case "running": return ("circle.dotted.circle", .tintColor)
+    case "done": return ("checkmark.circle", .systemGreen)
+    case "failed": return ("xmark.circle", .systemRed)
+    default: return ("circle", .secondaryLabel)
+    }
+}
+
+final class JobStops {
+    private enum State: Equatable {
+        case pending(UUID)
+        case failed(String)
     }
 
-    private func confirmStop() {
-        let sheet = UIAlertController(title: "Stop \(name)?", message: "The agent is told it was killed.", preferredStyle: .alert)
-        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        sheet.addAction(UIAlertAction(title: "Stop job", style: .destructive) { [name, weak self] _ in
-            guard let self else { return }
-            self.model.run({ try $0.stopJob(name: name) }) { error in
-                if let error { presentError(error, from: self, title: "Could not stop the job") }
-            }
-        })
-        present(sheet, animated: true)
+    private var states: [String: State] = [:]
+    var onChange: (() -> Void)?
+
+    func isStopping(_ name: String) -> Bool {
+        if case .pending = states[name] { return true }
+        return false
     }
+
+    func failure(_ name: String) -> String? {
+        if case .failed(let message) = states[name] { return message }
+        return nil
+    }
+
+    func canStop(_ name: String, in snapshot: Snapshot?) -> Bool {
+        guard let snapshot, snapshot.control, snapshot.ready, !isStopping(name) else { return false }
+        return snapshot.jobDetails.contains { $0.name == name && $0.isActive }
+    }
+
+    /// Empty job lists during reconnect do not confirm a stop.
+    func reconcile(_ snapshot: Snapshot) {
+        guard snapshot.ready, !states.isEmpty else { return }
+        let active = Set(snapshot.jobDetails.filter(\.isActive).map(\.name))
+        states = states.filter { active.contains($0.key) }
+    }
+
+    func request(_ name: String, model: SessionModel) {
+        guard canStop(name, in: model.latest) else { return }
+        let attempt = State.pending(UUID())
+        states[name] = attempt
+        onChange?()
+        #if DEBUG
+        if AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuHoldJobStop") { return }
+        #endif
+        model.run({ try $0.stopJob(name: name) }) { [weak self] error in
+            if let error {
+                self?.fail(name, attempt: attempt, message: "Could not stop the job: \(inspectionMessage(error))")
+                return
+            }
+            // Enqueuing the command is not confirmation from the agent.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                self?.fail(name, attempt: attempt, message: "Stop not confirmed. Check this job before trying again.")
+            }
+        }
+    }
+
+    private func fail(_ name: String, attempt: State, message: String) {
+        guard states[name] == attempt else { return }
+        states[name] = .failed(message)
+        onChange?()
+    }
+}
+
+func confirmStopJob(_ name: String, model: SessionModel, stops: JobStops, from host: UIViewController) {
+    guard stops.canStop(name, in: model.latest) else { return }
+    let sheet = UIAlertController(title: "Stop \(name)?", message: "Request that the agent stop this job.", preferredStyle: .alert)
+    sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+    sheet.addAction(UIAlertAction(title: "Stop job", style: .destructive) { _ in
+        stops.request(name, model: model)
+    })
+    host.present(sheet, animated: true)
 }
 
 private let startedFormatter = RelativeDateTimeFormatter()
 
-func jobFacts(_ job: JobDetail) -> String {
-    var parts = ["\(job.kind) · \(job.state)"]
-    if !job.note.isEmpty { parts.append(job.note) }
+func jobSummary(_ job: JobDetail) -> String {
+    var parts = [job.kind, job.state]
     if !job.model.isEmpty { parts.append(job.model) }
-    if job.tools > 0 { parts.append("\(job.tools) tool call\(job.tools == 1 ? "" : "s")") }
-    if !job.ports.isEmpty { parts.append("port " + job.ports.map(String.init).joined(separator: ", ")) }
     if job.started > 0 {
         parts.append("started " + startedFormatter.localizedString(for: Date(timeIntervalSince1970: TimeInterval(job.started)), relativeTo: Date()))
     }
+    return parts.joined(separator: " · ")
+}
+
+private func jobFacts(_ job: JobDetail) -> String {
+    var parts = [jobSummary(job)]
+    if !job.note.isEmpty { parts.append(job.note) }
+    if job.tools > 0 { parts.append("\(job.tools) tool call\(job.tools == 1 ? "" : "s")") }
+    if !job.ports.isEmpty { parts.append("port " + job.ports.map(String.init).joined(separator: ", ")) }
     var text = parts.joined(separator: " · ")
     if !job.task.isEmpty { text += "\n" + job.task }
     if !job.progress.isEmpty { text += "\n" + job.progress }

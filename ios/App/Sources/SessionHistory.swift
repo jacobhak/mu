@@ -13,10 +13,6 @@ enum Lifecycle {
         inspectionLoad({ try $0.agentOverview(dirs: dirs) }, done: done)
     }
 
-    static func complete(_ partial: String, _ done: @escaping (Result<[String], Error>) -> Void) {
-        call({ try $0.completeDirectories(partial: partial) }, done)
-    }
-
     static func destinations(_ done: @escaping (Result<[Destination], Error>) -> Void) {
         inspectionLoad({ try $0.destinations() }, done: done)
     }
@@ -46,6 +42,14 @@ enum Lifecycle {
             }
         }
 
+        var accessibilityProgress: String {
+            switch self {
+            case .cancel: return "Canceling turn"
+            case .restart: return "Restarting agent"
+            case .stop: return "Stopping agent"
+            }
+        }
+
         var message: String {
             switch self {
             case .cancel: return "Interrupts the running turn. The agent keeps running."
@@ -56,6 +60,9 @@ enum Lifecycle {
     }
 
     static func perform(_ action: Action, id: String, _ done: @escaping (Error?) -> Void) {
+        #if DEBUG
+        if action == .stop, AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuHoldAgentStop") { return }
+        #endif
         AppModel.shared.run({
             switch action {
             case .cancel: try $0.cancelAgent(id: id)
@@ -66,16 +73,37 @@ enum Lifecycle {
     }
 }
 
+private func sessionTitle(_ title: String, id: String) -> String? {
+    let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty || name == id || UUID(uuidString: name) != nil ? nil : name
+}
+
+extension Agent {
+    static let firstMessageTitle = "Waiting for the first message"
+
+    var displayTitle: String { sessionTitle(title, id: id) ?? Self.firstMessageTitle }
+    var listRowID: String { "agent-\(id)" }
+
+    var projectName: String {
+        cwd.split(separator: "/").last.map(String.init) ?? cwd
+    }
+}
+
 extension AgentStatus {
+    var listRowID: String { agent.listRowID }
     var agent: Agent { Agent(id: id, title: title, cwd: cwd) }
 
-    /// Badge text and color for the row; waiting outranks running.
-    var badge: (text: String, color: UIColor) {
+    var listTitle: String {
+        sessionTitle(title, id: id) ?? (state == "idle" ? Agent.firstMessageTitle : "Untitled session")
+    }
+
+    var badge: (text: String, color: UIColor, symbol: String) {
+        if !note.isEmpty { return ("Unavailable", .secondaryLabel, "exclamationmark.circle") }
         switch state {
-        case "waiting": return ("Waiting", .systemOrange)
-        case "running": return ("Running", .systemBlue)
-        case "locked": return ("Locked", .systemRed)
-        default: return ("Idle", .secondaryLabel)
+        case "waiting": return ("Needs you", .systemOrange, "flag.fill")
+        case "running": return ("Working", .tintColor, "circle.dotted")
+        case "locked": return ("Locked", .systemRed, "lock.fill")
+        default: return ("Idle", .secondaryLabel, "circle")
         }
     }
 
@@ -87,7 +115,8 @@ extension AgentStatus {
 }
 
 extension EndedSession {
-    var agent: Agent { Agent(id: id, title: title, cwd: cwd) }
+    var listRowID: String { "ended-\(id)" }
+    var listTitle: String { sessionTitle(title, id: id) ?? "Untitled session" }
 }
 
 /// Directories used for new agents and read for ended sessions, scoped so two hosts or profiles never share them.

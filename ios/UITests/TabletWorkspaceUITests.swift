@@ -39,6 +39,38 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertEqual(right.value as? String, "unrelated draft")
     }
 
+    func testTitleMenuSwitchesThePaneItBelongsTo() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires two visible panes")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let docs = app.cells["agent-release-docs"]
+        XCTAssertTrue(docs.waitForExistence(timeout: 10))
+        docs.tap()
+        let waiting = app.buttons["waitingBanner"]
+        XCTAssertTrue(waiting.waitForExistence(timeout: 10))
+        waiting.tap()
+        let right = app.textViews.matching(identifier: "input").element(boundBy: 1)
+        XCTAssertTrue(right.waitForExistence(timeout: 10))
+        right.tap()
+        right.typeText("keep in the right pane")
+
+        let docsMenu = app.navigationBars.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH 'Document the release process' AND label ENDSWITH 'Actions Menu'")).firstMatch
+        XCTAssertTrue(docsMenu.waitForExistence(timeout: 5))
+        docsMenu.tap()
+        let dashboard = app.descendants(matching: .any).matching(identifier: "switch-dash-dark").firstMatch
+        XCTAssertTrue(dashboard.waitForExistence(timeout: 5))
+        dashboard.tap()
+
+        let dashboardMenu = app.navigationBars.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH 'Plan dark mode for the dashboard' AND label ENDSWITH 'Actions Menu'")).firstMatch
+        XCTAssertTrue(dashboardMenu.waitForExistence(timeout: 10))
+        XCTAssertLessThan(dashboardMenu.frame.midX, right.frame.midX)
+        XCTAssertEqual(right.value as? String, "keep in the right pane")
+    }
+
     /// iPhone: the list groups agents by what needs the reader and finds one by search; switching to another agent
     /// and back keeps the unsent text and the place in the transcript.
     func testListSearchAndSwitchKeepsDraftAndPosition() throws {
@@ -52,6 +84,10 @@ final class TabletWorkspaceUITests: XCTestCase {
         let docs = app.cells["agent-release-docs"]
         XCTAssertTrue(docs.exists)
         XCTAssertLessThan(notes.frame.minY, docs.frame.minY, "waiting agents are listed before idle ones")
+        XCTAssertTrue(notes.label.hasPrefix("Fix offline sync conflicts"))
+        XCTAssertTrue(notes.label.contains("Needs you"))
+        XCTAssertTrue(docs.label.hasPrefix("Document the release process"))
+        XCTAssertGreaterThanOrEqual(notes.frame.height, 44)
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Needs you'")).firstMatch.exists)
         shot(app, "30-list-groups")
 

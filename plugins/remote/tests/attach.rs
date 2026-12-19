@@ -304,13 +304,12 @@ fn resuming_a_session_that_no_agent_has_runs_start_with_it() {
 }
 
 #[test]
-fn a_reconnect_does_not_take_the_session_from_the_client_that_has_it() {
+fn a_reconnect_shares_the_session_with_the_client_that_joined_during_the_outage() {
     let far = Far::new(true);
-    let term = Term::spawn(far.cmd(&[]));
+    let mut term = Term::spawn(far.cmd(&[]));
     wait_until("the agent to have a client", || far.client_host().is_some());
     let id = far.first_id();
     let _agent = pid_of(&far.remote, &id);
-    let mine = far.client_host().unwrap();
     term.wait_for("type here");
 
     // The connection drops, and another client attaches before the reconnect gets through.
@@ -324,33 +323,34 @@ fn a_reconnect_does_not_take_the_session_from_the_client_that_has_it() {
     other.until(caught_up);
     std::fs::remove_file(far.dir.join("hold")).unwrap();
 
-    term.wait_for("alpha has this session");
-    assert_eq!(far.client_host().as_deref(), Some("alpha"), "the reconnect left alpha alone (was {mine})");
-    other.prompt("still mine");
-    other.until(|v| event_is(v, "TurnEnd"));
+    wait_until("both clients to be attached", || far.agents()[0]["clients"].as_array().unwrap().len() == 2);
+    assert_shared(&mut term, &mut other);
 }
 
 #[test]
-fn attaching_by_hand_to_a_busy_agent_asks_and_takes_over_only_on_t() {
+fn attaching_by_hand_joins_the_live_agent_without_displacing_its_client() {
     let far = Far::new(true);
     let agent = Agent::start(&far.remote, &far.cwd, &[]);
     let mut alpha = Client::connect(&agent.socket);
     alpha.hello("alpha", false);
     alpha.until(caught_up);
 
-    let resume = |far: &Far| Term::spawn(far.cmd(&["--resume", &agent.session]));
-    let mut quits = resume(&far);
-    quits.wait_for("alpha has this session since");
-    quits.send("q");
-    assert!(quits.wait_exit().success());
+    let mut term = Term::spawn(far.cmd(&["--resume", &agent.session]));
+    term.wait_for("type here");
+    assert_shared(&mut term, &mut alpha);
+    term.command("/detach");
+    assert!(term.wait_exit().success());
     assert_eq!(far.client_host().as_deref(), Some("alpha"));
     assert_eq!(far.calls("start"), 0, "the agent was joined, not started");
+}
 
-    let mut takes = resume(&far);
-    takes.wait_for("[t]ake it over");
-    takes.send("t");
-    wait_until("the take-over", || far.client_host().is_some_and(|h| h != "alpha"));
-    alpha.until(|v| v["event"].get("Demoted").is_some());
+fn assert_shared(term: &mut Term, other: &mut Client) {
+    other.prompt("from alpha");
+    other.until(|v| event_is(v, "TurnEnd"));
+    term.wait_for("from alpha");
+    term.command("from remote");
+    let seen = other.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from remote"), "{seen:?}");
 }
 
 #[test]

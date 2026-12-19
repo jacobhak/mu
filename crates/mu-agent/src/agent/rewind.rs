@@ -30,7 +30,7 @@ impl Agent {
     /// The prompts and closing replies of the loaded conversation, oldest first. Those a
     /// compaction summarized away are not loaded, so they are not offered. The last message is not
     /// offered as a reply: rewinding to it changes nothing.
-    pub(super) fn list_rewind(&self) {
+    pub(super) fn list_rewind(&self, origin: Option<u64>) {
         let last = self.messages.len().saturating_sub(1);
         let points = self
             .messages
@@ -46,12 +46,12 @@ impl Agent {
                 }
             })
             .collect();
-        self.emit(AgentEvent::RewindPoints(points));
+        self.emit(AgentEvent::RewindPoints(points).to_origin(origin));
     }
 
     /// Rewinds to entry `id`: for a prompt, the session continues from just before it, the way a
     /// reload would find it, and the prompt returns to the composer; for a reply, from just after.
-    pub(super) async fn rewind(&mut self, id: &str) {
+    pub(super) async fn rewind(&mut self, id: &str, origin: Option<u64>) {
         let Some(m) = self.messages.position_of_id(id).map(|i| &self.messages[i]) else {
             return self.error("that point is not in the conversation any more");
         };
@@ -72,7 +72,7 @@ impl Agent {
         if let Some(draft) = draft {
             let first = draft.text.lines().next().unwrap_or_default();
             self.notice(format!("── rewound to before: {}", mu_base::text::truncate_text(first, 80)));
-            self.emit(AgentEvent::QueuePopped(draft));
+            self.emit(AgentEvent::QueuePopped(draft).to_origin(origin));
         } else if let Some(reply) = reply {
             let first = reply.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
             self.notice(format!("── rewound to after: {}", mu_base::text::truncate_text(first, 80)));

@@ -46,8 +46,7 @@ pub enum SessionOut {
 }
 
 pub enum Ended {
-    /// The agent exited, the client detached, the app closed the session, or the user declined to take
-    /// over a session another client has.
+    /// The agent exited, the client detached, or the app closed the session.
     Over,
     /// No connection was made, and why.
     Failed(String),
@@ -100,23 +99,13 @@ impl Session {
         (Self { client_id: None, input, output }, in_rx)
     }
 
-    /// `start` with the role the connection asks for: an agent the app started or took is controlled, one it
-    /// only looks at is observed (a command then asks to take control first).
+    /// `start` with the role the connection asks for: a tile controls, and only a passive watcher observes.
     pub fn start_as(link: Link, role: Role) -> std::io::Result<Self> {
         Self::start_with(link, role, History::Recent(mu_front::limits::CATCHUP_BYTES))
     }
 
-    /// Connects as controller and immediately takes control from any existing controller (after the UI already confirmed).
-    pub fn start_taking(link: Link) -> std::io::Result<Self> {
-        Self::start_with_take(link, Role::Control, History::Recent(mu_front::limits::CATCHUP_BYTES), true)
-    }
-
     /// `start_as` asking the agent for `history`: `History::None` follows the agent without its conversation.
     pub fn start_with(link: Link, role: Role, history: History) -> std::io::Result<Self> {
-        Self::start_with_take(link, role, history, false)
-    }
-
-    fn start_with_take(link: Link, role: Role, history: History, take: bool) -> std::io::Result<Self> {
         let (input, in_rx) = unbounded_channel();
         let (out, output) = unbounded_channel();
         let who = Who {
@@ -125,7 +114,7 @@ impl Session {
             version: env!("CARGO_PKG_VERSION").into(),
         };
         let client_id = Some(who.client.clone());
-        crate::io::connect(move || run(link, who, role, history, take, in_rx, out))?;
+        crate::io::connect(move || run(link, who, role, history, in_rx, out))?;
         Ok(Self { client_id, input, output })
     }
 
@@ -159,11 +148,10 @@ async fn run(
     who: Who,
     role: Role,
     history: History,
-    take: bool,
     mut input: UnboundedReceiver<SessionIn>,
     out: UnboundedSender<SessionOut>,
 ) {
-    let ended = serve(link, who, role, history, take, &mut input, &out).await;
+    let ended = serve(link, who, role, history, &mut input, &out).await;
     ux::gone::send(out.send(SessionOut::Ended(ended)));
 }
 
@@ -172,25 +160,23 @@ async fn serve(
     who: Who,
     role: Role,
     history: History,
-    take: bool,
     input: &mut UnboundedReceiver<SessionIn>,
     out: &UnboundedSender<SessionOut>,
 ) -> Ended {
     let (notice_tx, mut notices) = unbounded_channel::<String>();
-    let (cmd_tx, mut commands) = unbounded_channel();
+    let (cmd_tx, commands) = unbounded_channel();
     let (events, mut ev_rx) = unbounded_channel();
     let (secrets, mut secrets_rx) = unbounded_channel::<SecretAsk>();
 
-    // The first connection may ask (take the session over? a passphrase?), so the app hears events and
+    // The first connection may ask (a passphrase, for one), so the app hears events and
     // answers them while it is made.
     let (first, info) = {
-        let opening = open(&link, &who, &notice_tx, &events, &secrets, &mut commands, (role, history, take));
+        let opening = open(&link, &who, &notice_tx, &events, &secrets, role, history);
         tokio::pin!(opening);
         loop {
             tokio::select! {
                 opened = &mut opening => match opened {
                     Opened::Ready(conn, info) => break (conn, info),
-                    Opened::Declined => return Ended::Over,
                     Opened::Failed(why) => return Ended::Failed(why),
                     Opened::Wire(mismatch) => return Ended::Wire(mismatch),
                 },

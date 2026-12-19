@@ -12,15 +12,16 @@ use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
 use mu_base::wire::{
-    AgentLine, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role as WireRole, WIRE, WireCommand, WireEvent,
-    decode_line, hello_range, negotiate_wire, to_line,
+    AgentLine, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role as WireRole, SNAPSHOT_PAGE, SNAPSHOT_WIRE,
+    SnapshotPage, WIRE, WireCommand, WireEvent, decode_line, hello_range, negotiate_wire, to_line,
 };
 use mu_front::block::parts::skill_call;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
-use crate::tools::{Call, ToolRun};
+use crate::tools::{Call, ToolRun, ToolStatus};
 use crate::{Approval, Row, SecretPrompt, Snapshot};
 
 mod requests;
@@ -39,6 +40,7 @@ impl SecretText {
 }
 
 pub enum Action {
+    #[cfg(test)]
     Prompt(String),
     Approve(u64, bool),
     /// Allows approval `id` once with the secret it asked for.
@@ -50,6 +52,7 @@ pub enum Action {
         text: String,
         images: Vec<Image>,
         steer: bool,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     Interrupt,
     ClearQueue,
@@ -73,6 +76,14 @@ pub enum Action {
         events: Vec<AgentEvent>,
         earlier: Option<String>,
     },
+    LoadSnapshotPage {
+        upto: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+pub(crate) fn snapshot_token(token: &str) -> bool {
+    token.starts_with("snapshot:")
 }
 
 /// Longest line read from the agent; a longer one is skipped, not buffered.
@@ -106,7 +117,6 @@ const MAX_ROWS: usize = 5000;
 const MAX_OPEN_CALLS: usize = 256;
 const MAX_ROW_BYTES: usize = 256 << 10;
 pub const MAX_PROMPT_BYTES: usize = 64 << 10;
-const HISTORY_BYTES: usize = 256 << 10;
 const TRANSCRIPT_BYTES: usize = 2 << 20;
 const CLIENT_MIN: u32 = if MIN_WIRE > RECEIPT_WIRE { MIN_WIRE } else { RECEIPT_WIRE };
 /// An approval is offered only when its whole text fits here.
@@ -275,7 +285,7 @@ where
             }
         }
     };
-    model.finish(result.as_ref().err().map(|e| format!("{e:#}")));
+    model.finish(result.as_ref().err().map(|e| format!("{e:#}")), &state);
     model.publish(&state);
     result
 }
@@ -306,7 +316,8 @@ async fn drive(
         role,
         attend: true,
         host_only: false,
-        history: History::Recent(HISTORY_BYTES),
+        history: History::Recent(0),
+        snapshot: true,
     };
     send(&mut writer, &hello).await.map_err(Failure::Lost)?;
 
@@ -336,25 +347,30 @@ async fn drive(
     loop {
         tokio::select! {
             frame = lines.next() => {
+                let was_ready = model.ready;
                 match frame.context("reading from the agent").map_err(Failure::Lost)? {
                     Frame::Eof => return Err(Failure::Lost(anyhow!("connection lost"))),
                     Frame::Oversized => model.skipped_oversized(),
                     Frame::Line(l) if l.is_empty() => {}
                     Frame::Line(l) => match decode(&l) {
+                        Some(AgentLine::HostReply { id, result }) => {
+                            if model.snapshot_reply(id, result, state) {
+                                continue;
+                            }
+                        }
                         Some(line) => {
                             let (out, flow) = model.agent_line(line).map_err(Failure::Fatal)?;
                             for l in &out {
                                 send(&mut writer, l).await.map_err(Failure::Lost)?;
                             }
                             if flow == Flow::Done {
-                                model.publish(state);
                                 return Ok(Ended::Done);
                             }
                         }
                         None => model.unreadable(),
                     },
                 }
-                if !lines.has_line_buffered() {
+                if model.ready && (!was_ready || !lines.has_line_buffered()) {
                     model.publish(state);
                 }
             }
@@ -491,6 +507,12 @@ struct Offer {
     secret: Option<SecretPrompt>,
 }
 
+struct PageRequest {
+    id: u64,
+    upto: String,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Link {
     #[default]
@@ -519,8 +541,9 @@ struct Model {
     caught_up_token: Option<String>,
     /// An agent has answered a hello on some earlier connection.
     was_connected: bool,
-    /// The rows of the last connection, shown until the next one has replayed its own.
-    stale: Vec<Row>,
+    received_snapshot: bool,
+    page_id: u64,
+    page_request: Option<PageRequest>,
     /// Requests answered on a connection that dropped; whether the answer arrived is not known.
     dropped_answers: BTreeSet<u64>,
     rows: Vec<Row>,
@@ -528,6 +551,8 @@ struct Model {
     open: bool,
     /// Calls that have started and not ended, for their results.
     calls: BTreeMap<String, OpenCall>,
+    /// Live events of calls with no row here, which an older snapshot page may still hold as running.
+    missed: BTreeMap<String, Vec<AgentEvent>>,
     connected: bool,
     control: bool,
     ready: bool,
@@ -571,7 +596,7 @@ impl Model {
         });
         let request = self.requests.iter().find(|(id, _)| !self.answering.contains(id)).map(|(_, o)| o.view.clone());
         let status = self.agent_status.as_ref();
-        let mut rows = self.shown().to_vec();
+        let mut rows = self.rows.clone();
         let now = std::time::SystemTime::now();
         let active: BTreeMap<_, _> = self.jobs.iter().filter(|j| j.state.is_active()).map(|j| (&j.name, j)).collect();
         for run in rows.iter_mut().filter_map(|row| row.tool.as_mut()) {
@@ -599,6 +624,7 @@ impl Model {
             control: self.control,
             ready: self.ready,
             running: self.running,
+            sending: self.ready && (!self.inflight.is_empty() || !self.answering.is_empty()),
             queue: self.queue.clone(),
             request,
             jobs: self.job_lines(),
@@ -656,6 +682,10 @@ impl Model {
             .map(|j| {
                 let bash = j.kind == mu_base::events::JobKind::Bash;
                 let tail = self.job_tail.get(&j.name).filter(|t| !t.is_empty());
+                // Before the first output, a bash job's last line is its shortened command.
+                let preview =
+                    bash && (j.last == j.task || j.last.strip_suffix('…').is_some_and(|s| j.task.starts_with(s)));
+                let output = tail.and_then(|t| t.last()).or_else(|| (!preview).then_some(&j.last));
                 crate::JobDetail {
                     tail: tail.cloned().unwrap_or_default(),
                     result: j.result_line.as_deref().map(|r| plain(r, 240)).unwrap_or_default(),
@@ -670,7 +700,7 @@ impl Model {
                     }
                     .into(),
                     task: plain(&j.task, 240),
-                    output: plain(tail.and_then(|t| t.last()).unwrap_or(&j.last), 240),
+                    output: output.map(|line| plain(line, 240)).unwrap_or_default(),
                     note: j.note.as_deref().map(|n| plain(n, 80)).unwrap_or_default(),
                     model: j.model.as_deref().map(|m| plain(m, 80)).unwrap_or_default(),
                     ports: j.ports.clone(),
@@ -700,12 +730,31 @@ impl Model {
     }
 
     fn publish(&self, state: &watch::Sender<Snapshot>) {
-        state.send_replace(self.snapshot());
-    }
-
-    /// The rows to show: until a reconnection has caught up, the ones the last connection had.
-    fn shown(&self) -> &[Row] {
-        if !self.ready && !self.stale.is_empty() { &self.stale } else { &self.rows }
+        if self.ready || self.ended.is_some() {
+            state.send_replace(self.snapshot());
+            return;
+        }
+        // Catch-up is staged in the model. Change only the connection state until the whole tail is ready.
+        let status = self.status();
+        let reconnecting = matches!(self.link, Link::Reconnecting { .. });
+        let paused = self.link == Link::Paused;
+        state.send_if_modified(|s| {
+            if s.status == status && s.reconnecting == reconnecting && s.paused == paused && !s.ready {
+                return false;
+            }
+            s.status = status;
+            s.reconnecting = reconnecting;
+            s.paused = paused;
+            s.ready = false;
+            s.control = false;
+            s.running = false;
+            s.sending = false;
+            s.approval = None;
+            s.request = None;
+            s.can_retry = false;
+            s.earlier = None;
+            true
+        });
     }
 
     /// A new connection starts; what the last one showed stays readable until this one has caught up.
@@ -716,6 +765,8 @@ impl Model {
         self.running = false;
         self.open = false;
         self.calls.clear();
+        self.missed.clear();
+        self.received_snapshot = false;
         self.earlier = None;
         self.rows.clear();
         self.bytes = 0;
@@ -726,6 +777,8 @@ impl Model {
         self.offered.clear();
         self.requests.clear();
         self.answering.clear();
+        self.agent_status = None;
+        self.failed = false;
         self.token = None;
     }
 
@@ -738,9 +791,7 @@ impl Model {
     /// The connection is gone. Requests cannot be answered any more and are shown again only if the agent still
     /// has them; messages without a receipt wait for the next connection to decide.
     fn connection_lost(&mut self) {
-        if self.ready {
-            self.stale = std::mem::take(&mut self.rows);
-        }
+        self.page_request = None;
         self.rows.clear();
         self.bytes = 0;
         self.dropped_answers.extend(std::mem::take(&mut self.answering));
@@ -750,6 +801,7 @@ impl Model {
         self.running = false;
         self.open = false;
         self.calls.clear();
+        self.missed.clear();
         self.offered.clear();
         self.requests.clear();
         self.queue.clear();
@@ -767,7 +819,6 @@ impl Model {
     /// The new connection has everything the agent sent. Decide the fate of each message without a receipt.
     fn caught_up(&mut self) -> Vec<ClientLine> {
         self.ready = true;
-        self.stale.clear();
         self.link = Link::Live;
         self.bytes = self.rows.iter().map(Row::weight).sum();
         for id in std::mem::take(&mut self.dropped_answers) {
@@ -904,12 +955,16 @@ impl Model {
         self.row("notice", "skipped an unreadable line from the agent");
     }
 
-    fn finish(&mut self, error: Option<String>) {
+    fn finish(&mut self, error: Option<String>, state: &watch::Sender<Snapshot>) {
         self.ended = Some(error.unwrap_or_else(|| "session ended".into()));
-        if !self.ready && !self.stale.is_empty() {
-            self.rows = std::mem::take(&mut self.stale);
+        if !self.ready {
+            self.rows.clone_from(&state.borrow().rows);
             self.bytes = self.rows.iter().map(Row::weight).sum();
+            self.agent_status = None;
         }
+        self.earlier = None;
+        self.missed.clear();
+        self.page_request = None;
         self.link = Link::Live;
         self.ready = false;
         self.control = false;
@@ -927,8 +982,13 @@ impl Model {
 
     fn action(&mut self, action: Action) -> Vec<ClientLine> {
         let line = match action {
+            #[cfg(test)]
             Action::Prompt(text) => self.message(text, Vec::new(), false),
-            Action::Send { text, images, steer } => self.message(text, images, steer),
+            Action::Send { text, images, steer, reply } => {
+                let line = self.message(text, images, steer);
+                let _ = reply.send(line.as_ref().map(|_| ()).ok_or_else(|| self.status()));
+                line
+            }
             Action::Approve(id, allow) => self.approve(id, allow),
             Action::ApproveWithSecret(id, secret) => self.approve_with_secret(id, secret),
             Action::Suspend | Action::Resume => None,
@@ -943,9 +1003,16 @@ impl Model {
             Action::EnterMode { name, prompt } => self.mode_command(Command::Mode { name, prompt }),
             Action::ExitMode => self.mode_command(Command::ExitMode),
             Action::Prepend { upto, events, earlier } => {
-                self.prepend(&upto, events, earlier);
+                if self.has_earlier(&upto) && !snapshot_token(&upto) {
+                    let mut page = Self::default();
+                    for e in events {
+                        page.event(e);
+                    }
+                    self.prepend(page, earlier);
+                }
                 None
             }
+            Action::LoadSnapshotPage { upto, reply } => self.request_snapshot(upto, reply),
         };
         line.into_iter().collect()
     }
@@ -966,25 +1033,125 @@ impl Model {
         self.control_command(Command::Retry)
     }
 
-    /// Puts a page of older history in front of the rows. A page for a token the transcript has moved past is
-    /// dropped; one that would not fit the bounded transcript is not shown, and says so where it would begin.
-    fn prepend(&mut self, upto: &str, events: Vec<AgentEvent>, earlier: Option<String>) {
-        if self.earlier.as_deref() != Some(upto) {
+    fn has_earlier(&self, upto: &str) -> bool {
+        self.ready && self.earlier.as_deref() == Some(upto)
+    }
+
+    fn request_snapshot(&mut self, upto: String, reply: oneshot::Sender<Result<(), String>>) -> Option<ClientLine> {
+        let error = if !self.received_snapshot || !snapshot_token(&upto) || !self.has_earlier(&upto) {
+            "The transcript changed while loading earlier history"
+        } else if self.page_request.as_ref().is_some_and(|p| !p.reply.is_closed()) {
+            "An earlier page is already being read"
+        } else {
+            self.page_id += 1;
+            let id = self.page_id;
+            let args = json!({ "upto": upto });
+            self.page_request = Some(PageRequest { id, upto, reply });
+            return Some(ClientLine::Host { id, call: SNAPSHOT_PAGE.into(), args });
+        };
+        let _ = reply.send(Err(error.into()));
+        None
+    }
+
+    fn snapshot_reply(&mut self, id: u64, result: Result<Value, String>, state: &watch::Sender<Snapshot>) -> bool {
+        let Some(pending) = self.page_request.take_if(|p| p.id == id) else { return false };
+        if pending.reply.is_closed() {
+            return false;
+        }
+        let result = if self.has_earlier(&pending.upto) {
+            result.and_then(|data| {
+                let page: SnapshotPage = serde_json::from_value(data).map_err(|e| e.to_string())?;
+                let mut older = Self::default();
+                older.snapshot_blocks(page.blocks);
+                self.prepend(older, page.earlier);
+                self.publish(state);
+                Ok(())
+            })
+        } else {
+            Err("The transcript changed while loading earlier history".into())
+        };
+        let published = result.is_ok();
+        let _ = pending.reply.send(result);
+        published
+    }
+
+    fn snapshot_blocks(&mut self, blocks: Vec<Vec<AgentEvent>>) {
+        for block in blocks {
+            self.open = false;
+            for e in block {
+                self.event(e);
+            }
+        }
+    }
+
+    /// Keeps a live event of a call that has no row, for the older snapshot page that may hold it.
+    fn miss(&mut self, id: String, event: AgentEvent) {
+        if !self.earlier.as_deref().is_some_and(snapshot_token)
+            || (!self.missed.contains_key(&id) && self.missed.len() >= MAX_OPEN_CALLS)
+        {
             return;
         }
-        let mut page = Model::default();
-        for e in events {
-            page.event(e);
+        let events = self.missed.entry(id).or_default();
+        match (events.last_mut(), event) {
+            (Some(AgentEvent::ToolOutput { chunk: held, .. }), AgentEvent::ToolOutput { chunk, .. }) => {
+                held.push_str(&chunk);
+                let cut = held.ceil_char_boundary(held.len().saturating_sub(MAX_ROW_BYTES));
+                held.drain(..cut);
+            }
+            (Some(AgentEvent::ToolCallDelta { json: held, .. }), AgentEvent::ToolCallDelta { json, .. }) => {
+                if held.len() < crate::tools::INPUT_MAX {
+                    held.push_str(&json);
+                }
+            }
+            (_, event) => events.push(event),
         }
-        if self.rows.len() + page.rows.len() >= MAX_ROWS || self.bytes + page.bytes > TRANSCRIPT_BYTES {
+    }
+
+    /// Puts older rows in front, or says why they cannot fit. A call the page still shows as running is brought up
+    /// to date with what happened to it since the snapshot, and stays one row.
+    fn prepend(&mut self, mut page: Self, earlier: Option<String>) {
+        let running: Vec<String> = page
+            .rows
+            .iter()
+            .filter_map(|r| r.tool.as_ref())
+            .filter(|t| t.status == ToolStatus::Running)
+            .map(|t| t.id.clone())
+            .collect();
+        let mut replaced = BTreeSet::new();
+        for id in running {
+            if let Some(events) = self.missed.remove(&id) {
+                for e in events {
+                    page.event(e);
+                }
+                replaced.insert(id);
+            } else if self.rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.id == id)) {
+                // The row here saw the call start again: the page's one is stale.
+                page.calls.remove(&id);
+                page.rows.retain(|r| r.tool.as_ref().is_none_or(|t| t.id != id || t.status != ToolStatus::Running));
+                page.bytes = page.rows.iter().map(Row::weight).sum();
+            }
+        }
+        let stale = |r: &Row| r.tool.as_ref().is_some_and(|t| replaced.contains(&t.id));
+        let (count, bytes) = self.rows.iter().filter(|r| stale(r)).fold((0, 0), |(n, b), r| (n + 1, b + r.weight()));
+        if self.rows.len() - count + page.rows.len() >= MAX_ROWS || self.bytes - bytes + page.bytes > TRANSCRIPT_BYTES {
             self.earlier = None;
+            self.missed.clear();
             self.bytes += OLDER_NOT_SHOWN.len();
             self.rows.insert(0, Row::text("notice", OLDER_NOT_SHOWN));
             return;
         }
-        self.bytes += page.bytes;
+        self.rows.retain(|r| !stale(r));
+        self.bytes = self.bytes - bytes + page.bytes;
         self.rows.splice(0..0, page.rows);
+        for (id, call) in page.calls {
+            if self.calls.len() < MAX_OPEN_CALLS {
+                self.calls.entry(id).or_insert(call);
+            }
+        }
         self.earlier = earlier;
+        if self.earlier.is_none() {
+            self.missed.clear();
+        }
     }
 
     fn control_command(&mut self, command: Command) -> Option<ClientLine> {
@@ -1071,7 +1238,7 @@ impl Model {
         let pending = Pending { shown, kind, input };
         let line = pending.line(id);
         self.inflight.insert(id, pending);
-        self.note = Some("sending".into());
+        self.note = None;
         Some(line)
     }
 
@@ -1134,6 +1301,14 @@ impl Model {
         match line {
             AgentLine::Event(e) => flow = self.wire_event(e, &mut out),
             AgentLine::Receipt { id, accepted } => self.receipt(id, accepted),
+            AgentLine::Pushed { name, data }
+                if self.wire >= SNAPSHOT_WIRE && !self.ready && !self.received_snapshot && name == SNAPSHOT_PAGE =>
+            {
+                let page: SnapshotPage = serde_json::from_value(data).context("reading the transcript snapshot")?;
+                self.snapshot_blocks(page.blocks);
+                self.earlier = page.earlier;
+                self.received_snapshot = true;
+            }
             AgentLine::Error(e) => bail!("the agent reported an error: {e}"),
             AgentLine::Hello { .. }
             | AgentLine::Busy { .. }
@@ -1233,7 +1408,13 @@ impl Model {
                     0 => plain(&i.text, 200),
                     n => format!("{} [+{n} image(s)]", plain(&i.text, 200)),
                 };
-                self.queue = q.steer.iter().chain(&q.follow_up).take(MAX_QUEUE).map(line).collect();
+                self.queue = q
+                    .steer
+                    .iter()
+                    .map(|i| format!("Steer: {}", line(i)))
+                    .chain(q.follow_up.iter().map(|i| format!("After turn: {}", line(i))))
+                    .take(MAX_QUEUE)
+                    .collect();
             }
             AgentEvent::QueuedDropped(inputs) => {
                 for i in inputs {
@@ -1294,7 +1475,9 @@ impl Model {
                 }
             }
             AgentEvent::ToolCallDelta { id, json: chunk } => {
-                if let Some(OpenCall::Preparing { call, json, room }) = self.calls.get_mut(&id)
+                if !self.calls.contains_key(&id) {
+                    self.miss(id.clone(), AgentEvent::ToolCallDelta { id, json: chunk });
+                } else if let Some(OpenCall::Preparing { call, json, room }) = self.calls.get_mut(&id)
                     && *room > 0
                 {
                     json.push(&chunk[..chunk.floor_char_boundary((*room).min(chunk.len()))]);
@@ -1311,6 +1494,7 @@ impl Model {
                 let call = Call { name, builtin, args };
                 let run = ToolRun::start(id.clone(), &call);
                 let streamed = self.calls.remove(&id).is_some();
+                self.missed.remove(&id);
                 if self.calls.len() < MAX_OPEN_CALLS && id.len() + call.name.len() <= 1024 {
                     self.calls.insert(id.clone(), OpenCall::Running(call.retained(&run)));
                 }
@@ -1319,11 +1503,15 @@ impl Model {
                 }
             }
             AgentEvent::ToolOutput { id, chunk } => {
-                self.tool_update(&id, |run| run.append(&chunk));
+                if !self.tool_update(&id, |run| run.append(&chunk)) {
+                    self.miss(id.clone(), AgentEvent::ToolOutput { id, chunk });
+                }
             }
             AgentEvent::ToolSkipped { id } => {
                 self.calls.remove(&id);
-                self.tool_update(&id, ToolRun::skipped);
+                if !self.tool_update(&id, ToolRun::skipped) {
+                    self.miss(id.clone(), AgentEvent::ToolSkipped { id });
+                }
             }
             AgentEvent::ToolEnd { id, name, output } => {
                 let call = match self.calls.remove(&id) {
@@ -1331,9 +1519,15 @@ impl Model {
                     None => Call::unseen(&name),
                 };
                 if !self.tool_update(&id, |run| run.finish(&call, &output)) {
-                    let mut run = ToolRun::start(id, &call);
+                    let mut run = ToolRun::start(id.clone(), &call);
+                    for e in self.missed.get(&id).into_iter().flatten() {
+                        if let AgentEvent::ToolOutput { chunk, .. } = e {
+                            run.append(chunk);
+                        }
+                    }
                     run.finish(&call, &output);
                     self.tool_row(run);
+                    self.miss(id.clone(), AgentEvent::ToolEnd { id, name, output });
                 }
             }
             AgentEvent::Notice(n) if !n.is_empty() => self.row("notice", clip(&n, 1000)),
@@ -1347,7 +1541,10 @@ impl Model {
             AgentEvent::TurnStart => {
                 self.running = true;
                 self.failed = false;
-                self.open = false;
+                // The synthesized running state follows the snapshot, which can include an open prose block.
+                if self.ready || !self.received_snapshot {
+                    self.open = false;
+                }
             }
             AgentEvent::TurnEnd { aborted } => {
                 self.running = false;
@@ -1395,7 +1592,11 @@ fn offer(r: &ApprovalRequest, secrets: bool) -> Result<Offer, &'static str> {
     if !from.is_empty() {
         text.push_str(&format!("From subagent {from}\n"));
     }
-    text.push_str(&r.title);
+    if r.title == format!("{}: {}", r.tool, r.body) {
+        text.push_str(&r.tool);
+    } else {
+        text.push_str(&r.title);
+    }
     if !r.reason.trim().is_empty() {
         text.push('\n');
         text.push_str(&r.reason);
@@ -1486,8 +1687,14 @@ mod tests {
             self.send(AgentLine::Event(e)).await;
         }
 
+        async fn snapshot(&mut self, blocks: Vec<Vec<AgentEvent>>, earlier: Option<&str>) {
+            let page = SnapshotPage { blocks, earlier: earlier.map(str::to_owned) };
+            let data = serde_json::to_value(page).unwrap();
+            self.send(AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data }).await;
+        }
+
         async fn hello(&mut self) {
-            self.hello_as(WIRE, None).await;
+            self.hello_as(SNAPSHOT_WIRE - 1, None).await;
         }
 
         /// A hello at `wire` from the agent process `token`; `None` and `""` say nothing about the process.
@@ -1584,8 +1791,22 @@ mod tests {
             self.agent.wire(e).await;
         }
 
+        async fn send(&self, text: &str, images: Vec<Image>, steer: bool) -> Result<(), String> {
+            let (reply, result) = oneshot::channel();
+            self.act(Action::Send { text: text.into(), images, steer, reply }).await;
+            result.await.unwrap()
+        }
+
         async fn act(&self, a: Action) {
             self.actions.send(a).await.unwrap();
+        }
+
+        async fn check_before_caught_up(&mut self) -> Snapshot {
+            // Its response proves that the client reduced the preceding frames, with CaughtUp still withheld.
+            self.wire(WireEvent::PtyOpen { id: 2, tool: "barrier".into() }).await;
+            assert!(matches!(self.agent.recv().await, ClientLine::Command(WireCommand::Dropped { id: 2 })));
+            self.act(Action::Prompt("not yet".into())).await;
+            self.until(|s| s.status.contains("not sent")).await
         }
     }
 
@@ -1617,13 +1838,218 @@ mod tests {
     #[tokio::test]
     async fn hello_asks_for_control_without_force() {
         let rig = Rig::start(false).await;
-        let ClientLine::Hello { wire, take, role, history, host_only, client, .. } = &rig.hello else { panic!() };
+        let ClientLine::Hello { wire, take, role, history, host_only, client, snapshot, .. } = &rig.hello else {
+            panic!()
+        };
         assert_eq!(*wire, WIRE);
         assert!(!*take && !*host_only && !client.is_empty());
         assert_eq!(*role, WireRole::Control);
-        assert_eq!(*history, History::Recent(HISTORY_BYTES));
+        assert!(*snapshot);
+        assert_eq!(*history, History::Recent(0));
         let rig = Rig::start(true).await;
         assert!(matches!(rig.hello, ClientLine::Hello { take: true, .. }));
+    }
+
+    #[tokio::test]
+    async fn legacy_attach_shows_no_rows_or_paging_token_until_caught_up() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello().await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        rig.agent.event(AgentEvent::Earlier { upto: "older".into() }).await;
+        rig.agent.event(AgentEvent::user_prompt("recent question")).await;
+        let s = rig.check_before_caught_up().await;
+        assert!(!s.ready && s.rows.is_empty() && s.earlier.is_none());
+
+        rig.agent.event(AgentEvent::Text("recent answer".into())).await;
+        rig.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert_eq!(roles(&s), [("user", "recent question"), ("assistant", "recent answer")]);
+        assert_eq!(s.earlier.as_deref(), Some("older"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_legacy_attach_never_shows_an_incomplete_transcript() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello().await;
+        rig.agent.event(AgentEvent::user_prompt("incomplete")).await;
+        rig.drop_link().await;
+        assert!(within(rig.done).await.unwrap().is_err());
+        assert!(rig.state.borrow().rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconnect_replaces_the_screen_at_caught_up_and_continues_the_open_prose_block() {
+        let mut rig = Rig::retrying().await;
+        rig.agent.hello_as(SNAPSHOT_WIRE, Some("same agent")).await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        rig.agent.snapshot(vec![vec![AgentEvent::user_prompt("last screen")]], None).await;
+        rig.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert_eq!(roles(&s), [("user", "last screen")]);
+
+        rig.drop_link().await;
+        let hello = rig.reconnect().await;
+        assert!(matches!(
+            hello,
+            ClientLine::Hello { snapshot: true, history: History::Recent(0), reconnect: true, .. }
+        ));
+        rig.agent.hello_as(SNAPSHOT_WIRE, Some("same agent")).await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        rig.agent
+            .snapshot(
+                vec![
+                    vec![AgentEvent::Text("earlier block".into()), AgentEvent::BlockEnd],
+                    vec![AgentEvent::Text("in progress".into())],
+                ],
+                Some("snapshot:older"),
+            )
+            .await;
+        let s = rig.check_before_caught_up().await;
+        assert!(s.reconnecting && !s.ready && s.earlier.is_none());
+        assert_eq!(roles(&s), [("user", "last screen")]);
+
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert!(s.running && !s.reconnecting);
+        assert_eq!(s.earlier.as_deref(), Some("snapshot:older"));
+        assert_eq!(roles(&s), [("assistant", "earlier block"), ("assistant", "in progress")]);
+
+        rig.agent.event(AgentEvent::Text(" still".into())).await;
+        let s = rig.until(|s| s.rows.last().is_some_and(|r| r.text == "in progress still")).await;
+        assert_eq!(s.rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_history_pages_on_the_attachment_without_control_or_replacing_live_rows() {
+        let mut rig = Rig::retrying().await;
+        rig.agent.hello_as(SNAPSHOT_WIRE, None).await;
+        rig.agent.event(AgentEvent::Role { control: false, controller: None }).await;
+        rig.agent.snapshot(vec![vec![AgentEvent::user_prompt("latest")]], Some("snapshot:e2")).await;
+        rig.wire(WireEvent::CaughtUp).await;
+        rig.until(|s| s.ready && !s.control).await;
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::LoadSnapshotPage { upto: "snapshot:e2".into(), reply }).await;
+        let ClientLine::Host { id, call, args } = rig.agent.recv().await else { panic!("expected a page request") };
+        assert_eq!(call, SNAPSHOT_PAGE);
+        assert_eq!(args, json!({ "upto": "snapshot:e2" }));
+        rig.agent.event(AgentEvent::Text("live answer".into())).await;
+        let page =
+            SnapshotPage { blocks: vec![vec![AgentEvent::user_prompt("prior")]], earlier: Some("snapshot:e1".into()) };
+        let data = serde_json::to_value(page).unwrap();
+        rig.agent.send(AgentLine::HostReply { id, result: Ok(data) }).await;
+        within(result).await.unwrap().unwrap();
+        let s = rig.state.borrow().clone();
+        assert_eq!(roles(&s), [("user", "prior"), ("user", "latest"), ("assistant", "live answer")]);
+        assert_eq!(s.earlier.as_deref(), Some("snapshot:e1"));
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::LoadSnapshotPage { upto: "snapshot:e2".into(), reply }).await;
+        assert!(within(result).await.unwrap().unwrap_err().contains("changed"));
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::LoadSnapshotPage { upto: "snapshot:e1".into(), reply }).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Host { args, .. } if args["upto"] == "snapshot:e1"));
+        rig.drop_link().await;
+        assert!(within(result).await.is_err(), "the request cannot survive the connection that owns its cursor");
+    }
+
+    fn command_start(id: &str, command: &str) -> AgentEvent {
+        AgentEvent::ToolStart { id: id.into(), name: "bash".into(), args: json!({"command": command}), builtin: true }
+    }
+
+    fn command_output(id: &str, chunk: &str) -> AgentEvent {
+        AgentEvent::ToolOutput { id: id.into(), chunk: chunk.into() }
+    }
+
+    fn command_end(id: &str, text: &str) -> AgentEvent {
+        AgentEvent::ToolEnd { id: id.into(), name: "bash".into(), output: mu_base::tool::ToolOutput::ok(text) }
+    }
+
+    /// Attached with the newest page only; the call `a` is on the older one.
+    async fn attached_before_a_call() -> Rig {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(SNAPSHOT_WIRE, None).await;
+        rig.agent.snapshot(vec![vec![AgentEvent::user_prompt("latest")]], Some("snapshot:e1")).await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready).await;
+        rig
+    }
+
+    async fn page_back(rig: &mut Rig, block: Vec<AgentEvent>) {
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::LoadSnapshotPage { upto: "snapshot:e1".into(), reply }).await;
+        let ClientLine::Host { id, .. } = rig.agent.recv().await else { panic!("expected a page request") };
+        let page = SnapshotPage { blocks: vec![block], earlier: None };
+        rig.agent.send(AgentLine::HostReply { id, result: Ok(serde_json::to_value(page).unwrap()) }).await;
+        within(result).await.unwrap().unwrap();
+    }
+
+    fn only_tool(s: &Snapshot) -> &ToolRun {
+        let tools: Vec<_> = s.rows.iter().filter_map(|r| r.tool.as_ref()).collect();
+        assert_eq!(tools.len(), 1, "{:?}", roles(s));
+        tools[0]
+    }
+
+    #[tokio::test]
+    async fn a_call_on_an_older_page_keeps_what_arrived_before_paging_back() {
+        let mut rig = attached_before_a_call().await;
+        rig.agent.event(command_output("a", "two\n")).await;
+        rig.agent.event(command_output("a", "three\n")).await;
+        rig.agent.event(AgentEvent::Text("after output".into())).await;
+        rig.until(|s| s.rows.last().is_some_and(|r| r.text == "after output")).await;
+        page_back(&mut rig, vec![command_start("a", "make all"), command_output("a", "one\n")]).await;
+        let s = rig.state.borrow().clone();
+        let run = only_tool(&s);
+        assert_eq!((run.status, run.output.as_str()), (ToolStatus::Running, "one\ntwo\nthree\n"));
+        assert_eq!(s.rows[0].role, "tool", "the call stays where it started");
+
+        rig.agent.event(command_end("a", "")).await;
+        let s = rig.until(|s| s.rows[0].tool.as_ref().is_some_and(|t| t.status == ToolStatus::Done)).await;
+        assert_eq!(only_tool(&s).output, "one\ntwo\nthree\n");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ended_before_paging_back_merges_into_its_older_row() {
+        let mut rig = attached_before_a_call().await;
+        rig.agent.event(command_output("a", "two\n")).await;
+        rig.agent.event(command_end("a", "")).await;
+        let s = rig.until(|s| s.rows.len() == 2).await;
+        assert_eq!((only_tool(&s).status, only_tool(&s).output.as_str()), (ToolStatus::Done, "two\n"));
+
+        page_back(&mut rig, vec![command_start("a", "make all"), command_output("a", "one\n")]).await;
+        let s = rig.state.borrow().clone();
+        let run = only_tool(&s);
+        assert_eq!((run.status, run.title.as_str()), (ToolStatus::Done, "make all"));
+        assert_eq!(run.output, "one\ntwo\n");
+        assert_eq!(s.rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_call_paged_in_while_running_takes_its_live_output_and_end() {
+        let mut rig = attached_before_a_call().await;
+        page_back(&mut rig, vec![command_start("a", "make all"), command_output("a", "one\n")]).await;
+        rig.agent.event(command_output("a", "two\n")).await;
+        rig.agent.event(command_end("a", "")).await;
+        let s = rig.until(|s| s.rows[0].tool.as_ref().is_some_and(|t| t.status == ToolStatus::Done)).await;
+        let run = only_tool(&s);
+        assert_eq!((run.title.as_str(), run.output.as_str()), ("make all", "one\ntwo\n"));
+        assert_eq!(s.rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_starts_after_attaching_replaces_its_preparing_row_on_the_older_page() {
+        let mut rig = attached_before_a_call().await;
+        rig.agent.event(command_start("a", "make all")).await;
+        rig.until(|s| s.rows.len() == 2).await;
+        let preparing = AgentEvent::ToolCallStart { id: "a".into(), name: "bash".into(), builtin: true };
+        page_back(&mut rig, vec![preparing]).await;
+        let s = rig.state.borrow().clone();
+        assert_eq!(only_tool(&s).title, "make all");
+        rig.agent.event(command_end("a", "made")).await;
+        let s = rig.until(|s| s.rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.output == "made"))).await;
+        assert_eq!(only_tool(&s).status, ToolStatus::Done);
     }
 
     #[test]
@@ -1836,12 +2262,14 @@ mod tests {
         rig.act(Action::Prompt("hi".into())).await;
         let ClientLine::Message { id, command: Command::Prompt(input) } = rig.agent.recv().await else { panic!() };
         assert_eq!(input.text, "hi");
-        let s = rig.until(|s| s.status.contains("sending")).await;
+        let s = rig.until(|s| s.sending).await;
+        assert_eq!(s.status, "idle");
         assert!(s.rows.is_empty(), "the echo comes from the agent");
         rig.agent.send(AgentLine::Receipt { id, accepted: true }).await;
         rig.agent.event(AgentEvent::user_prompt("hi")).await;
         let s = rig.until(|s| !s.rows.is_empty()).await;
         assert_eq!(s.status, "idle");
+        assert!(!s.sending);
         assert_eq!(roles(&s), [("user", "hi")]);
         drop(rig.actions);
         assert!(matches!(rig.agent.recv().await, ClientLine::Detach));
@@ -2106,18 +2534,18 @@ mod tests {
     async fn steer_follow_up_and_images_depend_on_the_turn() {
         let mut rig = Rig::ready().await;
         let png = mu_base::message::Image { data: "AAAA".into(), mime_type: "image/png".into(), ..Default::default() };
-        rig.act(Action::Send { text: "look".into(), images: vec![png], steer: true }).await;
+        rig.send("look", vec![png], true).await.unwrap();
         let ClientLine::Message { id, command: Command::Prompt(i) } = rig.agent.recv().await else { panic!() };
         assert!(i.text == "look" && i.images.len() == 1 && i.images[0].mime_type == "image/png");
         rig.agent.send(AgentLine::Receipt { id, accepted: true }).await;
         rig.agent.event(AgentEvent::TurnStart).await;
         let s = rig.until(|s| s.running).await;
         assert_eq!(s.status, "working");
-        rig.act(Action::Send { text: "left".into(), images: vec![], steer: true }).await;
+        rig.send("left", vec![], true).await.unwrap();
         assert!(matches!(rig.agent.recv().await, ClientLine::Message { command: Command::Steer(_), .. }));
-        rig.act(Action::Send { text: "later".into(), images: vec![], steer: false }).await;
+        rig.send("later", vec![], false).await.unwrap();
         assert!(matches!(rig.agent.recv().await, ClientLine::Message { command: Command::FollowUp(_), .. }));
-        rig.act(Action::Send { text: " ".into(), images: vec![], steer: false }).await;
+        assert!(rig.send(" ", vec![], false).await.unwrap_err().contains("empty prompt"));
         rig.until(|s| s.status.contains("empty prompt")).await;
     }
 
@@ -2143,7 +2571,7 @@ mod tests {
         let q = QueueState { steer: vec![input("steer\nnow")], follow_up: vec![input("later"), input("last")] };
         rig.agent.event(AgentEvent::Queue(q)).await;
         let s = rig.until(|s| s.queue.len() == 3).await;
-        assert_eq!(s.queue, ["steer now", "later", "last"]);
+        assert_eq!(s.queue, ["Steer: steer now", "After turn: later", "After turn: last"]);
         rig.act(Action::ClearQueue).await;
         for _ in 0..3 {
             assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::PopQueue))));
@@ -2366,9 +2794,12 @@ mod tests {
         assert!(s.rows.last().unwrap().tool.as_ref().unwrap().live_job.is_none());
         let mut next = job("j1", SubagentState::Running);
         next.started += std::time::Duration::from_secs(1);
+        next.task = format!("cargo test {}", "very_long_test_name".repeat(10));
+        next.last = mu_base::text::truncate_text(&next.task, 120);
         rig.agent.event(AgentEvent::Jobs(vec![next])).await;
         let s = rig.until(|s| !s.jobs.is_empty()).await;
         assert!(s.job_details[0].tail.is_empty());
+        assert!(s.job_details[0].output.is_empty(), "the initial command preview is not output");
     }
 
     #[tokio::test]
@@ -2599,40 +3030,54 @@ mod tests {
     async fn a_dropped_link_keeps_the_transcript_and_resends_unreceipted_messages_in_order_to_the_same_process() {
         let mut rig = Rig::retrying().await;
         let (_, _, client, _) = hello_of(&rig.hello);
-        ready_at(&mut rig, Some("proc-1")).await;
-        rig.agent.event(AgentEvent::user_prompt("earlier")).await;
-        rig.act(Action::Prompt("one".into())).await;
-        rig.act(Action::Prompt("two".into())).await;
-        let (first, _) = sent_message(&mut rig).await;
-        let (second, _) = sent_message(&mut rig).await;
-        rig.agent.send(AgentLine::Receipt { id: first, accepted: true }).await;
-        rig.until(|s| s.rows.iter().any(|r| r.text == "earlier")).await;
+        rig.agent.hello_as(SNAPSHOT_WIRE, Some("proc-1")).await;
+        rig.agent.snapshot(Vec::new(), None).await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready).await;
+        rig.act(Action::Prompt("first".into())).await;
+        let (id, _) = sent_message(&mut rig).await;
+        rig.agent.send(AgentLine::Receipt { id, accepted: true }).await;
+        rig.agent.event(AgentEvent::user_prompt("first")).await;
+        rig.until(|s| roles(s) == [("user", "first")]).await;
+
+        rig.act(Action::Prompt("second".into())).await;
+        rig.act(Action::Prompt("third".into())).await;
+        let pending = [sent_message(&mut rig).await, sent_message(&mut rig).await];
         rig.drop_link().await;
 
         let s = rig.until(|s| s.reconnecting).await;
         assert!(s.status.starts_with("reconnecting") && !s.ready && !s.control);
-        assert!(s.rows.iter().any(|r| r.text == "earlier"), "the transcript stays readable");
+        assert_eq!(roles(&s), [("user", "first")]);
 
-        // The client sends nothing but its hello until it has seen control: no force, same identity.
+        let current =
+            || ["first", "second", "third"].into_iter().map(|text| vec![AgentEvent::user_prompt(text)]).collect();
         let hello = rig.reconnect().await;
         assert_eq!(hello_of(&hello), (true, false, client, WireRole::Control));
-        let s = rig.state.borrow().clone();
-        assert!(s.rows.iter().any(|r| r.text == "earlier"), "still the old rows while catching up");
-        rig.agent.hello_as(WIRE, Some("proc-1")).await;
-        rig.agent.event(AgentEvent::user_prompt("earlier")).await;
-        rig.agent.control().await;
-        assert_eq!(sent_message(&mut rig).await, (second, "two".into()), "only the message without a receipt");
-        rig.agent.send(AgentLine::Receipt { id: second, accepted: true }).await;
+        rig.agent.hello_as(SNAPSHOT_WIRE, Some("proc-1")).await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        rig.agent.snapshot(current(), None).await;
+        let s = rig.check_before_caught_up().await;
+        assert!(s.reconnecting && !s.ready && !s.control);
+        assert_eq!(roles(&s), [("user", "first")], "the agent's newer transcript is staged until CaughtUp");
+        rig.wire(WireEvent::CaughtUp).await;
+        for (id, text) in pending {
+            assert_eq!(sent_message(&mut rig).await, (id, text));
+            rig.agent.send(AgentLine::Receipt { id, accepted: true }).await;
+        }
         let s = rig.until(|s| s.ready && s.status == "idle").await;
-        assert_eq!(roles(&s), [("user", "earlier")], "the replay replaced the old rows, not appended to them");
+        assert!(!s.reconnecting && s.control);
+        assert_eq!(roles(&s), [("user", "first"), ("user", "second"), ("user", "third")]);
 
         // Receipted messages are never sent again, on any later connection.
         rig.drop_link().await;
         rig.reconnect().await;
-        ready_at(&mut rig, Some("proc-1")).await;
-        rig.act(Action::Prompt("three".into())).await;
-        let (third, text) = sent_message(&mut rig).await;
-        assert_eq!((third, text.as_str()), (3, "three"));
+        rig.agent.hello_as(SNAPSHOT_WIRE, Some("proc-1")).await;
+        rig.agent.snapshot(current(), None).await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready).await;
+        rig.act(Action::Prompt("fourth".into())).await;
+        let (fourth, text) = sent_message(&mut rig).await;
+        assert_eq!((fourth, text.as_str()), (4, "fourth"));
     }
 
     #[tokio::test]
@@ -2644,7 +3089,7 @@ mod tests {
         rig.agent.event(AgentEvent::TurnStart).await;
         rig.until(|s| s.running).await;
         rig.act(Action::Prompt("b".into())).await;
-        rig.act(Action::Send { text: "c".into(), images: Vec::new(), steer: true }).await;
+        rig.send("c", vec![], true).await.unwrap();
         for _ in 0..2 {
             sent_message(&mut rig).await;
         }
@@ -2810,7 +3255,7 @@ mod tests {
         assert!(matches!(rig.agent.recv().await, ClientLine::Detach));
         let s = rig.until(|s| s.paused).await;
         assert!(s.rows.iter().any(|r| r.text == "visible") && !s.ready && !s.control);
-        rig.act(Action::Prompt("typed while away".into())).await;
+        assert!(rig.send("typed while away", vec![], false).await.unwrap_err().contains("background"));
         rig.until(|s| s.status.contains("background")).await;
         rig.act(Action::Resume).await;
         let hello = rig.reconnect().await;

@@ -2,9 +2,13 @@ import UIKit
 
 /// Seven-day usage and limits as the host or attached agent reports them; a host without the call says so.
 final class InspectionUsageController: InspectionTableController {
+    private enum Row {
+        case value(String, String)
+        case limit(LimitLine)
+    }
+
     private let model: SessionModel
-    private var usage: UsageSummary?
-    private var generation = 0
+    private var sections: [(String, [Row])] = []
 
     init(model: SessionModel) {
         self.model = model
@@ -17,49 +21,56 @@ final class InspectionUsageController: InspectionTableController {
         super.viewDidLoad()
         tableView.accessibilityIdentifier = "inspectionUsage"
         tableView.allowsSelection = false
+        tableView.refreshControl = UIRefreshControl()
+        tableView.refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
     }
 
     override func reload() {
-        generation += 1
-        let mine = generation
-        if usage == nil { showStatus("Loading…") }
-        model.load({ try $0.usage() }) { [weak self] result in
-            guard let self, mine == self.generation else { return }
+        guard beginLoad(keepingContent: !sections.isEmpty) else { return }
+        model.load({ Self.sections(for: try $0.usage()) }) { [weak self] result in
+            guard let self else { return }
+            endLoad()
             switch result {
             case .success(let found):
-                usage = found
+                sections = found
                 showStatus(nil)
                 tableView.reloadData()
             case .failure(let error):
-                usage = nil
-                tableView.reloadData()
-                showStatus("Usage is not available here: \(inspectionMessage(error))", retry: true)
+                showFailure("Usage is not available here: \(inspectionMessage(error))", keepingContent: !sections.isEmpty)
             }
         }
     }
 
-    private var sections: [(String, [(String, String)])] {
-        guard let u = usage else { return [] }
-        let tokens = { (n: UInt64) in n.formatted(.number.notation(.compactName)) }
-        var totals = [
-            ("Replies", "\(u.replies)"),
-            ("Input", tokens(u.input)),
-            ("Output", tokens(u.output)),
-            ("Cache read / write", "\(tokens(u.cacheRead)) / \(tokens(u.cacheWrite))"),
-            ("Cost", u.cost.formatted(.currency(code: "USD"))),
+    nonisolated private static func sections(for u: UsageSummary) -> [(String, [Row])] {
+        let tokens = { (n: Double) in n.formatted(.number.notation(.compactName)) }
+        let cost = { (amount: Double) in amount.formatted(.currency(code: "USD")) }
+        let input = Double(u.input) + Double(u.cacheRead) + Double(u.cacheWrite)
+        var totals: [Row] = [
+            .value("Estimated cost", cost(u.cost)),
+            .value("Total tokens", tokens(input + Double(u.output))),
+            .value("Replies", u.replies.formatted()),
         ]
-        if u.unpricedReplies > 0 { totals.append(("Unpriced replies", "\(u.unpricedReplies)")) }
-        var result = [("Last 7 days · \(u.host)", totals)]
+        if u.unpricedReplies > 0 { totals.append(.value("Unpriced replies", u.unpricedReplies.formatted())) }
+        var result: [(String, [Row])] = [("Last 7 days · \(u.host)", totals)]
+        result.append(("Tokens", [
+            .value("Total input", tokens(input)),
+            .value("Output", tokens(Double(u.output))),
+            .value("Cache read", tokens(Double(u.cacheRead))),
+            .value("Cache write", tokens(Double(u.cacheWrite))),
+            .value("Cache hit rate", input > 0 ? (Double(u.cacheRead) / input).formatted(.percent.precision(.fractionLength(0))) : "—"),
+        ]))
         if !u.models.isEmpty {
-            result.append(("Models", u.models.map { ($0.name, "\(tokens($0.tokens)) · \($0.cost.formatted(.currency(code: "USD")))") }))
+            result.append(("Models", u.models.map { .value($0.name, "\(tokens(Double($0.tokens))) tokens · \(cost($0.cost))") }))
         }
-        if !u.limits.isEmpty {
-            result.append(("Limits", u.limits.map { limit in
-                let used = limit.usedPercent.map { "\(Int($0.rounded()))% used" } ?? "unknown"
-                return ("\(limit.account) · \(limit.label)", used)
-            }))
+        let accounts = Dictionary(grouping: u.limits, by: \.account)
+        for account in accounts.keys.sorted() {
+            result.append(("Account limits · \(account)", (accounts[account] ?? []).map(Row.limit)))
         }
-        if !u.limitsError.isEmpty { result.append(("Limits unavailable", [("", u.limitsError)])) }
+        if !u.limitsError.isEmpty {
+            result.append(("Account limits", [.value("Limits unavailable", u.limitsError)]))
+        } else if accounts.isEmpty {
+            result.append(("Account limits", [.value("No account limits reported", "")]))
+        }
         return result
     }
 
@@ -74,13 +85,72 @@ final class InspectionUsageController: InspectionTableController {
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let (name, value) = sections[indexPath.section].1[indexPath.row]
-        let cell = UITableViewCell(style: .value1, reuseIdentifier: nil)
+        let row = sections[indexPath.section].1[indexPath.row]
+        if case .limit(let limit) = row {
+            let cell = (tableView.dequeueReusableCell(withIdentifier: UsageLimitCell.reuse) as? UsageLimitCell)
+                ?? UsageLimitCell(style: .default, reuseIdentifier: UsageLimitCell.reuse)
+            cell.update(limit)
+            return cell
+        }
+        guard case .value(let name, let value) = row else { preconditionFailure() }
+        let cell = tableView.dequeueReusableCell(withIdentifier: "usageValue")
+            ?? UITableViewCell(style: .subtitle, reuseIdentifier: "usageValue")
         var content = cell.defaultContentConfiguration()
         content.text = name
-        content.secondaryText = value
+        content.secondaryText = value.isEmpty ? nil : value
+        content.textProperties.font = .preferredFont(forTextStyle: .subheadline)
         content.textProperties.numberOfLines = 0
+        content.secondaryTextProperties.numberOfLines = 0
+        content.secondaryTextProperties.color = .secondaryLabel
         cell.contentConfiguration = content
         return cell
+    }
+}
+
+private final class UsageLimitCell: UITableViewCell {
+    static let reuse = "usageLimit"
+    private let name = UILabel()
+    private let status = UILabel()
+    private let bar = UIProgressView(progressViewStyle: .default)
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        name.font = .preferredFont(forTextStyle: .subheadline)
+        status.font = .preferredFont(forTextStyle: .footnote)
+        status.textColor = .secondaryLabel
+        for label in [name, status] {
+            label.adjustsFontForContentSizeCategory = true
+            label.numberOfLines = 0
+        }
+        let stack = UIStackView(arrangedSubviews: [name, bar, status])
+        stack.axis = .vertical
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(stack)
+        let margins = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: margins.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: margins.bottomAnchor),
+        ])
+        isAccessibilityElement = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ limit: LimitLine) {
+        let used: Double? = limit.usedPercent.flatMap { $0.isFinite ? $0 / 100 : nil }
+        var metadata = [used.map { $0.formatted(.percent.precision(.fractionLength(0))) + " used" } ?? "Not reported"]
+        if let reset = limit.resetsAt {
+            let date = Date(timeIntervalSince1970: Double(reset) / 1000)
+            metadata.append("Resets \(date.formatted(date: .abbreviated, time: .shortened))")
+        }
+        name.text = limit.label
+        status.text = metadata.joined(separator: " · ")
+        bar.progress = Float(min(max(used ?? 0, 0), 1))
+        bar.progressTintColor = (used ?? 0) >= 0.8 ? .systemRed : (used ?? 0) >= 0.5 ? .systemOrange : .tintColor
+        accessibilityLabel = limit.label
+        accessibilityValue = metadata.joined(separator: ", ")
     }
 }

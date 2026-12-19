@@ -538,7 +538,7 @@ fn opening_a_listed_agent_focuses_the_tile_that_shows_it_in_whichever_tab(cx: &m
     assert_eq!(shell.read_with(vcx, |s, cx| s.session_of_row("agent-a", cx)), Some(a));
     let sessions = shell.read_with(vcx, |s, _| s.sessions.len());
     // b's tab is the active one; opening a's agent brings a's tab forward and focuses its tile, and makes no tile.
-    shell.update_in(vcx, |s, window, cx| s.open_agent("agent-a", false, None, window, cx));
+    shell.update_in(vcx, |s, window, cx| s.open_agent("agent-a", None, window, cx));
     shell.read_with(vcx, |s, _| {
         assert_eq!(s.sessions.len(), sessions, "no session is made for a row already shown");
         let tab = &s.tabs[s.active];
@@ -1249,7 +1249,7 @@ fn switching_from_a_draft_tile_parks_it_and_preserves_its_composer_text(cx: &mut
         assert_eq!(found.title, "work in progress");
     });
     // Opening the draft row from the sidebar restores the exact draft session and its composer text.
-    shell.update_in(vcx, |s, window, cx| s.open_agent(&draft_row, false, None, window, cx));
+    shell.update_in(vcx, |s, window, cx| s.open_agent(&draft_row, None, window, cx));
     shell.read_with(vcx, |s, cx| {
         assert_eq!(s.tabs[s.active].focused_view(), Some(&ViewKind::Session(draft_key)));
         assert_eq!(s.sessions[&draft_key].read(cx).composer_text(cx), "work in progress");
@@ -1324,7 +1324,7 @@ fn switching_from_an_empty_draft_tile_does_not_park_it(cx: &mut TestAppContext) 
     let cleared_row = format!("{}{}", crate::watch::DRAFT_KEY, cleared_draft.0);
     shell.read_with(vcx, |s, _| assert!(s.parked_drafts.contains(&cleared_draft)));
     shell.update_in(vcx, |s, window, cx| {
-        s.open_agent(&cleared_row, false, None, window, cx);
+        s.open_agent(&cleared_row, None, window, cx);
         s.sessions[&cleared_draft].update(cx, |v, cx| v.draft("", window, cx));
         let other = s.new_session(window, cx);
         s.sessions[&other].update(cx, |v, _| v.set_agent_id("agent-other-4".into()));

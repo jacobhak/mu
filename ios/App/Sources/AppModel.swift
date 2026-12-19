@@ -16,6 +16,7 @@ final class AppModel {
     private let slow = DispatchQueue(label: "mu.client.slow", qos: .userInitiated, attributes: .concurrent)
     private(set) var client: MobileClient?
     private(set) var isDemo = false
+    private var clientWaiters: [(Result<MobileClient, Error>) -> Void] = []
 
     #if DEBUG
     func startSample(_ completion: @escaping (Result<Overview, Error>) -> Void) {
@@ -52,9 +53,29 @@ final class AppModel {
 
     func makeClient() throws -> MobileClient {
         if let client { return client }
+        guard clientWaiters.isEmpty else { throw MobileError.Failed(message: "The device key is still loading") }
         let created = try loadClient()
         client = created
         return created
+    }
+
+    private func prepareClient(_ completion: @escaping (Result<MobileClient, Error>) -> Void) {
+        if let client {
+            completion(.success(client))
+            return
+        }
+        clientWaiters.append(completion)
+        guard clientWaiters.count == 1 else { return }
+        queue.async {
+            let result = Result { try self.loadClient() }
+            DispatchQueue.main.async {
+                let prepared: Result<MobileClient, Error> = self.client.map(Result.success) ?? result
+                if case .success(let client) = prepared { self.client = client }
+                let waiters = self.clientWaiters
+                self.clientWaiters.removeAll()
+                for waiter in waiters { waiter(prepared) }
+            }
+        }
     }
 
     // Generates only when the Keychain has no identity; an unreadable one is an error, never regenerated.
@@ -100,21 +121,29 @@ final class AppModel {
             pin: params.pin, profile: params.profile))
     }
 
+    #if DEBUG
     func publicKey() throws -> String { try makeClient().publicKey() }
+    #endif
+
+    func publicKey(completion: @escaping (Result<String, Error>) -> Void) {
+        prepareClient { result in completion(result.flatMap { client in Result { try client.publicKey() } }) }
+    }
 
     func connect(_ params: ConnectionParams, completion: @escaping (Result<[Agent], Error>) -> Void) {
-        let client: MobileClient
-        do { client = try makeClient() } catch {
-            completion(.failure(error))
-            return
-        }
-        queue.async {
-            let result = Result {
-                try client.connect(
-                    host: params.host, port: params.port, user: params.user,
-                    pin: params.pin, profile: params.profile)
+        prepareClient { prepared in
+            switch prepared {
+            case .success(let client):
+                self.queue.async {
+                    let result = Result {
+                        try client.connect(
+                            host: params.host, port: params.port, user: params.user,
+                            pin: params.pin, profile: params.profile)
+                    }
+                    DispatchQueue.main.async { completion(result) }
+                }
+            case .failure(let error):
+                completion(.failure(error))
             }
-            DispatchQueue.main.async { completion(result) }
         }
     }
 

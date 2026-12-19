@@ -1826,7 +1826,7 @@ fn rewind_takes_a_prompt_back_and_the_session_continues_from_before_it() {
         a.turn(Some("second".to_string().into())).await;
         drain(&mut rx);
 
-        a.list_rewind();
+        a.list_rewind(None);
         let points = drain(&mut rx)
             .into_iter()
             .find_map(|e| if let AgentEvent::RewindPoints(p) = e { Some(p) } else { None })
@@ -1839,7 +1839,7 @@ fn rewind_takes_a_prompt_back_and_the_session_continues_from_before_it() {
         );
 
         let path = a.session.as_ref().unwrap().path.clone();
-        a.rewind(&points[2].id).await;
+        a.rewind(&points[2].id, None).await;
         let evs = drain(&mut rx);
         assert!(evs.iter().any(|e| matches!(e, AgentEvent::QueuePopped(p) if p.text == "second")));
         assert!(!evs.iter().any(|e| matches!(e, AgentEvent::UserPrompt { .. })), "the screen is not replayed");
@@ -1865,13 +1865,13 @@ fn rewind_to_a_reply_keeps_it_and_drops_what_came_after() {
         a.turn(Some("second".to_string().into())).await;
         drain(&mut rx);
 
-        a.list_rewind();
+        a.list_rewind(None);
         let points = drain(&mut rx)
             .into_iter()
             .find_map(|e| if let AgentEvent::RewindPoints(p) = e { Some(p) } else { None })
             .expect("the points are listed");
         let path = a.session.as_ref().unwrap().path.clone();
-        a.rewind(&points[1].id).await;
+        a.rewind(&points[1].id, None).await;
         let evs = drain(&mut rx);
         assert!(!evs.iter().any(|e| matches!(e, AgentEvent::QueuePopped(_))), "nothing goes back to the composer");
         assert_eq!(user_texts(&a), ["first"]);
@@ -1893,7 +1893,7 @@ fn rewind_offers_only_what_the_user_typed_and_the_agent_replied() {
         a.messages.push(Message::synthetic_user("plan"), Some("p".into()), false);
         a.messages.push(Message::user("<system-reminder>\nnote\n</system-reminder>"), Some("r".into()), false);
         drain(&mut rx);
-        a.list_rewind();
+        a.list_rewind(None);
         let points = drain(&mut rx)
             .into_iter()
             .find_map(|e| if let AgentEvent::RewindPoints(p) = e { Some(p) } else { None })
@@ -1903,7 +1903,7 @@ fn rewind_offers_only_what_the_user_typed_and_the_agent_replied() {
             ["typed", "ok"],
             "not mu's own messages"
         );
-        a.rewind("nope").await;
+        a.rewind("nope", None).await;
         assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Error(_))));
     });
 }

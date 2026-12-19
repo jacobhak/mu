@@ -5,7 +5,7 @@ Compare the [desktop guide](../desktop-app.md). **Adapted** means the mobile wor
 | Workflow | Mobile coverage |
 | --- | --- |
 | Install and update | Adapted: opt-in Xcode builds. Distribution, automatic updates and host software maintenance are deferred. |
-| Start, attach, observe, take control, detach and stop | Adapted: agents run on the SSH host and survive app exit. Only explicit lifecycle actions stop agents. |
+| Start, attach, observe, detach and stop | Adapted: agents run on the SSH host and survive app exit. Only explicit lifecycle actions stop agents. |
 | Search, resume and rename | Adapted: live list and recent directory history rather than a global session archive. |
 | Profiles and accounts | Adapted: saved SSH endpoints with a mu profile and one device key. Host provider setup, OAuth and API key management are deferred. |
 | Window layout, tiles and palette | Adapted: navigation stack on phones, agent switcher, two sessions or a side inspector on wide iPad. Desktop layout files, extra windows and launch handoff are deferred. |

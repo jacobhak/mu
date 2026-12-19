@@ -47,7 +47,7 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let (paste, paste_rx) = unbounded_channel();
         let (events, mut events_rx) = unbounded_channel();
         l.mcp_login.running.borrow_mut().insert(flow, Running { cancel: cancel.clone(), paste });
-        let (plugins, tx, l) = (l.plugins.clone(), l.push.clone(), l.clone());
+        let (plugins, tx, l) = (l.plugins.clone(), l.push(), l.clone());
         tokio::task::spawn_local(async move {
             let forward = {
                 let tx = tx.clone();

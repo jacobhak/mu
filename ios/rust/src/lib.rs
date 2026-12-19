@@ -85,6 +85,7 @@ pub struct Snapshot {
     pub control: bool,
     pub ready: bool,
     pub running: bool,
+    pub sending: bool,
     pub queue: Vec<String>,
     pub jobs: Vec<String>,
     pub request: Option<wire::Request>,
@@ -402,13 +403,7 @@ impl MobileClient {
     }
 
     pub fn prompt(&self, text: String) -> Result<(), MobileError> {
-        if text.trim().is_empty() {
-            return Err(failed("Message is empty"));
-        }
-        if text.len() > wire::MAX_PROMPT_BYTES {
-            return Err(failed("Message exceeds 64 KiB"));
-        }
-        self.submit(wire::Action::Prompt(text))
+        self.submit_message(text, Vec::new(), false)
     }
 
     pub fn approve(&self, id: u64, allow: bool) -> Result<(), MobileError> {
@@ -456,6 +451,18 @@ mod tests {
         drop(output);
         assert_eq!(client.changed_snapshot().unwrap().status, "Detached");
         assert!(client.changed_snapshot().is_none());
+    }
+
+    #[test]
+    fn a_session_ending_before_it_takes_the_message_returns_a_send_error() {
+        let client = MobileClient::new().unwrap();
+        let (_output, view) = watch::channel(Snapshot { ready: true, control: true, ..Snapshot::default() });
+        let (input, mut actions) = mpsc::channel(1);
+        let task = client.runtime.spawn(async move {
+            drop(actions.recv().await.unwrap());
+        });
+        client.state.lock().unwrap().session = Some(Session { task, input, view, attach: AttachSlot::default() });
+        assert!(client.prompt("keep this draft".into()).is_err());
     }
 
     #[test]

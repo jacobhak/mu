@@ -546,7 +546,7 @@ impl Agent {
 
         loop {
             // Deliver any queued mid-turn steering messages immediately on stdin.
-            let (steers, urgent): (std::collections::VecDeque<UserInput>, bool) = {
+            let (steers, urgent): (std::collections::VecDeque<super::state::Queued>, bool) = {
                 let mut ib = self.ports.inbox.borrow_mut();
                 let u = std::mem::take(&mut ib.urgent);
                 (std::mem::take(&mut ib.steer), u)
@@ -555,7 +555,7 @@ impl Agent {
                 super::inbox::publish(&self.ports.inbox, &self.ports.events);
             }
             let priority = if urgent { PromptPriority::Now } else { PromptPriority::Next };
-            for s in steers {
+            for s in steers.into_iter().map(|q| q.input) {
                 self.emit(AgentEvent::prompt_of(&s));
                 let msg = Message::user_input(&s);
                 self.push(msg.clone());
@@ -1258,6 +1258,7 @@ done
                     if is_working {
                         let _ = super::inbox::inbox_cmd(
                             Command::Steer("feel free to clone it in this dir".into()),
+                            None,
                             &inbox,
                             &events,
                         );

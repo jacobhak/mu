@@ -306,7 +306,7 @@ impl ComposerView {
     }
 
     /// Takes the composer's state from the agent and the session. `receded`: a request waits, so the composer
-    /// takes no keys and looks inactive. `observed_by`: another connection controls the session.
+    /// takes no keys and looks inactive. `observed_by`: an older agent only allows viewing.
     pub fn sync(
         &mut self,
         agent: &AgentView,
@@ -728,8 +728,8 @@ fn typed_char(old: &str, new: &str) -> Option<char> {
 pub fn placeholder(observed_by: Option<&str>, attaching: Option<&str>, waiting: bool, masked: bool) -> String {
     if masked {
         "Paste the API key".into()
-    } else if let Some(host) = observed_by {
-        format!("Message mu — {host} controls this session")
+    } else if observed_by.is_some() {
+        "Restart the agent to send from here".into()
     } else if let Some(host) = attaching {
         format!("Message mu — attaching to {host}…")
     } else if waiting {
@@ -1475,7 +1475,7 @@ mod tests {
     fn the_placeholder_says_what_the_composer_waits_for() {
         assert_eq!(placeholder(None, None, false, false), "Message mu — / for commands");
         assert_eq!(placeholder(None, None, true, false), "Message mu — the agent waits for your answer above");
-        assert_eq!(placeholder(Some("laptop"), None, false, false), "Message mu — laptop controls this session");
+        assert_eq!(placeholder(Some("laptop"), None, false, false), "Restart the agent to send from here");
         assert_eq!(placeholder(None, Some("devbox"), false, false), "Message mu — attaching to devbox…");
         assert_eq!(placeholder(None, None, false, true), "Paste the API key");
     }

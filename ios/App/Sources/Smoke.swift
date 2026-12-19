@@ -203,7 +203,7 @@ final class SplitSmoke {
 /// A dropped SSH link and a command secret, against a scripted agent that keeps one process and one receipt ledger.
 /// `keep-1`: two messages are enqueued without a receipt and the link drops; the app must keep its transcript and
 /// draft, reconnect without taking control and resend exactly those two messages in order. `keep-2` (`-MuSecret`):
-/// a masked secret field, one answer over the wire, and the privacy cover. `keep-3` (`-MuLegacy`): a host that
+/// a masked secret field, one answer over the wire, and an unobstructed preview. `keep-3` (`-MuLegacy`): a host that
 /// refuses a second controller shows the live conversation read-only with one restart explanation, no takeover
 /// control, and nothing sent.
 final class ResumeSmoke {
@@ -255,21 +255,27 @@ final class ResumeSmoke {
                 pane?.smokeCompose("first")
                 pane?.smokeSubmit()
             }, ready: { [self] in userRows() == ["first"] }),
-            Step(name: "second and third are sent, then the link drops", act: { [self] in
+            Step(name: "the transcript survives the dropped link", act: { [self] in
                 pane?.smokeCompose("second")
                 pane?.smokeSubmit()
                 pane?.smokeCompose("third")
                 pane?.smokeSubmit()
-            }, ready: { [self] in pane?.smokeSnapshot?.reconnecting == true }),
-            Step(name: "transcript and draft survive the drop", act: { [self] in
-                check(userRows() == ["first"], "transcript lost while reconnecting: \(userRows())")
-                check(pane?.smokeSnapshot?.control == false, "still claiming control while disconnected")
-                pane?.smokeCompose("draft survives")
             }, ready: { [self] in
-                pane?.smokeSnapshot?.reconnecting == false && pane?.smokeControlling == true && hasText("Resent in order")
+                guard let pane, let snapshot = pane.smokeSnapshot, snapshot.reconnecting else { return false }
+                let shown = userRows()
+                check(shown == ["first"], "transcript changed while reconnecting: \(shown)")
+                check(!snapshot.ready && !snapshot.control, "still claiming control while disconnected")
+                check(pane.smokeActivityVisible, "no progress while reconnecting")
+                check(pane.smokeStatusText.isEmpty, "reconnect replaced the session status: \(pane.smokeStatusText)")
+                pane.smokeCompose("draft survives")
+                return true
+            }),
+            Step(name: "caught up and resent", act: {}, ready: { [self] in
+                pane?.smokeControlling == true && hasText("Resent in order")
             }),
             Step(name: "each message exactly once, in order, nothing uncertain", act: { [self] in
                 check(userRows() == ["first", "second", "third"], "unexpected user rows \(userRows())")
+                check(pane?.smokeActivityVisible == false, "progress stayed active after delivery")
                 check(!hasText("Delivery not confirmed"), "delivery was reported uncertain for the same process")
                 check(pane?.smokeInput == "draft survives", "the draft was lost: \(pane?.smokeInput ?? "nil")")
             }, ready: { true }),
@@ -312,9 +318,16 @@ final class ResumeSmoke {
                 check(pane?.smokeSecretText.isEmpty == true, "the secret field kept its text")
                 check(pane?.smokeRows.contains { $0.text.contains(value) } == false, "the secret reached the transcript")
                 check(!String(describing: pane?.smokeSnapshot as Any).contains(value), "the secret reached the snapshot")
-                NotificationCenter.default.post(
-                    name: UIScene.willDeactivateNotification, object: workspace.view.window?.windowScene)
-            }, ready: { [self] in workspace.view.window?.smokeFind("privacyCover") != nil }),
+            }, ready: { true }),
+            Step(name: "session stays visible when inactive", act: { [self] in
+                guard let view = pane?.view, let window = view.window else {
+                    check(false, "session is not on screen")
+                    return
+                }
+                NotificationCenter.default.post(name: UIScene.willDeactivateNotification, object: window.windowScene)
+                let center = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: window)
+                check(window.hitTest(center, with: nil)?.isDescendant(of: view) == true, "session preview is covered")
+            }, ready: { true }),
         ]
     }
 

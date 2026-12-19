@@ -16,6 +16,7 @@ use mu_common::paths::Home;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use tokio::sync::{mpsc, oneshot};
 
 /// Raised with every change to `WireCommand`, `WireEvent` or a host request, or to how a connection
@@ -59,10 +60,21 @@ use tokio::sync::{mpsc, oneshot};
 /// 35: `Command::ReloadConfig` (`/reload`).
 /// 36: `ApprovalRequest::secret` and `ApprovalDecision::Allow::secret` for one-time command secrets.
 /// 37: host calls `dependencies`, `dependency_plan`, `dependency_run` and `dependency_cancel`, and the pushed `dependency_step`.
+/// 38: interactive clients share sessions (including terminal-hosted sessions); opt-in `session_snapshot` pages.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 37;
+pub const WIRE: u32 = 38;
+
+pub const SNAPSHOT_WIRE: u32 = 38;
+pub const SNAPSHOT_PAGE: &str = "session_snapshot";
+
+/// One point-in-time slice, oldest block first. A block keeps a call and its result on the same page.
+#[derive(Serialize, Deserialize)]
+pub struct SnapshotPage {
+    pub blocks: Vec<Vec<AgentEvent>>,
+    pub earlier: Option<String>,
+}
 
 /// The first wire that supports `ClientLine::Message` and `AgentLine::Receipt` on agent connections.
 pub const RECEIPT_WIRE: u32 = 33;
@@ -163,8 +175,7 @@ pub enum WireCommand {
 }
 
 impl WireCommand {
-    /// Whether this is the answer to a request, which any connection may give (the first one stands); every other
-    /// command is the controller's.
+    /// Any connection may answer a request (first answer wins). Other commands require `Control`.
     pub fn answers_a_request(&self) -> bool {
         matches!(self, Self::Answer { .. } | Self::Approval { .. } | Self::Decided { .. } | Self::WebSetupDone { .. })
     }
@@ -224,8 +235,7 @@ pub enum WireEvent {
     },
 }
 
-/// What a connection does with the session. One connection controls it; any number may observe. Answers to
-/// requests come from every connection (the first wins), and the rest of the commands from the controller.
+/// Interactive connections share the command queue. Observers can answer requests but not issue commands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -258,10 +268,10 @@ pub enum ClientLine {
         /// Stands for one client across its connections: a lost connection's successor is not "another".
         #[serde(default)]
         client: String,
-        /// Take the session from the client that has it, instead of being answered `Busy`.
+        /// Legacy exclusive agents only. Shared agents never displace another client.
         #[serde(default)]
         take: bool,
-        /// `Control` acts on the session (and may take it); `Observe` watches, and answers requests.
+        /// `Control` acts on the session; `Observe` watches and answers requests.
         #[serde(default)]
         role: Role,
         /// Whether this connection notifies its user itself: while one attends, the agent does not.
@@ -274,6 +284,9 @@ pub enum ClientLine {
         /// How much conversation the connection is sent.
         #[serde(default)]
         history: History,
+        /// Request a transcript snapshot instead of event history. Older agents use `history`.
+        #[serde(default)]
+        snapshot: bool,
     },
     Command(WireCommand),
     /// Ordered user input (`Prompt`, `FollowUp`, `Steer`, or `Interrupt`). The hello's nonempty `client`
@@ -491,6 +504,19 @@ enum Parked {
     Pty { tool: String, input: mpsc::UnboundedSender<PtyInput>, reply: Option<oneshot::Sender<(u16, u16)>> },
 }
 
+impl Parked {
+    /// Whether the agent stopped waiting. A terminal goes when its tool ends instead.
+    fn is_canceled(&self) -> bool {
+        match self {
+            Self::Ask(tx) => tx.is_closed(),
+            Self::Approve(tx) => tx.is_closed(),
+            Self::WebSetup(tx) => tx.is_closed(),
+            Self::Review(tx) => tx.is_closed(),
+            Self::Pty { .. } => false,
+        }
+    }
+}
+
 /// The agent's side: turns events into wire events, keeping each reply handle by id until the reply
 /// command arrives.
 #[derive(Default)]
@@ -511,6 +537,24 @@ impl AgentAdapter {
 
     pub fn is_parked(&self, id: u64) -> bool {
         self.parked.contains_key(&id)
+    }
+
+    /// Whether the agent stopped waiting for `id`, which `poll_canceled` has yet to remove.
+    pub fn is_canceled(&self, id: u64) -> bool {
+        self.parked.get(&id).is_some_and(Parked::is_canceled)
+    }
+
+    /// Ready once it has removed a request the agent stopped waiting for.
+    pub fn poll_canceled(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let before = self.parked.len();
+        self.parked.retain(|_, p| match p {
+            Parked::Ask(tx) => tx.poll_closed(cx).is_pending(),
+            Parked::Approve(tx) => tx.poll_closed(cx).is_pending(),
+            Parked::WebSetup(tx) => tx.poll_closed(cx).is_pending(),
+            Parked::Review(tx) => tx.poll_closed(cx).is_pending(),
+            Parked::Pty { .. } => true,
+        });
+        if self.parked.len() < before { Poll::Ready(()) } else { Poll::Pending }
     }
 
     fn park(&mut self, p: Parked) -> u64 {
@@ -588,14 +632,17 @@ impl AgentAdapter {
                 }
             }
             WireCommand::Dropped { id } => {
-                self.parked.remove(&id);
+                if !self.is_canceled(id) {
+                    self.parked.remove(&id);
+                }
             }
         }
         None
     }
 
+    /// A canceled request stays for `poll_canceled`, so a late answer cannot hide that it went.
     fn take(&mut self, id: u64, want: fn(&Parked) -> bool) -> Option<Parked> {
-        if self.parked.get(&id).is_some_and(want) { self.parked.remove(&id) } else { None }
+        if self.parked.get(&id).is_some_and(|p| want(p) && !p.is_canceled()) { self.parked.remove(&id) } else { None }
     }
 }
 
@@ -939,8 +986,7 @@ mod tests {
         assert!(matches!(decode_line::<ClientLine>(json!({"futureLine": 1})), Decoded::Unknown));
     }
 
-    /// An observer answers any kind of request the agent has parked, a plan review included: its other commands
-    /// are the controller's, and a dropped dialog is not an answer.
+    /// A plan review is a request too, but dropping a dialog is not an answer.
     #[test]
     fn every_answer_to_a_request_may_come_from_any_connection() {
         use crate::events::ActionChoice;

@@ -2,6 +2,7 @@
 //! a question. Every operation is the agent's own wire command or host call; what this device cannot do says so.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mu_base::models::Thinking;
@@ -13,13 +14,16 @@ use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
 use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRows};
 use mu_front::limits::PAGE_BYTES;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 
-use crate::wire::{Action, ArtifactType};
+use crate::wire::{Action, ArtifactType, snapshot_token};
 use crate::{MobileClient, MobileError, failed};
 
 /// The largest artifact fetched for display, in bytes of the stored copy: one host reply holds its base64.
 pub const ARTIFACT_MAX: u64 = 4 << 20;
 const MAX_NAME: usize = 200;
+const SNAPSHOT_PAGE_WAIT: Duration = Duration::from_secs(30);
 
 impl MobileClient {
     fn require_idle(&self, what: &str) -> Result<(), MobileError> {
@@ -154,21 +158,32 @@ fn detail(kind: &ModelKind) -> String {
 
 #[uniffi::export]
 impl MobileClient {
-    /// Reads the page of stored history before the transcript's first row from the host that stores it and puts it
-    /// in front. Needs no control: an observer pages too.
+    /// Reads the page before the transcript's first row and puts it in front. An observer can page too.
     pub fn load_earlier(&self) -> Result<(), MobileError> {
-        let (snapshot, input) = {
+        let (upto, session_path, input) = {
             let state = self.state.lock().unwrap();
             let session = state.session.as_ref().ok_or_else(|| failed("Detached"))?;
-            let snapshot = session.view.borrow().clone();
-            (snapshot, session.input.clone())
+            let snapshot = session.view.borrow();
+            let upto = snapshot.earlier.clone().ok_or_else(|| failed("There is no earlier history"))?;
+            (upto, snapshot.session_path.clone(), session.input.clone())
         };
-        let upto = snapshot.earlier.ok_or_else(|| failed("There is no earlier history"))?;
-        if snapshot.session_path.is_empty() {
+        if snapshot_token(&upto) {
+            let (reply, result) = oneshot::channel();
+            input
+                .try_send(Action::LoadSnapshotPage { upto, reply })
+                .map_err(|_| failed("Session busy or disconnected"))?;
+            return self
+                .runtime
+                .block_on(async { timeout(SNAPSHOT_PAGE_WAIT, result).await })
+                .map_err(|_| failed("Loading earlier history timed out"))?
+                .map_err(|_| failed("The session changed while the page was read"))?
+                .map_err(failed);
+        }
+        if session_path.is_empty() {
             return Err(failed("The agent has not said where its session is stored"));
         }
         let args = serde_json::to_value(PageArgs {
-            session: snapshot.session_path.into(),
+            session: session_path.into(),
             upto: Some(upto.clone()),
             budget: PAGE_BYTES,
         })

@@ -8,9 +8,92 @@ private extension Array {
     subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
 
-private extension UIFont {
-    func withWeight(_ weight: UIFont.Weight) -> UIFont {
-        UIFont(descriptor: fontDescriptor.addingAttributes([.traits: [UIFontDescriptor.TraitKey.weight: weight]]), size: 0)
+private final class AgentListCell: UITableViewCell {
+    static let reuse = "agentListRow"
+    private let title = UILabel()
+    private let location = UILabel()
+    private let status = UILabel()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let metadata = UIStackView()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        title.font = .preferredFont(forTextStyle: .body)
+        title.numberOfLines = 2
+        for label in [location, status] { label.font = .preferredFont(forTextStyle: .caption1) }
+        for label in [title, location, status] { label.adjustsFontForContentSizeCategory = true }
+        location.textColor = .secondaryLabel
+        location.lineBreakMode = .byTruncatingHead
+        status.setContentHuggingPriority(.required, for: .horizontal)
+        status.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let folder = UIImageView(image: UIImage(systemName: "folder", withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1)))
+        folder.tintColor = .tertiaryLabel
+        folder.adjustsImageSizeForAccessibilityContentSizeCategory = true
+        folder.setContentHuggingPriority(.required, for: .horizontal)
+        folder.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let project = UIStackView(arrangedSubviews: [folder, location])
+        project.alignment = .center
+        project.spacing = 4
+        accessoryView = UIView(frame: CGRect(origin: .zero, size: spinner.intrinsicContentSize))
+        [project, status].forEach(metadata.addArrangedSubview)
+        metadata.alignment = .center
+        metadata.spacing = 8
+        let column = UIStackView(arrangedSubviews: [metadata, title])
+        column.axis = .vertical
+        column.spacing = 2
+        column.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(column)
+        let margins = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            column.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
+            column.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
+            column.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            column.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+        isAccessibilityElement = true
+        updateLayout()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (cell: AgentListCell, _) in
+            cell.updateLayout()
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func updateLayout() {
+        let large = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+        metadata.axis = large ? .vertical : .horizontal
+        metadata.alignment = large ? .leading : .center
+        metadata.spacing = large ? 2 : 8
+        title.numberOfLines = large ? 0 : 2
+    }
+
+    func configure(id: String, name: String, cwd: String, project: String, detail: String, spokenDetail: String,
+                   color: UIColor, muted: Bool, progress: String?) {
+        title.text = name
+        title.textColor = muted ? .secondaryLabel : .label
+        location.text = project
+        status.text = detail
+        status.textColor = color
+        accessibilityIdentifier = id
+        accessibilityLabel = [name, cwd, spokenDetail].filter { !$0.isEmpty }.joined(separator: ", ")
+        spinner.accessibilityIdentifier = "\(id)-progress"
+        updateProgress(progress)
+    }
+
+    func updateProgress(_ progress: String?) {
+        let pending = progress != nil
+        if pending, let accessoryView {
+            spinner.frame = accessoryView.bounds
+            accessoryView.addSubview(spinner)
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+            spinner.removeFromSuperview()
+        }
+        selectionStyle = pending ? .none : .default
+        accessibilityValue = progress
     }
 }
 
@@ -32,11 +115,22 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     private var blocks: [Block] = []
     private var query = ""
     private var message: String?
+    private var hasOverview: Bool
+    private var listFailed = false
+    private var actionFailure: String?
     private var generation = 0
+    private var loading = false
+    private var loadingDestinations = false
+    private var pendingRows: [String: String] = [:]
+    private var settlingRows: Set<String> = []
+    private var resuming = false
+    private var openWhenResumed = false
+    private var addButton: UIBarButtonItem?
+    private let listSpinner = UIActivityIndicatorView(style: .medium)
+    private lazy var progressItem = UIBarButtonItem(customView: listSpinner)
     private var smokeRun = false
     private let relative = RelativeDateTimeFormatter()
     private var demo: Bool { AppModel.shared.isDemo }
-    private var baseTitle: String { demo ? "Sample workspace" : "Agents" }
 
     /// `scope` keeps remembered directories apart per host and profile, e.g. "host:port:profile".
     init(agents: [Agent], scope: String = "", destination: String = "", initial: Overview? = nil) {
@@ -46,8 +140,9 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         self.recents = RecentDirectories(scope: Self.recentScope(scope, destination))
         full = initial ?? Overview(agents: agents.map { AgentStatus($0) }, ended: [], warnings: [])
         shown = full
+        hasOverview = initial != nil || !agents.isEmpty
         super.init(style: .insetGrouped)
-        title = baseTitle
+        title = demo ? "Sample workspace" : "Agents"
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         // The scripted smoke run opens its agent at once; `-MuSmokeLifecycle` lets it exercise refresh too.
@@ -65,9 +160,17 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     override func viewDidLoad() {
         super.viewDidLoad()
         tableView.accessibilityIdentifier = "agents"
+        tableView.register(AgentListCell.self, forCellReuseIdentifier: AgentListCell.reuse)
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 56
+        relative.unitsStyle = .abbreviated
         let add = UIBarButtonItem(systemItem: .add, primaryAction: UIAction { [weak self] _ in self?.newAgent() })
         add.accessibilityIdentifier = "newAgent"
-        navigationItem.rightBarButtonItem = add
+        addButton = add
+        listSpinner.accessibilityIdentifier = "agentsLoading"
+        listSpinner.hidesWhenStopped = false
+        navigationItem.rightBarButtonItems = [add, progressItem]
+        updateListProgress()
         navigationItem.backButtonDisplayMode = .minimal
         let search = UISearchController(searchResultsController: nil)
         search.searchResultsUpdater = self
@@ -82,7 +185,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         tableView.keyboardDismissMode = .interactive
         refreshControl = UIRefreshControl()
         refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
-        updateBackground()
+        applyFilter()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -92,9 +195,27 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         if !demo { refreshDestinations() }
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        openWhenResumed = false
+    }
+
+    private var isCurrent: Bool { navigationController?.topViewController === self }
+
+    private var actionPresenter: UIViewController? {
+        guard isCurrent else { return nil }
+        guard let presentedViewController else { return self }
+        return presentedViewController === navigationItem.searchController && presentedViewController.presentedViewController == nil
+            ? presentedViewController : nil
+    }
+
     private func refreshDestinations() {
+        guard !loadingDestinations else { return }
+        loadingDestinations = true
         Lifecycle.destinations { [weak self] result in
-            guard let self, case .success(let found) = result else { return }
+            guard let self else { return }
+            self.loadingDestinations = false
+            guard case .success(let found) = result else { return }
             self.destinations = found
             self.updateDestinationMenu()
         }
@@ -119,21 +240,29 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             menu: UIMenu(title: "Destination", children: actions))
         item.accessibilityLabel = "Destination, \(current?.label ?? destination)"
         item.accessibilityIdentifier = "destination"
+        item.isEnabled = !switching && pendingRows.isEmpty
         navigationItem.leftBarButtonItem = item
     }
 
-    private var switching = false {
-        didSet {
-            tableView.isUserInteractionEnabled = !switching
-            navigationItem.leftBarButtonItem?.isEnabled = !switching
-            navigationItem.rightBarButtonItem?.isEnabled = !switching
-        }
+    private var switching = false
+
+    private func updateListProgress() {
+        let busy = loading || switching
+        listSpinner.accessibilityLabel = switching ? "Switching destination" : "Loading agents"
+        listSpinner.isAccessibilityElement = busy
+        listSpinner.alpha = busy ? 1 : 0
+        if busy { listSpinner.startAnimating() } else { listSpinner.stopAnimating() }
+        addButton?.isEnabled = !switching
+        navigationItem.leftBarButtonItem?.isEnabled = !switching && pendingRows.isEmpty
     }
 
     private func choose(_ d: Destination) {
-        guard !switching, tableView.isUserInteractionEnabled, d.name != destination else { return }
+        guard !switching, pendingRows.isEmpty, d.name != destination else { return }
         switching = true
         generation += 1
+        loading = false
+        refreshControl?.endRefreshing()
+        updateListProgress()
         Lifecycle.select(d.name) { [weak self] result in
             guard let self else { return }
             self.switching = false
@@ -143,11 +272,15 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                 self.recents = RecentDirectories(scope: Self.recentScope(self.scope, d.name))
                 self.full = Overview(agents: [], ended: [], warnings: [])
                 self.message = d.note.isEmpty ? nil : d.note
+                self.hasOverview = false
+                self.listFailed = false
+                self.actionFailure = nil
+                self.reload()
                 self.applyFilter()
                 self.updateDestinationMenu()
-                self.reload()
             case .failure(let error):
-                presentError(error, from: self, title: "Cannot switch destination")
+                self.updateListProgress()
+                self.recordFailure(error, title: "Cannot switch destination")
                 self.refreshDestinations()
             }
         }
@@ -166,21 +299,34 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     // MARK: data
 
     private func reload() {
-        generation += 1
+        if switching { refreshControl?.endRefreshing(); return }
+        guard !loading else { return }
+        loading = true
+        updateListProgress()
         let mine = generation
+        let settling = settlingRows
         let dirs = destination.isEmpty ? recents.all + full.agents.map(\.cwd) + ["~"] : []
         Lifecycle.overview(dirs: dirs) { [weak self] result in
             guard let self, mine == self.generation else { return }
+            self.loading = false
             self.refreshControl?.endRefreshing()
+            self.settlingRows.subtract(settling)
+            for id in settling { self.pendingRows[id] = nil }
             switch result {
             case .success(let overview):
                 self.full = overview
+                self.hasOverview = true
+                self.listFailed = false
                 self.message = overview.warnings.isEmpty ? nil : overview.warnings.joined(separator: "; ")
             case .failure(let error):
                 // Keep the last list: an unreachable host is not an empty one.
-                self.message = destination.isEmpty ? "Cannot reach the host: \(error)" : "Cannot list \(destination): \(error)"
+                self.listFailed = true
+                let target = self.destination.isEmpty ? "the host" : self.destination
+                self.message = "Cannot refresh \(target): \(inspectionMessage(error))"
             }
             self.applyFilter()
+            // A list that was already running when an action finished can still contain the old state.
+            if !self.settlingRows.isEmpty { self.reload() } else { self.updateListProgress() }
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-MuSmokeLifecycle") {
                 self.tableView.layoutIfNeeded()
@@ -221,11 +367,9 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         blocks.lastIndex { if case .agents = $0 { return true } else { return false } } ?? (blocks.isEmpty ? nil : 0)
     }
 
-    /// The last two path components, so a long directory still shows where it is.
-    private static func shortPath(_ path: String) -> String {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard parts.count > 3 else { return path }
-        return "…/" + parts.suffix(2).joined(separator: "/")
+    private func age(since timestamp: Int64) -> String? {
+        guard timestamp > 0 else { return nil }
+        return relative.localizedString(for: Date(timeIntervalSince1970: TimeInterval(timestamp)), relativeTo: Date())
     }
 
     func updateSearchResults(for searchController: UISearchController) {
@@ -238,10 +382,14 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             tableView.backgroundView = nil
             return
         }
-        let headline: String
-        var detail = message
+        let headline: String?
+        var detail = listMessage
         var offersStart = false
-        if !query.isEmpty {
+        if listFailed {
+            headline = "Cannot list agents"
+        } else if !hasOverview {
+            headline = nil
+        } else if !query.isEmpty {
             headline = "No matching sessions"
             detail = detail ?? "Nothing matches “\(query)”."
         } else if demo {
@@ -252,15 +400,19 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             detail = detail ?? "Start one in a directory on \(destination.isEmpty ? "the host" : destination)."
             offersStart = true
         }
+        guard headline != nil || detail != nil else {
+            tableView.backgroundView = nil
+            return
+        }
         let label = UILabel()
         label.numberOfLines = 0
         label.textAlignment = .center
         label.adjustsFontForContentSizeCategory = true
         let text = NSMutableAttributedString(
-            string: headline, attributes: [.font: UIFont.preferredFont(forTextStyle: .headline), .foregroundColor: UIColor.label])
+            string: headline ?? "", attributes: [.font: UIFont.preferredFont(forTextStyle: .headline), .foregroundColor: UIColor.label])
         if let detail {
             text.append(NSAttributedString(
-                string: "\n" + detail,
+                string: (headline == nil ? "" : "\n") + detail,
                 attributes: [.font: UIFont.preferredFont(forTextStyle: .subheadline), .foregroundColor: UIColor.secondaryLabel]))
         }
         label.attributedText = text
@@ -304,73 +456,58 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch blocks[section] {
-        case .agents(let group):
-            if blocks.count == 1, group == .other { return "Agents" }
-            let count = agents(group).count
-            return count > 1 ? "\(group.title) · \(count)" : group.title
-        case .ended:
-            return "Recent sessions"
+        case .agents(let group): return "\(group.title) · \(agents(group).count)"
+        case .ended: return "Recent · \(shown.ended.count)"
         }
+    }
+
+    private var listMessage: String? {
+        [actionFailure, message].compactMap { $0 }.joined(separator: "\n").nilIfEmpty
     }
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
         guard section == footerSection else { return nil }
         let note = demo ? "Simulated replies; nothing here changes real files." : nil
-        return [note, message].compactMap { $0 }.joined(separator: "\n").nilIfEmpty
+        return [note, listMessage].compactMap { $0 }.joined(separator: "\n").nilIfEmpty
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
-        var content = cell.defaultContentConfiguration()
-        let badge = UILabel()
-        badge.font = .preferredFont(forTextStyle: .caption1)
-        badge.adjustsFontForContentSizeCategory = true
+        let cell = tableView.dequeueReusableCell(withIdentifier: AgentListCell.reuse, for: indexPath) as! AgentListCell
         if let a = agent(at: indexPath) {
-            content.text = a.displayName
-            content.textProperties.font = .preferredFont(forTextStyle: a.state == "waiting" ? .headline : .body)
-            var detail = Self.shortPath(a.cwd)
-            if !a.controller.isEmpty { detail += " · \(a.controller)" }
-            if !a.note.isEmpty { detail += " · unavailable" }
-            content.secondaryText = detail
-            content.secondaryTextProperties.numberOfLines = 2
-            content.image = UIImage(systemName: a.stateSymbol)
-            content.imageProperties.tintColor = a.stateColor
-            content.imageProperties.maximumSize = CGSize(width: 22, height: 22)
-            badge.text = a.badge.text
-            if a.state == "waiting" { badge.font = badge.font.withWeight(.semibold) }
-            badge.textColor = a.badge.color
-            cell.accessibilityIdentifier = "agent-\(a.id)"
+            let badge = a.badge
+            let started = age(since: a.started)
+            let detail = badge.text == "Idle" ? started ?? badge.text : badge.text
+            let spoken = [badge.text, started.map { "Started \($0)" }, a.controller.nilIfEmpty.map { "Attached: \($0)" }]
+                .compactMap { $0 }.joined(separator: ", ")
+            let project = a.agent.projectName
+            let location = [project.nilIfEmpty, a.controller.nilIfEmpty].compactMap { $0 }.joined(separator: " · ")
+            cell.configure(id: a.listRowID, name: a.listTitle, cwd: a.cwd, project: location.nilIfEmpty ?? "—",
+                           detail: detail, spokenDetail: spoken, color: badge.color,
+                           muted: a.listTitle == Agent.firstMessageTitle, progress: pendingRows[a.listRowID])
         } else {
-            let s = shown.ended[indexPath.row]
-            content.text = s.title.isEmpty ? s.id : s.title
-            let when = relative.localizedString(for: Date(timeIntervalSince1970: TimeInterval(s.modified)), relativeTo: Date())
-            content.secondaryText = "\(Self.shortPath(s.cwd)) · \(when)"
-            content.image = UIImage(systemName: "clock.arrow.circlepath")
-            content.imageProperties.tintColor = .tertiaryLabel
-            content.imageProperties.maximumSize = CGSize(width: 22, height: 22)
-            badge.text = "Ended"
-            badge.textColor = .secondaryLabel
-            cell.accessibilityIdentifier = "ended-\(s.id)"
+            let session = shown.ended[indexPath.row]
+            let when = age(since: session.modified)
+            let project = session.cwd.split(separator: "/").last.map(String.init) ?? session.cwd
+            cell.configure(id: session.listRowID, name: session.listTitle, cwd: session.cwd,
+                           project: project.nilIfEmpty ?? "—", detail: when ?? "Ended",
+                           spokenDetail: when.map { "Ended, updated \($0)" } ?? "Ended", color: .secondaryLabel,
+                           muted: false, progress: pendingRows[session.listRowID])
         }
-        content.secondaryTextProperties.color = .secondaryLabel
-        cell.contentConfiguration = content
-        badge.sizeToFit()
-        cell.accessoryView = badge
-        badge.accessibilityLabel = "Status \(badge.text ?? "")"
-        cell.accessoryType = .none
         return cell
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        guard !switching else { return }
         navigationItem.searchController?.searchBar.resignFirstResponder()
         if let a = agent(at: indexPath) {
+            guard pendingRows[a.listRowID] == nil else { return }
             if a.state == "locked", a.note.isEmpty {
                 confirmUnlock(a)
                 return
             }
             guard a.note.isEmpty else {
-                presentError(MobileError.Failed(message: a.note), from: self, title: "Cannot open “\(a.title.isEmpty ? a.id : a.title)”")
+                presentError(MobileError.Failed(message: a.note), from: self, title: "Cannot open “\(a.listTitle)”")
                 return
             }
             open(a.agent, smoke: false)
@@ -384,7 +521,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     }
 
     override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let a = agent(at: indexPath) else { return nil }
+        guard !switching, let a = agent(at: indexPath), pendingRows[a.listRowID] == nil else { return nil }
         let swipes = actions(for: a).reversed().map { action in
             // Confirmation is still pending; the table must not animate a deletion.
             let item = UIContextualAction(style: .normal, title: action.rawValue) { [weak self] _, _, done in
@@ -394,6 +531,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             item.backgroundColor = action == .stop ? .systemRed : action == .restart ? .systemIndigo : .systemOrange
             return item
         }
+        guard !swipes.isEmpty else { return nil }
         let config = UISwipeActionsConfiguration(actions: swipes)
         config.performsFirstActionWithFullSwipe = false
         return config
@@ -403,8 +541,12 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         if case .ended = blocks[safe: indexPath.section] {
             let s = shown.ended[indexPath.row]
             return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
-                UIMenu(children: [
-                    UIAction(title: "Resume", image: UIImage(systemName: "play")) { _ in self?.resume(s) },
+                guard let self else { return nil }
+                let blocked = self.switching || self.resuming || self.pendingRows[s.listRowID] != nil
+                return UIMenu(children: [
+                    UIAction(title: "Resume", image: UIImage(systemName: "play"), attributes: blocked ? .disabled : []) { _ in
+                        self.resume(s)
+                    },
                     UIAction(title: "Copy Directory", image: UIImage(systemName: "doc.on.doc")) { _ in UIPasteboard.general.string = s.cwd },
                 ])
             })
@@ -412,18 +554,20 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         guard let a = agent(at: indexPath) else { return nil }
         return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
             guard let self else { return nil }
-            let all = self.actions(for: a)
+            let blocked = self.switching || self.pendingRows[a.listRowID] != nil
             var children: [UIMenuElement] = []
             if a.state != "locked", a.note.isEmpty {
-                children.append(UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right.square")) { _ in
+                children.append(UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right.square"), attributes: blocked ? .disabled : []) { _ in
                     self.open(a.agent, smoke: false)
                 })
             }
             children.append(UIAction(title: "Copy Directory", image: UIImage(systemName: "doc.on.doc")) { _ in
                 UIPasteboard.general.string = a.cwd
             })
-            for action in all {
-                let item = UIAction(title: action.rawValue, attributes: action == .stop ? .destructive : []) { _ in
+            for action in self.actions(for: a) {
+                var attributes: UIMenuElement.Attributes = action == .stop ? .destructive : []
+                if blocked { attributes.insert(.disabled) }
+                let item = UIAction(title: action.rawValue, attributes: attributes) { _ in
                     self.confirm(action, a)
                 }
                 if action == .stop {
@@ -438,22 +582,51 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     // MARK: actions
 
+    private func setProgress(_ progress: String?, row id: String) {
+        pendingRows[id] = progress
+        let cell = tableView.visibleCells.first { $0.accessibilityIdentifier == id } as? AgentListCell
+        cell?.updateProgress(progress)
+        navigationItem.leftBarButtonItem?.isEnabled = !switching && pendingRows.isEmpty
+    }
+
+    private func settle(_ id: String) {
+        guard navigationController?.viewControllers.contains(where: { $0 === self }) == true else { return }
+        settlingRows.insert(id)
+        setProgress("Refreshing agents", row: id)
+        reload()
+    }
+
+    private func recordFailure(_ error: Error, title: String) {
+        actionFailure = "\(title): \(inspectionMessage(error))"
+        applyFilter()
+        if let actionPresenter { presentError(error, from: actionPresenter, title: title) }
+    }
+
     private func confirm(_ action: Lifecycle.Action, _ a: AgentStatus) {
-        let name = a.title.isEmpty ? a.id : a.title
+        let id = a.listRowID
+        guard !switching, pendingRows[id] == nil, let actionPresenter else { return }
+        let name = a.listTitle
         let alert = UIAlertController(title: "\(action.rawValue) “\(name)”?", message: action.message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Not Now", style: .cancel))
         alert.addAction(UIAlertAction(title: action.rawValue, style: action == .stop ? .destructive : .default) { [weak self] _ in
-            Lifecycle.perform(action, id: a.id) { error in
+            guard let self, !self.switching, self.pendingRows[id] == nil else { return }
+            self.actionFailure = nil
+            self.setProgress(action.accessibilityProgress, row: id)
+            Lifecycle.perform(action, id: a.id) { [weak self] error in
                 guard let self else { return }
-                if let error { presentError(error, from: self, title: "\(action.rawValue) failed") }
-                self.reload()
+                if let error {
+                    self.setProgress(nil, row: id)
+                    self.recordFailure(error, title: "\(action.rawValue) failed")
+                } else {
+                    self.settle(id)
+                }
             }
         })
-        present(alert, animated: true)
+        actionPresenter.present(alert, animated: true)
     }
 
     private func confirmUnlock(_ a: AgentStatus) {
-        let name = a.title.isEmpty ? a.id : a.title
+        let name = a.listTitle
         let alert = UIAlertController(
             title: "Unlock “\(name)”?",
             message: "Its saved credentials are encrypted. This device's SSH key unlocks them if the agent lists it. "
@@ -481,32 +654,40 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     }
 
     private func newAgent() {
-        guard !switching else { return }
-        let draft = DraftAgentViewController(recents: recents, destination: destination) { [weak self] agent in
-            self?.dismiss(animated: true) { self?.open(agent, smoke: false) }
+        guard !switching, let actionPresenter else { return }
+        let draft = DraftAgentViewController(recents: recents, destination: destination) { [weak self, weak actionPresenter] agent in
+            actionPresenter?.dismiss(animated: true) { self?.open(agent, smoke: false) }
         }
         let nav = UINavigationController(rootViewController: draft)
-        present(nav, animated: true)
+        actionPresenter.present(nav, animated: true)
     }
 
     private func resume(_ session: EndedSession) {
-        tableView.isUserInteractionEnabled = false
-        title = "Resuming…"
+        let id = session.listRowID
+        guard isCurrent, !switching, !resuming, pendingRows[id] == nil else { return }
+        resuming = true
+        openWhenResumed = true
+        actionFailure = nil
+        setProgress("Resuming session", row: id)
         Lifecycle.resume(session) { [weak self] result in
             guard let self else { return }
-            self.tableView.isUserInteractionEnabled = true
-            self.title = self.baseTitle
+            self.resuming = false
+            let shouldOpen = self.openWhenResumed
+            self.openWhenResumed = false
             switch result {
             case .success(let agent):
                 self.recents.remember(session.cwd)
-                self.open(agent, smoke: false)
+                self.settle(id)
+                if shouldOpen, self.actionPresenter != nil { self.open(agent, smoke: false) }
             case .failure(let error):
-                presentError(error, from: self, title: "Could not resume")
+                self.setProgress(nil, row: id)
+                self.recordFailure(error, title: "Could not resume")
             }
         }
     }
 
     private func open(_ agent: Agent, smoke: Bool) {
+        guard isCurrent, !switching, pendingRows[agent.listRowID] == nil else { return }
         let workspace = WorkspaceViewController(
             scope: scope, destination: destination, agent: agent, smoke: smoke, drafts: drafts)
         navigationController?.pushViewController(workspace, animated: !smoke)

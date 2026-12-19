@@ -43,7 +43,7 @@ async fn real_agent() {
         let binary = std::env::var_os("MU_TEST_BINARY").unwrap();
         let contracts = Command::new(&binary).arg("contracts").output().await.unwrap();
         let contracts: Value = serde_json::from_slice(&contracts.stdout).unwrap();
-        let shared = contracts["wire"].as_u64().unwrap() >= 37;
+        let shared = contracts["wire"].as_u64().unwrap() >= 38;
         let mut agent = Command::new(binary)
             .args(["agent", "--model", "anthropic/claude-sonnet-5-5"])
             .env_clear()

@@ -266,24 +266,24 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
         tokio::select! {
             res = &mut fut => break res,
             changed = recv_opt(&mut q.config_changes) => q.config_changed(changed),
-            c = q.rx.recv(), if open => match c {
-                Some(Command::KillJobs(id)) => {
+            c = q.rx.recv(), if open => match c.map(Command::split_origin) {
+                Some((_, Command::KillJobs(id))) => {
                     let n = q.jobs.as_ref().map_or(0, |j| j.kill(id.as_deref()));
                     let _ = q.events.send(AgentEvent::Notice(format!("killed {n} job(s)")));
                 }
-                Some(Command::SetPermissionMode(m)) => {
+                Some((_, Command::SetPermissionMode(m))) => {
                     // The gate checks per call, so this applies to the next call of this turn.
                     q.perms.set_mode(m);
                     announce_mode(&q.events, m);
                 }
-                Some(Command::ReloadConfig) => q.reload_config(true),
-                Some(Command::Compact(focus)) => {
+                Some((_, Command::ReloadConfig)) => q.reload_config(true),
+                Some((_, Command::Compact(focus))) => {
                     q.inbox.borrow_mut().compact = Some(focus);
                 }
-                Some(Command::SetModel(sel)) => {
+                Some((_, Command::SetModel(sel))) => {
                     q.inbox.borrow_mut().model = Some(sel);
                 }
-                Some(Command::Cancel) => {
+                Some((_, Command::Cancel)) => {
                     // Esc drops a compaction queued for this turn along with the turn itself.
                     let n = q.backlog.len();
                     q.backlog.retain(|c| !matches!(c, Command::Compact(_)));
@@ -293,7 +293,7 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                     }
                     q.inbox.borrow().cancel.cancel();
                 }
-                Some(c @ (Command::SetThinking(_) | Command::CycleThinking)) => {
+                Some((_, c @ (Command::SetThinking(_) | Command::CycleThinking))) => {
                     let t = match c {
                         Command::SetThinking(t) => t,
                         Command::CycleThinking => q.live.get().cycle(),
@@ -305,25 +305,25 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                     let _ = q.events.send(AgentEvent::ThinkingLevel(t));
                     q.backlog.push_back(Command::SetThinking(t));
                 }
-                Some(Command::Interrupt(i)) => {
+                Some((origin, Command::Interrupt(i))) => {
                     if let Some(j) = &q.jobs {
                         j.interrupt_wait();
                     }
-                    steer_now(Command::Steer(i), &q.inbox, &q.events);
+                    steer_now(Command::Steer(i), origin, &q.inbox, &q.events);
                     let mut ib = q.inbox.borrow_mut();
                     ib.urgent = true;
                     ib.tool_cancel.cancel();
                 }
-                Some(c @ (Command::Prompt(_) | Command::Steer(_) | Command::FollowUp(_)))
+                Some((origin, c @ (Command::Prompt(_) | Command::Steer(_) | Command::FollowUp(_))))
                     if q.jobs.as_ref().is_some_and(|j| j.interrupt_wait()) =>
                 {
                     // An active interruptible wait is released by the new message, which steers the
                     // turn; the work behind the wait keeps running.
-                    steer_now(c, &q.inbox, &q.events);
+                    steer_now(c, origin, &q.inbox, &q.events);
                 }
-                Some(other) => {
-                    if let Err(c) = inbox_cmd(other, &q.inbox, &q.events) {
-                        q.backlog.push_back(c);
+                Some((origin, other)) => {
+                    if let Err(c) = inbox_cmd(other, origin, &q.inbox, &q.events) {
+                        q.backlog.push_back(c.with_origin(origin));
                     }
                 }
                 None => open = false,
@@ -654,13 +654,14 @@ impl Agent {
 
     /// Runs one command. `false` ends the run loop.
     async fn command(&mut self, cmd: Command, q: &mut Queue) -> bool {
+        let (origin, cmd) = cmd.split_origin();
         let cmd = match cmd {
             Command::Steer(i) | Command::Interrupt(i) | Command::FollowUp(i) => {
                 // Only a running turn takes queued input; an idle one goes back to the composer.
-                self.emit(AgentEvent::QueuedDropped(vec![i]));
+                self.emit(AgentEvent::QueuedDropped(vec![i]).to_origin(origin));
                 return true;
             }
-            other => match inbox_cmd(other, &self.ports.inbox, &self.ports.events) {
+            other => match inbox_cmd(other, origin, &self.ports.inbox, &self.ports.events) {
                 Ok(()) => return true,
                 Err(c) => c,
             },
@@ -674,6 +675,7 @@ impl Agent {
             | Command::Stop => {
                 unreachable!("queue and stop commands are handled above")
             }
+            Command::From { .. } => unreachable!("split above"),
             Command::Prompt(t) => drive(self.turn(Some(t)), q).await,
             Command::Retry => drive(self.retry(), q).await,
             Command::EnsureSession => {
@@ -710,8 +712,8 @@ impl Agent {
                 }
             }
             Command::Fork => self.fork().await,
-            Command::ListRewind => self.list_rewind(),
-            Command::Rewind(id) => self.rewind(&id).await,
+            Command::ListRewind => self.list_rewind(origin),
+            Command::Rewind(id) => self.rewind(&id, origin).await,
             Command::Mode { name, prompt } => {
                 let on = self.plan.mode.as_ref().is_some_and(|m| m.name == name);
                 match (on, prompt) {

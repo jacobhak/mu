@@ -10,6 +10,25 @@ final class ComposerFlowUITests: XCTestCase {
         app.launch()
     }
 
+    func testDraftFolderCanBeInspectedWithoutStartingAnAgent() {
+        app.buttons["sampleWorkspace"].tap()
+        let add = app.buttons["newAgent"]
+        XCTAssertTrue(add.waitForExistence(timeout: 20))
+        add.tap()
+        let folder = app.textFields["draftDirectory"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10))
+        XCTAssertTrue(folder.isHittable)
+        XCTAssertTrue(app.buttons["startAgent"].isHittable)
+        let suggestion = app.cells["dir-/home/demo/code/"]
+        XCTAssertTrue(suggestion.waitForExistence(timeout: 10))
+        shot("03-new-agent")
+        suggestion.tap()
+        XCTAssertEqual(folder.value as? String, "/home/demo/code/")
+        app.buttons["Close"].tap()
+        XCTAssertTrue(folder.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.cells["agent-release-docs"].isHittable)
+    }
+
     func testSwipeBackFromReviewReturnsToConversationThenList() {
         let row = openAgent("notes-sync")
         let review = app.buttons["review"]

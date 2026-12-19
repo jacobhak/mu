@@ -13,7 +13,8 @@ use mu_base::events::{
 use mu_base::models::Thinking;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, SecretRequest};
 use mu_base::wire::{
-    AgentLine, ClientLine, MIN_WIRE, Role, WIRE, WireCommand, WireEvent, event_line, from_line, to_line,
+    AgentLine, ClientLine, History, MIN_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand,
+    WireEvent, event_line, from_line, to_line,
 };
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use russh::server::{self, Auth, Server as _, Session, VerifiedPublicKey};
@@ -77,7 +78,7 @@ struct Host {
 #[derive(Default)]
 struct Resume {
     client: Option<String>,
-    /// Echoed prompts in order: the history a reconnecting client is sent.
+    /// The three prompts in order, as seen by the agent even when the receipts do not make it back.
     history: Vec<String>,
     /// Messages the agent enqueued without sending a receipt: their ids and text.
     unreceipted: Vec<(u64, String)>,
@@ -407,7 +408,9 @@ async fn resume_script(
 ) -> Result<()> {
     let mut lines = Lines { rx, buf: Vec::new() };
     let first = lines.next().await?.context("client closed before its hello")?;
-    let ClientLine::Hello { host_only: false, role, take, reconnect, client, .. } = from_line(&first)? else {
+    let ClientLine::Hello { host_only: false, role, take, reconnect, client, wire, snapshot, history, .. } =
+        from_line(&first)?
+    else {
         bail!("expected an agent hello");
     };
     anyhow::ensure!(!take, "a hello must never force control");
@@ -415,6 +418,7 @@ async fn resume_script(
         return legacy_script(lines, handle, channel, role).await;
     }
     anyhow::ensure!(role == Role::Control, "expected a controlling hello");
+    anyhow::ensure!(wire >= SNAPSHOT_WIRE && snapshot && history == History::Recent(0), "expected a snapshot hello");
     let (again, history) = {
         let mut s = state.lock().unwrap();
         // A hello that does not say it reconnects starts a new journey.
@@ -433,11 +437,11 @@ async fn resume_script(
     });
     let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
     send(handle, channel, to_line(&hello)).await?;
-    send(handle, channel, status("Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     send(handle, channel, event_line(WireEvent::Event(AgentEvent::Role { control: true, controller: None }))).await?;
-    for text in history {
-        send(handle, channel, event(AgentEvent::user_prompt(text))).await?;
-    }
+    let blocks = history.into_iter().map(|text| vec![AgentEvent::user_prompt(text)]).collect();
+    let data = serde_json::to_value(SnapshotPage { blocks, earlier: None })?;
+    send(handle, channel, to_line(&AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data })).await?;
+    send(handle, channel, status("Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     send(handle, channel, event_line(WireEvent::CaughtUp)).await?;
 
     if name == "keep-2" {
@@ -509,7 +513,12 @@ async fn resume_script(
     while let Some(line) = lines.next().await? {
         match from_line(&line)? {
             ClientLine::Message { id, command: Command::Prompt(input) } => {
-                state.lock().unwrap().history.push(input.text.clone());
+                {
+                    let mut s = state.lock().unwrap();
+                    let expected = ["first", "second", "third"].get(s.history.len()).copied();
+                    anyhow::ensure!(expected == Some(input.text.as_str()), "unexpected prompt in resume journey");
+                    s.history.push(input.text.clone());
+                }
                 if input.text == "first" {
                     send(handle, channel, to_line(&AgentLine::Receipt { id, accepted: true })).await?;
                     send(handle, channel, event(AgentEvent::user_prompt(input.text))).await?;
@@ -539,7 +548,7 @@ async fn legacy_script(mut lines: Lines, handle: &server::Handle, channel: Chann
         "home": "/home/smoke", "profile_home": "/home/smoke/.mu", "tmp": "/tmp", "cwd": "/home/smoke/work",
         "profile": null, "process_token": RESUME_TOKEN,
     });
-    let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
+    let hello = AgentLine::Hello { wire: SNAPSHOT_WIRE - 1, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
     send(handle, channel, to_line(&hello)).await?;
     send(handle, channel, status("Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     let controller = mu_base::live::ClientInfo { host: "desk".into(), since: 1, client_id: None, observer: false };

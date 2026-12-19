@@ -7,9 +7,12 @@
 //! still waiting for an answer, then `CaughtUp` and any model retry still in backoff.
 
 use crate::events::{AgentEvent, Command, answers_line, decision_line};
-use crate::wire::{AgentAdapter, AgentLine, WireCommand, WireEvent, event_line, from_line};
+use crate::wire::{AgentAdapter, AgentLine, WireCommand, WireEvent, event_line, from_line, to_line};
 use std::collections::BTreeMap;
 use std::time::Instant;
+
+mod snapshot;
+use snapshot::{JobTails, Transcript};
 
 /// The turn log is bounded: past either limit whole blocks are dropped from the front.
 const MAX_EVENTS: usize = 20_000;
@@ -87,6 +90,8 @@ pub struct Catchup {
     /// The turn in progress: each event's line and whether a log may be cut after it.
     turn: Vec<(bool, String)>,
     turn_bytes: usize,
+    transcript: Transcript,
+    job_tails: JobTails,
     /// The retry's index in the turn log and when its backoff expires.
     retry: Option<(usize, Instant)>,
     cut: bool,
@@ -152,7 +157,8 @@ impl Catchup {
             | WireEvent::PtyOpen { id, .. } => Some((*id, matches!(wire, WireEvent::PtyOpen { .. }))),
             _ => None,
         };
-        let line = event_line(wire);
+        let frame = AgentLine::Event(wire);
+        let line = to_line(&frame);
         match request {
             Some((id, pty)) => {
                 self.requests.insert(id, Request { line: line.clone(), pty });
@@ -164,6 +170,7 @@ impl Catchup {
                 if let Some(leaf) = mark {
                     self.turn.clear();
                     self.turn_bytes = 0;
+                    self.transcript = Transcript::default();
                     self.cut = false;
                     self.base = Some(leaf);
                 } else if self.base.is_some() {
@@ -174,8 +181,17 @@ impl Catchup {
                     if ends {
                         self.turn.clear();
                         self.turn_bytes = 0;
+                        self.transcript = Transcript::default();
                         self.cut = false;
                         self.base = None;
+                    }
+                }
+                if let AgentLine::Event(WireEvent::Event(e)) = frame {
+                    match e {
+                        AgentEvent::Jobs(jobs) => self.job_tails.jobs(&jobs),
+                        AgentEvent::JobOutput { id, tail } => self.job_tails.output(id, tail),
+                        e if self.base.is_some() => self.transcript.event(e),
+                        _ => {}
                     }
                 }
                 if let Some(s) = state {
@@ -223,15 +239,20 @@ impl Catchup {
         let out = self.adapter.command(c);
         self.forget_answered();
         let line = said.filter(|(w, _)| !self.adapter.is_parked(w.id)).map(|(w, answer)| {
-            let line = event_line(WireEvent::Answered {
+            let answered = WireEvent::Answered {
                 id: w.id,
                 approval: w.kind == Wait::Approval,
                 summary: w.summary,
                 host: host.to_string(),
                 answer,
-            });
+            };
+            let frame = AgentLine::Event(answered);
+            let line = to_line(&frame);
             if self.base.is_some() {
                 self.log(false, line.clone());
+                if let AgentLine::Event(WireEvent::Answered { approval, summary, host, answer, .. }) = frame {
+                    self.transcript.event(AgentEvent::Answered { approval, summary, host, answer });
+                }
             }
             line
         });
@@ -244,9 +265,45 @@ impl Catchup {
         self.waiting.retain(|id, _| adapter.is_parked(*id));
     }
 
+    /// Reopen only the live terminals when their input moves to another connection.
+    pub fn terminals(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.requests.iter().filter(|(_, r)| r.pty).map(|(id, r)| (*id, r.line.as_str()))
+    }
+
+    pub fn has_request(&self, id: u64) -> bool {
+        self.requests.contains_key(&id)
+    }
+
+    pub fn is_terminal(&self, id: u64) -> bool {
+        self.requests.get(&id).is_some_and(|r| r.pty)
+    }
+
     /// The questions, approvals, reviews and web setups that wait for an answer, oldest first.
     pub fn waiting(&self) -> Vec<Waiting> {
-        self.waiting.values().cloned().collect()
+        self.waiting.values().filter(|w| !self.adapter.is_canceled(w.id)).cloned().collect()
+    }
+
+    /// Waits until the agent stops waiting for a request (its turn or call was canceled), forgets it, and
+    /// returns the lines that close its dialog on every client. Cancel safe.
+    pub async fn canceled(&mut self) -> Vec<String> {
+        std::future::poll_fn(|cx| self.adapter.poll_canceled(cx)).await;
+        self.forget_answered();
+        let ids = self.requests.keys().copied().collect();
+        let mut out = vec![event_line(WireEvent::Pending { ids })];
+        // `Pending` is no event to a front end; a repeated status makes it look at its dialogs.
+        out.extend(self.last.get(&State::Status).cloned());
+        out
+    }
+
+    /// The requests a client that attaches now is sent.
+    fn shown_requests(&self, skip_terminal: bool) -> (Vec<u64>, impl Iterator<Item = String>) {
+        let shown: Vec<(u64, &Request)> = self
+            .requests
+            .iter()
+            .filter(|(id, r)| !(skip_terminal && r.pty) && !self.adapter.is_canceled(**id))
+            .map(|(id, r)| (*id, r))
+            .collect();
+        (shown.iter().map(|(id, _)| *id).collect(), shown.into_iter().map(|(_, r)| r.line.clone()))
     }
 
     /// The session entry the running turn began after, `None` when no turn runs. `Some(None)` is a turn
@@ -255,19 +312,28 @@ impl Catchup {
         self.base.as_ref().map(|l| l.as_deref())
     }
 
+    /// The stored conversation followed by the materialized blocks of the active turn.
+    pub fn snapshot_blocks(&self, history: Vec<AgentEvent>) -> Vec<Vec<AgentEvent>> {
+        let mut blocks: Vec<_> = Transcript::history(history).into_blocks().collect();
+        if self.transcript.cut {
+            blocks.push(vec![AgentEvent::Notice(TRUNCATED.into())]);
+        }
+        blocks.extend(self.transcript.copy_blocks());
+        blocks
+    }
+
     /// The lines that bring a newly attached client level, after `history` (the stored conversation up to
     /// `turn_base`, as lines).
     pub fn catch_up(&self, history: Vec<String>) -> Vec<String> {
         self.catch_up_as(history, false)
     }
 
-    /// `catch_up` for a client that `observer`s (it only watches): a terminal waits for the controller, so it
-    /// is not sent to one.
-    pub fn catch_up_as(&self, history: Vec<String>, observer: bool) -> Vec<String> {
-        self.catch_up_as_at(history, observer, Instant::now())
+    /// Only the first interactive connection receives live terminal requests.
+    pub fn catch_up_as(&self, history: Vec<String>, skip_terminal: bool) -> Vec<String> {
+        self.catch_up_as_at(history, skip_terminal, Instant::now())
     }
 
-    fn catch_up_as_at(&self, history: Vec<String>, observer: bool, now: Instant) -> Vec<String> {
+    fn catch_up_as_at(&self, history: Vec<String>, skip_terminal: bool, now: Instant) -> Vec<String> {
         let retry = self.retry.and_then(|(i, until)| {
             let left = until.saturating_duration_since(now);
             if left.is_zero() {
@@ -291,9 +357,9 @@ impl Catchup {
             }
         }
         out.extend(self.last.values().cloned());
-        let shown: Vec<(&u64, &Request)> = self.requests.iter().filter(|(_, r)| !(observer && r.pty)).collect();
-        out.push(event_line(WireEvent::Pending { ids: shown.iter().map(|(id, _)| **id).collect() }));
-        out.extend(shown.iter().map(|(_, r)| r.line.clone()));
+        let (ids, requests) = self.shown_requests(skip_terminal);
+        out.push(event_line(WireEvent::Pending { ids }));
+        out.extend(requests);
         out.push(event_line(WireEvent::CaughtUp));
         // Only the active retry crosses the live boundary; historical notices keep their original delay.
         out.extend(retry.map(|(_, line)| line));
@@ -302,15 +368,27 @@ impl Catchup {
 
     /// The catch-up of a client that only follows the agent (`History::None`): the agent's state, no conversation.
     /// The latest status, jobs, queue, todo, permission mode, thinking level and directory; a `TurnStart` when a
-    /// turn runs (its events are not sent); the requests that wait; then `CaughtUp`. `observer` as in `catch_up_as`.
-    pub fn catch_up_state(&self, observer: bool) -> Vec<String> {
+    /// turn runs (its events are not sent); the requests that wait; then `CaughtUp`.
+    pub fn catch_up_state(&self, skip_terminal: bool) -> Vec<String> {
+        self.state_lines(skip_terminal, false)
+    }
+
+    /// Current state following a transcript snapshot, including the latest output tail of each visible job.
+    pub fn snapshot_state(&self, skip_terminal: bool) -> Vec<String> {
+        self.state_lines(skip_terminal, true)
+    }
+
+    fn state_lines(&self, skip_terminal: bool, output: bool) -> Vec<String> {
         let mut out: Vec<String> = self.last.values().cloned().collect();
+        if output {
+            out.extend(self.job_tails.lines());
+        }
         if self.base.is_some() {
             out.push(event_line(WireEvent::Event(AgentEvent::TurnStart)));
         }
-        let shown: Vec<(&u64, &Request)> = self.requests.iter().filter(|(_, r)| !(observer && r.pty)).collect();
-        out.push(event_line(WireEvent::Pending { ids: shown.iter().map(|(id, _)| **id).collect() }));
-        out.extend(shown.iter().map(|(_, r)| r.line.clone()));
+        let (ids, requests) = self.shown_requests(skip_terminal);
+        out.push(event_line(WireEvent::Pending { ids }));
+        out.extend(requests);
         out.push(event_line(WireEvent::CaughtUp));
         out
     }
@@ -371,6 +449,147 @@ mod tests {
     fn start(c: &mut Catchup, leaf: &str) {
         c.event(AgentEvent::TurnMark { leaf: Some(leaf.into()) });
         c.event(AgentEvent::TurnStart);
+    }
+
+    #[test]
+    fn snapshot_assembles_tool_blocks_and_prose_without_state_or_requests() {
+        let mut c = Catchup::new();
+        start(&mut c, "entry");
+        c.event(AgentEvent::ToolCallStart { id: "a".into(), name: "bash".into(), builtin: true });
+        c.event(AgentEvent::ToolCallDelta { id: "a".into(), json: r#"{"command":"make"}"#.into() });
+        c.event(AgentEvent::Notice("waiting to run".into()));
+        c.event(AgentEvent::ToolStart {
+            id: "a".into(),
+            name: "bash".into(),
+            args: serde_json::json!({"command": "make"}),
+            builtin: true,
+        });
+        c.event(AgentEvent::ToolOutput { id: "a".into(), chunk: "old output".into() });
+        let mut output = ToolOutput::ok("made it");
+        output.images.push(crate::message::Image { data: "bulk image".into(), ..Default::default() });
+        c.event(AgentEvent::ToolEnd { id: "a".into(), name: "bash".into(), output });
+        c.event(AgentEvent::Status(StatusSnapshot { model_id: "old".into(), ..Default::default() }));
+        c.event(AgentEvent::Status(StatusSnapshot { model_id: "new".into(), ..Default::default() }));
+        let (reply, _rx) = oneshot::channel();
+        c.event(AgentEvent::WebSetup { reply });
+        c.event(AgentEvent::Thinking("look".into()));
+        c.event(AgentEvent::Thinking("ing".into()));
+        c.event(AgentEvent::BlockEnd);
+        c.event(text("still "));
+        c.event(text("working"));
+
+        let history = vec![AgentEvent::user_prompt("hello"), text("a"), text("b")];
+        let blocks = c.snapshot_blocks(history);
+        assert_eq!(blocks.len(), 6);
+        assert!(matches!(&blocks[0][..], [AgentEvent::UserPrompt { text, .. }] if text == "hello"));
+        assert!(matches!(&blocks[1][..], [AgentEvent::Text(s), AgentEvent::BlockEnd] if s == "ab"));
+        assert!(matches!(&blocks[2][..], [AgentEvent::ToolStart { args, .. }, AgentEvent::ToolEnd { output, .. }]
+            if args["command"] == "make" && output.text == "made it"
+                && output.images.len() == 1 && output.images[0].data.is_empty()));
+        assert!(matches!(&blocks[3][..], [AgentEvent::Notice(s)] if s == "waiting to run"));
+        assert!(matches!(&blocks[4][..], [AgentEvent::Thinking(s), AgentEvent::BlockEnd] if s == "looking"));
+        assert!(matches!(&blocks[5][..], [AgentEvent::Text(s)] if s == "still working"));
+        assert_eq!(c.waiting()[0].kind, Wait::WebSetup);
+        assert!(c.snapshot_state(false).iter().any(|line| matches!(
+            from_line::<AgentLine>(line).unwrap(),
+            AgentLine::Event(WireEvent::Event(AgentEvent::Status(s))) if s.model_id == "new"
+        )));
+    }
+
+    #[test]
+    fn a_long_active_block_survives_the_raw_turn_log_limit() {
+        let mut c = Catchup::new();
+        start(&mut c, "entry");
+        for _ in 0..=MAX_EVENTS {
+            c.event(text("part "));
+        }
+        c.event(text("last words"));
+        assert!(c.cut, "the replay no longer has the start of this block");
+        let blocks = c.snapshot_blocks(Vec::new());
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(&blocks[0][..], [AgentEvent::Text(s)]
+            if s.starts_with("part ") && s.ends_with("last words") && s.len() > MAX_EVENTS * 5));
+    }
+
+    #[test]
+    fn huge_snapshot_blocks_keep_utf8_and_fit_one_phone_frame() {
+        let c = Catchup::new();
+        let bulk = format!("{}last words", "🚀\0".repeat(1 << 20));
+        let tool_text = bulk.clone();
+        let history = vec![
+            AgentEvent::ToolStart {
+                id: "call".into(),
+                name: "bash".into(),
+                args: serde_json::json!({"command": bulk, "pty": true}),
+                builtin: true,
+            },
+            AgentEvent::ToolEnd {
+                id: "call".into(),
+                name: "bash".into(),
+                output: ToolOutput::ok(tool_text.clone()).with_display(tool_text.clone()),
+            },
+            AgentEvent::Text(tool_text),
+        ];
+        let blocks = c.snapshot_blocks(history);
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0][..], [AgentEvent::ToolStart { args, .. }, AgentEvent::ToolEnd { output, .. }]
+            if args["command"].as_str().unwrap().starts_with('🚀') && args["pty"] == true
+                && output.text.ends_with("last words")));
+        assert!(matches!(&blocks[1][..], [AgentEvent::Text(s), AgentEvent::BlockEnd] if s.ends_with("last words")));
+        for block in blocks {
+            assert!(to_line(&block).len() < 1 << 20);
+        }
+    }
+
+    #[test]
+    fn snapshot_state_keeps_only_the_latest_tail_for_the_current_job() {
+        use crate::events::{JobKind, SubagentState, SubagentStatus};
+        use std::time::SystemTime;
+
+        let mut job = SubagentStatus {
+            name: "bg_1".into(),
+            agent: "bash".into(),
+            tools: 0,
+            last: String::new(),
+            state: SubagentState::Running,
+            kind: JobKind::Bash,
+            cwd: Default::default(),
+            task: "make".into(),
+            started: SystemTime::UNIX_EPOCH,
+            ended: None,
+            delivered: false,
+            note: None,
+            session: None,
+            model: None,
+            changes: None,
+            progress: None,
+            ports: Vec::new(),
+            call: None,
+            result_line: None,
+        };
+        let tails = |lines: Vec<String>| {
+            lines
+                .iter()
+                .filter_map(|line| match from_line::<AgentLine>(line).unwrap() {
+                    AgentLine::Event(WireEvent::Event(AgentEvent::JobOutput { tail, .. })) => Some(tail),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut c = Catchup::new();
+        c.event(AgentEvent::Jobs(vec![job.clone()]));
+        c.event(AgentEvent::JobOutput { id: "bg_1".into(), tail: "old".into() });
+        c.event(AgentEvent::JobOutput { id: "bg_1".into(), tail: "latest".into() });
+        job.state = SubagentState::Done;
+        c.event(AgentEvent::Jobs(vec![job.clone()]));
+        assert!(c.snapshot_blocks(Vec::new()).is_empty());
+        assert!(tails(c.catch_up_state(true)).is_empty());
+        assert_eq!(tails(c.snapshot_state(true)), ["latest"]);
+
+        job.state = SubagentState::Running;
+        job.started += Duration::from_secs(1);
+        c.event(AgentEvent::Jobs(vec![job]));
+        assert!(tails(c.snapshot_state(true)).is_empty());
     }
 
     #[test]
@@ -694,6 +913,62 @@ mod tests {
         feed(c.catch_up(vec![]));
         tokio::task::yield_now().await;
         assert!(shown_reply.is_closed(), "the dialog for a request the agent no longer has is closed");
+    }
+
+    #[tokio::test]
+    async fn a_canceled_request_closes_its_dialog_on_every_client() {
+        let mut c = Catchup::new();
+        c.event(AgentEvent::Status(StatusSnapshot { model_id: "m".into(), ..Default::default() }));
+        let (ev, rx) = approval("bash: rm");
+        let request = c.event(ev);
+        let (other, _other_rx) = approval("bash: ls");
+        let other = c.event(other);
+        let clients: Vec<ClientAdapter> = (0..2).map(|_| ClientAdapter::new(mpsc::unbounded_channel().0)).collect();
+        let incoming = |client: &ClientAdapter, line: &str| match from_line::<AgentLine>(line).unwrap() {
+            AgentLine::Event(w) => client.incoming(w),
+            _ => panic!("not an event line: {line}"),
+        };
+        let mut dialogs = Vec::new();
+        for client in &clients {
+            for line in [&request, &other] {
+                let Incoming::Event(AgentEvent::Approve { reply, .. }) = incoming(client, line) else {
+                    panic!("no dialog")
+                };
+                dialogs.push(reply);
+            }
+        }
+
+        // The turn is canceled while the server waits: the agent drops its end.
+        let (lines, ()) = tokio::join!(c.canceled(), async { drop(rx) });
+        assert_eq!(c.parked(), 1);
+        assert_eq!(c.waiting().len(), 1);
+        for (client, dialogs) in clients.iter().zip(dialogs.chunks(2)) {
+            assert!(matches!(incoming(client, &lines[0]), Incoming::Skip));
+            tokio::task::yield_now().await;
+            assert!(dialogs[0].is_closed());
+            assert!(!dialogs[1].is_closed(), "the other request still waits");
+            assert!(matches!(incoming(client, &lines[1]), Incoming::Event(AgentEvent::Status(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_loses_to_a_cancel_is_not_announced_and_the_cancel_still_is() {
+        let mut c = Catchup::new();
+        let (ev, rx) = approval("bash: rm");
+        c.event(ev);
+        drop(rx);
+        assert!(c.waiting().is_empty());
+        assert!(!shown(&c.catch_up(vec![])).iter().any(|l| l.starts_with("approve")));
+        assert!(!shown(&c.catch_up_state(false)).iter().any(|l| l.starts_with("approve")));
+        let decision = ApprovalDecision::Deny { note: None };
+        assert!(c.command_from(WireCommand::Approval { id: 1, decision }, "laptop").1.is_none());
+        c.command(WireCommand::Dropped { id: 1 });
+        let lines = c.canceled().await;
+        assert!(matches!(
+            from_line(&lines[0]).unwrap(),
+            AgentLine::Event(WireEvent::Pending { ids }) if ids.is_empty()
+        ));
+        assert_eq!(c.parked(), 0);
     }
 
     #[tokio::test]

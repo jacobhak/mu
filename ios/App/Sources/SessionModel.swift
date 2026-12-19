@@ -43,6 +43,7 @@ final class SessionModel {
     private let slow = DispatchQueue(label: "mu.session.slow", qos: .userInitiated, attributes: .concurrent)
 
     private(set) var latest: Snapshot?
+    let jobStops = JobStops()
     /// Told of each snapshot the session shows, for views that follow the session (jobs).
     var onSnapshot: ((Snapshot) -> Void)?
 
@@ -53,6 +54,7 @@ final class SessionModel {
 
     func publish(_ snapshot: Snapshot) {
         latest = snapshot
+        jobStops.reconcile(snapshot)
         onSnapshot?(snapshot)
     }
 
@@ -103,7 +105,7 @@ struct PaneState: Equatable {
     var kind: Kind
     var text: String
 
-    static let connecting = PaneState(kind: .connecting, text: "Connecting")
+    static let connecting = PaneState(kind: .connecting, text: "")
 
     init(kind: Kind, text: String) {
         self.kind = kind
@@ -113,7 +115,7 @@ struct PaneState: Equatable {
     init(_ s: Snapshot) {
         let pending = s.approval != nil || s.request != nil
         if !s.ready {
-            self.init(kind: .connecting, text: "Connecting")
+            self = .connecting
         } else if !s.control {
             self.init(kind: .observing, text: pending ? "Read-only, waiting" : "Read-only")
         } else if pending {

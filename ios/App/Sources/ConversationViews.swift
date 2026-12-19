@@ -22,13 +22,43 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     private let bubble = UIView()
     private let body = UITextView()
     var currentMatchRect: CGRect? { FindMark.rect(in: body, relativeTo: self) }
+    private var blockFills: [UIView] = []
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        var used = 0
+        let text = body.textStorage
+        text.enumerateAttribute(.markdownBlock, in: NSRange(location: 0, length: text.length)) { [self] kind, range, _ in
+            guard let kind = kind as? String,
+                  let start = body.position(from: body.beginningOfDocument, offset: range.location),
+                  let end = body.position(from: start, offset: range.length - 1) else { return }
+            let first = body.caretRect(for: start)
+            let last = body.caretRect(for: end)
+            let quote = kind == "quote"
+            let rect = CGRect(x: 0, y: first.minY - 3, width: quote ? 3 : body.bounds.width, height: last.maxY - first.minY + 6)
+            if used == blockFills.count {
+                let fill = UIView()
+                fill.isUserInteractionEnabled = false
+                bubble.insertSubview(fill, at: 0)
+                blockFills.append(fill)
+            }
+            let fill = blockFills[used]
+            fill.frame = body.convert(rect, to: bubble)
+            fill.backgroundColor = quote ? .separator : .tertiarySystemFill
+            fill.layer.cornerRadius = quote ? 1.5 : 6
+            used += 1
+        }
+        while blockFills.count > used { blockFills.removeLast().removeFromSuperview() }
+    }
     private var leading: NSLayoutConstraint!
     private var trailing: NSLayoutConstraint!
+    private lazy var promptWidth = bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 680)
     private var stackLeading: NSLayoutConstraint!
     private var stackTrailing: NSLayoutConstraint!
     private var stackTop: NSLayoutConstraint!
     private var stackBottom: NSLayoutConstraint!
     private var centered: NSLayoutConstraint!
+    private var turnPlacement: [NSLayoutConstraint] = []
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -51,8 +81,15 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         body.adjustsFontForContentSizeCategory = true
         body.dataDetectorTypes = .link
         body.delegate = self
-        foldButton.contentHorizontalAlignment = .leading
+        foldButton.translatesAutoresizingMaskIntoConstraints = false
         foldButton.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
+        turnPlacement = [
+            foldButton.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 4),
+            foldButton.topAnchor.constraint(equalTo: contentView.topAnchor),
+            foldButton.widthAnchor.constraint(equalToConstant: 44),
+            foldButton.heightAnchor.constraint(equalToConstant: 44),
+            foldButton.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor),
+        ]
         let stack = column
         stack.addArrangedSubview(roleLabel)
         stack.addArrangedSubview(body)
@@ -76,6 +113,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         NSLayoutConstraint.activate([
             leading, trailing,
             bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
+            bubble.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: 16),
             bubble.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
             bubble.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
             stackTop, stackBottom, stackLeading, stackTrailing,
@@ -101,17 +139,19 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         foldButton.isUserInteractionEnabled = !editing
     }
 
-    func configure(_ row: Row, find: FindHighlight? = nil, disclosure: Disclosure? = nil, indent: Int = 0) {
-        let name = Self.label(for: row.role)
+    func configure(_ row: Row, find: FindHighlight? = nil, disclosure: Disclosure? = nil, indent: Int = 0, jobTitle: String? = nil) {
+        let name = disclosure == nil ? jobTitle ?? Self.label(for: row.role) : Self.label(for: row.role)
+        let compactJob = row.role == "job" && disclosure?.open == false
+        body.textContainer.maximumNumberOfLines = compactJob ? 4 : 0
+        body.textContainer.lineBreakMode = compactJob ? .byTruncatingTail : .byWordWrapping
         roleLabel.text = name
-        roleLabel.isHidden = name == nil || (disclosure != nil && row.role == "thinking")
+        roleLabel.isHidden = name == nil || row.role == "assistant" || (disclosure != nil && row.role == "thinking")
         roleLabel.textColor = row.role == "error" ? .systemRed : .secondaryLabel
         var fill = UIColor.clear
         var color = UIColor.label
         var mono = false
         var small = false
         var pad = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-        var corners: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
         var radius: CGFloat = 16
         leading.constant = 16 + CGFloat(indent) * 14
         trailing.constant = -16
@@ -122,17 +162,17 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         body.linkTextAttributes = [.foregroundColor: UIColor.tintColor]
         switch row.role {
         case "user":
-            fill = .tintColor
-            color = .white
+            fill = .secondarySystemBackground
             pad = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+            let size = (row.text as NSString).size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .body)])
             leading.constant = 56
             leading.priority = UILayoutPriority(750)
+            promptWidth.constant = ceil(size.width) + pad.left + pad.right + 1
             trailing.priority = UILayoutPriority(999)
-            corners.remove(.layerMaxXMaxYCorner)
-            radius = 20
-            body.linkTextAttributes = [.foregroundColor: UIColor.white, .underlineStyle: NSUnderlineStyle.single.rawValue]
+            radius = 14
+            body.linkTextAttributes = [.foregroundColor: UIColor.tintColor, .underlineStyle: NSUnderlineStyle.single.rawValue]
         case "tool", "job":
-            fill = .tertiarySystemFill
+            fill = .quaternarySystemFill
             color = .secondaryLabel
             mono = true
             radius = 10
@@ -157,8 +197,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         stackLeading.constant = pad.left
         stackTrailing.constant = -pad.right
         bubble.layer.cornerRadius = radius
-        bubble.layer.maskedCorners = corners
         bubble.backgroundColor = fill
+        promptWidth.priority = UILayoutPriority(800)
+        promptWidth.isActive = row.role == "user"
         centered.isActive = row.role == "notice" || row.role == "woken"
         body.accessibilityLabel = row.role == "user" ? "You" : name
         let text = row.role == "assistant"
@@ -170,18 +211,26 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             FindMark.paint(text, query: find.query, counter: &counter, current: find.current)
         }
         body.attributedText = text
-        column.removeArrangedSubview(foldButton)
+        NSLayoutConstraint.deactivate(turnPlacement)
         foldButton.removeFromSuperview()
         if let disclosure {
+            let isTurn = row.role == "user"
             var config = UIButton.Configuration.plain()
-            config.title = disclosure.title
-            config.image = UIImage(systemName: disclosure.open ? "chevron.up" : "chevron.down")
-            config.imagePadding = 6
+            if isTurn {
+                config.image = UIImage(
+                    systemName: disclosure.open ? "chevron.down" : "chevron.forward",
+                    withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small))
+            } else {
+                config.title = disclosure.title
+                config.image = UIImage(systemName: disclosure.open ? "chevron.down" : "chevron.forward",
+                                       withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small))
+                config.imagePadding = 6
+            }
             config.contentInsets = .zero
             config.baseForegroundColor = switch disclosure.severity {
             case .error: .systemRed
             case .warn: .systemOrange
-            case .ok: row.role == "user" ? .white : .secondaryLabel
+            case .ok: .secondaryLabel
             }
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
@@ -189,10 +238,16 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                 return attrs
             }
             foldButton.configuration = config
+            foldButton.contentHorizontalAlignment = isTurn ? .center : .leading
             foldButton.accessibilityIdentifier = disclosure.identifier
             foldButton.accessibilityLabel = disclosure.title
             foldButton.accessibilityValue = disclosure.open ? "expanded" : "collapsed"
-            column.insertArrangedSubview(foldButton, at: row.role == "user" ? column.arrangedSubviews.count : 1)
+            if isTurn {
+                contentView.addSubview(foldButton)
+                NSLayoutConstraint.activate(turnPlacement)
+            } else {
+                column.insertArrangedSubview(foldButton, at: 1)
+            }
         }
         body.isHidden = disclosure.map { row.role == "thinking" && !$0.open } ?? false
     }
@@ -259,7 +314,6 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
     var onToggle: (() -> Void)?
     var onSelect: (() -> Void)?
 
-    private let card = UIView()
     private let header = UIControl()
     private let icon = UIImageView()
     private let titleLabel = UILabel()
@@ -273,59 +327,51 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         selectedBackgroundView = UIView()
         multipleSelectionBackgroundView = UIView()
         backgroundColor = .clear
-        card.backgroundColor = .quaternarySystemFill
-        card.layer.cornerRadius = 12
-        card.layer.cornerCurve = .continuous
-        card.translatesAutoresizingMaskIntoConstraints = false
         icon.contentMode = .scaleAspectFit
         icon.setContentHuggingPriority(.required, for: .horizontal)
-        titleLabel.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14, weight: .semibold))
+        titleLabel.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: 13, weight: .semibold))
         titleLabel.adjustsFontForContentSizeCategory = true
-        titleLabel.numberOfLines = 2
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         metaLabel.font = .preferredFont(forTextStyle: .caption2)
         metaLabel.adjustsFontForContentSizeCategory = true
-        metaLabel.numberOfLines = 2
+        metaLabel.lineBreakMode = .byTruncatingTail
         metaLabel.textAlignment = .right
-        metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        chevron.tintColor = .tertiaryLabel
+        chevron.tintColor = .secondaryLabel
         chevron.contentMode = .scaleAspectFit
+        chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
         chevron.setContentHuggingPriority(.required, for: .horizontal)
-        let row = UIStackView(arrangedSubviews: [icon, titleLabel, metaLabel, chevron])
-        row.spacing = 8
+        let row = UIStackView(arrangedSubviews: [chevron, icon, titleLabel, metaLabel])
+        row.spacing = 6
         row.alignment = .center
         row.isUserInteractionEnabled = false
         row.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(row)
         header.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(header)
-        contentView.addSubview(card)
+        contentView.addSubview(header)
         header.isAccessibilityElement = true
         header.accessibilityTraits = .button
         header.accessibilityIdentifier = "groupHeader"
         header.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
         header.addInteraction(UIContextMenuInteraction(delegate: self))
-        let fill = card.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -32)
+        let fill = header.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -32)
         fill.priority = UILayoutPriority(750)
-        leadingEdge = card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16)
+        leadingEdge = header.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16)
         NSLayoutConstraint.activate([
             leadingEdge,
-            card.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
+            header.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
             fill,
-            card.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
-            card.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
-            card.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4),
-            header.topAnchor.constraint(equalTo: card.topAnchor),
-            header.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-            header.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            header.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
-            row.topAnchor.constraint(equalTo: header.topAnchor, constant: 10),
-            row.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -10),
-            row.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 20),
+            header.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
+            header.topAnchor.constraint(equalTo: contentView.topAnchor),
+            header.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             header.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            row.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            row.topAnchor.constraint(greaterThanOrEqualTo: header.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(lessThanOrEqualTo: header.bottomAnchor, constant: -4),
+            row.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 6),
+            row.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -6),
+            icon.widthAnchor.constraint(equalToConstant: 20),
+            metaLabel.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor, multiplier: 0.45),
         ])
     }
 
@@ -339,24 +385,24 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
     func configure(_ heading: Heading, open: Bool, indent: Int) {
         leadingEdge.constant = 16 + CGFloat(indent) * 14
         let symbol = switch heading.kind {
+        case _ where heading.severity == .error: "exclamationmark.circle"
+        case _ where heading.running: "circle.dotted"
         case .explore: "magnifyingglass"
         case .job: "person.2"
-        default: "list.bullet"
+        default: "clock"
         }
         let tint: UIColor = switch heading.severity {
         case .error: .systemRed
         case .warn: .systemOrange
         case .ok: heading.running ? .tintColor : .secondaryLabel
         }
-        icon.image = UIImage(systemName: heading.running && heading.severity == .ok ? "circle.dotted" : symbol)
+        icon.image = UIImage(systemName: symbol)
         icon.tintColor = tint
         titleLabel.text = [heading.label, heading.subject].filter { !$0.isEmpty }.joined(separator: " ")
         metaLabel.text = heading.facts
         metaLabel.isHidden = heading.facts.isEmpty
         metaLabel.textColor = tint
-        card.layer.borderWidth = heading.severity == .error ? 1 : 0
-        card.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.5).cgColor
-        chevron.image = UIImage(systemName: open ? "chevron.up" : "chevron.down")
+        chevron.image = UIImage(systemName: open ? "chevron.down" : "chevron.forward")
         header.accessibilityLabel = heading.summary
         header.accessibilityValue = open ? "expanded" : "collapsed"
         header.accessibilityHint = open ? "Folds the group" : "Shows what it holds"
@@ -598,25 +644,35 @@ final class RequestDock: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor.systemYellow.withAlphaComponent(0.18)
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = true
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (self: Self, _) in
+            self.updateSurface()
+        }
+        updateSurface()
         accessibilityIdentifier = "request"
         submitButton.addAction(UIAction { [weak self] _ in self?.submit() }, for: .touchUpInside)
         content.axis = .vertical
         content.spacing = 8
         content.isLayoutMarginsRelativeArrangement = true
-        content.layoutMargins = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        content.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 8, trailing: 12)
         content.translatesAutoresizingMaskIntoConstraints = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.keyboardDismissMode = .interactive
         NotificationCenter.default.addObserver(self, selector: #selector(revealAnswer),
                                                name: UIResponder.keyboardDidShowNotification, object: nil)
         scroll.addSubview(content)
-        submitButton.configuration = .filled()
-        submitButton.setTitle("Submit", for: .normal)
+        var submit = UIButton.Configuration.filled()
+        submit.title = "Submit"
+        submit.baseBackgroundColor = .label
+        submit.baseForegroundColor = .systemBackground
+        submitButton.configuration = submit
         submitButton.accessibilityIdentifier = "submitRequest"
+        submitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        let actions = UIStackView(arrangedSubviews: [UIView(), submitButton])
         footer.axis = .vertical
-        footer.spacing = 8
-        footer.addArrangedSubview(submitButton)
+        footer.spacing = 6
+        footer.addArrangedSubview(actions)
         footer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(footer)
         addSubview(scroll)
@@ -626,7 +682,7 @@ final class RequestDock: UIView {
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -4),
-            footer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            footer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
             footer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             footer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -646,7 +702,12 @@ final class RequestDock: UIView {
 
     /// A request that does not fit a few lines: several questions, a long plan or many options.
     static func wantsRoom(_ request: Request) -> Bool {
-        request.questions.count > 1 || request.questions.contains { $0.text.count > 280 || $0.options.count > 4 }
+        request.questions.count > 1 || showsDocument(request) || request.questions.contains { $0.options.count > 4 }
+    }
+
+    private static func showsDocument(_ request: Request) -> Bool {
+        guard request.questions.count == 1, let text = request.questions.first?.text else { return false }
+        return text.count > 280 || text.hasPrefix("# ") || text.contains("\n# ")
     }
 
     /// In a sheet the request takes the sheet's height, and its header buttons give way to the sheet's own.
@@ -656,6 +717,19 @@ final class RequestDock: UIView {
         fit.isActive = !on
         cap.isActive = !on
         headerButtons.forEach { $0.isHidden = on }
+        updateSurface()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateSurface()
+    }
+
+    private func updateSurface() {
+        backgroundColor = expanded ? .systemBackground : .secondarySystemBackground
+        layer.cornerRadius = expanded ? 0 : 16
+        layer.borderWidth = expanded ? 0 : 1 / max(1, traitCollection.displayScale)
+        layer.borderColor = UIColor.separator.resolvedColor(with: traitCollection).cgColor
     }
 
     func configure(_ request: Request) {
@@ -669,26 +743,35 @@ final class RequestDock: UIView {
         let title = UILabel()
         title.text = request.title
         title.accessibilityIdentifier = "requestTitle"
-        title.font = .preferredFont(forTextStyle: .headline)
+        let document = Self.showsDocument(request)
+        title.font = .preferredFont(forTextStyle: document ? .headline : .subheadline)
+        title.textColor = document ? .label : .secondaryLabel
         title.adjustsFontForContentSizeCategory = true
         title.numberOfLines = 0
+        title.accessibilityTraits.insert(.header)
         let minimize = UIButton(type: .system)
+        minimize.tintColor = .secondaryLabel
         minimize.setImage(UIImage(systemName: "chevron.down"), for: .normal)
         minimize.accessibilityLabel = "Minimize question"
         minimize.accessibilityIdentifier = "minimizeQuestion"
         minimize.addAction(UIAction { [weak self] _ in self?.onMinimize?() }, for: .touchUpInside)
-        minimize.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        let minimizeWidth = minimize.widthAnchor.constraint(equalToConstant: 44)
+        minimizeWidth.priority = UILayoutPriority(999)
+        minimizeWidth.isActive = true
         minimize.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         headerButtons = [minimize]
         var headerViews: [UIView] = [title]
         if Self.wantsRoom(request) {
             let expand = UIButton(type: .system)
+            expand.tintColor = .secondaryLabel
             expand.setImage(UIImage(systemName: "arrow.up.left.and.arrow.down.right"), for: .normal)
             expand.accessibilityLabel = request.questions.count > 1
                 ? "Answer \(request.questions.count) questions in full screen" : "Read in full screen"
             expand.accessibilityIdentifier = "expandQuestion"
             expand.addAction(UIAction { [weak self] _ in self?.onExpand?() }, for: .touchUpInside)
-            expand.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            let expandWidth = expand.widthAnchor.constraint(equalToConstant: 44)
+            expandWidth.priority = UILayoutPriority(999)
+            expandWidth.isActive = true
             expand.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
             headerButtons.append(expand)
             headerViews.append(expand)
@@ -708,27 +791,33 @@ final class RequestDock: UIView {
                 content.addArrangedSubview(caption)
                 if q > 0 { content.setCustomSpacing(20, after: content.arrangedSubviews[content.arrangedSubviews.count - 2]) }
             }
-            let label = UILabel()
-            label.text = question.text
-            label.font = .preferredFont(forTextStyle: .body)
-            label.adjustsFontForContentSizeCategory = true
-            label.numberOfLines = 0
-            content.addArrangedSubview(label)
+            content.addArrangedSubview(questionBody(question.text, document: document))
             var buttons: [UIButton] = []
             for (o, option) in question.options.enumerated() {
-                var config = UIButton.Configuration.bordered()
-                if let separator = option.range(of: " — ") {
-                    config.title = String(option[..<separator.lowerBound])
-                    config.subtitle = String(option[separator.upperBound...])
-                    config.subtitleLineBreakMode = .byWordWrapping
-                } else {
-                    config.title = option
+                var config = UIButton.Configuration.plain()
+                let lines = option.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+                let parts = String(lines.first ?? "").components(separatedBy: " — ")
+                config.title = parts.first
+                let details = ([parts.dropFirst().joined(separator: " — ")] + lines.dropFirst().map(String.init))
+                    .filter { !$0.isEmpty }.joined(separator: "\n")
+                config.subtitle = details.isEmpty ? nil : details
+                config.subtitleLineBreakMode = .byWordWrapping
+                config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+                    var attrs = attrs
+                    attrs.font = .preferredFont(forTextStyle: .footnote)
+                    attrs.foregroundColor = .secondaryLabel
+                    return attrs
                 }
                 config.titleAlignment = .leading
+                config.titleLineBreakMode = .byWordWrapping
                 config.image = UIImage(systemName: question.multi ? "square" : "circle")
-                config.imagePadding = 8
+                config.imagePadding = 10
+                config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8)
+                config.baseForegroundColor = .label
+                config.background.cornerRadius = 8
                 let button = UIButton(configuration: config)
                 button.contentHorizontalAlignment = .leading
+                button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
                 button.accessibilityIdentifier = "option-\(q)-\(o)"
                 button.addAction(UIAction { [weak self, weak button] _ in
                     guard let self, let button else { return }
@@ -737,12 +826,16 @@ final class RequestDock: UIView {
                 buttons.append(button)
                 content.addArrangedSubview(button)
                 if question.artifacts.indices.contains(o), let artifact = question.artifacts[o] {
+                    content.setCustomSpacing(0, after: button)
                     content.addArrangedSubview(inspectButton(q, o, artifact))
+                } else if o + 1 < question.options.count {
+                    content.setCustomSpacing(2, after: button)
                 }
             }
             optionButtons.append(buttons)
             let field = UITextField()
             field.borderStyle = .roundedRect
+            field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
             field.placeholder = question.options.isEmpty ? "Answer" : "Other or note"
             field.font = .preferredFont(forTextStyle: .body)
             field.adjustsFontForContentSizeCategory = true
@@ -760,6 +853,30 @@ final class RequestDock: UIView {
         }
         scroll.contentOffset = .zero
         refresh()
+    }
+
+    private func questionBody(_ text: String, document: Bool) -> UIView {
+        let label = UILabel()
+        label.numberOfLines = 0
+        if document || text.contains("\n") {
+            label.attributedText = Markdown.render(text)
+            label.registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (label: UILabel, _) in
+                label.attributedText = Markdown.render(text)
+            }
+        } else {
+            label.text = text
+            label.font = .preferredFont(forTextStyle: .headline)
+            label.adjustsFontForContentSizeCategory = true
+        }
+        guard document else { return label }
+        let card = UIStackView(arrangedSubviews: [label])
+        card.axis = .vertical
+        card.isLayoutMarginsRelativeArrangement = true
+        card.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
+        card.backgroundColor = .tertiarySystemFill
+        card.layer.cornerCurve = .continuous
+        card.layer.cornerRadius = 10
+        return card
     }
 
     @objc private func revealAnswer() {
@@ -787,8 +904,15 @@ final class RequestDock: UIView {
         config.image = UIImage(systemName: viewable ? "eye" : "eye.slash")
         config.imagePadding = 6
         config.titleAlignment = .leading
+        config.titleLineBreakMode = .byWordWrapping
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = .preferredFont(forTextStyle: .footnote)
+            return attrs
+        }
         let button = UIButton(configuration: config)
         button.contentHorizontalAlignment = .leading
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         button.isEnabled = viewable
         button.accessibilityIdentifier = "artifact-\(q)-\(o)"
         button.addAction(UIAction { [weak self] _ in self?.onInspect?(q, o) }, for: .touchUpInside)
@@ -815,6 +939,7 @@ final class RequestDock: UIView {
         var config = button.configuration
         config?.image = UIImage(systemName: on ? (multi ? "checkmark.square.fill" : "largecircle.fill.circle")
                                                : (multi ? "square" : "circle"))
+        config?.background.backgroundColor = on ? .secondarySystemFill : .clear
         button.configuration = config
         button.accessibilityTraits = on ? [.button, .selected] : .button
     }
@@ -853,34 +978,72 @@ extension UIView {
 
 // MARK: slash suggestions
 
-final class SuggestionList: UIStackView {
+final class SuggestionList: UIView {
     var onPick: ((Int) -> Void)?
+    private let scroll = UIScrollView()
+    private let rows = UIStackView()
+    private var reveal: UIView?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        axis = .vertical
-        isLayoutMarginsRelativeArrangement = true
-        layoutMargins = UIEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
-        backgroundColor = .secondarySystemBackground
-        layer.cornerRadius = 12
-        layer.cornerCurve = .continuous
-        layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        rows.axis = .vertical
+        rows.isLayoutMarginsRelativeArrangement = true
+        rows.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
+        rows.translatesAutoresizingMaskIntoConstraints = false
+        scroll.backgroundColor = .secondarySystemBackground
+        scroll.layer.cornerRadius = 12
+        scroll.layer.cornerCurve = .continuous
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(rows)
+        addSubview(scroll)
+        let fit = scroll.heightAnchor.constraint(equalTo: rows.heightAnchor)
+        fit.priority = UILayoutPriority(749)
+        let cap = scroll.heightAnchor.constraint(lessThanOrEqualToConstant: 184)
+        cap.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rows.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            rows.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            rows.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            rows.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            rows.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+            fit, cap,
+        ])
         accessibilityIdentifier = "suggestions"
         isHidden = true
     }
 
-    required init(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard scroll.bounds.height > 0, let reveal else { return }
+        scroll.layoutIfNeeded()
+        scroll.scrollRectToVisible(reveal.convert(reveal.bounds, to: scroll), animated: false)
+        self.reveal = nil
+    }
 
     /// One row per command; one that this client cannot run is dimmed and says why.
     func show(_ items: [Suggestion], selected: Int) {
-        arrangedSubviews.forEach { $0.removeFromSuperview() }
+        reveal = nil
+        rows.arrangedSubviews.forEach { $0.removeFromSuperview() }
         isHidden = items.isEmpty
         for (i, item) in items.enumerated() {
             var config = UIButton.Configuration.plain()
             config.title = "/\(item.name)"
             config.subtitle = item.available ? item.desc : "Unavailable: \(item.note)"
             config.titleAlignment = .leading
+            config.titleLineBreakMode = .byWordWrapping
+            config.subtitleLineBreakMode = .byWordWrapping
             config.baseForegroundColor = item.available ? .label : .secondaryLabel
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+                var attrs = attrs
+                attrs.font = .preferredFont(forTextStyle: .headline)
+                return attrs
+            }
             config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
                 attrs.font = UIFont.preferredFont(forTextStyle: .footnote)
@@ -888,15 +1051,20 @@ final class SuggestionList: UIStackView {
                 return attrs
             }
             config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
-            config.background.backgroundColor = i == selected ? .tertiarySystemFill : .clear
+            config.background.cornerRadius = 8
+            config.background.backgroundColor = i == selected ? .secondarySystemFill : .clear
             let button = UIButton(configuration: config)
             button.contentHorizontalAlignment = .leading
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
             button.isEnabled = item.available
+            if i == selected { button.accessibilityTraits.insert(.selected) }
             button.accessibilityIdentifier = "suggestion-\(item.name)"
             button.accessibilityLabel = item.available ? "/\(item.name), \(item.desc)" : "/\(item.name), unavailable. \(item.note)"
             button.addAction(UIAction { [weak self] _ in self?.onPick?(i) }, for: .touchUpInside)
-            addArrangedSubview(button)
+            rows.addArrangedSubview(button)
+            if i == selected { reveal = button }
         }
+        setNeedsLayout()
     }
 }
 

@@ -1,0 +1,90 @@
+import XCTest
+
+final class AgentLifecycleUITests: XCTestCase {
+    func testRestartRefusalKeepsTheAgentAndAnErrorInTheList() {
+        let app = sample()
+        let notes = app.cells["agent-notes-sync"]
+        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        XCTAssertTrue(notes.label.contains("Needs you"))
+        search(app, for: "notes-sync")
+
+        confirm("Restart", on: notes, in: app)
+
+        let alert = app.alerts["Restart failed"]
+        if alert.waitForExistence(timeout: 3) { alert.buttons["OK"].tap() }
+        let notice = app.tables["agents"].staticTexts.matching(NSPredicate(
+            format: "label CONTAINS %@", "Restart failed: the agent waits for an answer")).firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 10), "The refusal should remain visible after dismissing the alert")
+        XCTAssertTrue(notes.label.contains("Needs you"), "The failed restart changed the agent's known state")
+        notes.tap()
+        XCTAssertTrue(app.tables["transcript"].waitForExistence(timeout: 10))
+    }
+
+    func testStoppedSessionMovesToRecentAndCanBeResumed() {
+        let app = sample()
+        let live = app.cells["agent-release-docs"]
+        XCTAssertTrue(live.waitForExistence(timeout: 10))
+        search(app, for: "release-docs")
+
+        confirm("Stop", on: live, in: app)
+
+        let ended = app.cells["ended-release-docs"]
+        XCTAssertTrue(ended.waitForExistence(timeout: 15))
+        XCTAssertFalse(live.exists, "The confirmed stop was not reflected in the live list")
+        ended.tap()
+        let title = app.navigationBars.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH 'Document the release process' AND label ENDSWITH 'Actions Menu'")).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 15), "Resume did not reopen the selected session")
+    }
+
+    func testPendingStopLeavesOtherAgentsAvailable() {
+        let app = sample(holdingStop: true)
+        let live = app.cells["agent-release-docs"]
+        XCTAssertTrue(live.waitForExistence(timeout: 10))
+        let label = live.label
+        let size = live.frame.size
+        let spinner = app.activityIndicators["agent-release-docs-progress"]
+        XCTAssertFalse(spinner.exists)
+        confirm("Stop", on: live, in: app)
+        XCTAssertTrue(spinner.waitForExistence(timeout: 5))
+        XCTAssertEqual(live.label, label)
+        XCTAssertEqual(live.frame.size, size)
+        XCTAssertEqual(live.value as? String, "Stopping agent")
+        XCTAssertFalse(app.staticTexts["Stopping agent"].exists)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "45-agent-stopping"
+        shot.lifetime = .keepAlways
+        add(shot)
+        live.tap()
+        let other = app.cells["agent-notes-sync"]
+        XCTAssertTrue(other.isHittable)
+        other.tap()
+        XCTAssertTrue(app.buttons["minimizeQuestion"].waitForExistence(timeout: 10))
+    }
+
+    private func sample(holdingStop: Bool = false) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        if holdingStop { app.launchArguments.append("-MuHoldAgentStop") }
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        return app
+    }
+
+    private func search(_ app: XCUIApplication, for id: String) {
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText(id)
+    }
+
+    private func confirm(_ action: String, on row: XCUIElement, in app: XCUIApplication) {
+        row.swipeLeft()
+        let button = app.buttons[action]
+        XCTAssertTrue(button.waitForExistence(timeout: 5))
+        button.tap()
+        let confirmation = app.alerts.buttons[action]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        confirmation.tap()
+    }
+}

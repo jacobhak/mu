@@ -36,7 +36,7 @@ An SSH endpoint can both run agents and act as a gateway to its configured `[ses
 | Discover | Profile-scoped `mu agent list --json`, ended-session history and host capabilities | Include source rows, destinations and partial failures; distinguish unavailable from empty |
 | Browse and inspect | `mu host --stdio` host calls for directory completion, history pages, files, diffs, usage and blobs where supported | Use the destination's host channel or attached agent, not the gateway's filesystem by accident |
 | Start or resume | `mu agent --detach` in the requested directory, optionally `--resume`; attach to an existing holder instead of duplicating it | Source `new` with directory and resume arguments where supported |
-| Observe or control | `mu attach --stdio ID`, role changes and explicit takeover | Source `attach`, `helper` and `state_key` on the gateway |
+| Observe or interact | `mu attach --stdio ID`, shared interactive sessions and observers | Source `attach`, `helper` and `state_key` on the gateway |
 | Manage | Session commands, detach, cancel, stop and restart | Advertised actions and capabilities; explain unavailable actions |
 
 Support streaming and one-shot operations, separate stderr and exit status, cancellation, timeouts and clean channel shutdown. Pass profile, executable path and working directory explicitly; handle noninteractive SSH environments and quote arguments safely. Test spaces and shell metacharacters. Inventory missing operations before proposing a narrowly scoped host change; do not assume two stdio commands cover everything. Negotiate supported wire versions and give an actionable upgrade error for incompatible peers.
@@ -69,7 +69,7 @@ Move one surface at a time with both consumers: theme and Lucide assets, markdow
 
 - Add manual SSH entries, configurable port and remote executable, jump-host support, multiple profiles per host, and destination selection through configured gateways.
 - Support generating a key and copying its public key, importing passphrase-protected keys, verifying fingerprints at first use and blocking changed keys until explicitly resolved. Keep imported keys in Keychain; distinguish those from hardware-backed P-256 signing. Handle agent state unlocking independently of SSH login.
-- Browse and complete directories remotely, create drafts, search live and ended sessions, resume, rename, observe, take control, detach, cancel, stop and restart. Distinguish stopping a turn, detaching a client and stopping an agent. Preserve unsent text across switches.
+- Browse and complete directories remotely, create drafts, search live and ended sessions, resume, rename, observe, join, detach, cancel, stop and restart. Distinguish stopping a turn, detaching a client and stopping an agent. Preserve unsent text across switches.
 
 **Exit:** complete the cold-start journey on a direct host and through a configured remote source. Switch between two profiles on one host without crossing state. Verify unavailable destinations and expired credentials have recoverable errors.
 
@@ -79,7 +79,7 @@ Move one surface at a time with both consumers: theme and Lucide assets, markdow
 - Support slash completion, history, model/thinking/mode controls, steer, follow-up, queue management, interrupt and retry. Make unsupported host or terminal-only actions explicit.
 - Handle approvals, multi-question asks, notes and custom answers, plan review, unlock and masked command secrets. Show ask previews and full image, document and link artifacts before a decision.
 - Paste images, capture with the camera, attach from Photos and Files, and zoom transcript previews. Handle denied permissions and failed transfers without losing the draft.
-- Map shared actions to touch and keyboard. Cover Enter/Shift+Enter, Esc, history, completion and palette, plus creation, switching, search, transcript navigation, folds, takeover, queue controls, requests, settings, review and lifecycle actions. Respect native text editing and input methods.
+- Map shared actions to touch and keyboard. Cover Enter/Shift+Enter, Esc, history, completion and palette, plus creation, switching, search, transcript navigation, folds, queue controls, requests, settings, review and lifecycle actions. Respect native text editing and input methods.
 
 **Exit:** send an annotated screenshot, compare visual choices, answer a request and steer a running turn using touch alone and then the iPad keyboard. Test Unicode selections and long code blocks.
 
@@ -98,11 +98,11 @@ On iPhone use stack navigation. On iPad allow two sessions, or a session and its
 | Lock or lose connectivity just after send | Retry eligible unconfirmed messages in order with the same client and message IDs only for the same nonempty process token on negotiated wire ≥33. A receipt means enqueued, not completed. |
 | Agent restarts, identity is uncertain, or peer lacks receipts | Surface uncertain delivery and let the user decide; never silently resend. |
 | Background while answering a request | Reconcile pending requests and answers on return. Request answers and host calls are not covered by message receipts. |
-| Desktop takes over while mobile is away | Return as observer; require explicit takeover before acting. |
+| Desktop joins while mobile is away | Rejoin without displacing desktop. If an older agent refuses, observe and explain how to restore interaction. |
 | App terminated by the OS | Restore workspace, scroll position and unsent drafts without restoring secret input or assuming in-memory delivery state survived. |
 | Wi-Fi/cellular handoff or host outage | Reconnect without rebuilding the workspace. Keep readable state and drafts; incomplete listings do not establish exit. |
 
-Test long real transcripts, concurrent streams, history paging, bounded caches, memory pressure and slow networks. Record memory, main-thread work and scroll behaviour on physical devices. Verify VoiceOver, Dynamic Type, contrast, reduced motion and keyboard-only journeys. Protect local data, redact app-switcher snapshots, exclude secrets from logs and persistence, and provide cache removal. Test host-key changes and profile isolation.
+Test long real transcripts, concurrent streams, history paging, bounded caches, memory pressure and slow networks. Record memory, main-thread work and scroll behaviour on physical devices. Verify VoiceOver, Dynamic Type, contrast, reduced motion and keyboard-only journeys. Protect local data, mask secret fields without hiding the session in the app switcher, exclude secrets from logs and persistence, and provide cache removal. Test host-key changes and profile isolation.
 
 **Exit:** simulator automation plus real-device journeys on phone and tablet, including the minimum OS before release. Document reproducible builds, signing ownership, provisioning, compatibility checks and distribution. Validate the signed artifact before any approved TestFlight release.
 

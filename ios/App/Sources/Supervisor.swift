@@ -10,6 +10,7 @@ final class Supervisor {
     private var inFlight = false
     private var states: [String: String] = [:]
     private var loaded = false
+    var isLoading: Bool { !loaded && failure == nil }
 
     /// The new list, and the agents that began waiting since the last one.
     var onChange: (([AgentStatus], [AgentStatus]) -> Void)?

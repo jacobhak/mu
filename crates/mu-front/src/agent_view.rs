@@ -1158,7 +1158,7 @@ impl AgentView {
             AgentEvent::QueuedDropped(queued) => fx.push(Effect::Restore { queued }),
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
             AgentEvent::TurnFailed => self.bell.on_turn_failed(),
-            AgentEvent::Exit | AgentEvent::ToolSkipped { .. } => {}
+            AgentEvent::Exit | AgentEvent::ToolSkipped { .. } | AgentEvent::To { .. } => {}
             // A nested session's lines are read from its file, on demand (`history_page`).
             AgentEvent::ChildEntry { .. } => {}
         }

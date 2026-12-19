@@ -69,8 +69,8 @@ pub struct RunConfig {
 /// Messages queued while a turn runs, plus the turn's cancellation token. Only the agent loop touches it;
 /// front ends queue through `Command`.
 pub(super) struct Inbox {
-    pub(super) steer: VecDeque<UserInput>,
-    pub(super) follow_up: VecDeque<UserInput>,
+    pub(super) steer: VecDeque<Queued>,
+    pub(super) follow_up: VecDeque<Queued>,
     pub(super) cancel: CancellationToken,
     /// Set by a headless run when asked to stop: finish at the next tool/turn boundary.
     pub(super) stop: bool,
@@ -87,6 +87,18 @@ pub(super) struct Inbox {
 }
 
 pub(super) type SharedInbox = Rc<RefCell<Inbox>>;
+
+/// A queued prompt and who sent it (see `Command::From`), for handing it back.
+pub(super) struct Queued {
+    pub(super) input: UserInput,
+    pub(super) origin: Option<u64>,
+}
+
+impl<T: Into<UserInput>> From<T> for Queued {
+    fn from(input: T) -> Self {
+        Self { input: input.into(), origin: None }
+    }
+}
 
 pub(super) fn new_inbox() -> SharedInbox {
     Rc::new(RefCell::new(Inbox {

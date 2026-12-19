@@ -358,6 +358,64 @@ fn pop_queue_takes_the_newest_steer_and_reports_the_rest() {
 }
 
 #[test]
+fn a_shared_queue_hands_input_back_to_its_sender_and_a_pop_to_the_one_who_popped() {
+    run(async {
+        let (tx, rx) = unbounded_channel();
+        let (etx, mut erx) = unbounded_channel();
+        let inbox = new_inbox();
+        let send = |origin, c: Command| tx.send(c.with_origin(Some(origin))).unwrap();
+        send(1, Command::Steer("a".into()));
+        send(2, Command::FollowUp("b".into()));
+        send(1, Command::FollowUp("c".into()));
+        send(2, Command::Steer("d".into()));
+        send(3, Command::PopQueue);
+        let mut q = queue(rx, &inbox, etx);
+        drive(crate::testing::long_turn(), &mut q).await;
+        let handed: Vec<(u64, Vec<String>)> = drain(&mut erx)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::To { origin, event } => match *event {
+                    AgentEvent::QueuePopped(i) => Some((origin, vec![i.text])),
+                    AgentEvent::QueuedDropped(v) => Some((origin, v.into_iter().map(|i| i.text).collect())),
+                    _ => None,
+                },
+                e => {
+                    assert!(!matches!(e, AgentEvent::QueuePopped(_) | AgentEvent::QueuedDropped(_)));
+                    None
+                }
+            })
+            .collect();
+        // The pop takes the newest steer, sender 2's "d".
+        let own = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(handed, [(3, own(&["d"])), (1, own(&["a", "c"])), (2, own(&["b"]))]);
+    });
+}
+
+#[test]
+fn an_idle_agent_answers_queue_and_rewind_commands_to_their_sender() {
+    run(async {
+        let (a, mut ev) = crate::testing::agent(vec![]);
+        let (cmd, cmd_rx) = unbounded_channel();
+        let task = tokio::task::spawn_local(a.run(cmd_rx));
+        cmd.send(Command::Steer("x".into()).with_origin(Some(7))).unwrap();
+        cmd.send(Command::ListRewind.with_origin(Some(8))).unwrap();
+        cmd.send(Command::Exit).unwrap();
+        task.await.unwrap();
+        let mut got = Vec::new();
+        while let Ok(e) = ev.try_recv() {
+            if let AgentEvent::To { origin, event } = e {
+                match *event {
+                    AgentEvent::QueuedDropped(v) => got.push((origin, format!("dropped {}", texts(&v).join(",")))),
+                    AgentEvent::RewindPoints(_) => got.push((origin, "points".into())),
+                    _ => panic!("unexpected addressed event"),
+                }
+            }
+        }
+        assert_eq!(got, [(7, "dropped x".to_string()), (8, "points".to_string())]);
+    });
+}
+
+#[test]
 fn a_steer_sent_to_an_idle_agent_goes_back_to_the_composer() {
     run(async {
         let (a, ev) = crate::testing::agent(vec![]);

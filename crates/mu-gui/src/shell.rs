@@ -974,8 +974,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let link = launch::link_to(mu, &id);
-        let role = if started { Role::Control } else { Role::Observe };
-        if !self.attach_link(key, Some(id.clone()), link, role, window, cx) && started {
+        if !self.attach_link(key, Some(id.clone()), link, Role::Control, window, cx) && started {
             self.stop_unattached(mu.clone(), id, cx);
         }
     }
@@ -1005,18 +1004,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         self.finish_attach(key, id, Session::start_as(link, role), window, cx)
-    }
-
-    /// Starts the session's thread on `link` and takes control immediately (for an already-confirmed takeover).
-    fn attach_link_taking(
-        &mut self,
-        key: SessionKey,
-        id: Option<String>,
-        link: Link,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.finish_attach(key, id, Session::start_taking(link), window, cx)
     }
 
     fn finish_attach(
@@ -1631,7 +1618,7 @@ impl Shell {
     /// `mu --attach COMMAND` as a session tile in the focused tile: the link is the command itself.
     fn attach_command(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.new_session(window, cx);
-        self.attach_link(key, None, Link::new(&self.home, command, None), Role::Observe, window, cx);
+        self.attach_link(key, None, Link::new(&self.home, command, None), Role::Control, window, cx);
         self.put_focused(ViewKind::Session(key), cx);
         self.after_change(window, cx);
     }
@@ -2335,7 +2322,7 @@ impl Shell {
     fn reattach(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(a) = self.saved_remote_of(key, cx).and_then(|s| s.attach) {
             let link = attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref());
-            self.attach_link(key, None, link, Role::Observe, window, cx);
+            self.attach_link(key, None, link, Role::Control, window, cx);
             return;
         }
         let Some(id) = self.sessions.get(&key).and_then(|v| v.read(cx).agent_id().map(str::to_string)) else { return };

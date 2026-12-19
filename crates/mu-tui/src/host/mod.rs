@@ -42,6 +42,7 @@ pub mod state;
 mod usage;
 pub mod web;
 
+pub use local::call_with_push;
 pub use mu_front::host::{
     Answer, Deferred, Host, HostInfo, Pushed, Reply, Tunnel, TunnelIn, call, decode, encode, host_home, host_profile,
     host_tmp, pending, ready,

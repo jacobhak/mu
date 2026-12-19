@@ -17,34 +17,45 @@ final class InspectionFilesController: InspectionTableController {
     override func viewDidLoad() {
         super.viewDidLoad()
         tableView.accessibilityIdentifier = "inspectionFiles"
+        tableView.sectionHeaderTopPadding = 0
     }
 
     override func reload() {
-        showStatus("Loading…")
+        guard beginLoad() else { return }
         let directory = directory
         model.load({ try $0.outline(dir: directory) }) { [weak self] result in
             guard let self else { return }
+            endLoad()
             switch result {
             case .success(let found):
                 entries = found
                 showStatus(found.isEmpty ? "Empty folder" : nil)
                 tableView.reloadData()
             case .failure(let error):
-                showFailure(error)
+                showFailure(inspectionMessage(error))
             }
         }
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { entries.count }
 
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        entries.isEmpty ? nil : "Outline · \(directory)"
+    }
+
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let entry = entries[indexPath.row]
-        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        let cell = tableView.dequeueReusableCell(withIdentifier: "outlineEntry")
+            ?? UITableViewCell(style: .default, reuseIdentifier: "outlineEntry")
         var content = cell.defaultContentConfiguration()
         content.text = entry.name
-        content.image = UIImage(systemName: entry.dir ? "folder" : "doc.text")
+        content.textProperties.font = .preferredFont(forTextStyle: .subheadline)
+        content.textProperties.numberOfLines = 0
+        content.image = UIImage(systemName: entry.dir ? "folder" : "doc")
+        content.imageProperties.tintColor = .secondaryLabel
+        content.imageProperties.reservedLayoutSize = CGSize(width: 20, height: 20)
         cell.contentConfiguration = content
-        cell.accessoryType = entry.dir ? .disclosureIndicator : .none
+        cell.accessoryType = .disclosureIndicator
         return cell
     }
 
@@ -67,6 +78,7 @@ final class InspectionFileController: UIViewController {
     private let textView = UITextView()
     private let preview = UIImageView()
     private let status = UILabel()
+    private let spinner = UIActivityIndicatorView(style: .medium)
     private let retry = UIButton(type: .system)
 
     init(path: String, model: SessionModel) {
@@ -81,23 +93,36 @@ final class InspectionFileController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         textView.isEditable = false
-        textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.font = inspectionCodeFont()
+        textView.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         textView.adjustsFontForContentSizeCategory = true
         textView.alwaysBounceVertical = true
         textView.accessibilityIdentifier = "inspectionFileText"
+        textView.isHidden = true
+        status.isHidden = true
         status.numberOfLines = 0
+        status.font = .preferredFont(forTextStyle: .body)
+        status.adjustsFontForContentSizeCategory = true
         status.textAlignment = .center
         status.textColor = .secondaryLabel
         status.accessibilityIdentifier = "inspectionFileStatus"
         retry.setTitle("Retry", for: .normal)
+        retry.isHidden = true
+        let retryHeight = retry.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        retryHeight.priority = .defaultHigh
+        retryHeight.isActive = true
         retry.addAction(UIAction { [weak self] _ in self?.load() }, for: .touchUpInside)
+        spinner.hidesWhenStopped = true
+        spinner.isAccessibilityElement = true
+        spinner.accessibilityLabel = "Loading file"
+        spinner.accessibilityIdentifier = "inspectionFileLoading"
         let notice = UIStackView(arrangedSubviews: [status, retry])
         notice.axis = .vertical
         notice.spacing = 8
         preview.contentMode = .scaleAspectFit
         preview.accessibilityLabel = title
         preview.isAccessibilityElement = false
-        for subview in [textView, preview, notice] {
+        for subview in [textView, preview, notice, spinner] {
             subview.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(subview)
         }
@@ -113,6 +138,8 @@ final class InspectionFileController: UIViewController {
             notice.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             notice.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             notice.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.bottomAnchor.constraint(equalTo: notice.topAnchor, constant: -8),
         ])
         load()
     }
@@ -125,7 +152,9 @@ final class InspectionFileController: UIViewController {
     }
 
     private func load() {
-        notify("Loading…")
+        guard !spinner.isAnimating else { return }
+        spinner.startAnimating()
+        retry.isEnabled = false
         let path = path
         model.load({ client -> (FileText, UIImage?) in
             let file = try client.readFile(path: path)
@@ -140,6 +169,8 @@ final class InspectionFileController: UIViewController {
             return (file, image.map { UIImage(cgImage: $0) })
         }) { [weak self] result in
             guard let self else { return }
+            spinner.stopAnimating()
+            retry.isEnabled = true
             switch result {
             case .success(let (file, image)):
                 if let image {

@@ -1,7 +1,9 @@
 //! `mu agent` and `mu attach`: the real binary, a private `MU_HOME` and cwd, a fake Anthropic API, and a
 //! scripted client speaking the wire lines over the agent's Unix socket.
 use mu_base::events::Command as AgentCommand;
-use mu_base::wire::{ClientLine, MIN_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand, to_line};
+use mu_base::wire::{
+    ClientLine, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, WIRE, WireCommand, to_line,
+};
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -163,7 +165,6 @@ impl Client {
         self.write_text(&to_line(line));
     }
 
-    /// A hello that takes the session from whoever has it.
     fn hello(&mut self) -> Value {
         self.hello_on(WIRE)
     }
@@ -223,6 +224,7 @@ fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> Clie
         attend,
         host_only: false,
         history: mu_base::wire::History::All,
+        snapshot: false,
     }
 }
 
@@ -233,6 +235,20 @@ fn event_is(v: &Value, name: &str) -> bool {
 
 fn caught_up(v: &Value) -> bool {
     v["event"] == "CaughtUp"
+}
+
+/// A controlling client of `agent` that has caught up; `take` is sent as given.
+fn control(agent: &Agent, host: &str, take: bool) -> Client {
+    let mut c = Client::connect(&agent.socket);
+    c.send(&hello_line(WIRE, host, take));
+    assert!(c.next().unwrap().get("hello").is_some());
+    let own = c.until(caught_up);
+    assert!(own.iter().any(|v| v["event"]["Event"]["Role"]["control"] == true), "{host} controls: {own:?}");
+    c
+}
+
+fn prompts(lines: &[Value]) -> Vec<&str> {
+    lines.iter().filter_map(|v| v["event"]["Event"]["UserPrompt"]["text"].as_str()).collect()
 }
 
 fn fixture() -> (mu_testutil::TempDir, mu_testutil::TempDir) {
@@ -311,37 +327,38 @@ fn reliable_messages_retry_after_disconnect_without_repeating_prompts() {
 }
 
 #[test]
-fn reliable_messages_require_control_and_rejected_ids_do_not_advance_the_sequence() {
+fn reliable_message_ids_are_per_client_and_only_controllers_are_accepted() {
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
-    let mut first = Client::connect(&agent.socket);
-    first.send(&hello_line(WIRE, "first", false));
-    first.until(caught_up);
+    let mut first = control(&agent, "first", false);
+    let mut second = control(&agent, "second", false);
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, true));
+    watch.until(caught_up);
+
     first.message(1, AgentCommand::Prompt("first client".into()));
     first.receipt(1, true);
     first.until(|v| event_is(v, "TurnEnd"));
-
-    let mut second = Client::connect(&agent.socket);
-    second.send(&hello_line(WIRE, "second", true));
-    second.until(caught_up);
-    first.message(1, AgentCommand::Prompt("demoted retry".into()));
-    first.receipt(1, false);
-    first.message(100, AgentCommand::Prompt("demoted input".into()));
-    first.receipt(100, false);
-    second.message(100, AgentCommand::Exit);
-    second.receipt(100, false);
+    // The same id from another client is its own sequence, not a duplicate.
     second.message(1, AgentCommand::Prompt("second client".into()));
     second.receipt(1, true);
-    let seen = first.until(|v| event_is(v, "TurnEnd"));
-    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "second client"), "{seen:?}");
+    second.until(|v| event_is(v, "TurnEnd"));
+    // A repeated id from the same client is acknowledged and not run again.
+    first.message(1, AgentCommand::Prompt("first client".into()));
+    first.receipt(1, true);
+    first.message(2, AgentCommand::Prompt("first again".into()));
+    first.receipt(2, true);
+    first.until(|v| event_is(v, "TurnEnd"));
 
-    let mut again = Client::connect(&agent.socket);
-    again.send(&hello_line(WIRE, "first", true));
-    again.until(caught_up);
-    again.message(2, AgentCommand::Prompt("first client again".into()));
-    again.receipt(2, true);
-    let seen = first.until(|v| event_is(v, "TurnEnd"));
-    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "first client again"), "{seen:?}");
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.extend(watch.until(|v| event_is(v, "TurnEnd")));
+    }
+    assert_eq!(prompts(&seen), ["first client", "second client", "first again"], "{seen:?}");
+
+    // An observer's reliable message is refused.
+    watch.message(100, AgentCommand::Prompt("not allowed".into()));
+    watch.receipt(100, false);
 }
 
 #[test]
@@ -419,6 +436,7 @@ fn a_host_only_hello_is_refused_by_an_agent() {
         attend: true,
         host_only: true,
         history: mu_base::wire::History::All,
+        snapshot: false,
     });
     let reply = c.next().unwrap();
     assert!(reply["error"].as_str().unwrap().contains("not a host process"), "{reply}");
@@ -448,25 +466,70 @@ fn a_detached_client_leaves_the_agent_running_and_the_next_one_sees_the_conversa
 }
 
 #[test]
-fn a_second_client_takes_the_session_and_the_first_watches_on_as_an_observer() {
+fn two_controlling_clients_both_act_and_both_see_both_messages() {
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
-    let mut first = Client::connect(&agent.socket);
-    first.send(&hello_line(WIRE, "first", false));
-    first.next().unwrap();
-    first.until(caught_up);
-    let mut second = Client::connect(&agent.socket);
-    second.send(&hello_line(WIRE, "second", true));
-    second.next().unwrap();
-    second.until(caught_up);
-    let told = first.until(|v| v["event"].get("Demoted").is_some());
-    assert_eq!(told.last().unwrap()["event"]["Demoted"]["host"], "second", "{told:?}");
-    // The demoted connection stays: it sees the new controller's turn, and its own prompt does nothing.
-    first.command(AgentCommand::Prompt("from the demoted".into()));
-    second.command(AgentCommand::Prompt("still here".into()));
+    let mut first = control(&agent, "first", false);
+    let mut second = control(&agent, "second", true);
+    first.command(AgentCommand::Prompt("from first".into()));
+    let a = first.until(|v| event_is(v, "TurnEnd"));
+    let b = second.until(|v| event_is(v, "TurnEnd"));
+    assert_eq!(prompts(&a), ["from first"], "{a:?}");
+    assert_eq!(prompts(&b), ["from first"], "{b:?}");
+    second.command(AgentCommand::Prompt("from second".into()));
+    let a = first.until(|v| event_is(v, "TurnEnd"));
+    let b = second.until(|v| event_is(v, "TurnEnd"));
+    assert_eq!(prompts(&a), ["from second"], "{a:?}");
+    assert_eq!(prompts(&b), ["from second"], "{b:?}");
+    assert!(
+        !a.iter().chain(&b).any(|v| v["event"].get("Demoted").is_some()),
+        "neither client was demoted: {a:?} {b:?}"
+    );
+}
+
+#[test]
+fn only_the_client_that_pops_a_shared_message_gets_it_back_as_a_draft() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut first = control(&agent, "desk", false);
+    let mut second = control(&agent, "phone", false);
+    first.command(AgentCommand::Prompt("go".into()));
+    first.until(|v| v["event"].get("Approve").is_some());
+    first.message(1, AgentCommand::FollowUp("later".into()));
+    second.until(|v| event_is(v, "Queue") && v.to_string().contains("later"));
+    second.command(AgentCommand::PopQueue);
+    let popped = second.until(|v| event_is(v, "QueuePopped"));
+    assert_eq!(popped.last().unwrap()["event"]["Event"]["QueuePopped"]["text"], "later");
+    second.send(&ClientLine::Command(allow()));
     let seen = first.until(|v| event_is(v, "TurnEnd"));
-    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "still here"), "{seen:?}");
-    assert!(!seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from the demoted"), "{seen:?}");
+    assert!(!seen.iter().any(|v| event_is(v, "QueuePopped")), "{seen:?}");
+}
+
+#[test]
+fn a_passive_observer_sees_both_controllers_and_a_leaving_controller_does_not_disturb_the_other() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut first = control(&agent, "first", false);
+    let mut second = control(&agent, "second", false);
+    let mut watch = Client::connect(&agent.socket);
+    watch.send(&hello_as(WIRE, "watcher", false, Role::Observe, false));
+    watch.until(caught_up);
+
+    first.command(AgentCommand::Prompt("from first".into()));
+    let seen = watch.until(|v| event_is(v, "TurnEnd"));
+    assert_eq!(prompts(&seen), ["from first"], "{seen:?}");
+    first.until(|v| event_is(v, "TurnEnd"));
+    second.until(|v| event_is(v, "TurnEnd"));
+
+    first.send(&ClientLine::Detach);
+    while first.next().is_some() {}
+    second.command(AgentCommand::Prompt("from second".into()));
+    let seen = second.until(|v| event_is(v, "TurnEnd"));
+    assert_eq!(prompts(&seen), ["from second"], "{seen:?}");
+    assert!(!seen.iter().any(|v| v["event"].get("Demoted").is_some()), "{seen:?}");
+    let seen = watch.until(|v| event_is(v, "TurnEnd"));
+    assert_eq!(prompts(&seen), ["from second"], "{seen:?}");
 }
 
 #[test]
@@ -557,13 +620,17 @@ fn pty_model() -> String {
 
 /// `pty_model` for any `bash` call.
 fn tool_model(call: Value) -> String {
+    tool_model_reply(tool_use_body("t1", "bash", &call))
+}
+
+fn tool_model_reply(reply: String) -> String {
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for sock in listener.incoming() {
             let Ok(mut sock) = sock else { return };
-            let call = call.clone();
+            let reply = reply.clone();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -592,7 +659,7 @@ fn tool_model(call: Value) -> String {
                 } else if req.contains("\"tool_result\"") {
                     text_reply("the terminal said it")
                 } else {
-                    tool_use_body("t1", "bash", &call)
+                    reply
                 };
                 let out = format!(
                     "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -849,7 +916,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":37,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":38,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -1073,38 +1140,54 @@ fn the_listing_says_who_is_attached_and_whether_a_request_waits() {
 }
 
 #[test]
-fn a_second_client_is_told_who_has_the_session_and_takes_it_only_when_it_says_so() {
+fn take_false_or_true_never_demotes_a_distinct_client_and_the_same_id_replaces_its_old_socket() {
     let (home, cwd) = fixture();
     let agent = Agent::start(&home, &cwd, &[]);
-    let mut alpha = Client::connect(&agent.socket);
-    alpha.send(&hello_line(WIRE, "alpha", false));
-    alpha.next().unwrap();
-    alpha.until(caught_up);
-
-    let mut beta = Client::connect(&agent.socket);
-    beta.send(&hello_line(WIRE, "beta", false));
-    let busy = beta.next().unwrap();
-    assert_eq!(busy["busy"]["host"], "alpha", "{busy}");
-    assert!(busy["busy"]["since"].as_i64().unwrap() > 1_000_000_000);
-    assert!(beta.next().is_none(), "and the connection closes");
-    // Alpha was not disturbed.
+    let mut alpha = control(&agent, "alpha", false);
+    // No `Busy`, whether or not the hello asks to take.
+    let mut beta = control(&agent, "beta", false);
+    let mut gamma = control(&agent, "gamma", true);
     alpha.command(AgentCommand::Prompt("still mine".into()));
-    alpha.until(|v| event_is(v, "TurnEnd"));
+    for (name, c) in [("alpha", &mut alpha), ("beta", &mut beta), ("gamma", &mut gamma)] {
+        let seen = c.until(|v| event_is(v, "TurnEnd"));
+        assert_eq!(prompts(&seen), ["still mine"], "{name}: {seen:?}");
+        assert!(!seen.iter().any(|v| v["event"].get("Demoted").is_some()), "{name}: {seen:?}");
+    }
 
-    // A lost connection's successor is the same client: no question.
+    // A new socket with a live client's id replaces the old one, which is demoted.
     let mut again = Client::connect(&agent.socket);
     again.send(&hello_line(WIRE, "alpha", false));
     assert!(again.next().unwrap().get("hello").is_some());
     again.until(caught_up);
-    alpha.until(|v| v["event"].get("Demoted").is_some());
+    let told = alpha.until(|v| v["event"].get("Demoted").is_some());
+    assert_eq!(told.last().unwrap()["event"]["Demoted"]["host"], "alpha", "{told:?}");
+    alpha.command(AgentCommand::Prompt("from the replaced".into()));
+    again.command(AgentCommand::Prompt("from the new socket".into()));
+    for (name, c) in [("again", &mut again), ("beta", &mut beta), ("gamma", &mut gamma)] {
+        let seen = c.until(|v| event_is(v, "TurnEnd"));
+        assert_eq!(prompts(&seen), ["from the new socket"], "{name}: {seen:?}");
+        assert!(!seen.iter().any(|v| v["event"].get("Demoted").is_some()), "{name}: {seen:?}");
+    }
+}
 
-    // The explicit take-over.
-    let mut beta = Client::connect(&agent.socket);
-    beta.send(&hello_line(WIRE, "beta", true));
-    assert!(beta.next().unwrap().get("hello").is_some());
-    beta.until(caught_up);
-    again.until(|v| v["event"].get("Demoted").is_some());
-    wait_until("beta in the listing", || agent_list(&home, &cwd)[0]["client"]["host"] == "beta");
+#[test]
+fn two_controllers_that_answer_one_approval_at_once_run_the_call_once() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x >> made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut first = control(&agent, "first", false);
+    let mut second = control(&agent, "second", false);
+    first.command(AgentCommand::Prompt("go".into()));
+    first.until(|v| v["event"].get("Approve").is_some());
+    second.until(|v| v["event"].get("Approve").is_some());
+    first.send(&ClientLine::Command(allow()));
+    second.send(&ClientLine::Command(allow()));
+    for (name, c) in [("first", &mut first), ("second", &mut second)] {
+        let seen = c.until(|v| event_is(v, "TurnEnd"));
+        let answered = seen.iter().filter(|v| v["event"].get("Answered").is_some()).count();
+        assert_eq!(answered, 1, "{name} saw one answer win: {seen:?}");
+    }
+    assert_eq!(std::fs::read_to_string(cwd.join("made-by-the-test")).unwrap(), "x\n");
 }
 
 fn ask_mode_agent(home: &Path, cwd: &Path, config: &str) -> Agent {
@@ -1552,7 +1635,7 @@ fn a_command_that_is_not_an_agents_stream_is_an_error() {
 }
 
 #[test]
-fn a_reconnect_does_not_take_the_session_from_the_client_that_has_it() {
+fn a_reconnect_rejoins_alongside_the_other_client() {
     let far = Far::new();
     let agent = far.start(&[]);
     let id = agent.session.clone();
@@ -1573,33 +1656,30 @@ fn a_reconnect_does_not_take_the_session_from_the_client_that_has_it() {
     other.until(caught_up);
     std::fs::remove_file(far.dir.join("hold")).unwrap();
 
-    term.wait_for("alpha has this session");
-    assert_eq!(far.client_host().as_deref(), Some("alpha"), "the reconnect left alpha alone (was {mine})");
-    other.command(AgentCommand::Prompt("still mine".into()));
+    wait_until("both devices to be connected", || {
+        far.agents()[0]["clients"]
+            .as_array()
+            .is_some_and(|clients| clients.len() == 2 && clients.iter().any(|c| c["host"] == mine))
+    });
+    other.command(AgentCommand::Prompt("from alpha".into()));
     other.until(|v| event_is(v, "TurnEnd"));
+    term.wait_for("from alpha");
 }
 
 #[test]
-fn attaching_by_hand_to_a_busy_agent_asks_and_takes_over_only_on_t() {
+fn attaching_by_hand_can_send_without_displacing_the_first_client() {
     let far = Far::new();
     let agent = far.start(&[]);
-    let mut alpha = Client::connect(&agent.socket);
-    alpha.send(&hello_line(WIRE, "alpha", false));
-    alpha.next().unwrap();
-    alpha.until(caught_up);
-
-    let attach = |far: &Far| Term::spawn(far.mu(&agent.session));
-    let mut quits = attach(&far);
-    quits.wait_for("alpha has this session since");
-    quits.send("q");
-    assert!(quits.wait_exit().success());
-    assert_eq!(far.client_host().as_deref(), Some("alpha"));
-
-    let mut takes = attach(&far);
-    takes.wait_for("[t]ake it over");
-    takes.send("t");
-    wait_until("the take-over", || far.client_host().is_some_and(|h| h != "alpha"));
-    alpha.until(|v| v["event"].get("Demoted").is_some());
+    let mut alpha = control(&agent, "alpha", false);
+    let mut term = Term::spawn(far.mu(&agent.session));
+    term.wait_for("type here");
+    term.command("from the terminal");
+    let seen = alpha.until(|v| event_is(v, "TurnEnd"));
+    assert_eq!(prompts(&seen), ["from the terminal"]);
+    alpha.command(AgentCommand::Prompt("from alpha".into()));
+    term.wait_for("from alpha");
+    term.command("/detach");
+    assert!(term.wait_exit().success());
 }
 
 /// An SSH ed25519 identity on disk the way `ssh-keygen` leaves it: the private key and `<private>.pub`.
@@ -1928,6 +2008,66 @@ fn the_first_answer_wins_and_an_observers_dropped_dialog_does_not_deny() {
 }
 
 #[test]
+fn a_terminal_goes_to_the_first_interactive_client_and_then_to_the_next_one() {
+    let home = home_with_key(&pty_model());
+    let cwd = mu_testutil::tmp();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut first = control(&agent, "first", false);
+    first.command(AgentCommand::Prompt("run it".into()));
+    let open = first.until(|v| v["event"].get("PtyOpen").is_some()).pop().unwrap();
+    let id = open["event"]["PtyOpen"]["id"].as_u64().unwrap();
+    let mut second = Client::connect(&agent.socket);
+    second.send(&hello_line(WIRE, "second", false));
+    assert!(second.next().unwrap().get("hello").is_some());
+    let joined = second.until(caught_up);
+    assert!(joined.iter().all(|v| v["event"].get("PtyOpen").is_none()), "{joined:?}");
+
+    // The second client cannot feed the first one's terminal, and is not sent it.
+    second.send(&ClientLine::Command(WireCommand::PtySize { id, cols: 80, rows: 24 }));
+    second.send(&ClientLine::Host { id: 1, call: "skills".into(), args: json!(null) });
+    second.until(|v| v.get("hostReply").is_some());
+    first.send(&ClientLine::Detach);
+    while first.next().is_some() {}
+    let reopened = second.until(|v| v["event"].get("PtyOpen").is_some()).pop().unwrap();
+    let id = reopened["event"]["PtyOpen"]["id"].as_u64().unwrap();
+    second.send(&ClientLine::Command(WireCommand::PtySize { id, cols: 80, rows: 24 }));
+    second.until(|v| event_is(v, "TurnEnd"));
+}
+
+#[test]
+fn a_client_without_a_terminal_passes_the_request_to_the_next_client() {
+    let home = home_with_key(&pty_model());
+    let cwd = mu_testutil::tmp();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut phone = control(&agent, "phone", false);
+    let mut desk = control(&agent, "desk", false);
+    phone.command(AgentCommand::Prompt("run it".into()));
+    let open = phone.until(|v| v["event"].get("PtyOpen").is_some()).pop().unwrap();
+    let id = open["event"]["PtyOpen"]["id"].as_u64().unwrap();
+    phone.send(&ClientLine::Command(WireCommand::Dropped { id }));
+    let offered = desk.until(|v| v["event"].get("PtyOpen").is_some() || event_is(v, "TurnEnd"));
+    assert_eq!(offered.last().unwrap()["event"]["PtyOpen"]["id"], id);
+    desk.send(&ClientLine::Command(WireCommand::PtySize { id, cols: 80, rows: 24 }));
+    desk.until(|v| event_is(v, "TurnEnd"));
+}
+
+#[test]
+fn a_request_every_interactive_client_drops_does_not_block_the_turn() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > not-approved"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut phone = control(&agent, "phone", false);
+    let mut tablet = control(&agent, "tablet", false);
+    phone.command(AgentCommand::Prompt("run it".into()));
+    for client in [&mut phone, &mut tablet] {
+        client.until(|v| v["event"].get("Approve").is_some());
+        client.send(&ClientLine::Command(WireCommand::Dropped { id: 1 }));
+    }
+    phone.until(|v| event_is(v, "TurnEnd"));
+    assert!(!cwd.join("not-approved").exists());
+}
+
+#[test]
 fn a_terminal_request_is_not_replayed_to_an_observer() {
     let home = home_with_key(&pty_model());
     let cwd = mu_testutil::tmp();
@@ -2004,7 +2144,65 @@ fn tui_hosted_id(home: &Path) -> Option<String> {
 }
 
 #[test]
-fn a_session_a_terminal_hosts_is_observed_and_its_control_is_refused() {
+fn a_hosted_approval_can_be_answered_from_either_device() {
+    for from_phone in [true, false] {
+        let home = home_with_key(&tool_model(json!({"command": "echo x >> shared-approval"})));
+        std::fs::set_permissions(home.join("auth.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cwd = mu_testutil::tmp();
+        let mut command = mu(&home, &cwd);
+        command.args(["--model", MODEL, "--permissions", "ask"]);
+        let mut term = Term::spawn(command);
+        term.command("go");
+        term.wait_for("shared-approval");
+        let mut socket = None;
+        wait_until("the terminal's socket", || {
+            socket = tui_hosted_id(&home).map(|id| home.join("run").join(format!("{id}.sock")));
+            socket.as_ref().is_some_and(|p| p.exists())
+        });
+        let mut phone = Client::connect(&socket.unwrap());
+        phone.send(&hello_line(WIRE, "phone", false));
+        phone.until(|v| v["event"].get("Approve").is_some());
+        if from_phone {
+            phone.send(&ClientLine::Command(allow()));
+        } else {
+            term.send("y\r");
+        }
+        let seen = phone.until(|v| event_is(v, "TurnEnd"));
+        let replies: Vec<_> = seen.iter().filter_map(|v| v["event"].get("Answered")).collect();
+        assert_eq!(replies.len(), 1, "{seen:?}");
+        assert_eq!(replies[0]["host"] == "phone", from_phone);
+        assert_eq!(std::fs::read_to_string(cwd.join("shared-approval")).unwrap(), "x\n");
+        term.wait_for("the terminal said it");
+    }
+}
+
+#[test]
+fn canceling_a_hosted_turn_closes_the_approval_on_all_clients() {
+    let home = home_with_key(&tool_model(json!({"command": "echo x > not-approved"})));
+    std::fs::set_permissions(home.join("auth.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cwd = mu_testutil::tmp();
+    let mut command = mu(&home, &cwd);
+    command.args(["--model", MODEL, "--permissions", "ask"]);
+    let mut term = Term::spawn(command);
+    term.command("go");
+    term.wait_for("not-approved");
+    let mut socket = None;
+    wait_until("the terminal's socket", || {
+        socket = tui_hosted_id(&home).map(|id| home.join("run").join(format!("{id}.sock")));
+        socket.as_ref().is_some_and(|p| p.exists())
+    });
+    let mut phone = Client::connect(&socket.unwrap());
+    phone.send(&hello_line(WIRE, "phone", false));
+    phone.until(|v| v["event"].get("Approve").is_some());
+    phone.command(AgentCommand::Cancel);
+    phone.until(|v| v["event"]["Pending"]["ids"] == json!([]));
+    term.command("after cancel");
+    phone.until(|v| v["event"]["Event"]["UserPrompt"]["text"] == "after cancel");
+    assert!(!cwd.join("not-approved").exists());
+}
+
+#[test]
+fn a_session_a_terminal_hosts_is_observed_and_accepts_remote_input() {
     let home = home_with_key(&serve(vec![sse(ANSWER), sse(ANSWER), sse(ANSWER), sse(ANSWER)]));
     std::fs::set_permissions(home.join("auth.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
     let cwd = mu_testutil::tmp();
@@ -2029,9 +2227,12 @@ fn a_session_a_terminal_hosts_is_observed_and_its_control_is_refused() {
 
     let mut driver = Client::connect(&socket);
     driver.send(&hello_line(WIRE, "driver", true));
-    let busy = driver.next().unwrap();
-    assert!(busy.get("busy").is_some(), "the terminal keeps control: {busy}");
-    assert!(driver.next().is_none(), "and the connection closes");
+    let hello = driver.next().unwrap();
+    assert!(hello.get("hello").is_some(), "a remote client controls the hosted session: {hello}");
+    driver.until(caught_up);
+    driver.command(AgentCommand::Prompt("from remote".into()));
+    let seen = watch.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from remote"), "{seen:?}");
 
     term.command("again");
     let seen = watch.until(|v| event_is(v, "TurnEnd"));
@@ -2052,6 +2253,7 @@ fn hello_history(host: &str, history: mu_base::wire::History, attend: bool) -> C
         attend,
         host_only: false,
         history,
+        snapshot: false,
     }
 }
 
@@ -2235,6 +2437,136 @@ fn attaching_to_a_long_session_sends_a_tail_and_the_rest_is_read_by_page() {
         upto = page["earlier"].as_str().map(String::from);
         assert!(upto.is_some(), "there is more before q{}", prompts[0]);
     }
+}
+
+fn hello_snapshot(host: &str, version: u32) -> ClientLine {
+    let mut hello = hello_history(host, mu_base::wire::History::Recent(0), true);
+    let ClientLine::Hello { wire, snapshot, .. } = &mut hello else { unreachable!() };
+    *wire = version;
+    *snapshot = true;
+    hello
+}
+
+fn join_snapshot(client: &mut Client, host: &str) -> Value {
+    client.send(&hello_snapshot(host, WIRE));
+    assert_eq!(client.next().unwrap()["hello"]["wire"], WIRE);
+    assert!(event_is(&client.next().unwrap(), "Role"));
+    let pushed = client.next().unwrap();
+    assert_eq!(pushed["pushed"]["name"], SNAPSHOT_PAGE, "{pushed}");
+    pushed["pushed"]["data"].clone()
+}
+
+fn read_snapshot_page(client: &mut Client, id: u64, upto: &str) -> Value {
+    client.send(&ClientLine::Host { id, call: SNAPSHOT_PAGE.into(), args: json!({"upto": upto}) });
+    client.until(|v| v["hostReply"]["id"] == id).pop().unwrap()["hostReply"]["result"].clone()
+}
+
+fn snapshot_texts(page: &Value) -> impl Iterator<Item = &str> {
+    page["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|block| block.as_array().unwrap())
+        .filter_map(|e| e["Text"].as_str())
+}
+
+#[test]
+fn a_snapshot_pages_backwards_in_whole_blocks_then_reaches_stored_history() {
+    let (home, cwd) = fixture();
+    let (file, _) = big_session(&home, &cwd, 3, 16);
+    let agent = Agent::start(&home, &cwd, &["--resume", file.to_str().unwrap()]);
+    let mut recent = Client::connect(&agent.socket);
+    let latest = join_snapshot(&mut recent, "recent");
+    assert_eq!(snapshot_texts(&latest).next().unwrap().len(), 16 * 1024);
+    assert_eq!(latest["blocks"].as_array().unwrap().len(), 1, "only the newest reply fits the page");
+    let snapshot_cursor = latest["earlier"].as_str().unwrap();
+    assert!(snapshot_cursor.starts_with("snapshot:"));
+    let caught = recent.until(caught_up);
+    assert!(!caught.iter().any(|v| event_is(v, "Text")));
+
+    let page = read_snapshot_page(&mut recent, 1, snapshot_cursor);
+    let blocks = page["Ok"]["blocks"].as_array().unwrap();
+    assert_eq!(blocks[0][0]["UserPrompt"]["text"], "q3");
+    assert_eq!(blocks[1][0]["ToolStart"]["id"], "c3");
+    assert_eq!(blocks[1][1]["ToolEnd"]["id"], "c3", "the completed tool is one block");
+    let earlier = page["Ok"]["earlier"].as_str().unwrap();
+    assert!(!earlier.starts_with("snapshot:"));
+    recent.send(&ClientLine::Host {
+        id: 2,
+        call: "history_page".into(),
+        args: json!({"session": file, "upto": earlier, "budget": 1}),
+    });
+    let next = recent.until(|v| v["hostReply"]["id"] == 2).pop().unwrap();
+    let events = next["hostReply"]["result"]["Ok"]["events"].as_array().unwrap();
+    assert_eq!(events.iter().find_map(|e| e["UserPrompt"]["text"].as_str()), Some("q2"));
+
+    let mut old = Client::connect(&agent.socket);
+    old.send(&hello_snapshot("old", SNAPSHOT_WIRE - 1));
+    assert_eq!(old.next().unwrap()["hello"]["wire"], SNAPSHOT_WIRE - 1);
+    let legacy = old.until(caught_up);
+    assert!(legacy.iter().any(|v| event_is(v, "Text")));
+    assert!(legacy.iter().all(|v| v.get("pushed").is_none()));
+    assert!(read_snapshot_page(&mut old, 3, snapshot_cursor)["Err"].is_string());
+}
+
+#[test]
+fn a_long_running_turn_attaches_as_materialized_blocks_then_streams_live() {
+    let args = json!({"command": "echo x > made-by-the-test"});
+    let mut reply = tool_use_body("t1", "bash", &args);
+    let tool = reply.find("event: content_block_start").unwrap();
+    let mut prefix = String::new();
+    for i in 1..=30 {
+        use std::fmt::Write as _;
+        for (index, kind) in [(2 * i - 1, "thinking"), (2 * i, "text")] {
+            let start = json!({"type":"content_block_start", "index":index, "content_block":{"type":kind}});
+            writeln!(prefix, "event: content_block_start\ndata: {start}\n").unwrap();
+            for text in ["part-".into(), i.to_string()] {
+                let mut delta = json!({"type":format!("{kind}_delta")});
+                delta[kind] = json!(text);
+                let data = json!({"type":"content_block_delta", "index":index, "delta":delta});
+                writeln!(prefix, "event: content_block_delta\ndata: {data}\n").unwrap();
+            }
+            let stop = json!({"type":"content_block_stop", "index":index});
+            writeln!(prefix, "event: content_block_stop\ndata: {stop}\n").unwrap();
+        }
+    }
+    reply.insert_str(tool, &prefix);
+    let home = home_with_key(&tool_model_reply(reply));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut control = Client::connect(&agent.socket);
+    control.hello();
+    control.until(caught_up);
+    control.command(AgentCommand::Prompt("before the tool".into()));
+    control.until(|v| v["event"].get("Approve").is_some());
+
+    let mut mobile = Client::connect(&agent.socket);
+    let latest = join_snapshot(&mut mobile, "mobile");
+    assert_eq!(latest["blocks"].as_array().unwrap().len(), 48);
+    assert_eq!(snapshot_texts(&latest).last(), Some("part-30"));
+    let upto = latest["earlier"].as_str().unwrap();
+    assert!(upto.starts_with("snapshot:"));
+    let state = mobile.until(caught_up);
+    assert!(state.iter().any(|v| event_is(v, "TurnStart")));
+    assert!(state.iter().any(|v| v["event"].get("Approve").is_some()));
+    assert!(state.iter().all(|v| !event_is(v, "Text") && !event_is(v, "Thinking")));
+
+    let first = read_snapshot_page(&mut mobile, 1, upto);
+    assert_eq!(first["Ok"]["blocks"][0][0]["UserPrompt"]["text"], "before the tool");
+    assert!(first["Ok"]["earlier"].is_null(), "the prompt begins the conversation");
+    let whole = snapshot_texts(&first["Ok"]).chain(snapshot_texts(&latest)).collect::<Vec<_>>();
+    assert_eq!(whole, (1..=30).map(|i| format!("part-{i}")).collect::<Vec<_>>());
+
+    let mut other = Client::connect(&agent.socket);
+    join_snapshot(&mut other, "other");
+    other.until(caught_up);
+    assert!(read_snapshot_page(&mut other, 1, upto)["Err"].is_string(), "cursors belong to their connection");
+    assert!(read_snapshot_page(&mut mobile, 2, "snapshot:bad")["Err"].is_string());
+
+    control.send(&ClientLine::Command(allow()));
+    let live = mobile.until(|v| event_is(v, "TurnEnd"));
+    assert!(live.iter().any(|v| v["event"]["Event"]["Text"] == "the terminal said it"), "{live:?}");
+    assert_eq!(read_snapshot_page(&mut mobile, 3, upto), first, "a page does not change when the turn ends");
 }
 
 #[test]

@@ -71,7 +71,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | agents.Close | excluded | The agent list is the workspace entry point, not a closable tile. |
 | agents.Head | excluded | No interactive project headings or scope pills. |
 | agents.CycleScope agents.CycleGroup | excluded | Cannot regroup agents or cycle list scope. |
-| agents.Take agents.Message | excluded | No takeover or direct message from a list row. |
+| agents.Message | excluded | No direct message from a list row. |
 | agents.Cancel agents.Terminate | SessionHistory.perform | Interrupt or stop an agent. |
 | jobs.open job.Open | excluded | Job details show recent output, not a separate transcript or full output tile. |
 | job.Close | Inspection.close | Dismiss the jobs inspection panel. |
