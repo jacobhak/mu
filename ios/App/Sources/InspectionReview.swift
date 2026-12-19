@@ -20,6 +20,7 @@ final class InspectionReviewController: InspectionTableController {
     private let previousButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
     private let quoteButton = UIButton(type: .system)
+    private let summary = UILabel()
 
     init(agent: Agent, model: SessionModel, feedback: @escaping (String) -> Void) {
         self.agent = agent
@@ -35,6 +36,11 @@ final class InspectionReviewController: InspectionTableController {
         tableView.accessibilityIdentifier = "inspectionReview"
         tableView.register(DiffCell.self, forCellReuseIdentifier: DiffCell.reuse)
         tableView.sectionHeaderTopPadding = 0
+        tableView.separatorStyle = .none
+        summary.font = .preferredFont(forTextStyle: .footnote)
+        summary.adjustsFontForContentSizeCategory = true
+        summary.numberOfLines = 0
+        summary.accessibilityIdentifier = "reviewSummary"
         tableView.contentInset.bottom = 72
         tableView.verticalScrollIndicatorInsets.bottom = 72
         tableView.refreshControl = UIRefreshControl()
@@ -50,6 +56,8 @@ final class InspectionReviewController: InspectionTableController {
             config.imagePadding = 4
             config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14)
             button.configuration = config
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
             button.accessibilityLabel = label
             button.accessibilityIdentifier = id
         }
@@ -63,10 +71,7 @@ final class InspectionReviewController: InspectionTableController {
         bar.addArrangedSubview(nextButton)
         bar.addArrangedSubview(quoteButton)
         bar.backgroundColor = .secondarySystemBackground
-        bar.layer.cornerRadius = 22
-        bar.layer.shadowOpacity = 0.25
-        bar.layer.shadowRadius = 6
-        bar.layer.shadowOffset = CGSize(width: 0, height: 2)
+        bar.layer.cornerRadius = 10
         bar.layer.zPosition = 10
         bar.isHidden = true
         tableView.addSubview(bar)
@@ -85,21 +90,49 @@ final class InspectionReviewController: InspectionTableController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if !files.isEmpty { layoutSummary() }
         updateBar()
+    }
+
+    private func layoutSummary() {
+        let width = tableView.bounds.width
+        guard width > 32 else { return }
+        let height = ceil(summary.sizeThatFits(CGSize(width: width - 32, height: .greatestFiniteMagnitude)).height)
+        let frame = CGRect(x: 16, y: 8, width: width - 32, height: height)
+        if tableView.tableHeaderView?.frame.size != CGSize(width: width, height: height + 16) {
+            let header = UIView(frame: CGRect(x: 0, y: 0, width: width, height: height + 16))
+            summary.frame = frame
+            header.addSubview(summary)
+            tableView.tableHeaderView = header
+        }
+    }
+
+    private func counts(_ plus: UInt64, _ minus: UInt64) -> NSAttributedString {
+        let text = NSMutableAttributedString(string: "+\(plus)", attributes: [.foregroundColor: UIColor.systemGreen])
+        text.append(NSAttributedString(string: "  −\(minus)", attributes: [.foregroundColor: UIColor.systemRed]))
+        return text
+    }
+
+    private func showSummary(_ review: Review) {
+        let text = NSMutableAttributedString(string: review.scope + "  ", attributes: [.foregroundColor: UIColor.secondaryLabel])
+        text.append(counts(review.files.reduce(0) { $0 + $1.plus }, review.files.reduce(0) { $0 + $1.minus }))
+        summary.attributedText = text
+        layoutSummary()
     }
 
     override func scrollViewDidScroll(_ scrollView: UIScrollView) { updateBar() }
 
     override func reload() {
-        if review == nil { showStatus("Loading…") }
+        guard beginLoad(keepingContent: !files.isEmpty) else { return }
         let cwd = agent.cwd
         model.load({ try $0.review(cwd: cwd) }) { [weak self] result in
             guard let self else { return }
-            tableView.refreshControl?.endRefreshing()
+            endLoad()
             switch result {
             case .success(let found):
                 if review?.files != found.files { picked = []; lastJump = nil }
                 review = found
+                if found.files.isEmpty { tableView.tableHeaderView = nil } else { showSummary(found) }
                 let open = Set(unfolded.keys)
                 unfolded = [:]
                 for file in found.files where open.contains(file.path) {
@@ -113,10 +146,7 @@ final class InspectionReviewController: InspectionTableController {
                 if ProcessInfo.processInfo.arguments.contains("-MuReview"), !files.isEmpty { toggle(0) }
                 #endif
             case .failure(let error):
-                review = nil
-                bar.isHidden = true
-                tableView.reloadData()
-                showFailure(error)
+                showFailure(inspectionMessage(error), keepingContent: !files.isEmpty)
             }
         }
     }
@@ -131,30 +161,51 @@ final class InspectionReviewController: InspectionTableController {
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
         guard section == files.count - 1, let review else { return nil }
-        return review.omitted > 0 ? "\(review.scope) · \(review.omitted) more files not shown" : review.scope
+        return review.omitted > 0 ? "\(review.omitted) more files not shown; totals reflect listed files." : nil
     }
 
     override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
         let file = files[section]
         let button = UIButton(type: .system)
-        var config = UIButton.Configuration.plain()
-        config.title = file.path
-        config.subtitle = file.binary ? "binary" : "+\(file.plus)  −\(file.minus)"
-        config.titleLineBreakMode = .byTruncatingHead
-        config.image = UIImage(systemName: unfolded[file.path] == nil ? "chevron.right" : "chevron.down")
-        config.imagePadding = 8
-        config.baseForegroundColor = .label
-        config.titleAlignment = .leading
-        button.configuration = config
-        button.contentHorizontalAlignment = .leading
-        button.backgroundColor = .secondarySystemBackground
+        let open = unfolded[file.path] != nil
+        let icon = UIImageView(image: UIImage(systemName: open ? "chevron.down" : "chevron.right"))
+        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
+        icon.tintColor = .secondaryLabel
+        icon.contentMode = .center
+        let path = UILabel()
+        path.font = inspectionCodeFont()
+        path.adjustsFontForContentSizeCategory = true
+        path.lineBreakMode = .byTruncatingHead
+        path.text = file.path
+        let totals = UILabel()
+        totals.font = inspectionCodeFont()
+        totals.adjustsFontForContentSizeCategory = true
+        totals.textColor = .secondaryLabel
+        if file.binary { totals.text = "Binary" } else { totals.attributedText = counts(file.plus, file.minus) }
+        totals.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let row = UIStackView(arrangedSubviews: [icon, path, totals])
+        row.alignment = .center
+        row.spacing = 8
+        row.isUserInteractionEnabled = false
+        row.accessibilityElementsHidden = true
+        row.translatesAutoresizingMaskIntoConstraints = false
+        button.addSubview(row)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 14),
+            row.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 16),
+            row.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -16),
+            row.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+        ])
+        button.backgroundColor = open ? .secondarySystemBackground : .systemBackground
         button.accessibilityIdentifier = "reviewFile.\(file.path)"
+        button.accessibilityLabel = file.path
+        button.accessibilityValue = "\(open ? "Expanded" : "Collapsed"), \(file.binary ? "binary" : "\(file.plus) additions, \(file.minus) deletions")"
         button.addAction(UIAction { [weak self] _ in self?.toggle(section) }, for: .touchUpInside)
         return button
     }
 
     override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
-        UIFontMetrics.default.scaledValue(for: 52, compatibleWith: traitCollection)
+        max(44, UIFontMetrics(forTextStyle: .footnote).scaledValue(for: 36, compatibleWith: traitCollection))
     }
 
     private func toggle(_ section: Int) {
@@ -194,6 +245,12 @@ final class InspectionReviewController: InspectionTableController {
         return cell
     }
 
+    override func tableView(_ tableView: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
+        guard let line = unfolded[files[indexPath.section].path]?[indexPath.row],
+              line.newLine != nil || line.oldLine != nil else { return nil }
+        return indexPath
+    }
+
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: false)
         let pick = Pick(path: files[indexPath.section].path, row: indexPath.row)
@@ -202,38 +259,34 @@ final class InspectionReviewController: InspectionTableController {
         updateBar()
     }
 
-    /// First row of every run of added or removed lines in the unfolded files, in reading order.
-    private func changeStarts() -> [IndexPath] {
-        var starts: [IndexPath] = []
-        for (section, file) in files.enumerated() {
-            guard let lines = unfolded[file.path] else { continue }
+    /// Walk files in reading order, opening the first one with an eligible change.
+    private func step(_ direction: Int) {
+        let sections = direction > 0 ? Array(files.indices) : Array(files.indices.reversed())
+        for section in sections {
+            if let lastJump, (direction > 0 ? section < lastJump.section : section > lastJump.section) { continue }
+            let file = files[section]
+            guard !file.binary, file.plus > 0 || file.minus > 0 else { continue }
+            let lines = unfolded[file.path] ?? parseDiff(diff: file.diff)
+            var starts: [IndexPath] = []
             var inRun = false
             for (row, line) in lines.enumerated() {
                 let changed = line.kind == .add || line.kind == .del
                 if changed && !inRun { starts.append(IndexPath(row: row, section: section)) }
                 inRun = changed
             }
+            let to = direction > 0
+                ? starts.first { candidate in lastJump.map { candidate > $0 } ?? true }
+                : starts.last { candidate in lastJump.map { candidate < $0 } ?? true }
+            guard let to else { continue }
+            if unfolded[file.path] == nil {
+                unfolded[file.path] = lines
+                tableView.reloadSections([section], with: .none)
+            }
+            lastJump = to
+            tableView.scrollToRow(at: to, at: .middle, animated: true)
+            UIAccessibility.post(notification: .announcement, argument: file.path)
+            return
         }
-        return starts
-    }
-
-    /// Jump to the next or previous change; going forward past the last one opens the next folded file.
-    private func step(_ direction: Int) {
-        let here = lastJump ?? tableView.indexPathsForVisibleRows?.first ?? IndexPath(row: 0, section: 0)
-        func target() -> IndexPath? {
-            let starts = changeStarts()
-            return direction > 0 ? starts.first { $0 > here } : starts.last { $0 < here }
-        }
-        if target() == nil, direction > 0,
-           let section = files.indices.first(where: { unfolded[files[$0].path] == nil && !files[$0].binary && $0 >= here.section }) {
-            unfolded[files[section].path] = parseDiff(diff: files[section].diff)
-            tableView.reloadSections([section], with: .none)
-            tableView.layoutIfNeeded()
-        }
-        guard let to = target() else { return }
-        lastJump = to
-        tableView.scrollToRow(at: to, at: .middle, animated: true)
-        UIAccessibility.post(notification: .announcement, argument: files[to.section].path)
     }
 
     private func quotePicked() {
@@ -277,11 +330,12 @@ private final class DiffCell: UITableViewCell {
     static let reuse = "diff"
     private let number = UILabel()
     private let label = UILabel()
+    private lazy var touchHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         selectionStyle = .none
-        let font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        let font = inspectionCodeFont()
         label.adjustsFontForContentSizeCategory = true
         number.adjustsFontForContentSizeCategory = true
         number.font = font
@@ -316,13 +370,15 @@ private final class DiffCell: UITableViewCell {
         case .context: marker = " "; contentView.backgroundColor = nil
         }
         let shown = line.newLine ?? line.oldLine
-        number.text = shown.map(String.init)
-        label.text = marker + line.text
-        label.textColor = line.kind == .meta || line.kind == .note ? .secondaryLabel : .label
-        if picked { contentView.backgroundColor = .tintColor.withAlphaComponent(0.35) }
+        touchHeight.isActive = shown != nil
+        number.text = shown.map { marker.trimmingCharacters(in: .whitespaces) + String($0) }
+        number.textColor = line.kind == .add ? .systemGreen : line.kind == .del ? .systemRed : .secondaryLabel
+        label.text = line.text
+        label.textColor = line.kind == .meta || line.kind == .note || line.kind == .hunk ? .secondaryLabel : .label
+        if picked { contentView.backgroundColor = .tintColor.withAlphaComponent(0.25) }
         isAccessibilityElement = true
         accessibilityIdentifier = "diffLine"
-        accessibilityLabel = label.text
+        accessibilityLabel = marker + line.text
         accessibilityTraits = picked ? .selected : []
     }
 }

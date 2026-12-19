@@ -92,17 +92,19 @@ struct Outline {
     mutating func appendJobs(_ jobs: [JobDetail], depth: FoldDepth, folds: [String: Bool]) {
         for job in jobs {
             let key = "live:\(job.started):\(job.name)"
-            let title = "\(job.name) · \(job.state)"
+            let bash = job.kind == "bash"
+            let title = [job.name, job.state.capitalized, job.model, job.tools == 0 ? "" : "\(job.tools) tools"]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
             let open = folds[key] ?? (depth == .expanded)
             let tail = job.tail.suffix(open ? job.tail.count : 3)
-            let summary = job.kind == "bash" ? job.task : job.progress
+            let summary = bash && !job.task.isEmpty ? "$ \(job.task)" : job.progress
             let output = tail.isEmpty ? job.output : tail.joined(separator: "\n")
             let text = [summary, output].filter { !$0.isEmpty }.joined(separator: "\n")
             let row = Row(role: "job", text: text.isEmpty ? title : text, tool: nil)
             index[key] = items.count
             items.append(OutlineItem(
                 key: key, kind: .liveJob(title), own: [], rows: [row], all: [], ancestors: [],
-                indent: 0, open: job.tail.count > 3 ? open : nil, required: false))
+                indent: 0, open: job.tail.count > 3 || text.count > 120 ? open : nil, required: false))
         }
     }
 }

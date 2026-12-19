@@ -12,17 +12,20 @@ extension Row {
         return parts.joined(separator: "\n\n")
     }
 
-    /// The pieces of text a row shows, in order, for find. A tool shows its label, title, input and output.
+    /// The pieces of text a row shows, in order, for find.
     var segments: [String] {
-        if let run = tool { return [run.shownLabel, run.title, ToolCell.shownInput(run), run.detail ? run.output : ""] }
+        if let run = tool {
+            return [run.shownLabel, ToolCell.subject(run), run.facts,
+                    run.detail ? ToolCell.shownInput(run) : "", run.detail ? run.output : ""]
+        }
         if role == "assistant" { return [Markdown.render(text).string] }
         return [text]
     }
 }
 
-// MARK: tool card
+// MARK: tool row
 
-/// A tool call as a card: one line folded, its input and output unfolded.
+/// A compact outline row with selectable detail beneath it.
 final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteractionDelegate {
     static let reuse = "ToolCell"
     static let previewLines = 80
@@ -34,14 +37,13 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     var onSelect: (() -> Void)?
 
     private(set) var run: ToolRun?
-    private let card = UIView()
     private let header = UIControl()
     private let statusIcon = UIImageView()
-    private let nameLabel = UILabel()
     private let titleLabel = UILabel()
     private let metaLabel = UILabel()
     private let chevron = UIImageView()
     private let body = UIStackView()
+    private let detail = UIStackView()
     private var leadingEdge: NSLayoutConstraint!
     private let inputCaption = UILabel()
     private let inputText = UITextView()
@@ -62,17 +64,11 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         selectedBackgroundView = UIView()
         multipleSelectionBackgroundView = UIView()
         backgroundColor = .clear
-        card.backgroundColor = .tertiarySystemFill
-        card.layer.cornerRadius = 12
-        card.layer.cornerCurve = .continuous
-        card.translatesAutoresizingMaskIntoConstraints = false
 
         statusIcon.contentMode = .scaleAspectFit
+        statusIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .subheadline)
         statusIcon.setContentHuggingPriority(.required, for: .horizontal)
-        nameLabel.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: 12, weight: .semibold))
-        nameLabel.textColor = .secondaryLabel
-        nameLabel.adjustsFontForContentSizeCategory = true
-        titleLabel.font = Self.mono(13)
+        titleLabel.font = .preferredFont(forTextStyle: .subheadline)
         titleLabel.adjustsFontForContentSizeCategory = true
         titleLabel.numberOfLines = 2
         titleLabel.lineBreakMode = .byTruncatingTail
@@ -81,26 +77,27 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         metaLabel.textColor = .secondaryLabel
         metaLabel.setContentHuggingPriority(.required, for: .horizontal)
         metaLabel.numberOfLines = 2
+        metaLabel.textAlignment = .right
         metaLabel.lineBreakMode = .byTruncatingTail
         metaLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        chevron.tintColor = .tertiaryLabel
+        chevron.tintColor = .secondaryLabel
         chevron.contentMode = .scaleAspectFit
+        chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
         chevron.setContentHuggingPriority(.required, for: .horizontal)
 
-        let titles = UIStackView(arrangedSubviews: [nameLabel, titleLabel])
-        titles.axis = .vertical
-        titles.spacing = 1
-        let row = UIStackView(arrangedSubviews: [statusIcon, titles, metaLabel, chevron])
-        row.spacing = 8
+        let row = UIStackView(arrangedSubviews: [chevron, statusIcon, titleLabel, metaLabel])
+        row.spacing = 6
         row.alignment = .center
         row.isUserInteractionEnabled = false
         row.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(row)
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: header.topAnchor, constant: 10),
-            row.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -10),
-            row.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+            row.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            row.topAnchor.constraint(greaterThanOrEqualTo: header.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(lessThanOrEqualTo: header.bottomAnchor, constant: -4),
+            row.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 6),
+            row.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -6),
+            chevron.widthAnchor.constraint(equalToConstant: 14),
             statusIcon.widthAnchor.constraint(equalToConstant: 20),
             metaLabel.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor, multiplier: 0.4),
             header.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
@@ -136,6 +133,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         empty.textColor = .secondaryLabel
         var more = UIButton.Configuration.plain()
         more.contentInsets = .zero
+        more.baseForegroundColor = .label
         moreButton.configuration = more
         moreButton.contentHorizontalAlignment = .leading
         moreButton.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
@@ -146,6 +144,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         copy.image = UIImage(systemName: "doc.on.doc")
         copy.title = "Copy"
         copy.imagePadding = 4
+        copy.baseForegroundColor = .secondaryLabel
         copyButton.configuration = copy
         copyButton.contentHorizontalAlignment = .leading
         copyButton.accessibilityIdentifier = "toolCopy"
@@ -157,39 +156,43 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         body.axis = .vertical
         body.spacing = 4
         body.isLayoutMarginsRelativeArrangement = true
-        body.layoutMargins = UIEdgeInsets(top: 0, left: 0, bottom: 2, right: 0)
-        for v in [inputCaption, inputText, outputCaption, outputText, empty, moreButton, copyButton] { body.addArrangedSubview(v) }
-        body.setCustomSpacing(10, after: inputText)
+        body.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 2, trailing: 10)
+        body.backgroundColor = .tertiarySystemFill
+        body.layer.cornerRadius = 8
+        body.layer.cornerCurve = .continuous
+        for view in [inputCaption, inputText, outputCaption, outputText, empty, moreButton, copyButton] {
+            body.addArrangedSubview(view)
+        }
+        body.setCustomSpacing(8, after: inputText)
+        for button in [moreButton, copyButton] {
+            let height = button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            height.priority = UILayoutPriority(999)
+            height.isActive = true
+        }
 
-        let pad = UIView()
-        pad.heightAnchor.constraint(equalToConstant: 10).isActive = true
-        let stack = UIStackView(arrangedSubviews: [header, body, pad])
+        detail.axis = .vertical
+        detail.isLayoutMarginsRelativeArrangement = true
+        detail.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: 26, bottom: 4, trailing: 6)
+        detail.addArrangedSubview(body)
+        let stack = UIStackView(arrangedSubviews: [header, detail])
         stack.axis = .vertical
-        stack.isLayoutMarginsRelativeArrangement = true
-        stack.layoutMargins = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(stack)
-        contentView.addSubview(card)
-        // Long unbroken lines must wrap inside the card, never widen it: the edges are required and the width
-        // only prefers to fill them.
-        let fill = card.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16)
+        contentView.addSubview(stack)
+        let fill = stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16)
         fill.priority = UILayoutPriority(999)
-        for view in [titleLabel, inputText, outputText, nameLabel, empty] {
+        for view in [titleLabel, inputText, outputText, empty] {
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         }
-        leadingEdge = card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16)
+        leadingEdge = stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16)
         NSLayoutConstraint.activate([
             leadingEdge,
-            card.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
             fill,
-            card.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
-            card.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
-            card.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
-            stack.topAnchor.constraint(equalTo: card.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
+            stack.topAnchor.constraint(equalTo: contentView.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
         ])
     }
 
@@ -199,7 +202,15 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: size, weight: .regular))
     }
 
-    static func shownInput(_ run: ToolRun) -> String { run.input == run.title ? "" : run.input }
+    private static func hasCommand(_ run: ToolRun) -> Bool {
+        run.name == "bash" && run.detail && !run.input.isEmpty
+    }
+
+    static func subject(_ run: ToolRun) -> String { hasCommand(run) ? "" : run.title }
+
+    static func shownInput(_ run: ToolRun) -> String {
+        !hasCommand(run) && run.input == run.title ? "" : run.input
+    }
 
     /// The output as shown: all of it, or its first lines and how many are left.
     static func shownOutput(_ output: String, all: Bool) -> (text: String, hidden: Int) {
@@ -213,28 +224,39 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         header.isUserInteractionEnabled = !editing
         inputText.isUserInteractionEnabled = !editing
         outputText.isUserInteractionEnabled = !editing
+        moreButton.isEnabled = !editing
+        copyButton.isEnabled = !editing
     }
 
     func configure(_ run: ToolRun, expanded: Bool, all: Bool, find: FindHighlight?, indent: Int = 0) {
         self.run = run
         leadingEdge.constant = 16 + CGFloat(indent) * 14
         let severity = run.severity
-        card.layer.borderWidth = severity == .error ? 1 : 0
-        card.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.5).cgColor
-        let (symbol, tint): (String, UIColor) = switch run.status {
-        case .running: ("circle.dotted", .tintColor)
-        case .done: ("checkmark.circle", severity == .warn ? .systemOrange : .secondaryLabel)
-        case .failed: severity == .warn ? ("checkmark.circle", .systemOrange) : ("xmark.octagon.fill", .systemRed)
-        case .skipped: ("minus.circle", .secondaryLabel)
+        let symbol = switch run.status {
+        case _ where severity == .error: "exclamationmark.circle"
+        case .running: "circle.dotted"
+        case .skipped: "minus.circle"
+        default:
+            switch run.activity {
+            case "read": "doc.text"
+            case "search": "magnifyingglass"
+            case "change": run.name == "write" ? "doc.badge.plus" : "pencil"
+            case "command": "terminal"
+            case "delegate": "person.2"
+            case "wait": "clock"
+            default: "info.circle"
+            }
+        }
+        let tint: UIColor = switch severity {
+        case .error: .systemRed
+        case .warn: .systemOrange
+        case .ok: run.status == .running ? .tintColor : .secondaryLabel
         }
         statusIcon.image = UIImage(systemName: symbol)
         statusIcon.tintColor = tint
-        let lineCount = run.output.isEmpty ? 0 : run.output.components(separatedBy: "\n").count
         let state = run.facts
-        metaLabel.text = state
-        metaLabel.textColor = severity == .error ? .systemRed : severity == .warn ? .systemOrange : .secondaryLabel
-        chevron.image = UIImage(systemName: expanded ? "chevron.up" : "chevron.down")
-        chevron.isHidden = !run.detail
+        metaLabel.isHidden = state.isEmpty
+        chevron.image = run.detail ? UIImage(systemName: expanded ? "chevron.down" : "chevron.forward") : nil
         header.accessibilityTraits = run.detail ? .button : .staticText
 
         var counter = 0
@@ -244,26 +266,38 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
             if let query = find?.query { FindMark.paint(out, query: query, counter: &counter, current: current) }
             return out
         }
-        nameLabel.attributedText = marked(run.shownLabel, font: nameLabel.font, color: .secondaryLabel)
-        titleLabel.attributedText = marked(run.title.isEmpty ? " " : run.title, font: titleLabel.font, color: .label)
+        let command = Self.hasCommand(run)
+        let heading = NSMutableAttributedString(attributedString: marked(run.shownLabel, font: titleLabel.font, color: .label))
+        if !run.title.isEmpty, !command || !expanded {
+            heading.append(NSAttributedString(string: " ", attributes: [.font: titleLabel.font!]))
+            if command {
+                heading.append(NSAttributedString(string: run.title, attributes: [.font: Self.mono(13), .foregroundColor: UIColor.label]))
+            } else {
+                heading.append(marked(run.title, font: Self.mono(13), color: .label))
+            }
+        }
+        titleLabel.attributedText = heading
         titleLabel.numberOfLines = expanded ? 0 : 2
+        metaLabel.attributedText = marked(state, font: metaLabel.font, color: tint)
 
         let input = Self.shownInput(run)
-        inputCaption.isHidden = !expanded || input.isEmpty
-        inputText.isHidden = inputCaption.isHidden
-        if expanded, !input.isEmpty { inputText.attributedText = marked(input, font: Self.mono(12), color: .label) }
         let shown = Self.shownOutput(run.output, all: all)
         let hasOutput = !run.output.isEmpty
-        outputCaption.isHidden = !expanded || (!hasOutput && run.status == .running)
+        inputCaption.isHidden = !expanded || input.isEmpty || command
+        inputText.isHidden = !expanded || input.isEmpty
+        if !inputText.isHidden { inputText.attributedText = marked(input, font: Self.mono(13), color: .label) }
+        outputCaption.isHidden = !expanded || !hasOutput || input.isEmpty || command
         outputText.isHidden = !expanded || !hasOutput
-        empty.isHidden = !expanded || hasOutput || run.status == .running
-        if expanded, hasOutput {
-            outputText.attributedText = marked(shown.text, font: Self.mono(12), color: .label)
+        empty.isHidden = !expanded || hasOutput || run.status == .running || command
+        if !outputText.isHidden {
+            let prose = run.activity == "delegate" || run.activity == "wait" || severity == .error && !command
+            let font: UIFont = prose ? .preferredFont(forTextStyle: .footnote) : Self.mono(13)
+            outputText.attributedText = marked(shown.text, font: font, color: .secondaryLabel)
         }
         moreButton.isHidden = !expanded || shown.hidden == 0
-        moreButton.configuration?.title = "Show all \(lineCount) lines (\(shown.hidden) more)"
+        moreButton.configuration?.title = "Show all \(Self.previewLines + shown.hidden) lines"
         copyButton.isHidden = !expanded || (!hasOutput && input.isEmpty)
-        body.isHidden = !expanded
+        detail.isHidden = !expanded || (inputText.isHidden && outputText.isHidden && empty.isHidden)
 
         var label = "\(run.shownLabel), \(run.title)"
         if !state.isEmpty { label += ", \(state)" }
@@ -313,17 +347,28 @@ final class FindBar: UIStackView, UITextFieldDelegate {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        spacing = 6
+        spacing = 2
         alignment = .center
         isLayoutMarginsRelativeArrangement = true
-        layoutMargins = UIEdgeInsets(top: 4, left: 12, bottom: 4, right: 8)
+        directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 8)
         backgroundColor = .secondarySystemBackground
+        tintColor = .label
         isHidden = true
         accessibilityIdentifier = "findBar"
-        field.placeholder = "Find in conversation"
+        field.placeholder = "Find"
+        field.accessibilityLabel = "Find in conversation"
         field.borderStyle = .roundedRect
-        field.font = .preferredFont(forTextStyle: .body)
+        field.font = .preferredFont(forTextStyle: .subheadline)
         field.adjustsFontForContentSizeCategory = true
+        field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let lens = UIImageView(image: UIImage(systemName: "magnifyingglass"))
+        lens.tintColor = .secondaryLabel
+        lens.contentMode = .center
+        lens.frame.size = CGSize(width: 30, height: 24)
+        field.leftView = lens
+        field.leftViewMode = .always
+        field.tintColor = .tintColor
         field.returnKeyType = .search
         field.clearButtonMode = .whileEditing
         field.autocorrectionType = .no
@@ -331,11 +376,14 @@ final class FindBar: UIStackView, UITextFieldDelegate {
         field.accessibilityIdentifier = "findField"
         field.delegate = self
         field.addAction(UIAction { [weak self] _ in self.map { $0.onQuery?($0.field.text ?? "") } }, for: .editingChanged)
-        count.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        count.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedDigitSystemFont(ofSize: 13, weight: .regular))
+        count.adjustsFontForContentSizeCategory = true
         count.textColor = .secondaryLabel
         count.accessibilityIdentifier = "findCount"
         count.setContentHuggingPriority(.required, for: .horizontal)
-        count.setContentCompressionResistancePriority(.required, for: .horizontal)
+        count.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        count.adjustsFontSizeToFitWidth = true
+        count.minimumScaleFactor = 0.8
         previous.setImage(UIImage(systemName: "chevron.up"), for: .normal)
         previous.accessibilityLabel = "Previous match"
         previous.accessibilityIdentifier = "findPrev"
@@ -344,7 +392,8 @@ final class FindBar: UIStackView, UITextFieldDelegate {
         nextMatch.accessibilityLabel = "Next match"
         nextMatch.accessibilityIdentifier = "findNext"
         nextMatch.addAction(UIAction { [weak self] _ in self?.onStep?(1) }, for: .touchUpInside)
-        done.setTitle("Done", for: .normal)
+        done.setImage(UIImage(systemName: "xmark"), for: .normal)
+        done.accessibilityLabel = "Done"
         done.accessibilityIdentifier = "findClose"
         done.addAction(UIAction { [weak self] _ in self?.onClose?() }, for: .touchUpInside)
         for b in [previous, nextMatch, done] {
@@ -354,6 +403,7 @@ final class FindBar: UIStackView, UITextFieldDelegate {
             b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
         [field, count, previous, nextMatch, done].forEach(addArrangedSubview)
+        count.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.26).isActive = true
     }
 
     required init(coder: NSCoder) { fatalError() }
@@ -364,6 +414,7 @@ final class FindBar: UIStackView, UITextFieldDelegate {
     }
 
     func update(current: Int?, total: Int, query: String) {
+        count.isHidden = query.isEmpty
         if query.isEmpty {
             count.text = nil
         } else if total == 0 {
@@ -399,39 +450,37 @@ final class SelectionBar: UIStackView {
         spacing = 4
         alignment = .center
         isLayoutMarginsRelativeArrangement = true
-        layoutMargins = UIEdgeInsets(top: 2, left: 8, bottom: 2, right: 8)
+        directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12)
         backgroundColor = .secondarySystemBackground
+        tintColor = .label
         isHidden = true
         accessibilityIdentifier = "selectionBar"
         summary.font = .preferredFont(forTextStyle: .footnote)
         summary.adjustsFontForContentSizeCategory = true
         summary.textColor = .secondaryLabel
-        summary.textAlignment = .center
+        summary.numberOfLines = 0
         summary.accessibilityIdentifier = "selectionCount"
         summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        cancel.setTitle("Cancel", for: .normal)
+        cancel.setImage(UIImage(systemName: "xmark"), for: .normal)
+        cancel.accessibilityLabel = "Cancel"
         cancel.accessibilityIdentifier = "selectCancel"
         cancel.addAction(UIAction { [weak self] _ in self?.onCancel?() }, for: .touchUpInside)
-        all.setTitle("All", for: .normal)
+        all.setImage(UIImage(systemName: "checkmark.circle"), for: .normal)
+        all.accessibilityLabel = "Select all"
         all.accessibilityIdentifier = "selectAll"
         all.addAction(UIAction { [weak self] _ in self?.onAll?() }, for: .touchUpInside)
-        var copyConfig = UIButton.Configuration.plain()
-        copyConfig.image = UIImage(systemName: "doc.on.doc")
-        copyConfig.title = "Copy"
-        copyConfig.imagePadding = 4
-        copy.configuration = copyConfig
+        copy.setImage(UIImage(systemName: "doc.on.doc"), for: .normal)
+        copy.accessibilityLabel = "Copy"
         copy.accessibilityIdentifier = "selectCopy"
         copy.addAction(UIAction { [weak self] _ in self?.onCopy?() }, for: .touchUpInside)
-        var quoteConfig = UIButton.Configuration.plain()
-        quoteConfig.image = UIImage(systemName: "text.quote")
-        quoteConfig.title = "Quote"
-        quoteConfig.imagePadding = 4
-        quote.configuration = quoteConfig
+        quote.setImage(UIImage(systemName: "text.quote"), for: .normal)
+        quote.accessibilityLabel = "Quote"
         quote.accessibilityIdentifier = "selectQuote"
         quote.addAction(UIAction { [weak self] _ in self?.onQuote?() }, for: .touchUpInside)
         for b in [cancel, all, copy, quote] {
             b.setContentHuggingPriority(.required, for: .horizontal)
             b.setContentCompressionResistancePriority(.required, for: .horizontal)
+            b.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
             b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
         [cancel, summary, all, copy, quote].forEach(addArrangedSubview)

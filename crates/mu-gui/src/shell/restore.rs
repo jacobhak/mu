@@ -111,7 +111,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// A tile on an agent of a remote, attached again from what the workspace saved of it, as an observer and
+    /// A tile on an agent of a remote, attached again from what the workspace saved of it and
     /// without waiting for a poll. An agent that is gone shows the attach's failure in the tile.
     fn reattach_remote(
         &mut self,
@@ -124,7 +124,7 @@ impl Shell {
         let Some(a) = &saved.attach else { return key };
         self.bind_remote(key, id, saved.clone(), cx);
         let link = attach_link_of(&self.home, &a.command, a.helper.as_deref(), a.state_key.as_deref());
-        self.attach_link(key, None, link, Role::Observe, window, cx);
+        self.attach_link(key, None, link, Role::Control, window, cx);
         key
     }
 

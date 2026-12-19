@@ -12,7 +12,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
-    private var privacy: PrivacyCover?
 
     func scene(
         _ scene: UIScene,
@@ -24,6 +23,5 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.rootViewController = UINavigationController(rootViewController: ConnectViewController())
         window.makeKeyAndVisible()
         self.window = window
-        privacy = PrivacyCover(window: window, scene: scene)
     }
 }

@@ -341,6 +341,7 @@ pub(crate) async fn exchange_with_info<S: AsyncRead + AsyncWrite + Unpin>(
         attend: false,
         host_only: via == Via::Host,
         history: History::None,
+        snapshot: false,
     };
     send(&mut writer, &hello).await?;
     let mut next = async || -> Result<AgentLine> {

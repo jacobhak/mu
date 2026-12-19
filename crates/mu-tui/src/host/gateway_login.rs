@@ -59,7 +59,7 @@ fn login(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let (input, input_rx) = unbounded_channel();
         let (cancel, cancelled) = oneshot::channel();
         *l.gateway.running.borrow_mut() = Some(Running { input, cancel: Some(cancel) });
-        let (push, cwd) = (l.push.clone(), l.cwd());
+        let (push, cwd) = (l.push(), l.cwd());
         let l = l.clone();
         tokio::task::spawn_local(async move {
             let r =

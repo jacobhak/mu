@@ -54,20 +54,6 @@ fn script_settling(dir: &Path, settle: AgentLine, key: Option<&Path>, rest: &str
     Link::new(&Home::from_env(), body, key.map(Path::to_path_buf))
 }
 
-/// A link whose first run is answered `Busy` (and the hello it got kept in `first`), and whose later runs
-/// are `script`s (the hello of the second kept in `second`).
-fn busy_first(dir: &Path, rest: &str) -> Link {
-    write(dir, "busy", line(&AgentLine::Busy { host: "laptop".into(), since: 7 }));
-    write(dir, "hello", line(&hello()));
-    write(dir, "settle", line(&reply(SETTLE_ID, Err("no such call".into()))));
-    let body = format!(
-        "cd '{}'; read h; if [ -e taken ]; then echo \"$h\" > second; cat hello; read _s; cat settle; {rest}; \
-         else echo \"$h\" > first; touch taken; cat busy; fi",
-        dir.display()
-    );
-    Link::new(&Home::from_env(), body, None)
-}
-
 async fn next(session: &mut Session) -> SessionOut {
     tokio::time::timeout(Duration::from_secs(20), session.output.recv())
         .await
@@ -95,53 +81,25 @@ fn exited(m: SessionOut) -> Option<()> {
 }
 
 #[test]
-fn a_busy_agent_is_asked_about_and_taken_over_when_the_user_says_so() {
+fn a_session_joins_as_control_without_taking_and_keeps_its_id() {
     block(async {
         let dir = mu_testutil::tmp();
         let d = dir.path();
-        let mut session = Session::start(busy_first(d, "cat /dev/null")).unwrap();
-        let reply = until(&mut session, |m| match m {
-            SessionOut::Event(AgentEvent::Ask { questions, reply }) => {
-                assert!(
-                    questions[0].question.starts_with("laptop has this session since"),
-                    "{}",
-                    questions[0].question
-                );
-                Some(reply)
-            }
-            _ => None,
-        })
-        .await;
-        reply.send(Some(vec![Answer::Options(vec!["Take it over".into()])])).unwrap();
+        write(d, "hello", line(&hello()));
+        write(d, "settle", line(&reply(SETTLE_ID, Err("no such call".into()))));
+        let body =
+            format!("cd '{}'; read h; echo \"$h\" > seen; cat hello; read _s; cat settle; cat /dev/null", d.display());
+        let mut session = Session::start(Link::new(&Home::from_env(), body, None)).unwrap();
         until(&mut session, connected).await;
-        let (first, second) = (read(d, "first"), read(d, "second"));
-        assert!(first.contains("\"take\":false"), "{first}");
-        assert!(second.contains("\"take\":true"), "{second}");
-        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
-        let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+        let seen: serde_json::Value = serde_json::from_str(&read(d, "seen")).unwrap();
+        assert_eq!(seen["hello"]["role"], "control");
+        assert_eq!(seen["hello"]["take"], false);
         let id = session.client_id().unwrap();
-        assert_eq!(first["hello"]["client"], id);
-        assert_eq!(second["hello"]["client"], id, "the bridge keeps its id when retrying");
+        assert_eq!(seen["hello"]["client"], id);
         let other_dir = mu_testutil::tmp();
         let mut other = Session::start(script(other_dir.path(), "cat >/dev/null")).unwrap();
         until(&mut other, connected).await;
         assert_ne!(other.client_id(), Some(id), "a separate bridge has a separate id");
-    });
-}
-
-#[test]
-fn a_busy_agent_is_left_alone_when_the_user_quits() {
-    block(async {
-        let dir = mu_testutil::tmp();
-        let mut session = Session::start(busy_first(dir.path(), "cat /dev/null")).unwrap();
-        let reply = until(&mut session, |m| match m {
-            SessionOut::Event(AgentEvent::Ask { reply, .. }) => Some(reply),
-            _ => None,
-        })
-        .await;
-        reply.send(Some(vec![Answer::Options(vec!["Quit".into()])])).unwrap();
-        assert!(matches!(next(&mut session).await, SessionOut::Ended(Ended::Over)));
-        assert!(!dir.path().join("second").exists(), "no second connection was made");
     });
 }
 

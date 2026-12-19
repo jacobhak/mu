@@ -15,6 +15,9 @@ final class ComposerDecisionsUITests: XCTestCase {
         open("release-docs")
         let model = app.buttons["model"]
         XCTAssertTrue(model.waitForExistence(timeout: 20), "model control did not appear")
+        let input = app.textViews["input"]
+        XCTAssertGreaterThanOrEqual(model.frame.minY, input.frame.maxY, "session settings belong below the draft")
+        shot("19-session-bar")
         model.tap()
         let picker = app.tables["picker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 10), "model sheet did not open")
@@ -82,8 +85,8 @@ final class ComposerDecisionsUITests: XCTestCase {
 
         let send = app.buttons["send"]
         XCTAssertTrue(send.isEnabled)
-        XCTAssertEqual(send.label, "Queue", "a running agent's Send does not say it queues")
-        XCTAssertTrue(app.buttons["steer"].waitForExistence(timeout: 5), "Steer is missing while an agent runs")
+        XCTAssertEqual(send.label, "Steer")
+        XCTAssertTrue(app.buttons["queueAfterTurn"].isHittable)
         send.press(forDuration: 1.0)
         let steerNow = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Steer now")).firstMatch
         XCTAssertTrue(steerNow.waitForExistence(timeout: 5), "touch and hold on Send does not offer Steer")
@@ -92,11 +95,24 @@ final class ComposerDecisionsUITests: XCTestCase {
 
         let queue = app.buttons["queue"]
         XCTAssertTrue(queue.waitForExistence(timeout: 15), "the message was not queued")
-        XCTAssertTrue(queue.label.contains("first line"))
+        XCTAssertTrue(queue.label.contains("After turn: first line"))
+        input.tap()
+        input.typeText("one")
+        send.tap()
+        input.tap()
+        input.typeText("two")
+        send.tap()
+        let ordered = NSPredicate(format: "label CONTAINS %@", "Steer: one · Steer: two · After turn: first line")
+        XCTAssertEqual(XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: ordered, object: queue)], timeout: 10), .completed)
         queue.tap()
-        XCTAssertTrue(app.cells["pick-0"].waitForExistence(timeout: 10), "the queue sheet lists nothing")
+        let picker = app.tables["picker"]
+        let row = picker.staticTexts["pick-2"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "the queue sheet did not list the queued message as read-only text")
+        let message = row.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "first line", "second line"))
+        XCTAssertTrue(message.firstMatch.exists, "the queue sheet did not show both edited lines")
         shot("26-queue-sheet")
         app.buttons["clearQueueSheet"].tap()
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 10), "Clear All did not close the queue sheet")
         XCTAssertTrue(queue.waitForNonExistence(timeout: 15), "Clear All left the queue")
     }
 
@@ -187,7 +203,7 @@ final class ComposerDecisionsUITests: XCTestCase {
         details.tap()
         let text = app.textViews["detailText"]
         XCTAssertTrue(text.waitForExistence(timeout: 10))
-        XCTAssertTrue((text.value as? String)?.contains("cargo test --test pagination") == true)
+        XCTAssertEqual((text.value as? String)?.components(separatedBy: "cargo test --test pagination").count, 2)
         shot("33-approval-sheet")
         app.buttons["allowDetail"].tap()
         let done = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Both tests pass"))

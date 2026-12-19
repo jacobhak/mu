@@ -5,10 +5,10 @@
 //! plain JSON behind the hello, so the stream is as private as whatever the command runs over. stderr
 //! lines are shown as notices. The UI runs as it does in one process, over a `RemoteHost` and the
 //! client adapter. When the connection drops the UI stays up and says so; the command is run again
-//! after 1 s, doubling to 30 s, and the agent's catch-up repaints the conversation. The agent ending, a
-//! take-over by another client and `/detach` end the client for good. An agent that already has
-//! another client answers `Busy`: a reconnect then stops retrying and asks whether to take the session
-//! over.
+//! after 1 s, doubling to 30 s, and the agent's catch-up repaints the conversation. The agent ending and
+//! `/detach` end the client for good. Clients share a session: each connects as `Control`. An older agent
+//! that already has another client answers `Busy`: the client then watches (`Observe`) with a notice that the
+//! agent has to be restarted to send, and never takes the session.
 
 use crate::host::remote::{RemoteHost, Wish};
 use crate::host::{HostInfo, Tunnel, TunnelIn};
@@ -56,7 +56,7 @@ pub struct Who {
 pub struct Join {
     pub reconnect: bool,
     pub take: bool,
-    /// `Control` acts on the session; `Observe` watches it, and asks to take control before it types.
+    /// `Control` acts on the session; `Observe` only watches it.
     pub role: Role,
     /// Whether this client notifies its user itself (the agent leaves a waiting request to it).
     pub attend: bool,
@@ -81,15 +81,6 @@ impl From<String> for Refused {
     fn from(e: String) -> Self {
         Refused::Failed(e)
     }
-}
-
-/// `since` (unix seconds) as the local time of day, with the date when it is not today.
-pub fn since_text(since: i64) -> String {
-    let Ok(at) = jiff::Timestamp::from_second(since) else { return "an unknown time".into() };
-    let zone = jiff::tz::TimeZone::system();
-    let at = at.to_zoned(zone.clone());
-    let today = jiff::Timestamp::now().to_zoned(zone).date();
-    if at.date() == today { at.strftime("%H:%M").to_string() } else { at.strftime("%Y-%m-%d %H:%M").to_string() }
 }
 
 /// What the client's connection runs each time it connects: a shell command that is a raw pipe to an
@@ -150,8 +141,10 @@ pub struct Conn {
     detached: Rc<Cell<bool>>,
     /// Lines read ahead while a host call was awaited before the session loop started: served first.
     backlog: VecDeque<AgentLine>,
-    /// What this connection is now: it becomes `Observe` when another connection takes control.
+    /// What this connection is now: `Observe` for a watcher, or for a connection an older agent could not share.
     pub role: Role,
+    /// The role this client asked for: a reconnect asks for it again.
+    pub asked: Role,
     /// How much conversation it was asked for: a reconnect asks again for the same.
     pub history: History,
     /// The wire negotiated with the agent.
@@ -159,6 +152,25 @@ pub struct Conn {
     process_token: Option<String>,
     /// The connection that controls the session, as the agent last said.
     pub controller: Option<ClientInfo>,
+}
+
+/// `connect`, but an agent that answers `Busy` to a `Control` hello (one that does not share a session) is
+/// joined as an observer instead, with a notice; the session is never taken.
+pub async fn connect_shared(
+    link: &Link,
+    notices: &UnboundedSender<String>,
+    who: &Who,
+    join: Join,
+) -> Result<(Conn, HostInfo), Refused> {
+    match connect(link, notices, who, join).await {
+        Err(Refused::Busy { .. }) if join.role == Role::Control && !join.take => {
+            let (mut conn, info) = connect(link, notices, who, Join { role: Role::Observe, ..join }).await?;
+            let _ = notices.send(RESTART_TO_SEND.into());
+            conn.asked = join.role;
+            Ok((conn, info))
+        }
+        other => other,
+    }
 }
 
 /// Runs the link, says hello and waits for the agent's. Returns the connection and what the host told.
@@ -200,6 +212,7 @@ pub async fn connect(
         attend: join.attend,
         host_only: join.host_only,
         history: join.history,
+        snapshot: false,
     };
     if let Err(e) = stdin.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await {
         return Err(ended(&mut child, stderr_task, &seen, format!("{command}: {e}")).await);
@@ -277,6 +290,7 @@ pub async fn connect(
             detached,
             backlog: VecDeque::new(),
             role: join.role,
+            asked: join.role,
             history: join.history,
             wire,
             process_token,
@@ -292,15 +306,9 @@ pub enum End {
     Lost,
     /// The user asked for a new connection: made at once.
     Redo,
-    /// An observer asked to control the session: reconnect as the controller (`take` when it has to take
-    /// the session from another), and send `next`, the command that asked.
-    Take {
-        take: bool,
-        next: Option<Command>,
-    },
 }
 
-/// The commands that act on the session, which an observer may only send after taking control.
+/// The commands that act on the session, which an observer cannot send.
 fn takes_control(c: &Command) -> bool {
     !matches!(
         c,
@@ -319,8 +327,8 @@ fn takes_control(c: &Command) -> bool {
     )
 }
 
-const OBSERVING: &str = "another connection controls this session; send a message or a command to take control";
-const TAKE_CONTROL: &str = "Take Control";
+const WATCHING: &str = "watching only: this connection does not send";
+const RESTART_TO_SEND: &str = "Older agent: restart the agent to send from here.";
 
 pub struct Wires {
     /// Where a reconnect's unlock asks for a passphrase: a UI that can ask (`UiTerminal`). `None` for one
@@ -487,21 +495,13 @@ async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
             c = w.commands.recv() => match c {
                 None => return End::Over,
                 Some(c) if conn.role == Role::Observe => {
-                    if !takes_control(&c) {
-                        let _ = w.events.send(AgentEvent::Notice(OBSERVING.into()));
-                        continue;
-                    }
-                    // Nobody controls: the take is no takeover, so it is not asked for.
-                    let Some(controller) = conn.controller.clone() else {
-                        return End::Take { take: false, next: Some(c) };
-                    };
-                    if !ask_pick(&w.events, &mut w.commands, take_control_question(&controller), TAKE_CONTROL).await {
+                    if takes_control(&c) {
+                        let notice = if conn.asked == Role::Control { RESTART_TO_SEND } else { WATCHING };
+                        let _ = w.events.send(AgentEvent::Notice(notice.into()));
                         if let Ok(m) = Message::split(c) {
                             let _ = w.events.send(AgentEvent::QueuePopped(m.input));
                         }
-                        continue;
                     }
-                    return End::Take { take: true, next: Some(c) };
                 }
                 Some(c) => {
                     if !outbox.send(c, conn, w) {
@@ -695,44 +695,32 @@ fn picked(answer: Result<Option<Vec<Answer>>, tokio::sync::oneshot::error::RecvE
 /// What `open` made of the first connection.
 pub enum Opened {
     Ready(Box<Conn>, HostInfo),
-    /// The user chose to leave rather than take the session over.
-    Declined,
     Failed(String),
     /// The agent and this client share no wire.
     Wire(WireMismatch),
 }
 
-/// The first connection, as a UI that is up already makes it: a `Busy` agent is asked about in the
-/// take-over dialog (an `AgentEvent::Ask` on `events`), as a reconnect's is, and a locked or unset state
-/// is settled through `UiTerminal`. `commands` is read while the take-over question waits.
+/// The first connection, as a UI that is up already makes it: a `Busy` agent (an older one) is joined as an
+/// observer, and a locked or unset state is settled through `UiTerminal`.
 pub async fn open(
     link: &Link,
     who: &Who,
     notices: &UnboundedSender<String>,
     events: &UnboundedSender<AgentEvent>,
     secrets: &UnboundedSender<SecretAsk>,
-    commands: &mut UnboundedReceiver<Command>,
-    how: (Role, History, bool),
+    role: Role,
+    history: History,
 ) -> Opened {
-    let (role, history, take) = how;
-    let mut join = Join { reconnect: false, take, role, attend: true, host_only: false, history };
-    loop {
-        match connect(link, notices, who, join).await {
-            Ok((mut conn, info)) => {
-                let mut term =
-                    UiTerminal { notices: notices.clone(), events: events.clone(), secrets: secrets.clone() };
-                settle_state(&mut conn, link, &mut term).await;
-                return Opened::Ready(Box::new(conn), info);
-            }
-            Err(Refused::Failed(e)) => return Opened::Failed(e),
-            Err(Refused::Wire(m)) => return Opened::Wire(m),
-            Err(Refused::Busy { host, since }) => {
-                if !ask_take_over(events, commands, &host, since).await {
-                    return Opened::Declined;
-                }
-                join.take = true;
-            }
+    let join = Join { reconnect: false, take: false, role, attend: true, host_only: false, history };
+    match connect_shared(link, notices, who, join).await {
+        Ok((mut conn, info)) => {
+            let mut term = UiTerminal { notices: notices.clone(), events: events.clone(), secrets: secrets.clone() };
+            settle_state(&mut conn, link, &mut term).await;
+            Opened::Ready(Box::new(conn), info)
         }
+        Err(Refused::Failed(e)) => Opened::Failed(e),
+        Err(Refused::Wire(m)) => Opened::Wire(m),
+        Err(Refused::Busy { host, .. }) => Opened::Failed(format!("{host} has this session")),
     }
 }
 
@@ -742,77 +730,7 @@ pub async fn settle_state(conn: &mut Conn, link: &Link, term: &mut impl Terminal
     let _ = unlock::settle(&mut HostCalls { conn, next: 0 }, Some(&link.state_key), term).await;
 }
 
-const TAKE_IT: &str = "Take it over";
-
-/// Asks in the UI whether to take the session from the client that has it. `false` when the user
-/// quits, or the UI is gone.
-pub async fn ask_take_over(
-    events: &UnboundedSender<AgentEvent>,
-    commands: &mut UnboundedReceiver<Command>,
-    host: &str,
-    since: i64,
-) -> bool {
-    let option =
-        |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None, artifact: None };
-    let question = AskQuestion {
-        question: format!("{host} has this session since {}: take it over, or quit?", since_text(since)),
-        context: None,
-        header: None,
-        options: vec![option(TAKE_IT), option("Quit")],
-        multi: false,
-        recommended: Some(1),
-        confirm: true,
-        skippable: false,
-    };
-    ask_pick(events, commands, question, TAKE_IT).await
-}
-
-/// The question an observer is asked before it types: Cancel is the recommended answer.
-fn take_control_question(controller: &ClientInfo) -> AskQuestion {
-    let option =
-        |label: &str| AskOption { label: label.into(), description: None, preview: None, kind: None, artifact: None };
-    AskQuestion {
-        question: format!("Take control from {}?", controller.host),
-        context: None,
-        header: None,
-        options: vec![option(TAKE_CONTROL), option("Cancel")],
-        multi: false,
-        recommended: Some(1),
-        confirm: true,
-        skippable: false,
-    }
-}
-
-/// Asks `question` in the UI and waits for the answer: `true` when `label` was picked, `false` when the
-/// UI is gone or the answer is another. Commands read meanwhile are refused until it is answered.
-async fn ask_pick(
-    events: &UnboundedSender<AgentEvent>,
-    commands: &mut UnboundedReceiver<Command>,
-    question: AskQuestion,
-    label: &str,
-) -> bool {
-    let (reply, mut answer) = tokio::sync::oneshot::channel();
-    if events.send(AgentEvent::Ask { questions: vec![question], reply }).is_err() {
-        return false;
-    }
-    loop {
-        tokio::select! {
-            a = &mut answer => return picked(a, label),
-            c = commands.recv() => match c {
-                None | Some(Command::Exit) => return false,
-                Some(c) => {
-                    let _ = events.send(AgentEvent::Notice("answer the question above first".into()));
-                    if let Ok(m) = Message::split(c) {
-                        let _ = events.send(AgentEvent::QueuePopped(m.input));
-                    }
-                }
-            },
-        }
-    }
-}
-
-/// Keeps the UI connected: the first connection is made already, later ones after a pause. A `Busy`
-/// answer ends the retrying until the user decides.
+/// Keeps the UI connected: the first connection is made already, later ones after a pause.
 pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: UnboundedSender<String>) {
     let mut outbox = Outbox::default();
     run_connections(link, who, first, &mut w, notices, &mut outbox).await;
@@ -827,15 +745,12 @@ async fn run_connections(
     notices: UnboundedSender<String>,
     outbox: &mut Outbox,
 ) {
-    let mut role = first.role;
+    let role = first.asked;
     let history = first.history;
     let mut next = Some(first);
     let mut pause = FIRST_PAUSE;
-    let mut take = false;
     // The next attempt is made without the pause before it.
     let mut now = false;
-    // The command an observer typed, sent once it controls the session.
-    let mut pending: Option<Command> = None;
     loop {
         let mut conn = match next.take() {
             Some(c) => c,
@@ -882,7 +797,7 @@ async fn run_connections(
                     }
                     now = false;
                     attempts += 1;
-                    let join = Join { reconnect: true, take, role, attend: true, host_only: false, history };
+                    let join = Join { reconnect: true, take: false, role, attend: true, host_only: false, history };
                     let result = match connect_unless_quit(&link, &notices, &who, join, w, outbox).await {
                         Attempt::Done(r) => *r,
                         Attempt::Quit => {
@@ -910,16 +825,11 @@ async fn run_connections(
                                 None => settle_state(&mut c, &link, &mut NoticeTerminal(notices.clone())).await,
                             }
                             pause = FIRST_PAUSE;
-                            take = false;
                             break c;
                         }
-                        Err(Refused::Busy { host, since }) => {
-                            if !ask_take_over(&w.events, &mut w.commands, &host, since).await {
-                                let _ = w.events.send(AgentEvent::Exit);
-                                return;
-                            }
-                            take = true;
-                            now = true;
+                        Err(Refused::Busy { host, .. }) => {
+                            failure = Some(format!("{host} has this session"));
+                            pause = (pause * 2).min(LONGEST_PAUSE);
                         }
                         Err(Refused::Failed(e)) => {
                             failure = Some(e);
@@ -936,16 +846,10 @@ async fn run_connections(
         if !outbox.resend(&conn, w) {
             continue;
         }
-        if let Some(c) = pending.take()
-            && !outbox.send(c, &conn, w)
-        {
-            continue;
-        }
         w.host.forget_wish();
         w.host.connect(conn.out.clone());
         let end = connected(&mut conn, w, outbox).await;
         w.host.disconnect();
-        role = conn.role;
         match end {
             End::Over => return,
             End::Lost if conn.detached.get() => {
@@ -956,20 +860,6 @@ async fn run_connections(
             End::Redo => {
                 pause = FIRST_PAUSE;
                 now = true;
-            }
-            End::Take { take: taking, next } => {
-                role = Role::Control;
-                take = taking;
-                now = true;
-                pending = match next.map(Message::split) {
-                    Some(Ok(message)) if conn.wire >= RECEIPT_WIRE => {
-                        outbox.push(message);
-                        None
-                    }
-                    Some(Ok(m)) => Some((m.make)(m.input)),
-                    Some(Err(c)) => Some(c),
-                    None => None,
-                };
             }
         }
     }
@@ -994,7 +884,7 @@ async fn connect_unless_quit(
     outbox: &mut Outbox,
 ) -> Attempt {
     let Wires { commands, events, host, .. } = w;
-    let attempt = connect(link, notices, who, join);
+    let attempt = connect_shared(link, notices, who, join);
     tokio::pin!(attempt);
     loop {
         tokio::select! {
@@ -1182,6 +1072,7 @@ mod tests {
             detached: Rc::new(Cell::new(false)),
             backlog: VecDeque::new(),
             role: Role::Control,
+            asked: Role::Control,
             history: History::All,
             wire: WIRE,
             process_token: Some("first".into()),
@@ -1206,16 +1097,6 @@ mod tests {
         rig_with("exec sleep 30")
     }
 
-    async fn asked(
-        events: &mut UnboundedReceiver<AgentEvent>,
-    ) -> (Vec<AskQuestion>, tokio::sync::oneshot::Sender<Option<Vec<Answer>>>) {
-        loop {
-            if let AgentEvent::Ask { questions, reply } = within(events.recv()).await {
-                return (questions, reply);
-            }
-        }
-    }
-
     fn question() -> AskQuestion {
         AskQuestion {
             question: "q?".into(),
@@ -1229,56 +1110,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_observer_asks_before_it_types_and_takes_control_only_on_yes() {
-        local(async {
-            let (mut conn, mut w, mut rig) = rig();
-            conn.role = Role::Observe;
-            conn.controller = Some(ClientInfo { host: "laptop".into(), since: 7, client_id: None, observer: false });
-            // A cancel is not sent (the observer's notice says so); a prompt asks first.
-            rig.commands.send(Command::Cancel).unwrap();
-            rig.commands.send(Command::Prompt("hi".into())).unwrap();
-            let driven = tokio::task::spawn_local(async move { session(&mut conn, &mut w).await });
-            let (questions, reply) = asked(&mut rig.events).await;
-            assert_eq!(questions[0].question, "Take control from laptop?");
-            assert_eq!(questions[0].options[0].label, TAKE_CONTROL, "confirm y picks Take Control");
-            assert_eq!(questions[0].options[1].label, "Cancel", "confirm n picks Cancel");
-            assert_eq!(questions[0].recommended, Some(1), "Cancel is preselected");
-            reply.send(Some(vec![Answer::Options(vec!["Cancel".into()])])).unwrap();
-            assert!(matches!(within(rig.events.recv()).await, AgentEvent::QueuePopped(i) if i.text == "hi"));
-            rig.commands.send(Command::Prompt("again".into())).unwrap();
-            let (_, reply) = asked(&mut rig.events).await;
-            reply.send(Some(vec![Answer::Options(vec![TAKE_CONTROL.into()])])).unwrap();
-            let end = within_long(driven).await;
-            assert!(matches!(end, End::Take { take: true, next: Some(Command::Prompt(_)) }));
-        });
+    /// The first notice and the first restored input among the events.
+    async fn notice_and_pop(events: &mut UnboundedReceiver<AgentEvent>) -> (String, String) {
+        let (mut notice, mut popped) = (None, None);
+        while notice.is_none() || popped.is_none() {
+            match within(events.recv()).await {
+                AgentEvent::Notice(t) => notice = Some(t),
+                AgentEvent::QueuePopped(i) => popped = Some(i.text),
+                AgentEvent::Ask { .. } => panic!("an observer is never asked to take control"),
+                _ => {}
+            }
+        }
+        (notice.unwrap(), popped.unwrap())
     }
 
     #[test]
-    fn an_observer_is_offered_control_for_a_command_that_is_no_prompt() {
+    fn an_observer_that_asked_to_act_is_told_to_restart_the_agent_and_never_takes_control() {
         local(async {
             let (mut conn, mut w, mut rig) = rig();
             conn.role = Role::Observe;
             conn.controller = Some(ClientInfo { host: "laptop".into(), since: 7, client_id: None, observer: false });
+            rig.commands.send(Command::Prompt("hi".into())).unwrap();
+            let driven = tokio::task::spawn_local(async move { session(&mut conn, &mut w).await });
+            let (notice, popped) = notice_and_pop(&mut rig.events).await;
+            assert_eq!((notice.as_str(), popped.as_str()), (RESTART_TO_SEND, "hi"));
             rig.commands.send(Command::NewSession).unwrap();
-            let driven = tokio::task::spawn_local(async move { session(&mut conn, &mut w).await });
-            let (questions, reply) = asked(&mut rig.events).await;
-            assert_eq!(questions[0].question, "Take control from laptop?");
-            reply.send(Some(vec![Answer::Options(vec![TAKE_CONTROL.into()])])).unwrap();
-            let end = within_long(driven).await;
-            assert!(matches!(end, End::Take { take: true, next: Some(Command::NewSession) }));
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::Notice(t) if t == RESTART_TO_SEND));
+            assert!(rig.sent.try_recv().is_err(), "nothing reaches the agent");
+            drop(rig.commands);
+            assert!(matches!(within_long(driven).await, End::Over));
         });
     }
 
     #[test]
-    fn an_observer_of_nobody_takes_control_without_a_question() {
+    fn a_passive_observer_says_it_only_watches() {
         local(async {
             let (mut conn, mut w, mut rig) = rig();
             conn.role = Role::Observe;
+            conn.asked = Role::Observe;
             rig.commands.send(Command::Prompt("hi".into())).unwrap();
-            let end = within_long(tokio::task::spawn_local(async move { session(&mut conn, &mut w).await })).await;
-            assert!(matches!(end, End::Take { take: false, next: Some(Command::Prompt(_)) }));
-            assert!(drain(&mut rig.events).iter().all(|t| !t.contains("take")), "no question is asked");
+            let driven = tokio::task::spawn_local(async move { session(&mut conn, &mut w).await });
+            let (notice, popped) = notice_and_pop(&mut rig.events).await;
+            assert_eq!((notice.as_str(), popped.as_str()), (WATCHING, "hi"));
+            drop(rig.commands);
+            assert!(matches!(within_long(driven).await, End::Over));
         });
     }
 
@@ -1695,47 +1570,83 @@ mod tests {
         });
     }
 
+    /// A link that answers a controller's hello `Busy` (an older agent with a controller) and an observer's
+    /// with a hello, keeping every hello it reads in `file`, then stays up.
+    fn older_agent(file: &Scratch) -> Link {
+        let busy = to_line(&AgentLine::Busy { host: "alpha".into(), since: 42 });
+        let hello = to_line(&hello(WIRE));
+        let status = to_line(&AgentLine::HostReply { id: u64::MAX - 1, result: Err("unsupported".into()) });
+        let script = format!(
+            "IFS= read -r l; printf '%s\\n' \"$l\" >> '{}'; case \"$l\" in *observe*) printf '%s\\n' '{hello}'; read -r _ && printf '%s\\n' '{status}';; *) printf '%s\\n' '{busy}';; esac; cat >/dev/null",
+            file.0.display()
+        );
+        Link::new(&home(), script, None)
+    }
+
+    fn hellos(file: &Scratch) -> Vec<(Role, bool, bool)> {
+        std::fs::read_to_string(&file.0)
+            .unwrap()
+            .lines()
+            .map(|l| match from_line::<ClientLine>(l).unwrap() {
+                ClientLine::Hello { role, take, reconnect, .. } => (role, take, reconnect),
+                _ => panic!("not a hello"),
+            })
+            .collect()
+    }
+
+    fn control() -> Join {
+        Join {
+            reconnect: false,
+            take: false,
+            role: Role::Control,
+            attend: true,
+            host_only: false,
+            history: History::All,
+        }
+    }
+
     #[test]
-    fn a_busy_answer_on_reconnect_asks_and_takes_the_session_only_on_take_it_over() {
+    fn a_busy_older_agent_is_watched_with_a_notice_and_never_taken() {
         local(async {
             let file = Scratch::new("hellos");
-            let busy = to_line(&AgentLine::Busy { host: "alpha".into(), since: 42 });
-            let script = format!("read l; echo \"$l\" >> '{}'; printf '%s\\n' '{busy}'", file.0.display());
+            let (notices, mut said) = unbounded_channel();
+            let (conn, _) = connect_shared(&older_agent(&file), &notices, &who(), control()).await.ok().unwrap();
+            assert_eq!((conn.role, conn.asked), (Role::Observe, Role::Control));
+            let text = said.recv().await.unwrap();
+            assert!(text.contains("restart the agent"), "{text}");
+            assert_eq!(hellos(&file), [(Role::Control, false, false), (Role::Observe, false, false)]);
+        });
+    }
+
+    #[test]
+    fn a_passive_observer_is_not_given_a_controllers_hello() {
+        local(async {
+            let file = Scratch::new("hellos");
+            let (notices, _said) = unbounded_channel();
+            let join = Join { role: Role::Observe, ..control() };
+            let (conn, _) = connect_shared(&older_agent(&file), &notices, &who(), join).await.ok().unwrap();
+            assert_eq!((conn.role, conn.asked), (Role::Observe, Role::Observe));
+            assert_eq!(hellos(&file), [(Role::Observe, false, false)]);
+        });
+    }
+
+    #[test]
+    fn a_reconnect_asks_for_control_again_and_never_takes_it() {
+        local(async {
+            let file = Scratch::new("hellos");
             let (conn, w, mut rig) = rig();
             drop(rig.lines);
-            let (notices, _kept) = unbounded_channel();
-            let driven = tokio::task::spawn_local(drive(Link::new(&home(), script, None), who(), conn, w, notices));
-
-            let (questions, reply) = asked(&mut rig.events).await;
-            let q = &questions[0];
-            assert!(q.question.starts_with("alpha has this session since "), "{}", q.question);
-            assert!(q.question.ends_with(": take it over, or quit?"));
-            assert_eq!(q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Take it over", "Quit"]);
-            assert_eq!((q.recommended, q.confirm), (Some(1), true));
-
-            rig.commands.send(Command::Retry).unwrap();
-            assert_eq!(notice(&mut rig.events).await, "answer the question above first");
-            reply.send(Some(vec![Answer::Options(vec!["Take it over".into()])])).unwrap();
-
-            let (_, reply) = asked(&mut rig.events).await;
-            reply.send(Some(vec![Answer::Options(vec!["Quit".into()])])).unwrap();
-            assert!(matches!(within(rig.events.recv()).await, AgentEvent::Exit));
-            driven.await.unwrap();
-
-            let text = std::fs::read_to_string(&file.0).unwrap();
-            let hellos: Vec<_> = text.lines().map(|l| from_line::<ClientLine>(l).unwrap()).collect();
-            let flags: Vec<_> = hellos
-                .iter()
-                .map(|h| match h {
-                    ClientLine::Hello { reconnect, take, .. } => (*reconnect, *take),
-                    _ => panic!("not a hello"),
-                })
-                .collect();
-            assert_eq!(
-                flags,
-                [(true, false), (true, true)],
-                "the first reconnect leaves the session, the second takes it"
-            );
+            let (notices, mut said) = unbounded_channel();
+            let driven = tokio::task::spawn_local(drive(older_agent(&file), who(), conn, w, notices));
+            loop {
+                if said.recv().await.unwrap().contains("restart the agent") {
+                    break;
+                }
+            }
+            assert!(!drain(&mut rig.events).iter().any(|t| t.contains("take")), "no question is asked");
+            drop(rig.commands);
+            within_long(driven).await;
+            assert_eq!(hellos(&file), [(Role::Control, false, true), (Role::Observe, false, true)]);
         });
     }
 
@@ -1777,15 +1688,5 @@ mod tests {
             assert!(!term.confirm("Go on?").await);
             assert!(term.secret("passphrase: ").await.is_none());
         });
-    }
-
-    #[test]
-    fn since_is_a_time_of_day_today_and_a_date_and_time_otherwise() {
-        let now = jiff::Timestamp::now().as_second();
-        let today = since_text(now);
-        assert_eq!((today.len(), today.as_bytes()[2]), (5, b':'), "{today}");
-        let old = since_text(86_400 * 365);
-        assert_eq!((old.len(), old.as_bytes()[4]), (16, b'-'), "{old}");
-        assert_eq!(since_text(i64::MAX), "an unknown time");
     }
 }

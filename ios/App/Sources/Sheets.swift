@@ -19,8 +19,10 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
     private let noun: String
     private let emptyText: String
     private let search = UISearchController(searchResultsController: nil)
+    private let searchable: Bool
     private let onPick: (PickerItem) -> Void
     private var message: String?
+    private var loading = false
     private var scrolledToSelection = false
     private let selectable: Bool
 
@@ -33,8 +35,9 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         self.shown = items
         self.noun = noun
         self.emptyText = emptyText
+        self.searchable = searchable
         self.onPick = onPick
-        super.init(style: .insetGrouped)
+        super.init(style: .plain)
         self.title = title
         if searchable {
             search.searchResultsUpdater = self
@@ -60,8 +63,12 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         tableView.keyboardDismissMode = .onDrag
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "item")
         tableView.cellLayoutMarginsFollowReadableWidth = true
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 48
+        tableView.separatorColor = .separator
+        navigationItem.largeTitleDisplayMode = .never
         navigationItem.leftBarButtonItem = UIBarButtonItem(
-            title: "Close", primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
+            title: "Close", primaryAction: UIAction { [weak self] _ in self?.close() })
         navigationItem.leftBarButtonItem?.accessibilityIdentifier = "closePicker"
         refreshBackdrop()
     }
@@ -69,20 +76,31 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         becomeFirstResponder()
-        if !scrolledToSelection, query.isEmpty, let at = shown.firstIndex(where: \.selected) {
-            scrolledToSelection = true
-            tableView.scrollToRow(at: IndexPath(row: at, section: 0), at: .middle, animated: false)
-        }
+        scrollToSelection()
+    }
+
+    private func scrollToSelection() {
+        guard view.window != nil, !scrolledToSelection, query.isEmpty,
+              let at = shown.firstIndex(where: \.selected) else { return }
+        scrolledToSelection = true
+        tableView.scrollToRow(at: IndexPath(row: at, section: 0), at: .middle, animated: false)
     }
 
     /// Replaces the list, for a sheet that opened before its host call answered.
     func setItems(_ items: [PickerItem]) {
         all = items
         message = nil
+        loading = false
         filter()
     }
 
+    func showLoading() {
+        loading = true
+        if isViewLoaded { refreshBackdrop() }
+    }
+
     func setMessage(_ text: String) {
+        loading = false
         all = []
         message = text
         filter()
@@ -102,14 +120,22 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         if isViewLoaded {
             tableView.reloadData()
             refreshBackdrop()
+            scrollToSelection()
         }
     }
 
     private func refreshBackdrop() {
+        if loading {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.accessibilityLabel = "Loading \(noun)"
+            spinner.startAnimating()
+            tableView.backgroundView = spinner
+            return
+        }
         let label = UILabel()
         label.text = message ?? (shown.isEmpty ? (query.isEmpty ? emptyText : "No \(noun) match “\(query)”") : nil)
         label.numberOfLines = 0
-        label.textAlignment = .center
+        label.textAlignment = .natural
         label.textColor = .secondaryLabel
         label.font = .preferredFont(forTextStyle: .callout)
         label.adjustsFontForContentSizeCategory = true
@@ -118,10 +144,9 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         label.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(label)
         NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: box.centerXAnchor),
-            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 80),
-            label.leadingAnchor.constraint(greaterThanOrEqualTo: box.leadingAnchor, constant: 32),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -32),
+            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 20),
+            label.leadingAnchor.constraint(equalTo: box.readableContentGuide.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: box.readableContentGuide.trailingAnchor),
         ])
         tableView.backgroundView = label.text == nil ? nil : box
     }
@@ -159,12 +184,27 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         content.secondaryTextProperties.numberOfLines = 0
         content.secondaryTextProperties.color = .secondaryLabel
         content.textProperties.color = item.enabled ? .label : .secondaryLabel
+        content.directionalLayoutMargins.top = 12
+        content.directionalLayoutMargins.bottom = 12
+        content.textToSecondaryTextVerticalPadding = 2
+        content.imageProperties.tintColor = .secondaryLabel
         if let symbol = item.symbol { content.image = UIImage(systemName: symbol) }
+        let canPick = selectable && item.enabled
+        var background = UIBackgroundConfiguration.listCell()
+        background.backgroundColor = item.selected ? .tertiarySystemFill : .clear
         cell.contentConfiguration = content
+        cell.backgroundConfiguration = background
         cell.accessoryType = item.selected ? .checkmark : .none
+        cell.tintColor = .secondaryLabel
+        cell.selectionStyle = canPick ? .default : .none
         cell.accessibilityIdentifier = "pick-\(item.id)"
-        cell.accessibilityTraits = item.enabled ? (item.selected ? [.button, .selected] : .button) : [.button, .notEnabled]
+        cell.accessibilityTraits = canPick ? .button : (selectable ? [.button, .notEnabled] : .staticText)
+        if item.selected { cell.accessibilityTraits.insert(.selected) }
         return cell
+    }
+
+    override func tableView(_ tableView: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
+        selectable && shown[indexPath.row].enabled ? indexPath : nil
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
@@ -173,15 +213,15 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        let list = [
-            UIKeyCommand(title: "Close", action: #selector(close), input: UIKeyCommand.inputEscape, modifierFlags: []),
-            UIKeyCommand(title: "Search", action: #selector(focusSearch), input: "f", modifierFlags: .command),
-        ]
+        var list = [UIKeyCommand(title: "Close", action: #selector(close), input: UIKeyCommand.inputEscape, modifierFlags: [])]
+        if searchable {
+            list.append(UIKeyCommand(title: "Search", action: #selector(focusSearch), input: "f", modifierFlags: .command))
+        }
         list.forEach { $0.wantsPriorityOverSystemBehavior = true }
         return list
     }
 
-    @objc private func close() { dismiss(animated: true) }
+    @objc private func close() { navigationController?.presentingViewController?.dismiss(animated: true) }
     @objc private func focusSearch() { search.searchBar.becomeFirstResponder() }
 }
 
@@ -228,6 +268,9 @@ final class TextSheetViewController: UIViewController {
         let body = UITextView()
         body.isEditable = false
         body.alwaysBounceVertical = true
+        body.backgroundColor = .secondarySystemBackground
+        body.layer.cornerRadius = 12
+        body.layer.cornerCurve = .continuous
         body.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 15, weight: .regular))
         body.adjustsFontForContentSizeCategory = true
         body.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
@@ -236,10 +279,10 @@ final class TextSheetViewController: UIViewController {
         body.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(body)
         NSLayoutConstraint.activate([
-            body.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            body.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            body.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            body.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            body.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            body.leadingAnchor.constraint(equalTo: view.readableContentGuide.leadingAnchor),
+            body.trailingAnchor.constraint(equalTo: view.readableContentGuide.trailingAnchor),
+            body.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
         ])
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "Close", primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
@@ -278,9 +321,12 @@ final class ComposerEditorViewController: UIViewController, UITextViewDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        editor.backgroundColor = .secondarySystemBackground
+        editor.layer.cornerRadius = 12
+        editor.layer.cornerCurve = .continuous
         editor.font = .preferredFont(forTextStyle: .body)
         editor.adjustsFontForContentSizeCategory = true
-        editor.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        editor.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
         editor.text = initial
         editor.alwaysBounceVertical = true
         editor.keyboardDismissMode = .interactive
@@ -290,10 +336,10 @@ final class ComposerEditorViewController: UIViewController, UITextViewDelegate {
         editor.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(editor)
         NSLayoutConstraint.activate([
-            editor.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            editor.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            editor.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            editor.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            editor.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            editor.leadingAnchor.constraint(equalTo: view.readableContentGuide.leadingAnchor),
+            editor.trailingAnchor.constraint(equalTo: view.readableContentGuide.trailingAnchor),
+            editor.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
         ])
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "Cancel", primaryAction: UIAction { [weak self] _ in self?.cancelKey() })

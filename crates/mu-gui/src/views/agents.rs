@@ -385,17 +385,15 @@ pub enum Mode {
 pub enum Outcome {
     /// The tile closes (`q`, Esc).
     Close,
-    /// Enter: the agent opens as an observer, in the focused tile, or in the tile that already shows it.
+    /// Enter: the agent opens in the focused tile, or in the tile that already shows it.
     Open(String),
     /// A modified Enter or click: the agent opens as `[gui] open_session` would not (a tab, a split, or the tile).
     OpenAs(String, OpenSession),
-    /// `t`: the agent is taken over.
-    Take(String),
     /// `s`: the agent's turn stops.
     Cancel(String),
     /// `S`: the agent is stopped.
     Terminate(String),
-    /// Enter in the message field: the text goes to the agent (sending it asks to take control).
+    /// Enter in the message field: the text goes to the session's composer, unsent.
     Message { key: String, text: String },
     /// A click on a heading (it folds), a "Show more" row, a scope filter pill, or the grouping toggle.
     Head(Head),
@@ -419,7 +417,7 @@ fn selected(st: &mut State, shown: &[&Row], query: &str) -> ux::Outcome<String> 
     }
 }
 
-/// `selected`, for a key that acts on a running agent (`what`: "take over"): an ended session has none to act on.
+/// `selected`, for a key that acts on a running agent (`what`: "stop"): an ended session has none to act on.
 fn selected_live(st: &mut State, shown: &[&Row], query: &str, what: &str) -> ux::Outcome<String> {
     let key = selected(st, shown, query)?;
     match shown.get(st.at) {
@@ -455,7 +453,7 @@ pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Re
         ("jobs", "open_tab") => return ask(Outcome::OpenAs(selected(st, &shown, &q)?, OpenSession::Tab)),
         ("jobs", "open_split") => return ask(Outcome::OpenAs(selected(st, &shown, &q)?, OpenSession::Split)),
         ("jobs", "open_replace") => return ask(Outcome::OpenAs(selected(st, &shown, &q)?, OpenSession::Replace)),
-        ("jobs", "take") => return ask(Outcome::Take(selected_live(st, &shown, &q, "take over")?)),
+        ("jobs", "take") => return ask(Outcome::Open(selected_live(st, &shown, &q, "open")?)),
         ("jobs", "stop") => return ask(Outcome::Cancel(selected_live(st, &shown, &q, "stop")?)),
         ("jobs", "terminate") => return ask(Outcome::Terminate(selected_live(st, &shown, &q, "end")?)),
         ("jobs", "message") => {
@@ -1167,7 +1165,6 @@ fn wide_view(
         .child(key_hint(t, "n", "Message"))
         .child(key_hint(t, "s", "Stop"))
         .child(key_hint(t, "S", "Terminate"))
-        .child(key_hint(t, "t", "Take"))
         .child(key_hint(t, "/", "Find"))
         .child(key_hint(t, "Tab", "Filter"))
         .child(key_hint(t, "v", "Group"));
@@ -1339,7 +1336,7 @@ mod tests {
         ended.recent = true;
         let l = Listing::of(vec![ended]);
         let mut st = State::default();
-        for (key, what) in [("take", "take over"), ("stop", "stop"), ("terminate", "end"), ("message", "message")] {
+        for (key, what) in [("take", "open"), ("stop", "stop"), ("terminate", "end"), ("message", "message")] {
             assert_eq!(
                 why(super::on_action(&mut st, &l, "jobs", key)),
                 format!("An ended session has no agent to {what}: Enter resumes it.")
@@ -1593,7 +1590,7 @@ mod tests {
         assert_eq!(st.at, 4);
         assert_eq!(on_action(&mut st, &l, "jobs", "open"), Some(Outcome::Open("w".into())));
         assert_eq!(on_action(&mut st, &l, "jobs", "up"), None);
-        assert_eq!(on_action(&mut st, &l, "jobs", "take"), Some(Outcome::Take("e".into())));
+        assert_eq!(on_action(&mut st, &l, "jobs", "take"), Some(Outcome::Open("e".into())));
         assert_eq!(on_action(&mut st, &l, "jobs", "stop"), Some(Outcome::Cancel("e".into())));
         assert_eq!(on_action(&mut st, &l, "jobs", "close"), Some(Outcome::Close));
         assert_eq!(on_action(&mut st, &l, "jobs", "cycle_scope"), Some(Outcome::CycleScope));

@@ -439,12 +439,14 @@ pub fn history_page(
         let mut rd = std::io::BufReader::new(File::open(path)?);
         let (start, _) = compaction_window(&scan.index, &chain, &mut rd);
         let kinds = |i: usize| matches!(scan.index[i].kind.as_str(), "message" | "custom_message");
-        let held: Vec<usize> = chain[start..].iter().copied().filter(|&i| kinds(i)).collect();
-        let end = match upto {
-            None => held.len(),
-            // An entry that is not one of the messages loaded: nothing is before it.
-            Some(id) => held.iter().position(|&i| scan.index[i].id == id).map_or(0, |p| p + 1),
+        // The active turn can start just after a non-message entry, such as a model change.
+        let chain = &chain[start..];
+        let through = match upto {
+            None => chain.len(),
+            Some(id) => chain.iter().position(|&i| scan.index[i].id == id).map_or(0, |p| p + 1),
         };
+        let held: Vec<usize> = chain[..through].iter().copied().filter(|&i| kinds(i)).collect();
+        let end = held.len();
         // Bytes of the file stand in for the page's size until the messages are read; a chunk that does not reach
         // back to the start of a turn is read again, longer.
         let mut want = budget.max(PAGE_CHUNK_MIN).saturating_mul(2);
@@ -814,6 +816,22 @@ mod tests {
         let mut w = Written::new();
         (1..=40).for_each(|i| w.turn(i, 50 + i * 37 % 400));
         assert_same_pages(&w, "linear");
+    }
+
+    #[test]
+    fn a_turn_mark_after_a_model_change_includes_the_previous_reply() {
+        let d = tmp("turn-mark-page");
+        let p = d.join("s.jsonl");
+        let mut w = Written::new();
+        w.turn(1, 200);
+        let mark = w.entry(json!({"type":"model_change","model":"p/m"}));
+        w.turn(2, 200);
+        w.write(&p);
+        let (page, _) = history_page(&p, Some(&mark), 4096, mu_base::wire::events_size).unwrap();
+        let text = serde_json::to_string(&page).unwrap();
+        assert!(text.contains("a1 "));
+        assert!(!text.contains("q2"));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

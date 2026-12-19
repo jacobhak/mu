@@ -2,15 +2,23 @@ import UIKit
 
 /// A draft agent: choose a directory on the host (with completion) and start `mu agent --detach` there.
 final class DraftAgentViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
+    private struct Start: Hashable {
+        let scope: String
+        let directory: String
+    }
+    private static var pendingStarts: Set<Start> = []
     private let recents: RecentDirectories
     private let destination: String
     private let onStarted: (Agent) -> Void
     private let field = UITextField()
     private let table = UITableView(frame: .zero, style: .plain)
     private let status = UILabel()
+    private let progress = UIActivityIndicatorView(style: .medium)
+    private let matches = UILabel()
     private var suggestions: [String] = []
     private var generation = 0
     private var starting = false
+    private var closing = false
     private var pending: DispatchWorkItem?
 
     init(recents: RecentDirectories, destination: String = "", onStarted: @escaping (Agent) -> Void) {
@@ -26,7 +34,9 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in
+        // Closing the sheet does not cancel a start already sent to the host.
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Close", primaryAction: UIAction { [weak self] _ in
+            self?.closing = true
             self?.dismiss(animated: true)
         })
         let start = UIBarButtonItem(title: "Start", primaryAction: UIAction { [weak self] _ in self?.start() })
@@ -34,11 +44,28 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         start.accessibilityIdentifier = "startAgent"
         navigationItem.rightBarButtonItem = start
 
-        field.placeholder = destination.isEmpty
-            ? "Directory on the host, e.g. ~/code/app"
-            : "Absolute directory on \(destination); empty for its default"
-        field.text = destination.isEmpty ? recents.all.first ?? "~/" : recents.all.first ?? ""
+        let folder = UILabel()
+        folder.text = "Folder"
+        folder.font = .preferredFont(forTextStyle: .headline)
+        folder.adjustsFontForContentSizeCategory = true
+        folder.accessibilityTraits.insert(.header)
+        let host = UILabel()
+        host.text = destination.isEmpty ? (AppModel.shared.isDemo ? "Sample workspace" : "Connected host") : destination
+        host.font = .preferredFont(forTextStyle: .subheadline)
+        host.adjustsFontForContentSizeCategory = true
+        host.textColor = .secondaryLabel
+        host.numberOfLines = 0
+        folder.setContentHuggingPriority(.required, for: .horizontal)
+        let place = UIStackView(arrangedSubviews: [folder, progress, host])
+        place.spacing = 12
+        place.alignment = .firstBaseline
+        host.textAlignment = .right
+
+        field.placeholder = destination.isEmpty ? "/path/to/folder" : "Default folder on host"
+        field.text = recents.all.first ?? (destination.isEmpty ? "~/" : "")
         field.borderStyle = .roundedRect
+        field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        field.accessibilityLabel = "Folder on this host"
         field.font = .preferredFont(forTextStyle: .body)
         field.adjustsFontForContentSizeCategory = true
         field.autocapitalizationType = .none
@@ -50,17 +77,30 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         field.accessibilityIdentifier = "draftDirectory"
         field.addAction(UIAction { [weak self] _ in self?.textChanged() }, for: .editingChanged)
 
-        status.font = .preferredFont(forTextStyle: .footnote)
-        status.textColor = .secondaryLabel
-        status.numberOfLines = 0
+        for label in [status, matches] {
+            label.font = .preferredFont(forTextStyle: .footnote)
+            label.adjustsFontForContentSizeCategory = true
+            label.textColor = .secondaryLabel
+            label.numberOfLines = 0
+        }
         status.accessibilityIdentifier = "draftStatus"
+        status.isHidden = true
+        progress.accessibilityIdentifier = "draftProgress"
+        progress.setContentHuggingPriority(.required, for: .horizontal)
+        progress.hidesWhenStopped = false
+        progress.isHidden = false
+        progress.alpha = 0
+        matches.accessibilityTraits.insert(.header)
 
         table.dataSource = self
         table.delegate = self
         table.keyboardDismissMode = .interactive
         table.accessibilityIdentifier = "draftSuggestions"
+        table.rowHeight = UITableView.automaticDimension
+        table.estimatedRowHeight = 44
+        table.register(UITableViewCell.self, forCellReuseIdentifier: "folder")
 
-        let top = UIStackView(arrangedSubviews: [field, status])
+        let top = UIStackView(arrangedSubviews: [place, field, status, matches])
         top.axis = .vertical
         top.spacing = 8
         top.translatesAutoresizingMaskIntoConstraints = false
@@ -72,51 +112,76 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
             top.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             top.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
             table.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 8),
-            table.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            table.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            table.leadingAnchor.constraint(equalTo: top.leadingAnchor),
+            table.trailingAnchor.constraint(equalTo: top.trailingAnchor),
             table.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
-        textChanged()
+        if recents.all.isEmpty, destination.isEmpty {
+            textChanged()
+        } else {
+            showRecents()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        field.becomeFirstResponder()
+        if recents.all.isEmpty { field.becomeFirstResponder() }
     }
 
     private var typed: String { (field.text ?? "").trimmingCharacters(in: .whitespaces) }
 
+    private func setStatus(_ text: String?) {
+        status.text = text
+        status.isHidden = text == nil
+        setProgress(nil)
+    }
+
+    private func setProgress(_ label: String?) {
+        progress.accessibilityLabel = label
+        progress.isAccessibilityElement = label != nil
+        progress.alpha = label == nil ? 0 : 1
+        if label == nil { progress.stopAnimating() } else { progress.startAnimating() }
+    }
+
+    private func showRecents() {
+        generation += 1
+        pending?.cancel()
+        // Destination folders are not listed by the gateway; only show recents for this destination.
+        setStatus(destination.isEmpty ? nil : "Enter the full path, or leave it blank for the default folder.")
+        showSuggestions(recents.all, title: "Recent folders")
+    }
+
+    private func showSuggestions(_ dirs: [String], title: String) {
+        suggestions = dirs
+        matches.text = title
+        matches.isHidden = dirs.isEmpty
+        table.reloadData()
+    }
+
     private func textChanged() {
+        guard !starting else { return }
+        guard destination.isEmpty, !typed.isEmpty else {
+            showRecents()
+            return
+        }
         generation += 1
         let mine = generation
+        let partial = typed
         pending?.cancel()
-        guard destination.isEmpty else {
-            // The gateway's sources cannot list directories on a destination; never complete against the SSH host.
-            suggestions = recents.all
-            status.text = "Directories on \(destination) are not completed. Type the full path."
-            table.reloadData()
-            return
-        }
-        guard !typed.isEmpty else {
-            suggestions = recents.all
-            status.text = suggestions.isEmpty ? "" : "Recent directories"
-            table.reloadData()
-            return
-        }
+        setProgress("Loading folders")
         let work = DispatchWorkItem { [weak self] in
             guard let self, mine == self.generation else { return }
-            Lifecycle.complete(self.typed) { [weak self] result in
+            AppModel.shared.call({ try $0.completeDirectories(partial: partial) }) { [weak self] result in
                 // A slower, older answer must not replace the suggestions for what is typed now.
                 guard let self, mine == self.generation else { return }
                 switch result {
                 case .success(let dirs):
-                    self.suggestions = dirs
-                    self.status.text = dirs.isEmpty ? "No matching directory" : ""
+                    self.setStatus(dirs.isEmpty ? "No matching folder" : nil)
+                    self.showSuggestions(dirs, title: "Matching folders")
                 case .failure(let error):
-                    self.suggestions = []
-                    self.status.text = "Cannot list directories: \(error)"
+                    self.setStatus("Cannot list folders: \(error)")
+                    self.showSuggestions([], title: "Matching folders")
                 }
-                self.table.reloadData()
             }
         }
         pending = work
@@ -124,26 +189,41 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     }
 
     private func start() {
-        guard !starting else { return }
+        guard !starting, !closing else { return }
         let dir = typed
         guard !dir.isEmpty || !destination.isEmpty else {
-            status.text = "Enter a directory"
+            setStatus("Enter a folder")
+            return
+        }
+        generation += 1
+        pending?.cancel()
+        let request = Start(scope: recents.scope, directory: dir)
+        guard Self.pendingStarts.insert(request).inserted else {
+            setStatus("An agent is already starting for this folder.")
             return
         }
         starting = true
+        field.isEnabled = false
+        table.isUserInteractionEnabled = false
         view.endEditing(true)
         navigationItem.rightBarButtonItem?.isEnabled = false
-        status.text = destination.isEmpty ? "Starting an agent in \(dir)…" : "Starting an agent on \(destination)…"
-        Lifecycle.start(cwd: dir) { [weak self] result in
-            guard let self else { return }
+        let announcement = destination.isEmpty ? "Starting an agent in \(dir)" : "Starting an agent on \(destination)"
+        setProgress(announcement)
+        UIAccessibility.post(notification: .announcement, argument: announcement)
+        Lifecycle.start(cwd: dir) { [weak self, recents] result in
+            Self.pendingStarts.remove(request)
+            if case .success = result { recents.remember(dir) }
+            guard let self, !self.closing else { return }
             self.starting = false
+            self.field.isEnabled = true
+            self.table.isUserInteractionEnabled = true
             self.navigationItem.rightBarButtonItem?.isEnabled = true
             switch result {
             case .success(let agent):
-                self.recents.remember(dir)
-                self.onStarted(agent)
+                self.setStatus(nil)
+                if self.view.window != nil, self.navigationController?.isBeingDismissed == false { self.onStarted(agent) }
             case .failure(let error):
-                self.status.text = "Could not start: \(error)"
+                self.setStatus("Could not start: \(error)")
             }
         }
     }
@@ -156,19 +236,34 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { suggestions.count }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        let cell = tableView.dequeueReusableCell(withIdentifier: "folder", for: indexPath)
+        let folder = suggestions[indexPath.row]
         var content = cell.defaultContentConfiguration()
-        content.text = suggestions[indexPath.row]
+        content.text = folder
+        content.textProperties.lineBreakMode = .byTruncatingMiddle
+        content.textProperties.numberOfLines = 1
         content.image = UIImage(systemName: "folder")
         content.imageProperties.tintColor = .secondaryLabel
+        content.directionalLayoutMargins = .init(top: 12, leading: 0, bottom: 12, trailing: 8)
         cell.contentConfiguration = content
-        cell.accessibilityIdentifier = "dir-\(suggestions[indexPath.row])"
+        cell.tintColor = .secondaryLabel
+        cell.accessoryType = folder == typed ? .checkmark : .none
+        if folder == typed {
+            cell.accessibilityTraits.insert(.selected)
+        } else {
+            cell.accessibilityTraits.remove(.selected)
+        }
+        cell.accessibilityIdentifier = "dir-\(folder)"
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        generation += 1
+        pending?.cancel()
         field.text = suggestions[indexPath.row]
-        textChanged()
+        field.resignFirstResponder()
+        if destination.isEmpty { setStatus(nil) }
+        tableView.reloadData()
     }
 }

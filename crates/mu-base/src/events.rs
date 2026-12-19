@@ -112,6 +112,38 @@ pub enum Command {
     Cancel,
     /// Finish at the next tool/turn boundary, leaving the session resumable (headless first Ctrl-C).
     Stop,
+    /// In-process only: `command` as sent by connection `origin`. What it hands back to a composer or
+    /// picker is emitted as `AgentEvent::To` that origin. No `origin` is the in-process front end.
+    #[serde(skip)]
+    From {
+        origin: u64,
+        command: Box<Command>,
+    },
+}
+
+impl Command {
+    pub fn with_origin(self, origin: Option<u64>) -> Self {
+        match (origin, self) {
+            (
+                Some(origin),
+                command @ (Self::Prompt(_)
+                | Self::Steer(_)
+                | Self::FollowUp(_)
+                | Self::Interrupt(_)
+                | Self::PopQueue
+                | Self::ListRewind
+                | Self::Rewind(_)),
+            ) => Self::From { origin, command: Box::new(command) },
+            (_, command) => command,
+        }
+    }
+
+    pub fn split_origin(self) -> (Option<u64>, Self) {
+        match self {
+            Self::From { origin, command } => (Some(origin), *command),
+            other => (None, other),
+        }
+    }
 }
 
 /// A prompt `Command::Rewind` can go back before, or an agent reply it can go back to just after.
@@ -834,6 +866,22 @@ pub enum AgentEvent {
     /// Queued input a finished turn did not take. Sent after its `TurnEnd`; the front end restores it.
     QueuedDropped(Vec<UserInput>),
     Exit,
+    /// In-process only: `event` is for connection `origin` alone. The server unwraps it; it never
+    /// reaches the wire, catch-up or another client.
+    #[serde(skip)]
+    To {
+        origin: u64,
+        event: Box<AgentEvent>,
+    },
+}
+
+impl AgentEvent {
+    pub fn to_origin(self, origin: Option<u64>) -> Self {
+        match origin {
+            Some(origin) => Self::To { origin, event: Box::new(self) },
+            None => self,
+        }
+    }
 }
 
 /// An approval's answer as one line: `allow once`, `allow for this session (touch *)`, `deny`.

@@ -12,6 +12,7 @@ final class WorkspaceViewController: UIViewController {
         let container = UIView()
         let focusBar = UIView()
         var state = PaneState.connecting
+        var listedTitle: String?
 
         init(agent: Agent, model: SessionModel, session: SessionViewController) {
             self.agent = agent
@@ -32,6 +33,8 @@ final class WorkspaceViewController: UIViewController {
     private let first: Agent
     private let smoke: Bool
     private var supervisor: Supervisor?
+    private var supervisorError: String?
+    private var initialOpenError: Error?
     private var panes: [Pane] = []
     private var focused = 0
     private let stack = UIStackView()
@@ -66,15 +69,14 @@ final class WorkspaceViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        // Neutral fill with an orange bell: readable in light and dark, unlike white text on orange.
         var config = UIButton.Configuration.gray()
         config.baseForegroundColor = .label
-        config.cornerStyle = .capsule
-        config.image = UIImage(systemName: "bell.badge.fill")
+        config.cornerStyle = .medium
+        config.image = UIImage(systemName: "flag.fill", withConfiguration: UIImage.SymbolConfiguration(textStyle: .footnote))
         config.imageColorTransformer = UIConfigurationColorTransformer { _ in .systemOrange }
-        config.imagePadding = 6
-        config.titleLineBreakMode = .byTruncatingTail
-        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
+        config.imagePadding = 8
+        config.titleLineBreakMode = .byWordWrapping
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
         banner.configuration = config
         banner.isHidden = true
         bannerHolder.isHidden = true
@@ -83,9 +85,12 @@ final class WorkspaceViewController: UIViewController {
         banner.addAction(UIAction { [weak self] _ in self?.openBannerAgent() }, for: .touchUpInside)
         banner.translatesAutoresizingMaskIntoConstraints = false
         bannerHolder.addSubview(banner)
+        let bannerHeight = banner.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        bannerHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            banner.topAnchor.constraint(equalTo: bannerHolder.topAnchor, constant: 4),
-            banner.bottomAnchor.constraint(equalTo: bannerHolder.bottomAnchor, constant: -4),
+            banner.topAnchor.constraint(equalTo: bannerHolder.topAnchor),
+            banner.bottomAnchor.constraint(equalTo: bannerHolder.bottomAnchor),
+            bannerHeight,
             banner.centerXAnchor.constraint(equalTo: bannerHolder.centerXAnchor),
             banner.leadingAnchor.constraint(greaterThanOrEqualTo: bannerHolder.layoutMarginsGuide.leadingAnchor),
             banner.trailingAnchor.constraint(lessThanOrEqualTo: bannerHolder.layoutMarginsGuide.trailingAnchor),
@@ -111,13 +116,9 @@ final class WorkspaceViewController: UIViewController {
         ])
 
         do {
-            let model = try AppModel.shared.openSession(SessionKey(scope: scope, destination: destination, id: "supervisor"))
-            let supervisor = Supervisor(model: model)
-            supervisor.onChange = { [weak self] agents, began in self?.agentsChanged(agents, began: began) }
-            self.supervisor = supervisor
             try add(first)
         } catch {
-            presentError(error, from: self, title: "Cannot open session")
+            initialOpenError = error
         }
 
         let center = NotificationCenter.default
@@ -131,17 +132,20 @@ final class WorkspaceViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if !phone { navigationController?.setNavigationBarHidden(true, animated: animated) }
+        if !phone, !panes.isEmpty { navigationController?.setNavigationBarHidden(true, animated: animated) }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if !started {
-            started = true
-            // The first pane is installed before it has a window and can receive hardware shortcuts.
-            panes[safe: focused]?.session.becomeFirstResponder()
-            supervisor?.start()
+        guard !started else { return }
+        started = true
+        if let initialOpenError {
+            presentError(initialOpenError, from: self, title: "Cannot open session")
+            return
         }
+        // The first pane is installed before it has a window and can receive hardware shortcuts.
+        panes[safe: focused]?.session.becomeFirstResponder()
+        startSupervisor()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -189,6 +193,7 @@ final class WorkspaceViewController: UIViewController {
         let session = SessionViewController(
             agent: agent, model: model, smoke: smoke, draft: drafts[key], saveDraft: { text in drafts[key] = text },
             reading: drafts.reading(key), saveReading: { drafts.setReading($0, for: key) })
+        session.title = agent.displayTitle
         let pane = Pane(agent: agent, model: model, session: session)
         session.onFocus = { [weak self, weak pane] in
             guard let self, let pane, let index = self.panes.firstIndex(where: { $0 === pane }) else { return }
@@ -203,6 +208,7 @@ final class WorkspaceViewController: UIViewController {
             return self.switcher(for: pane)
         }
         pane.focusBar.translatesAutoresizingMaskIntoConstraints = false
+        pane.focusBar.isUserInteractionEnabled = false
         pane.root.view.translatesAutoresizingMaskIntoConstraints = false
         pane.container.addSubview(pane.root.view)
         pane.container.addSubview(pane.focusBar)
@@ -210,8 +216,8 @@ final class WorkspaceViewController: UIViewController {
             pane.focusBar.topAnchor.constraint(equalTo: pane.container.topAnchor),
             pane.focusBar.leadingAnchor.constraint(equalTo: pane.container.leadingAnchor),
             pane.focusBar.trailingAnchor.constraint(equalTo: pane.container.trailingAnchor),
-            pane.focusBar.heightAnchor.constraint(equalToConstant: 3),
-            pane.root.view.topAnchor.constraint(equalTo: pane.focusBar.bottomAnchor),
+            pane.focusBar.heightAnchor.constraint(equalToConstant: 2),
+            pane.root.view.topAnchor.constraint(equalTo: pane.container.topAnchor),
             pane.root.view.leadingAnchor.constraint(equalTo: pane.container.leadingAnchor),
             pane.root.view.trailingAnchor.constraint(equalTo: pane.container.trailingAnchor),
             pane.root.view.bottomAnchor.constraint(equalTo: pane.container.bottomAnchor),
@@ -250,6 +256,10 @@ final class WorkspaceViewController: UIViewController {
     /// Opens `agent` in the focused pane, or beside it when there is room for two. An agent that is already open is
     /// focused instead: one agent is shown in one pane.
     func open(_ agent: Agent, beside: Bool) {
+        open(agent, beside: beside, from: focused)
+    }
+
+    private func open(_ agent: Agent, beside: Bool, from source: Int) {
         if let index = panes.firstIndex(where: { $0.agent.id == agent.id }) {
             focus(index)
             return
@@ -262,12 +272,12 @@ final class WorkspaceViewController: UIViewController {
                     install(pane, at: 1)
                     focus(1)
                 } else {
-                    replace(1 - focused, with: pane)
-                    focus(1 - focused)
+                    replace(1 - source, with: pane)
+                    focus(1 - source)
                 }
             } else {
-                replace(focused, with: pane)
-                focus(focused)
+                replace(source, with: pane)
+                focus(source)
             }
         } catch {
             presentError(error, from: self, title: "Cannot open session")
@@ -304,14 +314,17 @@ final class WorkspaceViewController: UIViewController {
 
     private func updateChrome() {
         for (index, pane) in panes.enumerated() {
-            pane.focusBar.backgroundColor = panes.count > 1 && index == focused ? .systemBlue : .clear
+            pane.focusBar.backgroundColor = sideBySide && panes.count > 1 && index == focused ? view.tintColor : .clear
+            let detail = subtitle(for: pane)
             if phone {
-                navigationItem.subtitle = subtitle(for: pane)
+                if navigationItem.title != pane.session.title { navigationItem.title = pane.session.title }
+                if navigationItem.subtitle != detail { navigationItem.subtitle = detail }
                 continue
             }
             let item: UIBarButtonItem
             if index == 0 {
-                item = UIBarButtonItem(title: "Agents", primaryAction: UIAction { [weak self] _ in self?.leave() })
+                item = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"), primaryAction: UIAction { [weak self] _ in self?.leave() })
+                item.accessibilityLabel = "Back to Agents"
                 item.accessibilityIdentifier = "back"
             } else {
                 item = UIBarButtonItem(image: UIImage(systemName: "xmark"), primaryAction: UIAction {
@@ -323,14 +336,21 @@ final class WorkspaceViewController: UIViewController {
             if pane.session.navigationItem.leftBarButtonItem?.accessibilityIdentifier != item.accessibilityIdentifier {
                 pane.session.navigationItem.leftBarButtonItem = item
             }
-            pane.session.navigationItem.subtitle = subtitle(for: pane)
+            if pane.session.navigationItem.subtitle != detail { pane.session.navigationItem.subtitle = detail }
         }
     }
 
     // MARK: indicators
 
-    private func subtitle(for pane: Pane) -> String {
-        (demo ? "Sample · " : "") + pane.state.text
+    private func subtitle(for pane: Pane) -> String? {
+        let state: String
+        switch pane.state.kind {
+        case .waiting: state = "Needs you"
+        case .idle, .connecting, .running: state = ""
+        default: state = pane.state.text
+        }
+        let parts = [demo ? "Sample" : "", pane.agent.projectName, state].filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// Agents that need an answer and are not this pane's: the other pane's by its own state, the rest as listed.
@@ -357,6 +377,11 @@ final class WorkspaceViewController: UIViewController {
     }
 
     private func agentsChanged(_ agents: [AgentStatus], began: [AgentStatus]) {
+        for pane in panes {
+            guard let listed = agents.first(where: { $0.id == pane.agent.id }), pane.listedTitle != listed.title else { continue }
+            pane.listedTitle = listed.title
+            if !listed.title.isEmpty || pane.session.title == Agent.firstMessageTitle { pane.session.title = listed.listTitle }
+        }
         let outside = began.filter { status in !panes.contains { $0.agent.id == status.id } }
         if !outside.isEmpty { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
         updateChrome()
@@ -365,7 +390,7 @@ final class WorkspaceViewController: UIViewController {
 
     private func refreshBanner() {
         let target = waitingElsewhere(than: panes[safe: focused])
-        let name = target.first?.displayName
+        let name = target.first?.listTitle
         bannerAgent = target.first
         guard let name else {
             banner.isHidden = true
@@ -384,9 +409,27 @@ final class WorkspaceViewController: UIViewController {
         open(status.agent, beside: true)
     }
 
+    private func startSupervisor() {
+        do {
+            let model = try AppModel.shared.openSession(SessionKey(scope: scope, destination: destination, id: "supervisor"))
+            let supervisor = Supervisor(model: model)
+            supervisor.onChange = { [weak self] agents, began in self?.agentsChanged(agents, began: began) }
+            self.supervisor = supervisor
+            supervisorError = nil
+            supervisor.start()
+        } catch {
+            supervisorError = inspectionMessage(error)
+        }
+    }
+
     private func resumed() {
-        supervisor?.start()
-        supervisor?.refresh()
+        guard started, !panes.isEmpty else { return }
+        if let supervisor {
+            supervisor.start()
+            supervisor.refresh()
+        } else {
+            startSupervisor()
+        }
     }
 
     // MARK: switching
@@ -398,37 +441,47 @@ final class WorkspaceViewController: UIViewController {
     }
 
     private func switcher(for pane: Pane) -> UIMenu {
-        func item(_ status: AgentStatus, beside: Bool) -> UIAction {
-            let open = panes.firstIndex { $0.agent.id == status.id }
-            var subtitle = status.badge.text
-            if let open, panes.count > 1 { subtitle += " · pane \(open + 1)" }
-            let dot = UIImage(systemName: "circle.fill")?.withTintColor(status.stateColor, renderingMode: .alwaysOriginal)
+        func item(_ agent: Agent, status: AgentStatus?, beside: Bool) -> UIAction {
+            let open = panes.firstIndex { $0.agent.id == agent.id }
+            let badge = status?.badge
+            var detail = [agent.projectName, badge?.text ?? ""].filter { !$0.isEmpty }
+            if let open, panes.count > 1 { detail.append("Pane \(open + 1)") }
+            let icon = badge.flatMap { UIImage(systemName: $0.symbol)?.withTintColor($0.color, renderingMode: .alwaysOriginal) }
             let action = UIAction(
-                title: status.displayName, subtitle: subtitle, image: dot,
-                attributes: status.note.isEmpty ? [] : .disabled,
-                state: status.id == pane.agent.id ? .on : .off
-            ) { [weak self] _ in self?.open(status.agent, beside: beside) }
-            action.accessibilityIdentifier = "switch-\(status.id)"
+                title: status?.listTitle ?? open.flatMap { panes[$0].session.title } ?? agent.displayTitle,
+                subtitle: detail.joined(separator: " · "), image: icon,
+                attributes: status?.note.isEmpty != false || open != nil ? [] : .disabled,
+                state: agent.id == pane.agent.id ? .on : .off
+            ) { [weak self, weak pane] _ in
+                guard let self, let pane, let index = self.panes.firstIndex(where: { $0 === pane }) else { return }
+                self.open(agent, beside: beside, from: index)
+            }
+            action.accessibilityIdentifier = beside ? "beside-\(agent.id)" : "switch-\(agent.id)"
             return action
         }
         let listed = supervisor?.agents ?? []
-        var sections: [UIMenuElement] = []
-        let here = listed.filter { status in !panes.contains { $0 !== pane && $0.agent.id == status.id } }
-        if here.isEmpty {
-            let note = supervisor?.failure.map { "Cannot list agents: \($0)" } ?? "No other agents"
-            sections.append(UIAction(title: note, attributes: .disabled) { _ in })
+        let openPanes = panes.map { open in
+            item(open.agent, status: listed.first { $0.id == open.agent.id }, beside: false)
+        }
+        var sections: [UIMenuElement] = [UIMenu(title: "Open panes", options: .displayInline, children: openPanes)]
+        let others = listed.filter { status in !panes.contains { $0.agent.id == status.id } }
+        if others.isEmpty {
+            if let failure = supervisor?.failure ?? supervisorError {
+                sections.append(UIAction(title: "Cannot list agents: \(failure)", attributes: .disabled) { _ in })
+            } else if supervisor?.isLoading == false {
+                sections.append(UIAction(title: "No other agents", attributes: .disabled) { _ in })
+            }
         } else {
             // What needs the reader comes first, in the order the list shows.
             for group in AgentGroup.allCases {
-                let members = here.filter { $0.group == group }
+                let members = others.filter { $0.group == group }
                 if !members.isEmpty {
-                    sections.append(UIMenu(title: group.title, options: .displayInline, children: members.map { item($0, beside: false) }))
+                    sections.append(UIMenu(title: group.title, options: .displayInline, children: members.map { item($0.agent, status: $0, beside: false) }))
                 }
             }
         }
-        let others = listed.filter { status in !panes.contains { $0.agent.id == status.id } }
         if sideBySide, !others.isEmpty {
-            sections.append(UIMenu(title: "Open beside", options: .displayInline, children: others.map { item($0, beside: true) }))
+            sections.append(UIMenu(title: "Open beside", options: .displayInline, children: others.map { item($0.agent, status: $0, beside: true) }))
         }
         if panes.count > 1 {
             sections.append(UIAction(title: "Close this pane", image: UIImage(systemName: "xmark")) { [weak self, weak pane] _ in

@@ -1,3 +1,4 @@
+use super::state::Queued;
 use super::*;
 use mu_session::session::inbox;
 
@@ -12,7 +13,7 @@ impl Agent {
         let steer: Vec<UserInput> = {
             let mut ib = self.ports.inbox.borrow_mut();
             ib.urgent = false;
-            ib.steer.drain(..).collect()
+            ib.steer.drain(..).map(|q| q.input).collect()
         };
         if !steer.is_empty() {
             publish(&self.ports.inbox, &self.ports.events);
@@ -88,9 +89,9 @@ impl Agent {
 }
 
 /// Drains steer and follow-up, steer first.
-fn take_queue(inbox: &SharedInbox) -> Vec<UserInput> {
+fn take_queue(inbox: &SharedInbox) -> Vec<Queued> {
     let mut ib = inbox.borrow_mut();
-    let mut q: Vec<UserInput> = ib.steer.drain(..).collect();
+    let mut q: Vec<Queued> = ib.steer.drain(..).collect();
     q.extend(ib.follow_up.drain(..));
     q
 }
@@ -104,7 +105,7 @@ pub(super) fn take_next(inbox: &SharedInbox, events: &EventTx) -> Option<UserInp
     if next.is_some() {
         publish(inbox, events);
     }
-    next
+    next.map(|q| q.input)
 }
 
 /// Drains steer and follow-up and publishes the empty queue to the front end, so a compaction turn
@@ -114,15 +115,15 @@ pub(super) fn take_queued(inbox: &SharedInbox, events: &EventTx) -> Vec<UserInpu
     if !q.is_empty() {
         publish(inbox, events);
     }
-    q
+    q.into_iter().map(|q| q.input).collect()
 }
 
 /// Appends `input` to the steer queue: after earlier steering, and after queued follow-ups, which
 /// become steering too.
-pub(super) fn steer_input(input: UserInput, inbox: &SharedInbox, events: &EventTx) {
+pub(super) fn steer_input(input: Queued, inbox: &SharedInbox, events: &EventTx) {
     {
         let mut ib = inbox.borrow_mut();
-        let follow: Vec<UserInput> = ib.follow_up.drain(..).collect();
+        let follow: Vec<Queued> = ib.follow_up.drain(..).collect();
         ib.steer.extend(follow);
         ib.steer.push_back(input);
         ib.steer_notify.notify_one();
@@ -132,12 +133,12 @@ pub(super) fn steer_input(input: UserInput, inbox: &SharedInbox, events: &EventT
 
 /// Consumes a submitted prompt as steering while an interruptible wait is active. `false` for any
 /// other command, which keeps its usual handling.
-pub(super) fn steer_now(c: Command, inbox: &SharedInbox, events: &EventTx) -> bool {
+pub(super) fn steer_now(c: Command, origin: Option<u64>, inbox: &SharedInbox, events: &EventTx) -> bool {
     let input = match c {
         Command::Prompt(i) | Command::Steer(i) | Command::FollowUp(i) => i,
         _ => return false,
     };
-    steer_input(input, inbox, events);
+    steer_input(Queued { input, origin }, inbox, events);
     true
 }
 
@@ -149,7 +150,7 @@ pub(super) fn promote_queued(inbox: &SharedInbox, events: &EventTx) -> bool {
         if ib.steer.is_empty() && ib.follow_up.is_empty() {
             return false;
         }
-        let follow: Vec<UserInput> = ib.follow_up.drain(..).collect();
+        let follow: Vec<Queued> = ib.follow_up.drain(..).collect();
         ib.steer.extend(follow);
         ib.steer_notify.notify_one();
     }
@@ -160,27 +161,30 @@ pub(super) fn promote_queued(inbox: &SharedInbox, events: &EventTx) -> bool {
 /// Sends the queue's current contents to the front end.
 pub(super) fn publish(inbox: &SharedInbox, events: &EventTx) {
     let ib = inbox.borrow();
-    let state =
-        QueueState { steer: ib.steer.iter().cloned().collect(), follow_up: ib.follow_up.iter().cloned().collect() };
+    let state = QueueState {
+        steer: ib.steer.iter().map(|q| q.input.clone()).collect(),
+        follow_up: ib.follow_up.iter().map(|q| q.input.clone()).collect(),
+    };
     let _ = events.send(AgentEvent::Queue(state));
 }
 
 /// Queue and stop commands act on the inbox at once, mid-turn or between turns. Any other command is handed back.
-pub(super) fn inbox_cmd(c: Command, inbox: &SharedInbox, events: &EventTx) -> Result<(), Command> {
+pub(super) fn inbox_cmd(c: Command, origin: Option<u64>, inbox: &SharedInbox, events: &EventTx) -> Result<(), Command> {
     match c {
-        Command::Steer(i) => {
+        Command::Steer(input) => {
             let mut ib = inbox.borrow_mut();
-            ib.steer.push_back(i);
+            ib.steer.push_back(Queued { input, origin });
             ib.steer_notify.notify_one();
         }
-        Command::FollowUp(i) => inbox.borrow_mut().follow_up.push_back(i),
+        Command::FollowUp(input) => inbox.borrow_mut().follow_up.push_back(Queued { input, origin }),
         Command::PopQueue => {
             let popped = {
                 let mut ib = inbox.borrow_mut();
                 ib.steer.pop_back().or_else(|| ib.follow_up.pop_back())
             };
+            // To whoever asked, not to whoever queued it: popping takes the message over.
             if let Some(p) = popped {
-                let _ = events.send(AgentEvent::QueuePopped(p));
+                let _ = events.send(AgentEvent::QueuePopped(p.input).to_origin(origin));
             }
         }
         Command::Cancel => {
@@ -198,11 +202,21 @@ pub(super) fn inbox_cmd(c: Command, inbox: &SharedInbox, events: &EventTx) -> Re
 }
 
 /// Hands what a finished turn did not take to the front end, after its `TurnEnd`; the front end
-/// restores it to the composer.
+/// restores it to the composer. Each sender gets back only its own.
 pub(super) fn report_dropped(inbox: &SharedInbox, events: &EventTx) {
     let queued = take_queue(inbox);
-    if !queued.is_empty() {
-        publish(inbox, events);
-        let _ = events.send(AgentEvent::QueuedDropped(queued));
+    if queued.is_empty() {
+        return;
+    }
+    publish(inbox, events);
+    let mut senders: Vec<(Option<u64>, Vec<UserInput>)> = Vec::new();
+    for q in queued {
+        match senders.iter_mut().find(|(origin, _)| *origin == q.origin) {
+            Some((_, inputs)) => inputs.push(q.input),
+            None => senders.push((q.origin, vec![q.input])),
+        }
+    }
+    for (origin, inputs) in senders {
+        let _ = events.send(AgentEvent::QueuedDropped(inputs).to_origin(origin));
     }
 }

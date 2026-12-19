@@ -172,7 +172,7 @@ impl server::Handler for Conn {
 
 #[test]
 #[ignore = "requires MU_TEST_BINARY pointing to a built mu"]
-fn client_streams_reconnects_and_replays_through_ssh() {
+fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(wait_until(what, ready));
     let home = tmp();
@@ -326,11 +326,14 @@ esac
     client.detach();
     assert!(!client.snapshot().ready);
     client.attach(id.clone(), true).unwrap();
-    wait("the replayed conversation", &mut || {
+    wait("the reconnected conversation", &mut || {
         let s = client.snapshot();
-        s.ready && s.control && said(&s)
+        assert!(s.ready || s.rows.is_empty(), "published a partial transcript during attach");
+        s.ready && s.control
     });
-    assert!(client.snapshot().rows.iter().any(|r| r.role == "user" && r.text == "hello"));
+    let connected = client.snapshot();
+    assert!(said(&connected));
+    assert_eq!(connected.rows.iter().filter(|r| r.role == "user" && r.text == "hello").count(), 1);
 
     client.detach();
     client.stop_agent(id.clone()).unwrap();

@@ -60,7 +60,7 @@ mod tests {
         assert_eq!(
             json(),
             serde_json::json!({
-                "wire": 37, "min_wire": 26, "launcher": 2, "agents": 1, "attach": 1, "sources": 2, "helper": 1
+                "wire": 38, "min_wire": 26, "launcher": 2, "agents": 1, "attach": 1, "sources": 2, "helper": 1
             })
         );
     }

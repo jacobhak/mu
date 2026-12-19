@@ -9,6 +9,35 @@ final class ReviewFeedbackUITests: XCTestCase {
         app = XCUIApplication()
     }
 
+    func testUsageAndFilePreview() {
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let agent = app.cells["agent-release-docs"]
+        XCTAssertTrue(agent.waitForExistence(timeout: 20))
+        agent.tap()
+        let review = app.buttons["review"]
+        XCTAssertTrue(review.waitForExistence(timeout: 15))
+        review.tap()
+        let segments = app.segmentedControls["inspectionSegments"]
+        segments.buttons["Usage"].tap()
+        let usage = app.tables["inspectionUsage"]
+        XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 10))
+        XCTAssertFalse(usage.descendants(matching: .any)["inspectionLoading"].exists)
+        shot("52-usage")
+        segments.buttons["Files"].tap()
+        let files = app.tables["inspectionFiles"]
+        let readme = files.staticTexts["README.md"]
+        XCTAssertTrue(readme.waitForExistence(timeout: 10))
+        XCTAssertFalse(files.descendants(matching: .any)["inspectionLoading"].exists)
+        shot("53-files")
+        readme.tap()
+        let preview = app.textViews["inspectionFileText"]
+        let loaded = NSPredicate(format: "value CONTAINS 'RELEASING.md'")
+        XCTAssertEqual(XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: loaded, object: preview)], timeout: 10), .completed)
+        XCTAssertFalse(app.descendants(matching: .any)["inspectionFileLoading"].exists)
+        shot("54-preview")
+    }
+
     func testQuotingReviewLinesKeepsTheDraftAndSendsNothing() {
         app.launch()
         let sample = app.buttons["sampleWorkspace"]
@@ -28,12 +57,14 @@ final class ReviewFeedbackUITests: XCTestCase {
         review.tap()
         let file = app.buttons["reviewFile.README.md"]
         XCTAssertTrue(file.waitForExistence(timeout: 15), "the changed README is not listed")
-        file.tap()
+        let summary = app.staticTexts["reviewSummary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        XCTAssertTrue(summary.label.contains("Uncommitted changes"))
+        app.buttons["reviewNext"].tap()
         let added = app.cells.matching(NSPredicate(format: "identifier == 'diffLine' AND label CONTAINS 'Releases are cut'")).firstMatch
         XCTAssertTrue(added.waitForExistence(timeout: 10), "the diff did not expand")
         XCTAssertFalse(app.buttons["reviewQuote"].isEnabled, "Quote is enabled with nothing picked")
 
-        app.buttons["reviewNext"].tap()
         added.tap()
         let context = app.cells.matching(NSPredicate(format: "identifier == 'diffLine' AND label CONTAINS 'Contributing'")).firstMatch
         context.tap()

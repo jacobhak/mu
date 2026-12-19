@@ -333,7 +333,11 @@ impl MobileClient {
             return Err(failed("Message exceeds 64 KiB"));
         }
         let images = encode_images(images).map_err(failed)?;
-        self.dispatch(Action::Send { text, images, steer }, None)
+        // The channel can accept a message just as the session disconnects. Wait for the retry buffer,
+        // not for a network receipt, before letting the composer forget the draft.
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.dispatch(Action::Send { text, images, steer, reply }, None)?;
+        result.blocking_recv().map_err(|_| failed("Session ended before sending"))?.map_err(failed)
     }
 
     /// Aborts the running turn.

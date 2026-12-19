@@ -64,6 +64,8 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(turn.waitForExistence(timeout: 10))
         XCTAssertEqual(turn.value as? String, "expanded")
         XCTAssertTrue(turn.label.contains("tool calls"), turn.label)
+        let prompt = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Edits I make offline'")).firstMatch
+        XCTAssertLessThanOrEqual(turn.frame.maxX, prompt.frame.minX, "response controls must be outside the prompt")
         XCTAssertTrue(turn.label.contains("failed"), "the folded turn still says something failed: \(turn.label)")
         let work = group(containing: "1 of 4 failed")
         reveal(work, in: table)
@@ -140,6 +142,42 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(text.waitForExistence(timeout: 5), "shown thinking is plain text")
         menu("Show Thinking")
         XCTAssertTrue(app.buttons["thoughtToggle"].waitForExistence(timeout: 5), "hidden thinking folds into the work again")
+    }
+
+    func testReconnectingOpensOnTheLatestResponse() {
+        launch(agent: "notes-sync")
+        let table = app.tables["transcript"]
+        let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Which strategy'")).firstMatch
+        XCTAssertTrue(app.buttons["minimizeQuestion"].waitForExistence(timeout: 20))
+        XCTAssertTrue(reply.isHittable)
+        shot("35-initial")
+        XCTAssertLessThanOrEqual(reply.frame.maxY, table.frame.maxY + 1, "the decision dock obscures the latest reply")
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(app.buttons["model"].waitForExistence(timeout: 15))
+        XCTAssertTrue(reply.isHittable, "reconnect started above the current reply")
+        XCTAssertLessThanOrEqual(reply.frame.maxY, table.frame.maxY + 1)
+        XCTAssertFalse(app.buttons["latest"].exists)
+        shot("35-reconnected")
+    }
+
+    func testReconnectingKeepsTheReadersPlace() {
+        openNotesSync()
+        let table = app.tables["transcript"]
+        cycleDetail(keyboard: false)
+        menu("Top of Transcript")
+        let prompt = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Edits I make offline'")).firstMatch
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["latest"].waitForExistence(timeout: 5), "the reader is not above the latest reply")
+        let top = prompt.frame.minY
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        let connecting = app.activityIndicators.matching(NSPredicate(format: "label CONTAINS[c] 'connecting'")).firstMatch
+        XCTAssertTrue(connecting.waitForNonExistence(timeout: 15), "did not reconnect")
+        XCTAssertTrue(prompt.isHittable, "reconnecting moved the reader away")
+        XCTAssertEqual(prompt.frame.minY, top, accuracy: 2)
+        XCTAssertTrue(app.buttons["latest"].exists)
+        shot("36-reconnected-reading")
     }
 
     func testLiveJobTail() {

@@ -274,6 +274,7 @@ enum Reply {
 
 enum Work {
     Prompt(String),
+    Steer(String),
     Resume(Next, Reply),
 }
 
@@ -421,12 +422,15 @@ impl Session {
         for (name, tail) in &self.tails {
             v.push((format!("out:{name}"), ev(AgentEvent::JobOutput { id: name.clone(), tail: tail.clone() })));
         }
-        let follow_up = self
-            .queue
-            .iter()
-            .filter_map(|w| if let Work::Prompt(t) = w { Some(UserInput::from(t.clone())) } else { None })
-            .collect();
-        v.push(("queue".into(), ev(AgentEvent::Queue(QueueState { steer: Vec::new(), follow_up }))));
+        let mut queued = QueueState::default();
+        for work in &self.queue {
+            match work {
+                Work::Prompt(t) => queued.follow_up.push(UserInput::from(t.clone())),
+                Work::Steer(t) => queued.steer.push(UserInput::from(t.clone())),
+                Work::Resume(..) => {}
+            }
+        }
+        v.push(("queue".into(), ev(AgentEvent::Queue(queued))));
         v
     }
 
@@ -453,7 +457,10 @@ impl Session {
     fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Prompt(i) | Command::FollowUp(i) => self.queue.push_back(Work::Prompt(i.text)),
-            Command::Steer(i) => self.queue.push_front(Work::Prompt(i.text)),
+            Command::Steer(i) => {
+                let at = self.queue.iter().position(|w| matches!(w, Work::Prompt(_))).unwrap_or(self.queue.len());
+                self.queue.insert(at, Work::Steer(i.text));
+            }
             Command::Interrupt(i) => {
                 self.cancel();
                 self.queue.push_front(Work::Prompt(i.text));
@@ -488,7 +495,12 @@ impl Session {
                 }
             }
             Command::PopQueue => {
-                if let Some(Work::Prompt(text)) = self.queue.pop_back() {
+                let at = self
+                    .queue
+                    .iter()
+                    .rposition(|w| matches!(w, Work::Steer(_)))
+                    .or_else(|| self.queue.iter().rposition(|w| matches!(w, Work::Prompt(_))));
+                if let Some(Work::Prompt(text) | Work::Steer(text)) = at.and_then(|i| self.queue.remove(i)) {
                     self.push_event(AgentEvent::QueuePopped(UserInput::from(text)));
                 }
             }
@@ -769,7 +781,7 @@ impl Step {
 
 fn plan(s: &Session, files: &Files, work: Work) -> Vec<Step> {
     match work {
-        Work::Prompt(text) => {
+        Work::Prompt(text) | Work::Steer(text) => {
             let waiting = !s.pending.is_empty();
             let mut v = vec![Step::Prompt(text.clone())];
             if !waiting {

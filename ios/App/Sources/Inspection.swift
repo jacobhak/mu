@@ -31,6 +31,10 @@ func showInspection(from: SessionViewController, agent: Agent, model: SessionMod
     }
 }
 
+func inspectionCodeFont() -> UIFont {
+    UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: 12, weight: .regular))
+}
+
 func inspectionMessage(_ error: Error) -> String {
     if case MobileError.Failed(let message) = error { return message }
     return error.localizedDescription
@@ -51,7 +55,9 @@ func inspectionLoad<T>(_ work: @escaping (MobileClient) throws -> T, done: @esca
 /// A table that shows a loading, empty or failed state in place of rows and retries on request.
 class InspectionTableController: UITableViewController {
     private let statusLabel = UILabel()
+    private let spinner = UIActivityIndicatorView(style: .medium)
     private let retryButton = UIButton(type: .system)
+    private var loading = false
 
     /// Reload the content; called on first appearance and by Retry.
     func reload() {}
@@ -66,6 +72,13 @@ class InspectionTableController: UITableViewController {
         retryButton.setTitle("Retry", for: .normal)
         retryButton.addAction(UIAction { [weak self] _ in self?.reload() }, for: .touchUpInside)
         retryButton.accessibilityIdentifier = "inspectionRetry"
+        let retryHeight = retryButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        retryHeight.priority = .defaultHigh
+        retryHeight.isActive = true
+        spinner.hidesWhenStopped = true
+        spinner.isAccessibilityElement = true
+        spinner.accessibilityLabel = "Loading inspection"
+        spinner.accessibilityIdentifier = "inspectionLoading"
         let stack = UIStackView(arrangedSubviews: [statusLabel, retryButton])
         stack.axis = .vertical
         stack.spacing = 8
@@ -73,26 +86,66 @@ class InspectionTableController: UITableViewController {
         stack.isLayoutMarginsRelativeArrangement = true
         let background = UIView()
         stack.translatesAutoresizingMaskIntoConstraints = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(stack)
+        background.addSubview(spinner)
         NSLayoutConstraint.activate([
             stack.centerYAnchor.constraint(equalTo: background.centerYAnchor, constant: -40),
             stack.leadingAnchor.constraint(equalTo: background.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            spinner.centerXAnchor.constraint(equalTo: background.centerXAnchor),
+            spinner.bottomAnchor.constraint(equalTo: stack.topAnchor, constant: -8),
         ])
         tableView.backgroundView = background
         tableView.cellLayoutMarginsFollowReadableWidth = false
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 48
         showStatus(nil)
         reload()
     }
 
-    func showStatus(_ text: String?, retry: Bool = false) {
-        statusLabel.text = text
-        tableView.backgroundView?.isHidden = text == nil
-        retryButton.isHidden = !retry
+    func beginLoad(keepingContent: Bool = false) -> Bool {
+        guard !loading else { return false }
+        loading = true
+        retryButton.isEnabled = false
+        if let refresh = tableView.refreshControl, refresh.isRefreshing {
+            refresh.accessibilityLabel = "Refreshing inspection"
+            refresh.isAccessibilityElement = true
+        } else if !keepingContent {
+            spinner.startAnimating()
+            updateBackground()
+        }
+        return true
     }
 
-    func showFailure(_ error: Error) {
-        showStatus(inspectionMessage(error), retry: true)
+    func endLoad() {
+        loading = false
+        spinner.stopAnimating()
+        tableView.refreshControl?.endRefreshing()
+        tableView.refreshControl?.isAccessibilityElement = false
+        retryButton.isEnabled = true
+        updateBackground()
+    }
+
+    func showStatus(_ text: String?, retry: Bool = false) {
+        statusLabel.text = text
+        statusLabel.isHidden = text == nil
+        retryButton.isHidden = !retry
+        updateBackground()
+    }
+
+    private func updateBackground() {
+        tableView.backgroundView?.isHidden = !spinner.isAnimating && statusLabel.isHidden
+    }
+
+    func showFailure(_ message: String, keepingContent: Bool = false) {
+        if !keepingContent {
+            showStatus(message, retry: true)
+        } else if view.window != nil {
+            let alert = UIAlertController(title: "Could not refresh", message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+        }
     }
 }
 
@@ -104,7 +157,9 @@ final class InspectionViewController: UIViewController {
     private let initialTab: Int
     private let feedback: (String) -> Void
     private let segments = UISegmentedControl(items: InspectionViewController.tabs)
+    private let contentView = UIView()
     private var current: UIViewController?
+    private var selectedTab: Int?
 
     init(agent: Agent, model: SessionModel, tab: Int, feedback: @escaping (String) -> Void) {
         self.agent = agent
@@ -123,7 +178,37 @@ final class InspectionViewController: UIViewController {
         segments.selectedSegmentIndex = initialTab
         segments.accessibilityIdentifier = "inspectionSegments"
         segments.addAction(UIAction { [weak self] _ in self?.select(self?.segments.selectedSegmentIndex ?? 0) }, for: .valueChanged)
-        navigationItem.titleView = segments
+        navigationItem.largeTitleDisplayMode = .never
+        let tabs = UIView()
+        let divider = UIView()
+        divider.backgroundColor = .separator
+        for child in [tabs, contentView] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(child)
+        }
+        for child in [segments, divider] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            tabs.addSubview(child)
+        }
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            tabs.topAnchor.constraint(equalTo: guide.topAnchor),
+            tabs.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            tabs.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            segments.topAnchor.constraint(equalTo: tabs.topAnchor, constant: 4),
+            segments.leadingAnchor.constraint(equalTo: tabs.leadingAnchor, constant: 16),
+            segments.trailingAnchor.constraint(equalTo: tabs.trailingAnchor, constant: -16),
+            segments.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            divider.topAnchor.constraint(equalTo: segments.bottomAnchor, constant: 8),
+            divider.leadingAnchor.constraint(equalTo: tabs.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: tabs.trailingAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1 / traitCollection.displayScale),
+            divider.bottomAnchor.constraint(equalTo: tabs.bottomAnchor),
+            contentView.topAnchor.constraint(equalTo: tabs.bottomAnchor),
+            contentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            contentView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
         select(initialTab)
     }
 
@@ -140,6 +225,8 @@ final class InspectionViewController: UIViewController {
     }
 
     private func select(_ index: Int) {
+        guard index != selectedTab else { return }
+        selectedTab = index
         let next: UIViewController
         switch index {
         case 0: next = InspectionReviewController(agent: agent, model: model, feedback: feedback)
@@ -153,9 +240,9 @@ final class InspectionViewController: UIViewController {
             current.removeFromParent()
         }
         addChild(next)
-        next.view.frame = view.bounds
+        next.view.frame = contentView.bounds
         next.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(next.view)
+        contentView.addSubview(next.view)
         next.didMove(toParent: self)
         current = next
     }

@@ -4,48 +4,95 @@ import UIKit
 enum Markdown {
     static func render(_ text: String, color: UIColor = .label) -> NSAttributedString {
         let out = NSMutableAttributedString()
-        var fenced = false
-        var lines = text.components(separatedBy: "\n")
-        while lines.last?.isEmpty == true, lines.count > 1 { lines.removeLast() }
-        for (i, raw) in lines.enumerated() {
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                fenced.toggle()
-                continue
-            }
-            let nextBlank = i + 1 >= lines.count || lines[i + 1].trimmingCharacters(in: .whitespaces).isEmpty
-            if fenced {
-                out.append(codeLine(raw, color: color, edge: edge(lines, i)))
-            } else if trimmed.isEmpty {
-                continue
-            } else {
-                out.append(block(raw, color: color, last: nextBlank))
-            }
+        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        var paragraph = ""
+        var hardBreak = false
+        var escapedBreak = false
+        func flushParagraph() {
+            guard !paragraph.isEmpty else { return }
+            out.append(block(paragraph, color: color, last: true))
+            paragraph = ""
+            hardBreak = false
+            escapedBreak = false
         }
+        var i = 0
+        while i < lines.count {
+            let raw = lines[i]
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if let opening = fence(trimmed) {
+                flushParagraph()
+                let language = opening.rest.split(whereSeparator: \.isWhitespace).first.map(String.init)
+                if let language { out.append(codeHeader(language)) }
+                i += 1
+                let start = i
+                while i < lines.count {
+                    if let closing = fence(lines[i].trimmingCharacters(in: .whitespaces)),
+                       closing.marker == opening.marker, closing.count >= opening.count, closing.rest.isEmpty { break }
+                    i += 1
+                }
+                for j in start..<i {
+                    out.append(codeLine(lines[j], color: color, edge: (j == start && language == nil, j == i - 1)))
+                }
+            } else if trimmed.isEmpty {
+                flushParagraph()
+            } else if heading(trimmed) != nil || listItem(trimmed) != nil || trimmed.hasPrefix(">") {
+                flushParagraph()
+                let nextBlank = i + 1 >= lines.count || lines[i + 1].trimmingCharacters(in: .whitespaces).isEmpty
+                out.append(block(raw, color: color, last: nextBlank))
+            } else {
+                if !paragraph.isEmpty {
+                    if escapedBreak { paragraph.removeLast() }
+                    paragraph += hardBreak ? "\n" : " "
+                }
+                escapedBreak = raw.reversed().prefix(while: { $0 == "\\" }).count % 2 == 1
+                hardBreak = raw.hasSuffix("  ") || escapedBreak
+                paragraph += trimmed
+            }
+            i += 1
+        }
+        flushParagraph()
         if out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
         return out
     }
 
-    /// Whether a code line opens and closes its block, for the space around the block.
-    private static func edge(_ lines: [String], _ i: Int) -> (first: Bool, last: Bool) {
-        let isFence: (Int) -> Bool = { $0 < 0 || $0 >= lines.count || lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("```") }
-        return (isFence(i - 1), isFence(i + 1))
+    private static func fence(_ line: String) -> (marker: Character, count: Int, rest: String)? {
+        guard let marker = line.first, marker == "`" || marker == "~" else { return nil }
+        let count = line.prefix(while: { $0 == marker }).count
+        guard count >= 3 else { return nil }
+        let rest = line.dropFirst(count).trimmingCharacters(in: .whitespaces)
+        guard marker != "`" || !rest.contains("`") else { return nil }
+        return (marker, count, rest)
     }
 
     static var codeFont: UIFont {
         UIFontMetrics(forTextStyle: .callout).scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .regular))
     }
 
+    private static func codeHeader(_ language: String) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.firstLineHeadIndent = 10
+        style.headIndent = 10
+        style.paragraphSpacingBefore = 8
+        style.paragraphSpacing = 2
+        return NSAttributedString(string: language + "\n", attributes: [
+            .font: UIFont.preferredFont(forTextStyle: .caption1), .foregroundColor: UIColor.secondaryLabel,
+            .paragraphStyle: style, .markdownBlock: "code",
+        ])
+    }
+
     private static func codeLine(_ line: String, color: UIColor, edge: (first: Bool, last: Bool)) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 1
-        style.firstLineHeadIndent = 0
+        style.firstLineHeadIndent = 10
+        style.headIndent = 10
+        style.tailIndent = -10
         style.paragraphSpacingBefore = edge.first ? 6 : 0
         style.paragraphSpacing = edge.last ? 8 : 0
         style.lineBreakMode = .byCharWrapping
         let shown = line.isEmpty ? " " : line
         return NSAttributedString(string: shown + "\n", attributes: [
-            .font: codeFont, .foregroundColor: color, .backgroundColor: UIColor.tertiarySystemFill,
+            .font: codeFont, .foregroundColor: color,
             .paragraphStyle: style, .markdownBlock: "code",
         ])
     }
@@ -60,15 +107,18 @@ enum Markdown {
         var marker = ""
         if let level = heading(text) {
             text = String(text.drop(while: { $0 == "#" })).trimmingCharacters(in: .whitespaces)
-            base = bold(UIFont.preferredFont(forTextStyle: level == 1 ? .title3 : .headline))
-            style.paragraphSpacingBefore = 4
+            let size: UIFont.TextStyle = level == 1 ? .title2 : level == 2 ? .title3 : .headline
+            base = bold(UIFont.preferredFont(forTextStyle: size))
+            style.paragraphSpacingBefore = 6
         } else if let (bullet, rest) = listItem(text) {
             marker = bullet + "\t"
             text = rest
-            let indent: CGFloat = bullet.count > 1 ? 26 : 18
-            style.firstLineHeadIndent = 4
-            style.headIndent = indent
-            style.tabStops = [NSTextTab(textAlignment: .left, location: indent)]
+            let nesting = min(3, raw.prefix(while: { $0 == " " }).count / 2)
+            let lead = CGFloat(nesting) * 12 + 4
+            let width = (bullet as NSString).size(withAttributes: [.font: base]).width + 8
+            style.firstLineHeadIndent = lead
+            style.headIndent = lead + width
+            style.tabStops = [NSTextTab(textAlignment: .left, location: lead + width)]
         } else if text.hasPrefix(">") {
             text = String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
             color = .secondaryLabel
@@ -78,6 +128,9 @@ enum Markdown {
         let out = NSMutableAttributedString(string: marker, attributes: [.font: base, .foregroundColor: color, .paragraphStyle: style])
         out.append(inline(text, base: base, color: color, style: style))
         out.append(NSAttributedString(string: "\n", attributes: [.font: base, .paragraphStyle: style]))
+        if raw.trimmingCharacters(in: .whitespaces).hasPrefix(">") {
+            out.addAttribute(.markdownBlock, value: "quote", range: NSRange(location: 0, length: out.length))
+        }
         return out
     }
 
@@ -89,7 +142,10 @@ enum Markdown {
 
     private static func listItem(_ line: String) -> (String, String)? {
         if let first = line.first, "-*+•".contains(first), line.dropFirst().first == " " {
-            return ("•", String(line.dropFirst(2)))
+            let body = line.dropFirst(2)
+            if body.hasPrefix("[ ] ") { return ("☐", String(body.dropFirst(4))) }
+            if body.lowercased().hasPrefix("[x] ") { return ("☑", String(body.dropFirst(4))) }
+            return ("•", String(body))
         }
         let digits = line.prefix(while: \.isNumber)
         let rest = line.dropFirst(digits.count)
@@ -117,8 +173,7 @@ enum Markdown {
             var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: color, .paragraphStyle: style]
             var font = base
             if intent.contains(.code) {
-                font = UIFontMetrics(forTextStyle: .callout).scaledFont(
-                    for: .monospacedSystemFont(ofSize: base.pointSize * 0.88, weight: .regular))
+                font = .monospacedSystemFont(ofSize: base.pointSize * 0.88, weight: .regular)
                 attrs[.backgroundColor] = UIColor.tertiarySystemFill
             } else {
                 var traits: UIFontDescriptor.SymbolicTraits = []
@@ -183,7 +238,10 @@ enum FindMark {
     static func paint(_ text: NSMutableAttributedString, query: String, counter: inout Int, current: Int?) {
         for r in ranges(of: query, in: text.string) {
             text.addAttribute(.backgroundColor, value: counter == current ? currentColor : matchColor, range: r)
-            if counter == current { text.addAttribute(currentMatch, value: true, range: r) }
+            if counter == current {
+                text.addAttribute(.foregroundColor, value: UIColor.black, range: r)
+                text.addAttribute(currentMatch, value: true, range: r)
+            }
             counter += 1
         }
     }

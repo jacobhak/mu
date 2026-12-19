@@ -158,6 +158,27 @@ fn check(matrix: &str, mut desktop: BTreeSet<String>, symbols: &BTreeSet<String>
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
+#[test]
+fn progress_uses_indicators_not_changing_labels() {
+    let mut violations = Vec::new();
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../App/Sources");
+    for entry in fs::read_dir(sources).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|ext| ext == "swift") {
+            continue;
+        }
+        for (index, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+            for literal in line.split('"').skip(1).step_by(2) {
+                let Some(text) = literal.strip_suffix('…').or_else(|| literal.strip_suffix("...")) else { continue };
+                if text.split_whitespace().next().is_some_and(|word| word.ends_with("ing")) {
+                    violations.push(format!("{}:{}: {literal}", path.display(), index + 1));
+                }
+            }
+        }
+    }
+    assert!(violations.is_empty(), "Keep labels stable and use a spinner:\n{}", violations.join("\n"));
+}
+
 const MATRIX: &str = include_str!("../../../docs/design/ios-actions.md");
 
 #[test]

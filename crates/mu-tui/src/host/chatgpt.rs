@@ -64,7 +64,7 @@ fn start(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let cancel = CancellationToken::new();
         let (paste, mut paste_rx) = unbounded_channel();
         l.chatgpt.running.borrow_mut().insert(flow, Running { cancel: cancel.clone(), paste });
-        let (tx, l) = (l.push.clone(), l.clone());
+        let (tx, l) = (l.push(), l.clone());
         tokio::task::spawn_local(async move {
             let req = oauth::LoginRequest { endpoints: &endpoints, host_id: &host, known, cancel };
             let (url_tx, notice_tx) = (tx.clone(), tx.clone());

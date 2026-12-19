@@ -120,7 +120,7 @@ fn run(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let Some(op) = stored.prepared.op else {
             return release(format!("{} has nothing for mu to run", shown.id));
         };
-        let (push, l) = (l.push.clone(), l.clone());
+        let (push, l) = (l.push(), l.clone());
         tokio::task::spawn_local(async move {
             let (tx, mut rx) = unbounded_channel();
             let mut job = tokio::task::spawn_blocking(move || {
