@@ -15,8 +15,8 @@ pub const SNIFF: usize = 8 * 1024;
 
 /// A web address (`http` or `https`).
 pub fn is_url(s: &str) -> bool {
-    let s = s.trim();
-    ["http://", "https://"].iter().any(|p| s.len() > p.len() && s[..p.len()].eq_ignore_ascii_case(p))
+    let s = s.trim().as_bytes();
+    ["http://", "https://"].iter().any(|p| s.len() > p.len() && s[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
 }
 
 /// The MIME type of a document that a front end renders, from the file's extension.
@@ -95,6 +95,13 @@ mod tests {
 
     fn at(d: &Path) -> impl Fn(&str) -> PathBuf + '_ {
         move |a| d.join(a)
+    }
+
+    #[test]
+    fn unicode_paths_are_not_web_links() {
+        assert!(!is_url("/work/📄.md"));
+        assert!(!is_url("/notes/春.png"));
+        assert!(is_url("HTTPS://example.org/春"));
     }
 
     #[test]

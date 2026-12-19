@@ -1,0 +1,162 @@
+import UIKit
+
+struct ConnectionParams {
+    var host: String
+    var port: UInt16
+    var user: String
+    var pin: String
+    var profile: String
+}
+
+final class AppModel {
+    static let shared = AppModel()
+
+    let queue = DispatchQueue(label: "mu.client", qos: .userInitiated)
+    /// Host calls that wait on the network (history pages, model lists, artifacts): they never hold up polling.
+    private let slow = DispatchQueue(label: "mu.client.slow", qos: .userInitiated, attributes: .concurrent)
+    private(set) var client: MobileClient?
+    private(set) var isDemo = false
+
+    #if DEBUG
+    func startSample(_ completion: @escaping (Result<Overview, Error>) -> Void) {
+        queue.async {
+            let result = Result { () throws -> (MobileClient, Overview) in
+                let sample = try MobileClient.sampleWorkspace()
+                return (sample, try sample.agentOverview(dirs: []))
+            }
+            DispatchQueue.main.async {
+                completion(result.map { sample, agents in
+                    self.client = sample
+                    self.isDemo = true
+                    return agents
+                })
+            }
+        }
+    }
+    #endif
+
+    func leaveSample() {
+        guard isDemo else { return }
+        client = nil
+        isDemo = false
+    }
+
+    /// Smoke runs use an ephemeral key and never touch the Keychain.
+    var isEphemeral: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("-MuSmoke")
+        #else
+        return false
+        #endif
+    }
+
+    func makeClient() throws -> MobileClient {
+        if let client { return client }
+        let created = try loadClient()
+        client = created
+        return created
+    }
+
+    // Generates only when the Keychain has no identity; an unreadable one is an error, never regenerated.
+    private func loadClient() throws -> MobileClient {
+        if isEphemeral { return try MobileClient() }
+        if var stored = try IdentityStore.load() {
+            defer { stored.wipe() }
+            return try MobileClient.fromKey(data: stored, passphrase: nil)
+        }
+        let created = try MobileClient()
+        var raw = try created.privateKey()
+        defer { raw.wipe() }
+        try IdentityStore.add(raw)
+        return created
+    }
+
+    /// Replaces the stored identity with an imported OpenSSH Ed25519 key. Callers must confirm first.
+    func importIdentity(_ data: Data, passphrase: String?, completion: @escaping (Result<String, Error>) -> Void) {
+        precondition(!isEphemeral)
+        queue.async {
+            let result = Result { () throws -> (MobileClient, String) in
+                let imported = try MobileClient.fromKey(data: data, passphrase: passphrase)
+                let publicKey = try imported.publicKey()
+                var raw = try imported.privateKey()
+                defer { raw.wipe() }
+                try IdentityStore.replace(raw)
+                return (imported, publicKey)
+            }
+            DispatchQueue.main.async {
+                completion(result.map { client, publicKey in
+                    self.detach()
+                    self.client = client
+                    return publicKey
+                })
+            }
+        }
+    }
+
+    func saveConnection(_ params: ConnectionParams, name: String) {
+        guard !isEphemeral, !SavedConnection.isLoopback(params.host) else { return }
+        ConnectionStore.save(SavedConnection(
+            name: name, host: params.host, port: params.port, user: params.user,
+            pin: params.pin, profile: params.profile))
+    }
+
+    func publicKey() throws -> String { try makeClient().publicKey() }
+
+    func connect(_ params: ConnectionParams, completion: @escaping (Result<[Agent], Error>) -> Void) {
+        let client: MobileClient
+        do { client = try makeClient() } catch {
+            completion(.failure(error))
+            return
+        }
+        queue.async {
+            let result = Result {
+                try client.connect(
+                    host: params.host, port: params.port, user: params.user,
+                    pin: params.pin, profile: params.profile)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func run(_ work: @escaping (MobileClient) throws -> Void, completion: @escaping (Error?) -> Void) {
+        guard let client else {
+            completion(NSError(domain: "mu", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected"]))
+            return
+        }
+        queue.async {
+            let err: Error?
+            do { try work(client); err = nil } catch { err = error }
+            DispatchQueue.main.async { completion(err) }
+        }
+    }
+
+    func call<T>(_ work: @escaping (MobileClient) throws -> T, completion: @escaping (Result<T, Error>) -> Void) {
+        guard let client else {
+            completion(.failure(NSError(domain: "mu", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected"])))
+            return
+        }
+        slow.async {
+            let result = Result { try work(client) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func changedSnapshot(_ completion: @escaping (Snapshot?) -> Void) {
+        guard let client else { return }
+        queue.async {
+            let s = client.changedSnapshot()
+            DispatchQueue.main.async { completion(s) }
+        }
+    }
+
+    func detach() {
+        guard let client else { return }
+        queue.async { client.detach() }
+    }
+}
+
+func presentError(_ error: Error, from vc: UIViewController, title: String = "Error") {
+    let alert = UIAlertController(title: title, message: String(describing: error), preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: "OK", style: .default))
+    vc.present(alert, animated: true)
+}

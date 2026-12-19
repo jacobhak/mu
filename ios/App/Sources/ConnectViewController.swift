@@ -1,0 +1,532 @@
+import Network
+import UIKit
+import UniformTypeIdentifiers
+
+final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
+    private let offlineBanner = UILabel()
+    private let saved = UIStackView()
+    private let sample = UIButton(type: .system)
+    private let showKey = UIButton(type: .system)
+    private let monitor = NWPathMonitor()
+    private let importKey = UIButton(type: .system)
+    private var working = false {
+        didSet {
+            connectButton.isEnabled = !working
+            importKey.isEnabled = !working
+            saved.isUserInteractionEnabled = !working
+            saved.alpha = working ? 0.6 : 1
+            sample.isEnabled = !working
+            showKey.isEnabled = !working
+            for field in [host, port, user, pin, profile] { field.isEnabled = !working }
+        }
+    }
+    private let host = UITextField()
+    private let port = UITextField()
+    private let user = UITextField()
+    private let pin = UITextField()
+    private let profile = UITextField()
+    private let keyView = UITextView()
+    private let connectButton = UIButton(type: .system)
+    private let status = UILabel()
+    private var smokeStarted = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "mu"
+        navigationItem.backButtonTitle = "Connect"
+        view.backgroundColor = .systemGroupedBackground
+
+        configure(host, "Host", "host", keyboard: .URL)
+        configure(port, "Port", "port", keyboard: .numberPad)
+        port.text = "22"
+        configure(user, "User", "user", keyboard: .default)
+        configure(pin, "Host key", "pin", keyboard: .asciiCapable, placeholder: "SHA256:…")
+        configure(profile, "Profile", "profile", keyboard: .asciiCapable, placeholder: "Optional")
+        monitor.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { self?.setOnline(path.status == .satisfied) }
+        }
+        monitor.start(queue: .global(qos: .utility))
+
+        let keyTitle = UILabel()
+        keyTitle.text = AppModel.shared.isEphemeral
+            ? "Ephemeral public key (authorize on the server; lost on quit)"
+            : "Device key (kept in this device's Keychain). Authorize this public key on the server."
+        keyTitle.font = .preferredFont(forTextStyle: .footnote)
+        keyTitle.numberOfLines = 0
+        keyView.isEditable = false
+        keyView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        keyView.backgroundColor = .secondarySystemBackground
+        keyView.accessibilityIdentifier = "publicKey"
+        keyView.heightAnchor.constraint(equalToConstant: 90).isActive = true
+        keyView.layer.cornerRadius = 10
+
+        let copy = UIButton(type: .system)
+        copy.setTitle("Copy public key", for: .normal)
+        copy.accessibilityIdentifier = "copyKey"
+        copy.addAction(UIAction { [weak self] _ in
+            UIPasteboard.general.string = self?.keyView.text
+            self?.status.text = "Public key copied"
+        }, for: .touchUpInside)
+
+        importKey.setTitle("Import Ed25519 key…", for: .normal)
+        importKey.accessibilityIdentifier = "importKey"
+        importKey.isHidden = AppModel.shared.isEphemeral
+        importKey.addAction(UIAction { [weak self] _ in
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data, .text], asCopy: true)
+            picker.delegate = self
+            self?.present(picker, animated: true)
+        }, for: .touchUpInside)
+
+        offlineBanner.text = "  Offline: no network connection  "
+        offlineBanner.textAlignment = .center
+        offlineBanner.textColor = .white
+        offlineBanner.backgroundColor = .systemRed
+        offlineBanner.font = .preferredFont(forTextStyle: .subheadline)
+        offlineBanner.isHidden = true
+        offlineBanner.accessibilityIdentifier = "offline"
+
+        saved.axis = .vertical
+        saved.spacing = 8
+        saved.accessibilityIdentifier = "saved"
+        refreshSaved()
+
+        connectButton.configuration = .borderedProminent()
+        connectButton.setTitle("Connect", for: .normal)
+        connectButton.accessibilityIdentifier = "connect"
+        connectButton.addAction(UIAction { [weak self] _ in self?.connect() }, for: .touchUpInside)
+
+        status.font = .preferredFont(forTextStyle: .footnote)
+        status.numberOfLines = 0
+        status.accessibilityIdentifier = "status"
+
+        let keys = UIStackView(arrangedSubviews: [keyTitle, keyView, copy, importKey])
+        keys.axis = .vertical
+        keys.spacing = 8
+        keys.isHidden = true
+        showKey.setTitle("Show or import SSH key", for: .normal)
+        showKey.addAction(UIAction { [weak self, weak keys] _ in
+            guard let self, let keys else { return }
+            keys.isHidden.toggle()
+            self.showKey.setTitle(keys.isHidden ? "Show or import SSH key" : "Hide SSH key", for: .normal)
+            if !keys.isHidden {
+                do { self.keyView.text = try AppModel.shared.publicKey() }
+                catch { self.keyView.text = "Key unavailable: \(error)" }
+            }
+        }, for: .touchUpInside)
+
+        let heading = UILabel()
+        heading.text = "Connect over SSH"
+        heading.font = .preferredFont(forTextStyle: .title2)
+        heading.adjustsFontForContentSizeCategory = true
+        heading.numberOfLines = 0
+        let address = UIStackView(arrangedSubviews: [host, port])
+        address.spacing = 10
+        port.widthAnchor.constraint(equalToConstant: 86).isActive = true
+        let pinHelp = UIButton(type: .system)
+        pinHelp.setImage(UIImage(systemName: "info.circle"), for: .normal)
+        pinHelp.frame = CGRect(x: 0, y: 0, width: 44, height: 44)
+        pinHelp.accessibilityIdentifier = "fingerprintHelp"
+        pinHelp.accessibilityLabel = "How to verify the server fingerprint"
+        pinHelp.addAction(UIAction { [weak self] _ in self?.showFingerprintHelp() }, for: .touchUpInside)
+        pin.rightView = pinHelp
+        pin.rightViewMode = .always
+        let stack = UIStackView(arrangedSubviews: [offlineBanner, saved])
+        stack.setCustomSpacing(24, after: saved)
+        #if DEBUG
+        var config = UIButton.Configuration.filled()
+        config.title = "Explore sample workspace"
+        config.subtitle = "Try decisions, code review and chat offline."
+        config.image = UIImage(systemName: "rectangle.stack")
+        config.imagePadding = 14
+        config.titlePadding = 5
+        config.contentInsets = .init(top: 18, leading: 16, bottom: 18, trailing: 16)
+        config.cornerStyle = .large
+        sample.configuration = config
+        sample.contentHorizontalAlignment = .leading
+        sample.accessibilityIdentifier = "sampleWorkspace"
+        sample.addAction(UIAction { [weak self] _ in self?.explore() }, for: .touchUpInside)
+        stack.addArrangedSubview(sample)
+        stack.setCustomSpacing(24, after: sample)
+        #endif
+        connectButton.configuration?.buttonSize = .large
+        connectButton.configuration?.cornerStyle = .capsule
+        [heading, address, user, pin, profile, connectButton, status, showKey, keys].forEach {
+            stack.addArrangedSubview($0)
+        }
+        for field in [host, port, user, pin, profile] {
+            field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            field.backgroundColor = .secondarySystemGroupedBackground
+        }
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = UIScrollView()
+        scroll.keyboardDismissMode = .interactive
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        view.addSubview(scroll)
+        let width = stack.widthAnchor.constraint(equalToConstant: 520)
+        width.priority = UILayoutPriority(999)
+        width.isActive = true
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -12),
+            stack.centerXAnchor.constraint(equalTo: scroll.frameLayoutGuide.centerXAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
+            scroll.contentLayoutGuide.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+        ])
+    }
+
+    private func refreshSaved() {
+        let list = ConnectionStore.all()
+        saved.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        saved.isHidden = list.isEmpty
+        guard !list.isEmpty else { return }
+        let title = UILabel()
+        title.text = "Connections"
+        title.font = .preferredFont(forTextStyle: .title2)
+        title.adjustsFontForContentSizeCategory = true
+        title.accessibilityTraits = .header
+        saved.addArrangedSubview(title)
+        for connection in list.reversed() {
+            var config = UIButton.Configuration.gray()
+            config.title = connection.host
+            config.subtitle = "\(connection.user) · port \(connection.port)" + (connection.profile.isEmpty ? "" : " · \(connection.profile)")
+            config.image = UIImage(systemName: "desktopcomputer")
+            config.imagePadding = 12
+            config.titleAlignment = .leading
+            config.cornerStyle = .large
+            config.buttonSize = .large
+            let open = UIButton(configuration: config)
+            open.addAction(UIAction { [weak self] _ in
+                self?.fill(connection)
+                self?.connect()
+            }, for: .touchUpInside)
+            open.contentHorizontalAlignment = .leading
+            open.accessibilityHint = "Connect with the saved host key"
+            let more = UIButton(type: .system)
+            more.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
+            more.accessibilityLabel = "Options for \(connection.name)"
+            more.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            more.showsMenuAsPrimaryAction = true
+            more.menu = UIMenu(children: [
+                UIAction(title: "Edit Details", image: UIImage(systemName: "pencil")) { [weak self] _ in
+                    self?.fill(connection)
+                    self?.host.becomeFirstResponder()
+                },
+                UIAction(title: "Forget Connection", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                    self?.confirmForget(connection)
+                },
+            ])
+            saved.addArrangedSubview(UIStackView(arrangedSubviews: [open, more]))
+        }
+    }
+
+    private func confirmForget(_ connection: SavedConnection) {
+        let alert = UIAlertController(title: "Forget \(connection.name)?",
+            message: "This removes the saved connection, not your device key or access on the server.", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Forget", style: .destructive) { [weak self] _ in
+            ConnectionStore.delete(name: connection.name)
+            self?.refreshSaved()
+        })
+        present(alert, animated: true)
+    }
+
+    private func showFingerprintHelp() {
+        let message = """
+        Ask the server owner for the Ed25519 host fingerprint over a trusted channel. On the server, they can run:
+
+        ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+
+        Paste the SHA256:… value here. It identifies the server, not your device. Verify any change independently.
+        """
+        let alert = UIAlertController(title: "Verify the SSH server", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Done", style: .default))
+        present(alert, animated: true)
+    }
+
+    private func fill(_ c: SavedConnection) {
+        host.text = c.host
+        port.text = String(c.port)
+        user.text = c.user
+        pin.text = c.pin
+        profile.text = c.profile
+        status.text = "Loaded \(c.name). Verify the pin before connecting."
+    }
+
+    private func setOnline(_ value: Bool) {
+        offlineBanner.isHidden = value
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 65536,
+              let data = try? Data(contentsOf: url) else {
+            status.text = "Could not read key file (must be an OpenSSH key under 64 KB)"
+            return
+        }
+        let ask = UIAlertController(
+            title: "Replace device key?",
+            message: "The current Keychain key is overwritten and servers must authorize the new one. Enter the passphrase if the key has one.",
+            preferredStyle: .alert)
+        ask.addTextField { f in
+            f.placeholder = "Passphrase (optional)"
+            f.isSecureTextEntry = true
+            f.autocorrectionType = .no
+            f.autocapitalizationType = .none
+        }
+        ask.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        ask.addAction(UIAlertAction(title: "Replace", style: .destructive) { [weak self, weak ask] _ in
+            guard let self, !self.working else { return }
+            let pass = ask?.textFields?.first?.text ?? ""
+            ask?.textFields?.first?.text = nil
+            self.working = true
+            self.status.text = "Unlocking key…"
+            AppModel.shared.importIdentity(data, passphrase: pass.isEmpty ? nil : pass) { result in
+                self.working = false
+                switch result {
+                case .success(let publicKey):
+                    self.keyView.text = publicKey
+                    self.status.text = "Key imported"
+                case .failure(let error):
+                    self.status.text = "Import failed: \(error)"
+                }
+            }
+        })
+        present(ask, animated: true)
+    }
+
+    #if DEBUG
+    private func explore() {
+        guard !working else { return }
+        view.endEditing(true)
+        working = true
+        sample.configuration?.showsActivityIndicator = true
+        AppModel.shared.startSample { [weak self] result in
+            guard let self else { return }
+            self.working = false
+            self.sample.configuration?.showsActivityIndicator = false
+            switch result {
+            case .success(let overview):
+                let list = AgentsViewController(agents: overview.agents.map(\.agent), scope: "sample", initial: overview)
+                self.navigationController?.pushViewController(list, animated: true)
+            case .failure(let error):
+                presentError(error, from: self, title: "Could not open sample workspace")
+            }
+        }
+    }
+    #endif
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        AppModel.shared.leaveSample()
+        #if DEBUG && targetEnvironment(simulator)
+        if !smokeStarted, let stage = UserDefaults.standard.string(forKey: "MuSampleSmoke") {
+            smokeStarted = true
+            SampleSmoke.run(from: self, stage: stage)
+            return
+        }
+        #endif
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-MuIdentitySmoke") {
+            SmokeConfig.checkIdentity()
+            return
+        }
+        if !smokeStarted, let smoke = SmokeConfig.fromArguments() {
+            smokeStarted = true
+            runSmoke(smoke)
+        }
+        #endif
+    }
+
+    private func configure(_ f: UITextField, _ name: String, _ id: String, keyboard: UIKeyboardType, placeholder: String? = nil) {
+        f.placeholder = f === port ? name : placeholder
+        f.accessibilityLabel = name
+        if f !== port {
+            let label = UILabel()
+            label.text = name
+            label.font = .preferredFont(forTextStyle: .subheadline)
+            label.textColor = .secondaryLabel
+            label.adjustsFontForContentSizeCategory = true
+            label.sizeToFit()
+            let inset = UIView(frame: CGRect(x: 0, y: 0, width: label.bounds.width + 22, height: label.bounds.height))
+            label.frame.origin.x = 10
+            inset.addSubview(label)
+            f.leftView = inset
+            f.leftViewMode = .always
+        }
+        f.borderStyle = .roundedRect
+        f.keyboardType = keyboard
+        f.autocapitalizationType = .none
+        f.autocorrectionType = .no
+        f.accessibilityIdentifier = id
+        f.smartDashesType = .no
+        f.smartQuotesType = .no
+        f.spellCheckingType = .no
+        f.returnKeyType = f === profile ? .done : .next
+        f.addAction(UIAction { [weak self, weak f] _ in
+            guard let self, let f else { return }
+            switch f {
+            case self.host, self.port: self.user.becomeFirstResponder()
+            case self.user: self.pin.becomeFirstResponder()
+            case self.pin: self.profile.becomeFirstResponder()
+            default: f.resignFirstResponder()
+            }
+        }, for: .primaryActionTriggered)
+    }
+
+    private func connect() {
+        view.endEditing(true)
+        let h = (host.text ?? "").trimmingCharacters(in: .whitespaces)
+        let u = (user.text ?? "").trimmingCharacters(in: .whitespaces)
+        let p = (pin.text ?? "").trimmingCharacters(in: .whitespaces)
+        guard !h.isEmpty else { return invalid(host, "Enter the SSH host name or address.") }
+        guard let portNum = UInt16(port.text ?? ""), portNum > 0 else { return invalid(port, "Use a port from 1 to 65535.") }
+        guard !u.isEmpty else { return invalid(user, "Enter the SSH account name.") }
+        guard p.hasPrefix("SHA256:"), Data(base64Encoded: String(p.dropFirst(7)) + "=")?.count == 32 else {
+            return invalid(pin, "Paste the verified SHA256:… fingerprint. Tap ⓘ for instructions.")
+        }
+        start(ConnectionParams(host: h, port: portNum, user: u, pin: p,
+                               profile: (profile.text ?? "").trimmingCharacters(in: .whitespaces)))
+    }
+
+    private func invalid(_ field: UITextField, _ message: String) {
+        status.text = message
+        UIAccessibility.post(notification: .announcement, argument: message)
+        field.becomeFirstResponder()
+    }
+
+    private func start(_ params: ConnectionParams, smoke: Bool = false) {
+        guard !working else { return }
+        working = true
+        status.text = "Connecting to \(params.host)…"
+        connectButton.configuration?.showsActivityIndicator = true
+        AppModel.shared.connect(params) { [weak self] result in
+            guard let self else { return }
+            self.working = false
+            self.connectButton.configuration?.showsActivityIndicator = false
+            switch result {
+            case .success(let agents):
+                self.status.text = "Connected, \(agents.count) agent(s)"
+                if !smoke {
+                    let name = "\(params.user)@\(params.host):\(params.port)" + (params.profile.isEmpty ? "" : " [\(params.profile)]")
+                    AppModel.shared.saveConnection(params, name: name)
+                    self.refreshSaved()
+                }
+                #if DEBUG
+                if smoke {
+                    if ProcessInfo.processInfo.arguments.contains("-MuSplit") {
+                        guard agents.map(\.id) == ["echo-a", "echo-b"] else {
+                            SmokeConfig.fail("expected two agents, got \(agents.map(\.id))")
+                            return
+                        }
+                        let list = AgentsViewController(agents: agents, scope: "split")
+                        self.navigationController?.pushViewController(list, animated: false)
+                        list.smokeSplit()
+                        return
+                    }
+                    if ProcessInfo.processInfo.arguments.contains("-MuResume") {
+                        guard agents.map(\.id) == ["keep-1", "keep-2", "keep-3"] else {
+                            SmokeConfig.fail("expected three agents, got \(agents.map(\.id))")
+                            return
+                        }
+                        let list = AgentsViewController(agents: agents, scope: "resume")
+                        self.navigationController?.pushViewController(list, animated: false)
+                        list.smokeResume()
+                        return
+                    }
+                    guard agents.isEmpty else { SmokeConfig.fail("expected an empty host"); return }
+                    if ProcessInfo.processInfo.arguments.contains("-MuSmokeLifecycle") {
+                        self.navigationController?.pushViewController(AgentsViewController(agents: agents), animated: false)
+                    } else if ProcessInfo.processInfo.arguments.contains("-MuGateway") {
+                        self.startGatewaySmoke()
+                    } else {
+                        self.startSmokeSession()
+                    }
+                    return
+                }
+                #endif
+                let scope = "\(params.user)@\(params.host):\(params.port)/\(params.profile)"
+                self.navigationController?.pushViewController(AgentsViewController(agents: agents, scope: scope), animated: true)
+            case .failure(let error):
+                self.status.text = "Failed: \(error)"
+                if !smoke { presentError(error, from: self, title: "Cannot connect to \(params.host)") }
+                #if DEBUG
+                if smoke { SmokeConfig.fail("connect: \(error)") }
+                #endif
+            }
+        }
+    }
+
+    #if DEBUG
+    private func startSmokeSession() {
+        inspectionLoad({ client -> Agent in
+            let dirs = try client.completeDirectories(partial: "/home/smoke/wo")
+            guard let dir = dirs.first else { throw MobileError.Failed(message: "no completion") }
+            let agent = try client.startAgent(cwd: dir)
+            let review = try client.review(cwd: dir)
+            let files = try client.outline(dir: dir)
+            guard review.files.first?.path == "README.md", let file = files.first,
+                  try client.readFile(path: file.path).text == "hello" else {
+                throw MobileError.Failed(message: "incorrect inspection response")
+            }
+            return agent
+        }) { [weak self] result in
+            do {
+                let list = AgentsViewController(agents: [try result.get()])
+                self?.navigationController?.pushViewController(list, animated: false)
+                list.smokeOpen(id: "test1")
+            } catch { SmokeConfig.fail("new session: \(error)") }
+        }
+    }
+
+    /// The gateway journey: choose a destination, prove the SSH host's own operations are refused for it, start an
+    /// agent there and open it through the source's attach command.
+    private func startGatewaySmoke() {
+        func refused(_ what: String, _ work: () throws -> Void) throws {
+            do { try work() } catch { return }
+            throw MobileError.Failed(message: "\(what) was not refused for a gateway destination")
+        }
+        inspectionLoad({ client -> Agent in
+            let all = try client.destinations()
+            guard all.map(\.name) == ["", "devbox", "island"], all[1].canStart, !all[2].canStart else {
+                throw MobileError.Failed(message: "unexpected destinations \(all.map(\.name))")
+            }
+            _ = try client.selectDestination(name: "devbox")
+            let overview = try client.agentOverview(dirs: ["/home/smoke"])
+            guard overview.agents.map(\.id) == ["gw0", "gw1"], overview.agents[0].actions == ["stop", "cancel"],
+                  overview.agents[0].note.isEmpty else {
+                throw MobileError.Failed(message: "unexpected agents \(overview.agents.map(\.id))")
+            }
+            try refused("directory completion") { _ = try client.completeDirectories(partial: "/srv") }
+            try refused("restart") { try client.restartAgent(id: "gw0") }
+            try refused("review before attach") { _ = try client.review(cwd: "/srv/app") }
+            return try client.startAgent(cwd: "/srv/app")
+        }) { [weak self] result in
+            do {
+                let list = AgentsViewController(agents: [try result.get()], destination: "devbox")
+                self?.navigationController?.pushViewController(list, animated: false)
+                list.smokeOpen(id: "gw1")
+            } catch { SmokeConfig.fail("gateway: \(error)") }
+        }
+    }
+
+    private func runSmoke(_ smoke: SmokeConfig) {
+        host.text = "127.0.0.1"
+        port.text = String(smoke.port)
+        user.text = "smoke"
+        pin.text = smoke.pin
+        let arguments = ProcessInfo.processInfo.arguments
+        let name = arguments.contains("-MuSplit") ? "split" : arguments.contains("-MuResume") ? "resume" : ""
+        profile.text = name
+        start(ConnectionParams(host: "127.0.0.1", port: smoke.port, user: "smoke", pin: smoke.pin, profile: name), smoke: true)
+    }
+    #endif
+}

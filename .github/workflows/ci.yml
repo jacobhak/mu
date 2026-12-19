@@ -36,6 +36,8 @@ jobs:
           out=$(scripts/ci-paths.sh)
           printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
       - run: rustup toolchain install && rustup component add rustfmt clippy
+      - name: check mobile parity
+        run: cargo test --locked --manifest-path ios/rust/Cargo.toml --lib
       - name: run ci checks
         if: github.event_name == 'push' || steps.paths.outputs.core == 'true'
         run: scripts/ci-checks.sh
@@ -92,6 +94,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install && rustup component add rustfmt clippy
+      - run: cargo test --locked --manifest-path ios/rust/Cargo.toml --lib
       - run: scripts/ci-checks.sh
   gui-linux:
     # The desktop app (crates/mu-gui) on Linux. scripts/ci-checks.sh leaves it out: GPUI needs system libraries
@@ -157,6 +160,16 @@ jobs:
           printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
       - if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true' || steps.paths.outputs.scripts == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
+      - name: exercise mobile transcript parity
+        run: |
+          if [[ '${{ steps.paths.outputs.gui }}' == true ]] || ! git diff --quiet HEAD^1 HEAD -- ios/ docs/design/ios-actions.md; then
+            rustup target add aarch64-apple-ios-sim
+            ios/scripts/uitest.sh iphone ConversationFlowUITests
+            tests=$(grep -oE 'ConversationFlowUITests\.test[[:alnum:]_]+' docs/design/ios-actions.md | sort -u)
+            for test in $tests; do
+              grep -F "ConversationFlowUITests ${test#*.}]' passed" ios/build/uitest/result.txt
+            done
+          fi
       - name: test Mac target snapshots
         if: steps.paths.outputs.scripts == 'true'
         run: scripts/ci-mac-target.test.sh

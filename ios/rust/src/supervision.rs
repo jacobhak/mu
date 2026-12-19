@@ -1,0 +1,347 @@
+//! Concurrent sessions and what a host reports about usage. A session client owns its own runtime, attachment and
+//! snapshot, and keeps the host (and so the destination) it was created for.
+
+use std::sync::Arc;
+
+use mu_front::host::usage::{USAGE, UsageArgs, UsageRange, UsageReply};
+
+use crate::{MobileClient, MobileError, failed};
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct UsageLine {
+    pub name: String,
+    pub replies: u64,
+    pub tokens: u64,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct LimitLine {
+    pub account: String,
+    pub label: String,
+    /// 0 to 100 and beyond when over the limit; none when the provider gave no fraction.
+    pub used_percent: Option<f64>,
+    /// Unix milliseconds.
+    pub resets_at: Option<i64>,
+}
+
+/// The last seven days of the profile the host serves, as the host reports them.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct UsageSummary {
+    pub host: String,
+    pub replies: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost: f64,
+    pub unpriced_replies: u64,
+    pub models: Vec<UsageLine>,
+    pub limits: Vec<LimitLine>,
+    pub limits_error: String,
+}
+
+const MAX_LINES: usize = 20;
+
+fn summarize(reply: UsageReply) -> UsageSummary {
+    let totals = reply.stats.totals;
+    let mut models: Vec<_> = reply
+        .stats
+        .models
+        .iter()
+        .map(|m| UsageLine {
+            name: format!("{}/{}", m.provider, m.model.strip_prefix(&format!("{}/", m.provider)).unwrap_or(&m.model)),
+            replies: m.totals.replies,
+            tokens: u64::try_from(m.totals.total_tokens()).unwrap_or(u64::MAX),
+            cost: m.totals.cost,
+        })
+        .collect();
+    models.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(b.tokens.cmp(&a.tokens)));
+    models.truncate(MAX_LINES);
+    let limits = reply
+        .limits
+        .iter()
+        .flat_map(|snapshot| &snapshot.accounts)
+        .flat_map(|account| {
+            let who = account.account_label.clone().unwrap_or_else(|| account.provider.clone());
+            account.limits.iter().map(move |l| LimitLine {
+                account: who.clone(),
+                label: match &l.window_label {
+                    Some(window) => format!("{} · {window}", l.label),
+                    None => l.label.clone(),
+                },
+                used_percent: l.used_fraction.map(|f| (f * 1000.0).round() / 10.0),
+                resets_at: l.resets_at,
+            })
+        })
+        .take(MAX_LINES)
+        .collect();
+    UsageSummary {
+        host: reply.host,
+        replies: totals.replies,
+        input: totals.input,
+        output: totals.output,
+        cache_read: totals.cache_read,
+        cache_write: totals.cache_write,
+        cost: totals.cost,
+        unpriced_replies: totals.unpriced_replies,
+        models,
+        limits,
+        limits_error: reply.limits_error.unwrap_or_default(),
+    }
+}
+
+#[uniffi::export]
+impl MobileClient {
+    /// A client for one session: it shares this one's identity and the host and destination chosen now, and nothing
+    /// else. Attaching, input, host calls and polling on it never touch this client or another session's.
+    pub fn session_client(&self) -> Result<Arc<MobileClient>, MobileError> {
+        let host = self.host()?;
+        let client = Self::with_shared(self.identity.clone())?;
+        client.state.lock().unwrap().host = Some(host);
+        Ok(Arc::new(client))
+    }
+
+    /// Usage over the last seven days, where the host or the attached agent supports the call.
+    pub fn usage(&self) -> Result<UsageSummary, MobileError> {
+        let args =
+            serde_json::to_value(UsageArgs { range: UsageRange::Days7, refresh_limits: false }).map_err(failed)?;
+        self.host_answer::<UsageReply>(USAGE, args).map(summarize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use mu_base::events::{AgentEvent, Command};
+    use mu_base::wire::{AgentLine, ClientLine, MIN_WIRE, WIRE, WireEvent, event_line, from_line, to_line};
+    use mu_front::host::usage::{LimitsSnapshot, UsageModel, UsageStats, UsageTotals};
+    use mu_testutil::wait_until;
+    use russh::keys::{Algorithm, HashAlg, PrivateKey};
+    use russh::server::{self, Auth, Server as _, Session, VerifiedPublicKey};
+    use russh::{Channel, ChannelId};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::Route;
+
+    /// Which agent's attach stream received which prompts, and which streams ever opened.
+    #[derive(Default)]
+    struct Log {
+        prompts: HashMap<String, Vec<String>>,
+        attached: Vec<String>,
+    }
+
+    #[derive(Clone)]
+    struct Host(Arc<Mutex<Log>>);
+
+    impl server::Server for Host {
+        type Handler = Conn;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Conn {
+            Conn { log: self.0.clone(), stdin: HashMap::new() }
+        }
+    }
+
+    struct Conn {
+        log: Arc<Mutex<Log>>,
+        stdin: HashMap<ChannelId, mpsc::Sender<Vec<u8>>>,
+    }
+
+    impl server::Handler for Conn {
+        type Error = russh::Error;
+
+        async fn auth_publickey(&mut self, user: &str, _: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+            Ok(if user == "tester" { Auth::Accept } else { Auth::reject() })
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            let command = String::from_utf8_lossy(data).into_owned();
+            if command.contains("agent list") {
+                session.channel_success(channel)?;
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
+            let Some((_, rest)) = command.split_once("attach --stdio '") else {
+                session.channel_failure(channel)?;
+                return Ok(());
+            };
+            let agent = rest.trim_end_matches('\'').to_owned();
+            session.channel_success(channel)?;
+            self.log.lock().unwrap().attached.push(agent.clone());
+            let (tx, rx) = mpsc::channel(16);
+            self.stdin.insert(channel, tx);
+            let handle = session.handle();
+            let log = self.log.clone();
+            tokio::spawn(async move {
+                let _ = serve(rx, &handle, channel, agent, log).await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
+            Ok(())
+        }
+
+        async fn data(&mut self, channel: ChannelId, data: &[u8], _: &mut Session) -> Result<(), Self::Error> {
+            if let Some(tx) = self.stdin.get(&channel) {
+                let _ = tx.send(data.to_vec()).await;
+            }
+            Ok(())
+        }
+
+        async fn channel_eof(&mut self, channel: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
+            self.stdin.remove(&channel);
+            Ok(())
+        }
+    }
+
+    /// An agent that controls its client and answers every prompt with `<agent> heard <text>`.
+    async fn serve(
+        mut rx: mpsc::Receiver<Vec<u8>>,
+        handle: &server::Handle,
+        channel: ChannelId,
+        agent: String,
+        log: Arc<Mutex<Log>>,
+    ) -> anyhow::Result<()> {
+        let send = |line: String| async move { handle.data(channel, format!("{line}\n").into_bytes()).await };
+        let mut buf = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            buf.extend(chunk);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line = String::from_utf8(buf.drain(..=i).collect())?;
+                match from_line::<ClientLine>(line.trim_end())? {
+                    ClientLine::Hello { .. } => {
+                        let hello = AgentLine::Hello {
+                            wire: WIRE,
+                            min_wire: Some(MIN_WIRE),
+                            version: "t".into(),
+                            host: serde_json::json!({}),
+                        };
+                        let _ = send(to_line(&hello)).await;
+                        let role = AgentEvent::Role { control: true, controller: None };
+                        let _ = send(event_line(WireEvent::Event(role))).await;
+                        let _ = send(event_line(WireEvent::CaughtUp)).await;
+                    }
+                    ClientLine::Message { id, command: Command::Prompt(input) } => {
+                        log.lock().unwrap().prompts.entry(agent.clone()).or_default().push(input.text.clone());
+                        let _ = send(to_line(&AgentLine::Receipt { id, accepted: true })).await;
+                        let reply = AgentEvent::Text(format!("{agent} heard {}", input.text));
+                        let _ = send(event_line(WireEvent::Event(AgentEvent::user_prompt(input.text)))).await;
+                        let _ = send(event_line(WireEvent::Event(reply))).await;
+                    }
+                    ClientLine::Detach => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_sessions_receive_only_their_own_input_and_one_ending_leaves_the_other_working() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pin = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut host = Host(Arc::default());
+        let log = host.0.clone();
+        rt.spawn(async move {
+            let _ = host.run_on_socket(config, &listener).await;
+        });
+        let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(wait_until(what, ready));
+        let prompts = |agent: &str| log.lock().unwrap().prompts.get(agent).cloned().unwrap_or_default();
+        let texts = |c: &MobileClient| c.snapshot().rows.into_iter().map(|r| r.text).collect::<Vec<_>>();
+
+        let parent = MobileClient::new().unwrap();
+        parent.connect("127.0.0.1".into(), port, "tester".into(), pin, String::new()).unwrap();
+        let (a, b) = (parent.session_client().unwrap(), parent.session_client().unwrap());
+        a.attach("alpha".into(), false).unwrap();
+        b.attach("beta".into(), false).unwrap();
+        wait("both sessions ready", &mut || a.snapshot().ready && b.snapshot().ready);
+
+        a.prompt("for alpha".into()).unwrap();
+        b.prompt("for beta".into()).unwrap();
+        a.prompt("alpha again".into()).unwrap();
+        wait("every prompt delivered", &mut || prompts("alpha").len() == 2 && prompts("beta").len() == 1);
+        assert_eq!(prompts("alpha"), ["for alpha", "alpha again"]);
+        assert_eq!(prompts("beta"), ["for beta"]);
+        wait("both transcripts", &mut || texts(&a).len() == 4 && texts(&b).len() == 2);
+        assert_eq!(texts(&a), ["for alpha", "alpha heard for alpha", "alpha again", "alpha heard alpha again"]);
+        assert_eq!(texts(&b), ["for beta", "beta heard for beta"]);
+        assert_eq!(log.lock().unwrap().attached.len(), 2);
+
+        // The parent never attached, so it cannot send; ending one session leaves the other attached and in control.
+        assert!(parent.prompt("nobody".into()).is_err());
+        a.detach();
+        assert!(a.prompt("lost".into()).is_err());
+        assert!(!a.snapshot().ready);
+        assert!(b.snapshot().ready && b.snapshot().control);
+        b.prompt("still beta".into()).unwrap();
+        wait("beta's last prompt", &mut || prompts("beta").len() == 2);
+        assert_eq!(prompts("beta"), ["for beta", "still beta"]);
+        assert_eq!(prompts("alpha"), ["for alpha", "alpha again"]);
+
+        // A session keeps the destination it was created for when the parent chooses another.
+        let before = parent.host().unwrap();
+        parent.state.lock().unwrap().host = Some(Arc::new(before.at(Route::Remote("elsewhere".into()))));
+        assert_eq!(b.host().unwrap().route, Route::Direct);
+        assert_eq!(parent.session_client().unwrap().host().unwrap().route, Route::Remote("elsewhere".into()));
+    }
+
+    #[test]
+    fn a_session_client_needs_a_chosen_host() {
+        let error = MobileClient::new().unwrap().session_client().err().unwrap();
+        assert!(error.to_string().contains("host"));
+    }
+
+    #[test]
+    fn usage_becomes_totals_costliest_models_first_and_limit_percentages() {
+        let totals = |replies, cost| UsageTotals { replies, input: 10, output: 5, cost, ..Default::default() };
+        let reply = UsageReply {
+            stats: UsageStats {
+                totals: totals(3, 1.5),
+                models: vec![
+                    UsageModel { provider: "p".into(), model: "p/cheap".into(), totals: totals(2, 0.5) },
+                    UsageModel { provider: "p".into(), model: "dear".into(), totals: totals(1, 1.0) },
+                ],
+                ..Default::default()
+            },
+            limits: Some(LimitsSnapshot { fetched_at: 0, accounts: Vec::new() }),
+            limits_error: Some("expired".into()),
+            host: "box".into(),
+        };
+        let s = summarize(reply);
+        assert_eq!((s.host.as_str(), s.replies, s.cost, s.limits_error.as_str()), ("box", 3, 1.5, "expired"));
+        assert_eq!(s.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["p/dear", "p/cheap"]);
+        assert_eq!(s.models[0].tokens, 15);
+    }
+}

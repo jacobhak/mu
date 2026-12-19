@@ -1,0 +1,493 @@
+mod conversation;
+#[cfg(any(test, feature = "demo"))]
+mod demo;
+mod gateway;
+mod inspect;
+mod lifecycle;
+mod ssh;
+mod supervision;
+mod tools;
+mod unlock;
+mod wire;
+
+#[cfg(test)]
+mod agent_test;
+#[cfg(test)]
+mod live_test;
+#[cfg(test)]
+mod parity;
+
+use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
+use zeroize::Zeroizing;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct Agent {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Row {
+    pub role: String,
+    pub text: String,
+    /// The call a `tool` row stands for; its `text` is the one-line form of it.
+    pub tool: Option<tools::ToolRun>,
+}
+
+impl Row {
+    pub(crate) fn text(role: &str, text: impl Into<String>) -> Self {
+        Self { role: role.into(), text: text.into(), tool: None }
+    }
+
+    /// Bytes this row holds, for the transcript's bound.
+    pub(crate) fn weight(&self) -> usize {
+        self.text.len() + self.tool.as_ref().map_or(0, tools::ToolRun::weight)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Approval {
+    pub id: u64,
+    pub text: String,
+    /// The approval needs a one-time secret, which `approve_with_secret` sends.
+    pub secret: Option<SecretPrompt>,
+}
+
+/// What a command's secret is for, as the agent says; never the secret itself.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SecretPrompt {
+    pub label: String,
+    pub env: String,
+    pub cwd: String,
+    pub host: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct Snapshot {
+    pub rows: Vec<Row>,
+    pub approval: Option<Approval>,
+    pub status: String,
+    /// The connection dropped and is being reopened; the transcript is the last one read.
+    pub reconnecting: bool,
+    /// The app is in the background: the connection is closed until `resume`.
+    pub paused: bool,
+    pub control: bool,
+    pub ready: bool,
+    pub running: bool,
+    pub queue: Vec<String>,
+    pub jobs: Vec<String>,
+    pub request: Option<wire::Request>,
+    /// The model's name and `provider/model` id, as the agent last reported them; empty until it has.
+    pub model: String,
+    pub model_id: String,
+    /// The model takes thinking levels; `thinking` is the current one (`off`, `low`, …).
+    pub reasoning: bool,
+    pub thinking: String,
+    /// The agent's active mode, such as `plan`; empty when none is on.
+    pub mode: String,
+    /// The last turn failed or was aborted and nothing has run since: `/retry` applies.
+    pub can_retry: bool,
+    /// The session file on the agent's host, once the agent has said.
+    pub session_path: String,
+    /// Stored conversation exists before the first row; the token for `load_earlier`.
+    pub earlier: Option<String>,
+    /// Every job the agent reports, running ones first; `jobs` is the one-line form of the running ones.
+    pub job_details: Vec<JobDetail>,
+    /// The agent's todo list as it last reported it; empty when it keeps none.
+    pub todo: Vec<TodoPhase>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TodoPhase {
+    pub name: String,
+    pub tasks: Vec<TodoTask>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TodoTask {
+    pub content: String,
+    /// `pending`, `in_progress`, `completed`, `abandoned` or `blocked`.
+    pub status: String,
+    pub blocker: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct JobDetail {
+    pub name: String,
+    /// `bash`, or the subagent's agent name.
+    pub kind: String,
+    /// `queued`, `running`, `done` or `failed`.
+    pub state: String,
+    pub task: String,
+    /// The newest line of output, or the subagent's last step.
+    pub output: String,
+    /// How a finished bash job ended.
+    pub note: String,
+    pub model: String,
+    pub ports: Vec<u16>,
+    pub tools: u32,
+    /// Unix seconds.
+    pub started: i64,
+    /// The newest lines of a bash job's output, oldest first; empty for a subagent and until the job prints.
+    pub tail: Vec<String>,
+    /// A finished subagent's result, first line.
+    pub result: String,
+    /// A subagent still starting on a remote: its latest setup step.
+    pub progress: String,
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum MobileError {
+    #[error("{message}")]
+    Failed { message: String },
+}
+
+fn failed(message: impl std::fmt::Display) -> MobileError {
+    MobileError::Failed { message: message.to_string() }
+}
+
+/// Where agents are: on the SSH host itself, or at a destination its session sources reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Route {
+    Direct,
+    Remote(String),
+}
+
+struct Host {
+    identity: Arc<ssh::Identity>,
+    host: String,
+    port: u16,
+    user: String,
+    pin: String,
+    profile: String,
+    route: Route,
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The attach command of the session in a remote destination, once the gateway has named it.
+type AttachSlot = Arc<Mutex<Option<String>>>;
+
+impl Host {
+    async fn connect(&self) -> anyhow::Result<ssh::Connection> {
+        self.identity.connect(&self.host, self.port, &self.user, &self.pin).await
+    }
+
+    fn at(&self, route: Route) -> Host {
+        Host {
+            identity: self.identity.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            pin: self.pin.clone(),
+            profile: self.profile.clone(),
+            route,
+        }
+    }
+
+    async fn run(
+        &self,
+        id: String,
+        take: bool,
+        input: mpsc::Receiver<wire::Action>,
+        state: watch::Sender<Snapshot>,
+        slot: AttachSlot,
+    ) -> anyhow::Result<()> {
+        let (this, id, slot) = (self, &id, &slot);
+        let connect = move || async move {
+            timeout(CONNECT_TIMEOUT, async {
+                let connection = this.connect().await?;
+                let command = match &this.route {
+                    Route::Direct => ssh::attach_command(&this.profile, id)?,
+                    Route::Remote(name) => {
+                        let command = gateway::attach_command(&connection, &this.profile, name, id).await?;
+                        *slot.lock().unwrap() = Some(command.clone());
+                        command
+                    }
+                };
+                let stream = connection.command_stream(&command).await?;
+                Ok::<_, anyhow::Error>((stream, connection))
+            })
+            .await?
+        };
+        wire::run(connect, take, input, state).await
+    }
+}
+
+struct Session {
+    task: JoinHandle<()>,
+    input: mpsc::Sender<wire::Action>,
+    view: watch::Receiver<Snapshot>,
+    attach: AttachSlot,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+struct ClientState {
+    host: Option<Arc<Host>>,
+    session: Option<Session>,
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileClient {
+    state: Mutex<ClientState>,
+    identity: Arc<ssh::Identity>,
+    runtime: Runtime,
+}
+
+impl MobileClient {
+    fn host(&self) -> Result<Arc<Host>, MobileError> {
+        self.state.lock().unwrap().host.clone().ok_or_else(|| failed("Choose a host first"))
+    }
+
+    fn with_identity(identity: ssh::Identity) -> Result<Self, MobileError> {
+        Self::with_shared(Arc::new(identity))
+    }
+
+    fn with_shared(identity: Arc<ssh::Identity>) -> Result<Self, MobileError> {
+        Ok(Self {
+            state: Mutex::default(),
+            identity,
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(failed)?,
+        })
+    }
+
+    fn control_session(&self, action: wire::Action) -> Result<(), MobileError> {
+        let state = self.state.lock().unwrap();
+        let session = state.session.as_ref().ok_or_else(|| failed("Detached"))?;
+        if session.task.is_finished() {
+            return Err(failed("The session has ended"));
+        }
+        session.input.try_send(action).map_err(|_| failed("Session busy or ended"))
+    }
+
+    fn submit(&self, action: wire::Action) -> Result<(), MobileError> {
+        let state = self.state.lock().unwrap();
+        let session = state.session.as_ref().ok_or_else(|| failed("Detached"))?;
+        let view = session.view.borrow();
+        if !view.ready || !view.control {
+            return Err(failed("Not in control of a connected session"));
+        }
+        if let wire::Action::Approve(id, _) | wire::Action::ApproveWithSecret(id, _) = &action
+            && view.approval.as_ref().map(|a| a.id) != Some(*id)
+        {
+            return Err(failed("This approval is no longer pending"));
+        }
+        session.input.try_send(action).map_err(|_| failed("Session busy or disconnected"))
+    }
+}
+
+#[uniffi::export]
+impl MobileClient {
+    #[uniffi::constructor]
+    pub fn new() -> Result<Self, MobileError> {
+        Self::with_identity(ssh::Identity::generate().map_err(failed)?)
+    }
+
+    #[uniffi::constructor]
+    pub fn from_key(data: Vec<u8>, passphrase: Option<String>) -> Result<Self, MobileError> {
+        let data = Zeroizing::new(data);
+        let passphrase = Zeroizing::new(passphrase.unwrap_or_default());
+        if data.len() > 64 * 1024 {
+            return Err(failed("SSH key exceeds 64 KiB"));
+        }
+        let key = PrivateKey::from_openssh(data.as_slice()).map_err(|_| failed("Invalid OpenSSH private key"))?;
+        let key = if key.is_encrypted() {
+            key.decrypt(passphrase.as_bytes()).map_err(|_| failed("Could not unlock SSH key"))?
+        } else {
+            key
+        };
+        if key.algorithm() != Algorithm::Ed25519 {
+            return Err(failed("Choose an Ed25519 OpenSSH key"));
+        }
+        Self::with_identity(ssh::Identity::from_key(key))
+    }
+
+    pub fn private_key(&self) -> Result<Vec<u8>, MobileError> {
+        let key = self.identity.key().to_openssh(LineEnding::LF).map_err(|_| failed("Could not encode SSH key"))?;
+        Ok(key.as_bytes().to_vec())
+    }
+
+    pub fn public_key(&self) -> Result<String, MobileError> {
+        self.identity.public_key().map_err(failed)
+    }
+
+    pub fn connect(
+        &self,
+        host: String,
+        port: u16,
+        user: String,
+        pin: String,
+        profile: String,
+    ) -> Result<Vec<Agent>, MobileError> {
+        let host =
+            Arc::new(Host { identity: self.identity.clone(), host, port, user, pin, profile, route: Route::Direct });
+        *self.state.lock().unwrap() = ClientState::default();
+        let agents = self
+            .runtime
+            .block_on(async {
+                timeout(CONNECT_TIMEOUT, async { host.connect().await?.list(&host.profile).await }).await
+            })
+            .map_err(|_| failed("SSH discovery timed out"))?
+            .map_err(failed)?;
+        self.state.lock().unwrap().host = Some(host);
+        Ok(agents)
+    }
+
+    pub fn attach(&self, id: String, take: bool) -> Result<(), MobileError> {
+        let mut state = self.state.lock().unwrap();
+        let host = state.host.clone().ok_or_else(|| failed("Choose a host first"))?;
+        state.session = None;
+        // Every attachment owns a fresh channel pair. A late event from the previous
+        // connection cannot update the new transcript or consume its actions.
+        let (input, actions) = mpsc::channel(16);
+        let (output, mut view) = watch::channel(Snapshot { status: "Connecting…".into(), ..Default::default() });
+        view.mark_changed();
+        let attach = AttachSlot::default();
+        let slot = attach.clone();
+        let task = self.runtime.spawn(async move {
+            let result = host.run(id, take, actions, output.clone(), slot).await;
+            output.send_modify(|s| {
+                s.reconnecting = false;
+                s.paused = false;
+                s.ready = false;
+                s.control = false;
+                s.approval = None;
+                s.request = None;
+                s.running = false;
+                s.status = match result {
+                    Ok(()) => "Detached".into(),
+                    Err(error) => format!("Disconnected: {error:#}"),
+                };
+            });
+        });
+        state.session = Some(Session { task, input, view, attach });
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .map(|s| s.view.borrow().clone())
+            .unwrap_or_else(|| Snapshot { status: "Detached".into(), ..Default::default() })
+    }
+
+    pub fn changed_snapshot(&self) -> Option<Snapshot> {
+        let mut state = self.state.lock().unwrap();
+        let view = state.session.as_mut()?.view.borrow_and_update();
+        view.has_changed().then(|| view.clone())
+    }
+
+    pub fn prompt(&self, text: String) -> Result<(), MobileError> {
+        if text.trim().is_empty() {
+            return Err(failed("Message is empty"));
+        }
+        if text.len() > wire::MAX_PROMPT_BYTES {
+            return Err(failed("Message exceeds 64 KiB"));
+        }
+        self.submit(wire::Action::Prompt(text))
+    }
+
+    pub fn approve(&self, id: u64, allow: bool) -> Result<(), MobileError> {
+        self.submit(wire::Action::Approve(id, allow))
+    }
+
+    /// Allows the pending approval `id` once with the secret it asked for. The secret is sent and not kept.
+    pub fn approve_with_secret(&self, id: u64, secret: Vec<u8>) -> Result<(), MobileError> {
+        let secret = Zeroizing::new(secret);
+        let text = std::str::from_utf8(&secret).map_err(|_| failed("The secret is not text"))?;
+        self.submit(wire::Action::ApproveWithSecret(id, wire::SecretText::new(text.to_owned())))
+    }
+
+    /// The app leaves the foreground: detach from the agent and keep what is on screen. Never forces control.
+    pub fn suspend(&self) -> Result<(), MobileError> {
+        self.control_session(wire::Action::Suspend)
+    }
+
+    /// The app is back: reconnect without taking control. Fails when the session already ended.
+    pub fn resume(&self) -> Result<(), MobileError> {
+        self.control_session(wire::Action::Resume)
+    }
+
+    pub fn detach(&self) {
+        self.state.lock().unwrap().session = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_delivers_each_update_once_including_the_final_disconnect() {
+        let client = MobileClient::new().unwrap();
+        let (output, view) = watch::channel(Snapshot::default());
+        let (input, _actions) = mpsc::channel(1);
+        let task = client.runtime.spawn(std::future::pending());
+        client.state.lock().unwrap().session = Some(Session { task, input, view, attach: AttachSlot::default() });
+        assert!(client.changed_snapshot().is_none());
+        output.send_modify(|s| s.rows.push(Row::text("assistant", "hello")));
+        assert_eq!(client.changed_snapshot().unwrap().rows[0].text, "hello");
+        assert!(client.changed_snapshot().is_none());
+        output.send_modify(|s| s.status = "Detached".into());
+        drop(output);
+        assert_eq!(client.changed_snapshot().unwrap().status, "Detached");
+        assert!(client.changed_snapshot().is_none());
+    }
+
+    #[test]
+    fn detached_client_cannot_submit_or_take_over() {
+        let client = MobileClient::new().unwrap();
+        assert!(client.attach("session".into(), true).is_err());
+        assert!(client.prompt("hello".into()).is_err());
+        assert!(client.approve(1, true).is_err());
+        assert!(!client.snapshot().ready);
+        assert!(client.changed_snapshot().is_none());
+    }
+
+    #[test]
+    fn importing_a_saved_or_encrypted_key_preserves_the_public_identity() {
+        let client = MobileClient::new().unwrap();
+        let public = client.public_key().unwrap();
+        let saved = MobileClient::from_key(client.private_key().unwrap(), None).unwrap();
+        assert_eq!(saved.public_key().unwrap(), public);
+        let encrypted = client.identity.key().encrypt(&mut rand::rng(), b"test-only").unwrap();
+        let data = encrypted.to_openssh(LineEnding::LF).unwrap();
+        assert!(MobileClient::from_key(data.as_bytes().to_vec(), Some("wrong".into())).is_err());
+        let imported = MobileClient::from_key(data.as_bytes().to_vec(), Some("test-only".into())).unwrap();
+        assert_eq!(imported.public_key().unwrap(), public);
+        assert!(MobileClient::from_key(vec![0; 65537], None).is_err());
+    }
+
+    #[test]
+    fn freshly_generated_keys_are_distinct() {
+        let client = MobileClient::new().unwrap();
+        let key = client.public_key().unwrap();
+        assert!(key.starts_with("ssh-ed25519 "));
+        assert_eq!(key, client.public_key().unwrap());
+        assert_ne!(key, MobileClient::new().unwrap().public_key().unwrap());
+    }
+}

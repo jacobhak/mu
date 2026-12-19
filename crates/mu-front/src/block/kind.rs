@@ -330,7 +330,7 @@ fn display_text(out: &ToolOutput, is_task: bool) -> String {
 }
 
 /// Strips trailing model-only blocks appended to a tool result (`<background-jobs>`, path notes).
-fn strip_model_notes(mut text: &str) -> &str {
+pub fn strip_model_notes(mut text: &str) -> &str {
     loop {
         let trimmed = text.trim_end();
         if let Some(body) = trimmed.strip_suffix("</background-jobs>")
@@ -350,7 +350,7 @@ fn strip_model_notes(mut text: &str) -> &str {
 }
 
 /// Strips a leading `[path#TAG]` hash header line (used by the model's `edit` tool).
-fn strip_file_tag(text: &str) -> &str {
+pub fn strip_file_tag(text: &str) -> &str {
     if let Some((first, rest)) = text.split_once('\n')
         && first.starts_with('[')
         && first.ends_with(']')

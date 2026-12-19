@@ -205,6 +205,10 @@ pub enum Sub {
         /// Required: the protocol on stdin and stdout, as `mu attach --stdio`.
         #[arg(long, required = true)]
         stdio: bool,
+        /// Also run this machine's `[sessions] sources` for the `live_sessions`, `new_agent`, `remote_action` and
+        /// `remote_maintain` calls, so a client that reaches this machine over SSH can use it as a gateway.
+        #[arg(long)]
+        sources: bool,
     },
     /// Take over a running `mu -p` session: stop it after its current step, then resume it here.
     Take {
@@ -316,5 +320,18 @@ mod tests {
         assert!(Cli::try_parse_from(["mu", "agent", "restart", "--all", "--stale"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "restart"]).is_err());
         assert!(Cli::try_parse_from(["mu", "agent", "restart", "abc", "--all"]).is_err());
+    }
+
+    #[test]
+    fn a_host_process_serves_sources_only_when_asked() {
+        let sources = |args: &[&str]| match Cli::try_parse_from(["mu", "host"].into_iter().chain(args.iter().copied()))
+            .map(|c| c.command)
+        {
+            Ok(Some(Sub::Host { stdio, sources })) => Some((stdio, sources)),
+            _ => None,
+        };
+        assert_eq!(sources(&["--stdio"]), Some((true, false)));
+        assert_eq!(sources(&["--stdio", "--sources"]), Some((true, true)));
+        assert_eq!(sources(&["--sources"]), None, "the host protocol needs --stdio");
     }
 }

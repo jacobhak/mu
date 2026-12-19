@@ -1,0 +1,2126 @@
+//! Simulated mu commands operate only on this workspace's in-memory projects.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use mu_base::events::{
+    ActionInput, ActionSpec, AgentEvent, Answer, AskOption, AskQuestion, Command, GitInfo, JobKind, QueueState,
+    ReviewRequest, StatusSnapshot, SubagentState, SubagentStatus, decision_line,
+};
+use mu_base::message::UserInput;
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest, Grant};
+use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
+use mu_base::wire::{
+    AgentLine, ClientLine, MIN_WIRE, Role, WIRE, WireCommand, WireEvent, event_line, from_line, to_line,
+};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
+
+const HOME: &str = "/home/demo";
+const MAX_LINE: usize = 1 << 20;
+const MODELS: [(&str, &str); 2] = [("Sample", "demo/standard"), ("Sample Mini", "demo/mini")];
+/// Further models the host lists, so a picker meets a catalogue longer than a screen.
+const LAB_MODELS: usize = 58;
+
+fn model_at(i: usize) -> (String, String) {
+    match MODELS.get(i) {
+        Some((name, id)) => ((*name).into(), (*id).into()),
+        None => (format!("Lab {}", i - MODELS.len() + 1), format!("lab/model-{:02}", i - MODELS.len() + 1)),
+    }
+}
+
+fn model_index(id: &str) -> Option<usize> {
+    (0..MODELS.len() + LAB_MODELS).find(|i| model_at(*i).1 == id)
+}
+const NOTES: &str = "/home/demo/code/notes-ios";
+const ORDERS: &str = "/home/demo/code/orders-api";
+const DASH: &str = "/home/demo/code/dash-web";
+const TOOLBOX: &str = "/home/demo/code/toolbox";
+/// Time between the steps of a scripted turn; none in tests.
+const PACE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 420 });
+
+/// One demo host's state, shared by every connection to it.
+#[derive(Clone)]
+pub(super) struct Workspace(Arc<Shared>);
+
+struct Shared {
+    state: Mutex<State>,
+    tick: watch::Sender<u64>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self(Arc::new(Shared { state: Mutex::new(State::seeded()), tick: watch::channel(0).0 }))
+    }
+}
+
+#[derive(Debug)]
+struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the client went away")
+    }
+}
+
+impl std::error::Error for Gone {}
+
+struct Out(mpsc::Sender<String>);
+
+impl Out {
+    async fn line(&self, line: impl AsRef<str>) -> Result<()> {
+        self.0.send(format!("{}\n", line.as_ref())).await.map_err(|_| Gone.into())
+    }
+}
+
+struct Lines {
+    rx: mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl Lines {
+    async fn next(&mut self) -> Result<Option<String>> {
+        loop {
+            if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=i).collect();
+                return Ok(Some(String::from_utf8_lossy(&line).trim_end().to_owned()));
+            }
+            ensure!(self.buf.len() <= MAX_LINE, "client line is too long");
+            match self.rx.recv().await {
+                Some(chunk) => self.buf.extend_from_slice(&chunk),
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+enum Cmd {
+    List,
+    Host,
+    Attach(String),
+    Start(Option<String>),
+    Act(&'static str, String),
+    Restart(String),
+}
+
+enum Tok {
+    Word(String),
+    And,
+}
+
+/// Splits what `ssh::quote` and `ssh::cd` write: bare words, single-quoted text, `'\''` and a standalone `&&`.
+fn tokens(command: &str) -> Result<Vec<Tok>> {
+    let (mut out, mut cur, mut open) = (Vec::new(), String::new(), false);
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                open = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => cur.push(c),
+                        None => bail!("unterminated quote"),
+                    }
+                }
+            }
+            '\\' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                cur.push('\'');
+                open = true;
+            }
+            '&' => {
+                ensure!(
+                    !open && chars.next() == Some('&') && chars.peek().is_none_or(|c| c.is_whitespace()),
+                    "unsupported syntax"
+                );
+                out.push(Tok::And);
+            }
+            c if c.is_whitespace() => {
+                if open {
+                    out.push(Tok::Word(std::mem::take(&mut cur)));
+                    open = false;
+                }
+            }
+            c if c.is_ascii_alphanumeric() || "-_./:=@~,+%".contains(c) => {
+                cur.push(c);
+                open = true;
+            }
+            c => bail!("unsupported character {c:?}"),
+        }
+    }
+    if open {
+        out.push(Tok::Word(cur));
+    }
+    Ok(out)
+}
+
+/// The directory a `cd` prefix names and the command after it.
+fn parse(command: &str) -> Result<(Option<String>, Cmd)> {
+    let toks = tokens(command)?;
+    let mut words: Vec<&str> = Vec::new();
+    let mut cwd = None;
+    let mut rest = &toks[..];
+    if let Some(at) = toks.iter().position(|t| matches!(t, Tok::And)) {
+        let head: Vec<&str> =
+            toks[..at].iter().filter_map(|t| if let Tok::Word(w) = t { Some(w.as_str()) } else { None }).collect();
+        let dir = match head.as_slice() {
+            ["cd", "--", dir] => dir.to_string(),
+            ["cd", "~"] => HOME.to_string(),
+            ["cd", dir] if dir.starts_with("~/") => format!("{HOME}/{}", &dir[2..]),
+            _ => bail!("unsupported command"),
+        };
+        ensure!(dir.starts_with('/') && !dir.split('/').any(|p| p == ".."), "unsupported directory");
+        cwd = Some(dir.trim_end_matches('/').to_owned()).filter(|d| !d.is_empty());
+        rest = &toks[at + 1..];
+    }
+    for t in rest {
+        match t {
+            Tok::Word(w) => words.push(w),
+            Tok::And => bail!("unsupported command"),
+        }
+    }
+    let ["mu", "--profile", "demo", args @ ..] = words.as_slice() else {
+        bail!("only `mu --profile 'demo'` commands are available")
+    };
+    let cmd = match args {
+        ["agent", "list", "--json"] => Cmd::List,
+        ["host", "--stdio"] => Cmd::Host,
+        ["attach", "--stdio", id] => Cmd::Attach((*id).into()),
+        ["agent", "--detach", "--owner", "ios"] => Cmd::Start(None),
+        ["agent", "--detach", "--owner", "ios", "--resume", path] => Cmd::Start(Some((*path).into())),
+        ["agent", "stop", id] => Cmd::Act("stop", (*id).into()),
+        ["agent", "cancel", id] => Cmd::Act("cancel", (*id).into()),
+        ["agent", "restart", id, "--json", "--wait", n] if n.parse::<u32>().is_ok() => Cmd::Restart((*id).into()),
+        _ => bail!("unsupported command"),
+    };
+    Ok((cwd, cmd))
+}
+
+// ---------------------------------------------------------------- state
+
+type Files = BTreeMap<String, File>;
+
+struct File {
+    /// The committed text; `None` for a file the agent created.
+    base: Option<String>,
+    text: String,
+}
+
+struct State {
+    sessions: Vec<Session>,
+    ended: Vec<Ended>,
+    files: Files,
+    started: u32,
+}
+
+struct Ended {
+    path: String,
+    title: String,
+    first_prompt: String,
+    cwd: String,
+    modified: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Topic {
+    Sync,
+    Orders,
+    Dashboard,
+    Docs,
+    Open,
+}
+
+#[derive(Default)]
+struct Facts {
+    decision: Option<String>,
+    tests: Option<bool>,
+    notes: Vec<String>,
+}
+
+struct Entry {
+    line: String,
+    /// The request this line offers; replayed only while it is pending.
+    request: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum Next {
+    Strategy,
+    Tests,
+    Plan,
+    Checklist,
+}
+
+struct Pending {
+    id: u64,
+    next: Next,
+    summary: String,
+    approval: bool,
+}
+
+enum Reply {
+    Pick(String, Option<String>),
+    Free(String),
+    Allow(bool),
+    Cancel,
+}
+
+enum Work {
+    Prompt(String),
+    Resume(Next, Reply),
+}
+
+struct Controller {
+    client: String,
+    host: String,
+    since: i64,
+    conn: u64,
+}
+
+struct Session {
+    id: String,
+    title: String,
+    cwd: String,
+    branch: String,
+    path: String,
+    started: i64,
+    process: u32,
+    topic: Topic,
+    facts: Facts,
+    model: usize,
+    mode: Option<String>,
+    thinking: String,
+    log: Vec<Entry>,
+    pending: Vec<Pending>,
+    queue: VecDeque<Work>,
+    running: bool,
+    runner: bool,
+    abort: bool,
+    next_request: u64,
+    controller: Option<Controller>,
+    conn_seq: u64,
+    receipted: HashSet<(String, u64)>,
+    jobs: Vec<SubagentStatus>,
+    tails: BTreeMap<String, String>,
+    todo: Value,
+    replies: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+    cost: f64,
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn ago(minutes: u64) -> SystemTime {
+    SystemTime::now() - Duration::from_secs(minutes * 60)
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() <= n { line.to_owned() } else { format!("{}…", line.chars().take(n).collect::<String>()) }
+}
+
+fn ev(e: AgentEvent) -> String {
+    event_line(WireEvent::Event(e))
+}
+
+fn rel<'a>(cwd: &str, path: &'a str) -> &'a str {
+    path.strip_prefix(cwd).map_or(path, |r| r.trim_start_matches('/'))
+}
+
+impl Session {
+    fn new(id: &str, title: &str, cwd: &str, branch: &str, minutes: i64, topic: Topic) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            cwd: cwd.into(),
+            branch: branch.into(),
+            path: format!("{HOME}/.mu/sessions/2026-12-16T09-00-00_{id}.jsonl"),
+            started: now() - minutes * 60,
+            process: 1,
+            topic,
+            facts: Facts::default(),
+            model: 0,
+            mode: None,
+            thinking: "medium".into(),
+            log: Vec::new(),
+            pending: Vec::new(),
+            queue: VecDeque::new(),
+            running: false,
+            runner: false,
+            abort: false,
+            next_request: 100,
+            controller: None,
+            conn_seq: 0,
+            receipted: HashSet::new(),
+            jobs: Vec::new(),
+            tails: BTreeMap::new(),
+            todo: json!([]),
+            replies: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost: 0.0,
+        }
+    }
+
+    fn token(&self) -> String {
+        format!("demo-{}-{}", self.id, self.process)
+    }
+
+    fn push_event(&mut self, e: AgentEvent) {
+        self.log.push(Entry { line: ev(e), request: None });
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.push_event(AgentEvent::Notice(text.into()));
+    }
+
+    fn take_id(&mut self) -> u64 {
+        self.next_request += 1;
+        self.next_request
+    }
+
+    fn status(&self, files: &Files) -> StatusSnapshot {
+        let (name, id) = model_at(self.model);
+        let prefix = format!("{}/", self.cwd);
+        let touched = files.iter().filter(|(p, f)| p.starts_with(&prefix) && f.text_differs());
+        let dirty = touched.clone().filter(|(_, f)| f.base.is_some()).count() as u32;
+        let untracked = touched.filter(|(_, f)| f.base.is_none()).count() as u32;
+        StatusSnapshot {
+            model_id: id,
+            model_name: name,
+            mode: self.mode.clone(),
+            reasoning: true,
+            thinking: self.thinking.clone(),
+            title: Some(self.title.clone()).filter(|t| !t.is_empty()),
+            session_path: Some(self.path.clone()),
+            context_tokens: Some(self.tokens_in.min(150_000)),
+            context_window: 200_000,
+            cost: self.cost,
+            tokens_in: self.tokens_in,
+            tokens_out: self.tokens_out,
+            git: Some(GitInfo { branch: Some(self.branch.clone()), staged: 0, dirty, untracked, ahead: 0, behind: 0 }),
+            ..Default::default()
+        }
+    }
+
+    /// The lines that describe the agent's current state, by key: a connection resends the ones that changed.
+    fn state_lines(&self, files: &Files) -> Vec<(String, String)> {
+        let mut v = vec![("status".to_owned(), ev(AgentEvent::Status(self.status(files))))];
+        v.push(("jobs".into(), ev(AgentEvent::Jobs(self.jobs.clone()))));
+        v.push(("todo".into(), ev(AgentEvent::Todo(self.todo.clone()))));
+        for (name, tail) in &self.tails {
+            v.push((format!("out:{name}"), ev(AgentEvent::JobOutput { id: name.clone(), tail: tail.clone() })));
+        }
+        let follow_up = self
+            .queue
+            .iter()
+            .filter_map(|w| if let Work::Prompt(t) = w { Some(UserInput::from(t.clone())) } else { None })
+            .collect();
+        v.push(("queue".into(), ev(AgentEvent::Queue(QueueState { steer: Vec::new(), follow_up }))));
+        v
+    }
+
+    fn cancel(&mut self) {
+        let ids: Vec<u64> = self.pending.iter().map(|p| p.id).collect();
+        if ids.is_empty() && self.running && self.runner {
+            self.abort = true;
+        }
+        for id in ids {
+            self.resolve(id, Reply::Cancel, "demo", "cancelled".into());
+        }
+    }
+
+    /// Records the answer to request `id`; the turn goes on from where it stopped.
+    fn resolve(&mut self, id: u64, reply: Reply, by: &str, answer: String) -> bool {
+        let Some(at) = self.pending.iter().position(|p| p.id == id) else { return false };
+        let p = self.pending.remove(at);
+        let answered = WireEvent::Answered { id, approval: p.approval, summary: p.summary, host: by.into(), answer };
+        self.log.push(Entry { line: event_line(answered), request: None });
+        self.queue.push_front(Work::Resume(p.next, reply));
+        true
+    }
+
+    fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Prompt(i) | Command::FollowUp(i) => self.queue.push_back(Work::Prompt(i.text)),
+            Command::Steer(i) => self.queue.push_front(Work::Prompt(i.text)),
+            Command::Interrupt(i) => {
+                self.cancel();
+                self.queue.push_front(Work::Prompt(i.text));
+            }
+            Command::Cancel => self.cancel(),
+            Command::Mode { name, prompt } => {
+                if self.mode.as_deref() == Some(name.as_str()) && prompt.is_none() {
+                    self.mode = None;
+                } else {
+                    self.mode = Some(name);
+                    if let Some(p) = prompt {
+                        self.queue.push_back(Work::Prompt(p));
+                    }
+                }
+            }
+            Command::ExitMode => self.mode = None,
+            Command::SetModel(id) => match model_index(&id) {
+                Some(i) => self.model = i,
+                None => self.notice("That model is not part of the demo workspace."),
+            },
+            Command::SetThinking(level) => self.thinking = level.as_str().into(),
+            Command::Rename(title) => self.title = title,
+            Command::KillJobs(which) => {
+                for job in self.jobs.iter_mut().filter(|j| j.state.is_active()) {
+                    if which.as_ref().is_none_or(|w| *w == job.name) {
+                        job.state = SubagentState::Failed;
+                        job.ended = Some(SystemTime::now());
+                        job.note = Some("killed".into());
+                        job.ports.clear();
+                        self.tails.remove(&job.name);
+                    }
+                }
+            }
+            Command::PopQueue => {
+                if let Some(Work::Prompt(text)) = self.queue.pop_back() {
+                    self.push_event(AgentEvent::QueuePopped(UserInput::from(text)));
+                }
+            }
+            _ => self.notice("That command is not part of the demo workspace."),
+        }
+    }
+}
+
+impl File {
+    fn text_differs(&self) -> bool {
+        self.base.as_deref() != Some(self.text.as_str())
+    }
+}
+
+impl State {
+    fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    fn put(&mut self, cwd: &str, rel: &str, text: &str) {
+        self.files.insert(format!("{cwd}/{rel}"), File { base: Some(text.into()), text: text.into() });
+    }
+
+    /// A new, empty session; a directory without files gets a README so that it can be browsed.
+    fn spawn(&mut self, cwd: &str) -> String {
+        self.started += 1;
+        let id = format!("new-{}", self.started);
+        let known = self.files.keys().any(|p| p.starts_with(&format!("{cwd}/")));
+        if !known && cwd != HOME {
+            let name = cwd.rsplit('/').next().unwrap_or("project");
+            self.put(cwd, "README.md", &format!("# {name}\n"));
+        }
+        self.sessions.push(Session::new(&id, "", cwd, "main", 0, Topic::Open));
+        id
+    }
+
+    fn revive(&mut self, path: &str) -> Result<String> {
+        let id = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".jsonl");
+        let id = id.rsplit_once('_').map_or(id, |(_, id)| id).to_owned();
+        if self.session(&id).is_some() {
+            return Ok(id);
+        }
+        let at = self.ended.iter().position(|e| e.path == path).context("no such session file")?;
+        let e = self.ended.remove(at);
+        let mut s = Session::new(&id, &e.title, &e.cwd, "main", 0, Topic::Open);
+        s.path = e.path;
+        let steps = vec![
+            Step::Prompt(e.first_prompt),
+            Step::Start,
+            Step::Text(format!(
+                "{} Picking up where we stopped: the work is committed and nothing is pending.",
+                e.title
+            )),
+            Step::End { aborted: false },
+        ];
+        for step in steps {
+            apply(&mut s, &mut self.files, step);
+        }
+        self.sessions.push(s);
+        Ok(id)
+    }
+
+    fn seeded() -> Self {
+        let mut st = Self { sessions: Vec::new(), ended: Vec::new(), files: Files::new(), started: 0 };
+        for (cwd, rel, text) in project_files() {
+            st.put(cwd, rel, text);
+        }
+        let mut seeds = vec![sync_session(), orders_session(), dash_session(), docs_session()];
+        for (mut s, steps) in seeds.drain(..) {
+            for step in steps {
+                apply(&mut s, &mut st.files, step);
+            }
+            st.sessions.push(s);
+        }
+        let ended = |dir: &str, hours: i64, id: &str, title: &str, prompt: &str| Ended {
+            path: format!("{HOME}/.mu/sessions/2026-12-1{}T10-00-00_{id}.jsonl", 6 - hours.min(5)),
+            title: title.into(),
+            first_prompt: prompt.into(),
+            cwd: dir.into(),
+            modified: now() - hours * 3600,
+        };
+        st.ended = vec![
+            ended(
+                NOTES,
+                30,
+                "a41c9e",
+                "Rename Note.modified to updatedAt",
+                "Rename Note.modified to updatedAt everywhere.",
+            ),
+            ended(
+                NOTES,
+                75,
+                "b72d03",
+                "Fix crash when deleting the last note",
+                "The app crashes when I delete the last note.",
+            ),
+            ended(ORDERS, 52, "c19f7a", "Add request-id middleware", "Add a request-id middleware and log it."),
+            ended(DASH, 28, "d03e58", "Fix chart tooltip clipping on iPad", "Chart tooltips get clipped on iPad."),
+            ended(TOOLBOX, 100, "e66b14", "Bump dependencies", "Bump the dependencies and fix what breaks."),
+        ];
+        st
+    }
+}
+
+// ---------------------------------------------------------------- scripted turns
+
+enum Step {
+    Prompt(String),
+    Start,
+    Text(String),
+    Thinking(String),
+    Tool { name: &'static str, args: Value, out: String, error: bool },
+    Read(&'static str),
+    Write { path: &'static str, text: String },
+    Replace { path: &'static str, from: &'static str, to: String },
+    Ask { next: Next, summary: String, question: AskQuestion },
+    AskMany { next: Next, summary: String, questions: Vec<AskQuestion> },
+    Approve { next: Next, request: ApprovalRequest },
+    Review { next: Next, request: ReviewRequest },
+    Job(SubagentStatus),
+    Tail(String, String),
+    Todo(Value),
+    Usage { input: u64, output: u64 },
+    Decide(String),
+    Notes(String),
+    Tested(bool),
+    End { aborted: bool },
+}
+
+fn tool(name: &'static str, args: Value, out: &str) -> Step {
+    Step::Tool { name, args, out: out.into(), error: false }
+}
+
+fn apply(s: &mut Session, files: &mut Files, step: Step) {
+    match step {
+        Step::Prompt(text) => {
+            if s.title.is_empty() {
+                s.title = clip(&text, 60);
+            }
+            s.push_event(AgentEvent::user_prompt(text));
+        }
+        Step::Start => {
+            s.running = true;
+            s.push_event(AgentEvent::TurnStart);
+        }
+        Step::Text(text) => {
+            for chunk in chunks(&text) {
+                s.push_event(AgentEvent::Text(chunk));
+            }
+            s.push_event(AgentEvent::BlockEnd);
+        }
+        Step::Thinking(text) => s.push_event(AgentEvent::Thinking(text)),
+        Step::Tool { name, args, out, error } => run_tool(s, name, args, out, error),
+        Step::Read(path) => {
+            let text = files[&format!("{}/{path}", s.cwd)].text.clone();
+            run_tool(s, "read", json!({"path": path}), text, false);
+        }
+        Step::Write { path, text } => {
+            let abs = format!("{}/{path}", s.cwd);
+            let lines = text.lines().count();
+            let name = if files.contains_key(&abs) { "edit" } else { "write" };
+            match files.get_mut(&abs) {
+                Some(f) => f.text = text,
+                None => {
+                    files.insert(abs, File { base: None, text });
+                }
+            }
+            run_tool(s, name, json!({"path": path}), format!("{path}: {lines} lines"), false);
+        }
+        Step::Replace { path, from, to } => {
+            if let Some(f) = files.get_mut(&format!("{}/{path}", s.cwd)) {
+                f.text = f.text.replacen(from, &to, 1);
+            }
+            run_tool(s, "edit", json!({"path": path}), format!("{path}: edited"), false);
+        }
+        Step::Ask { next, summary, question } => {
+            let id = s.take_id();
+            let line = event_line(WireEvent::Ask { id, questions: vec![question] });
+            s.log.push(Entry { line, request: Some(id) });
+            s.pending.push(Pending { id, next, summary, approval: false });
+        }
+        Step::AskMany { next, summary, questions } => {
+            let id = s.take_id();
+            let line = event_line(WireEvent::Ask { id, questions });
+            s.log.push(Entry { line, request: Some(id) });
+            s.pending.push(Pending { id, next, summary, approval: false });
+        }
+        Step::Approve { next, request } => {
+            let (id, summary) = (s.take_id(), request.title.clone());
+            s.log.push(Entry { line: event_line(WireEvent::Approve { id, request }), request: Some(id) });
+            s.pending.push(Pending { id, next, summary, approval: true });
+        }
+        Step::Review { next, request } => {
+            let (id, summary) = (s.take_id(), request.title.clone());
+            s.log.push(Entry { line: event_line(WireEvent::Review { id, request }), request: Some(id) });
+            s.pending.push(Pending { id, next, summary, approval: false });
+        }
+        Step::Job(job) => {
+            s.jobs.retain(|j| j.name != job.name);
+            s.jobs.push(job);
+        }
+        Step::Tail(name, tail) => {
+            s.tails.insert(name, tail);
+        }
+        Step::Todo(todo) => {
+            s.todo = todo.clone();
+            s.push_event(AgentEvent::Todo(todo));
+        }
+        Step::Usage { input, output } => {
+            s.replies += 1;
+            s.tokens_in += input;
+            s.tokens_out += output;
+            let price = [(3.0, 15.0), (1.0, 5.0)][s.model.min(1)];
+            s.cost += (input as f64 * price.0 + output as f64 * price.1) / 1e6;
+        }
+        Step::Decide(d) => s.facts.decision = Some(d),
+        Step::Notes(note) => s.facts.notes.push(note),
+        Step::Tested(ok) => s.facts.tests = Some(ok),
+        Step::End { aborted } => {
+            s.running = false;
+            s.push_event(AgentEvent::TurnEnd { aborted });
+        }
+    }
+}
+
+fn run_tool(s: &mut Session, name: &str, args: Value, text: String, is_error: bool) {
+    let id = format!("call-{}", s.log.len());
+    let meta = match name {
+        "bash" if args["async"] == true => {
+            Some(ToolMeta::Bash(BashMeta { background: Some("bg_3".into()), ..Default::default() }))
+        }
+        "read" | "write" | "edit" => Some(ToolMeta::File(FileMeta {
+            path: args["path"].as_str().unwrap_or_default().into(),
+            lines: (name == "read").then(|| text.lines().count()),
+            ..Default::default()
+        })),
+        _ => None,
+    };
+    s.push_event(AgentEvent::ToolStart { id: id.clone(), name: name.into(), args, builtin: true });
+    let output = ToolOutput { is_error, meta, ..ToolOutput::ok(text) };
+    s.push_event(AgentEvent::ToolEnd { id, name: name.into(), output });
+}
+
+/// Text in pieces of a few words, as a model streams it.
+fn chunks(text: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for word in text.split_inclusive(' ') {
+        if out.last().is_some_and(|c| c.len() > 32) {
+            out.push(String::new());
+        }
+        if let Some(c) = out.last_mut() {
+            c.push_str(word);
+        }
+    }
+    out
+}
+
+impl Step {
+    /// How long the step takes, in sixths of the pace.
+    fn weight(&self) -> u32 {
+        match self {
+            Step::Text(_) => 3,
+            Step::Prompt(_)
+            | Step::Usage { .. }
+            | Step::Tail(..)
+            | Step::Todo(_)
+            | Step::Decide(_)
+            | Step::Tested(_)
+            | Step::Notes(_) => 1,
+            _ => 6,
+        }
+    }
+}
+
+fn plan(s: &Session, files: &Files, work: Work) -> Vec<Step> {
+    match work {
+        Work::Prompt(text) => {
+            let waiting = !s.pending.is_empty();
+            let mut v = vec![Step::Prompt(text.clone())];
+            if !waiting {
+                v.push(Step::Start);
+            }
+            let body = answer(s, files, &text, waiting);
+            let open = matches!(
+                body.last(),
+                Some(Step::Ask { .. } | Step::AskMany { .. } | Step::Approve { .. } | Step::Review { .. })
+            );
+            v.extend(body);
+            if !waiting && !open {
+                v.push(Step::End { aborted: false });
+            }
+            v
+        }
+        Work::Resume(_, Reply::Cancel) => {
+            vec![
+                Step::Text("Stopped here. Nothing more was changed; ask again whenever you want to continue.".into()),
+                Step::End { aborted: false },
+            ]
+        }
+        Work::Resume(Next::Strategy, reply) => strategy_steps(reply),
+        Work::Resume(Next::Tests, reply) => tests_steps(s, reply),
+        Work::Resume(Next::Plan, reply) => plan_steps(s, reply),
+        Work::Resume(Next::Checklist, reply) => {
+            let answers = match reply {
+                Reply::Free(text) => text,
+                _ => String::new(),
+            };
+            vec![Step::Text(format!("Release checklist recorded: {answers}.")), Step::End { aborted: false }]
+        }
+    }
+}
+
+fn has(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| text.contains(w))
+}
+
+/// A reply from what the session knows; the prompt picks the subject, not the order of the conversation.
+fn answer(s: &Session, files: &Files, prompt: &str, waiting: bool) -> Vec<Step> {
+    let t = prompt.to_lowercase();
+    let changed = changes(files, &s.cwd);
+    let say = |text: String| vec![Step::Text(text)];
+    if has(&t, &["usage", "cost", "token", "spend", "spent"]) {
+        return say(format!(
+            "This session has {} replies: {} tokens in, {} out, about ${:.2} so far.",
+            s.replies, s.tokens_in, s.tokens_out, s.cost
+        ));
+    }
+    if has(&t, &["job", "server", "background", "port"]) {
+        let rows: Vec<String> = s
+            .jobs
+            .iter()
+            .map(|j| match (j.state.is_active(), j.ports.first()) {
+                (true, Some(p)) => format!("{} is running on port {p}", j.name),
+                (true, None) => format!("{} is running", j.name),
+                _ => format!("{} finished ({})", j.name, j.note.as_deref().unwrap_or("done")),
+            })
+            .collect();
+        return say(if rows.is_empty() {
+            "No background jobs in this session.".into()
+        } else {
+            format!("{}.", rows.join("; "))
+        });
+    }
+    if has(&t, &["test", "verify", "check", "run "]) {
+        let Some(cmd) = test_command(s.topic) else {
+            return say("This sample has no test command. Try the pagination agent to review a test run.".into());
+        };
+        return match s.facts.tests {
+            Some(ok) => say(format!("`{cmd}` already ran: {}.", if ok { "all green" } else { "one failure" })),
+            None if waiting => say("I'm waiting on your answer above before running anything else.".into()),
+            None => vec![
+                Step::Text("I'll run the tests; that needs your approval.".into()),
+                Step::Approve { next: Next::Tests, request: tests_request(&s.cwd, cmd) },
+            ],
+        };
+    }
+    if has(&t, &["diff", "change", "modified", "edited", "what did you"]) {
+        return say(changes_line(&changed));
+    }
+    if has(&t, &["file", "show", "open", "read", "look"]) {
+        let named = files.keys().find(|p| {
+            p.strip_prefix(&format!("{}/", s.cwd))
+                .is_some_and(|r| t.contains(&r.rsplit('/').next().unwrap_or(r).to_lowercase()))
+        });
+        let pick =
+            named.or_else(|| files.keys().find(|p| changed.iter().any(|c| format!("{}/{}", s.cwd, c.path) == **p)));
+        let Some(path) = pick.or_else(|| files.keys().find(|p| p.starts_with(&format!("{}/", s.cwd)))) else {
+            return say("There are no files in this directory yet.".into());
+        };
+        let head: Vec<&str> = files[path].text.lines().take(12).collect();
+        let name = rel(&s.cwd, path).to_owned();
+        return vec![
+            tool("read", json!({"path": name}), &head.join("\n")),
+            Step::Text(format!("That's the top of {name}; the file has {} lines.", files[path].text.lines().count())),
+        ];
+    }
+    if s.topic == Topic::Sync && s.facts.decision.is_none() && has(&t, &["conflict", "sync", "resolve", "strategy"]) {
+        return if waiting {
+            say("The question about conflict handling is still open above; answer it and I'll write the code.".into())
+        } else {
+            vec![Step::Text("The decision is still open.".into()), strategy_ask()]
+        };
+    }
+    if s.topic == Topic::Dashboard && s.facts.decision.is_none() && has(&t, &["plan", "dark", "theme"]) {
+        return if waiting {
+            say("The plan is still waiting for your review above.".into())
+        } else {
+            vec![Step::Text("Here is the plan again.".into()), plan_review(&s.facts.notes)]
+        };
+    }
+    if s.topic == Topic::Docs && has(&t, &["checklist", "questions"]) {
+        return if waiting {
+            say("The release checklist is still open above.".into())
+        } else {
+            vec![Step::Text("Three things decide how I cut this release.".into()), checklist_ask()]
+        };
+    }
+    if has(&t, &["status", "progress", "summar", "where", "state", "going"]) {
+        return say(format!("{} {}", status_text(s), changes_line(&changed)));
+    }
+    if has(&t, &["help", "what can"]) {
+        return say("Ask me about the status, the diff, the tests, background jobs, usage, or a file. Questions and approvals can be answered in any order.".into());
+    }
+    say(format!(
+        "Noted: “{}”. In this demo workspace I answer from the session's recorded state; try the status, the diff, tests, jobs or usage.",
+        clip(prompt, 80)
+    ))
+}
+
+fn status_text(s: &Session) -> String {
+    match (s.topic, &s.facts.decision, s.facts.tests) {
+        (Topic::Sync, None, _) => {
+            "Conflicts are detected on push; I'm waiting on your decision about how they resolve.".into()
+        }
+        (Topic::Sync, Some(d), _) => format!("Conflict handling is implemented as “{d}”."),
+        (Topic::Orders, _, Some(true)) => "Pagination is in and its tests pass.".into(),
+        (Topic::Orders, _, Some(false)) => "Pagination is in but a test fails.".into(),
+        (Topic::Orders, _, None) => "Pagination is written; its tests have not run yet.".into(),
+        (Topic::Dashboard, None, _) => "The dark mode plan is waiting for your review; no files are touched.".into(),
+        (Topic::Dashboard, Some(d), _) => format!("The dark mode plan was {d}."),
+        (Topic::Docs, ..) => "RELEASING.md is written and linked from the README.".into(),
+        (Topic::Open, ..) => "Nothing has been done in this session yet.".into(),
+    }
+}
+
+fn changes_line(changed: &[Change]) -> String {
+    if changed.is_empty() {
+        return "No files have changed yet.".into();
+    }
+    let (plus, minus) = changed.iter().fold((0, 0), |a, c| (a.0 + c.plus, a.1 + c.minus));
+    let names: Vec<&str> = changed.iter().map(|c| c.path.as_str()).collect();
+    format!(
+        "{} file{} changed (+{plus} −{minus}): {}.",
+        changed.len(),
+        if changed.len() == 1 { "" } else { "s" },
+        names.join(", ")
+    )
+}
+
+fn test_command(topic: Topic) -> Option<&'static str> {
+    match topic {
+        Topic::Sync => Some("swift test --filter SyncTests"),
+        Topic::Orders => Some("cargo test --test pagination"),
+        Topic::Dashboard => Some("npm test -- --run"),
+        Topic::Docs => Some("shellcheck scripts/release.sh"),
+        Topic::Open => None,
+    }
+}
+
+fn tests_request(cwd: &str, cmd: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        tool: "bash".into(),
+        call_id: "call-tests".into(),
+        title: format!("bash: {cmd}"),
+        reason: format!("Run the project's tests in {cwd}. In the demo workspace the result is scripted."),
+        body: cmd.into(),
+        from: None,
+        grant: Some(Grant { tool: "bash".into(), patterns: vec![cmd.into()], wider: Vec::new() }),
+        models: Vec::new(),
+        secret: None,
+    }
+}
+
+fn tests_steps(s: &Session, reply: Reply) -> Vec<Step> {
+    let Reply::Allow(true) = reply else {
+        return vec![
+            Step::Text("Understood, I won't run it. The change is in place but unverified.".into()),
+            Step::End { aborted: false },
+        ];
+    };
+    let cmd = test_command(s.topic).unwrap_or("true");
+    let (out, pass) = match (s.topic, s.facts.decision.is_some()) {
+        (Topic::Sync, false) => (
+            "Test Suite 'SyncTests' failed.\nSyncEngineTests.testFlushPushesQueuedNotes: error: no conflict strategy chosen yet\n     Executed 6 tests, with 1 failure in 0.381 seconds",
+            false,
+        ),
+        (Topic::Sync, true) => {
+            ("Test Suite 'SyncTests' passed.\n     Executed 7 tests, with 0 failures in 0.412 seconds", true)
+        }
+        (Topic::Orders, _) => (
+            "running 2 tests\ntest first_page_is_newest_first_and_points_at_the_next ... ok\ntest last_page_has_no_cursor ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored",
+            true,
+        ),
+        (Topic::Dashboard, _) => {
+            (" ✓ src/theme.test.ts (3 tests)\n Test Files  1 passed (1)\n      Tests  3 passed (3)", true)
+        }
+        _ => ("no issues found", true),
+    };
+    let mut v = vec![
+        Step::Tool { name: "bash", args: json!({"command": cmd}), out: out.into(), error: !pass },
+        Step::Tested(pass),
+        Step::Usage { input: 6200, output: 420 },
+    ];
+    if !pass {
+        v.push(Step::Text(
+            "One failure, expected until the conflict strategy is chosen: the engine has no resolver to call yet."
+                .into(),
+        ));
+    } else if s.topic == Topic::Orders {
+        v.push(Step::Replace {
+            path: "README.md",
+            from: "- `GET /orders` — list orders, newest first",
+            to: "- `GET /orders?after=<id>&limit=<n>` — one page of orders, newest first; `next` is the `after` value for the following page (25 per page, at most 100)".into(),
+        });
+        v.push(Step::Text("Both tests pass. I documented the new parameters in the README.".into()));
+    } else {
+        v.push(Step::Text("All green.".into()));
+    }
+    v.push(Step::End { aborted: false });
+    v
+}
+
+// ---------------------------------------------------------------- the question: conflict handling
+
+const STRATEGIES: [(&str, &str, &str); 3] = [
+    ("Last writer wins", "LastWriterWins", "Discard the older edit."),
+    ("Keep both copies", "KeepBoth", "Save the local edit as a separate note."),
+    ("Merge by paragraph", "ParagraphMerge", "Append new paragraphs to the server copy."),
+];
+
+fn checklist_ask() -> Step {
+    let question = |header: &str, text: &str, multi: bool, options: &[(&str, &str)]| AskQuestion {
+        question: text.into(),
+        header: Some(header.into()),
+        context: None,
+        options: options
+            .iter()
+            .map(|(label, why)| AskOption {
+                label: (*label).into(),
+                description: Some((*why).into()),
+                preview: None,
+                kind: None,
+                artifact: None,
+            })
+            .collect(),
+        multi,
+        recommended: None,
+        confirm: false,
+        skippable: false,
+    };
+    Step::AskMany {
+        next: Next::Checklist,
+        summary: "Release checklist".into(),
+        questions: vec![
+            question(
+                "Channel",
+                "Which channel does this release go to?",
+                false,
+                &[("Stable", "Everyone gets it."), ("Beta", "Opt-in testers only.")],
+            ),
+            question(
+                "Checks",
+                "Which checks must pass first?",
+                true,
+                &[
+                    ("Unit tests", "The fast suite."),
+                    ("Shellcheck", "Lint every script."),
+                    ("Docs build", "Render the release notes."),
+                ],
+            ),
+            question("Notes", "Who signs off the release notes?", false, &[]),
+        ],
+    }
+}
+
+fn strategy_ask() -> Step {
+    let option = |(label, _, why): &(&str, &str, &str)| AskOption {
+        label: (*label).into(),
+        description: Some((*why).into()),
+        preview: None,
+        kind: None,
+        artifact: None,
+    };
+    Step::Ask {
+        next: Next::Strategy,
+        summary: "Conflict handling".into(),
+        question: AskQuestion {
+            question: "Two devices edited the same note offline. What should sync keep?".into(),
+            header: Some("Conflict handling".into()),
+            context: None,
+            options: STRATEGIES.iter().map(option).collect(),
+            multi: false,
+            recommended: Some(2),
+            confirm: false,
+            skippable: true,
+        },
+    }
+}
+
+fn strategy_steps(reply: Reply) -> Vec<Step> {
+    let (typed, note) = match reply {
+        Reply::Pick(label, note) => (label, note),
+        Reply::Free(text) => (text.clone(), Some(text)),
+        _ => (String::new(), None),
+    };
+    let lower = typed.to_lowercase();
+    let at = if has(&lower, &["last", "newest", "wins"]) {
+        0
+    } else if has(&lower, &["both", "copy", "copies", "keep"]) {
+        1
+    } else {
+        2
+    };
+    let (label, name, _) = STRATEGIES[at];
+    let (code, test) = match at {
+        0 => (
+            "    public func resolve(_ local: Note, _ remote: Note) -> [Note] {\n        [local.modified >= remote.modified ? local : remote]\n    }",
+            "    func testNewerEditWins() {\n        let older = Note.sample\n        var newer = older\n        newer.body = \"edited later\"\n        newer.modified = older.modified.addingTimeInterval(60)\n        XCTAssertEqual(LastWriterWins().resolve(older, newer), [newer])\n    }",
+        ),
+        1 => (
+            "    public func resolve(_ local: Note, _ remote: Note) -> [Note] {\n        let copy = Note(id: UUID(), title: local.title + \" (conflicted copy)\", body: local.body, modified: local.modified, version: 0)\n        return [remote, copy]\n    }",
+            "    func testBothVersionsSurvive() {\n        var edited = Note.sample\n        edited.body = \"edited offline\"\n        let result = KeepBoth().resolve(edited, Note.sample)\n        XCTAssertEqual(result.count, 2)\n        XCTAssertTrue(result[1].title.hasSuffix(\"(conflicted copy)\"))\n    }",
+        ),
+        _ => (
+            "    public func resolve(_ local: Note, _ remote: Note) -> [Note] {\n        var merged = remote\n        let known = Set(remote.body.components(separatedBy: \"\\n\\n\"))\n        let added = local.body.components(separatedBy: \"\\n\\n\").filter { !known.contains($0) }\n        merged.body = ([remote.body] + added).joined(separator: \"\\n\\n\")\n        merged.modified = max(local.modified, remote.modified)\n        return [merged]\n    }",
+            "    func testParagraphsFromBothSidesAreKept() {\n        var local = Note.sample\n        local.body = \"shared\\n\\nonly here\"\n        var remote = Note.sample\n        remote.body = \"shared\\n\\nonly there\"\n        let merged = ParagraphMerge().resolve(local, remote)\n        XCTAssertEqual(merged.map(\\.body), [\"shared\\n\\nonly there\\n\\nonly here\"])\n    }",
+        ),
+    };
+    let mut intro = format!("Going with “{label}”.");
+    if let Some(n) = note.filter(|n| *n != typed) {
+        intro.push_str(&format!(" Noted: {n}."));
+    }
+    vec![
+        Step::Text(intro),
+        Step::Write {
+            path: "Sources/Sync/ConflictResolver.swift",
+            text: format!(
+                "{RESOLVER_PROTOCOL}\npublic struct {name}: ConflictResolver {{\n    public init() {{}}\n\n{code}\n}}\n"
+            ),
+        },
+        Step::Replace {
+            path: "Tests/SyncTests/SyncEngineTests.swift",
+            from: "SyncEngine(server: server)",
+            to: format!("SyncEngine(server: server, resolver: {name}())"),
+        },
+        Step::Write {
+            path: "Tests/SyncTests/ConflictResolverTests.swift",
+            text: format!(
+                "import XCTest\n@testable import Sync\n\nfinal class ConflictResolverTests: XCTestCase {{\n{test}\n}}\n"
+            ),
+        },
+        Step::Usage { input: 9800, output: 1400 },
+        Step::Decide(label.into()),
+        Step::Text(format!(
+            "`{name}` is wired into the engine and covered by a test. Say “run the tests” when you want them run."
+        )),
+        Step::End { aborted: false },
+    ]
+}
+
+// ---------------------------------------------------------------- the plan review
+
+fn plan_review(notes: &[String]) -> Step {
+    let mut content = String::from(
+        "# Dark mode for the dashboard\n\n## Approach\n1. Move the colours in `src/theme.css` to custom properties and add a dark palette.\n2. Add a `useTheme` hook that follows the system setting and remembers an override.\n3. Add a toggle to the header.\n\n## Not included\n- Per-chart palettes (tracked separately).\n\n## Verification\n- Screenshot both themes at 390 and 1280 px.\n",
+    );
+    if !notes.is_empty() {
+        content.push_str("\n## Your notes\n");
+        for n in notes {
+            content.push_str(&format!("- {n}\n"));
+        }
+    }
+    let action = |id: &str, label: &str, input, approves| ActionSpec {
+        id: id.into(),
+        label: label.into(),
+        disabled: false,
+        input,
+        keeps_context: true,
+        approves,
+    };
+    Step::Review {
+        next: Next::Plan,
+        request: ReviewRequest {
+            header: "Plan review".into(),
+            title: "Dark mode".into(),
+            uri: None,
+            file: None,
+            content,
+            note: Some("Nothing is changed until you approve.".into()),
+            actions: vec![
+                action("approve", "Approve and implement", ActionInput::None, true),
+                action("revise", "Revise the plan", ActionInput::Required, false),
+                action("park", "Save for later", ActionInput::None, false),
+            ],
+            default: 0,
+            models: false,
+            cancel_turn: false,
+            cancel_notice: String::new(),
+        },
+    }
+}
+
+fn plan_steps(s: &Session, reply: Reply) -> Vec<Step> {
+    match reply {
+        Reply::Pick(id, note) if id == "approve" => {
+            let _ = note;
+            vec![
+                Step::Text("Approved. Starting with the palette.".into()),
+                Step::Replace {
+                    path: "src/theme.css",
+                    from: ":root {\n  --bg: #ffffff;\n  --fg: #1c1c1e;\n  --accent: #0a84ff;\n}",
+                    to: ":root {\n  --bg: #ffffff;\n  --fg: #1c1c1e;\n  --accent: #0a84ff;\n}\n\n:root[data-theme=\"dark\"] {\n  --bg: #0b0b0c;\n  --fg: #f2f2f7;\n  --accent: #64b5ff;\n}".into(),
+                },
+                Step::Write {
+                    path: "src/useTheme.ts",
+                    text: "import { useEffect, useState } from \"react\";\n\ntype Theme = \"light\" | \"dark\";\n\nconst system = (): Theme =>\n  window.matchMedia(\"(prefers-color-scheme: dark)\").matches ? \"dark\" : \"light\";\n\nexport function useTheme(): [Theme, () => void] {\n  const [theme, setTheme] = useState<Theme>(\n    () => (localStorage.getItem(\"theme\") as Theme | null) ?? system(),\n  );\n  useEffect(() => localStorage.setItem(\"theme\", theme), [theme]);\n  return [theme, () => setTheme(theme === \"dark\" ? \"light\" : \"dark\")];\n}\n".into(),
+                },
+                Step::Replace { path: "src/App.tsx", from: "import { Charts } from \"./Charts\";\n", to: "import { Charts } from \"./Charts\";\nimport { useTheme } from \"./useTheme\";\n".into() },
+                Step::Replace { path: "src/App.tsx", from: "export function App() {\n  return (\n    <main>\n      <Header />", to: "export function App() {\n  const [theme, toggle] = useTheme();\n  return (\n    <main data-theme={theme}>\n      <Header onToggleTheme={toggle} />".into() },
+                Step::Usage { input: 11200, output: 1700 },
+                Step::Decide("approved".into()),
+                Step::Text("Dark palette, `useTheme` hook and header toggle are in. Say “run the tests” to check them.".into()),
+                Step::End { aborted: false },
+            ]
+        }
+        Reply::Pick(id, note) if id == "revise" => {
+            let note = note.unwrap_or_default();
+            let mut notes = s.facts.notes.clone();
+            notes.push(note.clone());
+            vec![
+                Step::Text(format!("Folding in your note: “{note}”. Here is the revised plan.")),
+                Step::Notes(note),
+                plan_review(&notes),
+            ]
+        }
+        _ => vec![
+            Step::Decide("saved for later".into()),
+            Step::Text("Saved for later. I haven't touched any files.".into()),
+            Step::End { aborted: false },
+        ],
+    }
+}
+
+// ---------------------------------------------------------------- projects
+
+struct Change {
+    path: String,
+    plus: usize,
+    minus: usize,
+    diff: String,
+}
+
+fn changes(files: &Files, cwd: &str) -> Vec<Change> {
+    let prefix = format!("{}/", cwd.trim_end_matches('/'));
+    files
+        .iter()
+        .filter(|(p, f)| p.starts_with(&prefix) && f.text_differs())
+        .map(|(p, f)| {
+            let (mut diff, plus, minus) = unified(f.base.as_deref().unwrap_or(""), &f.text);
+            if f.base.is_none() {
+                diff.insert_str(0, "new file mode 100644\n");
+            }
+            Change { path: p[prefix.len()..].to_owned(), plus, minus, diff }
+        })
+        .collect()
+}
+
+/// A unified diff of line changes with three lines of context, and the added and removed line counts.
+fn unified(old: &str, new: &str) -> (String, usize, usize) {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let (n, m) = (a.len(), b.len());
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+        }
+    }
+    let mut ops: Vec<(char, &str)> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            ops.push((' ', a[i]));
+            i += 1;
+            j += 1;
+        } else if i == n || (j < m && lcs[i][j + 1] > lcs[i + 1][j]) {
+            ops.push(('+', b[j]));
+            j += 1;
+        } else {
+            ops.push(('-', a[i]));
+            i += 1;
+        }
+    }
+    let mut at = Vec::with_capacity(ops.len());
+    let (mut o, mut w) = (0, 0);
+    for (k, _) in &ops {
+        at.push((o, w));
+        if *k != '+' {
+            o += 1;
+        }
+        if *k != '-' {
+            w += 1;
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (c, _) in ops.iter().enumerate().filter(|(_, (k, _))| *k != ' ') {
+        let (lo, hi) = (c.saturating_sub(3), (c + 4).min(ops.len()));
+        match ranges.last_mut() {
+            Some(r) if lo <= r.1 => r.1 = hi,
+            _ => ranges.push((lo, hi)),
+        }
+    }
+    let mut out = String::new();
+    for (lo, hi) in ranges {
+        let slice = &ops[lo..hi];
+        let old_len = slice.iter().filter(|(k, _)| *k != '+').count();
+        let new_len = slice.iter().filter(|(k, _)| *k != '-').count();
+        let (os, ns) = at[lo];
+        let start = |s: usize, len: usize| if len == 0 { s } else { s + 1 };
+        out.push_str(&format!("@@ -{},{old_len} +{},{new_len} @@\n", start(os, old_len), start(ns, new_len)));
+        for (k, t) in slice {
+            out.push(*k);
+            out.push_str(t);
+            out.push('\n');
+        }
+    }
+    let count = |c| ops.iter().filter(|(k, _)| *k == c).count();
+    (out, count('+'), count('-'))
+}
+
+fn project_files() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        (
+            NOTES,
+            "README.md",
+            "# Notes\n\nOffline-first notes for iPhone.\n\n## Sync\n\nEdits are queued while offline and pushed when the network returns.\n",
+        ),
+        (
+            NOTES,
+            "Package.swift",
+            "// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n    name: \"Notes\",\n    targets: [\n        .target(name: \"Sync\"),\n        .testTarget(name: \"SyncTests\", dependencies: [\"Sync\"]),\n    ]\n)\n",
+        ),
+        (
+            NOTES,
+            "Sources/Sync/Note.swift",
+            "import Foundation\n\npublic struct Note: Equatable, Identifiable {\n    public let id: UUID\n    public var title: String\n    public var body: String\n    public var modified: Date\n    public var version: Int\n}\n",
+        ),
+        (
+            NOTES,
+            "Sources/Sync/NoteServer.swift",
+            "public enum NoteServerError: Error {\n    case versionMismatch(remote: Note)\n}\n\npublic protocol NoteServer {\n    func put(_ note: Note) async throws\n}\n",
+        ),
+        (NOTES, "Sources/Sync/SyncEngine.swift", SYNC_ENGINE),
+        (
+            NOTES,
+            "Tests/SyncTests/SyncEngineTests.swift",
+            "import XCTest\n@testable import Sync\n\nfinal class SyncEngineTests: XCTestCase {\n    func testFlushPushesQueuedNotes() async throws {\n        let server = FakeServer()\n        let engine = SyncEngine(server: server)\n        engine.enqueue(Note.sample)\n        try await engine.flush()\n        XCTAssertEqual(server.stored, [Note.sample])\n    }\n}\n",
+        ),
+        (
+            ORDERS,
+            "Cargo.toml",
+            "[package]\nname = \"orders-api\"\nversion = \"0.4.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\nserde = { version = \"1\", features = [\"derive\"] }\ntokio = { version = \"1\", features = [\"full\"] }\n",
+        ),
+        (
+            ORDERS,
+            "README.md",
+            "# orders-api\n\nSmall orders service.\n\n## Endpoints\n\n- `GET /orders` — list orders, newest first\n- `GET /orders/:id` — one order\n",
+        ),
+        (ORDERS, "src/main.rs", ORDERS_MAIN),
+        (ORDERS, "src/orders.rs", ORDERS_LIB),
+        (
+            DASH,
+            "package.json",
+            "{\n  \"name\": \"dash-web\",\n  \"scripts\": { \"dev\": \"vite\", \"test\": \"vitest\" }\n}\n",
+        ),
+        (DASH, "README.md", "# dash-web\n\nInternal metrics dashboard.\n"),
+        (
+            DASH,
+            "src/App.tsx",
+            "import { Header } from \"./Header\";\nimport { Charts } from \"./Charts\";\n\nexport function App() {\n  return (\n    <main>\n      <Header />\n      <Charts />\n    </main>\n  );\n}\n",
+        ),
+        (
+            DASH,
+            "src/theme.css",
+            "@import \"./reset.css\";\n\n:root {\n  --bg: #ffffff;\n  --fg: #1c1c1e;\n  --accent: #0a84ff;\n}\n\nbody {\n  background: var(--bg);\n  color: var(--fg);\n}\n",
+        ),
+        (
+            TOOLBOX,
+            "README.md",
+            "# toolbox\n\nSmall command-line helpers.\n\n## Contributing\n\nRun `scripts/check.sh` before opening a PR.\n",
+        ),
+        (
+            TOOLBOX,
+            "scripts/check.sh",
+            "#!/bin/sh\nset -eu\n\ncargo fmt --check\ncargo clippy -- -D warnings\ncargo test\n",
+        ),
+        (
+            TOOLBOX,
+            "scripts/release.sh",
+            "#!/bin/sh\nset -eu\n\nversion=\"$1\"\n./scripts/check.sh\ngit tag -s \"v$version\" -m \"toolbox $version\"\ngit push origin \"v$version\"\ngh release create \"v$version\" dist/*.tar.gz --generate-notes\n",
+        ),
+    ]
+}
+
+const SYNC_ENGINE: &str = "public final class SyncEngine {\n    private let server: NoteServer\n    private var queue: [Note] = []\n\n    public init(server: NoteServer) {\n        self.server = server\n    }\n\n    public func enqueue(_ note: Note) {\n        queue.append(note)\n    }\n\n    public func flush() async throws {\n        for note in queue {\n            try await server.put(note)\n        }\n        queue.removeAll()\n    }\n}\n";
+
+const RESOLVER_PROTOCOL: &str = "public protocol ConflictResolver {\n    /// The notes to store when `local` and `remote` edit the same note.\n    func resolve(_ local: Note, _ remote: Note) -> [Note]\n}\n";
+
+const ORDERS_MAIN: &str = "use axum::{Json, Router, extract::State, routing::get};\n\nmod orders;\n\nasync fn list_orders(State(db): State<Db>) -> Json<Vec<orders::Order>> {\n    Json(orders::list(&db.orders()))\n}\n";
+
+const ORDERS_LIB: &str = "use serde::Serialize;\n\n#[derive(Clone, Serialize)]\npub struct Order {\n    pub id: u64,\n    pub customer: String,\n    pub total_cents: u64,\n}\n\n/// Every order, newest first.\npub fn list(all: &[Order]) -> Vec<Order> {\n    all.iter().rev().cloned().collect()\n}\n";
+
+fn job(
+    name: &str,
+    task: &str,
+    cwd: &str,
+    state: SubagentState,
+    ports: Vec<u16>,
+    minutes: u64,
+    note: Option<&str>,
+) -> SubagentStatus {
+    SubagentStatus {
+        name: name.into(),
+        agent: "bash".into(),
+        tools: 0,
+        last: task.into(),
+        ended: (!state.is_active()).then(|| ago(minutes.saturating_sub(2))),
+        state,
+        kind: JobKind::Bash,
+        cwd: PathBuf::from(cwd),
+        task: task.into(),
+        started: ago(minutes),
+        delivered: false,
+        note: note.map(Into::into),
+        session: None,
+        model: None,
+        changes: None,
+        progress: None,
+        ports,
+        call: Some(format!("call-{name}")),
+        result_line: None,
+    }
+}
+
+type Seed = (Session, Vec<Step>);
+
+const SYNC_NOTE_JSON: &str = r#"{"id":42,"title":"Groceries","version":7,"updatedAt":"2026-12-16T09:14:03Z","author":{"id":"u-19","name":"Ada","devices":[{"id":"d1","kind":"iPhone","lastSeen":"2026-12-16T09:14:03Z"},{"id":"d2","kind":"iPad","lastSeen":"2026-12-16T08:50:41Z"}]},"body":"milk\neggs\nbread","tags":["home","weekly","food","errands","shared"],"links":[],"meta":{"pinned":false,"colour":"yellow","history":[{"v":5,"by":"d1"},{"v":6,"by":"d2"},{"v":7,"by":"d1"}]}}"#;
+
+fn sync_test_log() -> String {
+    let mut log = String::from("Building for debugging...\n");
+    for n in 1..=24 {
+        log.push_str(&format!("Test Case 'SyncEngineTests.testPush{n:02}' passed (0.00{} seconds)\n", n % 9));
+    }
+    log.push_str("Test Case 'SyncEngineTests.testConflictKeepsBoth' started.\n");
+    log.push_str("Tests/SyncTests/SyncEngineTests.swift:48: error: -[SyncEngineTests testConflictKeepsBoth] : XCTAssertEqual failed: (\"2\") is not equal to (\"1\") - the second device's edit was lost\n");
+    log.push_str("Test Case 'SyncEngineTests.testConflictKeepsBoth' failed (0.012 seconds)\n");
+    log.push_str("Executed 25 tests, with 1 failure (0 unexpected) in 0.131 seconds\n");
+    log
+}
+
+fn sync_session() -> Seed {
+    let s = Session::new("notes-sync", "Fix offline sync conflicts", NOTES, "fix/sync-conflicts", 50, Topic::Sync);
+    let steps = vec![
+        Step::Prompt("Edits I make offline on two devices overwrite each other when both sync. Please fix it.".into()),
+        Step::Start,
+        Step::Text("Let me look at how queued edits are pushed.".into()),
+        Step::Thinking("Weighing a resolver hook against a merge on push.".into()),
+        Step::Read("Sources/Sync/SyncEngine.swift"),
+        tool("grep", json!({"pattern": "versionMismatch"}), "Sources/Sync/NoteServer.swift:2:    case versionMismatch(remote: Note)"),
+        tool("bash", json!({"command": "curl -s localhost:8080/notes/42"}), SYNC_NOTE_JSON),
+        Step::Tool {
+            name: "bash",
+            args: json!({"command": "swift test --filter SyncEngineTests"}),
+            out: sync_test_log(),
+            error: true,
+        },
+        Step::Text("## What goes wrong\n\n`flush()` pushes each queued note and never looks at the answer, so the server's newer copy is overwritten and one edit disappears:\n\n- the server already reports `versionMismatch`\n- the engine just doesn't handle it\n\n```swift\ntry await server.put(note) // ignores the newer remote copy\n```\n\nI'll add a resolver hook and handle the mismatch on push.".into()),
+        Step::Replace { path: "Sources/Sync/SyncEngine.swift", from: "    private let server: NoteServer\n", to: "    private let server: NoteServer\n    private let resolver: ConflictResolver\n".into() },
+        Step::Replace { path: "Sources/Sync/SyncEngine.swift", from: "    public init(server: NoteServer) {\n        self.server = server\n", to: "    public init(server: NoteServer, resolver: ConflictResolver) {\n        self.server = server\n        self.resolver = resolver\n".into() },
+        Step::Replace {
+            path: "Sources/Sync/SyncEngine.swift",
+            from: "            try await server.put(note)\n",
+            to: "            do {\n                try await server.put(note)\n            } catch NoteServerError.versionMismatch(let remote) {\n                for resolved in resolver.resolve(note, remote) {\n                    try await server.put(resolved)\n                }\n            }\n".into(),
+        },
+        Step::Write { path: "Sources/Sync/ConflictResolver.swift", text: RESOLVER_PROTOCOL.into() },
+        tool("bash", json!({"command": "swift build", "async": true}), "Started background job bg_3.\nWhen it finishes, mu automatically starts your next turn with its result."),
+        tool("wait", json!({"ids": ["bg_3"], "timeout": 120}), "Build succeeded."),
+        Step::Usage { input: 14200, output: 1900 },
+        Step::Text("The engine now calls a `ConflictResolver` when the server reports a mismatch. Which strategy to use is a product decision, so I need your call before writing it.".into()),
+        strategy_ask(),
+    ];
+    (s, steps)
+}
+
+fn orders_session() -> Seed {
+    let mut s = Session::new(
+        "orders-pagination",
+        "Cursor pagination for /orders",
+        ORDERS,
+        "feature/orders-cursor",
+        35,
+        Topic::Orders,
+    );
+    s.model = 0;
+    let steps = vec![
+        Step::Job(job("dev-server", "cargo run", ORDERS, SubagentState::Running, vec![8080], 95, None)),
+        Step::Job(job("release-build", "cargo build --release", ORDERS, SubagentState::Done, Vec::new(), 120, Some("exit 0"))),
+        Step::Tail(
+            "dev-server".into(),
+            "Compiling orders-api v0.3.0\nFinished dev profile in 4.2s\nlistening on 0.0.0.0:8080\nGET /orders 200 3ms\nGET /orders 200 2ms\nGET /orders?limit=500 200 5ms".into(),
+        ),
+        Step::Prompt("Add cursor pagination to GET /orders, 25 per page by default.".into()),
+        Step::Start,
+        Step::Todo(orders_todo(0)),
+        Step::Text("I'll read the current handler first.".into()),
+        Step::Read("src/orders.rs"),
+        Step::Text("`list` returns every order. I'll page by id: the cursor is the id of the last order on the page, which stays stable while new orders arrive.".into()),
+        Step::Replace {
+            path: "src/orders.rs",
+            from: "/// Every order, newest first.\npub fn list(all: &[Order]) -> Vec<Order> {\n    all.iter().rev().cloned().collect()\n}",
+            to: "/// One page of orders, newest first, and the cursor for the page after it.\npub fn list(all: &[Order], after: Option<u64>, limit: usize) -> (Vec<Order>, Option<u64>) {\n    let limit = limit.clamp(1, 100);\n    let mut page: Vec<Order> = all\n        .iter()\n        .rev()\n        .filter(|order| after.is_none_or(|cursor| order.id < cursor))\n        .take(limit + 1)\n        .cloned()\n        .collect();\n    let next = (page.len() > limit).then(|| page[limit - 1].id);\n    page.truncate(limit);\n    (page, next)\n}".into(),
+        },
+        Step::Replace { path: "src/main.rs", from: "use axum::{Json, Router, extract::State, routing::get};", to: "use axum::{Json, Router, extract::{Query, State}, routing::get};\nuse serde::{Deserialize, Serialize};".into() },
+        Step::Replace {
+            path: "src/main.rs",
+            from: "async fn list_orders(State(db): State<Db>) -> Json<Vec<orders::Order>> {\n    Json(orders::list(&db.orders()))\n}",
+            to: "#[derive(Deserialize)]\nstruct Paging {\n    after: Option<u64>,\n    limit: Option<usize>,\n}\n\n#[derive(Serialize)]\nstruct Page {\n    orders: Vec<orders::Order>,\n    next: Option<u64>,\n}\n\nasync fn list_orders(State(db): State<Db>, Query(paging): Query<Paging>) -> Json<Page> {\n    let (orders, next) = orders::list(&db.orders(), paging.after, paging.limit.unwrap_or(25));\n    Json(Page { orders, next })\n}".into(),
+        },
+        Step::Write {
+            path: "tests/pagination.rs",
+            text: "use orders_api::orders::{Order, list};\n\nfn orders(n: u64) -> Vec<Order> {\n    (1..=n).map(|id| Order { id, customer: format!(\"c{id}\"), total_cents: id * 100 }).collect()\n}\n\n#[test]\nfn first_page_is_newest_first_and_points_at_the_next() {\n    let (page, next) = list(&orders(60), None, 25);\n    assert_eq!(page.len(), 25);\n    assert_eq!(page[0].id, 60);\n    assert_eq!(next, Some(36));\n}\n\n#[test]\nfn last_page_has_no_cursor() {\n    let (page, next) = list(&orders(60), Some(11), 25);\n    assert_eq!(page.len(), 10);\n    assert_eq!(next, None);\n}\n".into(),
+        },
+        Step::Todo(orders_todo(2)),
+        Step::Usage { input: 12600, output: 1500 },
+        Step::Text("Pagination is written with two tests. I'd like to run them.".into()),
+        Step::Approve { next: Next::Tests, request: tests_request(ORDERS, "cargo test --test pagination") },
+    ];
+    (s, steps)
+}
+
+fn orders_todo(done: usize) -> Value {
+    let tasks = [
+        "Read the orders handler",
+        "Write cursor pagination",
+        "Run the pagination tests",
+        "Document the new query parameters",
+    ];
+    let status = |i: usize| match i.cmp(&done) {
+        std::cmp::Ordering::Less => "completed",
+        std::cmp::Ordering::Equal if i < 3 => "in_progress",
+        _ => "pending",
+    };
+    let list: Vec<Value> = tasks.iter().enumerate().map(|(i, t)| json!({"content": t, "status": status(i)})).collect();
+    json!([{"name": "Cursor pagination", "tasks": list}])
+}
+
+fn dash_session() -> Seed {
+    let s =
+        Session::new("dash-dark", "Plan dark mode for the dashboard", DASH, "feature/dark-mode", 20, Topic::Dashboard);
+    let steps = vec![
+        Step::Prompt("Plan dark mode for the dashboard. Don't start until I've seen the plan.".into()),
+        Step::Start,
+        Step::Text("I'll check how colours are defined today.".into()),
+        tool("grep", json!({"pattern": "#fff"}), "src/theme.css:5:  --bg: #ffffff;"),
+        Step::Usage { input: 5400, output: 620 },
+        Step::Text("Colours already come from three custom properties, so a dark palette is mostly a second set of values. Here is the plan.".into()),
+        plan_review(&[]),
+    ];
+    (s, steps)
+}
+
+fn docs_session() -> Seed {
+    let mut s =
+        Session::new("release-docs", "Document the release process", TOOLBOX, "docs/releasing", 180, Topic::Docs);
+    s.model = 1;
+    let steps = vec![
+        Step::Job(job("shellcheck", "shellcheck scripts/*.sh", TOOLBOX, SubagentState::Done, Vec::new(), 170, Some("exit 0"))),
+        Step::Prompt("Write down how we cut a release, based on scripts/release.sh.".into()),
+        Step::Start,
+        Step::Read("scripts/release.sh"),
+        Step::Text("The script runs the checks, tags, pushes the tag and creates the GitHub release. I'll document those steps and what to verify afterwards.".into()),
+        Step::Write {
+            path: "RELEASING.md",
+            text: "# Releasing\n\nReleases are cut from `main` by a maintainer.\n\n## Steps\n\n1. Make sure `main` is green.\n2. Run `scripts/release.sh <version>`. It runs `scripts/check.sh`, creates a signed tag `v<version>`, pushes it and creates the GitHub release with generated notes.\n3. Check that the release page lists the tarballs from `dist/`.\n\n## If it fails\n\n- Before the tag is pushed, fix the problem and run the script again.\n- After the tag is pushed, do not move it: publish a new patch version.\n".into(),
+        },
+        Step::Replace { path: "README.md", from: "Run `scripts/check.sh` before opening a PR.\n", to: "Run `scripts/check.sh` before opening a PR.\n\nReleases are cut by maintainers; see [RELEASING.md](RELEASING.md).\n".into() },
+        Step::Usage { input: 7300, output: 980 },
+        Step::Text("RELEASING.md is written and linked from the README. I did not change the script.".into()),
+        Step::End { aborted: false },
+    ];
+    (s, steps)
+}
+
+// ---------------------------------------------------------------- the host
+
+enum Frame {
+    Lines(Vec<String>),
+    Lost(Option<String>),
+    Exit,
+}
+
+impl Workspace {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn changed(&self) {
+        self.0.tick.send_modify(|n| *n += 1);
+    }
+
+    /// Serves one SSH exec `command`: `input` carries what the client sends, `output` receives lines (with their
+    /// newline). Returns when the client closes its input or the command is done.
+    pub(super) async fn serve(
+        &self,
+        command: &str,
+        input: mpsc::Receiver<Vec<u8>>,
+        output: mpsc::Sender<String>,
+    ) -> Result<()> {
+        let (cwd, cmd) = parse(command)?;
+        let out = Out(output);
+        let mut lines = Lines { rx: input, buf: Vec::new() };
+        let done = match cmd {
+            Cmd::List => self.list(&out).await,
+            Cmd::Host => self.host_stream(&mut lines, &out, cwd.as_deref().unwrap_or(HOME)).await,
+            Cmd::Attach(id) => self.attach(&id, &mut lines, &out).await,
+            Cmd::Start(resume) => self.start(cwd, resume, &out).await,
+            Cmd::Act(verb, id) => self.act(verb, &id),
+            Cmd::Restart(id) => self.restart(&id, &out).await,
+        };
+        match done {
+            Err(e) if e.downcast_ref::<Gone>().is_some() => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn list(&self, out: &Out) -> Result<()> {
+        let rows: Vec<Value> = self
+            .state()
+            .sessions
+            .iter()
+            .map(|s| {
+                let mut row = json!({
+                    "id": s.id, "title": s.title, "cwd": s.cwd, "started": s.started,
+                    "running": s.running && s.pending.is_empty(), "waiting": !s.pending.is_empty(), "locked": false,
+                    "clients": [],
+                });
+                if let Some(c) = &s.controller {
+                    row["client"] = json!({"host": c.host, "observer": false});
+                }
+                row
+            })
+            .collect();
+        for row in rows {
+            out.line(row.to_string()).await?;
+        }
+        Ok(())
+    }
+
+    async fn start(&self, cwd: Option<String>, resume: Option<String>, out: &Out) -> Result<()> {
+        let cwd = cwd.context("a new agent needs a directory")?;
+        let id = {
+            let mut st = self.state();
+            match resume {
+                Some(path) => st.revive(&path)?,
+                None => st.spawn(&cwd),
+            }
+        };
+        self.changed();
+        out.line(json!({"id": id}).to_string()).await
+    }
+
+    fn act(&self, verb: &str, id: &str) -> Result<()> {
+        {
+            let mut st = self.state();
+            if verb == "cancel" {
+                st.session_mut(id).with_context(|| format!("no agent {id}"))?.cancel();
+            } else {
+                let at = st.sessions.iter().position(|s| s.id == id).with_context(|| format!("no agent {id}"))?;
+                let s = st.sessions.remove(at);
+                if !s.title.is_empty() {
+                    let first_prompt = s.title.clone();
+                    st.ended.push(Ended { path: s.path, title: s.title, first_prompt, cwd: s.cwd, modified: now() });
+                }
+            }
+        }
+        self.kick(id);
+        self.changed();
+        Ok(())
+    }
+
+    async fn restart(&self, id: &str, out: &Out) -> Result<()> {
+        let status = {
+            let mut st = self.state();
+            match st.session_mut(id) {
+                None => ("missing", "no such agent"),
+                Some(s) if !s.pending.is_empty() => ("skipped_waiting", "the agent waits for an answer"),
+                Some(s) if s.runner => ("busy", "a turn is running"),
+                Some(s) => {
+                    s.process += 1;
+                    ("restarted", "")
+                }
+            }
+        };
+        self.changed();
+        out.line(json!({"id": id, "status": status.0, "reason": status.1}).to_string()).await
+    }
+
+    fn agent_hello(&self, cwd: &str, token: &str) -> String {
+        let host = json!({
+            "home": HOME, "profile_home": format!("{HOME}/.mu"), "tmp": "/tmp", "cwd": cwd, "profile": "demo",
+            "process_token": token,
+        });
+        to_line(&AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "demo".into(), host })
+    }
+
+    async fn host_stream(&self, lines: &mut Lines, out: &Out, cwd: &str) -> Result<()> {
+        let first = lines.next().await?.context("closed before the hello")?;
+        let ClientLine::Hello { host_only, .. } = from_line::<ClientLine>(&first)? else { bail!("expected a hello") };
+        ensure!(host_only, "a host process takes host calls only");
+        out.line(self.agent_hello(cwd, "demo-host")).await?;
+        self.host_loop(lines, out, cwd).await
+    }
+
+    async fn host_loop(&self, lines: &mut Lines, out: &Out, cwd: &str) -> Result<()> {
+        while let Some(line) = lines.next().await? {
+            match from_line::<ClientLine>(&line) {
+                Ok(ClientLine::Detach) => return Ok(()),
+                Ok(ClientLine::Host { id, call, args }) => {
+                    let result = self.host_call(&call, &args, cwd);
+                    out.line(to_line(&AgentLine::HostReply { id, result })).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn attach(&self, id: &str, lines: &mut Lines, out: &Out) -> Result<()> {
+        let first = lines.next().await?.context("closed before the hello")?;
+        let ClientLine::Hello { host_only, role, take, client, host, .. } = from_line::<ClientLine>(&first)? else {
+            bail!("expected a hello")
+        };
+        ensure!(!host_only, "an agent does not take a host-only hello");
+        let found = self.state().session(id).map(|s| (s.cwd.clone(), s.token()));
+        let Some((cwd, token)) = found else {
+            return out.line(to_line(&AgentLine::Error(format!("no agent {id}")))).await;
+        };
+        out.line(self.agent_hello(&cwd, &token)).await?;
+        if role == Role::Observe {
+            return self.host_loop(lines, out, &cwd).await;
+        }
+        let claimed = {
+            let mut st = self.state();
+            let Some(s) = st.session_mut(id) else { return Ok(()) };
+            match &s.controller {
+                Some(c) if c.client != client && !take => Err((c.host.clone(), c.since)),
+                _ => {
+                    s.conn_seq += 1;
+                    s.controller =
+                        Some(Controller { client: client.clone(), host: host.clone(), since: now(), conn: s.conn_seq });
+                    Ok(s.conn_seq)
+                }
+            }
+        };
+        let conn = match claimed {
+            Ok(conn) => conn,
+            Err((host, since)) => return out.line(to_line(&AgentLine::Busy { host, since })).await,
+        };
+        self.changed();
+        let mut ticks = self.0.tick.subscribe();
+        let result = self.control(id, conn, &client, &host, lines, out, &mut ticks).await;
+        {
+            let mut st = self.state();
+            if let Some(s) = st.session_mut(id)
+                && s.controller.as_ref().is_some_and(|c| c.conn == conn)
+            {
+                s.controller = None;
+            }
+        }
+        self.changed();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn control(
+        &self,
+        id: &str,
+        conn: u64,
+        client: &str,
+        host: &str,
+        lines: &mut Lines,
+        out: &Out,
+        ticks: &mut watch::Receiver<u64>,
+    ) -> Result<()> {
+        out.line(ev(AgentEvent::Role { control: true, controller: None })).await?;
+        let pending: Vec<u64> =
+            self.state().session(id).map(|s| s.pending.iter().map(|p| p.id).collect()).unwrap_or_default();
+        out.line(event_line(WireEvent::Pending { ids: pending })).await?;
+        let (mut cursor, mut last) = (0usize, HashMap::<String, String>::new());
+        let mut caught_up = false;
+        loop {
+            match self.frame(id, conn, client, &mut cursor, &mut last) {
+                Frame::Lines(v) => {
+                    for l in v {
+                        out.line(l).await?;
+                    }
+                }
+                Frame::Lost(reason) => {
+                    if let Some(reason) = reason {
+                        out.line(event_line(WireEvent::Detached { reason })).await?;
+                    }
+                    return Ok(());
+                }
+                Frame::Exit => return out.line(ev(AgentEvent::Exit)).await,
+            }
+            if !caught_up {
+                caught_up = true;
+                out.line(event_line(WireEvent::CaughtUp)).await?;
+            }
+            tokio::select! {
+                line = lines.next() => {
+                    let Some(line) = line? else { return Ok(()) };
+                    if self.client_line(id, conn, client, host, &line, out).await? {
+                        return Ok(());
+                    }
+                }
+                tick = ticks.changed() => {
+                    if tick.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// What this connection has not been sent yet: changed state first, then new history.
+    fn frame(
+        &self,
+        id: &str,
+        conn: u64,
+        client: &str,
+        cursor: &mut usize,
+        last: &mut HashMap<String, String>,
+    ) -> Frame {
+        let st = self.state();
+        let Some(s) = st.session(id) else { return Frame::Exit };
+        match &s.controller {
+            Some(c) if c.conn == conn => {}
+            Some(c) => return Frame::Lost((c.client != client).then(|| format!("{} took this session", c.host))),
+            None => return Frame::Lost(None),
+        }
+        let mut out = Vec::new();
+        for (key, line) in s.state_lines(&st.files) {
+            if last.get(&key) != Some(&line) {
+                last.insert(key, line.clone());
+                out.push(line);
+            }
+        }
+        for e in &s.log[*cursor..] {
+            if e.request.is_none_or(|r| s.pending.iter().any(|p| p.id == r)) {
+                out.push(e.line.clone());
+            }
+        }
+        *cursor = s.log.len();
+        Frame::Lines(out)
+    }
+
+    /// One line from the connection that controls the session. Returns whether the client detached.
+    async fn client_line(&self, id: &str, conn: u64, client: &str, host: &str, line: &str, out: &Out) -> Result<bool> {
+        let Ok(parsed) = from_line::<ClientLine>(line) else { return Ok(false) };
+        match parsed {
+            ClientLine::Detach => return Ok(true),
+            ClientLine::Host { id: call_id, call, args } => {
+                let cwd = self.state().session(id).map(|s| s.cwd.clone()).unwrap_or_default();
+                let result = self.host_call(&call, &args, &cwd);
+                out.line(to_line(&AgentLine::HostReply { id: call_id, result })).await?;
+            }
+            ClientLine::Command(c) => self.wire_command(id, conn, host, c),
+            ClientLine::Message { id: message, command } => {
+                let accepted = {
+                    let mut st = self.state();
+                    match st.session_mut(id) {
+                        Some(s) if s.controller.as_ref().is_some_and(|c| c.conn == conn) => {
+                            if s.receipted.insert((client.to_owned(), message)) {
+                                s.command(command);
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                out.line(to_line(&AgentLine::Receipt { id: message, accepted })).await?;
+                self.kick(id);
+                self.changed();
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn wire_command(&self, id: &str, conn: u64, host: &str, cmd: WireCommand) {
+        let answer = match cmd {
+            WireCommand::Command(c) => {
+                let mut st = self.state();
+                if let Some(s) = st.session_mut(id).filter(|s| s.controller.as_ref().is_some_and(|c| c.conn == conn)) {
+                    s.command(c);
+                }
+                None
+            }
+            WireCommand::Answer { id, answers } => Some(match answers.as_deref() {
+                Some([Answer::Options(p)]) if !p.is_empty() => (id, Reply::Pick(p[0].clone(), None), p.join(", ")),
+                Some([Answer::Noted { picks, note }]) if !picks.is_empty() => {
+                    (id, Reply::Pick(picks[0].clone(), Some(note.clone())), format!("{} — {note}", picks.join(", ")))
+                }
+                Some([Answer::Custom(t)]) => (id, Reply::Free(t.clone()), t.clone()),
+                Some(many) if many.len() > 1 => {
+                    let shown: Vec<String> = many
+                        .iter()
+                        .map(|a| match a {
+                            Answer::Options(p) => p.join(" + "),
+                            Answer::Noted { picks, note } => format!("{} ({note})", picks.join(" + ")),
+                            Answer::Custom(t) => t.clone(),
+                            _ => "skipped".into(),
+                        })
+                        .collect();
+                    let joined = shown.join("; ");
+                    (id, Reply::Free(joined.clone()), joined)
+                }
+                _ => (id, Reply::Cancel, "no answer".into()),
+            }),
+            WireCommand::Approval { id, decision } => {
+                let line = decision_line(&decision);
+                let reply = match decision {
+                    ApprovalDecision::Allow { .. } => Reply::Allow(true),
+                    ApprovalDecision::Deny { .. } => Reply::Allow(false),
+                    ApprovalDecision::Unavailable => Reply::Cancel,
+                };
+                Some((id, reply, line))
+            }
+            WireCommand::Decided { id, choice } => {
+                let label = match choice.id.as_str() {
+                    "approve" => "Approve and implement",
+                    "revise" => "Revise the plan",
+                    "park" => "Save for later",
+                    other => other,
+                };
+                let shown = choice.text.as_ref().map_or(label.to_owned(), |t| format!("{label} — {t}"));
+                Some((id, Reply::Pick(choice.id, choice.text), shown))
+            }
+            WireCommand::Dropped { id } => Some((id, Reply::Cancel, "dismissed".into())),
+            _ => None,
+        };
+        if let Some((request, reply, line)) = answer
+            && let Some(s) = self.state().session_mut(id)
+            && s.controller.as_ref().is_some_and(|c| c.conn == conn)
+        {
+            s.resolve(request, reply, host, line);
+        }
+        self.kick(id);
+        self.changed();
+    }
+
+    /// Starts the turn runner of session `id` when it has work and none runs.
+    fn kick(&self, id: &str) {
+        {
+            let mut st = self.state();
+            let Some(s) = st.session_mut(id) else { return };
+            if s.runner || s.queue.is_empty() {
+                return;
+            }
+            s.runner = true;
+        }
+        let (ws, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move { ws.run(&id).await });
+    }
+
+    async fn run(&self, id: &str) {
+        loop {
+            let steps = {
+                let mut st = self.state();
+                let State { sessions, files, .. } = &mut *st;
+                let Some(s) = sessions.iter_mut().find(|s| s.id == id) else { return };
+                if !s.pending.is_empty() {
+                    s.runner = false;
+                    return;
+                }
+                match s.queue.pop_front() {
+                    Some(work) => plan(s, files, work),
+                    None => {
+                        s.runner = false;
+                        drop(st);
+                        self.changed();
+                        return;
+                    }
+                }
+            };
+            for step in steps {
+                let weight = step.weight();
+                {
+                    let mut st = self.state();
+                    let State { sessions, files, .. } = &mut *st;
+                    let Some(s) = sessions.iter_mut().find(|s| s.id == id) else { return };
+                    if s.abort {
+                        s.abort = false;
+                        if s.running {
+                            apply(s, files, Step::End { aborted: true });
+                        }
+                        break;
+                    }
+                    apply(s, files, step);
+                }
+                self.changed();
+                if PACE.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(PACE * weight / 6).await;
+                }
+            }
+        }
+    }
+
+    fn host_call(&self, call: &str, args: &Value, cwd: &str) -> Result<Value, String> {
+        let st = self.state();
+        let files = &st.files;
+        let path_arg =
+            |key: &str| args[key].as_str().map(str::to_owned).ok_or_else(|| format!("{call}: missing {key}"));
+        Ok(match call {
+            "complete_dirs" => json!(complete_dirs(files, args.as_str().unwrap_or(""))),
+            "live_sessions" => json!({"rows": [], "canon": []}),
+            "recent_sessions" => json!(
+                st.ended
+                    .iter()
+                    .filter(|e| e.cwd == cwd)
+                    .map(|e| json!({
+                        "path": e.path, "title": e.title, "first_prompt": e.first_prompt, "cwd": e.cwd,
+                        "modified": {"secs_since_epoch": e.modified, "nanos_since_epoch": 0},
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+            "review_diff" => {
+                let dir = path_arg("cwd")?;
+                let all = changes(files, &dir);
+                json!({
+                    "scope": "Uncommitted changes",
+                    "files": all.iter().map(|c| json!({"path": c.path, "plus": c.plus, "minus": c.minus, "diff": c.diff})).collect::<Vec<_>>(),
+                })
+            }
+            "files_outline" => json!(outline(files, &path_arg("cwd")?)),
+            "read_bytes" => {
+                let path = path_arg("path")?;
+                let file = files.get(&path).ok_or_else(|| format!("{path}: no such file"))?;
+                json!({"size": file.text.len(), "data_b64": STANDARD.encode(&file.text)})
+            }
+            "usage" => usage(&st.sessions),
+            "completions" => {
+                let entry = |name: &str, desc: &str, needs_arg: bool| json!({"name": name, "desc": desc, "needs_arg": needs_arg, "args": [], "arg_descs": []});
+                json!({"error": null, "entries": [
+                    entry("model", "Switch this session's model", false),
+                    entry("thinking", "Set the thinking level", false),
+                    entry("rename", "Rename this session", true),
+                    entry("focus", "Work on one task at a time [prompt]", true),
+                ]})
+            }
+            "model_rows" => json!({"roles": [], "error": null, "rows": (0..MODELS.len() + LAB_MODELS)
+                .map(|i| {
+                    let id = model_at(i).1;
+                    let provider = id.split('/').next().unwrap_or("demo").to_owned();
+                    json!({"id": id, "kind": {"Direct": {"provider": provider, "key": null}}})
+                })
+                .collect::<Vec<_>>()}),
+            "expand" => {
+                let name = args.get(0).and_then(Value::as_str).unwrap_or_default();
+                if name == "focus" {
+                    let arg = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                    json!({"Mode": {"name": "focus", "prompt": (!arg.is_empty()).then_some(arg)}})
+                } else {
+                    json!("UnknownCommand")
+                }
+            }
+            other => return Err(format!("`{other}` is not available in the demo workspace")),
+        })
+    }
+}
+
+fn outline(files: &Files, dir: &str) -> Vec<Value> {
+    let prefix = format!("{}/", dir.trim_end_matches('/'));
+    let (mut dirs, mut leaves) = (BTreeSet::new(), BTreeSet::new());
+    for path in files.keys().filter_map(|p| p.strip_prefix(&prefix)) {
+        match path.split_once('/') {
+            Some((d, _)) => dirs.insert(d),
+            None => leaves.insert(path),
+        };
+    }
+    let row = |name: &str, dir: bool| json!({"name": name, "depth": 0, "dir": dir});
+    dirs.into_iter().map(|d| row(d, true)).chain(leaves.into_iter().map(|f| row(f, false))).collect()
+}
+
+fn complete_dirs(files: &Files, typed: &str) -> Vec<String> {
+    let query = match typed {
+        "~" => format!("{HOME}/"),
+        t => t.strip_prefix("~/").map_or(t.to_owned(), |rest| format!("{HOME}/{rest}")),
+    };
+    let mut dirs = BTreeSet::from([format!("{HOME}/")]);
+    for path in files.keys() {
+        let mut dir = path.as_str();
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            if parent.len() < HOME.len() {
+                break;
+            }
+            dirs.insert(format!("{parent}/"));
+            dir = parent;
+        }
+    }
+    dirs.into_iter()
+        .filter(|d| d.strip_prefix(&query).is_some_and(|rest| !rest.trim_end_matches('/').contains('/') && rest != "/"))
+        .filter(|d| *d != query)
+        .take(12)
+        .collect()
+}
+
+fn usage(sessions: &[Session]) -> Value {
+    let totals = |replies: u64, input: u64, output: u64, cost: f64| json!({"replies": replies, "input": input, "output": output, "cache_read": input * 3, "cache_write": input / 4, "cost": cost});
+    let sum = |model: Option<usize>| {
+        sessions
+            .iter()
+            .filter(|s| model.is_none_or(|m| s.model == m))
+            .fold((0, 0, 0, 0.0), |a, s| (a.0 + s.replies, a.1 + s.tokens_in, a.2 + s.tokens_out, a.3 + s.cost))
+    };
+    let t = |model| {
+        let (r, i, o, c) = sum(model);
+        totals(r, i, o, c)
+    };
+    json!({
+        "stats": {
+            "totals": t(None),
+            "providers": {"demo": t(None)},
+            "models": MODELS.iter().enumerate().map(|(i, (_, id))| json!({"provider": "demo", "model": id, "totals": t(Some(i))})).collect::<Vec<_>>(),
+            "buckets": [],
+        },
+        "limits": null, "limits_error": null, "host": "demo",
+    })
+}

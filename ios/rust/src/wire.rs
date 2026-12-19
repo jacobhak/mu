@@ -1,0 +1,2885 @@
+//! One `mu attach --stdio` session over as many connections as it takes. A lost connection is retried a bounded
+//! number of times without forcing control. Unreceipted messages are resent, in order and with the same IDs, only to
+//! the same agent process on a connection that proves control; otherwise they are reported as uncertain.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus};
+use mu_base::message::{Image, UserInput};
+use mu_base::models::Thinking;
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
+use mu_base::wire::{
+    AgentLine, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role as WireRole, WIRE, WireCommand, WireEvent,
+    decode_line, hello_range, negotiate_wire, to_line,
+};
+use mu_front::block::parts::skill_call;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
+use zeroize::Zeroizing;
+
+use crate::tools::{Call, ToolRun};
+use crate::{Approval, Row, SecretPrompt, Snapshot};
+
+mod requests;
+#[cfg(test)]
+pub(crate) use requests::{ArtifactRef, Question};
+pub use requests::{ArtifactType, ReplyChoice, Request};
+use requests::{Offered, plain};
+
+/// A one-time secret typed for a command approval. Zeroized on drop; never printed.
+pub struct SecretText(Zeroizing<String>);
+
+impl SecretText {
+    pub fn new(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+}
+
+pub enum Action {
+    Prompt(String),
+    Approve(u64, bool),
+    /// Allows approval `id` once with the secret it asked for.
+    ApproveWithSecret(u64, SecretText),
+    /// The app is leaving the foreground: detach, keep the readable state, and reconnect only on `Resume`.
+    Suspend,
+    Resume,
+    Send {
+        text: String,
+        images: Vec<Image>,
+        steer: bool,
+    },
+    Interrupt,
+    ClearQueue,
+    Rename(String),
+    /// No replies dismiss the request.
+    Respond(u64, Vec<ReplyChoice>),
+    Retry,
+    /// Stops the running job called so.
+    StopJob(String),
+    SetModel(String),
+    SetThinking(Thinking),
+    /// `/<mode> [prompt]`: turns the mode on, then runs the prompt when there is one.
+    EnterMode {
+        name: String,
+        prompt: Option<String>,
+    },
+    ExitMode,
+    /// A page of stored history read for `upto`, the token the transcript was waiting on.
+    Prepend {
+        upto: String,
+        events: Vec<AgentEvent>,
+        earlier: Option<String>,
+    },
+}
+
+/// Longest line read from the agent; a longer one is skipped, not buffered.
+const MAX_FRAME: usize = 4 << 20;
+const HELLO_WAIT: Duration = Duration::from_secs(30);
+
+/// The first wire with `ApprovalRequest::secret`.
+const SECRET_WIRE: u32 = 36;
+const MAX_SECRET_BYTES: usize = 4096;
+
+/// How a lost connection is retried: `attempts` tries in a row after one that was caught up, doubling from `first`
+/// up to `max`.
+#[derive(Clone, Copy)]
+pub(crate) struct Retry {
+    pub attempts: u32,
+    pub first: Duration,
+    pub max: Duration,
+}
+
+pub(crate) const RETRY: Retry = Retry { attempts: 6, first: Duration::from_secs(1), max: Duration::from_secs(20) };
+
+impl Retry {
+    fn delay(&self, failures: u32) -> Duration {
+        self.first.saturating_mul(1 << failures.saturating_sub(1).min(16)).min(self.max)
+    }
+}
+
+const WRITE_WAIT: Duration = Duration::from_secs(30);
+const MAX_ROWS: usize = 5000;
+/// Calls whose arguments are kept while they run.
+const MAX_OPEN_CALLS: usize = 256;
+const MAX_ROW_BYTES: usize = 256 << 10;
+pub const MAX_PROMPT_BYTES: usize = 64 << 10;
+const HISTORY_BYTES: usize = 256 << 10;
+const TRANSCRIPT_BYTES: usize = 2 << 20;
+const CLIENT_MIN: u32 = if MIN_WIRE > RECEIPT_WIRE { MIN_WIRE } else { RECEIPT_WIRE };
+/// An approval is offered only when its whole text fits here.
+const MAX_APPROVAL_BYTES: usize = 16 << 10;
+const MAX_JOBS: usize = 50;
+const MAX_TAIL_LINES: usize = 40;
+const MAX_TODO_PHASES: usize = 20;
+const MAX_TODO_TASKS: usize = 50;
+const MAX_QUEUE: usize = 50;
+const OLDER_NOT_SHOWN: &str =
+    "Older history is not shown: this device keeps a bounded transcript. Read it from another client.";
+
+/// Runs the session over `connect`, which opens one connection (and whatever must outlive it) each time.
+pub(crate) async fn run<S, G, F, Fut>(
+    connect: F,
+    take: bool,
+    actions: mpsc::Receiver<Action>,
+    state: watch::Sender<Snapshot>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    G: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = Result<(S, G)>> + Send,
+{
+    run_with(connect, take, actions, state, MAX_FRAME, HELLO_WAIT, RETRY).await
+}
+
+/// Why a connection ended without ending the session.
+enum Failure {
+    /// The link broke or went silent: worth another connection.
+    Lost(anyhow::Error),
+    /// The peer refused or is not a mu agent of a usable wire: another connection would not help.
+    Fatal(anyhow::Error),
+    /// An older host: another client holds the session and this one may only observe.
+    Busy,
+}
+
+enum Ended {
+    Done,
+    Suspended,
+}
+
+enum Wait<T> {
+    Done(T),
+    Closed,
+    Suspend,
+}
+
+/// Waits for `work` while answering actions the way a session with no connection does.
+async fn serving<T>(
+    work: impl Future<Output = T>,
+    actions: &mut mpsc::Receiver<Action>,
+    model: &mut Model,
+    state: &watch::Sender<Snapshot>,
+) -> Wait<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            out = &mut work => return Wait::Done(out),
+            action = actions.recv() => match action {
+                None => return Wait::Closed,
+                Some(Action::Suspend) => return Wait::Suspend,
+                Some(action) => {
+                    model.action(action);
+                    model.publish(state);
+                }
+            },
+        }
+    }
+}
+
+async fn run_with<S, G, F, Fut>(
+    mut connect: F,
+    take: bool,
+    mut actions: mpsc::Receiver<Action>,
+    state: watch::Sender<Snapshot>,
+    max_frame: usize,
+    hello_wait: Duration,
+    retry: Retry,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    G: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = Result<(S, G)>> + Send,
+{
+    let mut model = Model::new();
+    model.publish(&state);
+    let mut role = WireRole::Control;
+    let mut failures = 0u32;
+    let result = loop {
+        if model.link == Link::Paused {
+            loop {
+                match actions.recv().await {
+                    None => break,
+                    Some(Action::Resume) => {
+                        failures = 0;
+                        model.link = Link::Reconnecting { attempt: 0, max: retry.attempts };
+                        model.publish(&state);
+                        break;
+                    }
+                    Some(action) => {
+                        model.action(action);
+                        model.publish(&state);
+                    }
+                }
+            }
+            if model.link == Link::Paused {
+                break Ok(());
+            }
+        }
+        let failure = match serving(connect(), &mut actions, &mut model, &state).await {
+            Wait::Closed => break Ok(()),
+            Wait::Suspend => {
+                model.pause();
+                model.publish(&state);
+                continue;
+            }
+            Wait::Done(Err(e)) => Failure::Lost(e),
+            Wait::Done(Ok((stream, _keep))) => {
+                let take = take && !model.was_connected && role == WireRole::Control;
+                model.legacy_busy = role == WireRole::Observe;
+                match drive(stream, take, role, &mut actions, &state, &mut model, max_frame, hello_wait).await {
+                    Ok(Ended::Done) => break Ok(()),
+                    Ok(Ended::Suspended) => {
+                        role = WireRole::Control;
+                        model.pause();
+                        model.publish(&state);
+                        continue;
+                    }
+                    Err(f) => {
+                        if model.ready {
+                            failures = 0;
+                        }
+                        f
+                    }
+                }
+            }
+        };
+        match failure {
+            Failure::Fatal(e) => break Err(e),
+            Failure::Busy if role == WireRole::Control => {
+                role = WireRole::Observe;
+                model.connection_lost();
+                model.publish(&state);
+            }
+            Failure::Busy => break Err(anyhow!("the agent refused to share this conversation")),
+            Failure::Lost(e) => {
+                role = WireRole::Control;
+                if !model.was_connected || failures >= retry.attempts {
+                    break Err(e);
+                }
+                failures += 1;
+                model.connection_lost();
+                model.link = Link::Reconnecting { attempt: failures, max: retry.attempts };
+                model.publish(&state);
+                match serving(tokio::time::sleep(retry.delay(failures)), &mut actions, &mut model, &state).await {
+                    Wait::Closed => break Ok(()),
+                    Wait::Suspend => {
+                        model.pause();
+                        model.publish(&state);
+                    }
+                    Wait::Done(()) => {}
+                }
+            }
+        }
+    };
+    model.finish(result.as_ref().err().map(|e| format!("{e:#}")));
+    model.publish(&state);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    take: bool,
+    role: WireRole,
+    actions: &mut mpsc::Receiver<Action>,
+    state: &watch::Sender<Snapshot>,
+    model: &mut Model,
+    max_frame: usize,
+    hello_wait: Duration,
+) -> Result<Ended, Failure> {
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut lines = Lines::new(reader, max_frame);
+
+    model.begin_connection();
+    let hello = ClientLine::Hello {
+        wire: WIRE,
+        min_wire: Some(CLIENT_MIN),
+        version: format!("mu-ios-spike {}", env!("CARGO_PKG_VERSION")),
+        reconnect: model.was_connected,
+        host: "mu-ios".into(),
+        client: model.client.clone(),
+        take,
+        role,
+        attend: true,
+        host_only: false,
+        history: History::Recent(HISTORY_BYTES),
+    };
+    send(&mut writer, &hello).await.map_err(Failure::Lost)?;
+
+    let first = match tokio::time::timeout(hello_wait, lines.next())
+        .await
+        .map_err(|_| Failure::Lost(anyhow!("no agent answered within {}s", hello_wait.as_secs())))?
+        .map_err(|e| Failure::Lost(anyhow::Error::new(e).context("reading from the agent")))?
+    {
+        Frame::Line(l) => l,
+        Frame::Oversized => return Err(Failure::Fatal(anyhow!("the agent's first line is too large"))),
+        Frame::Eof => return Err(Failure::Lost(anyhow!("the stream ended before an agent answered"))),
+    };
+    match decode(&first) {
+        Some(AgentLine::Hello { wire, min_wire, host, .. }) => {
+            let (min, max) = hello_range(wire, min_wire);
+            let wire = negotiate_wire(min, max, CLIENT_MIN, WIRE).map_err(|m| Failure::Fatal(anyhow!("{m}")))?;
+            let token = host["process_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+            model.hello(wire, token);
+        }
+        Some(AgentLine::Busy { .. }) => return Err(Failure::Busy),
+        Some(AgentLine::Error(e)) => return Err(Failure::Fatal(anyhow!("the agent refused the connection: {e}"))),
+        _ => return Err(Failure::Fatal(anyhow!("the stream is not from a mu agent"))),
+    }
+    model.connected = true;
+    model.publish(state);
+
+    loop {
+        tokio::select! {
+            frame = lines.next() => {
+                match frame.context("reading from the agent").map_err(Failure::Lost)? {
+                    Frame::Eof => return Err(Failure::Lost(anyhow!("connection lost"))),
+                    Frame::Oversized => model.skipped_oversized(),
+                    Frame::Line(l) if l.is_empty() => {}
+                    Frame::Line(l) => match decode(&l) {
+                        Some(line) => {
+                            let (out, flow) = model.agent_line(line).map_err(Failure::Fatal)?;
+                            for l in &out {
+                                send(&mut writer, l).await.map_err(Failure::Lost)?;
+                            }
+                            if flow == Flow::Done {
+                                model.publish(state);
+                                return Ok(Ended::Done);
+                            }
+                        }
+                        None => model.unreadable(),
+                    },
+                }
+                if !lines.has_line_buffered() {
+                    model.publish(state);
+                }
+            }
+            action = actions.recv() => {
+                let Some(action) = action else {
+                    // Best effort: the session is over either way.
+                    let _ = send(&mut writer, &ClientLine::Detach).await;
+                    return Ok(Ended::Done);
+                };
+                if matches!(action, Action::Suspend) {
+                    let _ = send(&mut writer, &ClientLine::Detach).await;
+                    return Ok(Ended::Suspended);
+                }
+                for l in model.action(action) {
+                    send(&mut writer, &l).await.map_err(Failure::Lost)?;
+                }
+                model.publish(state);
+            }
+        }
+    }
+}
+
+async fn send<W: AsyncWrite + Unpin>(w: &mut W, line: &ClientLine) -> Result<()> {
+    let mut text = Zeroizing::new(to_line(line));
+    text.push('\n');
+    tokio::time::timeout(WRITE_WAIT, async {
+        w.write_all(text.as_bytes()).await?;
+        w.flush().await
+    })
+    .await
+    .map_err(|_| anyhow!("writing to the agent timed out"))?
+    .context("writing to the agent")
+}
+
+/// `None`: not JSON or malformed. A variant this build lacks reads as an ignored `Pushed`.
+fn decode(line: &[u8]) -> Option<AgentLine> {
+    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+    match decode_line::<AgentLine>(value) {
+        Decoded::Line(l) => Some(l),
+        Decoded::Unknown => Some(AgentLine::Pushed { name: String::new(), data: serde_json::Value::Null }),
+        Decoded::Malformed(_) => None,
+    }
+}
+
+enum Frame {
+    Line(Vec<u8>),
+    Oversized,
+    Eof,
+}
+
+/// Newline-delimited reads that never hold more than `max` bytes of one line. Cancel safe: state lives here.
+struct Lines<R> {
+    reader: BufReader<R>,
+    buf: Vec<u8>,
+    skipping: bool,
+    max: usize,
+}
+
+impl<R: AsyncRead + Unpin> Lines<R> {
+    fn new(reader: R, max: usize) -> Self {
+        Self { reader: BufReader::new(reader), buf: Vec::new(), skipping: false, max }
+    }
+
+    fn has_line_buffered(&self) -> bool {
+        self.reader.buffer().contains(&b'\n')
+    }
+
+    async fn next(&mut self) -> std::io::Result<Frame> {
+        loop {
+            let avail = self.reader.fill_buf().await?;
+            if avail.is_empty() {
+                return Ok(Frame::Eof);
+            }
+            if let Some(end) = avail.iter().position(|b| *b == b'\n') {
+                let frame = if self.skipping || self.buf.len() + end > self.max {
+                    Frame::Oversized
+                } else {
+                    self.buf.extend_from_slice(&avail[..end]);
+                    Frame::Line(std::mem::take(&mut self.buf))
+                };
+                self.buf.clear();
+                self.skipping = false;
+                self.reader.consume(end + 1);
+                return Ok(frame);
+            }
+            let n = avail.len();
+            if !self.skipping {
+                if self.buf.len() + n > self.max {
+                    self.skipping = true;
+                    self.buf.clear();
+                } else {
+                    self.buf.extend_from_slice(avail);
+                }
+            }
+            self.reader.consume(n);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Go,
+    Done,
+}
+
+/// What a message was sent as, to send it again unchanged.
+#[derive(Clone, Copy)]
+enum Kind {
+    Prompt,
+    FollowUp,
+    Steer,
+}
+
+struct Pending {
+    shown: String,
+    kind: Kind,
+    input: UserInput,
+}
+
+impl Pending {
+    fn line(&self, id: u64) -> ClientLine {
+        let input = self.input.clone();
+        let command = match self.kind {
+            Kind::Prompt => Command::Prompt(input),
+            Kind::FollowUp => Command::FollowUp(input),
+            Kind::Steer => Command::Steer(input),
+        };
+        ClientLine::Message { id, command }
+    }
+}
+
+struct Offer {
+    text: String,
+    secret: Option<SecretPrompt>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Link {
+    #[default]
+    Live,
+    Reconnecting {
+        attempt: u32,
+        max: u32,
+    },
+    Paused,
+}
+
+enum OpenCall {
+    Preparing { call: Call, json: mu_front::partial_json::Partial, room: usize },
+    Running(Call),
+}
+
+#[derive(Default)]
+struct Model {
+    /// Stands for this client across connections.
+    client: String,
+    link: Link,
+    /// The wire negotiated on the current connection.
+    wire: u32,
+    token: Option<String>,
+    /// A partial handshake must never change which process owns the outstanding messages.
+    caught_up_token: Option<String>,
+    /// An agent has answered a hello on some earlier connection.
+    was_connected: bool,
+    /// The rows of the last connection, shown until the next one has replayed its own.
+    stale: Vec<Row>,
+    /// Requests answered on a connection that dropped; whether the answer arrived is not known.
+    dropped_answers: BTreeSet<u64>,
+    rows: Vec<Row>,
+    /// The last assistant or thinking row is still receiving chunks.
+    open: bool,
+    /// Calls that have started and not ended, for their results.
+    calls: BTreeMap<String, OpenCall>,
+    connected: bool,
+    control: bool,
+    ready: bool,
+    running: bool,
+    bytes: usize,
+    ended: Option<String>,
+    note: Option<String>,
+    /// An older host admits one controller and refused this client: the explanation shown instead of the status.
+    legacy_busy: bool,
+    offered: BTreeMap<u64, Offer>,
+    /// Asks and reviews, answered through `Action::Respond`.
+    requests: BTreeMap<u64, Offered>,
+    queue: Vec<String>,
+    jobs: Vec<SubagentStatus>,
+    /// The newest lines of output of each running bash job, by name, oldest first.
+    job_tail: BTreeMap<String, Vec<String>>,
+    todo: Vec<mu_base::todo::Phase>,
+    /// Approvals and requests this client has answered and the agent has not yet confirmed.
+    answering: BTreeSet<u64>,
+    /// Messages sent and not yet receipted.
+    inflight: BTreeMap<u64, Pending>,
+    last_id: u64,
+    /// The newest status the agent sent: model, thinking level and session file.
+    agent_status: Option<StatusSnapshot>,
+    /// The stored conversation goes on before the first row, up to this session entry.
+    earlier: Option<String>,
+    /// The last turn failed or was aborted and nothing has run since.
+    failed: bool,
+}
+
+impl Model {
+    fn new() -> Self {
+        Self { client: uuid::Uuid::new_v4().to_string(), ..Self::default() }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let approval = self.offered.iter().find(|(id, _)| !self.answering.contains(id)).map(|(id, o)| Approval {
+            id: *id,
+            text: o.text.clone(),
+            secret: o.secret.clone(),
+        });
+        let request = self.requests.iter().find(|(id, _)| !self.answering.contains(id)).map(|(_, o)| o.view.clone());
+        let status = self.agent_status.as_ref();
+        let mut rows = self.shown().to_vec();
+        let now = std::time::SystemTime::now();
+        let active: BTreeMap<_, _> = self.jobs.iter().filter(|j| j.state.is_active()).map(|j| (&j.name, j)).collect();
+        for run in rows.iter_mut().filter_map(|row| row.tool.as_mut()) {
+            // A requested task name is not necessarily the job ID assigned by the host.
+            if run.activity == "delegate" {
+                let mut jobs = self.jobs.iter().filter(|j| j.call.as_deref() == Some(&run.id));
+                if let Some(job) = jobs.next()
+                    && jobs.next().is_none()
+                {
+                    run.job = Some(job.name.clone());
+                }
+            }
+            if let Some(job) = run.job.as_ref().and_then(|id| active.get(id)) {
+                use mu_front::block::parts::{job_secs, run_time};
+                let state = if job.state == mu_base::events::SubagentState::Queued { "Queued" } else { "Running" };
+                run.live_job = Some(format!("{state} · {}", run_time(job_secs(job, now))));
+            }
+        }
+        Snapshot {
+            rows,
+            reconnecting: matches!(self.link, Link::Reconnecting { .. }),
+            paused: self.link == Link::Paused,
+            approval,
+            status: self.status(),
+            control: self.control,
+            ready: self.ready,
+            running: self.running,
+            queue: self.queue.clone(),
+            request,
+            jobs: self.job_lines(),
+            model: status.map(|s| s.model_name.clone()).unwrap_or_default(),
+            model_id: status.map(|s| s.model_id.clone()).unwrap_or_default(),
+            reasoning: status.is_some_and(|s| s.reasoning),
+            thinking: status.map(|s| s.thinking.clone()).unwrap_or_default(),
+            mode: status.and_then(|s| s.mode.as_deref()).map(|m| plain(m, 60)).unwrap_or_default(),
+            can_retry: self.failed && !self.running && self.ready && self.control,
+            session_path: status.and_then(|s| s.session_path.clone()).unwrap_or_default(),
+            earlier: self.earlier.clone(),
+            job_details: self.job_details(),
+            todo: self.todo_view(),
+        }
+    }
+
+    fn todo_view(&self) -> Vec<crate::TodoPhase> {
+        use mu_base::todo::Status;
+        self.todo
+            .iter()
+            .take(MAX_TODO_PHASES)
+            .map(|p| crate::TodoPhase {
+                name: plain(&p.name, 80),
+                tasks: p
+                    .tasks
+                    .iter()
+                    .take(MAX_TODO_TASKS)
+                    .map(|t| crate::TodoTask {
+                        content: plain(&t.content, 200),
+                        status: match t.status {
+                            Status::Pending => "pending",
+                            Status::InProgress => "in_progress",
+                            Status::Completed => "completed",
+                            Status::Abandoned => "abandoned",
+                            Status::Blocked => "blocked",
+                        }
+                        .into(),
+                        blocker: t.blocker.as_deref().map(|b| plain(b, 160)).unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn visible_jobs(jobs: &[SubagentStatus]) -> Vec<&SubagentStatus> {
+        let mut ordered: Vec<_> = jobs.iter().collect();
+        ordered.sort_by_key(|j| !j.state.is_active());
+        ordered.truncate(MAX_JOBS);
+        ordered
+    }
+
+    fn job_details(&self) -> Vec<crate::JobDetail> {
+        Self::visible_jobs(&self.jobs)
+            .into_iter()
+            .map(|j| {
+                let bash = j.kind == mu_base::events::JobKind::Bash;
+                let tail = self.job_tail.get(&j.name).filter(|t| !t.is_empty());
+                crate::JobDetail {
+                    tail: tail.cloned().unwrap_or_default(),
+                    result: j.result_line.as_deref().map(|r| plain(r, 240)).unwrap_or_default(),
+                    progress: j.progress.as_deref().map(|r| plain(r, 120)).unwrap_or_default(),
+                    name: plain(&j.name, 60),
+                    kind: if bash { "bash".into() } else { plain(&j.agent, 40) },
+                    state: match j.state {
+                        mu_base::events::SubagentState::Queued => "queued",
+                        mu_base::events::SubagentState::Running => "running",
+                        mu_base::events::SubagentState::Done => "done",
+                        mu_base::events::SubagentState::Failed => "failed",
+                    }
+                    .into(),
+                    task: plain(&j.task, 240),
+                    output: plain(tail.and_then(|t| t.last()).unwrap_or(&j.last), 240),
+                    note: j.note.as_deref().map(|n| plain(n, 80)).unwrap_or_default(),
+                    model: j.model.as_deref().map(|m| plain(m, 80)).unwrap_or_default(),
+                    ports: j.ports.clone(),
+                    tools: j.tools,
+                    started: j
+                        .started
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
+    fn job_lines(&self) -> Vec<String> {
+        self.jobs
+            .iter()
+            .filter(|j| j.state.is_active())
+            .take(MAX_JOBS)
+            .map(|j| {
+                let kind = if j.kind == mu_base::events::JobKind::Bash { "bash".into() } else { plain(&j.agent, 40) };
+                let detail = self.job_tail.get(&j.name).and_then(|t| t.last()).unwrap_or(&j.last);
+                let detail = if detail.is_empty() { &j.task } else { detail };
+                format!("{kind} {}: {}", plain(&j.name, 60), plain(detail, 160))
+            })
+            .collect()
+    }
+
+    fn publish(&self, state: &watch::Sender<Snapshot>) {
+        state.send_replace(self.snapshot());
+    }
+
+    /// The rows to show: until a reconnection has caught up, the ones the last connection had.
+    fn shown(&self) -> &[Row] {
+        if !self.ready && !self.stale.is_empty() { &self.stale } else { &self.rows }
+    }
+
+    /// A new connection starts; what the last one showed stays readable until this one has caught up.
+    fn begin_connection(&mut self) {
+        self.connected = false;
+        self.ready = false;
+        self.control = false;
+        self.running = false;
+        self.open = false;
+        self.calls.clear();
+        self.earlier = None;
+        self.rows.clear();
+        self.bytes = 0;
+        self.queue.clear();
+        self.jobs.clear();
+        self.job_tail.clear();
+        self.todo.clear();
+        self.offered.clear();
+        self.requests.clear();
+        self.answering.clear();
+        self.token = None;
+    }
+
+    fn hello(&mut self, wire: u32, token: Option<String>) {
+        self.wire = wire;
+        self.token = token;
+        self.was_connected = true;
+    }
+
+    /// The connection is gone. Requests cannot be answered any more and are shown again only if the agent still
+    /// has them; messages without a receipt wait for the next connection to decide.
+    fn connection_lost(&mut self) {
+        if self.ready {
+            self.stale = std::mem::take(&mut self.rows);
+        }
+        self.rows.clear();
+        self.bytes = 0;
+        self.dropped_answers.extend(std::mem::take(&mut self.answering));
+        self.connected = false;
+        self.ready = false;
+        self.control = false;
+        self.running = false;
+        self.open = false;
+        self.calls.clear();
+        self.offered.clear();
+        self.requests.clear();
+        self.queue.clear();
+        self.jobs.clear();
+        self.job_tail.clear();
+        self.todo.clear();
+    }
+
+    fn pause(&mut self) {
+        self.connection_lost();
+        self.link = Link::Paused;
+        self.note = None;
+    }
+
+    /// The new connection has everything the agent sent. Decide the fate of each message without a receipt.
+    fn caught_up(&mut self) -> Vec<ClientLine> {
+        self.ready = true;
+        self.stale.clear();
+        self.link = Link::Live;
+        self.bytes = self.rows.iter().map(Row::weight).sum();
+        for id in std::mem::take(&mut self.dropped_answers) {
+            if !self.offered.contains_key(&id) && !self.requests.contains_key(&id) {
+                self.row(
+                    "notice",
+                    format!(
+                        "Request {id} was answered just as the connection dropped: check the conversation to see \
+                         whether the agent received it"
+                    ),
+                );
+            }
+        }
+        let same_process = self.token.is_some() && self.token == self.caught_up_token;
+        self.caught_up_token.clone_from(&self.token);
+        if self.inflight.is_empty() {
+            return Vec::new();
+        }
+        if same_process && self.control && self.wire >= RECEIPT_WIRE {
+            return self.inflight.iter().map(|(id, p)| p.line(*id)).collect();
+        }
+        self.uncertain();
+        Vec::new()
+    }
+
+    /// Reports every message without a receipt as possibly delivered. Nothing is sent again.
+    fn uncertain(&mut self) {
+        for p in std::mem::take(&mut self.inflight).into_values() {
+            self.row(
+                "notice",
+                format!("Delivery not confirmed: check the conversation before resending: {}", clip(&p.shown, 200)),
+            );
+        }
+    }
+
+    fn status(&self) -> String {
+        let base = if let Some(why) = &self.ended {
+            format!("disconnected: {why}")
+        } else if self.link == Link::Paused {
+            "paused: app in background".into()
+        } else if let Link::Reconnecting { attempt, max } = self.link {
+            if attempt == 0 { "reconnecting".into() } else { format!("reconnecting (retry {attempt} of {max})") }
+        } else if !self.connected {
+            "connecting".into()
+        } else if !self.ready {
+            "catching up".into()
+        } else if !self.control {
+            "observing".into()
+        } else if self.running {
+            "working".into()
+        } else {
+            "idle".into()
+        };
+        match (&self.note, &self.ended) {
+            (_, None) if self.ready && !self.control && self.legacy_busy => {
+                "Older agent: restart the agent to send from here.".into()
+            }
+            (Some(n), None) => format!("{base}: {n}"),
+            _ => base,
+        }
+    }
+
+    fn row(&mut self, role: &str, text: impl Into<String>) {
+        self.open = false;
+        let mut text = text.into();
+        truncate(&mut text);
+        self.bytes += text.len();
+        self.rows.push(Row::text(role, text));
+        self.trim();
+    }
+
+    fn tool_row(&mut self, run: ToolRun) {
+        self.open = false;
+        let row = Row { role: "tool".into(), text: run.line(), tool: Some(run) };
+        self.bytes += row.weight();
+        self.rows.push(row);
+        self.trim();
+    }
+
+    /// Changes the row of the call `id`, if the transcript still has it; the newest rows are the likely ones.
+    fn tool_update(&mut self, id: &str, change: impl FnOnce(&mut ToolRun)) -> bool {
+        let Some(row) = self.rows.iter_mut().rev().find(|r| r.tool.as_ref().is_some_and(|t| t.id == id)) else {
+            return false;
+        };
+        self.bytes -= row.weight();
+        if let Some(run) = row.tool.as_mut() {
+            change(run);
+            row.text = run.line();
+        }
+        self.bytes += row.weight();
+        self.trim();
+        true
+    }
+
+    fn trim(&mut self) {
+        let mut drop = 0;
+        while self.rows.len() - drop > MAX_ROWS || self.bytes > TRANSCRIPT_BYTES {
+            self.bytes -= self.rows[drop].weight();
+            drop += 1;
+        }
+        for row in self.rows.drain(..drop) {
+            if let Some(run) = row.tool {
+                self.calls.remove(&run.id);
+            }
+        }
+    }
+
+    fn text(&mut self, role: &str, chunk: &str) {
+        if self.open
+            && let Some(last) = self.rows.last_mut()
+            && last.role == role
+        {
+            if last.text.len() <= MAX_ROW_BYTES {
+                self.bytes -= last.text.len();
+                last.text.push_str(chunk);
+                truncate(&mut last.text);
+                self.bytes += last.text.len();
+                self.trim();
+            }
+            return;
+        }
+        if role == "thinking" && chunk.trim().is_empty() {
+            return;
+        }
+        self.row(role, chunk);
+        self.open = true;
+    }
+
+    fn skipped_oversized(&mut self) {
+        self.row("notice", "skipped an oversized line from the agent");
+    }
+
+    fn unreadable(&mut self) {
+        self.row("notice", "skipped an unreadable line from the agent");
+    }
+
+    fn finish(&mut self, error: Option<String>) {
+        self.ended = Some(error.unwrap_or_else(|| "session ended".into()));
+        if !self.ready && !self.stale.is_empty() {
+            self.rows = std::mem::take(&mut self.stale);
+            self.bytes = self.rows.iter().map(Row::weight).sum();
+        }
+        self.link = Link::Live;
+        self.ready = false;
+        self.control = false;
+        self.running = false;
+        self.open = false;
+        self.offered.clear();
+        self.requests.clear();
+        self.answering.clear();
+        self.queue.clear();
+        self.jobs.clear();
+        self.job_tail.clear();
+        self.todo.clear();
+        self.uncertain();
+    }
+
+    fn action(&mut self, action: Action) -> Vec<ClientLine> {
+        let line = match action {
+            Action::Prompt(text) => self.message(text, Vec::new(), false),
+            Action::Send { text, images, steer } => self.message(text, images, steer),
+            Action::Approve(id, allow) => self.approve(id, allow),
+            Action::ApproveWithSecret(id, secret) => self.approve_with_secret(id, secret),
+            Action::Suspend | Action::Resume => None,
+            Action::Interrupt => self.interrupt(),
+            Action::ClearQueue => return self.clear_queue(),
+            Action::Rename(title) => self.control_command(Command::Rename(title)),
+            Action::Respond(id, replies) => self.respond(id, replies),
+            Action::Retry => self.retry(),
+            Action::StopJob(name) => self.stop_job(name),
+            Action::SetModel(id) => self.control_command(Command::SetModel(id)),
+            Action::SetThinking(level) => self.control_command(Command::SetThinking(level)),
+            Action::EnterMode { name, prompt } => self.mode_command(Command::Mode { name, prompt }),
+            Action::ExitMode => self.mode_command(Command::ExitMode),
+            Action::Prepend { upto, events, earlier } => {
+                self.prepend(&upto, events, earlier);
+                None
+            }
+        };
+        line.into_iter().collect()
+    }
+
+    fn stop_job(&mut self, name: String) -> Option<ClientLine> {
+        if !self.jobs.iter().any(|j| j.name == name && j.state.is_active()) {
+            self.note = Some("that job is not running".into());
+            return None;
+        }
+        self.control_command(Command::KillJobs(Some(name)))
+    }
+
+    fn retry(&mut self) -> Option<ClientLine> {
+        if !self.failed || self.running {
+            self.note = Some("nothing to retry: the last turn did not fail or stop".into());
+            return None;
+        }
+        self.control_command(Command::Retry)
+    }
+
+    /// Puts a page of older history in front of the rows. A page for a token the transcript has moved past is
+    /// dropped; one that would not fit the bounded transcript is not shown, and says so where it would begin.
+    fn prepend(&mut self, upto: &str, events: Vec<AgentEvent>, earlier: Option<String>) {
+        if self.earlier.as_deref() != Some(upto) {
+            return;
+        }
+        let mut page = Model::default();
+        for e in events {
+            page.event(e);
+        }
+        if self.rows.len() + page.rows.len() >= MAX_ROWS || self.bytes + page.bytes > TRANSCRIPT_BYTES {
+            self.earlier = None;
+            self.bytes += OLDER_NOT_SHOWN.len();
+            self.rows.insert(0, Row::text("notice", OLDER_NOT_SHOWN));
+            return;
+        }
+        self.bytes += page.bytes;
+        self.rows.splice(0..0, page.rows);
+        self.earlier = earlier;
+    }
+
+    fn control_command(&mut self, command: Command) -> Option<ClientLine> {
+        if !self.ready || !self.control {
+            self.note = Some("not sent: not in control of a ready session".into());
+            return None;
+        }
+        Some(ClientLine::Command(WireCommand::Command(command)))
+    }
+
+    /// The agent refuses a mode switch while a turn runs; say so here instead of dropping it unseen.
+    fn mode_command(&mut self, command: Command) -> Option<ClientLine> {
+        if self.running {
+            self.note = Some("not sent: finish or interrupt the running turn before changing mode".into());
+            return None;
+        }
+        self.control_command(command)
+    }
+
+    fn interrupt(&mut self) -> Option<ClientLine> {
+        if !self.running {
+            self.note = Some("nothing is running".into());
+            return None;
+        }
+        self.control_command(Command::Cancel)
+    }
+
+    fn clear_queue(&mut self) -> Vec<ClientLine> {
+        if self.queue.is_empty() {
+            self.note = Some("the queue is empty".into());
+            return Vec::new();
+        }
+        let n = self.queue.len();
+        (0..n).filter_map(|_| self.control_command(Command::PopQueue)).collect()
+    }
+
+    fn respond(&mut self, id: u64, replies: Vec<ReplyChoice>) -> Option<ClientLine> {
+        let Some(offered) = self.requests.get(&id).filter(|_| !self.answering.contains(&id)) else {
+            self.note = Some(format!("request {id} is not pending"));
+            return None;
+        };
+        let line = if replies.is_empty() { Ok(offered.dismiss(id)) } else { offered.answer(id, &replies) };
+        match line {
+            Ok(line) => {
+                self.answering.insert(id);
+                Some(line)
+            }
+            Err(why) => {
+                self.note = Some(format!("not sent: {why}"));
+                None
+            }
+        }
+    }
+
+    fn message(&mut self, text: String, images: Vec<Image>, steer: bool) -> Option<ClientLine> {
+        let refuse = if text.trim().is_empty() && images.is_empty() {
+            Some("empty prompt")
+        } else if text.len() > MAX_PROMPT_BYTES {
+            Some("prompt too large")
+        } else if self.link == Link::Paused {
+            Some("the app is in the background")
+        } else if matches!(self.link, Link::Reconnecting { .. }) && !self.ready {
+            Some("reconnecting")
+        } else if !self.ready {
+            Some("still catching up")
+        } else if !self.control {
+            Some("another client controls the session")
+        } else {
+            None
+        };
+        if let Some(why) = refuse {
+            self.note = Some(format!("not sent: {why}"));
+            return None;
+        }
+        self.last_id += 1;
+        let id = self.last_id;
+        let shown = if text.trim().is_empty() { format!("[{} image(s)]", images.len()) } else { text.clone() };
+        let input = UserInput { text, images, command: None };
+        let kind = match (self.running, steer) {
+            (false, _) => Kind::Prompt,
+            (true, true) => Kind::Steer,
+            (true, false) => Kind::FollowUp,
+        };
+        let pending = Pending { shown, kind, input };
+        let line = pending.line(id);
+        self.inflight.insert(id, pending);
+        self.note = Some("sending".into());
+        Some(line)
+    }
+
+    fn approve_with_secret(&mut self, id: u64, secret: SecretText) -> Option<ClientLine> {
+        let asks = self.offered.get(&id).is_some_and(|o| o.secret.is_some());
+        let text = secret.0.as_str();
+        let problem = if !asks || self.answering.contains(&id) {
+            Some(format!("approval {id} does not take a secret"))
+        } else if text.is_empty() {
+            Some("the secret is empty".into())
+        } else if text.len() > MAX_SECRET_BYTES || text.chars().any(char::is_control) {
+            Some("the secret is too long or has control characters".into())
+        } else if !self.control || !self.ready {
+            Some("not in control of a ready session".into())
+        } else {
+            None
+        };
+        if let Some(why) = problem {
+            self.note = Some(format!("not sent: {why}"));
+            return None;
+        }
+        self.answering.insert(id);
+        let decision = ApprovalDecision::Allow {
+            scope: ApprovalScope::Once,
+            note: None,
+            patterns: None,
+            model: None,
+            secret: Some(mu_common::secret::Secret::new(text.to_owned())),
+        };
+        Some(ClientLine::Command(WireCommand::Approval { id, decision }))
+    }
+
+    fn approve(&mut self, id: u64, allow: bool) -> Option<ClientLine> {
+        if !self.offered.contains_key(&id) || self.answering.contains(&id) {
+            self.note = Some(format!("approval {id} is not pending"));
+            return None;
+        }
+        if allow && self.offered[&id].secret.is_some() {
+            self.note = Some("not sent: this approval needs its secret".into());
+            return None;
+        }
+        self.answering.insert(id);
+        let decision = if allow {
+            ApprovalDecision::Allow {
+                scope: ApprovalScope::Once,
+                note: None,
+                patterns: None,
+                model: None,
+                secret: None,
+            }
+        } else {
+            ApprovalDecision::Deny { note: None }
+        };
+        Some(ClientLine::Command(WireCommand::Approval { id, decision }))
+    }
+
+    fn agent_line(&mut self, line: AgentLine) -> Result<(Vec<ClientLine>, Flow)> {
+        let mut out = Vec::new();
+        let mut flow = Flow::Go;
+        match line {
+            AgentLine::Event(e) => flow = self.wire_event(e, &mut out),
+            AgentLine::Receipt { id, accepted } => self.receipt(id, accepted),
+            AgentLine::Error(e) => bail!("the agent reported an error: {e}"),
+            AgentLine::Hello { .. }
+            | AgentLine::Busy { .. }
+            | AgentLine::HostReply { .. }
+            | AgentLine::Pushed { .. }
+            | AgentLine::TunnelLine { .. }
+            | AgentLine::TunnelClose { .. } => {}
+        }
+        Ok((out, flow))
+    }
+
+    fn receipt(&mut self, id: u64, accepted: bool) {
+        let Some(pending) = self.inflight.remove(&id) else { return };
+        if accepted {
+            self.note = None;
+        } else {
+            self.row("notice", format!("The agent refused the message: {}", clip(&pending.shown, 200)));
+            self.note = Some("message refused".into());
+        }
+    }
+
+    fn wire_event(&mut self, e: WireEvent, out: &mut Vec<ClientLine>) -> Flow {
+        match e {
+            WireEvent::Event(e) => return self.event(e),
+            WireEvent::CaughtUp => out.extend(self.caught_up()),
+            WireEvent::Pending { ids } => {
+                self.offered.retain(|id, _| ids.contains(id));
+                self.requests.retain(|id, _| ids.contains(id));
+                self.answering.retain(|id| ids.contains(id));
+            }
+            WireEvent::Approve { id, request } => match offer(&request, self.wire >= SECRET_WIRE) {
+                Ok(offer) => {
+                    self.answering.remove(&id);
+                    self.offered.insert(id, offer);
+                }
+                Err(why) => self.row(
+                    "notice",
+                    format!(
+                        "Approval for {} not offered here ({why}): answer it from another client",
+                        clip(&request.tool, 60)
+                    ),
+                ),
+            },
+            WireEvent::Answered { id, summary, host, answer, .. } => {
+                self.offered.remove(&id);
+                self.requests.remove(&id);
+                self.answering.remove(&id);
+                let by = if host.is_empty() { "a client" } else { host.as_str() };
+                self.row(
+                    "notice",
+                    format!("{} answered: {} ({})", clip(by, 60), clip(&answer, 200), clip(&summary, 200)),
+                );
+            }
+            WireEvent::Ask { id, questions } => match requests::offer_ask(id, questions) {
+                Ok(o) => self.offer_request(id, o),
+                Err(why) => self.row(
+                    "notice",
+                    format!("The agent asks a question not offered here ({why}): answer it from another client"),
+                ),
+            },
+            WireEvent::Review { id, request } => match requests::offer_review(id, request) {
+                Ok(o) => self.offer_request(id, o),
+                Err(why) => self.row(
+                    "notice",
+                    format!("The agent asks for a review not offered here ({why}): answer it from another client"),
+                ),
+            },
+            // Both fall back when the handle is dropped; only the controller may say so.
+            WireEvent::PtyOpen { id, .. } | WireEvent::WebSetup { id } => {
+                if self.control {
+                    out.push(ClientLine::Command(WireCommand::Dropped { id }));
+                }
+            }
+            WireEvent::Detached { reason } => {
+                self.row("notice", format!("detached: {}", clip(&reason, 200)));
+                self.control = false;
+                self.note = Some("session taken by another client".into());
+                return Flow::Done;
+            }
+            WireEvent::Demoted { host, .. } => {
+                self.control = false;
+                self.row("notice", format!("{} took control: this device now observes", clip(&host, 60)));
+            }
+        }
+        Flow::Go
+    }
+
+    fn offer_request(&mut self, id: u64, o: Offered) {
+        self.answering.remove(&id);
+        self.requests.insert(id, o);
+    }
+
+    fn event(&mut self, e: AgentEvent) -> Flow {
+        match e {
+            AgentEvent::Queue(q) => {
+                let line = |i: &UserInput| match i.images.len() {
+                    0 => plain(&i.text, 200),
+                    n => format!("{} [+{n} image(s)]", plain(&i.text, 200)),
+                };
+                self.queue = q.steer.iter().chain(&q.follow_up).take(MAX_QUEUE).map(line).collect();
+            }
+            AgentEvent::QueuedDropped(inputs) => {
+                for i in inputs {
+                    self.row("notice", format!("Queued message not taken by the turn: {}", clip(&i.text, 200)));
+                }
+            }
+            AgentEvent::Jobs(jobs) => {
+                // Keep the last output on completion, but not when the agent reuses a job name.
+                let visible = Self::visible_jobs(&jobs);
+                self.job_tail.retain(|name, _| {
+                    visible.iter().any(|j| {
+                        &j.name == name
+                            && self.jobs.iter().find(|old| &old.name == name).is_none_or(|old| old.started == j.started)
+                    })
+                });
+                self.jobs = jobs;
+            }
+            AgentEvent::JobOutput { id, tail } => {
+                let lines: Vec<String> = tail.lines().filter(|l| !l.trim().is_empty()).map(|l| plain(l, 200)).collect();
+                let from = lines.len().saturating_sub(MAX_TAIL_LINES);
+                if self.job_tail.len() < MAX_JOBS || self.job_tail.contains_key(&id) {
+                    self.job_tail.insert(id, lines[from..].to_vec());
+                }
+            }
+            AgentEvent::Todo(v) => self.todo = serde_json::from_value(v).unwrap_or_default(),
+            AgentEvent::Earlier { upto } => self.earlier = Some(upto),
+            AgentEvent::Status(s) => self.agent_status = Some(s),
+            AgentEvent::Woken { jobs, notify } => {
+                let why = match (jobs, notify) {
+                    (true, true) => " · a finished job and a message",
+                    (true, false) => " · a finished job",
+                    (false, true) => " · a message",
+                    (false, false) => "",
+                };
+                self.row("woken", format!("Turn started without a prompt{why}"));
+            }
+            AgentEvent::UserPrompt { text, command, .. } => {
+                self.failed = false;
+                let shown = command.unwrap_or_else(|| match skill_call(&text) {
+                    Some(call) if call.args.is_empty() => format!("/skill:{}", call.name),
+                    Some(call) => format!("/skill:{} {}", call.name, call.args),
+                    None => text,
+                });
+                self.row("user", shown)
+            }
+            AgentEvent::Thinking(t) => self.text("thinking", &crate::tools::strip(&t)),
+            AgentEvent::Text(t) => {
+                self.failed = false;
+                self.text("assistant", &t)
+            }
+            AgentEvent::BlockEnd => self.open = false,
+            AgentEvent::ToolCallStart { id, name, builtin } => {
+                if self.calls.len() < MAX_OPEN_CALLS && id.len() + name.len() <= 1024 {
+                    let call = Call { name, builtin, args: serde_json::Value::Null };
+                    self.tool_row(ToolRun::preparing(id.clone(), &call));
+                    let pending = OpenCall::Preparing { call, json: Default::default(), room: crate::tools::INPUT_MAX };
+                    self.calls.insert(id, pending);
+                }
+            }
+            AgentEvent::ToolCallDelta { id, json: chunk } => {
+                if let Some(OpenCall::Preparing { call, json, room }) = self.calls.get_mut(&id)
+                    && *room > 0
+                {
+                    json.push(&chunk[..chunk.floor_char_boundary((*room).min(chunk.len()))]);
+                    *room = room.saturating_sub(chunk.len());
+                    if let Some(args) = json.value() {
+                        call.args = args;
+                        let run = ToolRun::preparing(id.clone(), call);
+                        self.tool_update(&id, |current| *current = run);
+                    }
+                }
+            }
+            AgentEvent::ToolStart { id, name, args, builtin } => {
+                self.failed = false;
+                let call = Call { name, builtin, args };
+                let run = ToolRun::start(id.clone(), &call);
+                let streamed = self.calls.remove(&id).is_some();
+                if self.calls.len() < MAX_OPEN_CALLS && id.len() + call.name.len() <= 1024 {
+                    self.calls.insert(id.clone(), OpenCall::Running(call.retained(&run)));
+                }
+                if !streamed || !self.tool_update(&id, |current| *current = run.clone()) {
+                    self.tool_row(run);
+                }
+            }
+            AgentEvent::ToolOutput { id, chunk } => {
+                self.tool_update(&id, |run| run.append(&chunk));
+            }
+            AgentEvent::ToolSkipped { id } => {
+                self.calls.remove(&id);
+                self.tool_update(&id, ToolRun::skipped);
+            }
+            AgentEvent::ToolEnd { id, name, output } => {
+                let call = match self.calls.remove(&id) {
+                    Some(OpenCall::Running(call) | OpenCall::Preparing { call, .. }) => call,
+                    None => Call::unseen(&name),
+                };
+                if !self.tool_update(&id, |run| run.finish(&call, &output)) {
+                    let mut run = ToolRun::start(id, &call);
+                    run.finish(&call, &output);
+                    self.tool_row(run);
+                }
+            }
+            AgentEvent::Notice(n) if !n.is_empty() => self.row("notice", clip(&n, 1000)),
+            AgentEvent::Error(e) => {
+                self.failed = true;
+                self.row("error", clip(&e, 2000))
+            }
+            AgentEvent::Retry { attempt, max_attempts, reason, .. } => {
+                self.row("notice", format!("retrying ({attempt}/{max_attempts}): {}", clip(&reason, 200)));
+            }
+            AgentEvent::TurnStart => {
+                self.running = true;
+                self.failed = false;
+                self.open = false;
+            }
+            AgentEvent::TurnEnd { aborted } => {
+                self.running = false;
+                self.open = false;
+                if aborted {
+                    self.failed = true;
+                    self.row("notice", "turn aborted");
+                }
+            }
+            AgentEvent::Role { control, controller } => {
+                self.control = control;
+                if let Some(c) = controller.filter(|_| !control && !self.legacy_busy) {
+                    self.row("notice", format!("{} controls this session: this device observes", clip(&c.host, 60)));
+                }
+            }
+            AgentEvent::Exit => {
+                self.row("notice", "the agent exited");
+                return Flow::Done;
+            }
+            _ => {}
+        }
+        Flow::Go
+    }
+}
+
+/// Never offer an approval from a clipped or redacted preview.
+fn offer(r: &ApprovalRequest, secrets: bool) -> Result<Offer, &'static str> {
+    let secret = match r.secret.as_deref() {
+        None => None,
+        Some(_) if !secrets => return Err("it asks for a secret this agent's wire cannot take"),
+        Some(s) => Some(secret_prompt(s)?),
+    };
+    if [&r.tool, &r.call_id, &r.title, &r.body].iter().any(|s| s.trim().is_empty()) {
+        return Err("its details are incomplete");
+    }
+    let from = r.from.as_deref().unwrap_or("");
+    if r.title.len() + r.reason.len() + r.body.len() + from.len() > MAX_APPROVAL_BYTES {
+        return Err("it is too large to review here");
+    }
+    let hides = |c: char| hides(c) && !matches!(c, '\n' | '\t');
+    if [&r.tool, &r.title, &r.reason, &r.body, &from.to_owned()].iter().any(|s| s.chars().any(hides)) {
+        return Err("its text has hidden characters");
+    }
+    let mut text = String::new();
+    if !from.is_empty() {
+        text.push_str(&format!("From subagent {from}\n"));
+    }
+    text.push_str(&r.title);
+    if !r.reason.trim().is_empty() {
+        text.push('\n');
+        text.push_str(&r.reason);
+    }
+    text.push_str("\n\n");
+    text.push_str(&r.body);
+    Ok(Offer { text, secret })
+}
+
+/// The label, variable and place a secret is for, shown beside its field: all of it must be readable as typed.
+fn secret_prompt(s: &mu_base::permissions::SecretRequest) -> Result<SecretPrompt, &'static str> {
+    let env_ok = !s.env.is_empty()
+        && s.env.len() <= 64
+        && !s.env.starts_with(|c: char| c.is_ascii_digit())
+        && s.env.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !env_ok || s.label.trim().is_empty() {
+        return Err("its secret request is incomplete");
+    }
+    if s.label.len() > 120 || s.cwd.len() > 400 || s.host.len() > 200 {
+        return Err("its secret request is too large to review here");
+    }
+    if [&s.label, &s.cwd, &s.host].iter().any(|t| t.chars().any(hides)) {
+        return Err("its secret request has hidden characters");
+    }
+    Ok(SecretPrompt { label: s.label.clone(), env: s.env.clone(), cwd: s.cwd.clone(), host: s.host.clone() })
+}
+
+/// Control and bidirectional or zero-width characters, which can make displayed text lie.
+pub(crate) fn hides(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}')
+}
+
+fn truncate(text: &mut String) {
+    if text.len() > MAX_ROW_BYTES {
+        text.truncate(text.floor_char_boundary(MAX_ROW_BYTES));
+        text.push_str("… [truncated]");
+        text.shrink_to_fit();
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mu_base::permissions::SecretRequest;
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    async fn within<T>(f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(LIMIT, f).await.expect("timed out")
+    }
+
+    struct Fake {
+        lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
+        writer: WriteHalf<DuplexStream>,
+    }
+
+    impl Fake {
+        async fn recv(&mut self) -> ClientLine {
+            let line = within(self.lines.next_line()).await.unwrap().expect("client closed");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn raw(&mut self, bytes: &[u8]) {
+            self.writer.write_all(bytes).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn send(&mut self, line: AgentLine) {
+            let mut text = to_line(&line);
+            text.push('\n');
+            self.raw(text.as_bytes()).await;
+        }
+
+        async fn event(&mut self, e: AgentEvent) {
+            self.send(AgentLine::Event(WireEvent::Event(e))).await;
+        }
+
+        async fn wire(&mut self, e: WireEvent) {
+            self.send(AgentLine::Event(e)).await;
+        }
+
+        async fn hello(&mut self) {
+            self.hello_as(WIRE, None).await;
+        }
+
+        /// A hello at `wire` from the agent process `token`; `None` and `""` say nothing about the process.
+        async fn hello_as(&mut self, wire: u32, token: Option<&str>) {
+            let host = token.map_or_else(|| serde_json::json!({}), |t| serde_json::json!({ "process_token": t }));
+            self.send(AgentLine::Hello { wire, min_wire: Some(MIN_WIRE), version: "test".into(), host }).await;
+        }
+
+        /// The catch-up of an idle session that this client controls.
+        async fn control(&mut self) {
+            self.event(AgentEvent::Role { control: true, controller: None }).await;
+            self.wire(WireEvent::Pending { ids: vec![] }).await;
+            self.wire(WireEvent::CaughtUp).await;
+        }
+    }
+
+    impl Fake {
+        fn new(far: DuplexStream) -> Self {
+            let (r, writer) = tokio::io::split(far);
+            Self { lines: BufReader::new(r).lines(), writer }
+        }
+    }
+
+    /// No retries: a lost connection ends the session.
+    const NO_RETRY: Retry = Retry { attempts: 0, first: Duration::ZERO, max: Duration::ZERO };
+    const THREE_RETRIES: Retry = Retry { attempts: 3, first: Duration::ZERO, max: Duration::ZERO };
+
+    struct Rig {
+        agent: Fake,
+        actions: mpsc::Sender<Action>,
+        state: watch::Receiver<Snapshot>,
+        done: tokio::task::JoinHandle<Result<()>>,
+        hello: ClientLine,
+        /// The connections the client opens next, in order; closing it makes every further attempt fail.
+        streams: Option<mpsc::UnboundedSender<DuplexStream>>,
+    }
+
+    impl Rig {
+        async fn start(take: bool) -> Self {
+            Self::start_with(take, MAX_FRAME, NO_RETRY).await
+        }
+
+        async fn start_with(take: bool, max_frame: usize, retry: Retry) -> Self {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let (actions, rx) = mpsc::channel(8);
+            let (tx, state) = watch::channel(Snapshot::default());
+            let (streams, queue) = mpsc::unbounded_channel();
+            streams.send(near).unwrap();
+            let queue = std::sync::Arc::new(tokio::sync::Mutex::new(queue));
+            let connect = move || {
+                let queue = queue.clone();
+                async move {
+                    let stream = queue.lock().await.recv().await.ok_or_else(|| anyhow!("no route to the host"))?;
+                    Ok((stream, ()))
+                }
+            };
+            let done = tokio::spawn(run_with(connect, take, rx, tx, max_frame, HELLO_WAIT, retry));
+            let mut agent = Fake::new(far);
+            let hello = agent.recv().await;
+            Self { agent, actions, state, done, hello, streams: Some(streams) }
+        }
+
+        /// A rig that reconnects up to three times at once.
+        async fn retrying() -> Self {
+            Self::start_with(false, MAX_FRAME, THREE_RETRIES).await
+        }
+
+        /// The agent's side of the connection drops.
+        async fn drop_link(&mut self) {
+            self.agent.writer.shutdown().await.unwrap();
+        }
+
+        /// The client's next connection; returns its hello.
+        async fn reconnect(&mut self) -> ClientLine {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            self.streams.as_ref().unwrap().send(near).unwrap();
+            self.agent = Fake::new(far);
+            self.agent.recv().await
+        }
+
+        async fn ready() -> Self {
+            let mut rig = Self::start(false).await;
+            rig.agent.hello().await;
+            rig.agent.control().await;
+            rig.until(|s| s.ready).await;
+            rig
+        }
+
+        async fn until(&mut self, f: impl Fn(&Snapshot) -> bool) -> Snapshot {
+            within(self.state.wait_for(|s| f(s))).await.unwrap().clone()
+        }
+
+        async fn wire(&mut self, e: WireEvent) {
+            self.agent.wire(e).await;
+        }
+
+        async fn act(&self, a: Action) {
+            self.actions.send(a).await.unwrap();
+        }
+    }
+
+    fn request(body: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            tool: "bash".into(),
+            call_id: "c1".into(),
+            title: "bash: ls".into(),
+            reason: "needs approval".into(),
+            body: body.into(),
+            from: None,
+            grant: None,
+            models: vec![],
+            secret: None,
+        }
+    }
+
+    fn approval_decision(line: ClientLine) -> (u64, ApprovalDecision) {
+        match line {
+            ClientLine::Command(WireCommand::Approval { id, decision }) => (id, decision),
+            _ => panic!("expected an approval"),
+        }
+    }
+
+    fn roles(s: &Snapshot) -> Vec<(&str, &str)> {
+        s.rows.iter().map(|r| (r.role.as_str(), r.text.as_str())).collect()
+    }
+
+    #[tokio::test]
+    async fn hello_asks_for_control_without_force() {
+        let rig = Rig::start(false).await;
+        let ClientLine::Hello { wire, take, role, history, host_only, client, .. } = &rig.hello else { panic!() };
+        assert_eq!(*wire, WIRE);
+        assert!(!*take && !*host_only && !client.is_empty());
+        assert_eq!(*role, WireRole::Control);
+        assert_eq!(*history, History::Recent(HISTORY_BYTES));
+        let rig = Rig::start(true).await;
+        assert!(matches!(rig.hello, ClientLine::Hello { take: true, .. }));
+    }
+
+    #[test]
+    fn bounds_long_rows_and_keeps_recent_text_on_character_boundaries() {
+        let mut model = Model::default();
+        for _ in 0..10 {
+            model.row("user", "🚀".repeat(MAX_ROW_BYTES / 4));
+        }
+        model.text("assistant", "hi");
+        model.text("assistant", &"🚀".repeat(MAX_ROW_BYTES / 4));
+        let view = model.snapshot();
+        assert!(view.rows.iter().map(|r| r.text.len()).sum::<usize>() <= TRANSCRIPT_BYTES);
+        assert!(view.rows.last().unwrap().text.ends_with("[truncated]"));
+    }
+
+    #[tokio::test]
+    async fn an_older_busy_host_opens_as_an_observer_with_the_conversation_and_a_restart_hint() {
+        let mut rig = Rig::start_with(false, MAX_FRAME, THREE_RETRIES).await;
+        assert!(matches!(rig.hello, ClientLine::Hello { take: false, role: WireRole::Control, .. }));
+        rig.agent.send(AgentLine::Busy { host: "laptop".into(), since: 7 }).await;
+        let hello = rig.reconnect().await;
+        assert!(matches!(hello, ClientLine::Hello { take: false, reconnect: false, role: WireRole::Observe, .. }));
+        rig.agent.hello_as(WIRE, Some("p")).await;
+        let controller =
+            mu_base::live::ClientInfo { host: "laptop".into(), since: 7, client_id: None, observer: false };
+        rig.agent.event(AgentEvent::Role { control: false, controller: Some(controller) }).await;
+        rig.agent.event(AgentEvent::Text("live".into())).await;
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert!(!s.control && s.rows.iter().any(|r| r.text == "live"), "{:?}", s.rows);
+        assert!(s.status.contains("restart the agent to send"), "{}", s.status);
+        assert!(!s.status.contains("observing") && !s.status.contains("take"), "{}", s.status);
+        assert!(!s.rows.iter().any(|r| r.role == "notice"), "no second banner: {:?}", s.rows);
+        rig.act(Action::Prompt("blocked".into())).await;
+        let s = rig.until(|s| s.status.contains("restart the agent")).await;
+        assert!(!s.status.contains("not sent"), "one explanation, shown once: {}", s.status);
+        rig.drop_link().await;
+        let hello = rig.reconnect().await;
+        assert!(matches!(hello, ClientLine::Hello { role: WireRole::Control, take: false, .. }));
+        ready_at(&mut rig, Some("updated")).await;
+        rig.act(Action::Prompt("after restart".into())).await;
+        sent_message(&mut rig).await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_answer_to_an_observer_is_an_error() {
+        let mut rig = Rig::start_with(false, MAX_FRAME, THREE_RETRIES).await;
+        rig.agent.send(AgentLine::Busy { host: "laptop".into(), since: 7 }).await;
+        rig.reconnect().await;
+        rig.agent.send(AgentLine::Busy { host: "laptop".into(), since: 7 }).await;
+        let err = within(rig.done).await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("refused to share"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_peer_without_a_common_wire() {
+        let mut rig = Rig::start(false).await;
+        rig.agent
+            .send(AgentLine::Hello { wire: 3, min_wire: Some(3), version: "old".into(), host: serde_json::json!({}) })
+            .await;
+        assert!(within(rig.done).await.unwrap().unwrap_err().to_string().contains("behind"));
+    }
+
+    #[tokio::test]
+    async fn streams_text_in_place_and_echoes_prompts() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello().await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        rig.agent.event(AgentEvent::user_prompt("earlier")).await;
+        rig.agent.event(AgentEvent::Text("old ".into())).await;
+        rig.agent.event(AgentEvent::Text("reply".into())).await;
+        let s = rig.state.borrow().clone();
+        assert!(!s.ready, "not ready before the catch-up ends");
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert_eq!(roles(&s), [("user", "earlier"), ("assistant", "old reply")]);
+        assert!(s.control && s.status == "idle");
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.agent.event(AgentEvent::Text("par".into())).await;
+        rig.agent.event(AgentEvent::Text("tial".into())).await;
+        let s = rig.until(|s| s.rows.last().is_some_and(|r| r.text == "partial")).await;
+        assert_eq!(s.rows.len(), 3, "partial text joins the open row");
+        assert_eq!(s.status, "working");
+        rig.agent.event(AgentEvent::BlockEnd).await;
+        rig.agent.event(AgentEvent::Text("new".into())).await;
+        let s = rig.until(|s| s.rows.len() == 4).await;
+        assert_eq!(s.rows[3].text, "new");
+    }
+
+    #[test]
+    fn streamed_calls_keep_one_identity_and_only_show_user_facing_text() {
+        let mut model = Model::new();
+        model.event(AgentEvent::UserPrompt {
+            text: "private command expansion".into(),
+            images: vec![],
+            command: Some("/check".into()),
+        });
+        model.event(AgentEvent::ToolCallStart { id: "a".into(), name: "bash".into(), builtin: true });
+        model.event(AgentEvent::ToolCallDelta { id: "a".into(), json: r#"{"command":"cargo te"#.into() });
+        assert_eq!(roles(&model.snapshot()), [("user", "/check"), ("tool", "Run cargo te")]);
+        model.event(AgentEvent::ToolStart {
+            id: "a".into(),
+            name: "bash".into(),
+            args: serde_json::json!({"command":"cargo test"}),
+            builtin: true,
+        });
+        model.event(AgentEvent::ToolOutput { id: "a".into(), chunk: "building".into() });
+        assert_eq!(model.snapshot().rows[1].tool.as_ref().unwrap().output, "building");
+        model.event(AgentEvent::ToolEnd {
+            id: "a".into(),
+            name: "bash".into(),
+            output: mu_base::tool::ToolOutput::ok("passed"),
+        });
+        let snapshot = model.snapshot();
+        assert_eq!(roles(&snapshot), [("user", "/check"), ("tool", "Ran cargo test")]);
+        let run = snapshot.rows[1].tool.as_ref().unwrap();
+        assert_eq!((run.id.as_str(), run.output.as_str()), ("a", "passed"));
+    }
+
+    #[test]
+    fn a_long_running_tool_finishes_in_place_after_other_work() {
+        let mut model = Model::default();
+        model.event(AgentEvent::ToolStart {
+            id: "long".into(),
+            name: "bash".into(),
+            args: serde_json::json!({"command":"cargo test"}),
+            builtin: true,
+        });
+        for _ in 0..500 {
+            model.event(AgentEvent::Notice("progress".into()));
+        }
+        model.event(AgentEvent::ToolEnd {
+            id: "long".into(),
+            name: "bash".into(),
+            output: mu_base::tool::ToolOutput::ok("passed"),
+        });
+        let snapshot = model.snapshot();
+        let tools: Vec<_> = snapshot.rows.iter().filter_map(|row| row.tool.as_ref()).collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].input, "cargo test");
+        assert_eq!(tools[0].output, "passed");
+    }
+
+    #[test]
+    fn thinking_chunks_are_one_row_until_something_else_arrives() {
+        let mut model = Model::new();
+        for chunk in ["first\n", "second"] {
+            model.event(AgentEvent::Thinking(chunk.into()));
+        }
+        model.event(AgentEvent::Text("answer".into()));
+        model.event(AgentEvent::Thinking("again".into()));
+        model.event(AgentEvent::BlockEnd);
+        model.event(AgentEvent::Thinking("later".into()));
+        let s = model.snapshot();
+        assert_eq!(
+            roles(&s),
+            [("thinking", "first\nsecond"), ("assistant", "answer"), ("thinking", "again"), ("thinking", "later")]
+        );
+        assert!(s.rows.iter().all(|r| r.tool.is_none()));
+    }
+
+    #[test]
+    fn a_skill_prompt_shows_the_skill_and_its_arguments_not_its_text() {
+        let mut model = Model::new();
+        let skill = "<skill name=\"steward\" path=\"/x/SKILL.md\">\n# Body\n\nmore\n</skill>";
+        model.event(AgentEvent::user_prompt(skill));
+        model.event(AgentEvent::user_prompt(format!("{skill}\n\nnext keyboard")));
+        model.event(AgentEvent::user_prompt("plain"));
+        let s = model.snapshot();
+        assert_eq!(
+            roles(&s),
+            [("user", "/skill:steward"), ("user", "/skill:steward next keyboard"), ("user", "plain")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_is_one_row_that_gets_its_output_and_outcome() {
+        use mu_base::tool::ToolOutput;
+        let mut rig = Rig::ready().await;
+        let start = |id: &str| AgentEvent::ToolStart {
+            id: id.into(),
+            name: "bash".into(),
+            args: serde_json::json!({"command": "cargo test\nls"}),
+            builtin: true,
+        };
+        rig.agent.event(start("a")).await;
+        rig.agent.event(AgentEvent::ToolOutput { id: "a".into(), chunk: "\u{1b}[32mcompiling\u{1b}[0m".into() }).await;
+        let s =
+            rig.until(|s| s.rows.last().is_some_and(|r| r.tool.as_ref().is_some_and(|t| !t.output.is_empty()))).await;
+        let run = s.rows[0].tool.clone().unwrap();
+        assert_eq!((run.status, run.output.as_str()), (crate::tools::ToolStatus::Running, "compiling"));
+        assert_eq!(s.rows[0].text, "Run cargo test");
+        assert_eq!((run.label.as_str(), run.activity.as_str(), run.facts.as_str()), ("Run", "command", "Running"));
+        let mut output = ToolOutput::ok("");
+        output.text = "{\"ok\":false,\"errors\":[\"x\"]}".into();
+        output.is_error = true;
+        rig.agent.event(AgentEvent::ToolEnd { id: "a".into(), name: "bash".into(), output }).await;
+        rig.agent.event(start("b")).await;
+        let s = rig.until(|s| s.rows.len() == 2).await;
+        let run = s.rows[0].tool.clone().unwrap();
+        assert_eq!(run.status, crate::tools::ToolStatus::Failed);
+        assert_eq!(run.output, "ok: false\nerrors: [x]");
+        assert_eq!(run.input, "cargo test\nls");
+        assert_eq!(s.rows[1].tool.as_ref().unwrap().status, crate::tools::ToolStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn prompt_is_sent_once_and_receipted() {
+        let mut rig = Rig::ready().await;
+        rig.act(Action::Prompt("hi".into())).await;
+        let ClientLine::Message { id, command: Command::Prompt(input) } = rig.agent.recv().await else { panic!() };
+        assert_eq!(input.text, "hi");
+        let s = rig.until(|s| s.status.contains("sending")).await;
+        assert!(s.rows.is_empty(), "the echo comes from the agent");
+        rig.agent.send(AgentLine::Receipt { id, accepted: true }).await;
+        rig.agent.event(AgentEvent::user_prompt("hi")).await;
+        let s = rig.until(|s| !s.rows.is_empty()).await;
+        assert_eq!(s.status, "idle");
+        assert_eq!(roles(&s), [("user", "hi")]);
+        drop(rig.actions);
+        assert!(matches!(rig.agent.recv().await, ClientLine::Detach));
+        within(rig.done).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_prompt_during_a_turn_is_a_follow_up() {
+        let mut rig = Rig::ready().await;
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.until(|s| s.status == "working").await;
+        rig.act(Action::Prompt("next".into())).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Message { command: Command::FollowUp(_), .. }));
+    }
+
+    #[tokio::test]
+    async fn refused_receipt_is_reported_and_not_resent() {
+        let mut rig = Rig::ready().await;
+        rig.act(Action::Prompt("hi".into())).await;
+        let ClientLine::Message { id, .. } = rig.agent.recv().await else { panic!() };
+        rig.agent.send(AgentLine::Receipt { id, accepted: false }).await;
+        let s = rig.until(|s| s.status.contains("refused")).await;
+        assert!(s.rows.iter().any(|r| r.text.contains("refused the message: hi")));
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_marks_unreceipted_prompts_uncertain_without_resending() {
+        let mut rig = Rig::ready().await;
+        rig.act(Action::Prompt("one".into())).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Message { .. }));
+        rig.agent.writer.shutdown().await.unwrap();
+        let err = within(rig.done).await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("connection lost"), "{err}");
+        let s = rig.state.borrow().clone();
+        assert!(
+            s.rows
+                .iter()
+                .any(|r| r.role == "notice" && r.text.contains("Delivery not confirmed") && r.text.contains("one"))
+        );
+        assert!(s.status.starts_with("disconnected") && !s.ready && !s.control);
+        assert!(within(rig.agent.lines.next_line()).await.unwrap().is_none(), "nothing was sent again");
+    }
+
+    #[tokio::test]
+    async fn approval_is_offered_answered_once_and_cleared_on_answered() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Approve { id: 9, request: request("ls -la") }).await;
+        let s = rig.until(|s| s.approval.is_some()).await;
+        let a = s.approval.unwrap();
+        assert_eq!(a.id, 9);
+        assert!(a.text.contains("bash: ls") && a.text.contains("ls -la"));
+
+        rig.act(Action::Approve(9, true)).await;
+        let (id, decision) = approval_decision(rig.agent.recv().await);
+        assert_eq!(id, 9);
+        let ApprovalDecision::Allow { scope, note, patterns, model, secret } = decision else { panic!() };
+        assert!(
+            scope == ApprovalScope::Once && note.is_none() && patterns.is_none() && model.is_none() && secret.is_none()
+        );
+        rig.until(|s| s.approval.is_none()).await;
+
+        rig.act(Action::Approve(9, false)).await;
+        rig.until(|s| s.status.contains("not pending")).await;
+        rig.agent
+            .wire(WireEvent::Answered {
+                id: 9,
+                approval: true,
+                summary: "bash: ls".into(),
+                host: "mu-ios".into(),
+                answer: "allow once".into(),
+            })
+            .await;
+        let s = rig.until(|s| s.rows.iter().any(|r| r.text.contains("answered"))).await;
+        assert!(s.approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn deny_sends_a_plain_denial() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Approve { id: 2, request: request("rm x") }).await;
+        rig.until(|s| s.approval.is_some()).await;
+        rig.act(Action::Approve(2, false)).await;
+        let (_, decision) = approval_decision(rig.agent.recv().await);
+        assert!(matches!(decision, ApprovalDecision::Deny { note: None }));
+    }
+
+    #[tokio::test]
+    async fn answered_elsewhere_clears_a_pending_approval() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Approve { id: 4, request: request("ls") }).await;
+        rig.until(|s| s.approval.is_some()).await;
+        rig.wire(WireEvent::Answered {
+            id: 4,
+            approval: true,
+            summary: String::new(),
+            host: "laptop".into(),
+            answer: "deny".into(),
+        })
+        .await;
+        let s = rig.until(|s| s.approval.is_none()).await;
+        assert!(s.rows.iter().any(|r| r.text.contains("laptop answered")));
+    }
+
+    #[tokio::test]
+    async fn unsafe_approvals_are_not_offered_and_cannot_be_answered() {
+        // A secret needs wire 36: an agent on 35 cannot take one.
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(35, None).await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready).await;
+        let mut secret = request("gh auth login");
+        secret.secret = Some(Box::new(SecretRequest {
+            label: "token".into(),
+            env: "GH_TOKEN".into(),
+            cwd: String::new(),
+            host: String::new(),
+        }));
+        let mut bidi = request("echo \u{202E}hi");
+        bidi.title = "bash: echo".into();
+        let cases = [
+            (1, secret),
+            (2, request("  ")),
+            (3, request(&"x".repeat(MAX_APPROVAL_BYTES + 1))),
+            (4, bidi),
+            (5, request("a\u{1b}[2Jb")),
+        ];
+        for (id, r) in cases {
+            rig.wire(WireEvent::Approve { id, request: r }).await;
+        }
+        let s = rig.until(|s| s.rows.len() == 5).await;
+        assert!(s.approval.is_none());
+        assert!(s.rows.iter().all(|r| r.text.contains("not offered")));
+        rig.act(Action::Approve(1, true)).await;
+        rig.until(|s| s.status.contains("not pending")).await;
+        rig.act(Action::Prompt("probe".into())).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Message { .. }), "no approval line was sent first");
+    }
+
+    #[tokio::test]
+    async fn pending_list_drops_approvals_answered_elsewhere_during_catch_up() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Approve { id: 6, request: request("ls") }).await;
+        rig.until(|s| s.approval.is_some()).await;
+        rig.wire(WireEvent::Pending { ids: vec![] }).await;
+        rig.until(|s| s.approval.is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn demotion_turns_into_observing_and_blocks_prompts_but_not_approvals() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Demoted { host: "laptop".into(), since: 1 }).await;
+        let s = rig.until(|s| !s.control).await;
+        assert_eq!(s.status, "observing");
+        rig.act(Action::Prompt("hi".into())).await;
+        rig.until(|s| s.status.contains("not sent")).await;
+        rig.wire(WireEvent::Approve { id: 3, request: request("ls") }).await;
+        rig.until(|s| s.approval.is_some()).await;
+        rig.act(Action::Approve(3, false)).await;
+        assert_eq!(approval_decision(rig.agent.recv().await).0, 3, "no prompt line came before it");
+    }
+
+    #[tokio::test]
+    async fn observer_join_stays_observing() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello().await;
+        let controller = mu_base::live::ClientInfo { host: "desk".into(), since: 1, client_id: None, observer: false };
+        rig.agent.event(AgentEvent::Role { control: false, controller: Some(controller) }).await;
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert!(!s.control && s.status == "observing");
+    }
+
+    #[tokio::test]
+    async fn oversized_and_garbage_lines_are_skipped() {
+        let mut rig = Rig::start_with(false, 1024, NO_RETRY).await;
+        rig.agent.hello().await;
+        rig.agent.raw(&[b'x'; 5000]).await;
+        rig.agent.raw(b"\nnot json\n{\"nope\":1}\n").await;
+        rig.agent.event(AgentEvent::Text("ok".into())).await;
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert_eq!(s.rows.iter().filter(|r| r.text.contains("skipped")).count(), 2);
+        assert_eq!(s.rows.last().unwrap().text, "ok");
+    }
+
+    #[tokio::test]
+    async fn detach_and_exit_end_the_session_cleanly() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Detached { reason: "taken by laptop".into() }).await;
+        within(rig.done).await.unwrap().unwrap();
+        let s = rig.state.borrow().clone();
+        assert!(s.rows.iter().any(|r| r.text.contains("taken by laptop")) && !s.control);
+
+        let mut rig = Rig::ready().await;
+        rig.agent.event(AgentEvent::Exit).await;
+        within(rig.done).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_requests_get_no_decision_and_a_pty_falls_back() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Ask { id: 1, questions: vec![] }).await;
+        rig.wire(WireEvent::PtyOpen { id: 2, tool: "t".into() }).await;
+        let s = rig.until(|s| s.rows.iter().any(|r| r.text.contains("asks a question"))).await;
+        assert!(s.request.is_none());
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Dropped { id: 2 })));
+    }
+
+    fn input(text: &str) -> mu_base::message::UserInput {
+        text.into()
+    }
+
+    fn ask(labels: &[&str], multi: bool, skippable: bool) -> mu_base::events::AskQuestion {
+        use mu_base::events::{AskOption, AskQuestion};
+        AskQuestion {
+            question: "Which?".into(),
+            context: Some("why".into()),
+            header: Some("Pick".into()),
+            options: labels
+                .iter()
+                .map(|l| AskOption { label: (*l).into(), description: None, preview: None, kind: None, artifact: None })
+                .collect(),
+            multi,
+            recommended: None,
+            confirm: false,
+            skippable,
+        }
+    }
+
+    fn review(content: &str, actions: Vec<mu_base::events::ActionSpec>) -> mu_base::events::ReviewRequest {
+        mu_base::events::ReviewRequest {
+            header: "Plan review".into(),
+            title: "Plan".into(),
+            uri: None,
+            file: None,
+            content: content.into(),
+            note: None,
+            actions,
+            default: 0,
+            models: false,
+            cancel_turn: false,
+            cancel_notice: String::new(),
+        }
+    }
+
+    fn action(id: &str, input: mu_base::events::ActionInput, disabled: bool) -> mu_base::events::ActionSpec {
+        mu_base::events::ActionSpec {
+            id: id.into(),
+            label: id.into(),
+            disabled,
+            input,
+            keeps_context: false,
+            approves: id == "approve",
+        }
+    }
+
+    fn reply(indices: &[u32], text: &str) -> ReplyChoice {
+        ReplyChoice { indices: indices.to_vec(), text: text.into() }
+    }
+
+    #[tokio::test]
+    async fn steer_follow_up_and_images_depend_on_the_turn() {
+        let mut rig = Rig::ready().await;
+        let png = mu_base::message::Image { data: "AAAA".into(), mime_type: "image/png".into(), ..Default::default() };
+        rig.act(Action::Send { text: "look".into(), images: vec![png], steer: true }).await;
+        let ClientLine::Message { id, command: Command::Prompt(i) } = rig.agent.recv().await else { panic!() };
+        assert!(i.text == "look" && i.images.len() == 1 && i.images[0].mime_type == "image/png");
+        rig.agent.send(AgentLine::Receipt { id, accepted: true }).await;
+        rig.agent.event(AgentEvent::TurnStart).await;
+        let s = rig.until(|s| s.running).await;
+        assert_eq!(s.status, "working");
+        rig.act(Action::Send { text: "left".into(), images: vec![], steer: true }).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Message { command: Command::Steer(_), .. }));
+        rig.act(Action::Send { text: "later".into(), images: vec![], steer: false }).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Message { command: Command::FollowUp(_), .. }));
+        rig.act(Action::Send { text: " ".into(), images: vec![], steer: false }).await;
+        rig.until(|s| s.status.contains("empty prompt")).await;
+    }
+
+    #[tokio::test]
+    async fn interrupt_cancels_only_a_running_turn() {
+        let mut rig = Rig::ready().await;
+        rig.act(Action::Interrupt).await;
+        rig.until(|s| s.status.contains("nothing is running")).await;
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.until(|s| s.running).await;
+        rig.act(Action::Interrupt).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::Cancel))));
+        rig.agent.event(AgentEvent::TurnEnd { aborted: true }).await;
+        rig.until(|s| !s.running).await;
+    }
+
+    #[tokio::test]
+    async fn queue_is_listed_and_cleared_one_pop_per_entry() {
+        use mu_base::events::QueueState;
+        let mut rig = Rig::ready().await;
+        rig.act(Action::ClearQueue).await;
+        rig.until(|s| s.status.contains("queue is empty")).await;
+        let q = QueueState { steer: vec![input("steer\nnow")], follow_up: vec![input("later"), input("last")] };
+        rig.agent.event(AgentEvent::Queue(q)).await;
+        let s = rig.until(|s| s.queue.len() == 3).await;
+        assert_eq!(s.queue, ["steer now", "later", "last"]);
+        rig.act(Action::ClearQueue).await;
+        for _ in 0..3 {
+            assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::PopQueue))));
+        }
+        rig.agent.event(AgentEvent::Queue(QueueState::default())).await;
+        rig.until(|s| s.queue.is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn rename_is_sent_by_the_controller_only() {
+        let mut rig = Rig::ready().await;
+        rig.act(Action::Rename("New name".into())).await;
+        let ClientLine::Command(WireCommand::Command(Command::Rename(t))) = rig.agent.recv().await else { panic!() };
+        assert_eq!(t, "New name");
+        rig.wire(WireEvent::Demoted { host: "laptop".into(), since: 1 }).await;
+        rig.until(|s| !s.control).await;
+        rig.act(Action::Rename("x".into())).await;
+        rig.until(|s| s.status.contains("not in control")).await;
+    }
+
+    #[tokio::test]
+    async fn an_ask_is_shown_answered_once_and_validated() {
+        let mut rig = Rig::ready().await;
+        let qs = vec![ask(&["a", "b"], true, false), ask(&["x"], false, true)];
+        rig.wire(WireEvent::Ask { id: 7, questions: qs }).await;
+        let s = rig.until(|s| s.request.is_some()).await;
+        let r = s.request.unwrap();
+        assert_eq!((r.id, r.title.as_str()), (7, "Pick"));
+        assert_eq!(
+            r.questions[0],
+            Question {
+                text: "why\n\nWhich?".into(),
+                options: vec!["a".into(), "b".into()],
+                multi: true,
+                artifacts: vec![None, None]
+            }
+        );
+
+        rig.act(Action::Respond(7, vec![reply(&[5], ""), reply(&[], "")])).await;
+        rig.until(|s| s.status.contains("not sent")).await;
+        rig.act(Action::Respond(7, vec![reply(&[1, 0], "go"), reply(&[], "")])).await;
+        let ClientLine::Command(WireCommand::Answer { id: 7, answers: Some(a) }) = rig.agent.recv().await else {
+            panic!("the invalid answer was not sent first")
+        };
+        assert!(
+            matches!(&a[0], mu_base::events::Answer::Noted { picks, note } if picks == &["b", "a"] && note == "go")
+        );
+        assert!(matches!(a[1], mu_base::events::Answer::Skipped));
+        rig.until(|s| s.request.is_none()).await;
+        rig.act(Action::Respond(7, vec![])).await;
+        rig.until(|s| s.status.contains("not pending")).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_can_be_dismissed_and_answered_elsewhere() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Ask { id: 1, questions: vec![ask(&["a"], false, false)] }).await;
+        rig.until(|s| s.request.is_some()).await;
+        rig.act(Action::Respond(1, vec![])).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Answer { id: 1, answers: None })));
+        rig.wire(WireEvent::Ask { id: 2, questions: vec![ask(&["a"], false, false)] }).await;
+        rig.until(|s| s.request.as_ref().is_some_and(|r| r.id == 2)).await;
+        rig.wire(WireEvent::Answered {
+            id: 2,
+            approval: false,
+            summary: String::new(),
+            host: "laptop".into(),
+            answer: "a".into(),
+        })
+        .await;
+        rig.until(|s| s.request.is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn a_review_shows_the_whole_plan_and_decides_by_action() {
+        use mu_base::events::ActionInput::{None as NoText, Required};
+        let mut rig = Rig::ready().await;
+        let actions =
+            vec![action("approve", NoText, false), action("revise", Required, false), action("off", NoText, true)];
+        rig.wire(WireEvent::Review { id: 3, request: review("# Plan\n1. do it", actions) }).await;
+        let s = rig.until(|s| s.request.is_some()).await;
+        let r = s.request.unwrap();
+        assert_eq!(r.title, "Plan review: Plan");
+        assert_eq!(r.questions[0].text, "# Plan\n1. do it");
+        assert_eq!(r.questions[0].options, ["approve", "revise (needs text)", "off (unavailable)"]);
+
+        for bad in [reply(&[1], ""), reply(&[2], ""), reply(&[0, 1], "")] {
+            rig.act(Action::Respond(3, vec![bad])).await;
+        }
+        rig.act(Action::Respond(3, vec![reply(&[1], "shorter")])).await;
+        let ClientLine::Command(WireCommand::Decided { id: 3, choice }) = rig.agent.recv().await else {
+            panic!("only the valid choice is sent")
+        };
+        assert!(choice.id == "revise" && choice.text.as_deref() == Some("shorter") && choice.model.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_review_that_cannot_be_read_in_full_is_not_offered() {
+        use mu_base::events::ActionInput::None as NoText;
+        let mut rig = Rig::ready().await;
+        let actions = || vec![action("approve", NoText, false)];
+        rig.wire(WireEvent::Review { id: 1, request: review("plan \u{202E}txet", actions()) }).await;
+        rig.wire(WireEvent::Review { id: 2, request: review(&"x".repeat(100 << 10), actions()) }).await;
+        rig.wire(WireEvent::Review { id: 3, request: review("  ", actions()) }).await;
+        let s = rig.until(|s| s.rows.len() == 3).await;
+        assert!(s.request.is_none() && s.rows.iter().all(|r| r.text.contains("not offered")));
+        rig.act(Action::Respond(1, vec![reply(&[0], "")])).await;
+        rig.until(|s| s.status.contains("not pending")).await;
+    }
+
+    #[tokio::test]
+    async fn todo_and_job_output_follow_the_agent_and_a_job_can_be_stopped() {
+        use mu_base::events::{JobKind, SubagentState};
+        let mut rig = Rig::ready().await;
+        let todo = serde_json::json!([
+            {"name": "Build", "tasks": [
+                {"content": "compile", "status": "completed"},
+                {"content": "test", "status": "in_progress"},
+                {"content": "ship", "status": "blocked", "blocker": "needs review"}]}]);
+        rig.agent.event(AgentEvent::Todo(todo)).await;
+        let s = rig.until(|s| !s.todo.is_empty()).await;
+        let statuses: Vec<_> = s.todo[0].tasks.iter().map(|t| t.status.as_str()).collect();
+        assert_eq!(statuses, ["completed", "in_progress", "blocked"]);
+        assert_eq!(s.todo[0].tasks[2].blocker, "needs review");
+        rig.agent.event(AgentEvent::Todo(serde_json::json!([]))).await;
+        rig.until(|s| s.todo.is_empty()).await;
+
+        rig.act(Action::StopJob("j1".into())).await;
+        rig.until(|s| s.status.contains("not running")).await;
+        let job = SubagentStatus {
+            name: "j1".into(),
+            agent: "bash".into(),
+            tools: 0,
+            last: "x".into(),
+            state: SubagentState::Running,
+            kind: JobKind::Bash,
+            cwd: Default::default(),
+            task: "serve".into(),
+            started: std::time::SystemTime::UNIX_EPOCH,
+            ended: None,
+            delivered: false,
+            note: None,
+            session: None,
+            model: None,
+            changes: None,
+            progress: None,
+            ports: vec![],
+            call: None,
+            result_line: Some("done".into()),
+        };
+        rig.agent.event(AgentEvent::Jobs(vec![job])).await;
+        rig.agent.event(AgentEvent::JobOutput { id: "j1".into(), tail: "one\n\ntwo\nthree\n".into() }).await;
+        let s = rig.until(|s| s.job_details.first().is_some_and(|j| j.tail.len() == 3)).await;
+        assert_eq!(s.job_details[0].tail, ["one", "two", "three"]);
+        assert_eq!(s.job_details[0].result, "done");
+        rig.act(Action::StopJob("j1".into())).await;
+        assert!(matches!(
+            rig.agent.recv().await,
+            ClientLine::Command(WireCommand::Command(Command::KillJobs(Some(name)))) if name == "j1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn job_output_survives_completion_but_not_name_reuse() {
+        use mu_base::events::{JobKind, SubagentState};
+        let job = |name: &str, state| SubagentStatus {
+            name: name.into(),
+            agent: "worker".into(),
+            tools: 0,
+            last: "starting".into(),
+            state,
+            kind: JobKind::Bash,
+            cwd: Default::default(),
+            task: "cargo test".into(),
+            started: std::time::SystemTime::UNIX_EPOCH,
+            ended: None,
+            delivered: false,
+            note: None,
+            session: None,
+            model: None,
+            changes: None,
+            progress: None,
+            ports: vec![],
+            call: None,
+            result_line: None,
+        };
+        let mut rig = Rig::ready().await;
+        rig.agent
+            .event(AgentEvent::ToolStart {
+                id: "wait1".into(),
+                name: "wait".into(),
+                args: serde_json::json!({"ids":["j1"]}),
+                builtin: true,
+            })
+            .await;
+        rig.agent
+            .event(AgentEvent::ToolEnd {
+                id: "wait1".into(),
+                name: "wait".into(),
+                output: mu_base::tool::ToolOutput::ok("Timed out"),
+            })
+            .await;
+        let jobs = vec![job("j2", SubagentState::Done), job("j1", SubagentState::Running)];
+        rig.agent.event(AgentEvent::Jobs(jobs)).await;
+        let s = rig.until(|s| !s.jobs.is_empty()).await;
+        assert_eq!(s.jobs, ["bash j1: starting"]);
+        let poll = s.rows.last().unwrap().tool.as_ref().unwrap();
+        assert_eq!(poll.status, crate::tools::ToolStatus::Done);
+        assert!(poll.live_job.as_deref().unwrap().starts_with("Running · "));
+        let details: Vec<_> =
+            s.job_details.iter().map(|j| (j.name.as_str(), j.kind.as_str(), j.state.as_str())).collect();
+        assert_eq!(details, [("j1", "bash", "running"), ("j2", "bash", "done")]);
+        assert_eq!(s.job_details[0].task, "cargo test");
+        rig.agent.event(AgentEvent::JobOutput { id: "j1".into(), tail: "a\n\u{1b}[2Jlast line\n\n".into() }).await;
+        let s = rig.until(|s| s.jobs.first().is_some_and(|j| j.contains("last line"))).await;
+        assert_eq!(s.jobs, ["bash j1: [2Jlast line"]);
+        rig.agent.event(AgentEvent::Jobs(vec![job("j1", SubagentState::Done)])).await;
+        let s = rig.until(|s| s.jobs.is_empty()).await;
+        assert_eq!(s.job_details[0].tail, ["a", "[2Jlast line"]);
+        assert!(s.rows.last().unwrap().tool.as_ref().unwrap().live_job.is_none());
+        let mut next = job("j1", SubagentState::Running);
+        next.started += std::time::Duration::from_secs(1);
+        rig.agent.event(AgentEvent::Jobs(vec![next])).await;
+        let s = rig.until(|s| !s.jobs.is_empty()).await;
+        assert!(s.job_details[0].tail.is_empty());
+    }
+
+    #[tokio::test]
+    async fn silence_after_connecting_times_out() {
+        let (near, _far) = tokio::io::duplex(1024);
+        let (_tx, rx) = mpsc::channel(1);
+        let (state, _rx) = watch::channel(Snapshot::default());
+        let mut once = Some(near);
+        let connect = move || {
+            let stream = once.take();
+            async move { stream.map(|s| (s, ())).ok_or_else(|| anyhow!("used twice")) }
+        };
+        let err =
+            run_with(connect, false, rx, state, MAX_FRAME, Duration::from_millis(50), NO_RETRY).await.unwrap_err();
+        assert!(err.to_string().contains("no agent answered"));
+    }
+
+    fn status(thinking: &str, reasoning: bool) -> AgentEvent {
+        AgentEvent::Status(StatusSnapshot {
+            model_id: "anthropic/claude-sonnet-5-5".into(),
+            model_name: "Sonnet".into(),
+            reasoning,
+            thinking: thinking.into(),
+            session_path: Some("/s/one.jsonl".into()),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn older_history_goes_in_front_once_for_the_token_it_was_read_for() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello().await;
+        for e in [
+            AgentEvent::Earlier { upto: "e5".into() },
+            status("high", true),
+            AgentEvent::user_prompt("recent question"),
+            AgentEvent::Text("recent answer".into()),
+        ] {
+            rig.agent.event(e).await;
+        }
+        rig.agent.control().await;
+        let s = rig.until(|s| s.ready).await;
+        assert_eq!(s.earlier.as_deref(), Some("e5"));
+        assert_eq!((s.model.as_str(), s.thinking.as_str(), s.reasoning), ("Sonnet", "high", true));
+        assert_eq!(s.session_path, "/s/one.jsonl");
+        assert_eq!(roles(&s), [("user", "recent question"), ("assistant", "recent answer")]);
+
+        let page = |upto: &str, text: &str, earlier: Option<&str>| Action::Prepend {
+            upto: upto.into(),
+            events: vec![
+                AgentEvent::user_prompt(format!("{text} question")),
+                AgentEvent::Text(format!("{text} answer")),
+            ],
+            earlier: earlier.map(String::from),
+        };
+        rig.act(page("e1", "stale", None)).await;
+        rig.act(page("e5", "older", Some("e2"))).await;
+        let s = rig.until(|s| s.rows.len() == 4).await;
+        assert_eq!(s.earlier.as_deref(), Some("e2"));
+        assert_eq!(
+            roles(&s),
+            [
+                ("user", "older question"),
+                ("assistant", "older answer"),
+                ("user", "recent question"),
+                ("assistant", "recent answer")
+            ],
+            "the page for another token was dropped"
+        );
+        // A page repeats nothing: its token was consumed.
+        rig.act(page("e5", "older", Some("e2"))).await;
+        rig.act(page("e2", "oldest", None)).await;
+        let s = rig.until(|s| s.rows.len() == 6).await;
+        assert_eq!(s.earlier, None);
+        assert_eq!(s.rows[0].text, "oldest question");
+        // Streaming goes on below the prepended rows.
+        rig.agent.event(AgentEvent::Text(" more".into())).await;
+        let s = rig.until(|s| s.rows.last().is_some_and(|r| r.text.ends_with(" more"))).await;
+        assert_eq!(s.rows.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn an_observer_pages_and_a_page_that_does_not_fit_says_so_instead_of_growing_the_transcript() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello().await;
+        rig.agent.event(AgentEvent::Earlier { upto: "e5".into() }).await;
+        rig.agent.event(AgentEvent::Role { control: false, controller: None }).await;
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        rig.until(|s| s.ready && !s.control).await;
+        let big = || AgentEvent::user_prompt("x".repeat(200 << 10));
+        rig.act(Action::Prepend { upto: "e5".into(), events: vec![big()], earlier: Some("e3".into()) }).await;
+        rig.until(|s| s.rows.len() == 1).await;
+        let events: Vec<_> = (0..10).map(|_| big()).collect();
+        rig.act(Action::Prepend { upto: "e3".into(), events, earlier: Some("e1".into()) }).await;
+        let s = rig.until(|s| s.rows.first().is_some_and(|r| r.text.starts_with("Older history is not shown"))).await;
+        assert_eq!((s.earlier, s.rows.len()), (None, 2));
+    }
+
+    #[tokio::test]
+    async fn retry_is_offered_after_a_failed_or_aborted_turn_and_sent_as_the_agents_own_command() {
+        let mut rig = Rig::ready().await;
+        rig.act(Action::Retry).await;
+        rig.until(|s| s.status.contains("nothing to retry")).await;
+        assert!(!rig.state.borrow().can_retry);
+
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.agent.event(AgentEvent::Error("provider overloaded".into())).await;
+        rig.agent.event(AgentEvent::TurnEnd { aborted: false }).await;
+        let s = rig.until(|s| s.can_retry).await;
+        assert!(!s.running);
+        rig.act(Action::Retry).await;
+        let ClientLine::Command(WireCommand::Command(Command::Retry)) = rig.agent.recv().await else {
+            panic!("the refused retry was sent, or the real one was not")
+        };
+
+        rig.agent.event(AgentEvent::TurnStart).await;
+        let s = rig.until(|s| s.running).await;
+        assert!(!s.can_retry, "a running turn is not retried");
+        rig.agent.event(AgentEvent::Text("partial".into())).await;
+        rig.agent.event(AgentEvent::TurnEnd { aborted: true }).await;
+        rig.until(|s| s.can_retry).await;
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.agent.event(AgentEvent::Text("done".into())).await;
+        rig.agent.event(AgentEvent::TurnEnd { aborted: false }).await;
+        rig.until(|s| !s.running && !s.can_retry).await;
+    }
+
+    #[tokio::test]
+    async fn model_and_thinking_commands_need_control_and_follow_the_agents_status() {
+        let mut rig = Rig::ready().await;
+        rig.agent.event(status("low", true)).await;
+        rig.until(|s| s.thinking == "low").await;
+        rig.act(Action::SetThinking(Thinking::High)).await;
+        rig.act(Action::SetModel("local/tiny".into())).await;
+        assert!(matches!(
+            rig.agent.recv().await,
+            ClientLine::Command(WireCommand::Command(Command::SetThinking(Thinking::High)))
+        ));
+        assert!(matches!(
+            rig.agent.recv().await,
+            ClientLine::Command(WireCommand::Command(Command::SetModel(m))) if m == "local/tiny"
+        ));
+        rig.agent.event(status("high", false)).await;
+        let s = rig.until(|s| s.thinking == "high").await;
+        assert!(!s.reasoning, "the agent's own status decides whether thinking exists");
+
+        rig.wire(WireEvent::Demoted { host: "laptop".into(), since: 1 }).await;
+        rig.until(|s| !s.control).await;
+        rig.act(Action::SetModel("other/model".into())).await;
+        rig.until(|s| s.status.contains("not in control")).await;
+        rig.act(Action::Rename("x".into())).await;
+        rig.until(|s| s.status.contains("not in control")).await;
+    }
+
+    #[tokio::test]
+    async fn a_mode_is_the_agents_own_command_and_waits_for_an_idle_turn() {
+        let mut rig = Rig::ready().await;
+        rig.act(Action::EnterMode { name: "plan".into(), prompt: Some("go".into()) }).await;
+        rig.act(Action::ExitMode).await;
+        assert!(matches!(
+            rig.agent.recv().await,
+            ClientLine::Command(WireCommand::Command(Command::Mode { name, prompt })) if name == "plan" && prompt.as_deref() == Some("go")
+        ));
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::ExitMode))));
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.until(|s| s.running).await;
+        rig.act(Action::ExitMode).await;
+        rig.until(|s| s.status.contains("running turn")).await;
+    }
+
+    #[tokio::test]
+    async fn an_ask_names_the_artifacts_of_its_options_without_their_bytes() {
+        use mu_base::events::{Artifact, ArtifactKind};
+        let mut rig = Rig::ready().await;
+        let mut q = ask(&["image", "page", "file", "plain"], false, false);
+        let art = |kind, target: &str, blob: &str, bytes| {
+            Some(Artifact { kind, target: target.into(), blob: blob.into(), bytes, mime_type: String::new() })
+        };
+        q.options[0].artifact = art(ArtifactKind::Image, "/srv/a.png", "h1", 10);
+        q.options[1].artifact = art(ArtifactKind::Link, "https://example.com/p", "", 0);
+        q.options[2].artifact = art(ArtifactKind::Link, "/srv/out.html", "", 0);
+        rig.wire(WireEvent::Ask { id: 8, questions: vec![q] }).await;
+        let s = rig.until(|s| s.request.is_some()).await;
+        let a = &s.request.unwrap().questions[0].artifacts;
+        let kinds: Vec<_> = a.iter().map(|a| a.as_ref().map(|a| (a.kind, a.name.as_str()))).collect();
+        assert_eq!(
+            kinds,
+            [
+                Some((ArtifactType::Image, "a.png")),
+                Some((ArtifactType::Web, "https://example.com/p")),
+                Some((ArtifactType::Remote, "out.html")),
+                None
+            ]
+        );
+    }
+
+    const SYNTHETIC_SECRET: &str = "synthetic-disposable-value-0042";
+
+    fn secret_request() -> ApprovalRequest {
+        let mut r = request("gh auth status");
+        r.secret = Some(Box::new(SecretRequest {
+            label: "Test token".into(),
+            env: "TEST_TOKEN".into(),
+            cwd: "/work".into(),
+            host: "devbox".into(),
+        }));
+        r
+    }
+
+    async fn ready_at(rig: &mut Rig, token: Option<&str>) {
+        rig.agent.hello_as(WIRE, token).await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready).await;
+    }
+
+    async fn sent_message(rig: &mut Rig) -> (u64, String) {
+        let ClientLine::Message { id, command } = rig.agent.recv().await else { panic!("expected a message") };
+        let (Command::Prompt(i) | Command::FollowUp(i) | Command::Steer(i)) = command else { panic!() };
+        (id, i.text)
+    }
+
+    fn hello_of(line: &ClientLine) -> (bool, bool, String, WireRole) {
+        let ClientLine::Hello { reconnect, take, client, role, .. } = line else { panic!("expected a hello") };
+        (*reconnect, *take, client.clone(), *role)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_link_keeps_the_transcript_and_resends_unreceipted_messages_in_order_to_the_same_process() {
+        let mut rig = Rig::retrying().await;
+        let (_, _, client, _) = hello_of(&rig.hello);
+        ready_at(&mut rig, Some("proc-1")).await;
+        rig.agent.event(AgentEvent::user_prompt("earlier")).await;
+        rig.act(Action::Prompt("one".into())).await;
+        rig.act(Action::Prompt("two".into())).await;
+        let (first, _) = sent_message(&mut rig).await;
+        let (second, _) = sent_message(&mut rig).await;
+        rig.agent.send(AgentLine::Receipt { id: first, accepted: true }).await;
+        rig.until(|s| s.rows.iter().any(|r| r.text == "earlier")).await;
+        rig.drop_link().await;
+
+        let s = rig.until(|s| s.reconnecting).await;
+        assert!(s.status.starts_with("reconnecting") && !s.ready && !s.control);
+        assert!(s.rows.iter().any(|r| r.text == "earlier"), "the transcript stays readable");
+
+        // The client sends nothing but its hello until it has seen control: no force, same identity.
+        let hello = rig.reconnect().await;
+        assert_eq!(hello_of(&hello), (true, false, client, WireRole::Control));
+        let s = rig.state.borrow().clone();
+        assert!(s.rows.iter().any(|r| r.text == "earlier"), "still the old rows while catching up");
+        rig.agent.hello_as(WIRE, Some("proc-1")).await;
+        rig.agent.event(AgentEvent::user_prompt("earlier")).await;
+        rig.agent.control().await;
+        assert_eq!(sent_message(&mut rig).await, (second, "two".into()), "only the message without a receipt");
+        rig.agent.send(AgentLine::Receipt { id: second, accepted: true }).await;
+        let s = rig.until(|s| s.ready && s.status == "idle").await;
+        assert_eq!(roles(&s), [("user", "earlier")], "the replay replaced the old rows, not appended to them");
+
+        // Receipted messages are never sent again, on any later connection.
+        rig.drop_link().await;
+        rig.reconnect().await;
+        ready_at(&mut rig, Some("proc-1")).await;
+        rig.act(Action::Prompt("three".into())).await;
+        let (third, text) = sent_message(&mut rig).await;
+        assert_eq!((third, text.as_str()), (3, "three"));
+    }
+
+    #[tokio::test]
+    async fn every_unreceipted_message_is_resent_in_order_with_its_own_kind_and_id() {
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("p")).await;
+        rig.act(Action::Prompt("a".into())).await;
+        sent_message(&mut rig).await;
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.until(|s| s.running).await;
+        rig.act(Action::Prompt("b".into())).await;
+        rig.act(Action::Send { text: "c".into(), images: Vec::new(), steer: true }).await;
+        for _ in 0..2 {
+            sent_message(&mut rig).await;
+        }
+        rig.drop_link().await;
+        rig.reconnect().await;
+        ready_at(&mut rig, Some("p")).await;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let ClientLine::Message { id, command } = rig.agent.recv().await else { panic!() };
+            let kind = match command {
+                Command::Prompt(_) => "prompt",
+                Command::FollowUp(_) => "follow-up",
+                Command::Steer(_) => "steer",
+                _ => "other",
+            };
+            seen.push((id, kind));
+        }
+        assert_eq!(seen, [(1, "prompt"), (2, "follow-up"), (3, "steer")]);
+    }
+
+    #[tokio::test]
+    async fn another_process_or_no_token_reports_uncertainty_and_sends_nothing() {
+        for (before, after) in
+            [(Some("proc-1"), Some("proc-2")), (None, None), (Some("proc-1"), Some("")), (Some(""), Some(""))]
+        {
+            let mut rig = Rig::retrying().await;
+            ready_at(&mut rig, before).await;
+            rig.act(Action::Prompt("lost one".into())).await;
+            sent_message(&mut rig).await;
+            rig.drop_link().await;
+            rig.reconnect().await;
+            ready_at(&mut rig, after).await;
+            let s = rig.until(|s| s.rows.iter().any(|r| r.text.contains("Delivery not confirmed"))).await;
+            assert!(s.rows.iter().any(|r| r.text.contains("lost one")), "{before:?} {after:?}");
+            rig.act(Action::Prompt("fresh".into())).await;
+            let (id, text) = sent_message(&mut rig).await;
+            assert_eq!((id, text.as_str()), (2, "fresh"), "the next line is a new message, not the old one");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_handshake_cannot_transfer_pending_messages_to_another_process() {
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("original")).await;
+        rig.act(Action::Prompt("only for original".into())).await;
+        sent_message(&mut rig).await;
+        rig.drop_link().await;
+        rig.reconnect().await;
+        rig.agent.hello_as(WIRE, Some("replacement")).await;
+        rig.drop_link().await;
+        rig.reconnect().await;
+        ready_at(&mut rig, Some("replacement")).await;
+        rig.act(Action::Prompt("fresh".into())).await;
+        assert_eq!(sent_message(&mut rig).await.1, "fresh");
+        rig.until(|s| s.rows.iter().any(|r| r.text.contains("Delivery not confirmed"))).await;
+    }
+
+    #[tokio::test]
+    async fn an_observer_after_reconnecting_never_resends() {
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("p")).await;
+        rig.act(Action::Prompt("held".into())).await;
+        sent_message(&mut rig).await;
+        rig.drop_link().await;
+        rig.reconnect().await;
+        rig.agent.hello_as(WIRE, Some("p")).await;
+        rig.agent.event(AgentEvent::Role { control: false, controller: None }).await;
+        rig.agent.wire(WireEvent::Pending { ids: vec![] }).await;
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert!(
+            !s.control && s.rows.iter().any(|r| r.text.contains("Delivery not confirmed") && r.text.contains("held"))
+        );
+        rig.act(Action::Prompt("blocked".into())).await;
+        rig.until(|s| s.status.contains("not sent")).await;
+    }
+
+    #[tokio::test]
+    async fn an_older_host_that_gained_a_controller_while_away_comes_back_as_an_observer() {
+        let mut rig = Rig::start_with(true, MAX_FRAME, THREE_RETRIES).await;
+        assert!(matches!(rig.hello, ClientLine::Hello { take: true, .. }), "the first attach was confirmed");
+        ready_at(&mut rig, Some("p")).await;
+        rig.act(Action::Prompt("pending".into())).await;
+        sent_message(&mut rig).await;
+        rig.drop_link().await;
+        let hello = rig.reconnect().await;
+        assert!(matches!(hello, ClientLine::Hello { take: false, reconnect: true, role: WireRole::Control, .. }));
+        rig.agent.send(AgentLine::Busy { host: "laptop".into(), since: 7 }).await;
+        let hello = rig.reconnect().await;
+        assert!(matches!(hello, ClientLine::Hello { take: false, reconnect: true, role: WireRole::Observe, .. }));
+        rig.agent.hello_as(WIRE, Some("p")).await;
+        rig.agent.event(AgentEvent::Role { control: false, controller: None }).await;
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert!(!s.control && s.status.contains("restart the agent to send"), "{}", s.status);
+        assert!(s.rows.iter().any(|r| r.text.contains("Delivery not confirmed") && r.text.contains("pending")));
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_and_the_final_state_is_readable_with_uncertain_delivery() {
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("p")).await;
+        rig.agent.event(AgentEvent::user_prompt("kept")).await;
+        rig.act(Action::Prompt("unsure".into())).await;
+        sent_message(&mut rig).await;
+        rig.until(|s| s.rows.len() == 1).await;
+        rig.streams = None;
+        rig.drop_link().await;
+        let err = within(rig.done).await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("no route"), "{err}");
+        let s = rig.state.borrow().clone();
+        assert!(s.status.starts_with("disconnected") && !s.reconnecting && !s.ready);
+        assert!(s.rows.iter().any(|r| r.text == "kept"), "the last transcript is still shown");
+        assert!(s.rows.iter().any(|r| r.text.contains("Delivery not confirmed") && r.text.contains("unsure")));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_retried() {
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("p")).await;
+        rig.drop_link().await;
+        rig.reconnect().await;
+        rig.agent.send(AgentLine::Error("no such session".into())).await;
+        let err = within(rig.done).await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("no such session"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn requests_are_reconciled_after_a_drop_and_never_answered_again() {
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("p")).await;
+        rig.wire(WireEvent::Approve { id: 9, request: request("ls") }).await;
+        rig.wire(WireEvent::Approve { id: 10, request: request("pwd") }).await;
+        rig.until(|s| s.approval.is_some()).await;
+        rig.act(Action::Approve(9, true)).await;
+        approval_decision(rig.agent.recv().await);
+        rig.drop_link().await;
+        let s = rig.until(|s| s.reconnecting).await;
+        assert!(s.approval.is_none(), "an approval cannot be answered on a connection that is gone");
+        rig.reconnect().await;
+        rig.agent.hello_as(WIRE, Some("p")).await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        // Only 10 is still pending: 9 may or may not have been received before the drop.
+        rig.wire(WireEvent::Approve { id: 10, request: request("pwd") }).await;
+        rig.wire(WireEvent::Pending { ids: vec![10] }).await;
+        rig.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready && s.approval.is_some()).await;
+        assert_eq!(s.approval.unwrap().id, 10);
+        assert!(s.rows.iter().any(|r| r.text.contains("Request 9 was answered just as the connection dropped")));
+        rig.act(Action::Approve(10, false)).await;
+        let (id, _) = approval_decision(rig.agent.recv().await);
+        assert_eq!(id, 10, "request 9 was not answered again");
+    }
+
+    #[tokio::test]
+    async fn suspending_detaches_keeps_the_screen_and_reconnects_only_on_resume() {
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("p")).await;
+        rig.agent.event(AgentEvent::user_prompt("visible")).await;
+        rig.act(Action::Prompt("sent".into())).await;
+        sent_message(&mut rig).await;
+        rig.act(Action::Suspend).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Detach));
+        let s = rig.until(|s| s.paused).await;
+        assert!(s.rows.iter().any(|r| r.text == "visible") && !s.ready && !s.control);
+        rig.act(Action::Prompt("typed while away".into())).await;
+        rig.until(|s| s.status.contains("background")).await;
+        rig.act(Action::Resume).await;
+        let hello = rig.reconnect().await;
+        assert!(matches!(hello, ClientLine::Hello { reconnect: true, take: false, role: WireRole::Control, .. }));
+        rig.agent.hello_as(WIRE, Some("p")).await;
+        rig.agent.control().await;
+        let (id, text) = sent_message(&mut rig).await;
+        assert_eq!((id, text.as_str()), (1, "sent"), "the message without a receipt, once");
+        let s = rig.until(|s| s.ready && !s.paused).await;
+        assert!(s.control);
+    }
+
+    #[tokio::test]
+    async fn a_command_secret_is_masked_sent_once_in_the_decision_and_never_kept() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Approve { id: 5, request: secret_request() }).await;
+        let s = rig.until(|s| s.approval.is_some()).await;
+        let a = s.approval.unwrap();
+        let prompt = a.secret.unwrap();
+        assert_eq!((prompt.label.as_str(), prompt.env.as_str()), ("Test token", "TEST_TOKEN"));
+        assert_eq!((prompt.cwd.as_str(), prompt.host.as_str()), ("/work", "devbox"));
+
+        rig.act(Action::Approve(5, true)).await;
+        rig.until(|s| s.status.contains("needs its secret")).await;
+        rig.act(Action::ApproveWithSecret(5, SecretText::new(String::new()))).await;
+        rig.until(|s| s.status.contains("secret is empty")).await;
+        rig.act(Action::ApproveWithSecret(5, SecretText::new("a\nb".into()))).await;
+        rig.until(|s| s.status.contains("control characters")).await;
+        rig.act(Action::ApproveWithSecret(5, SecretText::new(SYNTHETIC_SECRET.into()))).await;
+        let (id, decision) = approval_decision(rig.agent.recv().await);
+        assert_eq!(id, 5);
+        let ApprovalDecision::Allow { scope: ApprovalScope::Once, secret: Some(secret), .. } = decision else {
+            panic!("expected an allow with a secret")
+        };
+        assert_eq!(secret.expose(), SYNTHETIC_SECRET);
+        let s = rig.until(|s| s.approval.is_none()).await;
+        rig.act(Action::ApproveWithSecret(5, SecretText::new(SYNTHETIC_SECRET.into()))).await;
+        let s2 = rig.until(|s| s.status.contains("does not take a secret")).await;
+        for shown in [format!("{s:?}"), format!("{s2:?}")] {
+            assert!(!shown.contains(SYNTHETIC_SECRET), "the secret leaked into the state the UI reads");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_denied_secret_approval_sends_no_secret() {
+        let mut rig = Rig::ready().await;
+        rig.wire(WireEvent::Approve { id: 5, request: secret_request() }).await;
+        rig.until(|s| s.approval.is_some()).await;
+        rig.act(Action::Approve(5, false)).await;
+        let (_, decision) = approval_decision(rig.agent.recv().await);
+        assert!(matches!(decision, ApprovalDecision::Deny { note: None }));
+    }
+
+    #[tokio::test]
+    async fn a_secret_request_with_a_hidden_or_malformed_part_is_not_offered() {
+        let mut rig = Rig::ready().await;
+        for (id, label, env) in
+            [(1, "Tok\u{202E}en", "OK"), (2, "Token", "BAD NAME"), (3, "Token", "1ABC"), (4, " ", "OK")]
+        {
+            let mut r = secret_request();
+            r.secret = Some(Box::new(SecretRequest {
+                label: label.into(),
+                env: env.into(),
+                cwd: String::new(),
+                host: String::new(),
+            }));
+            rig.wire(WireEvent::Approve { id, request: r }).await;
+        }
+        let s = rig.until(|s| s.rows.len() == 4).await;
+        assert!(s.approval.is_none() && s.rows.iter().all(|r| r.text.contains("not offered")));
+    }
+}

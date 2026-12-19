@@ -1,0 +1,112 @@
+import XCTest
+
+final class TabletWorkspaceUITests: XCTestCase {
+    func testSwitchTypingBetweenTwoVisibleSessions() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires two visible panes")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let docs = app.cells["agent-release-docs"]
+        XCTAssertTrue(docs.waitForExistence(timeout: 10))
+        docs.tap()
+        let waiting = app.buttons["waitingBanner"]
+        XCTAssertTrue(waiting.waitForExistence(timeout: 10))
+        waiting.tap()
+        let fields = app.textViews.matching(identifier: "input")
+        let left = fields.element(boundBy: 0)
+        let right = fields.element(boundBy: 1)
+        XCTAssertTrue(right.waitForExistence(timeout: 10))
+        XCTAssertLessThan(left.frame.maxX, right.frame.minX)
+        left.tap()
+        left.typeText("release draft")
+        right.tap()
+        right.typeText("unrelated draft")
+        XCTAssertEqual(left.value as? String, "release draft")
+        XCTAssertEqual(right.value as? String, "unrelated draft")
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(right.frame.maxY, keyboard.frame.minY + 1)
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "tablet-switch"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        left.tap()
+        app.buttons.matching(identifier: "send").element(boundBy: 0).tap()
+        let empty = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == nil OR value == '' OR value == 'Message'"), object: left)
+        XCTAssertEqual(XCTWaiter().wait(for: [empty], timeout: 5), .completed)
+        XCTAssertEqual(right.value as? String, "unrelated draft")
+    }
+
+    /// iPhone: the list groups agents by what needs the reader and finds one by search; switching to another agent
+    /// and back keeps the unsent text and the place in the transcript.
+    func testListSearchAndSwitchKeepsDraftAndPosition() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "Compact navigation")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let notes = app.cells["agent-notes-sync"]
+        XCTAssertTrue(notes.waitForExistence(timeout: 20))
+        let docs = app.cells["agent-release-docs"]
+        XCTAssertTrue(docs.exists)
+        XCTAssertLessThan(notes.frame.minY, docs.frame.minY, "waiting agents are listed before idle ones")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Needs you'")).firstMatch.exists)
+        shot(app, "30-list-groups")
+
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("notes")
+        XCTAssertTrue(notes.waitForExistence(timeout: 5))
+        XCTAssertFalse(docs.exists, "search left an unrelated agent in the list")
+        shot(app, "31-search")
+        notes.tap()
+
+        let minimize = app.buttons["minimizeQuestion"]
+        if minimize.waitForExistence(timeout: 10) { minimize.tap() }
+        app.buttons["more"].tap()
+        let top = app.buttons["Top of Transcript"]
+        if top.waitForExistence(timeout: 5) { top.tap() } else { app.menuItems["Top of Transcript"].tap() }
+        let table = app.tables["transcript"]
+        XCTAssertTrue(app.buttons["latest"].waitForExistence(timeout: 5), "the transcript is not away from its end")
+        let prompt = table.textViews.matching(NSPredicate(format: "value BEGINSWITH 'Edits I make offline'")).firstMatch
+        XCTAssertTrue(prompt.isHittable)
+        let input = app.textViews["input"]
+        input.tap()
+        input.typeText("keep this draft")
+
+        let banner = app.buttons["waitingBanner"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 10))
+        banner.tap()
+        XCTAssertTrue(app.buttons["more"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.textViews["input"].value as? String == "keep this draft", "the draft crossed to another agent")
+        shot(app, "32-other-agent")
+
+        app.navigationBars.firstMatch.buttons.matching(NSPredicate(format: "label ENDSWITH 'Actions Menu'")).firstMatch.tap()
+        let back = app.descendants(matching: .any).matching(identifier: "switch-notes-sync").firstMatch
+        if !back.waitForExistence(timeout: 5) {
+            shot(app, "34-no-menu")
+            let text = XCTAttachment(string: app.debugDescription)
+            text.lifetime = .keepAlways
+            add(text)
+        }
+        XCTAssertTrue(back.exists, "the title menu did not list the agent")
+        back.tap()
+
+        let restored = app.textViews["input"]
+        XCTAssertTrue(restored.waitForExistence(timeout: 10))
+        XCTAssertEqual(restored.value as? String, "keep this draft")
+        XCTAssertTrue(app.buttons["latest"].waitForExistence(timeout: 10), "the reader was returned to the end")
+        XCTAssertTrue(prompt.isHittable, "the first prompt was no longer visible after switching back")
+        shot(app, "33-switched-back")
+    }
+
+    private func shot(_ app: XCUIApplication, _ name: String) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}
