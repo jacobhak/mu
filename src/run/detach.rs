@@ -3,18 +3,45 @@
 //! The agent is a second `mu agent --detached` process in a session of its own (`setsid`), so closing
 //! the terminal or the ssh connection that ran this command does not reach it. Its output goes to
 //! `<profile home>/logs/agent-<id>.log`. This process prints `{"id":ID}` when the agent's socket is up.
+//!
+//! With `--mobile` it prints `{"id":ID,"cwd":DIR}`, and resuming the file of a session that an agent or terminal
+//! already serves prints that holder's instead of starting anything.
 
 use anyhow::{Context, Result, bail};
 use mu_common::paths;
+use mu_session::session::{list, listen, owner};
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const START_WAIT: Duration = Duration::from_secs(60);
 
-pub fn run() -> Result<i32> {
+/// The id and directory of the agent or terminal that already serves the session file `path`.
+fn holder(path: &Path) -> Option<(String, Option<std::path::PathBuf>)> {
+    let live = owner::live_session(path)?;
+    let serves = matches!(live.kind.as_deref(), Some("agent" | "tui"))
+        && listen::socket_path(&live.path).ok()?.metadata().ok()?.file_type().is_socket();
+    serves.then(|| (list::id_of(&live.path), live.cwd))
+}
+
+fn print_mobile(id: &str, cwd: Option<std::path::PathBuf>) -> Result<()> {
+    let cwd = match cwd {
+        Some(cwd) => cwd,
+        None => std::env::current_dir()?,
+    };
+    println!("{}", serde_json::json!({ "id": id, "cwd": cwd.to_string_lossy() }));
+    Ok(())
+}
+
+pub fn run(mobile: bool, resume: Option<&Path>) -> Result<i32> {
+    let held = resume.filter(|p| mobile && p.is_absolute()).and_then(holder);
+    if let Some((id, cwd)) = held {
+        print_mobile(&id, cwd)?;
+        return Ok(0);
+    }
     let kind = "agent";
     let logs = paths::profile_home().join("logs");
     mu_common::fs::create_private_dir(&logs).with_context(|| logs.display().to_string())?;
@@ -29,7 +56,7 @@ pub fn run() -> Result<i32> {
     let exe = paths::self_exe().context("cannot locate mu")?;
     let mut command = Command::new(exe);
     command
-        .args(std::env::args_os().skip(1).filter(|a| a != "--detach"))
+        .args(std::env::args_os().skip(1).filter(|a| a != "--detach" && a != "--mobile"))
         .arg("--detached")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -74,6 +101,10 @@ pub fn run() -> Result<i32> {
     };
     // The open descriptor follows the rename.
     let _ = std::fs::rename(&starting, logs.join(format!("{kind}-{id}.log")));
-    println!("{}", serde_json::json!({ "id": id }));
+    if mobile {
+        print_mobile(&id, owner::record_cwd(&id))?;
+    } else {
+        println!("{}", serde_json::json!({ "id": id }));
+    }
     Ok(0)
 }

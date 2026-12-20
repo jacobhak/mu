@@ -299,3 +299,145 @@ fn a_different_wire_number_is_refused() {
     assert!(error.contains("wire") && error.contains("update mu on the remote"), "{answer}");
     assert_eq!(host.ends_within(Duration::from_secs(5)), Some(1));
 }
+
+/// An owner record with its session in `profile_home`, live while the returned lock is held.
+fn live_record(
+    profile_home: &Path,
+    id: &str,
+    kind: &str,
+    title: Option<&str>,
+    socket: bool,
+    extra: Value,
+) -> (std::fs::File, Option<std::os::unix::net::UnixListener>) {
+    let run = profile_home.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let session = profile_home.join(format!("2026-11-30T10-00-00_{id}.jsonl"));
+    // The 256-byte title slot every session file starts with.
+    let mut slot = json!({"type":"title", "title":title.unwrap_or(""), "pad":""});
+    slot["pad"] = json!(" ".repeat(255 - slot.to_string().len()));
+    let lines = [
+        slot,
+        json!({"type":"session", "cwd":"/work"}),
+        json!({"type":"message", "message":{"role":"user", "content":"first words", "timestamp":1}}),
+    ];
+    std::fs::write(&session, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    let listener = socket.then(|| std::os::unix::net::UnixListener::bind(run.join(format!("{id}.sock"))).unwrap());
+    let record = run.join(format!("{id}.json"));
+    let mut owner = json!({"pid":std::process::id(), "print_run":false, "started":"2026-11-30T10:00:00Z",
+        "session":session, "kind":kind, "cwd":"/work"});
+    owner.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    std::fs::write(&record, owner.to_string()).unwrap();
+    let lock = std::fs::File::open(record).unwrap();
+    lock.lock().unwrap();
+    (lock, listener)
+}
+
+#[test]
+fn a_mobile_resume_of_a_served_session_returns_its_holder_without_starting_an_agent() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let _records = [
+        live_record(&home, "held-agent", "agent", None, true, json!({})),
+        live_record(&home, "held-tui", "tui", None, true, json!({})),
+    ];
+    for id in ["held-agent", "held-tui"] {
+        let session = home.join(format!("2026-11-30T10-00-00_{id}.jsonl"));
+        let out = mu(&home, &cwd)
+            .args(["agent", "--detach", "--mobile", "--owner", "ios", "--resume"])
+            .arg(&session)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), json!({"id":id, "cwd":"/work"}));
+    }
+    assert!(!home.join("logs").exists(), "nothing was started");
+}
+
+#[test]
+#[ignore = "measure agent discovery with a long, untitled conversation"]
+fn listing_a_large_untitled_session() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let _record = live_record(&home, "long", "tui", None, true, json!({}));
+    let path = home.join("2026-11-30T10-00-00_long.jsonl");
+    let mut file = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(path).unwrap());
+    let line = json!({"type":"message", "message":{"role":"assistant", "content":"x".repeat(4096)}}).to_string();
+    for _ in 0..8192 {
+        writeln!(file, "{line}").unwrap();
+    }
+    file.flush().unwrap();
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let out = mu(&home, &cwd).args(["agent", "list", "--json", "--mobile"]).output().unwrap();
+        eprintln!("agent list with 32 MiB transcript: {:?}", start.elapsed());
+        assert!(out.status.success());
+        assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["agents"][0]["title"], "first words");
+    }
+}
+
+#[test]
+fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let at = |minute: u8| format!("2026-11-30T10:0{minute}:00Z");
+    let client = json!({"host":"laptop", "since":1});
+    let other = home.join("profiles/other");
+    let _records = [
+        live_record(&home, "idle", "agent", None, true, json!({"started":at(0), "client":client})),
+        live_record(&home, "running", "tui", Some("A title"), true, json!({"started":at(1), "running":true})),
+        live_record(&home, "waiting", "tui", None, true, json!({"started":at(2), "running":true, "waiting":true})),
+        live_record(
+            &home,
+            "locked",
+            "agent",
+            Some("Sealed"),
+            true,
+            json!({"started":at(3), "running":true, "waiting":true, "locked":true}),
+        ),
+        live_record(&home, "deaf", "tui", None, false, json!({})),
+        live_record(&home, "print", "print", None, true, json!({})),
+        live_record(&other, "elsewhere", "tui", None, true, json!({})),
+    ];
+    // A source that ran would leave this file behind.
+    let ran = home.join("source-ran");
+    let config = format!("[sessions]\nsources = [[\"/bin/sh\", \"-c\", \"echo > '{}'\"]]\n", ran.display());
+    std::fs::write(home.join("config.toml"), config).unwrap();
+    std::fs::write(other.join("config.toml"), "[sessions]\nsources = []\n").unwrap();
+    let list = |args: &[&str]| -> String {
+        let out = mu(&home, &cwd).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let parsed = |args: &[&str]| serde_json::from_str::<Value>(&list(args)).unwrap();
+    let row = |id: &str, kind: &str, title: Value, minute: i64, controller: &str, state: &str| {
+        json!({"id":id, "kind":kind, "title":title, "cwd":"/work", "started":1_796_032_800 + 60 * minute,
+            "controller":controller, "state":state})
+    };
+
+    assert_eq!(
+        parsed(&["agent", "list", "--json", "--mobile"]),
+        json!({"sources":true, "agents":[
+            row("idle", "agent", Value::Null, 0, "laptop", "idle"),
+            row("running", "tui", json!("A title"), 1, "", "running"),
+            row("waiting", "tui", json!("first words"), 2, "", "waiting"),
+            row("locked", "agent", json!("Sealed"), 3, "", "locked"),
+        ]})
+    );
+    assert_eq!(
+        parsed(&["agent", "list", "--json", "--mobile", "--watch-states"]),
+        json!({"agents":[
+            {"id":"idle", "title":null, "cwd":"/work", "state":"idle"},
+            {"id":"running", "title":"A title", "cwd":"/work", "state":"running"},
+            {"id":"waiting", "title":"first words", "cwd":"/work", "state":"waiting"},
+            {"id":"locked", "title":"Sealed", "cwd":"/work", "state":"locked"},
+        ]})
+    );
+    assert!(!ran.exists(), "listing does not run the sources");
+    assert_eq!(
+        parsed(&["--profile", "other", "agent", "list", "--json", "--mobile"]),
+        json!({"sources":false, "agents":[row("elsewhere", "tui", json!("first words"), 0, "", "idle")]})
+    );
+    let ordinary: Vec<Value> = list(&["agent", "list", "--json"])
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
+        .collect();
+    assert_eq!(ordinary, [json!("idle"), json!("locked")]);
+}

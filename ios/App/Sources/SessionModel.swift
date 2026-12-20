@@ -33,8 +33,7 @@ final class DraftStore {
     func setReading(_ anchor: ReadingAnchor, for key: SessionKey) { anchors[key] = anchor }
 }
 
-/// One session's own client, queues and snapshot. Nothing here is shared with another session: a call can only
-/// reach the agent this model was created for, through the destination it was created for.
+/// One session's client, queues and snapshot. Other sessions can share its SSH transport, not its agent channel.
 final class SessionModel {
     let key: SessionKey
     let client: MobileClient

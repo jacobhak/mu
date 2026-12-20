@@ -152,16 +152,10 @@ pub fn resume_agent(mu: &Mu, cwd: &Path, session: &Path) -> Result<String, Strin
     detach_agent(mu, cwd, vec!["--resume".into(), session.display().to_string()])
 }
 
-/// The id of the listed agent that holds the session file `session`: a second agent cannot open it, so a caller
-/// attaches to this one. `None` when none does, or when the agents cannot be listed (the start then says why).
+/// A second agent cannot open a held session, so attach to its holder instead.
 pub fn session_holder(mu: &Mu, session: &Path) -> Option<String> {
-    // gate: allow(swallowed-error) when the agents cannot be listed, the start that follows fails with the reason
-    holder_in(&list_agents(mu).ok()?, session)
-}
-
-fn holder_in(rows: &[AgentRow], session: &Path) -> Option<String> {
-    let id = mu_base::live::id_of(session);
-    rows.iter().find(|r| r.id == id).map(|r| r.id.clone())
+    crate::guard::blocking("checking the session owner");
+    mu_session::session::owner::agent_holding(mu.home(), session)
 }
 
 fn detach_agent(mu: &Mu, cwd: &Path, extra: Vec<String>) -> Result<String, String> {
@@ -271,8 +265,8 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// Adopts the orphans among the listed agents into `started` and returns their ids. Blocks: run it off the UI thread.
-pub fn adopt_orphans(mu: &Mu, started: &Path) -> Result<Vec<String>, String> {
-    let ids = orphans(&list_agents(mu)?, std::process::id());
+pub fn adopt_orphans(rows: &[AgentRow], started: &Path) -> Result<Vec<String>, String> {
+    let ids = orphans(rows, std::process::id());
     for agent in &ids {
         Started::add(started, agent).map_err(|e| format!("cannot record {agent} in {}: {e}", started.display()))?;
     }
@@ -454,15 +448,24 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_that_holds_a_session_file_is_the_listed_one_with_its_id() {
+    fn checking_one_session_uses_its_own_profiles_record_without_running_mu() {
         let dir = mu_testutil::tmp();
-        let rows = "{\"id\":\"abc-1\",\"cwd\":\"/w\",\"started\":5,\"clients\":[],\"running\":true,\"waiting\":false,\"locked\":false}";
-        let mu = fake_mu(dir.path(), &format!("[ \"$2\" = list ] && printf '%s\\n' '{rows}'"));
-        let file = |id: &str| PathBuf::from(format!("/s/2026-12-04T00-00-00-000Z_{id}.jsonl"));
-        assert_eq!(session_holder(&mu, &file("abc-1")), Some("abc-1".to_string()));
-        assert_eq!(session_holder(&mu, &file("other")), None);
-        let broken = fake_mu(dir.path(), "echo not-json");
-        assert_eq!(session_holder(&broken, &file("abc-1")), None, "an unlistable roster leaves the start to say why");
+        let home = Home::at(dir.path()).with_profile(Some("work".into()));
+        let run = home.profile_home().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let file = dir.path().join("date_abc-1.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let path = run.join("abc-1.json");
+        let record = serde_json::json!({"pid":1,"print_run":false,"started":"now","kind":"agent","session":file});
+        std::fs::write(&path, record.to_string()).unwrap();
+        let lock = std::fs::File::open(path).unwrap();
+        lock.lock().unwrap();
+        let mu = Mu::with_bin(dir.path().join("absent"), &home);
+        assert_eq!(session_holder(&mu, &file).as_deref(), Some("abc-1"));
+        let other = Mu::with_bin(&mu.bin, &home.with_profile(None));
+        assert_eq!(session_holder(&other, &file), None);
+        drop(lock);
+        assert_eq!(session_holder(&mu, &file), None);
     }
 
     #[test]

@@ -34,7 +34,7 @@ fn dispatch() -> Result<i32> {
     if let Some(t) = &cli.theme {
         unsafe { std::env::set_var("MU_THEME", t) };
     }
-    if matches!(cli.command, None | Some(Sub::Plan { .. }) | Some(Sub::Agent { .. })) {
+    if matches!(cli.command, None | Some(Sub::Plan { .. }) | Some(Sub::Agent { cmd: None, detach: false, .. })) {
         std::thread::spawn(|| {
             mu_base::image::prune_blobs_now();
         });
@@ -45,13 +45,15 @@ fn dispatch() -> Result<i32> {
             Ok(r) => run::run(&cli, Some(r)),
             Err(other) => Ok(plans_cli::run_cli(other, &std::env::current_dir()?)),
         },
-        Some(Sub::Agent { cmd: Some(cli::AgentCmd::List { json }), .. }) => cli::agents::list(json),
+        Some(Sub::Agent { cmd: Some(cli::AgentCmd::List { json, mobile, watch_states }), .. }) => {
+            cli::agents::list(json, mobile, watch_states)
+        }
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Stop { id }), .. }) => cli::agents::stop(&id),
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Cancel { id }), .. }) => cli::agents::cancel(&id),
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Restart { id, stale, json, wait, .. }), .. }) => {
             cli::agents::restart(id.as_deref(), stale, json, wait)
         }
-        Some(Sub::Agent { detach: true, .. }) => run::detach::run(),
+        Some(Sub::Agent { detach: true, mobile, resume, .. }) => run::detach::run(mobile, resume.as_deref()),
         Some(Sub::Agent { model, thinking, resume, continue_latest, detached, owner, .. }) => {
             if detached {
                 run::mark_detached();

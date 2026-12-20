@@ -28,14 +28,15 @@ scripts/package-simulator.sh
 ditto -x -k build/mu-simulator.zip "$work"
 cargo build --quiet --locked --manifest-path rust/Cargo.toml --bin smoke-host
 mkfifo "$work/endpoint"
-rust/target/debug/smoke-host > "$work/endpoint" &
+MU_SMOKE_TRACE="$work/trace" rust/target/debug/smoke-host > "$work/endpoint" &
 server=$!
 read -r -t 10 port pin < "$work/endpoint"
 [[ $port =~ ^[0-9]+$ && $pin = SHA256:* ]] || { echo 'invalid test host endpoint' >&2; exit 1; }
 
 journey() {
-    local name=$1 result='' deadline rc line
+    local name=$1 result='' deadline rc line expected requests
     shift
+    : > "$work/trace"
     deadline=$((SECONDS + ${MU_SMOKE_TIMEOUT:-60}))
     exec 3< <(xcrun simctl launch --console "$udid" "$bundle" "$@" 2>&1)
     while [[ $SECONDS -lt $deadline ]]; do
@@ -48,8 +49,19 @@ journey() {
             break
         fi
     done
+    # The app keeps polling while simctl captures the screen. End the measurement at the verdict.
+    requests=$(<"$work/trace")
     xcrun simctl io "$udid" screenshot "build/screenshots/$name.png"
     [[ $result = 'MU_SMOKE OK'* ]] || { echo "smoke failed ($name): ${result:-no result from app}" >&2; exit 1; }
+    case $name in
+        *-terminals) expected=$'list\nlist\nhost\nmobile_recent' ;;
+        *-resume) expected=$'list\nattach\nattach\nattach' ;;
+        *) expected='' ;;
+    esac
+    if [[ -n $expected && $requests != "$expected" ]]; then
+        printf 'Unexpected SSH requests (%s). Expected:\n%s\nGot:\n%s\n' "$name" "$expected" "$requests" >&2
+        exit 1
+    fi
     xcrun simctl terminate "$udid" "$bundle"
     exec 3<&-
 }
@@ -66,6 +78,17 @@ for kind in "$@"; do
     xcrun simctl boot "$udid"
     xcrun simctl bootstatus "$udid" -b >/dev/null
     xcrun simctl install "$udid" "$work/MuSpike.app"
+    if [[ -n ${MU_SMOKE_TIMINGS:-} ]]; then
+        export SIMCTL_CHILD_MU_SMOKE_TIMINGS=$MU_SMOKE_TIMINGS
+        for ((i = 1; i <= MU_SMOKE_TIMINGS; i++)); do
+            journey "$kind-terminals" -MuSmoke "$port" "$pin" -MuSmokeLifecycle
+            journey "$kind-resume" -MuSmoke "$port" "$pin" -MuResume
+        done
+        xcrun simctl shutdown "$udid"
+        xcrun simctl delete "$udid"
+        udid=
+        continue
+    fi
     journey "$kind-connect" -MuIdentitySmoke
     journey "$kind-sample" -MuSampleSmoke list
     journey "$kind-choice" -MuSampleSmoke ask

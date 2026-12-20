@@ -21,7 +21,6 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const RESTART_WAIT: u32 = 30;
 const REPLY_MAX_BYTES: u64 = 8 << 20;
 const MAX_DIRS: usize = 5;
-const MAX_ENDED: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct AgentStatus {
@@ -34,7 +33,6 @@ pub struct AgentStatus {
     pub state: String,
     /// The host name of the connection that controls the agent; empty when none does.
     pub controller: String,
-    pub observers: u32,
     /// What the destination offers for this agent, from `cancel`, `restart` and `stop`.
     pub actions: Vec<String>,
     /// Why the agent cannot be opened; empty when it can.
@@ -55,88 +53,90 @@ pub struct EndedSession {
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct Overview {
     pub agents: Vec<AgentStatus>,
+    pub sources: bool,
     pub ended: Vec<EndedSession>,
     /// Directories whose history could not be read. The live list is complete when this is nonempty.
     pub warnings: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct Peer {
-    host: String,
-    #[serde(default)]
-    observer: bool,
+#[serde(deny_unknown_fields)]
+struct Listing {
+    sources: bool,
+    agents: Vec<ListRow>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListRow {
     id: String,
-    #[serde(default)]
+    kind: String,
     title: Option<String>,
-    #[serde(default)]
     cwd: String,
     #[serde(default)]
     started: i64,
+    state: String,
     #[serde(default)]
-    running: bool,
-    #[serde(default)]
-    waiting: bool,
-    #[serde(default)]
-    locked: bool,
-    #[serde(default)]
-    client: Option<Peer>,
-    #[serde(default)]
-    clients: Vec<Peer>,
+    controller: String,
 }
 
-pub(crate) fn parse_agents(text: &str) -> Result<Vec<AgentStatus>> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(n, line)| {
-            let r: ListRow = serde_json::from_str(line).map_err(|e| {
-                anyhow!("agent list row {} is unreadable ({e}); is mu on the host a compatible version?", n + 1)
-            })?;
-            let state = if r.locked {
-                "locked"
-            } else if r.waiting {
-                "waiting"
-            } else if r.running {
-                "running"
-            } else {
-                "idle"
+pub(crate) fn parse_agents(text: &str) -> Result<Overview> {
+    let listing: Listing = serde_json::from_str(text).context("unreadable agent list; update mu on the host")?;
+    let agents = listing
+        .agents
+        .into_iter()
+        .map(|r| {
+            let actions: &[&str] = match (r.kind.as_str(), r.state.as_str()) {
+                ("agent", "running" | "waiting") => &["cancel", "restart", "stop"],
+                ("agent", _) => &["restart", "stop"],
+                _ => &[],
             };
-            let actions = if matches!(state, "running" | "waiting") { vec!["cancel"] } else { Vec::new() };
-            Ok(AgentStatus {
-                actions: actions.into_iter().chain(["restart", "stop"]).map(String::from).collect(),
+            AgentStatus {
+                actions: actions.iter().map(|a| (*a).to_owned()).collect(),
                 note: String::new(),
                 id: r.id,
                 title: r.title.unwrap_or_default(),
                 cwd: r.cwd,
                 started: r.started,
-                state: state.into(),
-                controller: r.client.map(|c| c.host).unwrap_or_default(),
-                observers: r.clients.iter().filter(|c| c.observer).count() as u32,
-            })
+                state: r.state,
+                controller: r.controller,
+            }
         })
-        .collect()
+        .collect();
+    Ok(Overview { agents, sources: listing.sources, ..Overview::default() })
 }
 
 #[derive(Deserialize)]
-struct Epoch {
-    secs_since_epoch: i64,
+#[serde(deny_unknown_fields)]
+struct Watch {
+    agents: Vec<WatchRow>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchRow {
+    id: String,
+    title: Option<String>,
+    cwd: String,
+    state: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryReply {
+    ended: Vec<Recent>,
+    warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Recent {
     path: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    first_prompt: String,
-    #[serde(default)]
-    modified: Option<Epoch>,
-    #[serde(default)]
-    cwd: Option<String>,
+    title: String,
+    modified: i64,
+    cwd: String,
 }
 
 /// The session id a session file name carries: `<timestamp>_<id>.jsonl`.
@@ -146,31 +146,14 @@ fn id_of(path: &str) -> String {
     stem.rsplit_once('_').map_or(stem, |(_, id)| id).to_owned()
 }
 
-fn parse_recent(value: Value, dir: &str) -> Result<Vec<EndedSession>> {
-    let rows: Vec<Recent> = serde_json::from_value(value).context("unreadable session history")?;
-    Ok(rows
+fn parse_recent(live: Overview, value: Value) -> Result<Overview> {
+    let reply: HistoryReply = serde_json::from_value(value).context("unreadable session history")?;
+    let ended = reply
+        .ended
         .into_iter()
-        .map(|r| EndedSession {
-            id: id_of(&r.path),
-            title: r.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| first_line(&r.first_prompt)),
-            cwd: r.cwd.unwrap_or_else(|| dir.to_owned()),
-            modified: r.modified.map_or(0, |m| m.secs_since_epoch),
-            path: r.path,
-        })
-        .collect())
-}
-
-fn first_line(s: &str) -> String {
-    s.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().chars().take(120).collect()
-}
-
-/// Live agents plus the ended sessions that no live agent holds, newest first, once each.
-pub(crate) fn merge(agents: Vec<AgentStatus>, mut ended: Vec<EndedSession>, warnings: Vec<String>) -> Overview {
-    ended.retain(|s| !agents.iter().any(|a| a.id == s.id));
-    ended.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
-    ended.dedup_by(|a, b| a.path == b.path);
-    ended.truncate(MAX_ENDED);
-    Overview { agents, ended, warnings }
+        .map(|r| EndedSession { id: id_of(&r.path), title: r.title, cwd: r.cwd, modified: r.modified, path: r.path })
+        .collect();
+    Ok(Overview { ended, warnings: reply.warnings, ..live })
 }
 
 /// Keeps the sessions in which every whitespace-separated word of `query` occurs (case-insensitively) in the id,
@@ -185,21 +168,22 @@ pub fn search_overview(overview: Overview, query: String) -> Overview {
     Overview {
         agents: overview.agents.into_iter().filter(|a| hit(&[&a.id, &a.title, &a.cwd, &a.state])).collect(),
         ended: overview.ended.into_iter().filter(|s| hit(&[&s.id, &s.title, &s.cwd])).collect(),
-        warnings: overview.warnings,
+        ..overview
     }
 }
 
-/// `mu agent --detach` prints `{"id":ID}`.
-fn parse_started(out: &str, cwd: &str) -> Result<Agent> {
+fn parse_started(out: &str) -> Result<Agent> {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Printed {
         id: String,
+        cwd: String,
     }
     let line = out.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
     let printed: Printed =
         serde_json::from_str(line).map_err(|e| anyhow!("mu agent --detach did not print an id ({e}): {line}"))?;
     ssh::check_id(&printed.id)?;
-    Ok(Agent { id: printed.id, title: String::new(), cwd: cwd.to_owned() })
+    Ok(Agent { id: printed.id, title: String::new(), cwd: printed.cwd })
 }
 
 /// `mu agent restart ID --json` prints one `{id,status,reason}` row; only `restarted` is success.
@@ -236,7 +220,7 @@ fn dir_query(typed: &str) -> String {
     }
 }
 
-/// One `mu host --stdio` call on a fresh connection. The host process starts in the login directory.
+/// One `mu host --stdio` call in the login directory.
 pub(crate) async fn host_call(host: &Host, call: &str, args: Value) -> Result<Value> {
     host_call_in(host, None, call, args).await
 }
@@ -250,8 +234,7 @@ async fn host_call_in(host: &Host, cwd: Option<&str>, call: &str, args: Value) -
 pub(crate) async fn host_calls(host: &Host, cwd: Option<&str>, calls: Vec<(String, Value)>) -> Result<Vec<Value>> {
     let name = calls.first().map(|c| c.0.clone()).unwrap_or_default();
     timeout(CALL_TIMEOUT * calls.len().max(1) as u32, async {
-        let connection = host.connect().await?;
-        let stream = connection.host_stream(&host.profile, cwd).await?;
+        let stream = host.connection.host_stream(&host.profile, cwd).await?;
         exchange_many(stream, Via::Host, calls).await
     })
     .await
@@ -260,12 +243,9 @@ pub(crate) async fn host_calls(host: &Host, cwd: Option<&str>, calls: Vec<(Strin
 
 /// Several calls in order on one `mu host --stdio --sources` process, which also runs the host's session sources.
 pub(crate) async fn gateway_calls(host: &Host, calls: Vec<(String, Value)>) -> Result<Vec<Value>> {
-    timeout(Duration::from_secs(60), async {
-        let connection = host.connect().await?;
-        gateway_calls_on(&connection, &host.profile, calls).await
-    })
-    .await
-    .map_err(|_| anyhow!("the gateway's session sources did not answer in time"))?
+    timeout(Duration::from_secs(60), gateway_calls_on(&host.connection, &host.profile, calls))
+        .await
+        .map_err(|_| anyhow!("the gateway's session sources did not answer in time"))?
 }
 
 /// `gateway_calls` on a connection that is already open.
@@ -287,8 +267,7 @@ pub(crate) async fn gateway_calls_on(
 /// One host call answered by the agent an attach `command` reaches: the agent's machine, not the SSH host.
 pub(crate) async fn observer_call(host: &Host, command: &str, call: &str, args: Value) -> Result<Value> {
     timeout(CALL_TIMEOUT, async {
-        let connection = host.connect().await?;
-        let stream = connection.command_stream(command).await?;
+        let stream = host.connection.command_stream(command).await?;
         Ok(exchange_many(stream, Via::Observer, vec![(call.to_owned(), args)]).await?.remove(0))
     })
     .await
@@ -319,14 +298,6 @@ pub(crate) async fn exchange_many<S: AsyncRead + AsyncWrite + Unpin>(
     via: Via,
     calls: Vec<(String, Value)>,
 ) -> Result<Vec<Value>> {
-    Ok(exchange_with_info(stream, via, calls).await?.1)
-}
-
-pub(crate) async fn exchange_with_info<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    via: Via,
-    calls: Vec<(String, Value)>,
-) -> Result<(Value, Vec<Value>)> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader.take(REPLY_MAX_BYTES)).lines();
     let hello = ClientLine::Hello {
@@ -358,15 +329,14 @@ pub(crate) async fn exchange_with_info<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     };
-    let info = match next().await? {
-        AgentLine::Hello { wire, min_wire, host, .. } => {
+    match next().await? {
+        AgentLine::Hello { wire, min_wire, .. } => {
             let (min, max) = hello_range(wire, min_wire);
             negotiate_wire(min, max, MIN_WIRE, WIRE).map_err(|m| anyhow!("{m}"))?;
-            host
         }
         AgentLine::Error(e) => bail!("the host process refused the connection: {e}"),
         _ => bail!("the stream is not from a mu host process"),
-    };
+    }
     let mut answers = Vec::new();
     for (n, (call, args)) in calls.into_iter().enumerate() {
         let id = n as u64 + 1;
@@ -382,12 +352,12 @@ pub(crate) async fn exchange_with_info<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // Best effort: the process also ends when the channel closes.
     let _ = send(&mut writer, &ClientLine::Detach).await;
-    Ok((info, answers))
+    Ok(answers)
 }
 
 async fn command(host: &Host, command: String) -> Result<String> {
     let run = async {
-        let out = host.connect().await?.run(&command).await?;
+        let out = host.connection.run(&command).await?;
         String::from_utf8(out).context("command output is not UTF-8")
     };
     timeout(COMMAND_TIMEOUT, run)
@@ -395,66 +365,9 @@ async fn command(host: &Host, command: String) -> Result<String> {
         .map_err(|_| anyhow!("the command timed out after {}s", COMMAND_TIMEOUT.as_secs()))?
 }
 
-async fn list(host: &Host) -> Result<Vec<AgentStatus>> {
-    parse_agents(&command(host, ssh::list_command(&host.profile)?).await?)
-}
-
-async fn recent(host: &Host, dir: &str) -> Result<Vec<EndedSession>> {
-    parse_recent(host_call_in(host, Some(dir), "recent_sessions", Value::Null).await?, dir)
-}
-
-async fn overview(host: &Host, dirs: Vec<String>) -> Result<Overview> {
-    let terminals = timeout(CALL_TIMEOUT, gateway::local_terminals(host));
-    let (agents, terminals) = tokio::join!(list(host), terminals);
-    let mut agents = agents?;
-    let (mut ended, mut warnings) = (Vec::new(), Vec::new());
-    match terminals.context("listing terminals timed out").and_then(|result| result) {
-        Ok(rows) => {
-            for row in rows {
-                if !agents.iter().any(|a| a.id == row.id) {
-                    agents.push(row);
-                }
-            }
-        }
-        Err(e) => warnings.push(format!("Terminal sessions: {e:#}")),
-    }
-    let mut seen: Vec<&String> = Vec::new();
-    for dir in dirs.iter().filter(|d| !d.trim().is_empty()) {
-        if seen.contains(&dir) || seen.len() == MAX_DIRS {
-            continue;
-        }
-        seen.push(dir);
-        match recent(host, dir).await {
-            Ok(mut rows) => ended.append(&mut rows),
-            Err(e) => warnings.push(format!("{dir}: {e:#}")),
-        }
-    }
-    Ok(merge(agents, ended, warnings))
-}
-
 async fn start(host: &Host, cwd: &str, resume: Option<&str>) -> Result<Agent> {
     let out = command(host, ssh::start_command(&host.profile, cwd, resume)?).await?;
-    let mut agent = parse_started(&out, cwd)?;
-    if !cwd.starts_with('/') {
-        // Host file APIs take paths, not shell expressions. Never retry a successful launch.
-        agent.cwd = list(host)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|row| row.id == agent.id)
-            .map(|row| row.cwd)
-            .unwrap_or_default();
-    }
-    Ok(agent)
-}
-
-async fn resume(host: &Host, path: &str, cwd: &str) -> Result<Agent> {
-    // A session file has one holder: attach to the agent that has it rather than starting a second.
-    let id = id_of(path);
-    if let Some(a) = list(host).await?.into_iter().find(|a| a.id == id) {
-        return Ok(Agent { id: a.id, title: a.title, cwd: a.cwd });
-    }
-    start(host, cwd, Some(path)).await
+    parse_started(&out)
 }
 
 fn done<T>(r: Result<T>) -> Result<T, MobileError> {
@@ -469,14 +382,66 @@ impl MobileClient {
 
 #[uniffi::export]
 impl MobileClient {
-    /// Live agents, plus the ended sessions of each of `dirs` (at most five are read). The live list is an error
-    /// when the host cannot be reached; a directory whose history fails becomes a warning.
-    pub fn agent_overview(&self, dirs: Vec<String>) -> Result<Overview, MobileError> {
+    /// Live rows only. History is requested separately when expanded or searched.
+    pub fn agent_overview(&self) -> Result<Overview, MobileError> {
         let host = self.host()?;
         match &host.route {
-            Route::Direct => self.block(overview(&host, dirs)),
+            Route::Direct => self.block(host.connection.list(&host.profile)),
             Route::Remote(name) => self.block(gateway::overview(&host, name)),
         }
+    }
+
+    /// The workspace switcher needs neither agent actions nor discovery metadata.
+    pub fn workspace_agents(&self) -> Result<Vec<AgentStatus>, MobileError> {
+        let host = self.host()?;
+        let watch: Watch = self.block(async {
+            match &host.route {
+                Route::Direct => {
+                    let cmd = format!("{} --watch-states", ssh::list_command(&host.profile)?);
+                    serde_json::from_str(&command(&host, cmd).await?).context("unreadable workspace states")
+                }
+                Route::Remote(name) => gateway::ask(&host, json!({"op":"watch", "remote":name})).await,
+            }
+        })?;
+        Ok(watch
+            .agents
+            .into_iter()
+            .map(|r| AgentStatus {
+                id: r.id,
+                title: r.title.unwrap_or_default(),
+                cwd: r.cwd,
+                state: r.state,
+                note: r.note,
+                actions: Vec::new(),
+                started: 0,
+                controller: String::new(),
+            })
+            .collect())
+    }
+
+    /// Refresh history after showing the live list, without listing agents again.
+    pub fn with_recent(&self, overview: Overview, dirs: Vec<String>) -> Result<Overview, MobileError> {
+        let host = self.host()?;
+        if host.route != Route::Direct {
+            return Ok(overview);
+        }
+        let mut unique = Vec::new();
+        for dir in dirs {
+            if !dir.trim().is_empty() && !unique.contains(&dir) {
+                unique.push(dir);
+                if unique.len() == MAX_DIRS {
+                    break;
+                }
+            }
+        }
+        if unique.is_empty() {
+            return Ok(overview);
+        }
+        self.block(async {
+            let ids: Vec<_> = overview.agents.iter().map(|a| &a.id).collect();
+            let rows = host_call(&host, "mobile_recent", json!({"dirs": unique, "live": ids})).await?;
+            parse_recent(overview, rows)
+        })
     }
 
     /// Directories on the host that continue what was typed; a bare name is relative to the home directory.
@@ -506,7 +471,7 @@ impl MobileClient {
         if let Route::Remote(name) = &host.route {
             return Err(gateway::unsupported(name, "Resuming an ended session"));
         }
-        self.block(resume(&host, &path, &cwd))
+        self.block(start(&host, &cwd, Some(&path)))
     }
 
     /// Cancels the running turn; the agent stays.
@@ -545,50 +510,25 @@ mod tests {
     use super::*;
     use tokio::io::{DuplexStream, duplex};
 
-    const FULL: &str = r#"{"id":"0192-aa","kind":"agent","cwd":"/work","started":1796032800,"title":"A title","owner":"gui:4242","client":{"host":"laptop","since":1700000000},"clients":[{"host":"laptop","since":1700000000},{"host":"phone","since":1700000001,"observer":true}],"running":true,"waiting":false,"locked":false,"version":"1.2.3"}"#;
-
     #[test]
-    fn list_rows_become_statuses_with_one_badge_state_each() {
-        let text = format!(
-            "{FULL}\n\n{}\n{}\n{}\n{{\"id\":\"min\",\"cwd\":\"/m\",\"title\":null}}\n",
-            r#"{"id":"w","cwd":"/w","running":true,"waiting":true,"clients":[]}"#,
-            r#"{"id":"l","cwd":"/l","locked":true,"waiting":true,"clients":[]}"#,
-            r#"{"id":"i","cwd":"/i","clients":[]}"#,
-        );
-        let rows = parse_agents(&text).unwrap();
-        let states: Vec<_> = rows.iter().map(|r| (r.id.as_str(), r.state.as_str())).collect();
-        assert_eq!(states, [("0192-aa", "running"), ("w", "waiting"), ("l", "locked"), ("i", "idle"), ("min", "idle")]);
-        assert_eq!((rows[0].title.as_str(), rows[0].controller.as_str(), rows[0].observers), ("A title", "laptop", 1));
-        assert_eq!((rows[4].title.as_str(), rows[4].started, rows[4].controller.as_str()), ("", 0, ""));
-        assert!(parse_agents("").unwrap().is_empty());
-    }
-
-    #[test]
-    fn unreadable_list_output_names_the_row() {
-        for bad in ["Welcome to host\n", "{\"cwd\":\"/x\"}\n", "{\"id\":\"a\",\"running\":\"yes\"}\n"] {
-            let e = parse_agents(&format!("{{\"id\":\"ok\"}}\n{bad}")).unwrap_err().to_string();
-            assert!(e.contains("row 2") && e.contains("compatible"), "{e}");
+    fn mobile_listing_is_limited_to_fields_used_by_the_screen() {
+        let mut data = json!({"sources":true,"agents":[
+            {"id":"a","kind":"agent","cwd":"/a","state":"running","controller":"laptop","started":123},
+            {"id":"b","kind":"tui","cwd":"/b","state":"waiting"}
+        ]});
+        let result = parse_agents(&data.to_string()).unwrap();
+        assert!(result.sources);
+        let rows = result.agents;
+        assert_eq!(rows[0].controller, "laptop");
+        assert_eq!(rows[0].actions, ["cancel", "restart", "stop"]);
+        assert_eq!(rows[1].state, "waiting");
+        assert!(rows[1].actions.is_empty());
+        for field in ["clients", "repo", "prs", "version", "owner"] {
+            data["agents"][0][field] = json!([]);
+            assert!(parse_agents(&data.to_string()).is_err(), "unexpected data: {field}");
+            data["agents"][0].as_object_mut().unwrap().remove(field);
         }
-    }
-
-    #[test]
-    fn ended_sessions_exclude_live_ones_and_order_newest_first() {
-        let rows = json!([
-            {"path":"/s/2026-01-01T00-00-00Z_live1.jsonl","title":null,"first_prompt":"x","modified":{"secs_since_epoch":5,"nanos_since_epoch":0},"cwd":"/w"},
-            {"path":"/s/2026-01-02T00-00-00Z_old1.jsonl","title":"Fix it","first_prompt":"p","modified":{"secs_since_epoch":10,"nanos_since_epoch":0},"cwd":"/w"},
-            {"path":"/s/2026-01-03T00-00-00Z_new1.jsonl","title":" ","first_prompt":"\n  first line\nsecond","modified":{"secs_since_epoch":20,"nanos_since_epoch":0}},
-        ]);
-        let ended = parse_recent(rows, "/d").unwrap();
-        assert_eq!(ended[2].title, "first line");
-        assert_eq!(ended[2].cwd, "/d");
-        let live = parse_agents("{\"id\":\"live1\",\"cwd\":\"/w\"}").unwrap();
-        let mut twice = ended.clone();
-        twice.extend(ended);
-        let o = merge(live, twice, vec!["w".into()]);
-        let ids: Vec<_> = o.ended.iter().map(|s| (s.id.as_str(), s.title.as_str(), s.modified)).collect();
-        assert_eq!(ids, [("new1", "first line", 20), ("old1", "Fix it", 10)]);
-        assert_eq!(o.warnings, ["w"]);
-        assert!(parse_recent(json!({"not":"a list"}), "/d").is_err());
+        assert!(parse_agents("Welcome to host").is_err());
     }
 
     #[test]
@@ -599,17 +539,15 @@ mod tests {
 
     #[test]
     fn search_matches_every_word_in_live_and_ended_sessions() {
-        let o = merge(
-            parse_agents("{\"id\":\"a1\",\"cwd\":\"/code/mu\",\"title\":\"Fix Parser\",\"waiting\":true}").unwrap(),
-            vec![EndedSession {
-                path: "/s/t_b2.jsonl".into(),
-                id: "b2".into(),
-                title: "parser docs".into(),
-                cwd: "/code/web".into(),
-                modified: 1,
-            }],
-            vec!["warn".into()],
-        );
+        let live = parse_agents(
+            r#"{"sources":false,"agents":[{"id":"a1","kind":"agent","cwd":"/code/mu","title":"Fix Parser","state":"waiting"}]}"#,
+        )
+        .unwrap();
+        let o = parse_recent(
+            live,
+            json!({"ended":[{"path":"/s/t_b2.jsonl","title":"parser docs","cwd":"/code/web","modified":1}],"warnings":["warn"]}),
+        )
+        .unwrap();
         let found = |q: &str| {
             let r = search_overview(o.clone(), q.into());
             (r.agents.len(), r.ended.len(), r.warnings.len())
@@ -623,10 +561,10 @@ mod tests {
 
     #[test]
     fn started_agent_must_print_a_safe_id() {
-        let a = parse_started("\n{\"id\":\"abc123\"}\n", "/w").unwrap();
+        let a = parse_started("\n{\"id\":\"abc123\",\"cwd\":\"/w\"}\n").unwrap();
         assert_eq!((a.id.as_str(), a.cwd.as_str(), a.title.as_str()), ("abc123", "/w", ""));
-        for bad in ["", "no json", "{\"id\":\"-x\"}", "{\"id\":\"a b\"}", "{\"nope\":1}"] {
-            assert!(parse_started(bad, "/w").is_err(), "{bad:?}");
+        for bad in ["", "no json", r#"{"id":"-x","cwd":"/"}"#, r#"{"id":"a b","cwd":"/"}"#, r#"{"id":"x"}"#] {
+            assert!(parse_started(bad).is_err(), "{bad:?}");
         }
     }
 

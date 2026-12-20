@@ -370,7 +370,8 @@ pub struct SessionView {
     /// The bridge's end; `None` until the agent is started.
     session: Option<Session>,
     host: Option<HostProxy>,
-    host_gen: u64,
+    /// What has been read from `host` for the composer's menu and pickers.
+    lists: events::Lists,
     host_name: String,
     binding: Option<Binding>,
     /// The session file this tile was asked to resume (kept even if the first resume attempt fails).
@@ -500,7 +501,7 @@ impl SessionView {
             composer,
             session: None,
             host: None,
-            host_gen: 0,
+            lists: events::Lists::default(),
             host_name: host_name.clone(),
             binding: None,
             resume_session: None,
@@ -605,7 +606,6 @@ impl SessionView {
         self.conn = None;
         self.child_usage.clear();
         self.tree_spend = None;
-        self.host_gen += 1;
         self.host = host;
         self.draft = Some(Draft {
             settings,
@@ -619,8 +619,7 @@ impl SessionView {
             typing: None,
             dir_complete: None,
         });
-        self.refresh_commands(window, cx);
-        self.refresh_model_sources(window, cx);
+        self.forget_lists(window, cx);
         self.settle(window, cx);
     }
 
@@ -1393,7 +1392,7 @@ impl SessionView {
         let mut output = session.take_output();
         self.child_usage.clear();
         self.tree_spend = None;
-        self.host_gen += 1;
+        self.lists.reset();
         self.host = Some(session.host());
         self.session = Some(session);
         self.drain_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1659,7 +1658,7 @@ impl SessionView {
             ("memory", true) => cx.emit(SessionEvent::Setup(setup::Start::Memory)),
             ("roles", true) => cx.emit(SessionEvent::Setup(setup::Start::Models)),
             ("model", true) => self.composer.update(cx, |c, cx| c.toggle_chip(Chip::Model, window, cx)),
-            ("model", false) => self.chose(Chip::Model, arg, window, cx),
+            ("model", false) => self.choose_model(arg, window, cx),
             ("modelset", true) => cx.emit(SessionEvent::Setup(setup::Start::ModelSets)),
             ("theme", true) => cx.emit(SessionEvent::Setup(setup::Start::Theme)),
             ("mcp", false) if arg == "add" => cx.emit(SessionEvent::Setup(setup::Start::McpAdd)),
@@ -2072,16 +2071,10 @@ impl SessionView {
         }
     }
 
-    /// Replaces the host proxy for a draft (when switching between local and remote) and reloads its commands and models.
+    /// Replaces the host proxy for a draft (when switching between local and remote) and drops the old host's lists.
     pub fn set_host(&mut self, host: Option<HostProxy>, window: &mut Window, cx: &mut Context<Self>) {
-        self.host_gen += 1;
         self.host = host;
-        self.composer.update(cx, |c, cx| {
-            c.clear_models();
-            cx.notify();
-        });
-        self.refresh_commands(window, cx);
-        self.refresh_model_sources(window, cx);
+        self.forget_lists(window, cx);
         cx.notify();
     }
 
@@ -2275,11 +2268,10 @@ impl SessionView {
             ComposerEvent::Error(e) => self.error(e),
             ComposerEvent::Preview(n) => self.preview_attachment(*n, cx),
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
-            ComposerEvent::ModelsWanted => self.load_models(true, window, cx),
-            ComposerEvent::ModelsOpened => {
-                self.load_models(false, window, cx);
-                self.refresh_model_sources(window, cx);
-            }
+            // Nothing on screen changes until the reply, so there is nothing to settle.
+            ComposerEvent::CommandsWanted => return self.want_commands(window, cx),
+            ComposerEvent::ChipWanted(chip) => self.chip_wanted(*chip, window, cx),
+            ComposerEvent::ChipOpened(chip) => self.chip_opened(*chip, window, cx),
             ComposerEvent::PrBadge => cx.emit(SessionEvent::TogglePr),
         }
         self.settle(window, cx);
@@ -2290,7 +2282,7 @@ impl SessionView {
         if self.draft.is_some() {
             let list = self.composer.read(cx).choices.thinking.clone();
             if list.is_empty() {
-                return;
+                return self.cycle_once_listed(window, cx);
             }
             let cur = self.agent.status.thinking.as_str();
             let pos = list.iter().position(|t| t == cur).map_or(0, |i| (i + 1) % list.len());
@@ -2310,6 +2302,7 @@ impl SessionView {
             let (start, status) = (&mut draft.settings.start, &mut self.agent.status);
             match chip {
                 Chip::Model => {
+                    self.lists.role = None;
                     start.model = Some(value.to_string());
                     let spec = resolved.as_deref().unwrap_or(value);
                     let (id, level) = mu_base::models::split_level(spec);
@@ -2362,6 +2355,10 @@ impl SessionView {
     fn submit(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         match route {
             Route::Wizard(_) | Route::Nothing => {}
+            Route::Send { input, .. } if self.lists.role.is_some() => {
+                self.notice("Waiting for the host to resolve the model role. Send again once it is selected.");
+                self.restore(vec![input], window, cx);
+            }
             Route::Send { input, .. } if self.draft.is_some() => self.start_from_draft(input, cx),
             Route::Bash { .. } if self.draft.is_some() => {
                 self.notice("This tile has no agent yet: send a message to start one");
@@ -2832,7 +2829,7 @@ pub(super) fn reconnect_info(text: &str) -> Option<ReconnectInfo> {
         return Some(ReconnectInfo { secs: 0, attempts: 0, gone: false });
     }
     if let Some(rest) = text.strip_prefix(mu_front::attach::RECONNECT_NOTICE) {
-        let secs = parse_u64(rest.split('s').next()?)?;
+        let secs = if rest == "…" { 0 } else { parse_u64(rest.strip_prefix(" in ")?.split('s').next()?)? };
         return Some(ReconnectInfo { secs, attempts: 0, gone: false });
     }
     let rest = text.strip_prefix("reconnecting failed (attempt ")?;

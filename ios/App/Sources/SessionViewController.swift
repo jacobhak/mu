@@ -33,8 +33,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     var pollInterval: TimeInterval = 0.3 {
         didSet {
             guard pollInterval != oldValue, timer != nil else { return }
-            stopPolling()
-            startPolling()
+            scheduleTimer()
         }
     }
 
@@ -42,7 +41,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var liveJobs: [JobDetail] = []
     private var snap: Snapshot?
     private var detached = false
-    /// The app is in the background: the connection is closed and comes back, without taking control, on return.
+    /// The agent channel is detached while the app is in the background.
     private var suspended = false
     /// The session has been ready once, so a later catch-up is a reconnect.
     private var opened = false
@@ -50,6 +49,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var resumed = false
     private var busy = false
     private var polling = false
+    private var pollGeneration = 0
+    private var linkTask: Task<Void, Never>?
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
 
@@ -133,7 +134,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var suggestions: [Suggestion] = builtinSuggestions()
     private var suggestionsLoaded = false
     private var suggestionsFetched = false
-    private var afterSuggestions: (() -> Void)?
+    private var afterSuggestions: [() -> Void] = []
+    /// A submitted slash line that waits for the host's list to say whether it is a command or a message.
+    private var heldSubmit: (text: String, afterTurn: Bool)?
     private var shownSuggestions: [Suggestion] = []
     private var suggestionIndex = 0
     private var suggestionsDismissedFor: String?
@@ -168,7 +171,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private var cwd: String { agent.cwd }
     private var running: Bool { snap?.running ?? false }
-    private var controlling: Bool { !detached && !busy && (snap?.ready ?? false) && (snap?.control ?? false) }
+    private var controlling: Bool { !detached && !resumed && !busy && (snap?.ready ?? false) && (snap?.control ?? false) }
     private var requestVisible: Bool { !pending.isHidden && !dock.isHidden }
 
     override var canBecomeFirstResponder: Bool { true }
@@ -655,6 +658,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
+        linkTask?.cancel()
         timer?.invalidate()
     }
 
@@ -702,7 +706,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         markDetached("Detached")
     }
 
-    /// The connection is closed while the app is away; what is on screen and the unsent text stay. A secret being
+    /// The agent detaches while the app is away; what is on screen and the unsent text stay. A secret being
     /// typed does not: it is cleared here.
     private func backgrounded() {
         guard !detached, !suspended, navigationController != nil else { return }
@@ -723,8 +727,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func foregrounded() {
         guard suspended, !detached, navigationController != nil else { return }
         suspended = false
-        activitySpinner.accessibilityLabel = "Reconnecting"
-        activitySpinner.startAnimating()
+        updateControls()
         model.run({ try $0.resume() }) { [weak self] error in
             guard let self, !self.detached else { return }
             if error != nil {
@@ -752,20 +755,40 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     // MARK: polling
 
     private func startPolling() {
-        guard timer == nil, !detached else { return }
+        guard timer == nil, !detached, !suspended else { return }
+        scheduleTimer()
+        linkTask = Task { [weak self, client = model.client] in
+            var ready = false
+            while !Task.isCancelled {
+                let changed = await client.waitForLinkChange(ready: ready)
+                guard !Task.isCancelled, let self else { return }
+                self.poll(linkChanged: true)
+                if !changed { return }
+                ready.toggle()
+            }
+        }
+    }
+
+    private func scheduleTimer() {
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in self?.poll() }
     }
 
     private func stopPolling() {
+        linkTask?.cancel()
+        linkTask = nil
         timer?.invalidate()
         timer = nil
+        polling = false
+        pollGeneration += 1
     }
 
-    private func poll() {
-        guard !polling, !detached else { return }
+    private func poll(linkChanged: Bool = false) {
+        guard timer != nil, !polling || linkChanged else { return }
         polling = true
+        let generation = pollGeneration
         model.changedSnapshot { [weak self] s in
-            guard let self else { return }
+            guard let self, self.pollGeneration == generation else { return }
             self.polling = false
             guard !self.detached, let s else { return }
             self.apply(s)
@@ -845,7 +868,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         queueLabel.text = "Queued (\(s.queue.count)): " + s.queue.joined(separator: " · ")
         reportState(PaneState(s))
-        loadSuggestionsOnce(s)
+        // A slash draft that was there before the session could be asked, such as a restored one.
+        if s.ready, !suggestionsLoaded, input.text?.hasPrefix("/") == true { updateSuggestions() }
         updateControls()
         restorePlaces(places, from: before)
         var restored = false
@@ -861,6 +885,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
         }
         #if DEBUG
+        if connecting, ProcessInfo.processInfo.arguments.contains("-MuResume") {
+            SmokeConfig.elapsed("session ready")
+        }
         if smoke { stepSmoke(s) }
         #endif
     }
@@ -1180,7 +1207,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             return
         }
         var operation: String?
-        if let s = snap, s.ready {
+        if resumed {
+            statusLabel.text = nil
+            operation = "Reconnecting"
+        } else if let s = snap, s.ready {
             statusLabel.text = s.control && ["idle", "working"].contains(s.status) ? nil : s.status
             if interrupting { operation = "Interrupting" }
             else if inspecting { operation = "Opening artifact" }
@@ -1208,16 +1238,16 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         interruptButton.isHidden = !running
         interruptButton.isEnabled = can && !interrupting
         updateActivity()
-        attachButton.isEnabled = !detached && (snap?.ready ?? false)
+        attachButton.isEnabled = !detached && !resumed && (snap?.ready ?? false)
         reviewButton.isEnabled = !detached
         // The draft stays editable while the connection is being reopened; only sending waits for control.
         let reconnecting = !detached && (snap?.reconnecting ?? false)
-        input.isEditable = can || reconnecting || suspended
+        input.isEditable = can || reconnecting || suspended || resumed
         input.alpha = can ? 1 : 0.5
         reconnectButton.isHidden = !detached
         reconnectButton.isEnabled = !busy
         updateConversationControls()
-        if detached {
+        if detached || resumed {
             approvalBox.isHidden = true
             dock.isHidden = true
         }
@@ -1261,9 +1291,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func submit(afterTurn: Bool = false) {
         let text = (input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard controlling, !text.isEmpty || !attachments.isEmpty else { return }
-        if attachments.isEmpty, let name = slashName(line: text), suggestions.contains(where: { $0.name == name }) {
-            runSlash(text, fromComposer: true)
-            return
+        if attachments.isEmpty, let name = slashName(line: text) {
+            if suggestions.contains(where: { $0.name == name }) {
+                runSlash(text, fromComposer: true)
+                return
+            }
+            if !suggestionsFetched {
+                holdSubmit(text, afterTurn: afterTurn)
+                return
+            }
         }
         if !items.isEmpty {
             table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
@@ -1286,6 +1322,23 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             if self.input.text?.isEmpty == true { self.input.text = text }
             if self.attachments.isEmpty { self.attachments = sent; self.refreshStrip() }
             presentError(error, from: self, title: afterTurn ? "Queue failed" : "Send failed")
+        }
+    }
+
+    private func holdSubmit(_ text: String, afterTurn: Bool) {
+        let waiting = heldSubmit != nil
+        heldSubmit = (text, afterTurn)
+        guard !waiting else { return }
+        commands += 1
+        updateActivity()
+        loadSuggestions { [weak self] in
+            guard let self, let held = self.heldSubmit else { return }
+            self.heldSubmit = nil
+            self.commands -= 1
+            self.updateActivity()
+            // An edited draft is no longer what was submitted.
+            let now = (self.input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if now == held.text, self.attachments.isEmpty { self.submit(afterTurn: held.afterTurn) }
         }
     }
 
@@ -1474,20 +1527,28 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     // MARK: slash commands, model, thinking and retry
 
-    private func loadSuggestionsOnce(_ s: Snapshot) {
-        guard !suggestionsLoaded, s.ready, !detached else { return }
+    /// The host's list is read on first demand, once; `then` runs when it is in.
+    private func loadSuggestions(then: (() -> Void)? = nil) {
+        if suggestionsFetched { then?(); return }
+        if let then { afterSuggestions.append(then) }
+        guard !suggestionsLoaded, snap?.ready == true, !resumed, !detached else { return }
         suggestionsLoaded = true
         let dir = cwd
         model.call({ $0.slashSuggestions(cwd: dir) }) { [weak self] result in
             guard let self else { return }
+            self.suggestionsFetched = true
             if case .success(let list) = result, !list.isEmpty {
+                // A selection moved to with the keyboard stays on its command.
+                let chosen = self.suggestionIndex > 0 ? self.shownSuggestions[self.suggestionIndex].name : nil
                 self.suggestions = list
                 self.updateSuggestions()
+                if let i = self.shownSuggestions.firstIndex(where: { $0.name == chosen }) {
+                    self.stepSuggestion(i - self.suggestionIndex)
+                }
             }
-            self.suggestionsFetched = true
             let next = self.afterSuggestions
-            self.afterSuggestions = nil
-            next?()
+            self.afterSuggestions = []
+            next.forEach { $0() }
         }
     }
 
@@ -1502,6 +1563,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         suggestionIndex = 0
         shownSuggestions = Array(rankSuggestions(all: suggestions, query: String(text.dropFirst())).prefix(6))
         suggestionList.show(shownSuggestions, selected: suggestionIndex)
+        loadSuggestions()
     }
 
     private func stepSuggestion(_ step: Int) {
@@ -1578,6 +1640,18 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// Every command this client can run, from the host's own list: a mode, a skill or a custom command included.
     private func chooseCommand() {
         guard controlling, presentedViewController == nil else { return }
+        let picker = PickerViewController(
+            title: "Commands", noun: "commands", items: [], emptyText: "This host lists no commands"
+        ) { [weak self] item in self?.runCommand(item.id) }
+        if !suggestionsFetched { picker.showLoading() }
+        presentSheet(picker, from: self)
+        loadSuggestions { [weak self, weak picker] in
+            guard let self else { return }
+            picker?.setItems(self.commandItems())
+        }
+    }
+
+    private func commandItems() -> [PickerItem] {
         var items: [PickerItem] = []
         if let mode = snap?.mode, !mode.isEmpty {
             items.append(PickerItem(id: "leave-mode", title: "Leave \(mode) mode", subtitle: "Turns the mode off", symbol: "xmark.circle"))
@@ -1585,10 +1659,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         items += suggestions.filter(\.available).map {
             PickerItem(id: $0.name, title: "/\($0.name)", subtitle: $0.desc)
         }
-        let picker = PickerViewController(
-            title: "Commands", noun: "commands", items: items, emptyText: "This host lists no commands"
-        ) { [weak self] item in self?.runCommand(item.id) }
-        presentSheet(picker, from: self)
+        return items
     }
 
     private func runCommand(_ name: String) {
@@ -2407,7 +2478,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             ]
             guard nav[0] == 2, nav[1] == nil, nav[2] == 2 else { SmokeConfig.fail("prompt navigation \(nav)"); return }
             // The host's own list must have arrived, so the menu is what the agent offers and not the fallback.
-            if suggestionsFetched { smokeSlash() } else { afterSuggestions = { [self] in smokeSlash() } }
+            guard !suggestionsLoaded else { SmokeConfig.fail("command list read before anything asked for it"); return }
+            loadSuggestions { [self] in smokeSlash() }
         case 6 where s.thinking == "low":
             smokeStage = 7
             guard input.text?.isEmpty == true else { SmokeConfig.fail("slash command left in the composer"); return }

@@ -965,6 +965,7 @@ fn reply_picker_opens_the_clicked_reply_even_when_a_paragraph_repeats(cx: &mut T
 
 #[test]
 fn a_retry_wait_reads_its_seconds_from_the_reconnect_notice() {
+    assert_eq!(retry_secs(&mu_front::attach::reconnect_notice(Duration::ZERO, "")), Some(0));
     assert_eq!(retry_secs("connection lost; reconnecting in 2s (Ctrl-C quits)"), Some(2));
     assert_eq!(retry_secs("connection lost; reconnecting in 30s (Ctrl-C quits)"), Some(30));
     assert_eq!(retry_secs("not connected: waiting to reconnect"), None);
@@ -2225,6 +2226,25 @@ fn picking_a_model_role_in_a_draft_resolves_immediately(cx: &mut TestAppContext)
         assert_eq!(v.agent.status.model_name, "anthropic/claude-haiku-4-5");
         assert_eq!(v.agent.status.thinking, "high", "a role without a level keeps the current thinking");
     });
+
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update_in(vcx, |v, window, cx| {
+        v.set_host(Some(crate::bridge::HostProxy::new(tx)), window, cx);
+        v.chose(Chip::Thinking, "low", window, cx);
+        v.slash("model @default", window, cx);
+    });
+    let mut pending = host_calls(vcx, &mut calls);
+    assert_eq!(names(&pending), [mu_front::host::models::MODEL_ROWS]);
+    pending.remove(0).1.send(Ok(json!(rows))).unwrap();
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| {
+        let start = &v.draft.as_ref().unwrap().settings.start;
+        assert_eq!(start.model.as_deref(), Some("@default"));
+        assert_eq!(start.thinking, None);
+        assert_eq!(v.agent.status.thinking, "high");
+        assert_eq!(v.composer.read(cx).picker(), None);
+    });
+    assert!(host_calls(vcx, &mut calls).is_empty());
 }
 
 /// `/model` retries a failed model list and opens the picker once the list is there; if it fails again it says why.
@@ -2253,7 +2273,7 @@ fn bare_model_command_retries_the_model_list_and_opens_the_picker(cx: &mut TestA
         asked
     };
     let lost = || Err::<serde_json::Value, String>("the connection to the agent was lost".into());
-    assert_eq!(answer(vcx, &mut calls, lost()), 1, "read at start");
+    assert_eq!(answer(vcx, &mut calls, lost()), 0, "nothing is read before it is used");
     let open = |vcx: &mut VisualTestContext| {
         view.update_in(vcx, |v, window, cx| v.slash("model", window, cx));
         vcx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2284,6 +2304,146 @@ fn bare_model_command_retries_the_model_list_and_opens_the_picker(cx: &mut TestA
     });
 }
 
+/// A draft on a host whose calls arrive on the returned receiver.
+fn draft_with_host(
+    cx: &mut TestAppContext,
+) -> (Entity<SessionView>, &mut VisualTestContext, UnboundedReceiver<crate::bridge::SessionIn>) {
+    let (view, vcx) = setup(cx);
+    let (tx, calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), Some(crate::bridge::HostProxy::new(tx)), window, cx);
+    });
+    (view, vcx, calls)
+}
+
+fn host_calls(
+    vcx: &mut VisualTestContext,
+    calls: &mut UnboundedReceiver<crate::bridge::SessionIn>,
+) -> Vec<(String, oneshot::Sender<Reply>)> {
+    vcx.run_until_parked();
+    std::iter::from_fn(|| calls.try_recv().ok())
+        .filter_map(|call| match call {
+            crate::bridge::SessionIn::HostCall { name, reply, .. } => Some((name, reply)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn names(calls: &[(String, oneshot::Sender<Reply>)]) -> Vec<&str> {
+    calls.iter().map(|c| c.0.as_str()).collect()
+}
+
+fn listed_completions() -> Reply {
+    let entry = |name: &str, args: &[&str]| json!({"name": name, "desc": "", "needs_arg": false, "args": args, "arg_descs": []});
+    Ok(
+        json!({"entries": [entry("thinking", &["off", "low", "high"]), entry("permissions", &["ask", "yolo"])], "error": null}),
+    )
+}
+
+fn type_text(vcx: &mut VisualTestContext, view: &Entity<SessionView>, text: &str) {
+    view.update_in(vcx, |v, window, cx| v.composer.update(cx, |c, cx| c.set_text(text, window, cx)));
+}
+
+#[gpui::test]
+fn connecting_and_changing_directory_read_no_composer_lists(cx: &mut TestAppContext) {
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    assert_eq!(names(&host_calls(vcx, &mut calls)), Vec::<&str>::new());
+    feed(vcx, &view, SessionOut::Connected(connected_info()));
+    view.update_in(vcx, |v, window, cx| v.refresh_commands(window, cx));
+    assert_eq!(names(&host_calls(vcx, &mut calls)), Vec::<&str>::new());
+}
+
+#[gpui::test]
+fn typing_cancels_a_picker_that_is_waiting_on_the_host(cx: &mut TestAppContext) {
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.composer.update(cx, |c, cx| c.toggle_chip(Chip::Mode, window, cx));
+    });
+    let mut pending = host_calls(vcx, &mut calls);
+    type_text(vcx, &view, "continue typing");
+    pending.remove(0).1.send(listed_completions()).unwrap();
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| {
+        assert_eq!(v.composer.read(cx).picker(), None);
+        assert_eq!(v.composer_text(cx), "continue typing");
+    });
+}
+
+#[gpui::test]
+fn typing_a_slash_reads_the_commands_once(cx: &mut TestAppContext) {
+    use mu_front::host::completion::COMPLETIONS;
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    type_text(vcx, &view, "/");
+    let mut first = host_calls(vcx, &mut calls);
+    assert_eq!(names(&first), [COMPLETIONS]);
+    type_text(vcx, &view, "");
+    type_text(vcx, &view, "/");
+    assert_eq!(names(&host_calls(vcx, &mut calls)), Vec::<&str>::new(), "the read in flight is shared");
+    let _ = first.remove(0).1.send(listed_completions());
+    vcx.run_until_parked();
+    type_text(vcx, &view, "");
+    type_text(vcx, &view, "/");
+    assert_eq!(names(&host_calls(vcx, &mut calls)), Vec::<&str>::new(), "what was read is used again");
+    view.update_in(vcx, |v, window, cx| v.refresh_commands(window, cx));
+    assert_eq!(names(&host_calls(vcx, &mut calls)), [COMPLETIONS], "a change is read while the menu shows");
+}
+
+#[gpui::test]
+fn cycling_thinking_and_opening_the_mode_picker_wait_for_their_lists(cx: &mut TestAppContext) {
+    use crate::views::composer::Chip;
+    use mu_front::host::completion::COMPLETIONS;
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.cycle_thinking(window, cx);
+        v.composer.update(cx, |c, cx| c.toggle_chip(Chip::Mode, window, cx));
+    });
+    let mut first = host_calls(vcx, &mut calls);
+    assert_eq!(names(&first), [COMPLETIONS]);
+    let _ = first.remove(0).1.send(listed_completions());
+    vcx.run_until_parked();
+    view.update_in(vcx, |v, window, cx| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.thinking.as_deref()), Some("off"));
+        assert!(v.composer.read(cx).picker_has_focus(window));
+    });
+    assert!(host_calls(vcx, &mut calls).is_empty());
+    vcx.simulate_keystrokes("right");
+    assert_eq!(names(&host_calls(vcx, &mut calls)), [mu_front::host::models::MODEL_ROWS]);
+}
+
+#[gpui::test]
+fn opening_the_model_picker_reads_the_list_and_refreshes_the_sources_once(cx: &mut TestAppContext) {
+    use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRow, ModelRows, REFRESH_SOURCES};
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.slash("model", window, cx);
+        v.slash("model", window, cx);
+    });
+    let mut first = host_calls(vcx, &mut calls);
+    assert_eq!(names(&first), [MODEL_ROWS]);
+    let rows = ModelRows {
+        roles: Vec::new(),
+        rows: vec![ModelRow { id: "anthropic/claude-opus-5-5".into(), kind: ModelKind::Listed }],
+        error: None,
+    };
+    let _ = first.remove(0).1.send(Ok(json!(rows)));
+    let after = host_calls(vcx, &mut calls);
+    assert_eq!(names(&after), [REFRESH_SOURCES]);
+}
+
+#[gpui::test]
+fn a_reply_from_the_host_the_tile_left_is_dropped(cx: &mut TestAppContext) {
+    use mu_front::host::completion::COMPLETIONS;
+    let (view, vcx, mut old_calls) = draft_with_host(cx);
+    type_text(vcx, &view, "/");
+    let mut old = host_calls(vcx, &mut old_calls);
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update_in(vcx, |v, window, cx| v.set_host(Some(crate::bridge::HostProxy::new(tx)), window, cx));
+    assert_eq!(names(&host_calls(vcx, &mut calls)), [COMPLETIONS], "the typed command completes from the new host");
+    let _ = old.remove(0).1.send(Err("gone".into()));
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| assert!(!notices(v).iter().any(|n| n.contains("gone"))));
+}
+
 /// Opening the model picker when `model_rows` is empty refreshes model sources before reporting no models.
 #[gpui::test]
 fn opening_empty_model_picker_refreshes_model_sources_before_giving_up(cx: &mut TestAppContext) {
@@ -2302,19 +2462,7 @@ fn opening_empty_model_picker_refreshes_model_sources_before_giving_up(cx: &mut 
     })
     .unwrap();
 
-    // Initial load at draft creation: no providers logged in yet.
-    vcx.run_until_parked();
-    while let Ok(SessionIn::HostCall { name, reply, .. }) = calls.try_recv() {
-        let answer = match name.as_str() {
-            MODEL_ROWS => Ok(empty.clone()),
-            REFRESH_SOURCES => Ok(serde_json::json!([])),
-            _ => Ok(serde_json::Value::Null),
-        };
-        let _ = reply.send(answer);
-    }
-    vcx.run_until_parked();
-
-    // Now the user logs in a provider on the host and opens `/model`: cached rows are empty until REFRESH_SOURCE runs.
+    assert!(host_calls(vcx, &mut calls).is_empty());
     let mut refreshed = false;
     view.update_in(vcx, |v, window, cx| v.slash("model", window, cx));
     for _ in 0..8 {

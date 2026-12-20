@@ -31,6 +31,7 @@ pub mod local;
 pub mod mcp;
 pub mod mcp_login;
 pub mod memory;
+mod mobile_recent;
 pub mod models;
 pub mod plans;
 pub mod remote;

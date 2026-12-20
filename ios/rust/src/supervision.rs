@@ -1,5 +1,4 @@
-//! Concurrent sessions and what a host reports about usage. A session client owns its own runtime, attachment and
-//! snapshot, and keeps the host (and so the destination) it was created for.
+//! Concurrent sessions and what a host reports about usage.
 
 use std::sync::Arc;
 
@@ -93,11 +92,12 @@ fn summarize(reply: UsageReply) -> UsageSummary {
 
 #[uniffi::export]
 impl MobileClient {
-    /// A client for one session: it shares this one's identity and the host and destination chosen now, and nothing
-    /// else. Attaching, input, host calls and polling on it never touch this client or another session's.
+    /// Shares the runtime and SSH transport, not the attachment, input or snapshot. The route stays fixed even
+    /// when the parent switches destinations.
     pub fn session_client(&self) -> Result<Arc<MobileClient>, MobileError> {
         let host = self.host()?;
-        let client = Self::with_shared(self.identity.clone())?;
+        let client =
+            Self { state: std::sync::Mutex::default(), identity: self.identity.clone(), runtime: self.runtime.clone() };
         client.state.lock().unwrap().host = Some(host);
         Ok(Arc::new(client))
     }
@@ -132,6 +132,7 @@ mod tests {
     /// Which agent's attach stream received which prompts, and which streams ever opened.
     #[derive(Default)]
     struct Log {
+        logins: usize,
         prompts: HashMap<String, Vec<String>>,
         attached: Vec<String>,
     }
@@ -155,6 +156,7 @@ mod tests {
         type Error = russh::Error;
 
         async fn auth_publickey(&mut self, user: &str, _: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+            self.log.lock().unwrap().logins += 1;
             Ok(if user == "tester" { Auth::Accept } else { Auth::reject() })
         }
 
@@ -177,6 +179,7 @@ mod tests {
             let command = String::from_utf8_lossy(data).into_owned();
             if command.contains("agent list") {
                 session.channel_success(channel)?;
+                session.data(channel, br#"{"sources":false,"agents":[]}"#.to_vec())?;
                 let handle = session.handle();
                 tokio::spawn(async move {
                     let _ = handle.exit_status_request(channel, 0).await;
@@ -333,6 +336,13 @@ mod tests {
         wait("beta's last prompt", &mut || prompts("beta").len() == 2);
         assert_eq!(prompts("beta"), ["for beta", "still beta"]);
         assert_eq!(prompts("alpha"), ["for alpha", "alpha again"]);
+
+        b.suspend().unwrap();
+        assert!(b.snapshot().paused && !b.snapshot().ready);
+        b.resume().unwrap();
+        wait("resumed", &mut || b.snapshot().ready && b.snapshot().control);
+        assert_eq!(log.lock().unwrap().attached.len(), 3);
+        assert_eq!(log.lock().unwrap().logins, 1, "discovery, both panes and resume share one SSH login");
 
         // A session keeps the destination it was created for when the parent chooses another.
         let before = parent.host().unwrap();

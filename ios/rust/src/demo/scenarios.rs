@@ -101,7 +101,7 @@ impl Lines {
 // ---------------------------------------------------------------- commands
 
 enum Cmd {
-    List,
+    List { watch: bool },
     Host,
     Attach(String),
     Start(Option<String>),
@@ -190,11 +190,12 @@ fn parse(command: &str) -> Result<(Option<String>, Cmd)> {
         bail!("only `mu --profile 'demo'` commands are available")
     };
     let cmd = match args {
-        ["agent", "list", "--json"] => Cmd::List,
+        ["agent", "list", "--json", "--mobile"] => Cmd::List { watch: false },
+        ["agent", "list", "--json", "--mobile", "--watch-states"] => Cmd::List { watch: true },
         ["host", "--stdio"] => Cmd::Host,
         ["attach", "--stdio", id] => Cmd::Attach((*id).into()),
-        ["agent", "--detach", "--owner", "ios"] => Cmd::Start(None),
-        ["agent", "--detach", "--owner", "ios", "--resume", path] => Cmd::Start(Some((*path).into())),
+        ["agent", "--detach", "--mobile", "--owner", "ios"] => Cmd::Start(None),
+        ["agent", "--detach", "--mobile", "--owner", "ios", "--resume", path] => Cmd::Start(Some((*path).into())),
         ["agent", "stop", id] => Cmd::Act("stop", (*id).into()),
         ["agent", "cancel", id] => Cmd::Act("cancel", (*id).into()),
         ["agent", "restart", id, "--json", "--wait", n] if n.parse::<u32>().is_ok() => Cmd::Restart((*id).into()),
@@ -1616,7 +1617,7 @@ impl Workspace {
         let out = Out(output);
         let mut lines = Lines { rx: input, buf: Vec::new() };
         let done = match cmd {
-            Cmd::List => self.list(&out).await,
+            Cmd::List { watch } => self.list(&out, watch).await,
             Cmd::Host => self.host_stream(&mut lines, &out, cwd.as_deref().unwrap_or(HOME)).await,
             Cmd::Attach(id) => self.attach(&id, &mut lines, &out).await,
             Cmd::Start(resume) => self.start(cwd, resume, &out).await,
@@ -1629,27 +1630,29 @@ impl Workspace {
         }
     }
 
-    async fn list(&self, out: &Out) -> Result<()> {
+    async fn list(&self, out: &Out, watch: bool) -> Result<()> {
         let rows: Vec<Value> = self
             .state()
             .sessions
             .iter()
             .map(|s| {
                 let mut row = json!({
-                    "id": s.id, "title": s.title, "cwd": s.cwd, "started": s.started,
-                    "running": s.running && s.pending.is_empty(), "waiting": !s.pending.is_empty(), "locked": false,
-                    "clients": [],
+                    "id": s.id, "title": s.title, "cwd": s.cwd,
+                    "state": if !s.pending.is_empty() { "waiting" } else if s.running { "running" } else { "idle" },
                 });
-                if let Some(c) = &s.controller {
-                    row["client"] = json!({"host": c.host, "observer": false});
+                if !watch {
+                    row["kind"] = json!("agent");
+                    row["started"] = json!(s.started);
+                    row["controller"] = json!(s.controller.as_ref().map_or("", |c| c.host.as_str()));
                 }
                 row
             })
             .collect();
-        for row in rows {
-            out.line(row.to_string()).await?;
+        let mut reply = json!({"agents":rows});
+        if !watch {
+            reply["sources"] = json!(false);
         }
-        Ok(())
+        out.line(reply.to_string()).await
     }
 
     async fn start(&self, cwd: Option<String>, resume: Option<String>, out: &Out) -> Result<()> {
@@ -1662,7 +1665,7 @@ impl Workspace {
             }
         };
         self.changed();
-        out.line(json!({"id": id}).to_string()).await
+        out.line(json!({"id": id, "cwd": cwd}).to_string()).await
     }
 
     fn act(&self, verb: &str, id: &str) -> Result<()> {
@@ -2015,24 +2018,23 @@ impl Workspace {
         }
     }
 
-    fn host_call(&self, call: &str, args: &Value, cwd: &str) -> Result<Value, String> {
+    fn host_call(&self, call: &str, args: &Value, _cwd: &str) -> Result<Value, String> {
         let st = self.state();
         let files = &st.files;
         let path_arg =
             |key: &str| args[key].as_str().map(str::to_owned).ok_or_else(|| format!("{call}: missing {key}"));
         Ok(match call {
             "complete_dirs" => json!(complete_dirs(files, args.as_str().unwrap_or(""))),
-            "live_sessions" => json!({"rows": [], "canon": []}),
-            "recent_sessions" => json!(
-                st.ended
+            "mobile_recent" => {
+                let dirs = args["dirs"].as_array().ok_or("missing directories")?;
+                let ended: Vec<_> = st
+                    .ended
                     .iter()
-                    .filter(|e| e.cwd == cwd)
-                    .map(|e| json!({
-                        "path": e.path, "title": e.title, "first_prompt": e.first_prompt, "cwd": e.cwd,
-                        "modified": {"secs_since_epoch": e.modified, "nanos_since_epoch": 0},
-                    }))
-                    .collect::<Vec<_>>()
-            ),
+                    .filter(|e| dirs.iter().any(|d| d == &e.cwd || (d == "~" && e.cwd == HOME)))
+                    .map(|e| json!({"path":e.path,"title":e.title,"cwd":e.cwd,"modified":e.modified}))
+                    .collect();
+                json!({"ended":ended,"warnings":[]})
+            }
             "review_diff" => {
                 let dir = path_arg("cwd")?;
                 let all = changes(files, &dir);

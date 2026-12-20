@@ -1,8 +1,9 @@
 //! Finding session files: ids, lookup by id or prefix, and the list of recent sessions.
-use super::format::slot_title;
+use super::format::{TITLE_SLOT_BYTES, slot_title};
 use mu_base::message::Message;
 use mu_common::paths;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -138,24 +139,73 @@ fn read_info(path: PathBuf) -> Option<SessionInfo> {
     read_session(path, false)
 }
 
+/// A live row only needs the title slot, except for legacy files and a terminal's first-prompt fallback.
+pub fn live_title(path: &Path, prompt_fallback: bool) -> Option<String> {
+    if prompt_fallback {
+        let file = std::io::BufReader::new(File::open(path).ok()?);
+        let fields = read_fields(file, Fields::LiveTitle)?;
+        return fields.title.or_else(|| Some(fields.first_prompt).filter(|p| !p.is_empty()));
+    }
+    let mut slot = [0; TITLE_SLOT_BYTES];
+    let mut file = File::open(path).ok()?;
+    if std::io::Read::read_exact(&mut file, &mut slot).is_ok()
+        && let Ok(v) = serde_json::from_slice::<Value>(&slot)
+        && v["type"] == "title"
+        && v["title"].is_string()
+    {
+        return slot_title(&v);
+    }
+    std::io::Seek::rewind(&mut file).ok()?;
+    read_fields(std::io::BufReader::new(file), Fields::LiveTitle)?.title
+}
+
 fn read_session(path: PathBuf, roots_only: bool) -> Option<SessionInfo> {
-    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let modified = path.metadata().ok()?.modified().ok()?;
     let f = std::io::BufReader::new(File::open(&path).ok()?);
+    let Header { title, first_prompt, cwd } = read_fields(f, Fields::Full { roots_only })?;
+    let prs = super::prs::read(&path);
+    Some(SessionInfo { path, title, first_prompt, modified, cwd, prs })
+}
+
+struct Header {
+    title: Option<String>,
+    first_prompt: String,
+    cwd: Option<PathBuf>,
+}
+
+enum Fields {
+    Full { roots_only: bool },
+    LiveTitle,
+    MobileRecent,
+    DesktopRecent,
+}
+
+fn read_fields(f: impl std::io::BufRead, fields: Fields) -> Option<Header> {
+    let roots_only = !matches!(fields, Fields::Full { roots_only: false } | Fields::LiveTitle);
+    let mobile = matches!(fields, Fields::LiveTitle | Fields::MobileRecent);
     let mut title = None;
+    let mut has_slot = false;
     let mut cwd = None;
     let mut first_prompt = String::new();
     for (i, l) in std::io::BufRead::lines(f).map_while(Result::ok).enumerate() {
         let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
         match v["type"].as_str() {
-            Some("title") if i == 0 => title = slot_title(&v),
+            Some("title") if i == 0 => {
+                // A fixed-width slot is rewritten in place. Even an empty one is authoritative.
+                has_slot = l.len() + 1 == TITLE_SLOT_BYTES && v["title"].is_string();
+                title = slot_title(&v);
+            }
             Some("session") if roots_only && v["parentSession"].is_string() => return None,
             Some("session") => cwd = v["cwd"].as_str().map(PathBuf::from),
-            Some("title_change") => title = v["title"].as_str().filter(|t| !t.is_empty()).map(String::from),
+            Some("title_change") if !has_slot => title = slot_title(&v),
             Some("message") if first_prompt.is_empty() && v["message"]["role"] == "user" => {
                 if let Ok(Message::User { content, .. }) = serde_json::from_value(v["message"].clone()) {
                     first_prompt = content
                         .iter()
                         .find_map(|b| match b {
+                            mu_base::message::Block::Text { text } if mobile => {
+                                text.lines().map(str::trim).find(|s| !s.is_empty()).map(String::from)
+                            }
                             mu_base::message::Block::Text { text } => Some(text.replace('\n', " ")),
                             _ => None,
                         })
@@ -167,12 +217,14 @@ fn read_session(path: PathBuf, roots_only: bool) -> Option<SessionInfo> {
             }
             _ => {}
         }
-        if title.is_some() && !first_prompt.is_empty() {
+        let titled = !matches!(fields, Fields::Full { .. })
+            && title.is_some()
+            && (matches!(fields, Fields::LiveTitle) || cwd.is_some());
+        if titled || (has_slot || title.is_some()) && !first_prompt.is_empty() {
             break;
         }
     }
-    let prs = super::prs::read(&path);
-    Some(SessionInfo { path, title, first_prompt, modified, cwd, prs })
+    Some(Header { title, first_prompt, cwd })
 }
 
 /// Working directory recorded in a session's header.
@@ -195,6 +247,20 @@ pub fn list_recent(cwd: &Path, only_cwd: Option<&Path>, limit: usize) -> Vec<Ses
 
 /// `list_recent` over `home`'s profile's sessions.
 pub fn list_recent_in(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>, limit: usize) -> Vec<SessionInfo> {
+    recent(session_files(home, cwd, only_cwd), only_cwd, limit, |path| read_session(path, true))
+}
+
+/// Desktop cards use the whole first prompt only as a fallback. PRs come from the live roster.
+pub fn list_recent_rows_in(home: &paths::Home, cwd: &Path, limit: usize) -> Vec<SessionInfo> {
+    recent(session_files(home, cwd, None), None, limit, |path| {
+        let modified = path.metadata().ok()?.modified().ok()?;
+        let f = std::io::BufReader::new(File::open(&path).ok()?);
+        let Header { title, first_prompt, cwd } = read_fields(f, Fields::DesktopRecent)?;
+        Some(SessionInfo { path, title, first_prompt, modified, cwd, prs: Default::default() })
+    })
+}
+
+fn session_files(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>) -> Vec<PathBuf> {
     let own = home.session_dir(cwd);
     let dirs: Vec<PathBuf> = match only_cwd {
         Some(c) => vec![home.session_dir(c)],
@@ -203,8 +269,36 @@ pub fn list_recent_in(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>, l
             None => return vec![],
         },
     };
-    let files = dirs.iter().flat_map(|d| jsonl_files(d)).collect();
-    recent(files, only_cwd, limit, |path| read_session(path, true))
+    dirs.iter().flat_map(|d| jsonl_files(d)).collect()
+}
+
+/// Rank by last write across all requested directories before opening any transcript. Live sessions never need
+/// a second read, and a titled session needs neither its first prompt nor its PRs.
+pub fn list_recent_mobile(dirs: &[PathBuf], live: &HashSet<String>, limit: usize) -> Vec<SessionInfo> {
+    let home = paths::Home::from_env();
+    let folders: HashSet<_> = dirs.iter().map(|dir| home.session_dir(dir)).collect();
+    let mut files: Vec<_> = folders
+        .iter()
+        .flat_map(|d| jsonl_files(d))
+        .filter(|p| !live.contains(&id_of(p)))
+        .filter_map(|p| {
+            let modified = p.metadata().ok()?.modified().ok()?;
+            Some((std::cmp::Reverse(modified), p))
+        })
+        .collect();
+    files.sort_unstable();
+    files
+        .into_iter()
+        .filter_map(|(std::cmp::Reverse(modified), path)| {
+            let f = std::io::BufReader::new(File::open(&path).ok()?);
+            let Header { title, first_prompt, cwd } = read_fields(f, Fields::MobileRecent)?;
+            if !dirs.contains(cwd.as_ref()?) {
+                return None;
+            }
+            Some(SessionInfo { path, title, first_prompt, modified, cwd, prs: Default::default() })
+        })
+        .take(limit)
+        .collect()
 }
 
 fn recent(
@@ -333,6 +427,64 @@ mod tests {
             assert_eq!(rows.iter().map(|s| &s.path).collect::<Vec<_>>(), [&fork, &root]);
         }
         assert_eq!(header_cwd(&child).as_deref(), Some(cwd));
+    }
+
+    #[test]
+    fn an_empty_title_slot_does_not_resurrect_a_previous_title() {
+        use crate::session::format::TitleSource;
+        home();
+        let mut session = SessionFile::create(Path::new("/opt/untitled"), None).unwrap();
+        session.message(&Message::user("hello"));
+        session.set_title("old", TitleSource::User);
+        session.set_title("", TitleSource::User);
+        let row = info(&session.path).unwrap();
+        assert_eq!(row.first_prompt, "hello");
+        assert_eq!(row.title, None);
+    }
+
+    #[test]
+    fn listings_stop_reading_as_soon_as_the_row_has_a_name() {
+        let header = "{\"type\":\"session\",\"cwd\":\"/work\"}\n";
+        let prompt = format!("{}\n", serde_json::json!({"type":"message", "message": Message::user("hello")}));
+        for (fields, title, rest) in [
+            (Fields::LiveTitle, "named", format!("{header}{prompt}transcript")),
+            (Fields::MobileRecent, "named", format!("{prompt}transcript")),
+            (Fields::DesktopRecent, "named", format!("{prompt}transcript")),
+            (Fields::MobileRecent, "", "transcript".into()),
+        ] {
+            let slot = crate::session::format::title_slot(title, None);
+            let data = format!("{slot}{header}{prompt}transcript");
+            let mut reader = data.as_bytes();
+            read_fields(&mut reader, fields).unwrap();
+            assert_eq!(reader, rest.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_mobile_listing_carries_only_what_names_a_row() {
+        use crate::session::format::TitleSource;
+        home();
+        let cwd = Path::new("/opt/mobile-recent");
+        let mut untitled = SessionFile::create(cwd, None).unwrap();
+        untitled.message(&Message::user("first words"));
+        let mut titled = SessionFile::create(cwd, None).unwrap();
+        titled.message(&Message::user("not needed"));
+        titled.set_title("A title", TitleSource::User);
+        let repo = mu_base::prlink::GithubRepo { host: "github.com".into(), owner: "o".into(), name: "n".into() };
+        crate::session::prs::set_repo(&titled.path, Some(repo)).unwrap();
+
+        let dirs = [cwd.to_path_buf()];
+        let desktop = list_recent_rows_in(&paths::Home::from_env(), cwd, 100);
+        let named = desktop.iter().find(|s| s.path == titled.path).unwrap();
+        assert_eq!(named.title.as_deref(), Some("A title"));
+        assert!(named.first_prompt.is_empty() && named.prs == Default::default());
+        let rows = list_recent_mobile(&dirs, &HashSet::new(), 10);
+        let got: Vec<_> = rows.iter().map(|s| (&s.path, s.title.as_deref(), s.first_prompt.as_str())).collect();
+        assert!(got.contains(&(&titled.path, Some("A title"), "")));
+        assert!(got.contains(&(&untitled.path, None, "first words")));
+        assert!(rows.iter().all(|s| s.prs == Default::default() && s.cwd.as_deref() == Some(cwd)));
+        let live = HashSet::from([id_of(&titled.path)]);
+        assert_eq!(list_recent_mobile(&dirs, &live, 1)[0].path, untitled.path);
     }
 
     #[test]

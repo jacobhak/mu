@@ -270,8 +270,12 @@ pub(super) struct LiveRecord {
 }
 
 fn record_path(session: &Path) -> Option<PathBuf> {
+    record_path_in(&paths::Home::from_env(), session)
+}
+
+fn record_path_in(home: &paths::Home, session: &Path) -> Option<PathBuf> {
     let id = id_of(session);
-    valid_id(&id).then(|| paths::profile_home().join("run").join(format!("{id}.json")))
+    valid_id(&id).then(|| home.profile_home().join("run").join(format!("{id}.json")))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -342,8 +346,29 @@ pub fn restart_marker(session: &Path) -> Option<PathBuf> {
 
 /// The owner record of `session`, trusted only while it names this very file.
 pub(super) fn live_record(session: &Path) -> Option<LiveRecord> {
-    let r = read_record(&record_path(session)?)?;
+    live_record_in(&paths::Home::from_env(), session)
+}
+
+fn live_record_in(home: &paths::Home, session: &Path) -> Option<LiveRecord> {
+    let r = read_record(&record_path_in(home, session)?)?;
     same_file(&r.session, session).then_some(r)
+}
+
+/// The agent holding this exact file under this profile, without listing the other sessions.
+pub fn agent_holding(home: &paths::Home, session: &Path) -> Option<String> {
+    let r = live_record_in(home, session)?;
+    (r.kind.as_deref() == Some("agent")).then(|| id_of(session))
+}
+
+/// The live owner of exactly `session`, read from its one record; no session file is opened.
+pub fn live_session(session: &Path) -> Option<LiveSession> {
+    live_record(session).map(|r| into_live(r, |_| None))
+}
+
+/// The directory the live session with id `id` works in, as its record names it.
+pub fn record_cwd(id: &str) -> Option<PathBuf> {
+    let path = valid_id(id).then(|| paths::profile_home().join("run").join(format!("{id}.json")))?;
+    read_record(&path)?.cwd
 }
 
 /// Every live owner record of this profile (`<profile home>/run`). A record whose writer is gone (its
@@ -354,8 +379,27 @@ pub fn live_sessions() -> Vec<LiveSession> {
 
 /// `live_sessions` for the owner records in `run_dir`.
 pub fn live_sessions_in(run_dir: &Path) -> Vec<LiveSession> {
-    let Ok(rd) = std::fs::read_dir(run_dir) else { return Vec::new() };
-    rd.flatten()
+    scan_records(run_dir).map(|r| into_live(r, header_parent)).collect()
+}
+
+/// `live_sessions` without opening any session file: `parent` is only what the record names.
+pub fn live_sessions_without_header_parents() -> Vec<LiveSession> {
+    scan_records(&paths::profile_home().join("run")).map(|r| into_live(r, |_| None)).collect()
+}
+
+/// The session, owner and build of each agent, from the same locked record.
+pub fn live_agents() -> impl Iterator<Item = (LiveSession, Option<String>, Option<Build>)> {
+    scan_records(&paths::profile_home().join("run")).filter(|r| r.kind.as_deref() == Some("agent")).map(|mut r| {
+        let (owner, build) = (r.owner.take(), r.build.take());
+        (into_live(r, |_| None), owner, build)
+    })
+}
+
+fn scan_records(run_dir: &Path) -> impl Iterator<Item = LiveRecord> + use<> {
+    std::fs::read_dir(run_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter(|e| {
             let n = e.file_name();
             let n = n.to_string_lossy();
@@ -363,31 +407,31 @@ pub fn live_sessions_in(run_dir: &Path) -> Vec<LiveSession> {
         })
         .filter_map(|e| read_record(&e.path()))
         .filter(|r| r.session.is_file())
-        .map(|r| {
-            let parent = r.parent.clone().or_else(|| header_parent(&r.session));
-            let kind = r
-                .kind
-                .clone()
-                .or_else(|| if r.print_run { Some("print".to_string()) } else { r.inbox.then(|| "tui".to_string()) });
-            LiveSession {
-                path: r.session,
-                pid: r.pid,
-                print_run: r.print_run,
-                inbox: r.inbox,
-                started: r.started,
-                kind,
-                agent: r.agent,
-                cwd: r.cwd,
-                parent,
-                abort: r.abort,
-                waiting: r.waiting,
-                locked: r.locked,
-                client: r.client,
-                clients: r.clients,
-                running: r.running,
-            }
-        })
-        .collect()
+}
+
+fn into_live(r: LiveRecord, parent_of: fn(&Path) -> Option<PathBuf>) -> LiveSession {
+    let parent = r.parent.clone().or_else(|| parent_of(&r.session));
+    let kind = r
+        .kind
+        .clone()
+        .or_else(|| if r.print_run { Some("print".to_string()) } else { r.inbox.then(|| "tui".to_string()) });
+    LiveSession {
+        path: r.session,
+        pid: r.pid,
+        print_run: r.print_run,
+        inbox: r.inbox,
+        started: r.started,
+        kind,
+        agent: r.agent,
+        cwd: r.cwd,
+        parent,
+        abort: r.abort,
+        waiting: r.waiting,
+        locked: r.locked,
+        client: r.client,
+        clients: r.clients,
+        running: r.running,
+    }
 }
 
 /// `parentSession` from a session file's header, which sits in its first few lines.

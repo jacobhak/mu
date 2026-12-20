@@ -17,11 +17,15 @@ final class Supervisor {
 
     static let interval: TimeInterval = 5
 
-    init(model: SessionModel) { self.model = model }
+    /// `initialAgents` is a list just fetched by the caller: it stands for the first fetch.
+    init(model: SessionModel, initialAgents: [AgentStatus]? = nil) {
+        self.model = model
+        if let initialAgents { remember(initialAgents) }
+    }
 
     func start() {
         guard timer == nil else { return }
-        refresh()
+        if !loaded { refresh() }
         timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in self?.refresh() }
     }
 
@@ -33,13 +37,13 @@ final class Supervisor {
     func refresh() {
         guard !inFlight else { return }
         inFlight = true
-        model.call({ try $0.agentOverview(dirs: []) }) { [weak self] result in
+        model.call({ try $0.workspaceAgents() }) { [weak self] result in
             guard let self else { return }
             self.inFlight = false
             switch result {
-            case .success(let overview):
+            case .success(let agents):
                 self.failure = nil
-                self.update(overview.agents)
+                self.update(agents)
             case .failure(let error):
                 self.failure = inspectionMessage(error)
                 self.onChange?(self.agents, [])
@@ -49,9 +53,13 @@ final class Supervisor {
 
     private func update(_ found: [AgentStatus]) {
         let began = loaded ? found.filter { $0.state == "waiting" && states[$0.id] != "waiting" } : []
+        remember(found)
+        onChange?(found, began)
+    }
+
+    private func remember(_ found: [AgentStatus]) {
         states = Dictionary(found.map { ($0.id, $0.state) }, uniquingKeysWith: { _, last in last })
         loaded = true
         agents = found
-        onChange?(found, began)
     }
 }

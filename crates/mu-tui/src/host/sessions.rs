@@ -4,7 +4,10 @@
 
 use super::local::{Local, Registry};
 use super::{Answer, pending, ready};
-use mu_front::host::sessions::{ACTION_WAIT, Actions, Maintain, maintain, remote_rows, run_action, start_on_remote};
+use mu_common::paths::Home;
+use mu_front::host::sessions::{
+    ACTION_WAIT, Actions, Maintain, Remote, maintain, remote_rows, run_action, start_on_remote,
+};
 use mu_session::session::control;
 use mu_session::session::inbox;
 use mu_session::session::list;
@@ -13,8 +16,10 @@ use mu_session::session::runs::{RunDir, SessionSource};
 use mu_session::session::tail::Tail;
 use mu_session::session::tree_cost::{self, TreeCost};
 use mu_tools::tools::changes;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -27,6 +32,140 @@ pub use mu_front::host::sessions::{
 
 /// Most sessions the resume picker lists.
 const RECENT_MAX: usize = 200;
+
+/// A phone's view of the session sources: each call reads them afresh and answers only what was asked.
+const MOBILE_GATEWAY: &str = "mobile_gateway";
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum MobileArgs {
+    /// The remotes by name, with whether each can start an agent.
+    Destinations,
+    /// One remote's agents.
+    Overview { remote: String },
+    /// One remote's agents, with only what polling their states needs.
+    Watch { remote: String },
+    /// The command that opens one agent.
+    Attach { remote: String, id: String },
+    /// Runs a remote's `new` command with `args`.
+    Start { remote: String, args: Vec<String> },
+    /// Runs a row's `cancel` or `stop` command.
+    Act { remote: String, id: String, action: String },
+}
+
+#[derive(Serialize)]
+struct MobileRow {
+    id: String,
+    title: String,
+    cwd: String,
+    state: &'static str,
+    controller: String,
+    actions: Vec<String>,
+    /// Why the agent cannot be opened; empty when it can.
+    note: String,
+}
+
+fn mobile_row(row: LiveRow) -> MobileRow {
+    let id = row.agent_id();
+    let l = row.live;
+    let state = if l.waiting {
+        "waiting"
+    } else if l.running {
+        "running"
+    } else if l.locked {
+        "locked"
+    } else {
+        "idle"
+    };
+    let note = if l.locked {
+        "The agent's state is locked; unlock it from a client on the destination (not supported through a gateway here)."
+            .to_owned()
+    } else if row.attach.is_none() {
+        row.hint.map_or_else(|| "The source gave no way to open this agent.".into(), |h| format!("Open it with: {h}"))
+    } else {
+        String::new()
+    };
+    MobileRow {
+        id,
+        title: row.title.unwrap_or_default(),
+        cwd: l.cwd.map(|p| p.display().to_string()).unwrap_or_default(),
+        state,
+        controller: l.client.map(|c| c.host).unwrap_or_default(),
+        actions: row.actions.into_iter().filter(|a| matches!(a.as_str(), "cancel" | "stop")).collect(),
+        note,
+    }
+}
+
+fn mobile_agents(mut found: Remote, remote: &str) -> Result<Vec<MobileRow>, String> {
+    found.rows.retain(|r| r.host.as_deref() == Some(remote));
+    if found.rows.is_empty() && !found.targets.contains_key(remote) {
+        return Err(format!(
+            "{remote} is not offered by the gateway right now: its source may be unreachable, untrusted or no longer \
+             configured. The agents last shown are kept; refresh to retry."
+        ));
+    }
+    Ok(found.rows.into_iter().map(mobile_row).collect())
+}
+
+async fn mobile(home: &Home, sources: &[Vec<String>], dir: &Path, args: MobileArgs) -> Result<Value, String> {
+    let mut found = remote_rows(home, sources).await;
+    match args {
+        MobileArgs::Destinations => {
+            let mut names: BTreeSet<&str> = found.targets.keys().map(String::as_str).collect();
+            names.extend(found.rows.iter().filter_map(|r| r.host.as_deref()));
+            Ok(names
+                .into_iter()
+                .map(|name| json!({"name": name, "can_start": found.targets.contains_key(name)}))
+                .collect())
+        }
+        MobileArgs::Overview { remote } => Ok(json!({"agents": mobile_agents(found, &remote)?})),
+        MobileArgs::Watch { remote } => {
+            let agents: Vec<_> = mobile_agents(found, &remote)?
+                .into_iter()
+                .map(|r| json!({"id": r.id, "title": r.title, "cwd": r.cwd, "state": r.state, "note": r.note}))
+                .collect();
+            Ok(json!({"agents": agents}))
+        }
+        MobileArgs::Attach { remote, id } => {
+            let mut row = found
+                .rows
+                .into_iter()
+                .find(|r| r.host.as_deref() == Some(remote.as_str()) && r.agent_id() == id)
+                .ok_or_else(|| format!("{id} is not listed by {remote} (it may have exited); refresh the list"))?;
+            match row.attach.take() {
+                Some(command) if !row.live.locked => Ok(json!(command)),
+                command => {
+                    row.attach = command;
+                    Err(format!("{id} on {remote} cannot be opened: {}", mobile_row(row).note))
+                }
+            }
+        }
+        MobileArgs::Start { remote, args } => {
+            let argv = found.targets.remove(&remote);
+            let (row, _) = start_on_remote(home, argv, NewAgentArgs { remote: remote.clone(), args }, dir).await?;
+            if row.host.as_deref() != Some(remote.as_str()) {
+                return Err(format!(
+                    "{remote} started an agent that its source reports on {}; it cannot be opened here",
+                    row.host_label()
+                ));
+            }
+            let row = mobile_row(row);
+            Ok(json!({"id": row.id, "title": row.title, "cwd": row.cwd}))
+        }
+        MobileArgs::Act { remote, id, action } => {
+            let argv = found
+                .actions
+                .get(&(remote, id))
+                .filter(|_| matches!(action.as_str(), "cancel" | "stop"))
+                .and_then(|a| a.argv(&action));
+            let Some(argv) = argv else {
+                return Err(format!("this row offers no {action}; the list may be out of date"));
+            };
+            run_action(home, argv, None, None, ACTION_WAIT).await?;
+            Ok(Value::Null)
+        }
+    }
+}
 
 /// What one host keeps between calls about sessions.
 pub(super) struct Held {
@@ -69,6 +208,16 @@ pub(super) fn register(r: &mut Registry) {
     r.add(REMOTE_ACTION, remote_action);
     r.add(NEW_AGENT, new_agent);
     r.add(REMOTE_MAINTAIN, remote_maintain);
+    r.add(MOBILE_GATEWAY, mobile_gateway);
+    r.add("mobile_recent", super::mobile_recent::mobile_recent);
+}
+
+fn mobile_gateway(l: &Rc<Local>, args: Value) -> Answer {
+    let l = l.clone();
+    pending(args, |a: MobileArgs| {
+        let dir = l.cwd();
+        async move { mobile(&Home::from_env(), &l.sessions.sources, &dir, a).await }
+    })
 }
 
 thread_local! {
@@ -404,6 +553,84 @@ mod tests {
         std::fs::write(&p, user("x")).unwrap();
         let shrunk = read_tail(args(next.offset, true, true));
         assert!(shrunk.reset && shrunk.messages.len() == 1, "{shrunk:?}");
+    }
+
+    #[tokio::test]
+    async fn a_phone_gets_only_what_it_asked_of_the_sources() {
+        let tmp = mu_testutil::tmp();
+        let (source, log) = (tmp.path().join("source.sh"), tmp.path().join("ran"));
+        let ran = format!("echo \"$@\" >> '{}'", log.display());
+        let new = tmp.path().join("new.sh");
+        mu_testutil::write_executable(&new, format!("#!/bin/sh\n{ran}\necho '{{\"id\":\"n1\",\"cwd\":\"/n\"}}'\n"));
+        let rows = [
+            json!({"id": "a1", "host": "devbox", "cwd": "/w", "title": "Fix", "running": true, "attach": "open a1",
+                "client": {"host": "laptop", "since": 1}, "stop": ["sh", "-c", ran, "sh", "stop-a1"],
+                "notify": ["true"]}),
+            json!({"id": "l1", "host": "devbox", "locked": true, "attach": "open l1"}),
+            json!({"id": "h1", "host": "island", "hint": "ssh island"}),
+            json!({"remote": "devbox", "new": [new]}),
+            json!({"remote": "quiet", "new": [new]}),
+        ];
+        let body: String =
+            rows.iter().map(|r| format!("echo {}\n", mu_common::text::sh_quote(&r.to_string()))).collect();
+        mu_testutil::write_executable(&source, format!("#!/bin/sh\n{body}"));
+        let sources = vec![vec![source.display().to_string()]];
+        let ask = async |args: Value| {
+            let args = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            mobile(&Home::from_env(), &sources, tmp.path(), args).await
+        };
+
+        assert_eq!(
+            ask(json!({"op": "destinations"})).await.unwrap(),
+            json!([
+                {"name": "devbox", "can_start": true},
+                {"name": "island", "can_start": false},
+                {"name": "quiet", "can_start": true},
+            ])
+        );
+        assert_eq!(
+            ask(json!({"op": "overview", "remote": "devbox"})).await.unwrap(),
+            json!({"agents": [
+                {"id": "a1", "title": "Fix", "cwd": "/w", "state": "running", "controller": "laptop",
+                    "actions": ["stop"], "note": ""},
+                {"id": "l1", "title": "", "cwd": "", "state": "locked", "controller": "", "actions": [],
+                    "note": "The agent's state is locked; unlock it from a client on the destination \
+                             (not supported through a gateway here)."},
+            ]})
+        );
+        assert_eq!(ask(json!({"op": "overview", "remote": "quiet"})).await.unwrap(), json!({"agents": []}));
+        assert!(ask(json!({"op": "overview", "remote": "gone"})).await.unwrap_err().contains("not offered"));
+        assert_eq!(
+            ask(json!({"op": "watch", "remote": "devbox"})).await.unwrap(),
+            json!({"agents": [
+                {"id": "a1", "title": "Fix", "cwd": "/w", "state": "running", "note": ""},
+                {"id": "l1", "title": "", "cwd": "", "state": "locked",
+                    "note": "The agent's state is locked; unlock it from a client on the destination \
+                             (not supported through a gateway here)."},
+            ]})
+        );
+        assert_eq!(ask(json!({"op": "watch", "remote": "quiet"})).await.unwrap(), json!({"agents": []}));
+        assert!(ask(json!({"op": "watch", "remote": "gone"})).await.unwrap_err().contains("not offered"));
+
+        assert_eq!(ask(json!({"op": "attach", "remote": "devbox", "id": "a1"})).await.unwrap(), json!("open a1"));
+        for (remote, id, why) in
+            [("devbox", "l1", "locked"), ("island", "h1", "ssh island"), ("island", "a1", "not listed")]
+        {
+            let e = ask(json!({"op": "attach", "remote": remote, "id": id})).await.unwrap_err();
+            assert!(e.contains(why), "{remote} {id}: {e}");
+        }
+
+        for (id, action) in [("a1", "cancel"), ("a1", "notify"), ("h1", "stop")] {
+            let e = ask(json!({"op": "act", "remote": "devbox", "id": id, "action": action})).await.unwrap_err();
+            assert!(e.contains("offers no"), "{id} {action}: {e}");
+        }
+        assert!(!log.exists(), "nothing ran for a refused action or a read");
+        let stop = json!({"op": "act", "remote": "devbox", "id": "a1", "action": "stop"});
+        assert_eq!(ask(stop).await.unwrap(), Value::Null);
+        let start = json!({"op": "start", "remote": "devbox", "args": ["--dir", "/srv"]});
+        assert_eq!(ask(start).await.unwrap(), json!({"id": "n1", "title": "", "cwd": "/n"}));
+        assert!(ask(json!({"op": "start", "remote": "island", "args": []})).await.unwrap_err().contains("not offer"));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "stop-a1\n--dir /srv\n");
     }
 
     #[test]

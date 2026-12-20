@@ -1,17 +1,19 @@
-//! SSH exec channels for agent discovery and attachment.
+//! SSH exec channels for agent discovery and attachment, over one authenticated transport per [`Connection`].
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use russh::client::{self, Handle, Msg};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, ChannelStream};
+use russh::{Channel, ChannelMsg, ChannelStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A channel open takes one round trip. Allow extra time on links where even the login took seconds.
+const MIN_REUSE_TIMEOUT: Duration = Duration::from_millis(200);
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_MAX_BYTES: usize = 1 << 20;
 const STDERR_KEEP: usize = 512;
@@ -48,7 +50,7 @@ impl Identity {
 
     /// Connects and authenticates as `user`. `pin` is the host key fingerprint, `SHA256:<base64>`; any other key is
     /// refused before authentication.
-    pub async fn connect(&self, host: &str, port: u16, user: &str, pin: &str) -> Result<Connection> {
+    async fn login(&self, host: &str, port: u16, user: &str, pin: &str) -> Result<Handle<Pinned>> {
         let pin = pin.trim();
         if !pin.starts_with("SHA256:") {
             bail!("host key pin must be a SHA256:… fingerprint");
@@ -59,6 +61,7 @@ impl Identity {
             inactivity_timeout: None,
             keepalive_interval: Some(Duration::from_secs(15)),
             keepalive_max: 3,
+            nodelay: true,
             ..Default::default()
         });
         let key = PrivateKeyWithHashAlg::new(self.key.clone(), None);
@@ -71,7 +74,8 @@ impl Identity {
             };
             #[cfg(not(any(test, feature = "demo")))]
             let mut handle = connect(config, handler).await?;
-            let auth = handle.authenticate_publickey(user, key).await?;
+            // We have just one identity. Sign immediately instead of probing the same key first.
+            let auth = handle.authenticate_publickey_direct(user, key).await?;
             anyhow::ensure!(auth.success(), "the server refused the key for user {user}");
             Ok::<_, anyhow::Error>(handle)
         };
@@ -79,7 +83,7 @@ impl Identity {
             .await
             .map_err(|_| anyhow::anyhow!("connecting to {host}:{port} timed out"))?;
         match outcome {
-            Ok(handle) => Ok(Connection { handle: Arc::new(handle) }),
+            Ok(handle) => Ok(handle),
             Err(e) => {
                 let presented = seen.lock().ok().and_then(|s| s.clone());
                 match presented {
@@ -114,21 +118,126 @@ impl client::Handler for Pinned {
     }
 }
 
+/// One host login, made on first use and shared by every clone. A transport that has closed, or no longer opens
+/// channels, is replaced by a new login; a command that was sent is never sent again.
+#[derive(Clone)]
 pub struct Connection {
-    handle: Arc<Handle<Pinned>>,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    identity: Arc<Identity>,
+    host: String,
+    port: u16,
+    user: String,
+    pin: String,
+    transport: tokio::sync::Mutex<Transport>,
+}
+
+#[derive(Default)]
+struct Transport {
+    handle: Option<Arc<Handle<Pinned>>>,
+    reuse_timeout: Duration,
+    /// The last failed login, handed to the callers that were already waiting for it.
+    failed: Option<(Instant, String)>,
+}
+
+/// A session channel that is closed when dropped, which russh's `Channel` does not do.
+struct SessionChannel(Option<Channel<Msg>>);
+
+impl Drop for SessionChannel {
+    fn drop(&mut self) {
+        if let (Some(channel), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            runtime.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
+    }
+}
+
+/// Opens a channel within `limit`. The open runs on its own task, so one confirmed after the caller gave up is
+/// closed rather than left counting against the server's session limit.
+async fn open_within(handle: &Arc<Handle<Pinned>>, limit: Duration) -> Result<SessionChannel> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = handle.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(handle.channel_open_session().await.map(|channel| SessionChannel(Some(channel))));
+    });
+    let opened = tokio::time::timeout(limit, rx).await.context("open channel: timed out")?;
+    opened.context("open channel")?.context("open channel")
 }
 
 impl Connection {
-    pub async fn list(&self, profile: &str) -> Result<Vec<crate::Agent>> {
+    pub fn new(identity: Arc<Identity>, host: String, port: u16, user: String, pin: String) -> Self {
+        let transport = tokio::sync::Mutex::default();
+        Self { shared: Arc::new(Shared { identity, host, port, user, pin, transport }) }
+    }
+
+    /// Concurrent requests replace the same dead transport only once.
+    async fn transport(
+        &self,
+        replace: Option<&Arc<Handle<Pinned>>>,
+    ) -> Result<(Arc<Handle<Pinned>>, Option<Duration>)> {
+        let asked = Instant::now();
+        let s = &*self.shared;
+        let mut transport = s.transport.lock().await;
+        if let Some(handle) = &transport.handle
+            && !handle.is_closed()
+            && !replace.is_some_and(|old| Arc::ptr_eq(old, handle))
+        {
+            return Ok((handle.clone(), Some(transport.reuse_timeout)));
+        }
+        transport.handle = None;
+        if let Some((_, error)) = transport.failed.as_ref().filter(|(at, _)| *at >= asked) {
+            bail!("{error}");
+        }
+        let start = Instant::now();
+        match s.identity.login(&s.host, s.port, &s.user, &s.pin).await {
+            Ok(handle) => {
+                #[cfg(any(test, feature = "demo"))]
+                if std::env::var_os("MU_SMOKE_TIMINGS").is_some() {
+                    eprintln!("MU_TIMING SSH login: {} ms", start.elapsed().as_millis());
+                }
+                let handle = Arc::new(handle);
+                transport.handle = Some(handle.clone());
+                transport.reuse_timeout = (start.elapsed() / 2).clamp(MIN_REUSE_TIMEOUT, Duration::from_secs(2));
+                transport.failed = None;
+                Ok((handle, None))
+            }
+            Err(e) => {
+                transport.failed = Some((Instant::now(), format!("{e:#}")));
+                Err(e)
+            }
+        }
+    }
+
+    /// A new session channel and the transport carrying it. A reused transport that is gone, silent or refuses the
+    /// channel (`MaxSessions`) is replaced; streams already on it keep it.
+    async fn open(&self) -> Result<(SessionChannel, Arc<Handle<Pinned>>)> {
+        let (handle, reuse) = self.transport(None).await?;
+        match open_within(&handle, reuse.unwrap_or(CONNECT_TIMEOUT)).await {
+            Ok(channel) => Ok((channel, handle)),
+            Err(e) if reuse.is_none() => Err(e),
+            Err(_) => {
+                let (replacement, _) = self.transport(Some(&handle)).await?;
+                Ok((open_within(&replacement, CONNECT_TIMEOUT).await?, replacement))
+            }
+        }
+    }
+
+    pub async fn list(&self, profile: &str) -> Result<crate::lifecycle::Overview> {
         let command = list_command(profile)?;
+        #[cfg(any(test, feature = "demo"))]
+        let start = Instant::now();
         let out = tokio::time::timeout(LIST_TIMEOUT, self.run(&command))
             .await
             .map_err(|_| anyhow::anyhow!("listing agents timed out"))??;
+        #[cfg(any(test, feature = "demo"))]
+        if std::env::var_os("MU_SMOKE_TIMINGS").is_some() {
+            eprintln!("MU_TIMING list including any login: {} ms", start.elapsed().as_millis());
+        }
         let text = std::str::from_utf8(&out).context("agent list is not UTF-8")?;
-        Ok(crate::lifecycle::parse_agents(text)?
-            .into_iter()
-            .map(|row| crate::Agent { id: row.id, title: row.title, cwd: row.cwd })
-            .collect())
+        crate::lifecycle::parse_agents(text)
     }
 
     /// The protocol stream of `mu host --stdio`, started in `cwd` when given (`~` and `~/…` expand on the host).
@@ -137,13 +246,13 @@ impl Connection {
         profile: &str,
         cwd: Option<&str>,
     ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
-        self.stream(host_command(profile, cwd)?).await
+        self.stream(host_command(profile, cwd)?, None).await
     }
 
     /// The protocol stream of `mu host --stdio --sources`: a host process that also runs the SSH host's session
     /// sources, which is what makes the host a gateway.
     pub async fn gateway_stream(&self, profile: &str) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
-        self.stream(gateway_command(profile)?).await
+        self.stream(gateway_command(profile)?, None).await
     }
 
     /// The protocol stream of a command: its stdout is read, what is written goes to its stdin, and stderr is
@@ -153,12 +262,17 @@ impl Connection {
         &self,
         command: &str,
     ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
-        self.stream(command.to_owned()).await
+        self.stream(command.to_owned(), None).await
     }
 
-    async fn stream(&self, command: String) -> Result<AttachStream> {
-        let mut channel = self.handle.channel_open_session().await.context("open channel")?;
+    pub(crate) async fn stream(&self, command: String, hello: Option<Vec<u8>>) -> Result<AttachStream> {
+        let (mut session, handle) = self.open().await?;
+        let channel = session.0.as_mut().context("open channel")?;
         channel.exec(true, command).await.context("start command")?;
+        // Queue the protocol hello behind exec, but still require success before handing out the stream.
+        if let Some(hello) = hello {
+            channel.data(hello.as_slice()).await.context("write agent hello")?;
+        }
         loop {
             match channel.wait().await {
                 Some(ChannelMsg::Success) => break,
@@ -167,12 +281,14 @@ impl Connection {
                 None => bail!("the connection closed before the command started"),
             }
         }
-        Ok(AttachStream { inner: channel.into_stream(), _conn: self.handle.clone() })
+        let channel = session.0.take().context("open channel")?;
+        Ok(AttachStream { inner: channel.into_stream(), _conn: handle })
     }
 
     /// Runs `command`, returning its stdout; a non-zero exit is an error carrying the start of stderr.
     pub(crate) async fn run(&self, command: &str) -> Result<Vec<u8>> {
-        let mut channel = self.handle.channel_open_session().await.context("open channel")?;
+        let (mut session, _handle) = self.open().await?;
+        let channel = session.0.as_mut().context("open channel")?;
         channel.exec(true, command).await.context("start command")?;
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -203,7 +319,7 @@ impl Connection {
     }
 }
 
-struct AttachStream {
+pub(crate) struct AttachStream {
     inner: ChannelStream<Msg>,
     _conn: Arc<Handle<Pinned>>,
 }
@@ -255,7 +371,7 @@ fn mu(profile: &str) -> Result<String> {
 }
 
 pub(crate) fn list_command(profile: &str) -> Result<String> {
-    Ok(format!("{} agent list --json", mu(profile)?))
+    Ok(format!("{} agent list --json --mobile", mu(profile)?))
 }
 
 pub(crate) fn attach_command(profile: &str, id: &str) -> Result<String> {
@@ -300,9 +416,9 @@ pub(crate) fn gateway_command(profile: &str) -> Result<String> {
     Ok(format!("{} host --stdio --sources", mu(profile)?))
 }
 
-/// `mu agent --detach` in `cwd`, resuming the session file or id `resume` when given. Prints `{"id":ID}`.
+/// Start or resume in `cwd`; the host returns the id and resolved directory.
 pub(crate) fn start_command(profile: &str, cwd: &str, resume: Option<&str>) -> Result<String> {
-    let mut command = format!("{} agent --detach --owner ios", mu(profile)?);
+    let mut command = format!("{} agent --detach --mobile --owner ios", mu(profile)?);
     if let Some(resume) = resume {
         check_text("session", resume, true)?;
         command.push_str(&format!(" --resume {}", quote(resume)));
@@ -333,8 +449,8 @@ mod tests {
 
     #[test]
     fn commands_are_quoted_and_profile_scoped() {
-        assert_eq!(list_command("").unwrap(), "mu agent list --json");
-        assert_eq!(list_command("it's").unwrap(), r"mu --profile 'it'\''s' agent list --json");
+        assert_eq!(list_command("").unwrap(), "mu agent list --json --mobile");
+        assert_eq!(list_command("it's").unwrap(), r"mu --profile 'it'\''s' agent list --json --mobile");
         assert_eq!(attach_command("", "ab-1.x").unwrap(), "mu attach --stdio 'ab-1.x'");
         assert_eq!(attach_command("w", "a1").unwrap(), "mu --profile 'w' attach --stdio 'a1'");
     }
@@ -349,11 +465,11 @@ mod tests {
         assert!(gateway_command("-x").is_err());
         assert_eq!(
             start_command("", "/w x; rm -rf /", None).unwrap(),
-            "cd -- '/w x; rm -rf /' && mu agent --detach --owner ios"
+            "cd -- '/w x; rm -rf /' && mu agent --detach --mobile --owner ios"
         );
         assert_eq!(
             start_command("p", "/it's", Some("/s/$(id).jsonl")).unwrap(),
-            r"cd -- '/it'\''s' && mu --profile 'p' agent --detach --owner ios --resume '/s/$(id).jsonl'"
+            r"cd -- '/it'\''s' && mu --profile 'p' agent --detach --mobile --owner ios --resume '/s/$(id).jsonl'"
         );
         assert_eq!(agent_command("", "stop", "a1").unwrap(), "mu agent stop 'a1'");
         assert_eq!(agent_command("w", "cancel", "a1").unwrap(), "mu --profile 'w' agent cancel 'a1'");
@@ -382,9 +498,21 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Seen {
+        commands: Vec<String>,
+        logins: usize,
+        closed: usize,
+        /// Channels each connection accepts at a time; 0 for no limit.
+        limit: usize,
+        /// Set to leave the next channel open unanswered and hand its reply to the test.
+        hold: Option<tokio::sync::mpsc::Sender<server::ChannelOpenHandle>>,
+    }
+
     #[derive(Clone)]
     struct Fixture {
-        commands: Arc<Mutex<Vec<String>>>,
+        seen: Arc<Mutex<Seen>>,
+        open: usize,
     }
 
     impl server::Server for Fixture {
@@ -398,6 +526,7 @@ mod tests {
         type Error = russh::Error;
 
         async fn auth_publickey(&mut self, user: &str, _: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+            self.seen.lock().unwrap().logins += 1;
             Ok(if user == "smoke" { Auth::Accept } else { Auth::reject() })
         }
 
@@ -407,7 +536,24 @@ mod tests {
             reply: server::ChannelOpenHandle,
             _: &mut Session,
         ) -> Result<(), Self::Error> {
-            reply.accept().await;
+            let (hold, limit) = {
+                let mut seen = self.seen.lock().unwrap();
+                (seen.hold.take(), seen.limit)
+            };
+            if let Some(hold) = hold {
+                let _ = hold.send(reply).await;
+            } else if limit > 0 && self.open >= limit {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            } else {
+                self.open += 1;
+                reply.accept().await;
+            }
+            Ok(())
+        }
+
+        async fn channel_close(&mut self, _: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
+            self.open = self.open.saturating_sub(1);
+            self.seen.lock().unwrap().closed += 1;
             Ok(())
         }
 
@@ -418,7 +564,10 @@ mod tests {
             session: &mut Session,
         ) -> Result<(), Self::Error> {
             let command = String::from_utf8_lossy(data).into_owned();
-            self.commands.lock().unwrap().push(command.clone());
+            self.seen.lock().unwrap().commands.push(command.clone());
+            if command == "ack-after-hello" {
+                return Ok(());
+            }
             session.channel_success(channel)?;
             if command.contains("attach") {
                 return Ok(());
@@ -431,8 +580,12 @@ mod tests {
                     (Vec::new(), 3)
                 } else {
                     (
-                        b"{\"id\":\"a1\",\"cwd\":\"/w\",\"title\":\"T\"}\n\n{\"id\":\"a2\",\"cwd\":\"/v\",\"title\":null}\n"
-                            .to_vec(),
+                        serde_json::json!({"sources":false,"agents":[
+                            {"id":"a1","kind":"agent","cwd":"/w","title":"T","state":"idle"},
+                            {"id":"a2","kind":"tui","cwd":"/v","title":null,"state":"idle"}
+                        ]})
+                        .to_string()
+                        .into_bytes(),
                         0,
                     )
                 };
@@ -447,6 +600,9 @@ mod tests {
         }
 
         async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+            if data == b"hello\n" {
+                session.channel_success(channel)?;
+            }
             session.data(channel, data.to_vec())?;
             Ok(())
         }
@@ -458,7 +614,7 @@ mod tests {
         }
     }
 
-    async fn start() -> (u16, String, Arc<Mutex<Vec<String>>>) {
+    async fn start() -> (u16, String, Arc<Mutex<Seen>>) {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let pin = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let config = Arc::new(server::Config {
@@ -469,25 +625,106 @@ mod tests {
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let commands = Arc::new(Mutex::new(Vec::new()));
-        let mut fixture = Fixture { commands: commands.clone() };
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let mut fixture = Fixture { seen: seen.clone(), open: 0 };
         tokio::spawn(async move {
             let _ = fixture.run_on_socket(config, &listener).await;
         });
-        (port, pin, commands)
+        (port, pin, seen)
+    }
+
+    fn connection(port: u16, user: &str, pin: &str) -> Connection {
+        let identity = Arc::new(Identity::generate().unwrap());
+        Connection::new(identity, "127.0.0.1".into(), port, user.into(), pin.into())
+    }
+
+    /// Forwards to `port`. After `stall`, the connections made so far stay open but carry nothing more.
+    async fn proxy(port: u16) -> (u16, Arc<tokio::sync::watch::Sender<usize>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let local = listener.local_addr().unwrap().port();
+        let stall = Arc::new(tokio::sync::watch::Sender::new(0));
+        let generation = stall.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut stalled = generation.subscribe();
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+                        _ = stalled.changed() => {}
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        (local, stall)
+    }
+
+    #[tokio::test]
+    async fn concurrent_and_later_commands_share_one_login() {
+        let (port, pin, seen) = start().await;
+        let conn = connection(port, "smoke", &pin);
+        let other = conn.clone();
+        let (a, b) = tokio::join!(conn.list("a"), other.list("b"));
+        a.unwrap();
+        b.unwrap();
+        conn.list("c").await.unwrap();
+        assert_eq!(seen.lock().unwrap().logins, 1);
+    }
+
+    #[tokio::test]
+    async fn a_silent_transport_is_replaced_and_the_command_sent_once() {
+        let (port, pin, seen) = start().await;
+        let (port, stall) = proxy(port).await;
+        let conn = connection(port, "smoke", &pin);
+        conn.list("a").await.unwrap();
+        stall.send_modify(|n| *n += 1);
+        let (b, c) = tokio::join!(conn.list("b"), conn.list("c"));
+        b.unwrap();
+        c.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.logins, 2);
+        assert_eq!(seen.commands.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_refused_channel_takes_another_login_and_keeps_the_open_stream() {
+        let (port, pin, seen) = start().await;
+        seen.lock().unwrap().limit = 1;
+        let conn = connection(port, "smoke", &pin);
+        let mut s = conn.command_stream(&attach_command("", "a1").unwrap()).await.unwrap();
+        assert_eq!(conn.list("w").await.unwrap().agents.len(), 2);
+        assert_eq!(seen.lock().unwrap().logins, 2);
+        s.write_all(b"ping\n").await.unwrap();
+        let mut buf = [0u8; 5];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping\n");
+    }
+
+    #[tokio::test]
+    async fn a_channel_confirmed_after_the_caller_left_is_closed() {
+        let (port, pin, seen) = start().await;
+        let conn = connection(port, "smoke", &pin);
+        let (tx, mut held) = tokio::sync::mpsc::channel(1);
+        seen.lock().unwrap().hold = Some(tx);
+        let caller = tokio::spawn(async move { conn.run("true").await });
+        let reply = held.recv().await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        reply.accept().await;
+        mu_testutil::wait_until("the abandoned channel closes", || seen.lock().unwrap().closed == 1).await;
     }
 
     #[tokio::test]
     async fn lists_agents_and_runs_the_scoped_command() {
-        let (port, pin, commands) = start().await;
-        let id = Identity::generate().unwrap();
-        assert!(id.public_key().unwrap().starts_with("ssh-ed25519 "));
-        let conn = id.connect("127.0.0.1", port, "smoke", &pin).await.unwrap();
-        let agents = conn.list("w").await.unwrap();
+        let (port, pin, seen) = start().await;
+        assert!(Identity::generate().unwrap().public_key().unwrap().starts_with("ssh-ed25519 "));
+        let conn = connection(port, "smoke", &pin);
+        let agents = conn.list("w").await.unwrap().agents;
         assert_eq!(agents.len(), 2);
         assert_eq!((agents[0].id.as_str(), agents[0].title.as_str(), agents[0].cwd.as_str()), ("a1", "T", "/w"));
         assert_eq!(agents[1].title, "");
-        assert_eq!(commands.lock().unwrap().as_slice(), ["mu --profile 'w' agent list --json"]);
+        assert_eq!(seen.lock().unwrap().commands, ["mu --profile 'w' agent list --json --mobile"]);
     }
 
     #[tokio::test]
@@ -495,17 +732,17 @@ mod tests {
         let (port, _, _) = start().await;
         let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let wrong = other.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let err = Identity::generate().unwrap().connect("127.0.0.1", port, "smoke", &wrong).await.err().unwrap();
+        let err = connection(port, "smoke", &wrong).run("true").await.unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("host key mismatch") && msg.contains(&wrong), "{msg}");
-        let err = Identity::generate().unwrap().connect("127.0.0.1", port, "smoke", "nope").await.err().unwrap();
+        let err = connection(port, "smoke", "nope").run("true").await.unwrap_err();
         assert!(err.to_string().contains("SHA256"), "{err}");
     }
 
     #[tokio::test]
     async fn a_refused_user_fails() {
         let (port, pin, _) = start().await;
-        let err = Identity::generate().unwrap().connect("127.0.0.1", port, "root", &pin).await.err().unwrap();
+        let err = connection(port, "root", &pin).run("true").await.unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("127.0.0.1") && msg.contains("refused the key"), "{msg}");
     }
@@ -513,7 +750,7 @@ mod tests {
     #[tokio::test]
     async fn list_is_bounded_and_reports_failure() {
         let (port, pin, _) = start().await;
-        let conn = Identity::generate().unwrap().connect("127.0.0.1", port, "smoke", &pin).await.unwrap();
+        let conn = connection(port, "smoke", &pin);
         let err = conn.list("big").await.unwrap_err();
         assert!(err.to_string().contains("larger than"), "{err}");
         let err = conn.list("fail").await.unwrap_err();
@@ -530,9 +767,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_hello_does_not_wait_a_round_trip_for_exec_confirmation() {
+        let (port, pin, _) = start().await;
+        let conn = connection(port, "smoke", &pin);
+        let open = conn.stream("ack-after-hello".into(), Some(b"hello\n".to_vec()));
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), open).await.unwrap().unwrap();
+        let mut buf = [0; 6];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello\n");
+    }
+
+    #[tokio::test]
     async fn attach_streams_both_ways_and_ends_on_eof() {
-        let (port, pin, commands) = start().await;
-        let conn = Identity::generate().unwrap().connect("127.0.0.1", port, "smoke", &pin).await.unwrap();
+        let (port, pin, seen) = start().await;
+        let conn = connection(port, "smoke", &pin);
         let mut s = conn.command_stream(&attach_command("", "test1").unwrap()).await.unwrap();
         s.write_all(b"ping\n").await.unwrap();
         let mut buf = [0u8; 5];
@@ -542,6 +790,6 @@ mod tests {
         let mut rest = Vec::new();
         s.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
-        assert_eq!(commands.lock().unwrap().as_slice(), ["mu attach --stdio 'test1'"]);
+        assert_eq!(seen.lock().unwrap().commands, ["mu attach --stdio 'test1'"]);
     }
 }

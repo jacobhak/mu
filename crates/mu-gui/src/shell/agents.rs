@@ -105,6 +105,11 @@ impl Shell {
         .detach();
     }
 
+    /// A listing of this machine's agents made just now to restore the window: the profile's first poll uses it.
+    pub(crate) fn seed_listing(&mut self, rows: Vec<crate::launch::AgentRow>, cx: &mut Context<Self>) {
+        self.hub.update(cx, |h, _| h.seed(rows));
+    }
+
     /// Starts the list's polls: `mu agent list` and the session sources, every `POLL` and on each activation of the
     /// window. A poll runs off the UI thread, and none starts while another runs.
     pub fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -136,28 +141,44 @@ impl Shell {
         self.hub.update(cx, |h, cx| h.poll(cx));
     }
 
-    /// The hub's poll came back: the window takes in the roster, and the list shows it when it changed anything. A
-    /// poll that finds what it found before leaves the window as it is: it comes every 2 s, and a redraw of a
-    /// long transcript each time is most of an idle window's CPU.
-    pub(super) fn on_polled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Part of the hub's poll came back: the window takes in the roster, and the list shows it when it changed
+    /// anything. A poll that finds what it found before leaves the window as it is: it comes every 2 s, and a redraw
+    /// of a long transcript each time is most of an idle window's CPU.
+    pub(super) fn on_polled(
+        &mut self,
+        local: Option<Instant>,
+        remote: Option<Instant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (before, note) = (self.listing(cx), self.roster.note.clone());
-        let hub = self.hub.read(cx);
-        let asked = hub.poll_asked();
-        self.roster = hub.roster().clone();
+        self.roster = self.hub.read(cx).roster().clone();
         self.feed_places(cx);
-        self.reconcile(asked, window, cx);
+        self.reconcile(local, remote, window, cx);
         self.sync_prs(cx);
         if self.listing(cx) != before || self.roster.note != note {
             self.after_change(window, cx);
         }
     }
 
-    fn reconcile(&mut self, asked: Instant, window: &mut Window, cx: &mut Context<Self>) {
+    /// Each tile is checked only against a listing just published for its kind of agent, so one listing counts once.
+    fn reconcile(
+        &mut self,
+        local: Option<Instant>,
+        remote: Option<Instant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let views: Vec<Entity<SessionView>> = self.sessions.values().cloned().collect();
         for view in views {
-            let seen = {
+            let (seen, asked) = {
                 let v = view.read(cx);
-                v.target().map_or(binding::Seen::Unknown, |t| self.roster.seen(t, v.client_id()))
+                let asked = match v.target() {
+                    Some(binding::Target::Remote { .. }) => remote,
+                    _ => local,
+                };
+                let Some(asked) = asked else { continue };
+                (v.target().map_or(binding::Seen::Unknown, |t| self.roster.seen(t, v.client_id())), asked)
             };
             view.update(cx, |v, cx| match v.observe(seen, asked) {
                 binding::Act::Keep => {}

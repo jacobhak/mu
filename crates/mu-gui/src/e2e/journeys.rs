@@ -1544,15 +1544,18 @@ fn remote_new_refreshes_the_model_picker(cx: &mut TestAppContext) {
 
     let mut app = App::launch(cx);
     let local_view = app.session();
+    app.click("chip-model");
     app.wait_for("the local draft's model picker", |app| {
         app.vcx.read_entity(&local_view, |v, cx| v.model_choices(cx).iter().any(|m| m == "local/local-only"))
     });
+    app.press("escape");
     app.wait_for("the remote to be listed", |app| {
         app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "far"))
     });
 
     send(&mut app, "/remote new far");
     let remote_view = app.newest_session();
+    app.click("chip-model");
     app.wait_for("the remote draft's model picker to refresh from far", |app| {
         app.vcx.read_entity(&remote_view, |v, cx| {
             let models = v.model_choices(cx);
@@ -1560,10 +1563,12 @@ fn remote_new_refreshes_the_model_picker(cx: &mut TestAppContext) {
         })
     });
 
+    app.press("escape");
     // Switching the draft back to this machine refreshes the picker back to local models.
     app.click("place-host");
     app.wait_for("the host pop-up", |app| app.bounds(row_id(0)).is_some());
     app.click(row_id(0));
+    app.click("chip-model");
     app.wait_for("the model picker to refresh back to local", |app| {
         app.vcx.read_entity(&remote_view, |v, cx| {
             let models = v.model_choices(cx);
@@ -2573,6 +2578,9 @@ fn a_closed_window_is_parked_and_the_next_window_on_its_profile_picks_it_up_once
     let env = env();
     let other = env.profile("other");
     let mut app = App::launch(cx);
+    app.wait_for("the untouched draft window in windows.json", |_| {
+        open_windows(&env).is_some_and(|f| f.windows.len() == 1 && f.windows[0].profile.is_none())
+    });
     let mut second = app.open_window(cx, Some("other"));
     let view = second.session();
     second.wait_for("the second window's draft", |second| second.vcx.read_entity(&view, |v, _| v.is_draft()));

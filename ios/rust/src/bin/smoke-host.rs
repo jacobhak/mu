@@ -31,7 +31,7 @@ const ARTIFACT_ASK_ID: u64 = 44;
 const GATEWAY_ATTACH: &str = "gw-open devbox gw1";
 const MAX_LINE: usize = 1 << 20;
 /// Two agents of the `split` profile that answer every prompt with their own name, for the side-by-side journey.
-const SPLIT_LIST: &str = "mu --profile 'split' agent list --json";
+const SPLIT_LIST: &str = "mu --profile 'split' agent list --json --mobile";
 const SPLIT_HOST: &str = "mu --profile 'split' host --stdio";
 const SPLIT_AGENTS: [(&str, &str); 2] = [
     ("echo-a", "mu --profile 'split' attach --stdio 'echo-a'"),
@@ -39,7 +39,7 @@ const SPLIT_AGENTS: [(&str, &str); 2] = [
 ];
 /// Three agents of the `resume` profile: one whose link drops after unreceipted messages, one that asks for a secret
 /// and one on an older host that refuses a second controller with `Busy` and admits an observer.
-const RESUME_LIST: &str = "mu --profile 'resume' agent list --json";
+const RESUME_LIST: &str = "mu --profile 'resume' agent list --json --mobile";
 const RESUME_HOST: &str = "mu --profile 'resume' host --stdio";
 const RESUME_AGENTS: [(&str, &str); 3] = [
     ("keep-1", "mu --profile 'resume' attach --stdio 'keep-1'"),
@@ -62,11 +62,55 @@ async fn main() -> Result<()> {
         ..Default::default()
     });
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind loopback")?;
-    let port = listener.local_addr()?.port();
+    let mut port = listener.local_addr()?.port();
+    if let Ok(ms) = std::env::var("MU_SMOKE_RTT_MS") {
+        let delay = Duration::from_secs_f64(ms.parse::<f64>()? / 2000.0);
+        let relay = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let target = port;
+        port = relay.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((app, _)) = relay.accept().await {
+                let Ok(host) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await else { break };
+                let _ = app.set_nodelay(true);
+                let _ = host.set_nodelay(true);
+                let (ar, aw) = app.into_split();
+                let (hr, hw) = host.into_split();
+                tokio::spawn(forward(ar, hw, delay));
+                tokio::spawn(forward(hr, aw, delay));
+            }
+        });
+    }
     println!("{port} {pin}");
     use std::io::Write as _;
     std::io::stdout().flush()?;
     Host::default().run_on_socket(config, &listener).await.context("serve")
+}
+
+/// Delay by arrival time, not by chunk count: a burst still takes one trip.
+async fn forward(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    delay: Duration,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (tx, mut rx) = mpsc::channel(128);
+    let receive = async move {
+        let mut buf = [0; 16384];
+        while let Ok(n) = reader.read(&mut buf).await {
+            if n == 0 || tx.send((tokio::time::Instant::now() + delay, buf[..n].to_vec())).await.is_err() {
+                break;
+            }
+        }
+    };
+    let send = async move {
+        while let Some((at, bytes)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            if writer.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::join!(receive, send);
 }
 
 #[derive(Clone, Default)]
@@ -125,31 +169,54 @@ impl server::Handler for Conn {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let handle = session.handle();
-        match unscoped(std::str::from_utf8(data).unwrap_or("")) {
-            "mu agent list --json" => {
+        let command = unscoped(std::str::from_utf8(data).unwrap_or(""));
+        trace(match command {
+            "mu --profile 'terminals' agent list --json --mobile" | RESUME_LIST => "list",
+            "mu --profile 'terminals' host --stdio" => "host",
+            cmd if RESUME_AGENTS.iter().any(|(_, attach)| *attach == cmd) => "attach",
+            cmd if cmd.ends_with(" --watch-states") => "workspace poll",
+            RESUME_HOST => "host",
+            cmd if cmd.ends_with(" --sources") => "gateway",
+            _ => "unexpected command",
+        })?;
+        let watch = command.ends_with(" --watch-states");
+        let command = command.strip_suffix(" --watch-states").unwrap_or(command);
+        match command {
+            cmd @ ("mu agent list --json --mobile"
+            | "mu --profile 'terminals' agent list --json --mobile"
+            | SPLIT_LIST
+            | RESUME_LIST) => {
                 session.channel_success(channel)?;
-                tokio::spawn(async move { finish(&handle, channel, 0).await });
-            }
-            SPLIT_LIST => {
-                session.channel_success(channel)?;
-                tokio::spawn(async move {
-                    let rows = [
-                        serde_json::json!({"id": "echo-a", "title": "Alpha", "cwd": "/home/smoke/alpha", "running": false}),
-                        serde_json::json!({"id": "echo-b", "title": "Beta", "cwd": "/home/smoke/beta", "waiting": true}),
-                    ];
-                    for row in rows {
-                        let _ = handle.data(channel, format!("{row}\n").into_bytes()).await;
+                let rows = match cmd {
+                    SPLIT_LIST => vec![("echo-a", "Alpha", "idle"), ("echo-b", "Beta", "waiting")],
+                    RESUME_LIST => {
+                        vec![("keep-1", "Resume", "idle"), ("keep-2", "Secret", "idle"), ("keep-3", "Legacy", "idle")]
                     }
-                    finish(&handle, channel, 0).await;
-                });
-            }
-            RESUME_LIST => {
-                session.channel_success(channel)?;
+                    "mu agent list --json --mobile" => Vec::new(),
+                    _ => vec![("test1", "Review deployment logs", "waiting")],
+                };
+                let agents: Vec<_> = rows
+                    .into_iter()
+                    .map(|(id, title, state)| {
+                        let kind = if id == "test1" { "tui" } else { "agent" };
+                        let cwd = match id {
+                            "echo-a" => "/home/smoke/alpha",
+                            "echo-b" => "/home/smoke/beta",
+                            _ => "/home/smoke/work",
+                        };
+                        let mut row = serde_json::json!({"id":id,"title":title,"cwd":cwd,"state":state});
+                        if !watch {
+                            row["kind"] = kind.into();
+                        }
+                        row
+                    })
+                    .collect();
                 tokio::spawn(async move {
-                    for (id, title) in [("keep-1", "Resume"), ("keep-2", "Secret"), ("keep-3", "Legacy")] {
-                        let row = serde_json::json!({"id": id, "title": title, "cwd": "/home/smoke/work"});
-                        let _ = handle.data(channel, format!("{row}\n").into_bytes()).await;
+                    let mut reply = serde_json::json!({"agents":agents});
+                    if !watch {
+                        reply["sources"] = true.into();
                     }
+                    let _ = send(&handle, channel, reply.to_string()).await;
                     finish(&handle, channel, 0).await;
                 });
             }
@@ -186,31 +253,33 @@ impl server::Handler for Conn {
                     finish(&handle, channel, code).await;
                 });
             }
-            "cd -- '/home/smoke/work/' && mu agent --detach --owner ios" => {
+            "cd -- '/home/smoke/work/' && mu agent --detach --mobile --owner ios" => {
                 session.channel_success(channel)?;
                 tokio::spawn(async move {
-                    let _ = send(&handle, channel, serde_json::json!({"id":AGENT}).to_string()).await;
+                    let started = serde_json::json!({"id":AGENT,"cwd":"/home/smoke/work"});
+                    let _ = send(&handle, channel, started.to_string()).await;
                     finish(&handle, channel, 0).await;
                 });
             }
             cmd @ ("mu host --stdio"
             | "mu host --stdio --sources"
+            | "mu --profile 'terminals' host --stdio"
+            | "mu --profile 'terminals' host --stdio --sources"
             | SPLIT_HOST
             | RESUME_HOST
             | "mu attach --stdio 'test1'"
             | GATEWAY_ATTACH) => {
                 // The gateway's attach command opens the agent for a controller or, for inspection, an observer.
                 let host_only = match cmd {
-                    "mu host --stdio" | "mu host --stdio --sources" | SPLIT_HOST | RESUME_HOST => Some(true),
                     GATEWAY_ATTACH => None,
-                    _ => Some(false),
+                    "mu attach --stdio 'test1'" => Some(false),
+                    _ => Some(true),
                 };
                 session.channel_success(channel)?;
                 let (tx, rx) = mpsc::channel(64);
                 self.stdin.insert(channel, tx);
-                let direct = cmd == "mu host --stdio";
                 tokio::spawn(async move {
-                    let code = match script(rx, &handle, channel, host_only, direct).await {
+                    let code = match script(rx, &handle, channel, host_only).await {
                         Ok(()) => 0,
                         Err(e) => {
                             eprintln!("smoke-host: {e:#}");
@@ -230,6 +299,10 @@ impl server::Handler for Conn {
             let _ = tx.send(data.to_vec()).await;
         }
         Ok(())
+    }
+
+    async fn channel_close(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        self.channel_eof(channel, session).await
     }
 
     async fn channel_eof(&mut self, channel: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
@@ -288,7 +361,6 @@ async fn script(
     handle: &server::Handle,
     channel: ChannelId,
     expected: Option<bool>,
-    direct: bool,
 ) -> Result<()> {
     let mut lines = Lines { rx, buf: Vec::new() };
 
@@ -306,21 +378,12 @@ async fn script(
     let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
     send(handle, channel, to_line(&hello)).await?;
     if host_only {
-        let mut listed = false;
         loop {
             let Some(line) = lines.next().await? else { return Ok(()) };
             match from_line(&line)? {
                 ClientLine::Detach => return Ok(()),
                 ClientLine::Host { id, call, args } => {
-                    let result = if direct && call == "live_sessions" {
-                        let fields = serde_json::json!({"host":null,"title":"Review deployment logs"});
-                        let mut terminal = source_row("", "time_test1.jsonl", fields);
-                        terminal["live"]["kind"] = serde_json::json!("tui");
-                        terminal["live"]["waiting"] = serde_json::json!(true);
-                        serde_json::json!({"rows":[terminal],"canon":[]})
-                    } else {
-                        host_call(&call, &args, &mut listed)?
-                    };
+                    let result = host_call(&call, &args)?;
                     send(handle, channel, to_line(&AgentLine::HostReply { id, result: Ok(result) })).await?;
                 }
                 _ => {}
@@ -503,6 +566,7 @@ done"#
         // The agent enqueued both messages before the link dropped: they must arrive again, in order, and be
         // acknowledged without being enqueued twice.
         let pending = std::mem::take(&mut state.lock().unwrap().unreceipted);
+        let resumed = pending.is_empty();
         for (want_id, want_text) in pending {
             let line = lines.next().await?.context("client closed before resending")?;
             let ClientLine::Message { id, command: Command::Prompt(input) } = from_line(&line)? else {
@@ -511,7 +575,8 @@ done"#
             anyhow::ensure!((id, input.text.as_str()) == (want_id, want_text.as_str()), "resent out of order");
             send(handle, channel, to_line(&AgentLine::Receipt { id, accepted: true })).await?;
         }
-        send(handle, channel, text("Resent in order")).await?;
+        let message = if resumed { "Back in the foreground" } else { "Resent in order" };
+        send(handle, channel, text(message)).await?;
         while let Some(line) = lines.next().await? {
             if matches!(from_line(&line)?, ClientLine::Detach) {
                 break;
@@ -536,7 +601,12 @@ done"#
                     let last = input.text == "third";
                     state.lock().unwrap().unreceipted.push((id, input.text));
                     if last {
-                        // Dropping the channel here ends this connection without a receipt for either message.
+                        // Lose both receipts, on just the attach channel or on the entire SSH connection.
+                        if std::env::var_os("MU_SMOKE_DROP_SSH").is_some() {
+                            handle
+                                .disconnect(russh::Disconnect::ByApplication, "test drop".into(), String::new())
+                                .await?;
+                        }
                         return Ok(());
                     }
                 }
@@ -689,45 +759,36 @@ fn artifact_ask() -> WireEvent {
     WireEvent::Ask { id: ARTIFACT_ASK_ID, questions: vec![question] }
 }
 
-/// A gateway session row, as `live_sessions` and `new_agent` answer for a source's agent.
-fn source_row(host: &str, id: &str, extra: serde_json::Value) -> serde_json::Value {
-    let mut row = serde_json::json!({
-        "live": {
-            "path": id, "pid": 0, "print_run": false, "inbox": false, "started": "", "abort": false,
-            "waiting": false, "locked": false, "running": false, "cwd": "/srv/app", "clients": [],
-        },
-        "parent": null, "modified": null, "title": null, "host": host, "hint": null, "attach": null,
-        "helper": null, "state_key": null, "actions": [],
-    });
-    for (key, value) in extra.as_object().into_iter().flatten() {
-        row[key] = value.clone();
+fn trace(tag: &str) -> std::io::Result<()> {
+    if let Some(path) = std::env::var_os("MU_SMOKE_TRACE") {
+        use std::io::Write;
+        let mut trace = std::fs::OpenOptions::new().append(true).create(true).open(path)?;
+        writeln!(trace, "{tag}")?;
     }
-    row
+    Ok(())
 }
 
-fn host_call(call: &str, args: &serde_json::Value, listed: &mut bool) -> Result<serde_json::Value> {
+fn host_call(call: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
+    trace(call)?;
     Ok(match call {
-        "live_sessions" => {
-            *listed = true;
-            serde_json::json!({
-                "rows": [
-                    source_row("devbox", "gw0", serde_json::json!({
-                        "title": "Gateway job", "attach": "gw-open devbox gw0", "actions": ["stop", "cancel"],
-                    })),
-                    source_row("devbox", "gw1", serde_json::json!({"attach": GATEWAY_ATTACH})),
-                    source_row("island", "i1", serde_json::json!({"hint": "ssh island"})),
-                ],
-                "canon": [], "notice": null, "targets": ["devbox"],
-            })
-        }
-        "new_agent" => {
-            anyhow::ensure!(*listed, "new_agent needs the host process to have listed the sources first");
-            anyhow::ensure!(
-                *args == serde_json::json!({"remote": "devbox", "args": ["--dir", "/srv/app"]}),
-                "unexpected new_agent arguments {args}"
-            );
-            source_row("devbox", "gw1", serde_json::json!({"attach": GATEWAY_ATTACH}))
-        }
+        "mobile_gateway" => match args["op"].as_str() {
+            Some("destinations") => serde_json::json!([
+                {"name":"devbox","can_start":true}, {"name":"island","can_start":false}
+            ]),
+            Some("watch") if args["remote"] == "devbox" => serde_json::json!({"agents":[
+                {"id":"gw0","title":"Gateway job","cwd":"/srv/app","state":"idle","note":""},
+                {"id":"gw1","title":"","cwd":"/srv/app","state":"idle","note":""}
+            ]}),
+            Some("overview") if args["remote"] == "devbox" => serde_json::json!({"agents":[
+                {"id":"gw0","title":"Gateway job","cwd":"/srv/app","state":"idle","controller":"","actions":["stop","cancel"],"note":""},
+                {"id":"gw1","title":"","cwd":"/srv/app","state":"idle","controller":"","actions":[],"note":""}
+            ]}),
+            Some("attach") if args["remote"] == "devbox" && args["id"] == "gw1" => serde_json::json!(GATEWAY_ATTACH),
+            Some("start") if args["remote"] == "devbox" && args["args"] == serde_json::json!(["--dir", "/srv/app"]) => {
+                serde_json::json!({"id":"gw1","title":"","cwd":"/srv/app"})
+            }
+            _ => bail!("unexpected gateway request"),
+        },
         _ => match call {
             "complete_dirs" => serde_json::json!(["/home/smoke/work/"]),
             "review_diff" => serde_json::json!({"scope":"Uncommitted changes", "files":[{
@@ -735,8 +796,11 @@ fn host_call(call: &str, args: &serde_json::Value, listed: &mut bool) -> Result<
             }]}),
             "files_outline" => serde_json::json!([{"name":"README.md", "depth":0, "dir":false}]),
             "read_bytes" => serde_json::json!({"size":5,"data_b64":"aGVsbG8="}),
-            "session_exists" => serde_json::json!({"exists":args == "/home/smoke/.mu/run/test1.sock"}),
-            "recent_sessions" => serde_json::json!([]),
+            "mobile_recent" => {
+                anyhow::ensure!(args["live"] == serde_json::json!(["test1"]), "missing live session exclusion");
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+                serde_json::json!({"ended":[{"path":"/s/t_old.jsonl","title":"Previous work","cwd":"/home/smoke/work","modified":now-3600}],"warnings":[]})
+            }
             "usage" => {
                 let totals = |replies: u64, cost: f64| {
                     serde_json::json!({

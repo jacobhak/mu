@@ -11,7 +11,8 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | row.Agent | ConversationFlowUITests.testNotesConversation | Group calls for one job. |
 | chat.toggle_thinking transcript.Thinking transcript.Thoughts | ConversationFlowUITests.testNotesConversation | Show thinking separately or fold it into adjacent work. |
 | row.Block reply.fold transcript.Tool | ConversationFlowUITests.testNotesConversation | Tap a row to disclose its details or fold it again. |
-| composer.ModelsOpened | SessionViewController.chooseModel | Fetch models on every open rather than showing a cached list while refreshing. |
+| composer.CommandsWanted | SessionViewController.loadSuggestions | Fetch slash suggestions when the composer needs them. |
+| composer.ChipOpened | SessionViewController.chooseModel | Fetch models on every open rather than showing a cached list while refreshing. |
 | session.DraftHostFallback | excluded | A draft cannot automatically switch back to a local host when its remote disappears. |
 | composer.Submitted | SessionViewController.submit | Submit the draft to the current session. |
 | composer.Key | SessionViewController.keyFocus | Route hardware shortcuts to the focused conversation. |
@@ -22,7 +23,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | chat.queue | ComposerDecisionsUITests.testQueueSteerAndMultilineEditor | Queue a follow-up during a turn. |
 | chat.pop_queue composer.PopQueue | excluded | The queue can be cleared but its last item cannot be restored for editing. |
 | chat.cycle_thinking composer.CycleThinking | SessionViewController.cycleThinking | Cycle the current reasoning level. |
-| chat.model_picker composer.ModelsWanted chip.Model | ComposerDecisionsUITests.testModelSheetSearchesTheWholeCatalogueAndSwitches | Search models and switch the session. |
+| chat.model_picker composer.ChipWanted chip.Model | ComposerDecisionsUITests.testModelSheetSearchesTheWholeCatalogueAndSwitches | Search models and switch the session. |
 | chat.mode_picker chip.Mode | excluded | Slash modes do not replace the desktop permission-mode picker. |
 | chat.folder_picker | DraftAgentViewController.textChanged | Complete a remote working directory when starting an agent. |
 | chat.host_picker | AgentsViewController.updateDestinationMenu | Choose the destination before starting a draft. |
@@ -189,7 +190,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.OpenBlock | excluded | A transcript block cannot occupy an independent pane. |
 | session.QuickLook | ConversationFlowUITests.testPromptImageOpensFromTranscript | Preview images attached to prompts, not tool output. |
 | session.HostFileWritten | excluded | The file viewer is read-only and has no write-back event. |
-| session.Remote | AgentsViewController.refreshDestinations | List host destinations separately from the desktop remote command. |
+| session.Remote | AgentsViewController.updateDestinationMenu | List host destinations when the menu opens, separately from the desktop remote command. |
 | session.Move | excluded | The workspace cannot transfer sessions between hosts. |
 | dock.Ask | ComposerDecisionsUITests.testSeveralQuestionsAreAnsweredInTheirOwnSheet | Answer multiple pending questions in one sheet. |
 | dock.Approve | ComposerDecisionsUITests.testLongApprovalIsReadInFullAndAllowed | Review the full command and approve once. |

@@ -381,7 +381,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             self.busyButton = nil
             switch result {
             case .success(let overview):
-                let list = AgentsViewController(agents: overview.agents.map(\.agent), scope: "sample", initial: overview)
+                let list = AgentsViewController(agents: overview.agents, scope: "sample")
                 self.navigationController?.pushViewController(list, animated: agent == nil)
                 if let agent { list.openSample(id: agent) }
             case .failure(let error):
@@ -394,6 +394,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         AppModel.shared.leaveSample()
+        AppModel.shared.client?.disconnect()
         #if DEBUG && targetEnvironment(simulator)
         if !smokeStarted, let stage = UserDefaults.standard.string(forKey: "MuSampleSmoke") {
             smokeStarted = true
@@ -550,11 +551,22 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
     private func start(_ params: ConnectionParams, from button: UIButton, smoke: Bool = false) {
         guard !working else { return }
         beginProgress(on: button, announcement: "Connecting to \(params.host)")
-        AppModel.shared.connect(params) { [weak self] result in
+        #if DEBUG
+        if smoke { SmokeConfig.beginTiming() }
+        #endif
+        // Prepare the table and search controller while SSH is logging in.
+        let scope = "\(params.user)@\(params.host):\(params.port)/\(params.profile)"
+        let list = AgentsViewController(scope: scope)
+        AppModel.shared.connect(params, started: list.loadViewIfNeeded) { [weak self] result in
             guard let self else { return }
             self.busyButton = nil
             switch result {
-            case .success(let agents):
+            case .success(let discovery):
+                #if DEBUG
+                if smoke { SmokeConfig.elapsed("SSH discovery") }
+                #endif
+                list.discovered(discovery)
+                let agents = discovery.agents
                 self.status.text = "Connected, \(agents.count) agent(s)"
                 if !smoke {
                     let name = "\(params.user)@\(params.host):\(params.port)" + (params.profile.isEmpty ? "" : " [\(params.profile)]")
@@ -568,7 +580,6 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                             SmokeConfig.fail("expected two agents, got \(agents.map(\.id))")
                             return
                         }
-                        let list = AgentsViewController(agents: agents, scope: "split")
                         self.navigationController?.pushViewController(list, animated: false)
                         list.smokeSplit()
                         return
@@ -578,15 +589,17 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                             SmokeConfig.fail("expected three agents, got \(agents.map(\.id))")
                             return
                         }
-                        let list = AgentsViewController(agents: agents, scope: "resume")
                         self.navigationController?.pushViewController(list, animated: false)
                         list.smokeResume()
                         return
                     }
-                    guard agents.isEmpty else { SmokeConfig.fail("expected an empty host"); return }
                     if ProcessInfo.processInfo.arguments.contains("-MuSmokeLifecycle") {
-                        self.navigationController?.pushViewController(AgentsViewController(agents: agents), animated: false)
-                    } else if ProcessInfo.processInfo.arguments.contains("-MuGateway") {
+                        let animate = ProcessInfo.processInfo.environment["MU_SMOKE_TIMINGS"] == nil
+                        self.navigationController?.pushViewController(list, animated: animate)
+                        return
+                    }
+                    guard agents.isEmpty else { SmokeConfig.fail("expected an empty host"); return }
+                    if ProcessInfo.processInfo.arguments.contains("-MuGateway") {
                         self.startGatewaySmoke()
                     } else {
                         self.startSmokeSession()
@@ -594,8 +607,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                     return
                 }
                 #endif
-                let scope = "\(params.user)@\(params.host):\(params.port)/\(params.profile)"
-                self.navigationController?.pushViewController(AgentsViewController(agents: agents, scope: scope), animated: true)
+                self.navigationController?.pushViewController(list, animated: true)
             case .failure(let error):
                 self.status.text = "Failed: \(error)"
                 if !smoke { presentError(error, from: self, title: "Cannot connect to \(params.host)") }
@@ -621,7 +633,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             return agent
         }) { [weak self] result in
             do {
-                let list = AgentsViewController(agents: [try result.get()])
+                let list = AgentsViewController(agents: [AgentStatus(try result.get())])
                 self?.navigationController?.pushViewController(list, animated: false)
                 list.smokeOpen(id: "test1")
             } catch { SmokeConfig.fail("new session: \(error)") }
@@ -640,8 +652,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             guard all.map(\.name) == ["", "devbox", "island"], all[1].canStart, !all[2].canStart else {
                 throw MobileError.Failed(message: "unexpected destinations \(all.map(\.name))")
             }
-            _ = try client.selectDestination(name: "devbox")
-            let overview = try client.agentOverview(dirs: ["/home/smoke"])
+            let overview = try client.selectDestination(name: "devbox")
             guard overview.agents.map(\.id) == ["gw0", "gw1"], overview.agents[0].actions == ["stop", "cancel"],
                   overview.agents[0].note.isEmpty else {
                 throw MobileError.Failed(message: "unexpected agents \(overview.agents.map(\.id))")
@@ -652,7 +663,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             return try client.startAgent(cwd: "/srv/app")
         }) { [weak self] result in
             do {
-                let list = AgentsViewController(agents: [try result.get()], destination: "devbox")
+                let list = AgentsViewController(agents: [AgentStatus(try result.get())], destination: "devbox")
                 self?.navigationController?.pushViewController(list, animated: false)
                 list.smokeOpen(id: "gw1")
             } catch { SmokeConfig.fail("gateway: \(error)") }
@@ -665,7 +676,8 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         user.text = "smoke"
         pin.text = smoke.pin
         let arguments = ProcessInfo.processInfo.arguments
-        let name = arguments.contains("-MuSplit") ? "split" : arguments.contains("-MuResume") ? "resume" : ""
+        let name = arguments.contains("-MuSplit") ? "split" : arguments.contains("-MuResume") ? "resume"
+            : arguments.contains("-MuSmokeLifecycle") ? "terminals" : ""
         profile.text = name
         start(ConnectionParams(host: "127.0.0.1", port: smoke.port, user: "smoke", pin: smoke.pin, profile: name),
               from: connectButton, smoke: true)

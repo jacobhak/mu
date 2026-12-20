@@ -47,18 +47,20 @@ impl Env {
     }
 
     fn args(&self, command: &str) -> Option<Vec<String>> {
-        let list = "mu agent list --json";
+        let list = "mu agent list --json --mobile";
         let attach = format!("mu attach --stdio '{}'", self.agent);
         let args = if command == list {
-            vec!["agent", "list", "--json"]
-        } else if command == "cd ~ && mu agent --detach --owner ios" {
-            vec!["agent", "--detach", "--owner", "ios"]
+            vec!["agent", "list", "--json", "--mobile"]
+        } else if command == "cd ~ && mu agent --detach --mobile --owner ios" {
+            vec!["agent", "--detach", "--mobile", "--owner", "ios"]
         } else if let Some(id) =
             self.fresh.lock().unwrap().as_ref().filter(|id| command == format!("mu agent stop '{id}'"))
         {
             return Some(vec!["agent".into(), "stop".into(), id.clone()]);
         } else if command == format!("mu agent stop '{}'", self.agent) {
             vec!["agent", "stop", &self.agent]
+        } else if command == "mu agent list --json --mobile --watch-states" {
+            vec!["agent", "list", "--json", "--mobile", "--watch-states"]
         } else if command == "mu host --stdio --sources" {
             vec!["host", "--stdio", "--sources"]
         } else if command == "mu host --stdio"
@@ -69,11 +71,12 @@ impl Env {
             vec!["attach", "--stdio", &self.agent]
         } else {
             let path = self.resume.lock().unwrap().clone()?;
-            if command != format!("cd -- '{}' && mu agent --detach --owner ios --resume '{path}'", self.home.display())
-            {
+            let start = "mu agent --detach --mobile --owner ios";
+            if command != format!("cd -- '{}' && {start} --resume '{path}'", self.home.display()) {
                 return None;
             }
-            return Some(["agent", "--detach", "--owner", "ios", "--resume", &path].map(String::from).to_vec());
+            let args = ["agent", "--detach", "--mobile", "--owner", "ios", "--resume", &path];
+            return Some(args.map(String::from).to_vec());
         };
         Some(args.into_iter().map(String::from).collect())
     }
@@ -129,6 +132,7 @@ impl server::Handler for Conn {
             session.channel_failure(channel)?;
             return Ok(());
         };
+        let started = std::time::Instant::now();
         let mut child = self
             .env
             .process()
@@ -150,6 +154,9 @@ impl server::Handler for Conn {
                 }
             }
             let status = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+            if command.contains("agent list") && std::env::var_os("MU_SMOKE_TIMINGS").is_some() {
+                eprintln!("agent list process: {:?}", started.elapsed());
+            }
             let _ = handle.exit_status_request(channel, status).await;
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;
@@ -162,6 +169,10 @@ impl server::Handler for Conn {
             let _ = stdin.write_all(data).await;
         }
         Ok(())
+    }
+
+    async fn channel_close(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        self.channel_eof(channel, session).await
     }
 
     async fn channel_eof(&mut self, channel: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
@@ -259,8 +270,16 @@ esac
     let refused = stranger.connect("127.0.0.1".into(), port, USER.into(), pin.clone(), String::new());
     assert!(refused.is_err(), "a key the server was not given must be refused");
 
-    let agents = client.connect("127.0.0.1".into(), port, USER.into(), pin, String::new()).unwrap();
+    let start = std::time::Instant::now();
+    let discovery = client.connect("127.0.0.1".into(), port, USER.into(), pin, String::new()).unwrap();
+    assert!(discovery.sources);
+    let agents = discovery.agents;
+    eprintln!("login and initial list: {:?}", start.elapsed());
     assert!(agents.iter().any(|a| a.id == id), "{agents:?}");
+    let start = std::time::Instant::now();
+    let live = client.agent_overview().unwrap();
+    eprintln!("list on authenticated SSH: {:?}", start.elapsed());
+    assert_eq!(live.agents, agents);
 
     let document = home.join("example.txt");
     std::fs::write(&document, "text from the remote host").unwrap();
@@ -274,8 +293,7 @@ esac
     // Through the gateway: the real host process lists the source's rows, and the agent is reached by the row's command.
     let names: Vec<_> = client.destinations().unwrap().into_iter().map(|d| d.name).collect();
     assert_eq!(names, ["", "devbox"]);
-    client.select_destination("devbox".into()).unwrap();
-    let remote = client.agent_overview(Vec::new()).unwrap();
+    let remote = client.select_destination("devbox".into()).unwrap();
     assert_eq!(remote.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["gw-row"]);
     assert!(client.complete_directories("/".into()).is_err() && client.review(home.display().to_string()).is_err());
     client.attach("gw-row".into(), false).unwrap();
@@ -294,7 +312,7 @@ esac
     assert_eq!((started.id.as_str(), started.cwd.as_str()), ("gw-row", "/srv/new"));
     assert_eq!(std::fs::read_to_string(home.join("new-args")).unwrap().trim(), "--dir /srv/new");
     client.select_destination(String::new()).unwrap();
-    assert!(client.agent_overview(Vec::new()).unwrap().agents.iter().all(|a| a.id != "gw-row"));
+    assert!(client.agent_overview().unwrap().agents.iter().all(|a| a.id != "gw-row"));
 
     let said = |s: &Snapshot| s.rows.iter().any(|r| r.role == "assistant" && r.text == "from the agent");
     client.attach(id.clone(), false).unwrap();
@@ -323,6 +341,17 @@ esac
     client.model_choices(home.display().to_string()).unwrap();
     assert!(client.run_slash("/definitely-not-a-command".into(), home.display().to_string()).is_err());
 
+    client.suspend().unwrap();
+    assert!(client.snapshot().paused);
+    let start = std::time::Instant::now();
+    client.resume().unwrap();
+    rt.block_on(async {
+        assert!(timeout(Duration::from_secs(10), client.wait_for_link_change(false)).await.unwrap());
+    });
+    eprintln!("foreground to ready: {:?}", start.elapsed());
+    let resumed = client.changed_snapshot().unwrap();
+    assert!(resumed.ready && resumed.control && said(&resumed));
+
     client.detach();
     assert!(!client.snapshot().ready);
     client.attach(id.clone(), true).unwrap();
@@ -341,7 +370,7 @@ esac
         let mut agent = agent;
         timeout(Duration::from_secs(10), agent.wait()).await.unwrap().unwrap();
     });
-    let overview = client.agent_overview(vec![home.display().to_string()]).unwrap();
+    let overview = client.with_recent(client.agent_overview().unwrap(), vec![home.display().to_string()]).unwrap();
     assert!(overview.warnings.is_empty(), "{:?}", overview.warnings);
     let ended = overview.ended.into_iter().find(|s| s.id == id).expect("stopped session in history");
     *env.resume.lock().unwrap() = Some(ended.path.clone());
@@ -353,7 +382,7 @@ esac
     std::fs::write(home.join("config.toml"), "[agent]\nstate_key = 'ssh'\n").unwrap();
     let resumed = client.resume_session(ended.path, ended.cwd).unwrap();
     assert_eq!(resumed.id, id);
-    let badge = || client.agent_overview(vec![]).unwrap().agents.into_iter().find(|a| a.id == id).unwrap().state;
+    let badge = || client.workspace_agents().unwrap().into_iter().find(|a| a.id == id).unwrap().state;
     assert_eq!(badge(), "locked");
     assert_eq!(client.unlock_agent(id.clone()).unwrap(), "The agent's state is unlocked.");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

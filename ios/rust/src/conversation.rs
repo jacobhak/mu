@@ -531,6 +531,7 @@ mod tests {
             let handle = session.handle();
             if command.contains("agent list") {
                 session.channel_success(channel)?;
+                session.data(channel, br#"{"sources":false,"agents":[]}"#.to_vec())?;
                 tokio::spawn(async move {
                     let _ = handle.exit_status_request(channel, 0).await;
                     let _ = handle.eof(channel).await;
