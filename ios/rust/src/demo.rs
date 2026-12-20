@@ -26,13 +26,15 @@ impl MobileClient {
         let mut client = Self::new()?;
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).map_err(failed)?;
         let pin = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        // The host and pending turns must outlive a pane's runtime when the user switches agents.
         Arc::get_mut(&mut client.identity).unwrap().sample = Some(Sample {
             runtime: client.runtime.handle().clone(),
             config: Arc::new(server::Config { keys: vec![key], ..Default::default() }),
             workspace: Workspace::default(),
         });
-        client.connect("sample.invalid".into(), 0, "demo".into(), pin, "demo".into())?;
+        let connection =
+            crate::ssh::Connection::new(client.identity.clone(), "sample.invalid".into(), 0, "demo".into(), pin);
+        client.state.lock().unwrap().host =
+            Some(Arc::new(crate::Host { connection, profile: "demo".into(), route: crate::Route::Direct }));
         Ok(client)
     }
 }
@@ -109,6 +111,10 @@ impl server::Handler for Handler {
         Ok(())
     }
 
+    async fn channel_close(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        self.channel_eof(channel, session).await
+    }
+
     async fn channel_eof(&mut self, channel: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
         self.inputs.remove(&channel);
         Ok(())
@@ -136,7 +142,7 @@ mod tests {
     fn sample_supports_inspection_start_and_resume_without_a_real_host() {
         let root = MobileClient::sample_workspace().unwrap();
         let cwd = "/home/demo/code/notes-ios".to_owned();
-        let list = root.agent_overview(vec![cwd.clone(), "~".into()]).unwrap();
+        let list = root.with_recent(root.agent_overview().unwrap(), vec![cwd.clone(), "~".into()]).unwrap();
         assert!(list.warnings.is_empty(), "{:?}", list.warnings);
         let past = list.ended.first().unwrap();
         let resumed = root.resume_session(past.path.clone(), cwd.clone()).unwrap();
@@ -204,7 +210,7 @@ mod tests {
     #[test]
     fn answering_changes_the_shared_review_but_not_a_fresh_sample() {
         let root = MobileClient::sample_workspace().unwrap();
-        let list = root.agent_overview(vec![]).unwrap().agents;
+        let list = root.agent_overview().unwrap().agents;
         assert!(list.len() >= 2);
         let waiting = list.iter().find(|a| a.id == "notes-sync").unwrap();
         assert_eq!(waiting.state, "waiting");

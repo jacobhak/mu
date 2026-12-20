@@ -175,6 +175,9 @@ pub enum Sub {
         /// `<profile home>/logs/agent-<id>.log`, and this command prints `{"id":ID}` once it listens.
         #[arg(long, conflicts_with = "detached")]
         detach: bool,
+        /// Return the resolved directory too, or reuse the live holder of a resumed session.
+        #[arg(long, requires = "detach")]
+        mobile: bool,
         /// What `--detach` starts: an agent that ignores SIGHUP and has its output in a log.
         #[arg(long, hide = true)]
         detached: bool,
@@ -266,6 +269,12 @@ pub enum AgentCmd {
         /// One JSON object per line: id, cwd, started (unix seconds), title, client, waiting.
         #[arg(long)]
         json: bool,
+        /// One object for the phone app: agents, attachable terminal sessions, and whether sources are configured.
+        #[arg(long, requires = "json")]
+        mobile: bool,
+        /// Only the fields used by the open workspace's agent switcher.
+        #[arg(long, requires = "mobile")]
+        watch_states: bool,
     },
     /// End a running agent here: it ends its jobs and plugins and exits, as `/quit` does. ID is a session id or a prefix of one.
     Stop { id: String },
@@ -327,6 +336,10 @@ mod tests {
         assert!(Cli::try_parse_from(["mu", "attach", "--stdio", "abc", "--socket", "/x"]).is_err());
         assert!(Cli::try_parse_from(["mu", "agent", "--detach"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["mu", "agent", "list", "--json", "--mobile"]).is_ok());
+        assert!(Cli::try_parse_from(["mu", "agent", "list", "--mobile"]).is_err());
+        assert!(Cli::try_parse_from(["mu", "agent", "list", "--json", "--watch-states"]).is_err());
+        assert!(Cli::try_parse_from(["mu", "agent", "--mobile"]).is_err());
         assert!(Cli::try_parse_from(["mu", "agent", "stop", "abc"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "cancel", "abc"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "stop"]).is_err());

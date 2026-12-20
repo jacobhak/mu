@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use mu_testutil::{Reply, fake_server, tmp};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
@@ -64,9 +64,13 @@ async fn real_agent() {
             let (send, input) = mpsc::channel(4);
             let (output, mut view) = watch::channel(Snapshot::default());
             let socket = socket.to_owned();
-            let open = move || {
+            let open = move |hello: Vec<u8>| {
                 let socket = socket.clone();
-                async move { Ok((UnixStream::connect(socket).await?, ())) }
+                async move {
+                    let mut stream = UnixStream::connect(socket).await?;
+                    stream.write_all(&hello).await?;
+                    Ok(stream)
+                }
             };
             let task = tokio::spawn(wire::run(open, false, input, output));
             view.wait_for(|s| s.ready).await.unwrap();

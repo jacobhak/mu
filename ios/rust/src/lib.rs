@@ -178,11 +178,7 @@ enum Route {
 }
 
 struct Host {
-    identity: Arc<ssh::Identity>,
-    host: String,
-    port: u16,
-    user: String,
-    pin: String,
+    connection: ssh::Connection,
     profile: String,
     route: Route,
 }
@@ -193,20 +189,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 type AttachSlot = Arc<Mutex<Option<String>>>;
 
 impl Host {
-    async fn connect(&self) -> anyhow::Result<ssh::Connection> {
-        self.identity.connect(&self.host, self.port, &self.user, &self.pin).await
-    }
-
     fn at(&self, route: Route) -> Host {
-        Host {
-            identity: self.identity.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            user: self.user.clone(),
-            pin: self.pin.clone(),
-            profile: self.profile.clone(),
-            route,
-        }
+        Host { connection: self.connection.clone(), profile: self.profile.clone(), route }
     }
 
     async fn run(
@@ -218,19 +202,18 @@ impl Host {
         slot: AttachSlot,
     ) -> anyhow::Result<()> {
         let (this, id, slot) = (self, &id, &slot);
-        let connect = move || async move {
+        let connect = move |hello| async move {
             timeout(CONNECT_TIMEOUT, async {
-                let connection = this.connect().await?;
+                let connection = &this.connection;
                 let command = match &this.route {
                     Route::Direct => ssh::attach_command(&this.profile, id)?,
                     Route::Remote(name) => {
-                        let command = gateway::attach_command(&connection, &this.profile, name, id).await?;
+                        let command = gateway::attach_command(connection, &this.profile, name, id).await?;
                         *slot.lock().unwrap() = Some(command.clone());
                         command
                     }
                 };
-                let stream = connection.command_stream(&command).await?;
-                Ok::<_, anyhow::Error>((stream, connection))
+                connection.stream(command, Some(hello)).await
             })
             .await?
         };
@@ -261,7 +244,7 @@ struct ClientState {
 pub struct MobileClient {
     state: Mutex<ClientState>,
     identity: Arc<ssh::Identity>,
-    runtime: Runtime,
+    runtime: Arc<Runtime>,
 }
 
 impl MobileClient {
@@ -270,28 +253,19 @@ impl MobileClient {
     }
 
     fn with_identity(identity: ssh::Identity) -> Result<Self, MobileError> {
-        Self::with_shared(Arc::new(identity))
+        let runtime =
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(failed)?;
+        Ok(Self { state: Mutex::default(), identity: Arc::new(identity), runtime: Arc::new(runtime) })
     }
 
-    fn with_shared(identity: Arc<ssh::Identity>) -> Result<Self, MobileError> {
-        Ok(Self {
-            state: Mutex::default(),
-            identity,
-            runtime: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .map_err(failed)?,
-        })
-    }
-
-    fn control_session(&self, action: wire::Action) -> Result<(), MobileError> {
+    fn control_session(&self, action: wire::Action) -> Result<watch::Receiver<Snapshot>, MobileError> {
         let state = self.state.lock().unwrap();
         let session = state.session.as_ref().ok_or_else(|| failed("Detached"))?;
         if session.task.is_finished() {
             return Err(failed("The session has ended"));
         }
-        session.input.try_send(action).map_err(|_| failed("Session busy or ended"))
+        session.input.try_send(action).map_err(|_| failed("Session busy or ended"))?;
+        Ok(session.view.clone())
     }
 
     fn submit(&self, action: wire::Action) -> Result<(), MobileError> {
@@ -352,15 +326,13 @@ impl MobileClient {
         user: String,
         pin: String,
         profile: String,
-    ) -> Result<Vec<Agent>, MobileError> {
-        let host =
-            Arc::new(Host { identity: self.identity.clone(), host, port, user, pin, profile, route: Route::Direct });
+    ) -> Result<lifecycle::Overview, MobileError> {
+        let connection = ssh::Connection::new(self.identity.clone(), host, port, user, pin);
+        let host = Arc::new(Host { connection, profile, route: Route::Direct });
         *self.state.lock().unwrap() = ClientState::default();
         let agents = self
             .runtime
-            .block_on(async {
-                timeout(CONNECT_TIMEOUT, async { host.connect().await?.list(&host.profile).await }).await
-            })
+            .block_on(async { timeout(CONNECT_TIMEOUT, host.connection.list(&host.profile)).await })
             .map_err(|_| failed("SSH discovery timed out"))?
             .map_err(failed)?;
         self.state.lock().unwrap().host = Some(host);
@@ -414,6 +386,14 @@ impl MobileClient {
         view.has_changed().then(|| view.clone())
     }
 
+    /// Wake the UI on link transitions without polling the full transcript faster while streaming.
+    pub async fn wait_for_link_change(&self, ready: bool) -> bool {
+        let Some(mut view) = self.state.lock().unwrap().session.as_ref().map(|s| s.view.clone()) else {
+            return false;
+        };
+        view.wait_for(|s| s.ready != ready).await.is_ok()
+    }
+
     pub fn prompt(&self, text: String) -> Result<(), MobileError> {
         self.submit_message(text, Vec::new(), false)
     }
@@ -431,16 +411,24 @@ impl MobileClient {
 
     /// The app leaves the foreground: detach from the agent and keep what is on screen. Never forces control.
     pub fn suspend(&self) -> Result<(), MobileError> {
-        self.control_session(wire::Action::Suspend)
+        // The next queued resume must not mistake the old ready snapshot for a fresh attachment.
+        let mut view = self.control_session(wire::Action::Suspend)?;
+        self.runtime.block_on(async {
+            view.wait_for(|s| s.paused).await.map(drop).map_err(|_| failed("The session has ended"))
+        })
     }
 
     /// The app is back: reconnect without taking control. Fails when the session already ended.
     pub fn resume(&self) -> Result<(), MobileError> {
-        self.control_session(wire::Action::Resume)
+        self.control_session(wire::Action::Resume).map(drop)
     }
 
     pub fn detach(&self) {
         self.state.lock().unwrap().session = None;
+    }
+
+    pub fn disconnect(&self) {
+        *self.state.lock().unwrap() = ClientState::default();
     }
 }
 

@@ -1,18 +1,20 @@
 //! Destinations behind the SSH host: the agents that its `[sessions] sources` (contract D) reach. The sources, and
 //! their `new` and action commands, run on the SSH host inside `mu host --stdio --sources`, and a source's `attach`
-//! command runs there over SSH. Nothing here touches the SSH host's own agents or files when a destination is
-//! selected.
+//! command runs there over SSH. Each call asks the host only for what it shows. Nothing here touches the SSH host's
+//! own agents or files when a destination is selected.
 
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
-use mu_front::host::sessions::{
-    LIVE_SESSIONS, Live, LiveArgs, LiveRow, NEW_AGENT, NewAgentArgs, REMOTE_ACTION, RemoteActionArgs,
-};
-use serde_json::Value;
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use crate::lifecycle::{AgentStatus, Overview, gateway_calls, gateway_calls_on};
 use crate::{Agent, Host, MobileClient, MobileError, Route, failed, ssh};
+
+/// The host call behind every gateway operation.
+const MOBILE_GATEWAY: &str = "mobile_gateway";
 
 /// A place agents can be listed, opened and (when `can_start`) started.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -20,11 +22,47 @@ pub struct Destination {
     /// The source's remote name; empty for the SSH host itself. Pass it to `select_destination`.
     pub name: String,
     pub label: String,
-    pub agents: u32,
     /// The gateway advertises a command that starts agents here.
     pub can_start: bool,
     /// What is missing, when something is; empty otherwise.
     pub note: String,
+}
+
+#[derive(Deserialize)]
+struct Remote {
+    name: String,
+    can_start: bool,
+}
+
+#[derive(Deserialize)]
+struct Listing {
+    agents: Vec<Row>,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    id: String,
+    title: String,
+    cwd: String,
+    state: String,
+    controller: String,
+    actions: Vec<String>,
+    note: String,
+}
+
+impl From<Row> for AgentStatus {
+    fn from(r: Row) -> Self {
+        AgentStatus {
+            id: r.id,
+            title: r.title,
+            cwd: r.cwd,
+            started: 0,
+            state: r.state,
+            controller: r.controller,
+            actions: r.actions,
+            note: r.note,
+        }
+    }
 }
 
 /// The error for something a destination's sources cannot do.
@@ -35,156 +73,24 @@ pub(crate) fn unsupported(name: &str, what: &str) -> MobileError {
     ))
 }
 
-fn direct_rows(live: &Live) -> impl Iterator<Item = &LiveRow> {
-    live.rows.iter().filter(|r| r.host.is_none())
+fn call(request: Value) -> Vec<(String, Value)> {
+    vec![(MOBILE_GATEWAY.to_owned(), request)]
 }
 
-fn rows_at<'a>(live: &'a Live, name: &'a str) -> impl Iterator<Item = &'a LiveRow> {
-    live.rows.iter().filter(move |r| r.host.as_deref() == Some(name))
+fn answer<T: DeserializeOwned>(answers: Vec<Value>) -> Result<T> {
+    let value = answers.into_iter().next().context("the gateway answered nothing")?;
+    serde_json::from_value(value).context("unreadable answer from the gateway")
 }
 
-/// The SSH host first, then every remote the sources name, by what they list or advertise.
-pub(crate) fn destinations(live: &Live) -> Vec<Destination> {
-    let mut names: BTreeSet<&str> = live.targets.iter().map(String::as_str).collect();
-    names.extend(live.rows.iter().filter_map(|r| r.host.as_deref()));
-    let mut all = vec![Destination {
-        name: String::new(),
-        label: "This host".into(),
-        agents: direct_rows(live).count() as u32,
-        can_start: true,
-        note: String::new(),
-    }];
-    all.extend(names.into_iter().map(|name| {
-        let can_start = live.targets.iter().any(|t| t == name);
-        Destination {
-            name: name.into(),
-            label: name.into(),
-            agents: rows_at(live, name).count() as u32,
-            can_start,
-            note: if can_start {
-                String::new()
-            } else {
-                "Starting agents is not offered here: the source advertised no start command, \
-                 or the remote did not answer."
-                    .into()
-            },
-        }
-    }));
-    all
-}
-
-fn status(row: &LiveRow) -> AgentStatus {
-    let l = &row.live;
-    let state = if l.waiting {
-        "waiting"
-    } else if l.running {
-        "running"
-    } else if l.locked {
-        "locked"
-    } else {
-        "idle"
-    };
-    let note = if l.locked {
-        "The agent's state is locked; unlock it from a client on the destination (not supported through a gateway here)."
-            .to_owned()
-    } else if row.host.is_some() && row.attach.is_none() {
-        row.hint
-            .clone()
-            .map_or_else(|| "The source gave no way to open this agent.".into(), |h| format!("Open it with: {h}"))
-    } else {
-        String::new()
-    };
-    AgentStatus {
-        id: row.agent_id(),
-        title: row.title.clone().unwrap_or_default(),
-        cwd: l.cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-        started: 0,
-        state: state.into(),
-        controller: l.client.as_ref().map(|c| c.host.clone()).unwrap_or_default(),
-        observers: l.clients.iter().filter(|c| c.observer).count() as u32,
-        actions: row
-            .actions
-            .iter()
-            .filter(|a| row.host.is_some() && matches!(a.as_str(), "cancel" | "stop"))
-            .cloned()
-            .collect(),
-        note,
-    }
-}
-
-/// Whether the sources know `name` at all: an unknown name is unavailable, not empty.
-fn known(live: &Live, name: &str) -> bool {
-    live.targets.iter().any(|t| t == name) || rows_at(live, name).next().is_some()
-}
-
-fn agents_at(live: &Live, name: &str) -> Result<Vec<AgentStatus>> {
-    if !known(live, name) {
-        bail!(
-            "{name} is not offered by the gateway right now: its source may be unreachable, untrusted or no \
-             longer configured. The agents last shown are kept; refresh to retry."
-        );
-    }
-    Ok(rows_at(live, name).map(status).collect())
-}
-
-/// The command the SSH host runs to open the agent `id` of `name`, from a fresh listing.
-pub(crate) fn attach_target(live: &Live, name: &str, id: &str) -> Result<String> {
-    let row = rows_at(live, name)
-        .find(|r| r.agent_id() == id)
-        .ok_or_else(|| anyhow!("{id} is not listed by {name} (it may have exited); refresh the list"))?;
-    let s = status(row);
-    match &row.attach {
-        Some(command) if !row.live.locked => Ok(command.clone()),
-        _ => bail!("{id} on {name} cannot be opened: {}", s.note),
-    }
-}
-
-fn split(mut answers: Vec<Value>) -> Result<(Live, Vec<Value>)> {
-    anyhow::ensure!(!answers.is_empty(), "the gateway answered nothing");
-    let live = serde_json::from_value(answers.remove(0)).context("unreadable session list from the gateway")?;
-    Ok((live, answers))
-}
-
-fn terminals(live: &Live) -> Vec<AgentStatus> {
-    direct_rows(live).filter(|r| r.live.kind.as_deref() == Some("tui")).map(status).collect()
-}
-
-pub(crate) async fn local_terminals(host: &Host) -> Result<Vec<AgentStatus>> {
-    use crate::lifecycle::{Via, exchange_many, exchange_with_info};
-    use mu_front::host::sessions::SESSION_EXISTS;
-
-    let conn = host.connect().await?;
-    let stream = conn.host_stream(&host.profile, None).await?;
-    let (info, mut answers) = exchange_with_info(stream, Via::Host, vec![live_call()?]).await?;
-    let mut rows = terminals(&serde_json::from_value(answers.remove(0))?);
-    if rows.is_empty() {
-        return Ok(rows);
-    }
-    // Older terminals have owner records but no socket. Check without opening a connection to each session.
-    let home = info["profile_home"].as_str().context("missing profile directory")?;
-    let checks =
-        rows.iter().map(|r| (SESSION_EXISTS.to_owned(), Value::String(format!("{home}/run/{}.sock", r.id)))).collect();
-    let stream = conn.host_stream(&host.profile, None).await?;
-    let mut sockets = exchange_many(stream, Via::Host, checks).await?.into_iter();
-    rows.retain(|_| sockets.next().is_some_and(|s| s["exists"] == true));
-    Ok(rows)
-}
-
-fn live_call() -> Result<(String, Value)> {
-    Ok((LIVE_SESSIONS.to_owned(), serde_json::to_value(LiveArgs::default())?))
-}
-
-/// The gateway's session list, then `more` calls on the same host process, which remembers that list.
-async fn listing(host: &Host, more: Vec<(String, Value)>) -> Result<(Live, Vec<Value>)> {
-    let mut calls = vec![live_call()?];
-    calls.extend(more);
-    split(gateway_calls(host, calls).await?)
+pub(crate) async fn ask<T: DeserializeOwned>(host: &Host, request: Value) -> Result<T> {
+    answer(gateway_calls(host, call(request)).await?)
 }
 
 pub(crate) async fn overview(host: &Host, name: &str) -> Result<Overview> {
-    let (live, _) = listing(host, Vec::new()).await?;
+    let listing: Listing = ask(host, json!({"op": "overview", "remote": name})).await?;
     Ok(Overview {
-        agents: agents_at(&live, name)?,
+        agents: listing.agents.into_iter().map(AgentStatus::from).collect(),
+        sources: true,
         ended: Vec::new(),
         warnings: vec![format!("{name}: ended sessions are not listed through a gateway; only live agents are shown")],
     })
@@ -203,39 +109,36 @@ fn dir_args(name: &str, dir: &str) -> Result<Vec<String>> {
 }
 
 pub(crate) async fn start(host: &Host, name: &str, dir: &str) -> Result<Agent> {
-    let args = NewAgentArgs { remote: name.into(), args: dir_args(name, dir)? };
-    let call = (NEW_AGENT.to_owned(), serde_json::to_value(args)?);
-    let (_, mut answers) = listing(host, vec![call]).await?;
-    let row: LiveRow = serde_json::from_value(answers.remove(0)).context("unreadable agent row from the gateway")?;
-    anyhow::ensure!(
-        row.host.as_deref() == Some(name),
-        "{name} started an agent that its source reports on {}; it cannot be opened here",
-        row.host_label()
-    );
+    #[derive(Deserialize)]
+    struct Started {
+        id: String,
+        title: String,
+        cwd: String,
+    }
+    let request = json!({"op": "start", "remote": name, "args": dir_args(name, dir)?});
+    let started: Started = ask(host, request).await?;
     let cwd = match dir.trim() {
-        "" => row.live.cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        "" => started.cwd,
         dir => dir.to_owned(),
     };
-    Ok(Agent { id: row.agent_id(), title: row.title.clone().unwrap_or_default(), cwd })
+    Ok(Agent { id: started.id, title: started.title, cwd })
 }
 
 /// Runs the row's own `cancel` or `stop` command, where the source ran it.
 pub(crate) async fn act(host: &Host, name: &str, id: &str, action: &str) -> Result<()> {
-    anyhow::ensure!(matches!(action, "cancel" | "stop"), "unsupported action {action}");
-    let args = RemoteActionArgs { host: name.into(), id: id.into(), action: action.into(), text: None };
-    let call = (REMOTE_ACTION.to_owned(), serde_json::to_value(args)?);
-    listing(host, vec![call]).await.map(drop).with_context(|| format!("{action} on {name}"))
+    let request = json!({"op": "act", "remote": name, "id": id, "action": action});
+    ask(host, request).await.with_context(|| format!("{action} on {name}"))
 }
 
-/// The attach command of agent `id` at `name`, from a listing taken on `connection`.
+/// The command the SSH host runs to open the agent `id` of `name`, from a fresh listing on `connection`.
 pub(crate) async fn attach_command(
     connection: &ssh::Connection,
     profile: &str,
     name: &str,
     id: &str,
 ) -> Result<String> {
-    let (live, _) = split(gateway_calls_on(connection, profile, vec![live_call()?]).await?)?;
-    attach_target(&live, name, id)
+    let request = json!({"op": "attach", "remote": name, "id": id});
+    answer(gateway_calls_on(connection, profile, call(request)).await?)
 }
 
 impl MobileClient {
@@ -249,18 +152,28 @@ impl MobileClient {
             ))
         })
     }
-
-    fn listing(&self) -> Result<Live, MobileError> {
-        let host = self.host()?;
-        self.block(async { listing(&host, Vec::new()).await.map(|l| l.0) })
-    }
 }
 
 #[uniffi::export]
 impl MobileClient {
     /// The SSH host and the remotes its sources reach, as the gateway reports them now.
     pub fn destinations(&self) -> Result<Vec<Destination>, MobileError> {
-        self.listing().map(|live| destinations(&live))
+        let host = self.host()?;
+        let remotes: Vec<Remote> = self.block(ask(&host, json!({"op": "destinations"})))?;
+        let this = Destination { name: String::new(), label: "This host".into(), can_start: true, note: String::new() };
+        let remotes = remotes.into_iter().map(|r| Destination {
+            label: r.name.clone(),
+            note: if r.can_start {
+                String::new()
+            } else {
+                "Starting agents is not offered here: the source advertised no start command, \
+                 or the remote did not answer."
+                    .into()
+            },
+            name: r.name,
+            can_start: r.can_start,
+        });
+        Ok(std::iter::once(this).chain(remotes).collect())
     }
 
     /// Where agents are listed, started and opened until the next selection: empty for the SSH host itself.
@@ -271,20 +184,21 @@ impl MobileClient {
         }
     }
 
-    /// Switches to `name` (empty: the SSH host itself) and drops the open session. A name the gateway does not
-    /// list is an error.
-    pub fn select_destination(&self, name: String) -> Result<Destination, MobileError> {
-        let host = self.host()?;
-        let all = self.listing().map(|live| destinations(&live))?;
-        let chosen = all
-            .into_iter()
-            .find(|d| d.name == name)
-            .ok_or_else(|| failed(format!("{name} is not offered by the gateway right now")))?;
+    /// Switches to `name` (empty: the SSH host itself), drops the open session and returns its live agents. A name
+    /// the gateway does not list is an error.
+    pub fn select_destination(&self, name: String) -> Result<Overview, MobileError> {
         let route = if name.is_empty() { Route::Direct } else { Route::Remote(name) };
+        let host = self.host()?.at(route);
+        let shown = self.block(async {
+            match &host.route {
+                Route::Direct => host.connection.list(&host.profile).await,
+                Route::Remote(name) => overview(&host, name).await,
+            }
+        })?;
         let mut state = self.state.lock().unwrap();
         state.session = None;
-        state.host = Some(std::sync::Arc::new(host.at(route)));
-        Ok(chosen)
+        state.host = Some(Arc::new(host));
+        Ok(shown)
     }
 }
 
@@ -307,121 +221,6 @@ mod tests {
 
     use super::*;
     use crate::lifecycle::{Via, exchange_many};
-
-    fn row(host: Option<&str>, id: &str, extra: Value) -> Value {
-        let mut live = json!({
-            "path": id, "pid": 0, "print_run": false, "inbox": false, "started": "", "abort": false,
-            "waiting": false, "locked": false, "running": false, "cwd": "/srv/app", "clients": [], "kind": null,
-            "agent": null, "parent": null,
-            "client": null,
-        });
-        let mut row = json!({
-            "live": live.clone(), "parent": null, "modified": null, "title": null, "host": host,
-            "hint": null, "attach": null, "helper": null, "state_key": null, "actions": [],
-        });
-        for (k, v) in extra.as_object().unwrap() {
-            if let Some(slot) = live.get_mut(k) {
-                *slot = v.clone();
-                row["live"][k] = v.clone();
-            } else {
-                row[k] = v.clone();
-            }
-        }
-        row
-    }
-
-    fn listing_of(rows: Vec<Value>, targets: &[&str]) -> Live {
-        serde_json::from_value(json!({"rows": rows, "canon": [], "notice": null, "targets": targets})).unwrap()
-    }
-
-    #[test]
-    fn direct_terminals_open_by_id_without_detached_agent_actions() {
-        let live = listing_of(
-            vec![
-                row(None, "/s/time_ab-cd.jsonl", json!({"kind":"tui", "waiting":true, "actions":["stop"]})),
-                row(None, "other", json!({"kind":"agent"})),
-                row(None, "print", json!({"kind":"print"})),
-                row(Some("remote"), "elsewhere", json!({"kind":"tui"})),
-            ],
-            &[],
-        );
-        let found = terminals(&live);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].id, "ab-cd");
-        assert_eq!(found[0].state, "waiting");
-        assert!(found[0].note.is_empty() && found[0].actions.is_empty());
-    }
-
-    fn gateway() -> Live {
-        listing_of(
-            vec![
-                row(None, "local1", json!({})),
-                row(
-                    Some("devbox"),
-                    "gw1",
-                    json!({"attach": "gw-open devbox gw1", "actions": ["stop", "cancel", "notify"], "running": true, "title": "Fix"}),
-                ),
-                row(Some("devbox"), "gw-locked", json!({"attach": "gw-open devbox gw-locked", "locked": true})),
-                row(Some("island"), "i1", json!({"hint": "ssh island"})),
-                row(Some("elsewhere"), "gw1", json!({"attach": "gw-open elsewhere gw1"})),
-            ],
-            &["devbox", "quiet"],
-        )
-    }
-
-    #[test]
-    fn destinations_name_the_host_then_each_remote_with_what_it_can_do() {
-        let all: Vec<_> =
-            destinations(&gateway()).into_iter().map(|d| (d.name, d.agents, d.can_start, d.note.is_empty())).collect();
-        let expect = |n: &str, a, s, ok| (n.to_owned(), a, s, ok);
-        assert_eq!(
-            all,
-            [
-                expect("", 1, true, true),
-                expect("devbox", 2, true, true),
-                expect("elsewhere", 1, false, false),
-                expect("island", 1, false, false),
-                expect("quiet", 0, true, true),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_unlisted_destination_is_unavailable_but_a_started_one_without_agents_is_empty() {
-        let live = gateway();
-        assert!(agents_at(&live, "quiet").unwrap().is_empty());
-        let e = agents_at(&live, "gone").unwrap_err().to_string();
-        assert!(e.contains("gone") && e.contains("unreachable"), "{e}");
-    }
-
-    #[test]
-    fn rows_keep_their_destination_and_offer_only_what_the_source_advertised() {
-        let live = gateway();
-        let rows = agents_at(&live, "devbox").unwrap();
-        let shape: Vec<_> = rows.iter().map(|r| (r.id.as_str(), r.state.as_str(), r.actions.clone())).collect();
-        assert_eq!(
-            shape,
-            [("gw1", "running", vec!["stop".to_owned(), "cancel".into()]), ("gw-locked", "locked", Vec::new())]
-        );
-        assert_eq!(rows[0].title, "Fix");
-        assert!(rows[0].note.is_empty());
-        assert!(rows[1].note.contains("locked"));
-        let island = agents_at(&live, "island").unwrap();
-        assert_eq!(island[0].note, "Open it with: ssh island");
-    }
-
-    #[test]
-    fn attaching_uses_the_rows_own_command_for_its_own_destination_only() {
-        let live = gateway();
-        assert_eq!(attach_target(&live, "devbox", "gw1").unwrap(), "gw-open devbox gw1");
-        assert_eq!(attach_target(&live, "elsewhere", "gw1").unwrap(), "gw-open elsewhere gw1");
-        for (name, id) in [("devbox", "local1"), ("devbox", "i1"), ("gone", "gw1"), ("", "gw1")] {
-            let e = attach_target(&live, name, id).unwrap_err().to_string();
-            assert!(e.contains("not listed"), "{name} {id}: {e}");
-        }
-        assert!(attach_target(&live, "devbox", "gw-locked").unwrap_err().to_string().contains("locked"));
-        assert!(attach_target(&live, "island", "i1").unwrap_err().to_string().contains("ssh island"));
-    }
 
     #[test]
     fn a_directory_is_absolute_on_the_destination_or_left_to_it() {
@@ -480,7 +279,6 @@ mod tests {
     #[derive(Clone)]
     struct Gateway {
         log: Arc<Mutex<Log>>,
-        live: Arc<Mutex<Value>>,
     }
 
     impl server::Server for Gateway {
@@ -523,7 +321,13 @@ mod tests {
             let handle = session.handle();
             if command.contains(" agent ") {
                 session.channel_success(channel)?;
+                let listing = command == "mu --profile 'p' agent list --json --mobile";
                 tokio::spawn(async move {
+                    if listing {
+                        let row = json!({"id": "new", "kind": "tui", "cwd": "/srv/app", "state": "idle"});
+                        let out = format!("{}\n", json!({"sources": true, "agents": [row]}));
+                        let _ = handle.data(channel, out.into_bytes()).await;
+                    }
                     let _ = handle.exit_status_request(channel, 0).await;
                     let _ = handle.eof(channel).await;
                     let _ = handle.close(channel).await;
@@ -557,6 +361,40 @@ mod tests {
             self.stdin.remove(&channel);
             Ok(())
         }
+    }
+    fn answer(call: &str, args: &Value) -> Result<Value, String> {
+        let row = |id: &str, state: &str, actions: Value, note: &str| {
+            json!({"id": id, "title": "", "cwd": "/srv/app", "state": state, "controller": "", "actions": actions,
+                "note": note})
+        };
+        Ok(match (call, args["op"].as_str()) {
+            ("mobile_gateway", Some("destinations")) => {
+                json!([{"name": "devbox", "can_start": true}, {"name": "elsewhere", "can_start": false}])
+            }
+            ("mobile_gateway", Some("overview")) if args["remote"] == "devbox" => json!({"agents": [
+                row("gw1", "running", json!(["stop", "cancel"]), ""),
+                row("gw-locked", "locked", json!([]), "locked"),
+            ]}),
+            ("mobile_gateway", Some("overview")) => return Err("nowhere is not offered".into()),
+            ("mobile_gateway", Some("watch")) => json!({"agents": [
+                {"id":"gw-locked", "title":"", "cwd":"/srv/app", "state":"locked", "note":"locked"}
+            ]}),
+            ("mobile_gateway", Some("attach")) => json!("gw-open devbox gw1"),
+            ("mobile_gateway", Some("start")) => json!({"id": "gw2", "title": "", "cwd": ""}),
+            ("mobile_recent", _) => json!({
+                "ended": [
+                    {"path": "/s/t_b.jsonl", "title": "b", "cwd": "/b", "modified": 2},
+                    {"path": "/s/t_a.jsonl", "title": "a", "cwd": "/a", "modified": 1},
+                ],
+                "warnings": ["/bad: unreadable"],
+            }),
+            ("complete_dirs", _) => json!(["/home/tester/code/"]),
+            ("read_bytes", _) => json!({"size": 5, "data_b64": "aGVsbG8="}),
+            ("review_diff", _) => json!({"scope": "Uncommitted changes", "files": [{
+                "path": "README.md", "plus": 1, "minus": 1, "diff": "@@ -1 +1 @@\n-old\n+hello\n"
+            }]}),
+            _ => Value::Null,
+        })
     }
 
     async fn serve(
@@ -594,26 +432,7 @@ mod tests {
                     }
                     ClientLine::Host { id, call, args } => {
                         gateway.log.lock().unwrap().calls.push((command.to_owned(), call.clone(), args.clone()));
-                        let result = match call.as_str() {
-                            "live_sessions" if command.ends_with("host --stdio") => json!({
-                                "rows": [
-                                    row(None, "s_old.jsonl", json!({"kind":"tui"})),
-                                    row(None, "s_new.jsonl", json!({"kind":"tui"})),
-                                ],
-                                "canon": [],
-                            }),
-                            "session_exists" => json!({"exists":args == "/home/tester/.mu/profiles/p/run/new.sock"}),
-                            "live_sessions" => gateway.live.lock().unwrap().clone(),
-                            "new_agent" => row(Some("devbox"), "gw2", json!({"attach": "gw-open devbox gw2"})),
-                            "remote_action" => json!("done"),
-                            "complete_dirs" => json!(["/home/tester/code/"]),
-                            "read_bytes" => json!({"size": 5, "data_b64": "aGVsbG8="}),
-                            "review_diff" => json!({"scope": "Uncommitted changes", "files": [{
-                                "path": "README.md", "plus": 1, "minus": 1, "diff": "@@ -1 +1 @@\n-old\n+hello\n"
-                            }]}),
-                            _ => json!(null),
-                        };
-                        let _ = send(to_line(&AgentLine::HostReply { id, result: Ok(result) })).await;
+                        let _ = send(to_line(&AgentLine::HostReply { id, result: answer(&call, &args) })).await;
                     }
                     ClientLine::Detach => return Ok(()),
                     _ => {}
@@ -636,28 +455,34 @@ mod tests {
         });
         let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0))).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let live = serde_json::to_value(gateway()).unwrap();
-        let mut server = Gateway { log: Arc::default(), live: Arc::new(Mutex::new(live)) };
+        let mut server = Gateway { log: Arc::default() };
         let log = server.log.clone();
         let service = rt.spawn(async move {
             let _ = server.run_on_socket(config, &listener).await;
         });
         let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(wait_until(what, ready));
+        let commands_since = |n: usize| log.lock().unwrap().commands[n..].to_vec();
+        let calls_since = |n: usize| log.lock().unwrap().calls[n..].to_vec();
+        let ids = |o: &Overview| o.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        let list = "mu --profile 'p' agent list --json --mobile";
 
         let client = crate::MobileClient::new().unwrap();
         client.connect("127.0.0.1".into(), port, "tester".into(), pin, "p".into()).unwrap();
-        // `agent list` prints nothing: the SSH host's own list is empty, which is not an error.
         assert_eq!(client.destination(), "");
-        let names: Vec<_> = client.destinations().unwrap().into_iter().map(|d| d.name).collect();
-        assert_eq!(names, ["", "devbox", "elsewhere", "island", "quiet"]);
+        assert_eq!(commands_since(0), [list]);
+
+        let all: Vec<_> = client.destinations().unwrap().into_iter().map(|d| (d.name, d.can_start)).collect();
+        assert_eq!(all, [(String::new(), true), ("devbox".into(), true), ("elsewhere".into(), false)]);
         assert!(client.select_destination("nowhere".into()).unwrap_err().to_string().contains("not offered"));
         assert_eq!(client.destination(), "");
 
-        client.select_destination("devbox".into()).unwrap();
+        let shown = client.select_destination("devbox".into()).unwrap();
         assert_eq!(client.destination(), "devbox");
-        let overview = client.agent_overview(vec!["/ignored".into()]).unwrap();
-        assert_eq!(overview.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["gw1", "gw-locked"]);
-        assert!(overview.ended.is_empty() && overview.warnings[0].contains("ended sessions"));
+        assert_eq!(ids(&shown), ["gw1", "gw-locked"]);
+        assert!(shown.ended.is_empty() && shown.warnings[0].contains("ended sessions"));
+        assert_eq!(client.agent_overview().unwrap(), shown);
+        assert_eq!(client.workspace_agents().unwrap()[0].note, "locked");
+        assert_eq!(client.with_recent(shown.clone(), vec!["/a".into()]).unwrap(), shown);
 
         for refused in [
             client.complete_directories("/srv".into()).map(drop),
@@ -670,64 +495,69 @@ mod tests {
             let e = refused.unwrap_err().to_string();
             assert!(e.contains("devbox"), "{e}");
         }
-        let before = log.lock().unwrap().calls.len();
-        assert!(log.lock().unwrap().calls.iter().all(|(_, call, _)| call == "live_sessions"));
 
         let started = client.start_agent("/srv/app".into()).unwrap();
         assert_eq!((started.id.as_str(), started.cwd.as_str()), ("gw2", "/srv/app"));
-        {
-            let log = log.lock().unwrap();
-            let (stream, call, args) = &log.calls[before + 1];
-            assert_eq!((stream.as_str(), call.as_str()), ("mu --profile 'p' host --stdio --sources", "new_agent"));
-            assert_eq!(args, &json!({"remote": "devbox", "args": ["--dir", "/srv/app"]}));
-        }
 
         client.attach("gw1".into(), false).unwrap();
         wait("control through the gateway", &mut || {
             let s = client.snapshot();
             s.ready && s.control
         });
-        assert!(log.lock().unwrap().commands.iter().any(|c| c == "gw-open devbox gw1"));
+        assert!(commands_since(0).iter().any(|c| c == "gw-open devbox gw1"));
         let review = client.review("/srv/app".into()).unwrap();
         assert_eq!(review.files[0].path, "README.md");
         assert!(client.read_file("/srv/app/README.md".into()).is_ok());
-        {
-            let log = log.lock().unwrap();
-            let on_agent: Vec<_> =
-                log.calls.iter().filter(|c| c.0 == "gw-open devbox gw1").map(|c| c.1.as_str()).collect();
-            assert_eq!(on_agent, ["review_diff", "read_bytes"]);
-        }
+        let on_agent: Vec<_> =
+            calls_since(0).into_iter().filter(|c| c.0 == "gw-open devbox gw1").map(|c| c.1).collect();
+        assert_eq!(on_agent, ["review_diff", "read_bytes"]);
 
         client.stop_agent("gw1".into()).unwrap();
         client.cancel_agent("gw1".into()).unwrap();
-        let log_now = log.lock().unwrap();
-        let actions: Vec<_> = log_now.calls.iter().filter(|c| c.1 == "remote_action").map(|c| c.2.clone()).collect();
-        assert_eq!(
-            actions,
-            [
-                json!({"host": "devbox", "id": "gw1", "action": "stop", "text": null}),
-                json!({"host": "devbox", "id": "gw1", "action": "cancel", "text": null}),
-            ]
-        );
-        assert!(
-            !log_now
-                .commands
-                .iter()
-                .any(|c| c.contains("attach --stdio") || c.contains(" agent ") && !c.contains("list"))
-        );
-        drop(log_now);
+        let asked: Vec<_> = calls_since(0)
+            .into_iter()
+            .filter(|c| c.0 == "mu --profile 'p' host --stdio --sources")
+            .map(|c| (c.1, c.2))
+            .collect();
+        let expected = [
+            json!({"op": "destinations"}),
+            json!({"op": "overview", "remote": "nowhere"}),
+            json!({"op": "overview", "remote": "devbox"}),
+            json!({"op": "overview", "remote": "devbox"}),
+            json!({"op": "watch", "remote": "devbox"}),
+            json!({"op": "start", "remote": "devbox", "args": ["--dir", "/srv/app"]}),
+            json!({"op": "attach", "remote": "devbox", "id": "gw1"}),
+            json!({"op": "act", "remote": "devbox", "id": "gw1", "action": "stop"}),
+            json!({"op": "act", "remote": "devbox", "id": "gw1", "action": "cancel"}),
+        ]
+        .map(|args| ("mobile_gateway".to_owned(), args));
+        assert_eq!(asked, expected);
+        assert!(commands_since(1).iter().all(|c| c.ends_with("host --stdio --sources") || c.starts_with("gw-open ")));
 
-        // Back on the SSH host: its own commands and its own filesystem again.
-        client.select_destination(String::new()).unwrap();
-        let local = client.agent_overview(vec![]).unwrap();
-        assert!(local.warnings.is_empty(), "{:?}", local.warnings);
-        assert_eq!(local.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["new"]);
+        // Back on the SSH host: one listing, then its own commands and filesystem.
+        let (commands, calls) = (commands_since(0).len(), calls_since(0).len());
+        let local = client.select_destination(String::new()).unwrap();
+        assert_eq!(ids(&local), ["new"]);
+        assert!(local.agents[0].actions.is_empty() && local.ended.is_empty() && local.warnings.is_empty());
+        assert_eq!(commands_since(commands), [list]);
+        assert!(calls_since(calls).is_empty());
+
+        let enriched = client.with_recent(local.clone(), vec!["/a".into(), "/b".into()]).unwrap();
+        assert_eq!(enriched.agents, local.agents);
+        assert_eq!(enriched.ended.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        assert_eq!(enriched.warnings, ["/bad: unreadable"]);
+        assert_eq!(commands_since(commands + 1), ["mu --profile 'p' host --stdio"]);
+        assert_eq!(
+            calls_since(calls),
+            [(
+                "mu --profile 'p' host --stdio".to_owned(),
+                "mobile_recent".to_owned(),
+                json!({"dirs": ["/a", "/b"], "live": ["new"]})
+            )]
+        );
         assert_eq!(client.complete_directories("/home".into()).unwrap(), ["/home/tester/code/"]);
         client.stop_agent("local1".into()).unwrap();
-        assert_eq!(log.lock().unwrap().commands.last().unwrap(), "mu --profile 'p' agent stop 'local1'");
-        let log = log.lock().unwrap();
-        let direct: Vec<_> = log.calls.iter().filter(|c| c.1 == "complete_dirs").map(|c| c.0.as_str()).collect();
-        assert_eq!(direct, ["mu --profile 'p' host --stdio"], "the SSH host's own calls never ask for sources");
+        assert_eq!(commands_since(0).last().unwrap(), "mu --profile 'p' agent stop 'local1'");
         service.abort();
     }
 }

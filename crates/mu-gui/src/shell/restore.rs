@@ -12,9 +12,10 @@ use std::collections::HashSet;
 const STARTING_WAIT: Duration = Duration::from_secs(30);
 
 impl Shell {
-    /// From now on the workspace is written as it changes.
-    pub fn persist_workspace_on(&mut self) {
+    pub fn persist_workspace_on(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.persist = true;
+        // An untouched draft may never trigger another layout change.
+        self.persist_workspace(window, cx);
     }
 
     /// The tabs, the sessions and the window as they are now. A tile with no agent to name (a draft) is left out.

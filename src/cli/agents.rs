@@ -3,9 +3,13 @@
 use anyhow::Result;
 use mu_base::prlink::PrMeta;
 use mu_session::session::owner::{Build, LiveSession};
-use mu_session::session::{control, list, owner};
+use mu_session::session::{control, list, listen, owner};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+
+fn started(s: &LiveSession) -> i64 {
+    s.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second())
+}
 
 /// The row `mu agent list --json` prints for one agent. The desktop app reads it (`launch::AgentRow`); the golden
 /// `tests/golden/agent-list-row.json` pins both sides.
@@ -18,7 +22,7 @@ fn row_of(
     current: &str,
     prs: &PrMeta,
 ) -> (i64, Value) {
-    let started = s.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second());
+    let started = started(s);
     let row = json!({
         "id": list::id_of(&s.path),
         "kind": s.kind,
@@ -43,14 +47,10 @@ fn row_of(
 
 /// One object per live agent: the shape `mu agent list --json` prints, a line each.
 fn agents() -> Vec<Value> {
-    let mut found: Vec<(i64, Value)> = owner::live_sessions()
-        .into_iter()
-        .filter(|s| s.kind.as_deref() == Some("agent"))
-        .map(|s| {
-            let info = list::info(&s.path);
-            let title = info.as_ref().and_then(|i| i.title.clone());
-            let prs = info.map(|i| i.prs).unwrap_or_default();
-            let (owner, build) = (owner::record_owner(&s.path), owner::record_build(&s.path));
+    let mut found: Vec<(i64, Value)> = owner::live_agents()
+        .map(|(s, owner, build)| {
+            let title = list::live_title(&s.path, false);
+            let prs = mu_session::session::prs::read(&s.path);
             row_of(&s, title, owner, build.as_ref(), env!("MU_VERSION"), &prs)
         })
         .collect();
@@ -58,11 +58,53 @@ fn agents() -> Vec<Value> {
     found.into_iter().map(|(_, row)| row).collect()
 }
 
+/// What `mu agent list --json --mobile` prints: the agents and the terminal sessions with a socket to attach to,
+/// oldest first, and whether `mu host --stdio --sources` here would have any source to run. With `watch_states`, only
+/// what polling the states needs: the same agents, each with its id, title, cwd and state.
+fn mobile_listing(watch_states: bool) -> Value {
+    use std::os::unix::fs::FileTypeExt;
+    let mut found: Vec<(i64, Value)> = owner::live_sessions_without_header_parents()
+        .into_iter()
+        .filter_map(|s| {
+            let terminal = match s.kind.as_deref()? {
+                "agent" => false,
+                "tui" => listen::socket_path(&s.path).ok()?.metadata().ok()?.file_type().is_socket().then_some(true)?,
+                _ => return None,
+            };
+            let state = match (s.locked, s.waiting, s.running) {
+                (true, ..) => "locked",
+                (_, true, _) => "waiting",
+                (_, _, true) => "running",
+                _ => "idle",
+            };
+            let started = started(&s);
+            let mut row = json!({
+                "id": list::id_of(&s.path),
+                "title": list::live_title(&s.path, terminal),
+                "cwd": s.cwd.as_ref().map(|c| c.to_string_lossy()).unwrap_or_default(),
+                "state": state,
+            });
+            if !watch_states {
+                row["kind"] = json!(s.kind);
+                row["started"] = json!(started);
+                row["controller"] = json!(s.client.as_ref().map_or("", |c| c.host.as_str()));
+            }
+            Some((started, row))
+        })
+        .collect();
+    found.sort_by_key(|(started, _)| *started);
+    let agents: Vec<Value> = found.into_iter().map(|(_, row)| row).collect();
+    if watch_states {
+        return json!({ "agents": agents });
+    }
+    json!({ "sources": mu_base::config::has_session_sources(), "agents": agents })
+}
+
 const STOP_WAIT: Duration = Duration::from_secs(15);
 
 /// The one running agent whose session id starts with `prefix`.
 fn find(prefix: &str) -> Result<LiveSession, String> {
-    let mut hits: Vec<(String, LiveSession)> = owner::live_sessions()
+    let mut hits: Vec<(String, LiveSession)> = owner::live_sessions_without_header_parents()
         .into_iter()
         .filter(|s| s.kind.as_deref() == Some("agent"))
         .map(|s| (list::id_of(&s.path), s))
@@ -98,7 +140,7 @@ fn gone(s: &LiveSession, record_gone_since: &mut Option<Instant>) -> bool {
     if i32::try_from(s.pid).is_ok_and(|p| unsafe { libc::kill(p, 0) } != 0) || is_zombie(s.pid) {
         return true;
     }
-    if owner::live_sessions().iter().any(|l| l.path == s.path) {
+    if owner::live_session(&s.path).is_some() {
         *record_gone_since = None;
         return false;
     }
@@ -152,10 +194,6 @@ enum Restart {
     Failed(String),
 }
 
-fn live(path: &std::path::Path) -> Option<LiveSession> {
-    owner::live_sessions().into_iter().find(|l| l.path == path)
-}
-
 /// Stops `s` once it is idle and starts the installed `mu` on its session in its directory.
 fn restart_one(s: &LiveSession, wait: Duration) -> Restart {
     let id = list::id_of(&s.path);
@@ -173,7 +211,7 @@ fn restart_one(s: &LiveSession, wait: Duration) -> Restart {
             return Restart::Failed(format!("still busy after {} s", wait.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(250));
-        match live(&s.path) {
+        match owner::live_session(&s.path) {
             Some(now) if now.pid == s.pid && now.started == s.started => s = now,
             _ => return Restart::Failed("the agent exited or changed hands".into()),
         }
@@ -272,7 +310,11 @@ pub fn restart(id: Option<&str>, stale: bool, json: bool, wait: u64) -> Result<i
     Ok(i32::from(failed))
 }
 
-pub fn list(json: bool) -> Result<i32> {
+pub fn list(json: bool, mobile: bool, watch_states: bool) -> Result<i32> {
+    if mobile {
+        println!("{}", mobile_listing(watch_states));
+        return Ok(0);
+    }
     let rows = agents();
     if json {
         for r in &rows {

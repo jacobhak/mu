@@ -95,20 +95,25 @@ const HELLO_WAIT: Duration = Duration::from_secs(30);
 const SECRET_WIRE: u32 = 36;
 const MAX_SECRET_BYTES: usize = 4096;
 
-/// How a lost connection is retried: `attempts` tries in a row after one that was caught up, doubling from `first`
-/// up to `max`.
+/// Retry once immediately, then double the delay from `first` up to `max`. The count of `attempts` restarts only
+/// after a connection stayed caught up for `stable`, or on resume, so a flapping link runs out of them.
 #[derive(Clone, Copy)]
 pub(crate) struct Retry {
     pub attempts: u32,
     pub first: Duration,
     pub max: Duration,
+    pub stable: Duration,
 }
 
-pub(crate) const RETRY: Retry = Retry { attempts: 6, first: Duration::from_secs(1), max: Duration::from_secs(20) };
+pub(crate) const RETRY: Retry =
+    Retry { attempts: 6, first: Duration::from_secs(1), max: Duration::from_secs(20), stable: Duration::from_secs(10) };
 
 impl Retry {
     fn delay(&self, failures: u32) -> Duration {
-        self.first.saturating_mul(1 << failures.saturating_sub(1).min(16)).min(self.max)
+        if failures <= 1 {
+            return Duration::ZERO;
+        }
+        self.first.saturating_mul(1 << (failures - 2).min(16)).min(self.max)
     }
 }
 
@@ -136,8 +141,8 @@ const MAX_QUEUE: usize = 50;
 const OLDER_NOT_SHOWN: &str =
     "Older history is not shown: this device keeps a bounded transcript. Read it from another client.";
 
-/// Runs the session over `connect`, which opens one connection (and whatever must outlive it) each time.
-pub(crate) async fn run<S, G, F, Fut>(
+/// Each call opens a new agent channel and writes the supplied hello as its first line.
+pub(crate) async fn run<S, F, Fut>(
     connect: F,
     take: bool,
     actions: mpsc::Receiver<Action>,
@@ -145,9 +150,8 @@ pub(crate) async fn run<S, G, F, Fut>(
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    G: Send,
-    F: FnMut() -> Fut + Send,
-    Fut: Future<Output = Result<(S, G)>> + Send,
+    F: FnMut(Vec<u8>) -> Fut + Send,
+    Fut: Future<Output = Result<S>> + Send,
 {
     run_with(connect, take, actions, state, MAX_FRAME, HELLO_WAIT, RETRY).await
 }
@@ -196,7 +200,7 @@ async fn serving<T>(
     }
 }
 
-async fn run_with<S, G, F, Fut>(
+async fn run_with<S, F, Fut>(
     mut connect: F,
     take: bool,
     mut actions: mpsc::Receiver<Action>,
@@ -207,9 +211,8 @@ async fn run_with<S, G, F, Fut>(
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    G: Send,
-    F: FnMut() -> Fut + Send,
-    Fut: Future<Output = Result<(S, G)>> + Send,
+    F: FnMut(Vec<u8>) -> Fut + Send,
+    Fut: Future<Output = Result<S>> + Send,
 {
     let mut model = Model::new();
     model.publish(&state);
@@ -236,7 +239,23 @@ where
                 break Ok(());
             }
         }
-        let failure = match serving(connect(), &mut actions, &mut model, &state).await {
+        let hello = ClientLine::Hello {
+            wire: WIRE,
+            min_wire: Some(CLIENT_MIN),
+            version: format!("mu-ios-spike {}", env!("CARGO_PKG_VERSION")),
+            reconnect: model.was_connected,
+            host: "mu-ios".into(),
+            client: model.client.clone(),
+            take: take && !model.was_connected && role == WireRole::Control,
+            role,
+            attend: true,
+            host_only: false,
+            history: History::Recent(0),
+            snapshot: true,
+        };
+        let mut line = to_line(&hello).into_bytes();
+        line.push(b'\n');
+        let failure = match serving(connect(line), &mut actions, &mut model, &state).await {
             Wait::Closed => break Ok(()),
             Wait::Suspend => {
                 model.pause();
@@ -244,10 +263,9 @@ where
                 continue;
             }
             Wait::Done(Err(e)) => Failure::Lost(e),
-            Wait::Done(Ok((stream, _keep))) => {
-                let take = take && !model.was_connected && role == WireRole::Control;
+            Wait::Done(Ok(stream)) => {
                 model.legacy_busy = role == WireRole::Observe;
-                match drive(stream, take, role, &mut actions, &state, &mut model, max_frame, hello_wait).await {
+                match drive(stream, &mut actions, &state, &mut model, max_frame, hello_wait).await {
                     Ok(Ended::Done) => break Ok(()),
                     Ok(Ended::Suspended) => {
                         role = WireRole::Control;
@@ -256,7 +274,7 @@ where
                         continue;
                     }
                     Err(f) => {
-                        if model.ready {
+                        if model.ready_since.is_some_and(|since| since.elapsed() >= retry.stable) {
                             failures = 0;
                         }
                         f
@@ -281,7 +299,11 @@ where
                 model.connection_lost();
                 model.link = Link::Reconnecting { attempt: failures, max: retry.attempts };
                 model.publish(&state);
-                match serving(tokio::time::sleep(retry.delay(failures)), &mut actions, &mut model, &state).await {
+                let delay = retry.delay(failures);
+                if delay.is_zero() {
+                    continue;
+                }
+                match serving(tokio::time::sleep(delay), &mut actions, &mut model, &state).await {
                     Wait::Closed => break Ok(()),
                     Wait::Suspend => {
                         model.pause();
@@ -297,11 +319,8 @@ where
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send,
-    take: bool,
-    role: WireRole,
     actions: &mut mpsc::Receiver<Action>,
     state: &watch::Sender<Snapshot>,
     model: &mut Model,
@@ -312,24 +331,16 @@ async fn drive(
     let mut lines = Lines::new(reader, max_frame);
 
     model.begin_connection();
-    let hello = ClientLine::Hello {
-        wire: WIRE,
-        min_wire: Some(CLIENT_MIN),
-        version: format!("mu-ios-spike {}", env!("CARGO_PKG_VERSION")),
-        reconnect: model.was_connected,
-        host: "mu-ios".into(),
-        client: model.client.clone(),
-        take,
-        role,
-        attend: true,
-        host_only: false,
-        history: History::Recent(0),
-        snapshot: true,
-    };
-    send(&mut writer, &hello).await.map_err(Failure::Lost)?;
 
-    let first = match tokio::time::timeout(hello_wait, lines.next())
-        .await
+    let answer = match serving(tokio::time::timeout(hello_wait, lines.next()), actions, model, state).await {
+        Wait::Done(answer) => answer,
+        Wait::Closed => return Ok(Ended::Done),
+        Wait::Suspend => {
+            let _ = send(&mut writer, &ClientLine::Detach).await;
+            return Ok(Ended::Suspended);
+        }
+    };
+    let first = match answer
         .map_err(|_| Failure::Lost(anyhow!("no agent answered within {}s", hello_wait.as_secs())))?
         .map_err(|e| Failure::Lost(anyhow::Error::new(e).context("reading from the agent")))?
     {
@@ -563,6 +574,8 @@ struct Model {
     connected: bool,
     control: bool,
     ready: bool,
+    /// When this connection caught up.
+    ready_since: Option<tokio::time::Instant>,
     running: bool,
     bytes: usize,
     ended: Option<String>,
@@ -768,6 +781,7 @@ impl Model {
     fn begin_connection(&mut self) {
         self.connected = false;
         self.ready = false;
+        self.ready_since = None;
         self.control = false;
         self.running = false;
         self.open = false;
@@ -826,6 +840,7 @@ impl Model {
     /// The new connection has everything the agent sent. Decide the fate of each message without a receipt.
     fn caught_up(&mut self) -> Vec<ClientLine> {
         self.ready = true;
+        self.ready_since.get_or_insert_with(tokio::time::Instant::now);
         self.link = Link::Live;
         self.bytes = self.rows.iter().map(Row::weight).sum();
         for id in std::mem::take(&mut self.dropped_answers) {
@@ -1765,9 +1780,15 @@ mod tests {
         }
     }
 
-    /// No retries: a lost connection ends the session.
-    const NO_RETRY: Retry = Retry { attempts: 0, first: Duration::ZERO, max: Duration::ZERO };
-    const THREE_RETRIES: Retry = Retry { attempts: 3, first: Duration::ZERO, max: Duration::ZERO };
+    #[test]
+    fn lost_link_retries_immediately_then_backs_off() {
+        let delays: Vec<_> = (1..=RETRY.attempts).map(|n| RETRY.delay(n).as_millis()).collect();
+        assert_eq!(delays, [0, 1000, 2000, 4000, 8000, 16000]);
+    }
+
+    const NO_RETRY: Retry = Retry { attempts: 0, first: Duration::ZERO, max: Duration::ZERO, stable: Duration::MAX };
+    const THREE_RETRIES: Retry =
+        Retry { attempts: 3, first: Duration::ZERO, max: Duration::ZERO, stable: Duration::MAX };
 
     struct Rig {
         agent: Fake,
@@ -1791,11 +1812,12 @@ mod tests {
             let (streams, queue) = mpsc::unbounded_channel();
             streams.send(near).unwrap();
             let queue = std::sync::Arc::new(tokio::sync::Mutex::new(queue));
-            let connect = move || {
+            let connect = move |hello: Vec<u8>| {
                 let queue = queue.clone();
                 async move {
-                    let stream = queue.lock().await.recv().await.ok_or_else(|| anyhow!("no route to the host"))?;
-                    Ok((stream, ()))
+                    let mut stream = queue.lock().await.recv().await.ok_or_else(|| anyhow!("no route to the host"))?;
+                    stream.write_all(&hello).await?;
+                    Ok(stream)
                 }
             };
             let done = tokio::spawn(run_with(connect, take, rx, tx, max_frame, HELLO_WAIT, retry));
@@ -2892,9 +2914,13 @@ mod tests {
         let (_tx, rx) = mpsc::channel(1);
         let (state, _rx) = watch::channel(Snapshot::default());
         let mut once = Some(near);
-        let connect = move || {
+        let connect = move |hello: Vec<u8>| {
             let stream = once.take();
-            async move { stream.map(|s| (s, ())).ok_or_else(|| anyhow!("used twice")) }
+            async move {
+                let mut stream = stream.ok_or_else(|| anyhow!("used twice"))?;
+                stream.write_all(&hello).await?;
+                Ok(stream)
+            }
         };
         let err =
             run_with(connect, false, rx, state, MAX_FRAME, Duration::from_millis(50), NO_RETRY).await.unwrap_err();
@@ -3290,6 +3316,49 @@ mod tests {
         assert!(s.rows.iter().any(|r| r.text.contains("Delivery not confirmed") && r.text.contains("unsure")));
     }
 
+    async fn drop_and_catch_up(rig: &mut Rig) {
+        rig.drop_link().await;
+        rig.reconnect().await;
+        ready_at(rig, Some("p")).await;
+    }
+
+    #[tokio::test]
+    async fn a_link_that_keeps_dropping_after_catching_up_runs_out_of_retries() {
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("p")).await;
+        for _ in 0..THREE_RETRIES.attempts {
+            drop_and_catch_up(&mut rig).await;
+        }
+        rig.drop_link().await;
+        let err = within(rig.done).await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("connection lost"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_stable_connection_or_a_resume_restores_the_retries() {
+        let stable = Retry { stable: Duration::ZERO, ..THREE_RETRIES };
+        let mut rig = Rig::start_with(false, MAX_FRAME, stable).await;
+        ready_at(&mut rig, Some("p")).await;
+        for _ in 0..=THREE_RETRIES.attempts {
+            drop_and_catch_up(&mut rig).await;
+        }
+
+        let mut rig = Rig::retrying().await;
+        ready_at(&mut rig, Some("p")).await;
+        for _ in 0..THREE_RETRIES.attempts {
+            drop_and_catch_up(&mut rig).await;
+        }
+        rig.act(Action::Suspend).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Detach));
+        rig.until(|s| s.paused).await;
+        rig.act(Action::Resume).await;
+        rig.reconnect().await;
+        ready_at(&mut rig, Some("p")).await;
+        for _ in 0..THREE_RETRIES.attempts {
+            drop_and_catch_up(&mut rig).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_refusal_is_not_retried() {
         let mut rig = Rig::retrying().await;
@@ -3326,6 +3395,16 @@ mod tests {
         rig.act(Action::Approve(10, false)).await;
         let (id, _) = approval_decision(rig.agent.recv().await);
         assert_eq!(id, 10, "request 9 was not answered again");
+    }
+
+    #[tokio::test]
+    async fn suspending_while_waiting_for_hello_does_not_wait_for_the_host() {
+        let mut rig = Rig::retrying().await;
+        rig.act(Action::Suspend).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Detach));
+        rig.until(|s| s.paused).await;
+        rig.act(Action::Resume).await;
+        assert!(matches!(rig.reconnect().await, ClientLine::Hello { take: false, .. }));
     }
 
     #[tokio::test]

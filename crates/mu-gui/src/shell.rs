@@ -462,7 +462,7 @@ impl Shell {
         let weak = cx.weak_entity();
         let hub = Hub::join(cx, home, notify, weak);
         let sub = cx.subscribe_in(&hub, window, |this, hub, ev: &HubEvent, window, cx| match ev {
-            HubEvent::Polled => this.on_polled(window, cx),
+            HubEvent::Polled { local, remote } => this.on_polled(*local, *remote, window, cx),
             HubEvent::Changed => {
                 this.sync_prs(cx);
                 this.push_listing(cx);
@@ -2615,9 +2615,6 @@ impl Shell {
                         None
                     }
                 };
-                if let Err(e) = launch::adopt_orphans(&mu, &Started::path(&home)) {
-                    problems.push(format!("agents of an earlier run could not be looked for: {e}"));
-                }
                 (cfg, layouts, workspace, problems)
             })
             .await;
@@ -2651,6 +2648,9 @@ impl Shell {
                     }
                     .into(),
                 );
+                if let Some((_, Ok(live))) = workspace {
+                    this.seed_listing(live, cx);
+                }
                 this.hub.update(cx, |h, cx| h.start(cx));
                 this.focus_default(window, cx);
                 this.after_change(window, cx);

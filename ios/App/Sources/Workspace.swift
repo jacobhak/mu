@@ -32,6 +32,7 @@ final class WorkspaceViewController: UIViewController {
     private let drafts: DraftStore
     private let first: Agent
     private let smoke: Bool
+    private let initialAgents: [AgentStatus]?
     private var supervisor: Supervisor?
     private var supervisorError: String?
     private var initialOpenError: Error?
@@ -47,12 +48,16 @@ final class WorkspaceViewController: UIViewController {
     private var observers: [NSObjectProtocol] = []
     private var started = false
 
-    init(scope: String, destination: String, agent: Agent, smoke: Bool, drafts: DraftStore) {
+    init(
+        scope: String, destination: String, agent: Agent, smoke: Bool, drafts: DraftStore,
+        initialAgents: [AgentStatus]? = nil
+    ) {
         self.scope = scope
         self.destination = destination
         self.first = agent
         self.smoke = smoke
         self.drafts = drafts
+        self.initialAgents = initialAgents
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -412,10 +417,11 @@ final class WorkspaceViewController: UIViewController {
     private func startSupervisor() {
         do {
             let model = try AppModel.shared.openSession(SessionKey(scope: scope, destination: destination, id: "supervisor"))
-            let supervisor = Supervisor(model: model)
+            let supervisor = Supervisor(model: model, initialAgents: initialAgents)
             supervisor.onChange = { [weak self] agents, began in self?.agentsChanged(agents, began: began) }
             self.supervisor = supervisor
             supervisorError = nil
+            if initialAgents != nil { agentsChanged(supervisor.agents, began: []) }
             supervisor.start()
         } catch {
             supervisorError = inspectionMessage(error)
@@ -426,10 +432,10 @@ final class WorkspaceViewController: UIViewController {
         guard started, !panes.isEmpty else { return }
         if let supervisor {
             supervisor.start()
-            supervisor.refresh()
         } else {
             startSupervisor()
         }
+        supervisor?.refresh()
     }
 
     // MARK: switching

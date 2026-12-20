@@ -105,10 +105,12 @@ pub enum ComposerEvent {
     Error(String),
     /// A value picked from a chip's picker: the model, thinking level or permission mode to change to.
     Chose(Chip, String),
-    /// The model chip was opened with no list: the session reads it again and opens the picker.
-    ModelsWanted,
-    /// The model chip was opened with a cached list: the session refreshes sources in the background.
-    ModelsOpened,
+    /// The text now starts a `/` command: the session reads the menu's entries if it has not.
+    CommandsWanted,
+    /// A chip was opened with nothing listed: the session reads its list and opens the picker.
+    ChipWanted(Chip),
+    /// A chip's picker was opened: the session reads what it has not, and refreshes the models.
+    ChipOpened(Chip),
     /// The session bar's PR badge was pressed: the window opens or closes the PR panel.
     PrBadge,
 }
@@ -141,6 +143,7 @@ pub struct ComposerView {
     model_chosen: bool,
     editing: Option<&'static str>,
     chip: Option<Chip>,
+    pub(crate) pending_chip: Option<Chip>,
     /// The highlighted row of the open chip's picker: the keys move it, Enter chooses it.
     chip_at: usize,
     /// The typed filter query while `Chip::Model` is open.
@@ -214,6 +217,7 @@ impl ComposerView {
             model_chosen: false,
             editing: None,
             chip: None,
+            pending_chip: None,
             chip_at: 0,
             chip_query: String::new(),
             chip_focus: cx.focus_handle(),
@@ -284,15 +288,24 @@ impl ComposerView {
             rows.roles.iter().filter_map(|r| r.value.as_ref().map(|v| (format!("@{}", r.name), v.clone()))).collect();
     }
 
-    /// Drops the model chip's rows when the tile switches to another host.
-    pub fn clear_models(&mut self) {
-        self.choices.models.clear();
-        self.choices.roles = 0;
+    /// Drops the menu's entries and the pickers' lists when the tile switches to another host.
+    pub fn forget_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choices = Choices::default();
         self.role_values.clear();
-        if self.chip == Some(Chip::Model) {
-            self.chip = None;
-            self.chip_query.clear();
-        }
+        self.chip = None;
+        self.pending_chip = None;
+        self.chip_query.clear();
+        self.set_commands(Vec::new(), window, cx);
+    }
+
+    /// The chip whose picker is open.
+    pub fn picker(&self) -> Option<Chip> {
+        self.chip
+    }
+
+    /// Whether `which` has anything to pick from.
+    pub fn has_choices(&self, which: Chip) -> bool {
+        !self.list(which).is_empty()
     }
 
     /// The configured `provider/model[:level]` for a `@role`, if the host's model list had one.
@@ -368,6 +381,7 @@ impl ComposerView {
     /// The chip whose picker is open. The picker opens on the chip's current value.
     pub fn open_chip(&mut self, chip: Option<Chip>, cx: &mut Context<Self>) {
         self.chip = chip;
+        self.pending_chip = None;
         self.chip_query.clear();
         self.chip_at =
             chip.map_or(0, |c| self.list(c).iter().position(|m| *m == self.current[c as usize]).unwrap_or(0));
@@ -407,17 +421,8 @@ impl ComposerView {
         } else if keys::is(key, Prim::Left) || keys::is(key, Prim::Right) {
             let order = [Chip::Model, Chip::Thinking, Chip::Mode];
             let pos = order.iter().position(|&c| c == which).unwrap_or(0);
-            for step in 1..=order.len() {
-                let next = if keys::is(key, Prim::Left) {
-                    order[(pos + order.len() - step) % order.len()]
-                } else {
-                    order[(pos + step) % order.len()]
-                };
-                if !self.list(next).is_empty() {
-                    self.open_chip(Some(next), cx);
-                    break;
-                }
-            }
+            let step = if keys::is(key, Prim::Left) { order.len() - 1 } else { 1 };
+            self.toggle_chip(order[(pos + step) % order.len()], window, cx);
             return true;
         } else if keys::is(key, Prim::Home) {
             0
@@ -473,30 +478,23 @@ impl ComposerView {
         self.input.focus(window, cx);
     }
 
-    /// A click on a chip, or its key: its picker opens, or closes when it is the one open. A chip with nothing to
-    /// pick from does nothing. An open picker takes its own focus so typed filter text never enters the composer.
+    /// A click on a chip, or its key: its picker opens, or closes when it is the one open. A chip with nothing listed
+    /// asks the session for its list. An open picker takes its own focus so typed filter text never enters the
+    /// composer.
     pub fn toggle_chip(&mut self, which: Chip, window: &mut Window, cx: &mut Context<Self>) {
         if self.receded {
             return;
         }
-        let none = match which {
-            Chip::Model => self.choices.models.is_empty(),
-            Chip::Thinking => self.choices.thinking.is_empty(),
-            Chip::Mode => self.choices.modes.is_empty(),
-        };
-        if none {
-            if which == Chip::Model {
-                cx.emit(ComposerEvent::ModelsWanted);
-            }
+        if !self.has_choices(which) {
+            self.pending_chip = Some(which);
+            cx.emit(ComposerEvent::ChipWanted(which));
             return;
         }
         let open = self.chip != Some(which);
         self.open_chip(open.then_some(which), cx);
         if open {
             window.focus(&self.chip_focus, cx);
-            if which == Chip::Model {
-                cx.emit(ComposerEvent::ModelsOpened);
-            }
+            cx.emit(ComposerEvent::ChipOpened(which));
         } else {
             self.input.focus(window, cx);
         }
@@ -579,9 +577,13 @@ impl ComposerView {
         op: impl FnOnce(&mut Composer, &[Entry], &mut TextField<'_, '_>) -> R,
     ) -> R {
         self.sync_history(cx);
+        let was_command = self.last_text.starts_with('/');
         let Self { input, composer, commands, .. } = self;
         let r = input.with_field(window, cx, |f| op(composer, commands, f));
         self.settle(window, cx);
+        if !was_command && self.last_text.starts_with('/') {
+            cx.emit(ComposerEvent::CommandsWanted);
+        }
         self.sync_history(cx);
         cx.notify();
         r
@@ -602,6 +604,9 @@ impl ComposerView {
             self.input.relabel(label_of, window, cx);
         }
         self.tokens_on = any;
+        if self.last_text != text {
+            self.pending_chip = None;
+        }
         self.last_text = text;
     }
 

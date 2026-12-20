@@ -23,7 +23,7 @@ final class AppModel {
         queue.async {
             let result = Result { () throws -> (MobileClient, Overview) in
                 let sample = try MobileClient.sampleWorkspace()
-                return (sample, try sample.agentOverview(dirs: []))
+                return (sample, try sample.agentOverview())
             }
             DispatchQueue.main.async {
                 completion(result.map { sample, agents in
@@ -129,7 +129,8 @@ final class AppModel {
         prepareClient { result in completion(result.flatMap { client in Result { try client.publicKey() } }) }
     }
 
-    func connect(_ params: ConnectionParams, completion: @escaping (Result<[Agent], Error>) -> Void) {
+    func connect(_ params: ConnectionParams, started: @escaping () -> Void,
+                 completion: @escaping (Result<Overview, Error>) -> Void) {
         prepareClient { prepared in
             switch prepared {
             case .success(let client):
@@ -141,6 +142,7 @@ final class AppModel {
                     }
                     DispatchQueue.main.async { completion(result) }
                 }
+                started()
             case .failure(let error):
                 completion(.failure(error))
             }

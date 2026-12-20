@@ -3,8 +3,7 @@
 //! A draft tile, the Settings window and the setup panel use it. It starts lazily (the first call that needs it),
 //! reconnects with a growing wait when the process goes, and answers a call made while it is down with the reason.
 //!
-//! The attach machinery of mu-front is `!Send` and wants a current-thread runtime, so one OS thread per host owns it,
-//! as `bridge.rs` does for a session, and the app talks to it through `Send` channels: `HostProxy::call` in, and
+//! Like a session, the host runs on the I/O thread and the app talks to it through channels: `HostProxy::call` in, and
 //! `HostOut` back. `HostProxy` is the same façade a session's host is, so call sites do not change.
 
 use crate::bridge::{HostProxy, SessionIn};
@@ -50,8 +49,7 @@ pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 pub const RETRY_MAX: Duration = Duration::from_secs(30);
 
 impl HostConn {
-    /// Starts the thread that connects to the host process behind `link`. The returned receiver is drained by a
-    /// task of the caller's.
+    /// The first call on the proxy starts the host process behind `link`.
     pub fn start(link: Link) -> std::io::Result<(Self, UnboundedReceiver<HostOut>)> {
         let (input, in_rx) = unbounded_channel();
         let (out, output) = unbounded_channel();
@@ -108,6 +106,8 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
         client: uuid::Uuid::new_v4().to_string(),
         version: env!("CARGO_PKG_VERSION").into(),
     };
+    let Some(call) = input.recv().await else { return };
+    let mut first = Some(call);
     let mut wait = RETRY_FIRST;
     loop {
         let (notice_tx, mut notices) = unbounded_channel::<String>();
@@ -132,7 +132,12 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                 }
                 let ended = loop {
                     tokio::select! {
-                        message = input.recv() => match message {
+                        message = async {
+                            match first.take() {
+                                Some(call) => Some(call),
+                                None => input.recv().await,
+                            }
+                        } => match message {
                             // The app dropped its end: the process ends with its connection.
                             None => {
                                 detach(&conn.out);
@@ -190,6 +195,9 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
                 mu_front::attach::Refused::Busy { host, .. } => format!("the host is busy with {host}"),
             },
         };
+        if let Some(call) = first.take() {
+            refuse(call, &why);
+        }
         ux::gone::send(out.send(HostOut::Lost { why: why.clone(), retry: wait }));
         let sleep = tokio::time::sleep(wait);
         tokio::pin!(sleep);
@@ -247,12 +255,23 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_that_never_asks_the_host_runs_no_command() {
+        let env = Env::new("", std::sync::Arc::new(|_: &str| String::new()));
+        let marker = env.work.path().join("ran");
+        let (conn, mut out) =
+            HostConn::start(Link::new(&env.home(), format!("touch '{}'", marker.display()), None)).unwrap();
+        drop(conn);
+        block(async { assert!(tokio::time::timeout(Duration::from_secs(5), out.recv()).await.unwrap().is_none()) });
+        assert!(!marker.exists());
+    }
+
+    #[test]
     fn a_host_connection_answers_calls_and_is_started_by_the_real_mu() {
         let env = Env::new("", std::sync::Arc::new(|_: &str| String::new()));
         let (conn, mut out) = HostConn::local(&env.mu()).unwrap();
+        let reply = block(conn.proxy.call(mu_front::host::completion::COMPLETIONS, serde_json::Value::Null));
         let info = wait_for(&mut out, |o| if let HostOut::Connected(i) = o { Some(i) } else { None });
         assert!(!info.home.as_os_str().is_empty());
-        let reply = block(conn.proxy.call(mu_front::host::completion::COMPLETIONS, serde_json::Value::Null));
         assert!(reply.unwrap()["entries"].is_array());
         let err = block(conn.proxy.call("no-such-call", serde_json::Value::Null)).unwrap_err();
         assert!(err.contains("no-such-call"), "{err}");
@@ -269,10 +288,13 @@ mod tests {
             m = marker.display(),
             mu = env.mu.display()
         );
-        let (_conn, mut out) = HostConn::start(Link::new(&env.home(), command, None)).unwrap();
+        let (conn, mut out) = HostConn::start(Link::new(&env.home(), command, None)).unwrap();
+        let refused =
+            block(conn.proxy.call(mu_front::host::completion::COMPLETIONS, serde_json::Value::Null)).unwrap_err();
         let (why, retry) =
             wait_for(&mut out, |o| if let HostOut::Lost { why, retry } = o { Some((why, retry)) } else { None });
         assert!(!why.is_empty(), "the reason is given");
+        assert_eq!(refused, why);
         assert_eq!(retry, RETRY_FIRST);
         let info = wait_for(&mut out, |o| if let HostOut::Connected(i) = o { Some(i) } else { None });
         assert!(!info.home.as_os_str().is_empty(), "it connected again after the wait");

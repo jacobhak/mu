@@ -74,6 +74,40 @@ impl UsageTail {
     }
 }
 
+/// Whether a list read from the host can be used as it is.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Load {
+    /// Never read, or it may have changed since.
+    #[default]
+    Stale,
+    Reading,
+    Fresh,
+}
+
+/// The composer's lists are read from the host when first used. A reply from before an epoch changed is dropped.
+#[derive(Default)]
+pub(super) struct Lists {
+    commands: Load,
+    commands_epoch: u64,
+    models: Load,
+    models_epoch: u64,
+    /// The model sources are being refreshed.
+    sources: bool,
+    /// A draft's typed `/model @role` waiting for the host's configured value.
+    pub(super) role: Option<String>,
+    /// Thinking levels to cycle once listed.
+    cycles: u32,
+    /// The model picker is opening on the list just read; `true` if the sources were refreshed for it.
+    opened_by_read: Option<bool>,
+}
+
+impl Lists {
+    pub(super) fn reset(&mut self) {
+        *self =
+            Lists { commands_epoch: self.commands_epoch + 1, models_epoch: self.models_epoch + 1, ..Lists::default() };
+    }
+}
+
 pub(super) struct UsageRead {
     path: PathBuf,
     tail: UsageTail,
@@ -131,24 +165,86 @@ impl SessionView {
         self.composer.update(cx, |c, _| c.set_cwd(&info.cwd));
         self.cwd = info.cwd;
         self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });
-        self.refresh_commands(window, cx);
-        self.refresh_model_sources(window, cx);
+        // This may not be the agent the lists were read from. A read in flight is left to finish.
+        if self.lists.commands == Load::Fresh {
+            self.lists.commands = Load::Stale;
+        }
+        if self.lists.models == Load::Fresh {
+            self.lists.models = Load::Stale;
+        }
+        self.reread_shown(window, cx);
         cx.emit(SessionEvent::Connected);
     }
 
-    /// The `/` menu's entries, from the host: again when the directory changes (its paths complete from it).
-    pub fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Drops the lists of the host the tile has left.
+    pub(super) fn forget_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lists.reset();
+        self.composer.update(cx, |c, cx| c.forget_lists(window, cx));
+        self.reread_shown(window, cx);
+    }
+
+    /// Reads again what is on screen or waited for; the rest is read when next used.
+    fn reread_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.composer.read(cx);
+        let (command, picker) = (composer.text(cx).starts_with('/'), composer.pending_chip.or(composer.picker()));
+        if command || matches!(picker, Some(Chip::Thinking | Chip::Mode)) || self.lists.cycles > 0 {
+            self.want_commands(window, cx);
+        }
+        if picker == Some(Chip::Model) || self.lists.role.is_some() {
+            self.read_models(window, cx);
+        }
+    }
+
+    pub(super) fn chip_wanted(&mut self, chip: Chip, window: &mut Window, cx: &mut Context<Self>) {
+        if chip == Chip::Model {
+            self.load_models(true, window, cx);
+        } else if self.lists.commands != Load::Fresh {
+            self.want_commands(window, cx);
+        }
+    }
+
+    pub(super) fn chip_opened(&mut self, chip: Chip, window: &mut Window, cx: &mut Context<Self>) {
+        if chip == Chip::Model {
+            match self.lists.opened_by_read.take() {
+                None => {
+                    if self.lists.models == Load::Stale {
+                        self.read_models(window, cx);
+                    }
+                    self.fetch_model_sources(window, cx);
+                }
+                Some(false) => self.fetch_model_sources(window, cx),
+                Some(true) => {}
+            }
+        } else {
+            self.want_commands(window, cx);
+        }
+    }
+
+    /// A draft's thinking level is cycled through the host's list, which is read first.
+    pub(super) fn cycle_once_listed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lists.commands != Load::Fresh {
+            self.lists.cycles += 1;
+            self.want_commands(window, cx);
+        }
+    }
+
+    /// The `/` menu's entries and the thinking and mode pickers' lists, unless they are read or being read.
+    pub(super) fn want_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lists.commands != Load::Stale {
+            return;
+        }
         let Some(host) = self.host.clone() else { return };
-        let host_gen = self.host_gen;
-        self.load_models(false, window, cx);
+        self.lists.commands = Load::Reading;
+        let epoch = self.lists.commands_epoch;
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(COMPLETIONS, serde_json::Value::Null).await;
             ux::gone::update_in(&this, cx, |this, window, cx| {
-                if this.host_gen != host_gen {
+                if this.lists.commands_epoch != epoch {
                     return;
                 }
                 match reply.and_then(|v| serde_json::from_value::<Completions>(v).map_err(|e| e.to_string())) {
                     Ok(c) => {
+                        this.lists.commands = Load::Fresh;
                         if let Some(e) = c.error {
                             this.error(&e);
                         }
@@ -160,31 +256,86 @@ impl SessionView {
                             composer.set_choices(choices);
                             composer.set_commands(entries, window, cx);
                         });
+                        for _ in 0..std::mem::take(&mut this.lists.cycles) {
+                            this.cycle_thinking(window, cx);
+                        }
+                        this.composer.update(cx, |c, cx| {
+                            if let Some(chip @ (Chip::Thinking | Chip::Mode)) = c.pending_chip {
+                                c.pending_chip = None;
+                                if c.has_choices(chip) {
+                                    c.toggle_chip(chip, window, cx);
+                                }
+                            }
+                        });
+                        this.settle(window, cx);
                     }
-                    Err(e) => this.error(&format!("Cannot read the completion list: {e}")),
+                    Err(e) => {
+                        this.lists.commands = Load::Stale;
+                        this.composer.update(cx, |c, _| {
+                            if c.pending_chip != Some(Chip::Model) {
+                                c.pending_chip = None;
+                            }
+                        });
+                        this.lists.cycles = 0;
+                        this.error(&format!("Cannot read the completion list: {e}"));
+                    }
                 }
             });
         })
         .detach();
     }
 
-    /// Reads the model chip's list from the host. A read that fails leaves the chip with nothing to open, so
-    /// `open` (the chip was asked for) says why, and opens the picker once the list is there.
+    /// With `open` (the chip was asked for) the model list is read, a failure is reported, and the picker opens once
+    /// the list is there. Without it the list may have changed: it is read again only if its picker is on screen.
     pub fn load_models(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else {
-            if open {
+        if open {
+            if self.host.is_none() {
                 self.notice("Cannot list models for this host");
+                return;
             }
+        } else {
+            self.lists.models = Load::Stale;
+            self.lists.models_epoch += 1;
+            self.lists.sources = false;
+            let composer = self.composer.read(cx);
+            if self.lists.role.is_none() && composer.pending_chip.or(composer.picker()) != Some(Chip::Model) {
+                return;
+            }
+        }
+        self.read_models(window, cx);
+    }
+
+    pub(super) fn choose_model(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.is_some() && self.host.is_some() && value.starts_with('@') && self.lists.models != Load::Fresh {
+            self.lists.role = Some(value.to_string());
+            self.read_models(window, cx);
+        } else {
+            self.chose(Chip::Model, value, window, cx);
+        }
+    }
+
+    fn read_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lists.models == Load::Reading {
             return;
-        };
-        let host_gen = self.host_gen;
+        }
+        let Some(host) = self.host.clone() else { return };
+        self.lists.models = Load::Reading;
+        let epoch = self.lists.models_epoch;
         cx.spawn_in(window, async move |this, cx| {
             let mut rows = host
                 .call(MODEL_ROWS, serde_json::Value::Null)
                 .await
                 .and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string()));
             // When opening an empty picker, refresh model sources before giving up so newly logged-in providers appear.
-            if open && rows.as_ref().is_ok_and(|r| Choices::models_of(r).0.is_empty()) {
+            let mut refreshed = false;
+            if this
+                .read_with(cx, |this, cx| {
+                    this.lists.models_epoch == epoch && this.composer.read(cx).pending_chip == Some(Chip::Model)
+                })
+                .is_ok_and(|open| open)
+                && rows.as_ref().is_ok_and(|r| Choices::models_of(r).0.is_empty())
+            {
+                refreshed = true;
                 let sources = host
                     .call(REFRESH_SOURCES, serde_json::Value::Null)
                     .await
@@ -208,7 +359,7 @@ impl SessionView {
                         }
                         if !refresh_errors.is_empty() {
                             ux::gone::update(&this, cx, |this, cx| {
-                                if this.host_gen != host_gen {
+                                if this.lists.models_epoch != epoch {
                                     return;
                                 }
                                 for err in refresh_errors {
@@ -225,7 +376,7 @@ impl SessionView {
                     Ok(_) => {}
                     Err(e) => {
                         ux::gone::update(&this, cx, |this, cx| {
-                            if this.host_gen != host_gen {
+                            if this.lists.models_epoch != epoch {
                                 return;
                             }
                             this.error(&format!("Cannot refresh the model sources: {e}"));
@@ -235,25 +386,39 @@ impl SessionView {
                 }
             }
             ux::gone::update_in(&this, cx, |this, window, cx| {
-                if this.host_gen != host_gen {
+                if this.lists.models_epoch != epoch {
                     return;
                 }
+                this.lists.models = if rows.is_ok() { Load::Fresh } else { Load::Stale };
+                let role = this.lists.role.take();
+                let open = this.composer.update(cx, |c, _| {
+                    if c.pending_chip != Some(Chip::Model) {
+                        return false;
+                    }
+                    c.pending_chip = None;
+                    true
+                });
                 match rows {
                     Ok(rows) => {
-                        let listed = this.composer.update(cx, |c, cx| {
+                        let (listed, opened) = this.composer.update(cx, |c, cx| {
                             c.set_models(&rows);
                             let listed = !c.choices.models.is_empty();
                             if open && listed {
                                 c.toggle_chip(Chip::Model, window, cx);
                             }
                             cx.notify();
-                            listed
+                            (listed, open && c.picker() == Some(Chip::Model))
                         });
+                        this.lists.opened_by_read = opened.then_some(refreshed);
+                        if let Some(role) = role {
+                            this.chose(Chip::Model, &role, window, cx);
+                            this.settle(window, cx);
+                        }
                         if open && !listed {
                             this.notice("No models available; use /login to configure a provider");
                         }
                     }
-                    Err(e) if open => this.error(&format!("Cannot list models: {e}")),
+                    Err(e) if open || role.is_some() => this.error(&format!("Cannot list models: {e}")),
                     // gate: allow(swallowed-error) the list is read in the background: only a user's open of the chip reports it
                     Err(_) => {}
                 }
@@ -262,11 +427,23 @@ impl SessionView {
         .detach();
     }
 
+    /// The model sources may have changed: they are refreshed now if the model picker is on screen, else when it
+    /// next opens.
+    pub fn refresh_model_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.read(cx).picker() == Some(Chip::Model) {
+            self.fetch_model_sources(window, cx);
+        }
+    }
+
     /// Refreshes remote and local runtime model sources (gateway, Claude Code, Antigravity, custom endpoints) on the
     /// host, rebuilding the model chip's list as each source finishes.
-    pub fn refresh_model_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn fetch_model_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lists.sources {
+            return;
+        }
         let Some(host) = self.host.clone() else { return };
-        let host_gen = self.host_gen;
+        self.lists.sources = true;
+        let epoch = self.lists.models_epoch;
         cx.spawn_in(window, async move |this, cx| {
             let sources = host.call(REFRESH_SOURCES, serde_json::Value::Null).await;
             let sources = sources.and_then(|v| serde_json::from_value::<Vec<String>>(v).map_err(|e| e.to_string()));
@@ -274,23 +451,25 @@ impl SessionView {
                 Ok(sources) => sources,
                 Err(e) => {
                     ux::gone::update(&this, cx, |this, cx| {
-                        if this.host_gen != host_gen {
+                        if this.lists.models_epoch != epoch {
                             return;
                         }
+                        this.lists.sources = false;
                         this.error(&format!("Cannot refresh the model sources: {e}"));
                         cx.notify();
                     });
                     return;
                 }
             };
+            let mut tasks = Vec::with_capacity(sources.len());
             for source in sources {
                 let host = host.clone();
                 let this = this.clone();
-                cx.spawn(async move |cx| {
+                tasks.push(cx.spawn(async move |cx| {
                     let refreshed = host.call(REFRESH_SOURCE, serde_json::json!(source)).await;
                     let rows = host.call(MODEL_ROWS, serde_json::Value::Null).await;
                     ux::gone::update(&this, cx, |this, cx| {
-                        if this.host_gen != host_gen {
+                        if this.lists.models_epoch != epoch {
                             return;
                         }
                         if let Err(e) = refreshed {
@@ -305,11 +484,26 @@ impl SessionView {
                         }
                         cx.notify();
                     });
-                })
-                .detach();
+                }));
             }
+            for task in tasks {
+                task.await;
+            }
+            ux::gone::update(&this, cx, |this, _| {
+                if this.lists.models_epoch == epoch {
+                    this.lists.sources = false;
+                }
+            });
         })
         .detach();
+    }
+
+    /// The `/` menu's entries may have changed (the directory, which paths complete from, or the context).
+    pub fn refresh_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lists.commands = Load::Stale;
+        self.lists.commands_epoch += 1;
+        self.load_models(false, window, cx);
+        self.reread_shown(window, cx);
     }
 
     fn ended_by(&mut self, end: Ended) {

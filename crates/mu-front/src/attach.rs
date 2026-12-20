@@ -5,7 +5,7 @@
 //! plain JSON behind the hello, so the stream is as private as whatever the command runs over. stderr
 //! lines are shown as notices. The UI runs as it does in one process, over a `RemoteHost` and the
 //! client adapter. When the connection drops the UI stays up and says so; the command is run again
-//! after 1 s, doubling to 30 s, and the agent's catch-up repaints the conversation. The agent ending and
+//! at once, backing off on repeated loss. The agent's catch-up repaints the conversation. The agent ending and
 //! `/detach` end the client for good. Clients share a session: each connects as `Control`. An older agent
 //! that already has another client answers `Busy`: the client then watches (`Observe`) with a notice that the
 //! agent has to be restarted to send, and never takes the session.
@@ -36,12 +36,21 @@ use zeroize::Zeroizing;
 const HELLO_WAIT: Duration = Duration::from_secs(30);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+/// How long a connection must last for its loss to be answered at once again, not backed off.
+const STABLE_CONNECTION: Duration = Duration::from_secs(10);
 
-/// How the notice of a lost connection starts; the pause in whole seconds follows, then `s`.
-pub const RECONNECT_NOTICE: &str = "connection lost; reconnecting in ";
+/// The pause after an attempt made with `pause` before it.
+fn longer(pause: Duration) -> Duration {
+    if pause.is_zero() { FIRST_PAUSE } else { (pause * 2).min(LONGEST_PAUSE) }
+}
+
+pub const RECONNECT_NOTICE: &str = "connection lost; reconnecting";
 
 pub fn reconnect_notice(pause: Duration, how: &str) -> String {
-    format!("{RECONNECT_NOTICE}{}s · {how}", pause.as_secs())
+    if pause.is_zero() {
+        return format!("{RECONNECT_NOTICE}…");
+    }
+    format!("{RECONNECT_NOTICE} in {}s · {how}", pause.as_secs())
 }
 
 /// Who this client is to an agent: the same across its connections, so a lost one's successor is not
@@ -730,7 +739,8 @@ pub async fn settle_state(conn: &mut Conn, link: &Link, term: &mut impl Terminal
     let _ = unlock::settle(&mut HostCalls { conn, next: 0 }, Some(&link.state_key), term).await;
 }
 
-/// Keeps the UI connected: the first connection is made already, later ones after a pause.
+/// Keeps the UI connected: the first connection is made already. A lost one is made again at once, then
+/// after a pause that grows while attempts fail or connections stay short-lived.
 pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: UnboundedSender<String>) {
     let mut outbox = Outbox::default();
     run_connections(link, who, first, &mut w, notices, &mut outbox).await;
@@ -748,8 +758,8 @@ async fn run_connections(
     let role = first.asked;
     let history = first.history;
     let mut next = Some(first);
-    let mut pause = FIRST_PAUSE;
-    // The next attempt is made without the pause before it.
+    let mut pause = Duration::ZERO;
+    // The user asked for the next attempt: it is made without a notice or a pause.
     let mut now = false;
     loop {
         let mut conn = match next.take() {
@@ -770,7 +780,7 @@ async fn run_connections(
                         let _ = w.events.send(AgentEvent::Notice(text));
                         let sleep = tokio::time::sleep(pause);
                         tokio::pin!(sleep);
-                        loop {
+                        while !pause.is_zero() {
                             tokio::select! {
                                 () = &mut sleep => break,
                                 c = w.commands.recv() => match c {
@@ -788,7 +798,7 @@ async fn run_connections(
                                     }
                                     Wish::Reconnect => {
                                         let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
-                                        pause = FIRST_PAUSE;
+                                        pause = Duration::ZERO;
                                         break;
                                     }
                                 },
@@ -797,6 +807,7 @@ async fn run_connections(
                     }
                     now = false;
                     attempts += 1;
+                    pause = longer(pause);
                     let join = Join { reconnect: true, take: false, role, attend: true, host_only: false, history };
                     let result = match connect_unless_quit(&link, &notices, &who, join, w, outbox).await {
                         Attempt::Done(r) => *r,
@@ -806,7 +817,7 @@ async fn run_connections(
                         }
                         Attempt::Again => {
                             let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
-                            pause = FIRST_PAUSE;
+                            pause = Duration::ZERO;
                             now = true;
                             continue;
                         }
@@ -824,21 +835,11 @@ async fn run_connections(
                                 }
                                 None => settle_state(&mut c, &link, &mut NoticeTerminal(notices.clone())).await,
                             }
-                            pause = FIRST_PAUSE;
                             break c;
                         }
-                        Err(Refused::Busy { host, .. }) => {
-                            failure = Some(format!("{host} has this session"));
-                            pause = (pause * 2).min(LONGEST_PAUSE);
-                        }
-                        Err(Refused::Failed(e)) => {
-                            failure = Some(e);
-                            pause = (pause * 2).min(LONGEST_PAUSE);
-                        }
-                        Err(Refused::Wire(m)) => {
-                            failure = Some(m.to_string());
-                            pause = (pause * 2).min(LONGEST_PAUSE);
-                        }
+                        Err(Refused::Busy { host, .. }) => failure = Some(format!("{host} has this session")),
+                        Err(Refused::Failed(e)) => failure = Some(e),
+                        Err(Refused::Wire(m)) => failure = Some(m.to_string()),
                     }
                 }
             }
@@ -848,6 +849,7 @@ async fn run_connections(
         }
         w.host.forget_wish();
         w.host.connect(conn.out.clone());
+        let since = tokio::time::Instant::now();
         let end = connected(&mut conn, w, outbox).await;
         w.host.disconnect();
         match end {
@@ -856,9 +858,13 @@ async fn run_connections(
                 let _ = w.events.send(AgentEvent::Exit);
                 return;
             }
-            End::Lost => {}
+            End::Lost => {
+                if since.elapsed() >= STABLE_CONNECTION {
+                    pause = Duration::ZERO;
+                }
+            }
             End::Redo => {
-                pause = FIRST_PAUSE;
+                pause = Duration::ZERO;
                 now = true;
             }
         }
@@ -1473,6 +1479,54 @@ mod tests {
         });
     }
 
+    /// A link whose first run fails; later ones say hello with `token`, then run `then`.
+    fn second_time_link(marker: &Scratch, token: &str, then: &str) -> Link {
+        let mut link = link(&process_hello(token), then);
+        let path = marker.0.display();
+        link.command = format!("if [ ! -e '{path}' ]; then : > '{path}'; read _l; exit 1; fi; {}", link.command);
+        link
+    }
+
+    async fn caught_up(events: &mut UnboundedReceiver<AgentEvent>) {
+        while !matches!(within(events.recv()).await, AgentEvent::Replay(false)) {}
+    }
+
+    #[test]
+    fn a_lost_connection_is_retried_at_once_unless_it_was_short_lived() {
+        local(async {
+            let status = to_line(&AgentLine::HostReply { id: u64::MAX - 1, result: Err("unsupported".into()) });
+            let ready = to_line(&AgentLine::Event(WireEvent::CaughtUp));
+            // Each connection ends on the first command it is sent.
+            let script = format!("read _status; printf '%s\\n' '{status}' '{ready}'; read -r _command");
+            let (conn, w, mut rig) = rig();
+            drop(rig.lines);
+            let (notices, _kept) = unbounded_channel();
+            let driven = tokio::task::spawn_local(drive(link(&hello(WIRE), &script), who(), conn, w, notices));
+            let at_once = "connection lost; reconnecting…";
+
+            assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
+            assert_eq!(notice(&mut rig.events).await, at_once);
+            caught_up(&mut rig.events).await;
+
+            tokio::time::pause();
+            tokio::time::advance(STABLE_CONNECTION).await;
+            tokio::time::resume();
+            rig.commands.send(Command::Retry).unwrap();
+            assert_eq!(notice(&mut rig.events).await, at_once, "a stable connection is recovered at once");
+            caught_up(&mut rig.events).await;
+
+            rig.commands.send(Command::Retry).unwrap();
+            assert_eq!(
+                notice(&mut rig.events).await,
+                "connection lost; reconnecting in 1s · /reconnect retries now, Ctrl-C quits",
+                "a short-lived one is backed off"
+            );
+
+            rig.commands.send(Command::Exit).unwrap();
+            within_long(driven).await;
+        });
+    }
+
     #[test]
     fn a_lost_connection_is_said_and_retried_with_a_doubling_pause_and_commands_wait() {
         local(async {
@@ -1484,16 +1538,19 @@ mod tests {
                 tokio::task::spawn_local(drive(Link::new(&home(), command.into(), None), who(), conn, w, notices));
 
             assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
-            assert_eq!(
-                notice(&mut rig.events).await,
-                "connection lost; reconnecting in 1s · /reconnect retries now, Ctrl-C quits"
+            assert_eq!(notice(&mut rig.events).await, "connection lost; reconnecting…");
+            let first = notice(&mut rig.events).await;
+            assert!(
+                first.contains("reconnecting failed (attempt 1):")
+                    && first.contains("boom")
+                    && first.ends_with("; trying again in 1s · /reconnect retries now, Ctrl-C quits"),
+                "{first}"
             );
             rig.commands.send(Command::Retry).unwrap();
             assert_eq!(notice(&mut rig.events).await, "not connected: waiting to reconnect");
             let second = notice(&mut rig.events).await;
             assert!(
-                second.contains("reconnecting failed (attempt 1):")
-                    && second.contains("boom")
+                second.contains("reconnecting failed (attempt 2):")
                     && second.ends_with("; trying again in 2s · /reconnect retries now, Ctrl-C quits"),
                 "{second}"
             );
@@ -1516,8 +1573,9 @@ mod tests {
             );
             let (conn, w, mut rig) = rig();
             let (notices, _kept) = unbounded_channel();
-            let driven =
-                tokio::task::spawn_local(drive(link(&process_hello("first"), &script), who(), conn, w, notices));
+            let marker = Scratch::new("messages-failed-once");
+            let next = second_time_link(&marker, "first", &script);
+            let driven = tokio::task::spawn_local(drive(next, who(), conn, w, notices));
             assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
             for id in 1..=2 {
                 rig.commands.send(Command::Prompt("same".into())).unwrap();
@@ -1526,6 +1584,7 @@ mod tests {
             rig.lines.send(AgentLine::Receipt { id: 1, accepted: true }).unwrap();
             drop(rig.lines);
             assert!(notice(&mut rig.events).await.starts_with(RECONNECT_NOTICE));
+            assert!(notice(&mut rig.events).await.starts_with("reconnecting failed (attempt 1):"));
             for cmd in [Command::Steer("next".into()), Command::FollowUp("last".into())] {
                 rig.commands.send(cmd).unwrap();
                 assert_eq!(notice(&mut rig.events).await, "Message queued until reconnect");

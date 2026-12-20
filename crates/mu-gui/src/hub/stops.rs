@@ -93,11 +93,11 @@ impl Hub {
         .detach();
     }
 
-    pub(super) fn reconcile_stops(&mut self, cx: &mut Context<Self>) {
+    /// Acts on the queued stops against the sources' rows, asked for at `asked`.
+    pub(super) fn reconcile_stops(&mut self, asked: Instant, cx: &mut Context<Self>) {
         if !self.stops.loaded {
             return;
         }
-        let asked = self.poll_asked();
         for (name, entry) in &mut self.stops.pending {
             if entry.running || entry.requested.is_some_and(|at| asked < at) {
                 continue;

@@ -51,8 +51,8 @@ pub struct Preload {
 impl Preload {
     /// A window on `home`'s profile that opens `workspace` when there is one, else a new tab, with the agents it
     /// attaches to and the profile's config. A named profile's folder is made first (a profile named for the first
-    /// time).
-    fn new(home: Home, workspace: Option<Workspace>, problem: Option<String>) -> Self {
+    /// time). A listing an `earlier` window of the profile made is used again.
+    fn new(home: Home, workspace: Option<Workspace>, problem: Option<String>, earlier: &[Preload]) -> Self {
         launch::init();
         let folder = home
             .profile()
@@ -60,16 +60,27 @@ impl Preload {
             .and_then(|_| std::fs::create_dir_all(home.profile_home()).err())
             .map(|e| format!("the profile's folder could not be created: {e}"));
         let problem = Some(problem.into_iter().chain(folder).collect::<Vec<_>>().join("\n")).filter(|p| !p.is_empty());
-        let workspace = workspace.map(|w| (w, launch::list_agents(&launch::Mu::new(&home))));
+        let workspace = workspace.map(|w| {
+            let listed = Self::listed(earlier, &home).map(|rows| Ok(rows.to_vec()));
+            (w, listed.unwrap_or_else(|| launch::list_agents(&launch::Mu::new(&home))))
+        });
         Self { cfg: Configs::load_in(&home), layouts: Layouts::load(&home), home, workspace, problem }
     }
 
     /// A window that opens the layout parked for its profile (`found`, as a claim or a take read it), else a new tab.
-    fn parked(home: Home, found: Result<Option<Workspace>, String>) -> Self {
+    fn parked(home: Home, found: Result<Option<Workspace>, String>, earlier: &[Preload]) -> Self {
         match found {
-            Ok(workspace) => Self::new(home, workspace, None),
-            Err(why) => Self::new(home, None, Some(why)),
+            Ok(workspace) => Self::new(home, workspace, None, earlier),
+            Err(why) => Self::new(home, None, Some(why), earlier),
         }
+    }
+
+    /// The agents one of `windows` listed for `home`'s profile.
+    fn listed<'a>(windows: &'a [Preload], home: &Home) -> Option<&'a [AgentRow]> {
+        windows.iter().filter(|p| p.home.profile_home() == home.profile_home()).find_map(|p| match &p.workspace {
+            Some((_, Ok(rows))) => Some(rows.as_slice()),
+            _ => None,
+        })
     }
 }
 
@@ -102,12 +113,15 @@ impl Launch {
         };
         let saved_front = saved.as_ref().map_or(0, |f| f.front);
         let last = saved.as_ref().and_then(OpenWindows::last);
-        let mut windows: Vec<Preload> = saved
+        let mut windows: Vec<Preload> = Vec::new();
+        for w in saved
             .into_iter()
             .flat_map(|f| f.windows)
             .filter(|w| w.profile.as_deref().is_none_or(mu_common::paths::valid_profile_name))
-            .map(|w| Preload::new(home.clone().with_profile(w.profile), Some(w.workspace), None))
-            .collect();
+        {
+            let next = Preload::new(home.clone().with_profile(w.profile), Some(w.workspace), None, &windows);
+            windows.push(next);
+        }
         let front = if windows.is_empty() || chosen {
             let profile = match (&last, chosen) {
                 (Some(last), false) => last.clone().filter(|p| mu_common::paths::valid_profile_name(p)),
@@ -117,7 +131,8 @@ impl Launch {
             match windows.iter().position(|w| w.home.profile_home() == wanted.profile_home()) {
                 Some(at) => at,
                 None => {
-                    windows.push(Preload::parked(wanted.clone(), Workspace::take(&wanted)));
+                    let parked = Preload::parked(wanted.clone(), Workspace::take(&wanted), &windows);
+                    windows.push(parked);
                     windows.len() - 1
                 }
             }
@@ -161,12 +176,6 @@ pub fn start(cx: &mut App, launch: Launch) -> Option<(WindowHandle<Root>, gpui::
     menus::set_menus(cx, menus::Marks::default());
     crate::zoom::follow(cx, launched.mu.gui.zoom);
     install_handlers(cx);
-    let mut homes: Vec<Home> = Vec::new();
-    for home in pre.iter().map(|p| &p.home) {
-        if !homes.iter().any(|h| h.profile_home() == home.profile_home()) {
-            homes.push(home.clone());
-        }
-    }
     let opened: Vec<Option<(WindowHandle<Root>, Entity<Shell>)>> =
         pre.into_iter().map(|p| open_main_window(cx, p, std::mem::take(&mut warnings))).collect();
     let Some(first) = opened.iter().flatten().next().cloned() else {
@@ -175,9 +184,6 @@ pub fn start(cx: &mut App, launch: Launch) -> Option<(WindowHandle<Root>, gpui::
         cx.quit();
         return None;
     };
-    for home in &homes {
-        adopt_orphans(cx, home);
-    }
     windows::opened(cx);
     cx.on_window_closed(|cx, _| windows::prune(cx)).detach();
     cx.activate(true);
@@ -271,7 +277,10 @@ pub fn open_main_window(
                 s.new_tab(window, cx);
                 s.show_agent_list(window, cx);
             }
-            s.persist_workspace_on();
+            s.persist_workspace_on(window, cx);
+            if let Some((_, Ok(live))) = workspace {
+                s.seed_listing(live, cx);
+            }
             s.start_polling(window, cx);
             s.listen(window, cx);
         });
@@ -291,7 +300,7 @@ pub fn open_main_window(
 pub fn new_window(cx: &mut App, home: Home) {
     cx.defer(move |cx| {
         let claim = windows::claim(cx, &home, None);
-        let read = guard::spawn(cx.background_executor(), move || Preload::parked(home, claim.read()));
+        let read = guard::spawn(cx.background_executor(), move || Preload::parked(home, claim.read(), &[]));
         cx.spawn(async move |cx| {
             let pre = read.await;
             cx.update(|cx| {
@@ -353,15 +362,6 @@ pub fn reopen(cx: &mut App) {
 /// The profile the process was started under, as a window's `Home`.
 fn launch_home() -> Home {
     explicit(Home::from_env())
-}
-
-/// The agents an earlier app instance started and died before recording are adopted, so quitting stops them.
-fn adopt_orphans(cx: &mut App, home: &Home) {
-    let (mu, path) = (launch::Mu::new(home), Started::path(home));
-    guard::spawn(cx.background_executor(), move || {
-        ux::best_effort(launch::adopt_orphans(&mu, &path));
-    })
-    .detach();
 }
 
 /// The handlers of the actions the app takes itself, for whichever window is active.

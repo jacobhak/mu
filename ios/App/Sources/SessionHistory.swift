@@ -8,16 +8,19 @@ enum Lifecycle {
         }
     }
 
-    static func overview(dirs: [String], _ done: @escaping (Result<Overview, Error>) -> Void) {
-        // Directory history can require several round trips. Don't queue attach or start behind it.
-        inspectionLoad({ try $0.agentOverview(dirs: dirs) }, done: done)
+    static func overview(_ done: @escaping (Result<Overview, Error>) -> Void) {
+        inspectionLoad({ try $0.agentOverview() }, done: done)
+    }
+
+    static func recent(_ overview: Overview, dirs: [String], _ done: @escaping (Result<Overview, Error>) -> Void) {
+        inspectionLoad({ try $0.withRecent(overview: overview, dirs: dirs) }, done: done)
     }
 
     static func destinations(_ done: @escaping (Result<[Destination], Error>) -> Void) {
         inspectionLoad({ try $0.destinations() }, done: done)
     }
 
-    static func select(_ name: String, _ done: @escaping (Result<Destination, Error>) -> Void) {
+    static func select(_ name: String, _ done: @escaping (Result<Overview, Error>) -> Void) {
         call({ try $0.selectDestination(name: name) }, done)
     }
 
@@ -110,7 +113,7 @@ extension AgentStatus {
     init(_ agent: Agent) {
         self.init(
             id: agent.id, title: agent.title, cwd: agent.cwd, started: 0, state: "idle", controller: "",
-            observers: 0, actions: [], note: "")
+            actions: [], note: "")
     }
 }
 

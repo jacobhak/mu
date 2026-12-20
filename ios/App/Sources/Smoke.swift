@@ -34,6 +34,15 @@ struct SmokeConfig {
         }
     }
 
+    private static var started = ProcessInfo.processInfo.systemUptime
+
+    static func beginTiming() { started = ProcessInfo.processInfo.systemUptime }
+
+    static func elapsed(_ phase: String) {
+        let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+        FileHandle.standardOutput.write(Data("MU_TIMING \(phase): \(ms) ms\n".utf8))
+    }
+
     private static var done = false
 
     static func ok(_ detail: String) { report("OK", detail) }
@@ -256,28 +265,41 @@ final class ResumeSmoke {
                 pane?.smokeSubmit()
             }, ready: { [self] in userRows() == ["first"] }),
             Step(name: "the transcript survives the dropped link", act: { [self] in
+                SmokeConfig.beginTiming()
                 pane?.smokeCompose("second")
                 pane?.smokeSubmit()
                 pane?.smokeCompose("third")
                 pane?.smokeSubmit()
+                pane?.smokeCompose("draft survives")
             }, ready: { [self] in
-                guard let pane, let snapshot = pane.smokeSnapshot, snapshot.reconnecting else { return false }
+                guard let pane, let snapshot = pane.smokeSnapshot else { return false }
+                // A fast reconnect can finish between two ticks of the smoke driver.
+                if !snapshot.reconnecting { return pane.smokeControlling && hasText("Resent in order") }
                 let shown = userRows()
                 check(shown == ["first"], "transcript changed while reconnecting: \(shown)")
                 check(!snapshot.ready && !snapshot.control, "still claiming control while disconnected")
                 check(pane.smokeActivityVisible, "no progress while reconnecting")
                 check(pane.smokeStatusText.isEmpty, "reconnect replaced the session status: \(pane.smokeStatusText)")
-                pane.smokeCompose("draft survives")
-                return true
-            }),
-            Step(name: "caught up and resent", act: {}, ready: { [self] in
-                pane?.smokeControlling == true && hasText("Resent in order")
+                return false
             }),
             Step(name: "each message exactly once, in order, nothing uncertain", act: { [self] in
                 check(userRows() == ["first", "second", "third"], "unexpected user rows \(userRows())")
                 check(pane?.smokeActivityVisible == false, "progress stayed active after delivery")
                 check(!hasText("Delivery not confirmed"), "delivery was reported uncertain for the same process")
                 check(pane?.smokeInput == "draft survives", "the draft was lost: \(pane?.smokeInput ?? "nil")")
+            }, ready: { true }),
+            Step(name: "background and return", act: { [self] in
+                pane?.smokeBackground()
+                SmokeConfig.beginTiming()
+                pane?.smokeForeground()
+                check(pane?.smokeActivityVisible == true, "no progress on foregrounding")
+                check(pane?.smokeControlling == false, "stale control on foregrounding")
+            }, ready: { [self] in
+                pane?.smokeControlling == true && hasText("Back in the foreground")
+            }),
+            Step(name: "fresh snapshot and draft after resume", act: { [self] in
+                check(userRows() == ["first", "second", "third"], "lost the conversation on resume")
+                check(pane?.smokeInput == "draft survives", "lost the draft on resume")
             }, ready: { true }),
         ]
     }

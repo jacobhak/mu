@@ -310,6 +310,13 @@ fn notify_switches(table: &toml::Table, bell: MuBell, warn: &mut Vec<String>) ->
     })
 }
 
+/// Check for session sources without loading model and provider configuration.
+pub fn has_session_sources() -> bool {
+    let (mut table, _) = mu_common::config::load(&paths::Home::from_env().config_files());
+    let sessions: mu::MuSessions = table.remove("sessions").and_then(|v| v.try_into().ok()).unwrap_or_default();
+    sessions.effective_sources().iter().any(|source| !source.is_empty())
+}
+
 fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
     let (table, problems) = mu_common::config::load(&home.config_files());
     warn.extend(problems);
