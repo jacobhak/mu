@@ -93,6 +93,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let queueLabel = UILabel()
     private let clearQueueButton = UIButton(type: .system)
     private let approvalBox = UIStackView()
+    private let approvalScroll = UIScrollView()
     private let approvalTitle = UILabel()
     private let approvalText = UITextView()
     private let allowButton = UIButton(type: .system)
@@ -349,10 +350,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         approvalText.layer.cornerRadius = 10
         approvalText.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
         approvalText.accessibilityIdentifier = "approvalText"
-        approvalText.heightAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
-        let approvalHeight = approvalText.heightAnchor.constraint(equalToConstant: 120)
-        approvalHeight.priority = .defaultHigh
-        approvalHeight.isActive = true
+        approvalText.isScrollEnabled = false
         allowButton.setTitle("Allow once", for: .normal)
         allowButton.accessibilityIdentifier = "allow"
         allowButton.addAction(UIAction { [weak self] _ in self?.answer(allow: true) }, for: .touchUpInside)
@@ -382,7 +380,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         detailsButton.addAction(UIAction { [weak self] _ in self?.showApprovalDetails() }, for: .touchUpInside)
         let approvalHeader = UIStackView(arrangedSubviews: [approvalTitle, detailsButton])
         approvalHeader.alignment = .center
-        approvalBox.addArrangedSubview(approvalHeader)
         secretNote.font = .preferredFont(forTextStyle: .footnote)
         secretNote.adjustsFontForContentSizeCategory = true
         secretNote.numberOfLines = 0
@@ -390,6 +387,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         secretNote.isHidden = true
         secretField.placeholder = "Secret (sent once, never saved)"
         secretField.borderStyle = .roundedRect
+        secretField.setContentCompressionResistancePriority(.init(999), for: .vertical)
         secretField.isSecureTextEntry = true
         secretField.autocorrectionType = .no
         secretField.autocapitalizationType = .none
@@ -401,8 +399,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         secretField.accessibilityIdentifier = "secretField"
         secretField.isHidden = true
         secretField.addAction(UIAction { [weak self] _ in self?.secretField.resignFirstResponder() }, for: .primaryActionTriggered)
-        approvalBox.addArrangedSubview(approvalText)
-        approvalBox.addArrangedSubview(secretNote)
+        let approvalContent = UIStackView(arrangedSubviews: [approvalHeader, approvalText, secretNote])
+        approvalContent.axis = .vertical
+        approvalContent.spacing = 8
+        approvalScroll.fitPrompt(approvalContent)
+        approvalBox.addArrangedSubview(approvalScroll)
         approvalBox.addArrangedSubview(secretField)
         approvalBox.addArrangedSubview(buttons)
         approvalBox.backgroundColor = .secondarySystemBackground
@@ -794,6 +795,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             opened = true
             resumed = false
         }
+        if snap?.approval?.id != s.approval?.id { approvalScroll.contentOffset = .zero }
         snap = s
         model.publish(s)
         if s.ready || !s.rows.isEmpty {
@@ -2488,6 +2490,26 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     var smokeSnapshot: Snapshot? { snap }
     var smokeSecretIsMasked: Bool { secretField.isSecureTextEntry && !secretField.isHidden }
     var smokeSecretText: String { secretField.text ?? "" }
+    private(set) var smokeKeyboardShown = false
+    func smokeFocusSecret() {
+        observers.append(NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.smokeKeyboardShown = true })
+        secretField.becomeFirstResponder()
+    }
+    func smokeRevealSecret() -> Bool {
+        view.layoutIfNeeded()
+        let note = secretNote.convert(secretNote.bounds, to: approvalScroll)
+        approvalScroll.scrollRectToVisible(note, animated: false)
+        let field = secretField.convert(secretField.bounds, to: view)
+        let point = CGPoint(x: field.midX, y: field.midY)
+        let noteSize = secretNote.sizeThatFits(CGSize(width: secretNote.bounds.width, height: .greatestFiniteMagnitude))
+        return field.height >= secretField.intrinsicContentSize.height - 1
+            && secretNote.bounds.height >= noteSize.height - 1
+            && approvalScroll.bounds.height > 0 && approvalScroll.bounds.maxY >= note.maxY - 1
+            && field.maxY <= view.keyboardLayoutGuide.layoutFrame.minY
+            && view.hitTest(point, with: nil)?.isDescendant(of: secretField) == true
+    }
 
     func smokeEnterSecret(_ text: String) { secretField.text = text }
     func smokeAllow() { answer(allow: true) }
