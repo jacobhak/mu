@@ -18,8 +18,26 @@ cargo clippy -p mu-gui --all-targets --locked -- -D warnings
 # The scenes of `mu-gui --shots` (headless review renders) are only built with this feature.
 cargo clippy -p mu-gui --all-targets --features shots --locked -- -D warnings
 # Runs the full unit/e2e suite and the shots::check fixtures in one test binary (default features are checked by clippy above).
-cargo test -p mu-gui --features shots --locked
-# The frame-time budgets (crates/mu-gui/src/session/tests.rs) are asserted in a release build only.
+cargo test -p mu-gui --features shots --locked --no-run
+# Build while the tests wait on agents, at lower priority than the tests.
+builds=$(mktemp)
+(
+  if [ "${MU_GUI_SKIP_PERF_BUDGET:-0}" != "1" ]; then
+    nice cargo test -p mu-gui --release --locked --no-run
+  fi
+  nice cargo build -p mu-gui --features shots --locked
+) >"$builds" 2>&1 &
+build_job=$!
+tests=0
+cargo test -p mu-gui --features shots --locked || tests=$?
+built=0
+wait "$build_job" || built=$?
+cat "$builds"
+rm -f "$builds"
+[ "$tests" = 0 ] || exit "$tests"
+[ "$built" = 0 ] || exit "$built"
+# The frame-time budgets (crates/mu-gui/src/session/tests.rs) are asserted in a release build only, and run with
+# nothing else of this script's beside them.
 # Set MU_GUI_SKIP_PERF_BUDGET=1 to skip when another job (e.g. macos) already enforces it.
 if [ "${MU_GUI_SKIP_PERF_BUDGET:-0}" != "1" ]; then
   cargo test -p mu-gui --release --locked perf_budget

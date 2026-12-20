@@ -63,4 +63,31 @@ rm -rf "$target"
 MU_MAC_TARGET_MAX_KIB=1 "$helper" restore
 "$helper" restore
 [ ! -e "$target" ]
+
+# The iOS target has its own snapshot: neither kind restores or replaces the other.
+checkout mobile
+mkdir -p "$GITHUB_WORKSPACE/ios/rust" "$target"
+ios_target=$GITHUB_WORKSPACE/ios/rust/target
+printf 'desktop\n' > "$target/example"
+"$helper" save
+"$helper" restore ios
+[ ! -e "$ios_target" ]
+mkdir "$ios_target"
+printf 'ios\n' > "$ios_target/example"
+"$helper" save ios
+rm -rf "$root/mobile/_work"
+checkout mobile
+mkdir -p "$GITHUB_WORKSPACE/ios/rust"
+"$helper" restore ios
+[ ! -e "$target" ]
+[ "$(cat "$ios_target/example")" = ios ]
+"$helper" restore
+[ "$(cat "$target/example")" = desktop ]
+
+# A symlinked parent must not redirect the restore outside the checkout.
+rm -rf "$GITHUB_WORKSPACE/ios"
+mkdir -p "$root/elsewhere/rust"
+ln -s "$root/elsewhere" "$GITHUB_WORKSPACE/ios"
+"$helper" restore ios
+[ ! -e "$root/elsewhere/rust/target" ]
 printf 'mac-target tests passed\n'

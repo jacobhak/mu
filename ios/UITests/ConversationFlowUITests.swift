@@ -38,14 +38,14 @@ final class ConversationFlowUITests: XCTestCase {
     func testFailedToolDetails() {
         app.launch()
         let sample = app.buttons["sampleWorkspace"]
-        XCTAssertTrue(sample.waitForExistence(timeout: 20), "Explore sample workspace is not on the Connect screen")
+        XCTAssertTrue(sample.appears(timeout: 20), "Explore sample workspace is not on the Connect screen")
         sample.tap()
         let row = app.cells["agent-notes-sync"]
-        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        XCTAssertTrue(row.appears(timeout: 20))
         row.tap()
         minimizeQuestion()
         let table = app.tables["transcript"]
-        XCTAssertTrue(table.waitForExistence(timeout: 20))
+        XCTAssertTrue(table.appears(timeout: 20))
         shot("19-opened")
 
         // The run of calls is one folded group; its heading says that one of them failed.
@@ -66,14 +66,14 @@ final class ConversationFlowUITests: XCTestCase {
         // Unfolding shows the real command output.
         failed.tap()
         let output = app.textViews["toolOutput"]
-        XCTAssertTrue(output.waitForExistence(timeout: 5), "tapping a card did not show its output")
+        XCTAssertTrue(output.appears(timeout: 5), "tapping a card did not show its output")
         let log = output.value as? String ?? ""
         XCTAssertTrue(log.contains("testConflictKeepsBoth"), log)
         XCTAssertTrue(log.contains("the second device's edit was lost"), "error line missing")
         XCTAssertEqual(failed.value as? String, "expanded")
         shot("21-unfolded-failure")
         failed.tap()
-        XCTAssertTrue(output.waitForNonExistence(timeout: 5), "tapping again did not fold the card")
+        XCTAssertTrue(output.disappears(timeout: 5), "tapping again did not fold the card")
     }
 
     /// Ctrl+O walks compact, outline, expanded and back; a turn folds to its prompt.
@@ -84,7 +84,7 @@ final class ConversationFlowUITests: XCTestCase {
 
         // Compact: the turn is open, its work is folded into groups, and no call is listed.
         let turn = app.buttons["turnToggle"]
-        XCTAssertTrue(turn.waitForExistence(timeout: 10))
+        XCTAssertTrue(turn.appears(timeout: 10))
         XCTAssertEqual(turn.value as? String, "expanded")
         XCTAssertTrue(turn.label.contains("tool calls"), turn.label)
         let prompt = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Edits I make offline'")).firstMatch
@@ -112,11 +112,11 @@ final class ConversationFlowUITests: XCTestCase {
         // Expanded: calls open to their commands and output, from the keyboard.
         cycleDetail(keyboard: true)
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "identifier == 'toast' AND label CONTAINS 'Expanded'"))
-            .firstMatch.waitForExistence(timeout: 5), "Ctrl+O did not reach the focused conversation")
+            .firstMatch.appears(timeout: 5), "Ctrl+O did not reach the focused conversation")
         reveal(swiftTest, in: table, olderFirst: false)
         XCTAssertEqual(swiftTest.value as? String, "expanded")
         let log = table.textViews.matching(NSPredicate(format: "identifier == 'toolOutput' AND value CONTAINS 'Building for debugging'"))
-        XCTAssertTrue(log.firstMatch.waitForExistence(timeout: 5), "expanded depth opens call details")
+        XCTAssertTrue(log.firstMatch.appears(timeout: 5), "expanded depth opens call details")
         shot("31-expanded")
 
         // Back to compact: groups fold again, and so do the calls opened by the depth.
@@ -128,17 +128,17 @@ final class ConversationFlowUITests: XCTestCase {
         // One group opens by itself, and a turn folds to its prompt.
         work.tap()
         XCTAssertEqual(work.value as? String, "expanded")
-        XCTAssertTrue(header(containing: "swift test").waitForExistence(timeout: 5))
+        XCTAssertTrue(header(containing: "swift test").appears(timeout: 5))
         menu("Top of Transcript")
         let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Let me look at how queued edits'")).firstMatch
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.appears(timeout: 5))
         turn.tap()
         XCTAssertEqual(turn.value as? String, "collapsed")
-        XCTAssertTrue(reply.waitForNonExistence(timeout: 5), "a folded turn hides its response")
+        XCTAssertTrue(reply.disappears(timeout: 5), "a folded turn hides its response")
         XCTAssertFalse(work.exists)
         turn.tap()
         XCTAssertEqual(turn.value as? String, "expanded")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.appears(timeout: 5))
         XCTAssertEqual(work.value as? String, "expanded", "folding the turn keeps what was opened in it")
     }
 
@@ -157,14 +157,14 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertFalse(text.exists, "folded thinking shows no text")
         thought.tap()
         XCTAssertEqual(thought.value as? String, "expanded")
-        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        XCTAssertTrue(text.appears(timeout: 5))
         shot("32-thought-open")
 
         menu("Show Thinking")
         XCTAssertFalse(app.buttons["thoughtToggle"].exists, "shown thinking has no fold")
-        XCTAssertTrue(text.waitForExistence(timeout: 5), "shown thinking is plain text")
+        XCTAssertTrue(text.appears(timeout: 5), "shown thinking is plain text")
         menu("Show Thinking")
-        XCTAssertTrue(app.buttons["thoughtToggle"].waitForExistence(timeout: 5), "hidden thinking folds into the work again")
+        XCTAssertTrue(app.buttons["thoughtToggle"].appears(timeout: 5), "hidden thinking folds into the work again")
     }
 
     func testReconnectingOpensOnTheLatestResponse() {
@@ -206,10 +206,10 @@ final class ConversationFlowUITests: XCTestCase {
     func testLiveJobTail() {
         launch(agent: "orders-pagination")
         let card = app.buttons["liveJobToggle"]
-        XCTAssertTrue(card.waitForExistence(timeout: 20))
+        XCTAssertTrue(card.appears(timeout: 20))
         XCTAssertTrue(card.label.contains("dev-server"))
         let output = app.tables["transcript"].textViews.matching(NSPredicate(format: "value CONTAINS 'limit=500'")).firstMatch
-        XCTAssertTrue(output.waitForExistence(timeout: 5))
+        XCTAssertTrue(output.appears(timeout: 5))
         XCTAssertFalse((output.value as? String ?? "").contains("listening on"))
         card.tap()
         XCTAssertEqual(card.value as? String, "expanded")
@@ -257,7 +257,7 @@ final class ConversationFlowUITests: XCTestCase {
         reveal(curl, in: table, olderFirst: false)
         curl.tap()
         let json = app.textViews["toolOutput"]
-        XCTAssertTrue(json.waitForExistence(timeout: 5))
+        XCTAssertTrue(json.appears(timeout: 5))
         let compact = json.value as? String ?? ""
         XCTAssertTrue(compact.contains("title: Groceries"), compact)
         XCTAssertTrue(compact.contains("author: {id: u-19, name: Ada, devices: [2 items]}"), compact)
@@ -267,11 +267,11 @@ final class ConversationFlowUITests: XCTestCase {
 
         menu("Find in Conversation")
         let field = app.textFields["findField"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.appears(timeout: 5))
         field.typeText("what goes wrong")
         XCTAssertEqual(app.staticTexts["findCount"].label, "1 of 1")
         let prose = table.textViews.matching(NSPredicate(format: "value CONTAINS 'What goes wrong'")).firstMatch
-        XCTAssertTrue(prose.waitForExistence(timeout: 5))
+        XCTAssertTrue(prose.appears(timeout: 5))
         let said = prose.value as? String ?? ""
         XCTAssertTrue(said.contains("versionMismatch") && said.contains("ignores the newer remote copy"), said)
         XCTAssertFalse(said.contains("##") || said.contains("`"), "markdown marks are still showing: \(said)")
@@ -283,7 +283,7 @@ final class ConversationFlowUITests: XCTestCase {
         openNotesSync()
         menu("Find in Conversation")
         let field = app.textFields["findField"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.appears(timeout: 5))
         field.typeText("remotebody")
         XCTAssertEqual(app.staticTexts["findCount"].label, "1 of 1")
         let table = app.tables["transcript"]
@@ -326,10 +326,10 @@ final class ConversationFlowUITests: XCTestCase {
         menu("Top of Transcript")
         menu("Find in Conversation")
         let field = app.textFields["findField"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.appears(timeout: 5))
         field.typeText("resolver")
         let count = app.staticTexts["findCount"]
-        XCTAssertTrue(count.waitForExistence(timeout: 5))
+        XCTAssertTrue(count.appears(timeout: 5))
         let first = count.label
         XCTAssertTrue(first.hasPrefix("1 of "), first)
         let total = Int(first.components(separatedBy: " of ").last ?? "") ?? 0
@@ -346,14 +346,14 @@ final class ConversationFlowUITests: XCTestCase {
         field.clearAndType("the second device")
         XCTAssertEqual(count.label, "1 of 1")
         let output = app.textViews["toolOutput"]
-        XCTAssertTrue(output.waitForExistence(timeout: 5), "a match in a folded group did not open it")
+        XCTAssertTrue(output.appears(timeout: 5), "a match in a folded group did not open it")
         XCTAssertTrue(output.frame.intersects(app.tables["transcript"].frame))
         XCTAssertEqual(group(containing: "1 of 4 failed").value as? String, "expanded")
         shot("28-long-match")
         field.clearAndType("zzz-not-here")
         XCTAssertEqual(count.label, "No matches")
         app.buttons["findClose"].tap()
-        XCTAssertTrue(app.otherElements["findBar"].waitForNonExistence(timeout: 5) || !app.textFields["findField"].isHittable)
+        XCTAssertTrue(app.otherElements["findBar"].disappears(timeout: 5) || !app.textFields["findField"].isHittable)
 
     }
 
@@ -365,7 +365,7 @@ final class ConversationFlowUITests: XCTestCase {
         app.tables["transcript"].tap()
         menu("Select Messages")
         let rows = app.tables["transcript"].cells
-        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(rows.firstMatch.appears(timeout: 5))
         XCTAssertFalse(input.exists && input.isHittable, "the composer gives way to the selection bar")
         let viewport = app.tables["transcript"].frame
         let visible = rows.allElementsBoundByIndex.filter {
@@ -378,7 +378,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts["selectionCount"].label, "2 selected")
         shot("25-selecting")
         app.buttons["selectQuote"].tap()
-        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertTrue(input.appears(timeout: 5))
         let draft = input.value as? String ?? ""
         XCTAssertTrue(draft.hasPrefix("keep\n> "), draft)
         XCTAssertTrue(draft.contains("\n>\n> "), "blocks are quoted one after the other: \(draft)")
@@ -390,7 +390,7 @@ final class ConversationFlowUITests: XCTestCase {
         menu("Select Messages")
         app.buttons["selectAll"].tap()
         app.buttons["selectCopy"].tap()
-        XCTAssertTrue(app.staticTexts["toast"].waitForExistence(timeout: 5), "copying gave no confirmation")
+        XCTAssertTrue(app.staticTexts["toast"].appears(timeout: 5), "copying gave no confirmation")
         XCTAssertEqual(input.value as? String, draft, "copying must not touch the draft")
         shot("27-copied")
     }
@@ -411,7 +411,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts["selectionCount"].label, "1 selected", "folding dropped the selection")
         XCTAssertTrue(work.exists, "the selected group is still on screen")
         app.buttons["selectCopy"].tap()
-        XCTAssertTrue(app.staticTexts["toast"].waitForExistence(timeout: 5), "copying gave no confirmation")
+        XCTAssertTrue(app.staticTexts["toast"].appears(timeout: 5), "copying gave no confirmation")
     }
 
     private func launch(agent: String) {
@@ -426,9 +426,9 @@ final class ConversationFlowUITests: XCTestCase {
 
     private func minimizeQuestion() {
         let minimize = app.buttons["minimizeQuestion"]
-        XCTAssertTrue(minimize.waitForExistence(timeout: 20))
+        XCTAssertTrue(minimize.appears(timeout: 20))
         minimize.tap()
-        XCTAssertTrue(app.buttons["showPending"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["showPending"].appears(timeout: 5))
     }
 
     private func header(containing text: String) -> XCUIElement {
@@ -471,7 +471,7 @@ final class ConversationFlowUITests: XCTestCase {
     private func menu(_ title: String) {
         app.buttons["more"].tap()
         let item = app.buttons[title]
-        if item.waitForExistence(timeout: 5) { item.tap() } else { app.menuItems[title].tap() }
+        if item.appears(timeout: 5) { item.tap() } else { app.menuItems[title].tap() }
     }
 
     private func shot(_ name: String) {
@@ -483,6 +483,11 @@ final class ConversationFlowUITests: XCTestCase {
 }
 
 private extension XCUIElement {
+    /// XCTest's waits first poll about a second in, so look before waiting.
+    func appears(timeout: TimeInterval) -> Bool { exists || waitForExistence(timeout: timeout) }
+
+    func disappears(timeout: TimeInterval) -> Bool { !exists || waitForNonExistence(timeout: timeout) }
+
     func clearAndType(_ text: String) {
         tap()
         if let current = value as? String, !current.isEmpty {

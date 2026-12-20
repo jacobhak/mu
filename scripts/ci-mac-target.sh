@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
-# One snapshot per serial JIT runner slot. Cargo builds in the checkout, never in the snapshot.
+# One snapshot per target per serial JIT runner slot. Cargo builds in the checkout, never in the snapshot.
+# Xcode DerivedData is deliberately not snapshotted: it can carry stale products between commits.
 set -u -o pipefail
 
+usage() { printf 'usage: %s restore|save [ios]\n' "$0" >&2; exit 2; }
 case ${1:-} in
   restore|save) action=$1 ;;
-  *) printf 'usage: %s restore|save\n' "$0" >&2; exit 2 ;;
+  *) usage ;;
+esac
+case ${2:-} in
+  '') kind=target subdir=target cache_name=.mu-pr-target-v1 max_gib=20 ;;
+  ios) kind=ios subdir=ios/rust/target cache_name=.mu-pr-ios-target-v1 max_gib=4 ;;
+  *) usage ;;
 esac
 
 start=$SECONDS
-log() { printf 'mac-target %s %s elapsed_s=%s\n' "$action" "$*" "$((SECONDS - start))"; }
+log() { printf 'mac-target %s %s %s elapsed_s=%s\n' "$action" "$kind" "$*" "$((SECONDS - start))"; }
 skip() { log "$*"; exit 0; }
 
 # GitHub puts RUNNER_TEMP at <slot>/_work/_temp. The supervisor wipes only _work.
@@ -19,11 +26,11 @@ workspace=$(cd "${GITHUB_WORKSPACE:?}" && pwd -P) || skip 'skip: missing workspa
 case "$temp" in */_work/_temp) work=${temp%/_temp} ;; *) skip 'skip: unknown runner layout' ;; esac
 case "$workspace" in "$work"/*/*) ;; *) skip 'skip: unknown workspace layout' ;; esac
 
-cache=${work%/_work}/.mu-pr-target-v1
+cache=${work%/_work}/$cache_name
 snapshot=$cache/snapshot
 staging=$cache/staging
-target=$workspace/target
-max_kib=${MU_MAC_TARGET_MAX_KIB:-$((20 * 1024 * 1024))}
+target=$workspace/$subdir
+max_kib=${MU_MAC_TARGET_MAX_KIB:-$((max_gib * 1024 * 1024))}
 reserve_kib=${MU_MAC_TARGET_RESERVE_KIB:-$((20 * 1024 * 1024))}
 
 [ ! -L "$cache" ] || skip 'skip: unexpected cache symlink'
@@ -31,6 +38,7 @@ mkdir -p "$cache" || skip 'skip: cache directory unavailable'
 # No two jobs use this slot concurrently; recover staging left by a cancelled copy.
 rm -rf "$staging" || skip 'skip: cannot clear staging'
 [[ ! -L $snapshot && ! -L $target ]] || skip 'skip: unexpected symlink'
+[ "$(cd "${target%/*}" && pwd -P)" = "${target%/*}" ] || skip 'skip: unexpected parent symlink'
 
 # cp -c can silently fall back to a real copy. Require the same APFS volume and
 # enough space for even that copy (du -l counts each link, as cp -R copies each).
