@@ -4,11 +4,10 @@ import XCTest
 /// depths, calls open to their details, JSON is compressed, markdown reads as rich text and grids, find walks matches into
 /// folded groups, and blocks are selected and quoted together.
 final class ConversationFlowUITests: XCTestCase {
-    private var app: XCUIApplication!
+    private lazy var app = XCUIApplication()
 
     override func setUp() {
         continueAfterFailure = false
-        app = XCUIApplication()
     }
 
     func testPromptImageOpensFromTranscript() {
@@ -34,8 +33,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertFalse(app.buttons["removeFromPreview"].exists)
     }
 
-    /// Enters through the Connect screen and the agent list; the other tests launch straight into their agent.
-    func testFailedToolDetails() {
+    func testNotesConversation() throws {
         app.launch()
         let sample = app.buttons["sampleWorkspace"]
         XCTAssertTrue(sample.appears(timeout: 20), "Explore sample workspace is not on the Connect screen")
@@ -43,10 +41,32 @@ final class ConversationFlowUITests: XCTestCase {
         let row = app.cells["agent-notes-sync"]
         XCTAssertTrue(row.appears(timeout: 20))
         row.tap()
-        minimizeQuestion()
-        let table = app.tables["transcript"]
-        XCTAssertTrue(table.appears(timeout: 20))
+        XCTContext.runActivity(named: "Reconnect at the latest reply") { _ in reconnectAtLatest() }
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.appears(timeout: 20))
+        minimize.tap()
+        XCTAssertTrue(app.buttons["showPending"].appears(timeout: 5))
+        XCTAssertTrue(app.tables["transcript"].appears(timeout: 20))
         shot("19-opened")
+
+        try XCTContext.runActivity(named: "Markdown table") { _ in try markdownTable() }
+        XCTContext.runActivity(named: "Failed tool details") { _ in failedToolDetails() }
+        menu("Top of Transcript")
+        XCTContext.runActivity(named: "Thinking") { _ in thinking() }
+        group(containing: "1 of 4 failed").tap()
+        XCTContext.runActivity(named: "Selection survives folding") { _ in selectionSurvivesFolding() }
+        XCTContext.runActivity(named: "Find in folded groups") { _ in findInConversation() }
+        XCTContext.runActivity(named: "Fold depths and groups") { _ in foldDepthsAndGroups() }
+        cycleDetail(keyboard: true)
+        app.typeKey(.upArrow, modifierFlags: [.command, .control])
+        XCTContext.runActivity(named: "Reconnect while reading") { _ in reconnectWhileReading() }
+        XCTContext.runActivity(named: "Compact JSON and markdown") { _ in compactJSONAndMarkdown() }
+        XCTContext.runActivity(named: "Same job group") { _ in sameJobGroup() }
+        XCTContext.runActivity(named: "Select, quote and copy") { _ in selectQuoteAndCopy() }
+    }
+
+    private func failedToolDetails() {
+        let table = app.tables["transcript"]
 
         // The run of calls is one folded group; its heading says that one of them failed.
         let work = group(containing: "1 of 4 failed")
@@ -77,8 +97,7 @@ final class ConversationFlowUITests: XCTestCase {
     }
 
     /// Ctrl+O walks compact, outline, expanded and back; a turn folds to its prompt.
-    func testFoldDepthsAndGroups() {
-        openNotesSync()
+    private func foldDepthsAndGroups() {
         let table = app.tables["transcript"]
         menu("Top of Transcript")
 
@@ -143,13 +162,8 @@ final class ConversationFlowUITests: XCTestCase {
     }
 
     /// Thinking folds into the work around it, and Show Thinking lays it out as plain text instead.
-    func testThinking() {
-        openNotesSync()
+    private func thinking() {
         let table = app.tables["transcript"]
-        menu("Top of Transcript")
-        let work = group(containing: "1 of 4 failed")
-        reveal(work, in: table)
-        work.tap()
         let thought = app.buttons["thoughtToggle"]
         reveal(thought, in: table)
         XCTAssertEqual(thought.value as? String, "collapsed")
@@ -167,8 +181,7 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(app.buttons["thoughtToggle"].appears(timeout: 5), "hidden thinking folds into the work again")
     }
 
-    func testReconnectingOpensOnTheLatestResponse() {
-        launch(agent: "notes-sync")
+    private func reconnectAtLatest() {
         let table = app.tables["transcript"]
         let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Which strategy'")).firstMatch
         XCTAssertTrue(app.buttons["minimizeQuestion"].waitForExistence(timeout: 20))
@@ -184,11 +197,8 @@ final class ConversationFlowUITests: XCTestCase {
         shot("35-reconnected")
     }
 
-    func testReconnectingKeepsTheReadersPlace() {
-        openNotesSync()
+    private func reconnectWhileReading() {
         let table = app.tables["transcript"]
-        cycleDetail(keyboard: false)
-        menu("Top of Transcript")
         let prompt = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Edits I make offline'")).firstMatch
         XCTAssertTrue(prompt.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["latest"].waitForExistence(timeout: 5), "the reader is not above the latest reply")
@@ -204,7 +214,8 @@ final class ConversationFlowUITests: XCTestCase {
     }
 
     func testLiveJobTail() {
-        launch(agent: "orders-pagination")
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
+        app.launch()
         let card = app.buttons["liveJobToggle"]
         XCTAssertTrue(card.appears(timeout: 20))
         XCTAssertTrue(card.label.contains("dev-server"))
@@ -216,21 +227,19 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue((output.value as? String ?? "").contains("listening on"))
         XCTAssertTrue(app.tables["transcript"].frame.contains(CGPoint(x: output.frame.midX, y: output.frame.midY)))
         shot("34-live-job")
-        cycleDetail(keyboard: false)
-        menu("Latest")
+        cycleDetail(keyboard: true)
+        app.typeKey(.downArrow, modifierFlags: [.command, .control])
         XCTAssertEqual(card.value as? String, "collapsed")
-        cycleDetail(keyboard: false)
-        menu("Latest")
+        cycleDetail(keyboard: true)
+        app.typeKey(.downArrow, modifierFlags: [.command, .control])
         XCTAssertEqual(card.value as? String, "expanded")
         reveal(card, in: app.tables["transcript"])
         card.tap()
         XCTAssertEqual(card.value as? String, "collapsed")
     }
 
-    func testSameJobGroup() {
-        openNotesSync()
+    private func sameJobGroup() {
         let table = app.tables["transcript"]
-        cycleDetail(keyboard: false)
         menu("Latest")
         let job = group(containing: "Job bg_3")
         reveal(job, in: table)
@@ -248,11 +257,8 @@ final class ConversationFlowUITests: XCTestCase {
         shot("33-job-group")
     }
 
-    func testCompactJSONAndMarkdown() {
-        openNotesSync()
+    private func compactJSONAndMarkdown() {
         let table = app.tables["transcript"]
-        menu("Top of Transcript")
-        cycleDetail(keyboard: false)
         let curl = header(containing: "curl")
         reveal(curl, in: table, olderFirst: false)
         curl.tap()
@@ -276,11 +282,10 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(said.contains("versionMismatch") && said.contains("ignores the newer remote copy"), said)
         XCTAssertFalse(said.contains("##") || said.contains("`"), "markdown marks are still showing: \(said)")
         shot("23-markdown")
-
+        app.buttons["findClose"].tap()
     }
 
-    func testMarkdownTable() throws {
-        openNotesSync()
+    private func markdownTable() throws {
         menu("Find in Conversation")
         let field = app.textFields["findField"]
         XCTAssertTrue(field.appears(timeout: 5))
@@ -321,9 +326,7 @@ final class ConversationFlowUITests: XCTestCase {
         shot("23-markdown-table")
     }
 
-    func testFindInConversation() {
-        openNotesSync()
-        menu("Top of Transcript")
+    private func findInConversation() {
         menu("Find in Conversation")
         let field = app.textFields["findField"]
         XCTAssertTrue(field.appears(timeout: 5))
@@ -354,11 +357,9 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertEqual(count.label, "No matches")
         app.buttons["findClose"].tap()
         XCTAssertTrue(app.otherElements["findBar"].disappears(timeout: 5) || !app.textFields["findField"].isHittable)
-
     }
 
-    func testSelectQuoteAndCopy() {
-        openNotesSync()
+    private func selectQuoteAndCopy() {
         let input = app.textViews["input"]
         input.tap()
         input.typeText("keep")
@@ -396,10 +397,8 @@ final class ConversationFlowUITests: XCTestCase {
     }
 
     /// A selected group stays selected, and open, when the depth changes under it.
-    func testSelectionSurvivesFolding() {
-        openNotesSync()
+    private func selectionSurvivesFolding() {
         let table = app.tables["transcript"]
-        menu("Top of Transcript")
         let work = group(containing: "1 of 4 failed")
         reveal(work, in: table)
         menu("Select Messages")
@@ -412,23 +411,6 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(work.exists, "the selected group is still on screen")
         app.buttons["selectCopy"].tap()
         XCTAssertTrue(app.staticTexts["toast"].appears(timeout: 5), "copying gave no confirmation")
-    }
-
-    private func launch(agent: String) {
-        app.launchArguments = ["-MuSampleAgent", agent]
-        app.launch()
-    }
-
-    private func openNotesSync() {
-        launch(agent: "notes-sync")
-        minimizeQuestion()
-    }
-
-    private func minimizeQuestion() {
-        let minimize = app.buttons["minimizeQuestion"]
-        XCTAssertTrue(minimize.appears(timeout: 20))
-        minimize.tap()
-        XCTAssertTrue(app.buttons["showPending"].appears(timeout: 5))
     }
 
     private func header(containing text: String) -> XCUIElement {
@@ -489,10 +471,7 @@ private extension XCUIElement {
     func disappears(timeout: TimeInterval) -> Bool { !exists || waitForNonExistence(timeout: timeout) }
 
     func clearAndType(_ text: String) {
-        tap()
-        if let current = value as? String, !current.isEmpty {
-            typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
-        }
+        typeKey("a", modifierFlags: .command)
         typeText(text)
     }
 }

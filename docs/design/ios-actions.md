@@ -4,13 +4,13 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 
 | Desktop IDs | Mobile evidence | Behavior or exact difference |
 | --- | --- | --- |
-| chat.toggle_expanded depth.Compact depth.Outline depth.Expanded | ConversationFlowUITests.testFoldDepthsAndGroups | Cycle from collapsed work to open groups to open details and back. |
-| row.Turn row.Work row.Explore transcript.Group transcript.Entry | ConversationFlowUITests.testFoldDepthsAndGroups | Disclose a turn, consecutive work, or reads and searches. |
+| chat.toggle_expanded depth.Compact depth.Outline depth.Expanded | ConversationFlowUITests.testNotesConversation | Cycle from collapsed work to open groups to open details and back. |
+| row.Turn row.Work row.Explore transcript.Group transcript.Entry | ConversationFlowUITests.testNotesConversation | Disclose a turn, consecutive work, or reads and searches. |
 | transcript.Job transcript.Chips | ConversationFlowUITests.testLiveJobTail | Expand recent job output independently or with transcript detail. The jobs button provides the compact count and opens the list. |
-| transcript.Prose | ConversationFlowUITests.testCompactJSONAndMarkdown | Read formatted assistant text and search it without markup. |
-| row.Agent | ConversationFlowUITests.testSameJobGroup | Group calls for one job. |
-| chat.toggle_thinking transcript.Thinking transcript.Thoughts | ConversationFlowUITests.testThinking | Show thinking separately or fold it into adjacent work. |
-| row.Block reply.fold transcript.Tool | ConversationFlowUITests.testFailedToolDetails | Tap a row to disclose its details or fold it again. |
+| transcript.Prose | ConversationFlowUITests.testNotesConversation | Read formatted assistant text and search it without markup. |
+| row.Agent | ConversationFlowUITests.testNotesConversation | Group calls for one job. |
+| chat.toggle_thinking transcript.Thinking transcript.Thoughts | ConversationFlowUITests.testNotesConversation | Show thinking separately or fold it into adjacent work. |
+| row.Block reply.fold transcript.Tool | ConversationFlowUITests.testNotesConversation | Tap a row to disclose its details or fold it again. |
 | composer.ModelsOpened | SessionViewController.chooseModel | Fetch models on every open rather than showing a cached list while refreshing. |
 | session.DraftHostFallback | excluded | A draft cannot automatically switch back to a local host when its remote disappears. |
 | composer.Submitted | SessionViewController.submit | Submit the draft to the current session. |
@@ -49,8 +49,8 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | text.Undo text.Redo | ConversationViews.ComposerTextView | The system text view manages undo history. |
 | text.Cut text.Copy text.Paste text.SelectAll | ConversationViews.ComposerTextView | Native edit menu on the message field. |
 | reply.cancel reply.close reply.clear | SessionViewController.endSelecting | Leaving selection clears the marked blocks. |
-| reply.mark | ConversationFlowUITests.testSelectQuoteAndCopy | Select individual transcript rows. |
-| reply.copy reply.quote | ConversationFlowUITests.testSelectQuoteAndCopy | Copy or quote selected messages. |
+| reply.mark | ConversationFlowUITests.testNotesConversation | Select individual transcript rows. |
+| reply.copy reply.quote | ConversationFlowUITests.testNotesConversation | Copy or quote selected messages. |
 | reply.copy_block | excluded | No separate shortcut to copy all descendants of a heading. |
 | reply.top | SessionViewController.scrollTop | Jump to the oldest loaded row. |
 | reply.bottom | SessionViewController.scrollBottom | Return to the latest message. |
