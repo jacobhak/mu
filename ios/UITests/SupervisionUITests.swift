@@ -33,9 +33,7 @@ final class SupervisionUITests: XCTestCase {
         app.buttons["closeProgress"].tap()
         XCTAssertTrue(list.waitForNonExistence(timeout: 10), "the progress list stayed open")
 
-        let jobs = app.buttons["jobsAttention"]
-        XCTAssertTrue(jobs.waitForExistence(timeout: 10), "a running job is not signalled")
-        jobs.tap()
+        openJobs()
         let job = app.cells["job-dev-server"]
         XCTAssertTrue(job.waitForExistence(timeout: 15), "the jobs list does not show the dev server")
         XCTAssertTrue(app.staticTexts["1 running · 1 finished"].exists)
@@ -71,9 +69,7 @@ final class SupervisionUITests: XCTestCase {
         XCTAssertTrue(agent.waitForExistence(timeout: 20))
         agent.tap()
 
-        let jobs = app.buttons["jobsAttention"]
-        XCTAssertTrue(jobs.waitForExistence(timeout: 30))
-        jobs.tap()
+        openJobs()
         let job = app.cells["job-dev-server"]
         XCTAssertTrue(job.waitForExistence(timeout: 15))
         let rowHeight = job.frame.height
@@ -114,6 +110,14 @@ final class SupervisionUITests: XCTestCase {
         XCTAssertEqual(stop.label, "Stop")
         XCTAssertFalse(stop.isEnabled)
         XCTAssertEqual(output.value as? String, text)
+    }
+
+    private func openJobs() {
+        let review = app.buttons["review"]
+        XCTAssertTrue(review.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["jobsAttention"].exists)
+        review.tap()
+        app.segmentedControls["inspectionSegments"].buttons["Jobs"].tap()
     }
 
     private func shot(_ name: String) {

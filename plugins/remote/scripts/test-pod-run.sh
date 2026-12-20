@@ -60,7 +60,11 @@ case $cmd in
     cd "$FAKE/pod"
     export HOME=$FAKE/pod/home FAKE_POD=$pod
     case "${args[*]}" in
-      *'tar -xf'*) tee "$FAKE/config.tar" | "${args[@]}" ;;
+      *'tar -xf'*)
+        # tar can stop at the end marker before a pipe writer finishes sending padding.
+        cat > "$FAKE/config.tar"
+        "${args[@]}" < "$FAKE/config.tar"
+        ;;
       *) "${args[@]}" ;;
     esac
     ;;

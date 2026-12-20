@@ -12,9 +12,6 @@ extension Snapshot {
         let tasks = todo.flatMap(\.tasks)
         return tasks.first { $0.status == "in_progress" } ?? tasks.first { $0.status == "blocked" }
     }
-
-    var failedJobs: Int { jobDetails.filter { $0.state == "failed" }.count }
-    var runningJobs: Int { jobDetails.filter(\.isActive).count }
 }
 
 private func taskSymbol(_ status: String) -> (name: String, color: UIColor) {

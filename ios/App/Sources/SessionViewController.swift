@@ -72,7 +72,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var submissions = 0
     private var commands = 0
     private let progressButton = UIButton(type: .system)
-    private let jobsButton = UIButton(type: .system)
     private weak var todoSheet: TodoViewController?
     private let emptyLabel = UILabel()
     private let table = TranscriptTable(frame: .zero, style: .plain)
@@ -255,22 +254,16 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         reconnectButton.setTitle("Reconnect", for: .normal)
         reconnectButton.accessibilityIdentifier = "reconnect"
         reconnectButton.addAction(UIAction { [weak self] _ in self?.attach() }, for: .touchUpInside)
-        for (button, id) in [(progressButton, "todoProgress"), (jobsButton, "jobsAttention")] {
-            button.accessibilityIdentifier = id
-            button.isHidden = true
-            button.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
-            button.titleLabel?.adjustsFontForContentSizeCategory = true
-            button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        }
+        progressButton.accessibilityIdentifier = "todoProgress"
+        progressButton.isHidden = true
+        progressButton.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
+        progressButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        progressButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         progressButton.addAction(UIAction { [weak self] _ in self?.showProgress() }, for: .touchUpInside)
-        jobsButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            showInspection(from: self, agent: self.agent, model: self.model, tab: 2)
-        }, for: .touchUpInside)
         activitySpinner.accessibilityIdentifier = "sessionActivity"
         activitySpinner.isAccessibilityElement = true
         let activity = UIStackView(arrangedSubviews: [
-            activitySpinner, statusLabel, interruptButton, reconnectButton, retryButton, UIView(), progressButton, jobsButton,
+            activitySpinner, statusLabel, interruptButton, reconnectButton, retryButton, UIView(), progressButton,
         ])
         activity.spacing = 6
         activity.alignment = .center
@@ -962,21 +955,54 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         outline.appendJobs(liveJobs, depth: depth, folds: folds)
     }
 
-    /// Appends and in-place changes are applied row by row, so a selection in earlier rows survives streaming; folding
-    /// or older history above reloads the table and puts the reader's row back where it was.
-    private func applyItems(from old: [OutlineItem], keeping port: Viewport?) {
+    /// Keep visible cells in place as text streams and new messages push the live job cards down.
+    private func applyItems(from old: [OutlineItem], streamingAfter historyCount: Int? = nil, keeping port: Viewport?) {
         let new = items
         guard new != old else { return }
-        let changed = old.indices.filter { $0 < new.count && old[$0] != new[$0] }
-        // Only the newest rows may change identity: a streaming message's key follows its first words.
-        let steady = changed.allSatisfy { old[$0].key == new[$0].key || $0 >= old.count - 2 }
-        let stable = !old.isEmpty && new.count >= old.count && changed.count <= 6 && steady
-        if stable {
+        // Only the newest history rows can regroup during streaming. Older changes need viewport restoration.
+        let settled = historyCount.map { max($0 - 2, 0) } ?? old.count
+        var changed: [IndexPath] = []
+        var common = 0
+        while common < min(old.count, new.count) {
+            let a = old[common], b = new[common]
+            if a != b {
+                // A message key includes its first 24 characters, which can still be arriving.
+                if a.key != b.key {
+                    guard common + 1 == historyCount, case .row = a.kind, case .row = b.kind,
+                          let start = a.rows.first, let next = b.rows.first, start.tool == nil, next.tool == nil,
+                          start.role == next.role, next.text.hasPrefix(start.text) else { break }
+                }
+                changed.append(IndexPath(row: common, section: 0))
+            }
+            common += 1
+        }
+        if !old.isEmpty, common >= settled, new.count >= (historyCount ?? old.count), historyCount != nil || changed.count <= 6 {
+            let previous = old[common...]
+            let current = new[common...]
+            let moves = current.map(\.key).difference(from: previous.map(\.key))
+            var removed: [IndexPath] = []
+            var added: [IndexPath] = []
+            for move in moves {
+                switch move {
+                case .remove(let row, _, _): removed.append(IndexPath(row: common + row, section: 0))
+                case .insert(let row, _, _): added.append(IndexPath(row: common + row, section: 0))
+                }
+            }
+            for i in current.indices where previous.contains(where: { $0.key == new[i].key && $0 != new[i] }) {
+                changed.append(IndexPath(row: i, section: 0))
+            }
             UIView.performWithoutAnimation {
-                table.performBatchUpdates {
-                    table.reloadRows(at: changed.map { IndexPath(row: $0, section: 0) }, with: .none)
-                    let added = (old.count..<new.count).map { IndexPath(row: $0, section: 0) }
-                    table.insertRows(at: added, with: .none)
+                if !moves.isEmpty {
+                    table.performBatchUpdates {
+                        table.deleteRows(at: removed, with: .none)
+                        table.insertRows(at: added, with: .none)
+                    }
+                }
+                if historyCount != nil {
+                    table.reconfigureRows(at: changed)
+                } else {
+                    // A disclosure can change the cell from a single line to a full output panel.
+                    table.reloadRows(at: changed, with: .none)
                 }
             }
         } else {
@@ -993,10 +1019,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard new != rows || jobs != liveJobs else { return }
         let old = items
         let port = following ? nil : viewport()
+        let historyCount = old.count - liveJobs.count
         liveJobs = jobs
         rows = new
         rebuildOutline()
-        applyItems(from: old, keeping: port)
+        applyItems(from: old, streamingAfter: historyCount, keeping: port)
         refreshMatches()
     }
 
@@ -1354,23 +1381,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             progressButton.configuration = config
             let current = s.currentTask.map { ", now: \($0.content)" } ?? ""
             progressButton.accessibilityLabel = "Progress, \(counts.done) of \(counts.total) tasks done\(current)"
-        }
-        let failed = s.failedJobs, running = s.runningJobs
-        jobsButton.isHidden = failed == 0 && running == 0
-        if failed > 0 || running > 0 {
-            var config = UIButton.Configuration.plain()
-            config.image = UIImage(systemName: failed > 0 ? "exclamationmark.triangle.fill" : "terminal")
-            config.baseForegroundColor = failed > 0 ? .systemRed : .secondaryLabel
-            config.buttonSize = .small
-            let active = running > 0 ? "\(running) running" : ""
-            let errors = failed > 0 ? "\(failed) failed" : ""
-            config.title = [active, errors].filter { !$0.isEmpty }.joined(separator: " · ")
-            config.imagePadding = 4
-            config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
-            jobsButton.configuration = config
-            jobsButton.accessibilityLabel = failed > 0
-                ? "\(failed) failed job\(failed == 1 ? "" : "s"), \(running) running"
-                : "\(running) running job\(running == 1 ? "" : "s")"
         }
         todoSheet?.update(s)
     }
@@ -2526,6 +2536,40 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func smokeSubmit() { submit() }
+
+    func smokeRefresh() -> String? {
+        guard var next = snap, let call = next.rows.firstIndex(where: { $0.tool != nil }) else { return "no tool call" }
+        next.rows[call].tool?.job = "bg_1"
+        next.rows[call].tool?.liveJob = "Running · 1s"
+        next.jobDetails = (1...3).map { n in
+            JobDetail(
+                name: "bg_\(n)", kind: "bash", state: "running", task: "make \(n)", output: "", note: "", model: "",
+                ports: [], tools: 0, started: Int64(n), tail: ["step 1"], result: "", progress: "")
+        }
+        func cells() -> [String: UITableViewCell] {
+            table.layoutIfNeeded()
+            var shown: [String: UITableViewCell] = [:]
+            for path in table.indexPathsForVisibleRows ?? [] { shown[items[path.row].key] = table.cellForRow(at: path) }
+            return shown
+        }
+        func update(_ what: String, _ change: () -> Void) -> String? {
+            let before = cells()
+            change()
+            apply(next)
+            let after = cells()
+            let kept = before.keys.filter { after[$0] != nil }
+            guard kept.contains(where: { $0.hasPrefix("live:") }) else { return "\(what): no job card stayed on screen" }
+            let replaced = kept.filter { before[$0] !== after[$0] }.sorted()
+            return replaced.isEmpty ? nil : "\(what) replaced cells: \(replaced.joined(separator: ", "))"
+        }
+        apply(next)
+        return update("job output") {
+            next.rows[call].tool?.liveJob = "Running · 2s"
+            for i in next.jobDetails.indices { next.jobDetails[i].tail.append("step 2") }
+        } ?? update("a new message") {
+            next.rows.append(Row(role: "assistant", text: "Still building.", tool: nil, images: []))
+        }
+    }
 
     private func shownArtifact() -> ArtifactViewController? {
         (presentedViewController as? UINavigationController)?.topViewController as? ArtifactViewController

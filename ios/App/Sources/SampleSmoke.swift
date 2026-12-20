@@ -32,14 +32,24 @@ enum SampleSmoke {
                 guard AppModel.shared.isDemo, list.smokeListed.count >= 2,
                       list.smokeFooter?.contains("Simulated") == true else { return }
                 if stage == "list" { finish("offline agents and guidance"); return }
-                guard list.smokeListed.contains("notes-sync") else { return }
-                selected = "notes-sync"
-                list.smokeSelect(id: "notes-sync")
+                let id = stage == "refresh" ? "release-docs" : "notes-sync"
+                guard list.smokeListed.contains(id) else { return }
+                selected = id
+                list.smokeSelect(id: id)
                 return
             }
             guard let workspace = nav.viewControllers.compactMap({ $0 as? WorkspaceViewController }).last, let selected,
                   let pane = workspace.smokePane(selected), let snap = pane.smokeSnapshot,
                   snap.ready, !snap.rows.isEmpty else { return }
+            if stage == "refresh" {
+                if let problem = pane.smokeRefresh() {
+                    timer.invalidate()
+                    SmokeConfig.fail(problem)
+                } else {
+                    finish("cells survive background command updates")
+                }
+                return
+            }
             if reviewing {
                 guard pane.navigationController?.transitionCoordinator == nil,
                       let table = nav.view.smokeFind("inspectionReview") as? UITableView else { return }
