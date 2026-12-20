@@ -273,8 +273,8 @@ enum Reply {
 }
 
 enum Work {
-    Prompt(String),
-    Steer(String),
+    Prompt(UserInput),
+    Steer(UserInput),
     Resume(Next, Reply),
 }
 
@@ -425,8 +425,8 @@ impl Session {
         let mut queued = QueueState::default();
         for work in &self.queue {
             match work {
-                Work::Prompt(t) => queued.follow_up.push(UserInput::from(t.clone())),
-                Work::Steer(t) => queued.steer.push(UserInput::from(t.clone())),
+                Work::Prompt(t) => queued.follow_up.push(t.clone()),
+                Work::Steer(t) => queued.steer.push(t.clone()),
                 Work::Resume(..) => {}
             }
         }
@@ -456,14 +456,14 @@ impl Session {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::Prompt(i) | Command::FollowUp(i) => self.queue.push_back(Work::Prompt(i.text)),
+            Command::Prompt(i) | Command::FollowUp(i) => self.queue.push_back(Work::Prompt(i)),
             Command::Steer(i) => {
                 let at = self.queue.iter().position(|w| matches!(w, Work::Prompt(_))).unwrap_or(self.queue.len());
-                self.queue.insert(at, Work::Steer(i.text));
+                self.queue.insert(at, Work::Steer(i));
             }
             Command::Interrupt(i) => {
                 self.cancel();
-                self.queue.push_front(Work::Prompt(i.text));
+                self.queue.push_front(Work::Prompt(i));
             }
             Command::Cancel => self.cancel(),
             Command::Mode { name, prompt } => {
@@ -472,7 +472,7 @@ impl Session {
                 } else {
                     self.mode = Some(name);
                     if let Some(p) = prompt {
-                        self.queue.push_back(Work::Prompt(p));
+                        self.queue.push_back(Work::Prompt(p.into()));
                     }
                 }
             }
@@ -500,8 +500,8 @@ impl Session {
                     .iter()
                     .rposition(|w| matches!(w, Work::Steer(_)))
                     .or_else(|| self.queue.iter().rposition(|w| matches!(w, Work::Prompt(_))));
-                if let Some(Work::Prompt(text) | Work::Steer(text)) = at.and_then(|i| self.queue.remove(i)) {
-                    self.push_event(AgentEvent::QueuePopped(UserInput::from(text)));
+                if let Some(Work::Prompt(input) | Work::Steer(input)) = at.and_then(|i| self.queue.remove(i)) {
+                    self.push_event(AgentEvent::QueuePopped(input));
                 }
             }
             _ => self.notice("That command is not part of the demo workspace."),
@@ -552,7 +552,7 @@ impl State {
         let mut s = Session::new(&id, &e.title, &e.cwd, "main", 0, Topic::Open);
         s.path = e.path;
         let steps = vec![
-            Step::Prompt(e.first_prompt),
+            Step::Prompt(e.first_prompt.into()),
             Step::Start,
             Step::Text(format!(
                 "{} Picking up where we stopped: the work is committed and nothing is pending.",
@@ -612,7 +612,7 @@ impl State {
 // ---------------------------------------------------------------- scripted turns
 
 enum Step {
-    Prompt(String),
+    Prompt(UserInput),
     Start,
     Text(String),
     Thinking(String),
@@ -640,11 +640,11 @@ fn tool(name: &'static str, args: Value, out: &str) -> Step {
 
 fn apply(s: &mut Session, files: &mut Files, step: Step) {
     match step {
-        Step::Prompt(text) => {
+        Step::Prompt(input) => {
             if s.title.is_empty() {
-                s.title = clip(&text, 60);
+                s.title = clip(&input.text, 60);
             }
-            s.push_event(AgentEvent::user_prompt(text));
+            s.push_event(AgentEvent::prompt_of(&input));
         }
         Step::Start => {
             s.running = true;
@@ -781,13 +781,13 @@ impl Step {
 
 fn plan(s: &Session, files: &Files, work: Work) -> Vec<Step> {
     match work {
-        Work::Prompt(text) | Work::Steer(text) => {
+        Work::Prompt(input) | Work::Steer(input) => {
             let waiting = !s.pending.is_empty();
-            let mut v = vec![Step::Prompt(text.clone())];
+            let body = answer(s, files, &input.text, waiting);
+            let mut v = vec![Step::Prompt(input)];
             if !waiting {
                 v.push(Step::Start);
             }
-            let body = answer(s, files, &text, waiting);
             let open = matches!(
                 body.last(),
                 Some(Step::Ask { .. } | Step::AskMany { .. } | Step::Approve { .. } | Step::Review { .. })

@@ -48,11 +48,22 @@ impl Transcript {
             AgentEvent::BlockEnd | AgentEvent::TurnStart | AgentEvent::TurnMark { .. } | AgentEvent::TurnEnd { .. } => {
                 self.close_prose();
             }
-            AgentEvent::UserPrompt { text, command, .. } => {
+            AgentEvent::UserPrompt { text, command, images } => {
                 let text = if command.is_none() { head(text, PROSE) } else { String::new() };
                 let command = command.map(|s| head(s, PROSE));
-                let bytes = text.len() + command.as_ref().map_or(0, String::len);
-                self.push(AgentEvent::UserPrompt { text, command, images: Vec::new() }, bytes);
+                let mut bytes = text.len() + command.as_ref().map_or(0, String::len);
+                let images = images
+                    .iter()
+                    .take(16)
+                    .map(|image| {
+                        let mut meta = crate::image::metadata(image);
+                        meta.mime_type = head(meta.mime_type, 128);
+                        meta.blob = head(meta.blob, 128);
+                        bytes += std::mem::size_of_val(&meta) + meta.mime_type.len() + meta.blob.len();
+                        meta
+                    })
+                    .collect();
+                self.push(AgentEvent::UserPrompt { text, command, images }, bytes);
             }
             AgentEvent::ToolCallStart { id, name, builtin } if id.len() <= 768 => {
                 let name = head(name, 1024 - id.len());

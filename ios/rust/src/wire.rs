@@ -7,6 +7,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus};
 use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
@@ -22,7 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::tools::{Call, ToolRun, ToolStatus};
-use crate::{Approval, Row, SecretPrompt, Snapshot};
+use crate::{Approval, Row, SecretPrompt, Snapshot, TranscriptImage};
 
 mod requests;
 #[cfg(test)]
@@ -118,6 +119,12 @@ const MAX_OPEN_CALLS: usize = 256;
 const MAX_ROW_BYTES: usize = 256 << 10;
 pub const MAX_PROMPT_BYTES: usize = 64 << 10;
 const TRANSCRIPT_BYTES: usize = 2 << 20;
+pub(crate) const IMAGE_MAX: usize = 5 << 20;
+/// Every snapshot copies the inline images, so only small ones travel in it, the newest first; the rest are loaded
+/// by hash.
+const INLINE_IMAGE_MAX: usize = 256 << 10;
+const INLINE_IMAGES_MAX: usize = 1 << 20;
+const MAX_ROW_IMAGES: usize = 16;
 const CLIENT_MIN: u32 = if MIN_WIRE > RECEIPT_WIRE { MIN_WIRE } else { RECEIPT_WIRE };
 /// An approval is offered only when its whole text fits here.
 const MAX_APPROVAL_BYTES: usize = 16 << 10;
@@ -890,9 +897,32 @@ impl Model {
         self.trim();
     }
 
+    fn user_row(&mut self, text: String, images: Vec<Image>) {
+        self.row("user", text);
+        if !images.is_empty()
+            && let Some(row) = self.rows.last_mut()
+        {
+            self.bytes -= row.weight();
+            row.images = images.into_iter().take(MAX_ROW_IMAGES).map(transcript_image).collect();
+            self.bytes += row.weight();
+            self.trim_images();
+            self.trim();
+        }
+    }
+
+    fn trim_images(&mut self) {
+        let mut held = 0;
+        for image in self.rows.iter_mut().rev().flat_map(|row| row.images.iter_mut().rev()) {
+            held += image.data.len();
+            if held > INLINE_IMAGES_MAX {
+                image.data = Vec::new();
+            }
+        }
+    }
+
     fn tool_row(&mut self, run: ToolRun) {
         self.open = false;
-        let row = Row { role: "tool".into(), text: run.line(), tool: Some(run) };
+        let row = Row { role: "tool".into(), text: run.line(), tool: Some(run), images: Vec::new() };
         self.bytes += row.weight();
         self.rows.push(row);
         self.trim();
@@ -1143,6 +1173,7 @@ impl Model {
         self.rows.retain(|r| !stale(r));
         self.bytes = self.bytes - bytes + page.bytes;
         self.rows.splice(0..0, page.rows);
+        self.trim_images();
         for (id, call) in page.calls {
             if self.calls.len() < MAX_OPEN_CALLS {
                 self.calls.entry(id).or_insert(call);
@@ -1451,14 +1482,14 @@ impl Model {
                 };
                 self.row("woken", format!("Turn started without a prompt{why}"));
             }
-            AgentEvent::UserPrompt { text, command, .. } => {
+            AgentEvent::UserPrompt { text, command, images } => {
                 self.failed = false;
                 let shown = command.unwrap_or_else(|| match skill_call(&text) {
                     Some(call) if call.args.is_empty() => format!("/skill:{}", call.name),
                     Some(call) => format!("/skill:{} {}", call.name, call.args),
                     None => text,
                 });
-                self.row("user", shown)
+                self.user_row(shown, images)
             }
             AgentEvent::Thinking(t) => self.text("thinking", &crate::tools::strip(&t)),
             AgentEvent::Text(t) => {
@@ -1636,6 +1667,22 @@ fn truncate(text: &mut String) {
         text.push_str("… [truncated]");
         text.shrink_to_fit();
     }
+}
+
+/// An image of a prompt as the transcript keeps it. The host names a stored image by the SHA-256 of its bytes, so one
+/// that arrives inline can still be asked for once its bytes are dropped here.
+fn transcript_image(image: Image) -> TranscriptImage {
+    if let Some(hash) = mu_base::image::blob_hash(&image.data) {
+        return TranscriptImage { blob: hash.to_owned(), data: Vec::new() };
+    }
+    if image.data.is_empty() {
+        return TranscriptImage { blob: image.blob, data: Vec::new() };
+    }
+    let Some(data) = STANDARD.decode(&image.data).ok().filter(|d| d.len() <= IMAGE_MAX) else {
+        return TranscriptImage::default();
+    };
+    let blob = mu_base::image::hash_of(&data);
+    TranscriptImage { blob, data: if data.len() <= INLINE_IMAGE_MAX { data } else { Vec::new() } }
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -2050,6 +2097,43 @@ mod tests {
         rig.agent.event(command_end("a", "made")).await;
         let s = rig.until(|s| s.rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.output == "made"))).await;
         assert_eq!(only_tool(&s).status, ToolStatus::Done);
+    }
+
+    #[test]
+    fn a_prompts_images_reach_its_row_inline_when_small_and_by_hash_otherwise() {
+        let prompt = |images| AgentEvent::UserPrompt { text: "see".into(), images, command: None };
+        let image =
+            |data: &[u8]| Image { data: STANDARD.encode(data), mime_type: "image/png".into(), ..Image::default() };
+        let hash = "a".repeat(64);
+        let mut model = Model::new();
+        model.event(prompt(vec![
+            image(b"abc"),
+            image(&vec![1; INLINE_IMAGE_MAX + 1]),
+            Image { blob: hash.clone(), bytes: 9, mime_type: "image/png".into(), ..Image::default() },
+            Image { data: format!("blob:sha256:{hash}"), mime_type: "image/png".into(), ..Image::default() },
+        ]));
+        let images = model.snapshot().rows[0].images.clone();
+        assert_eq!(images[0].data, b"abc");
+        assert_eq!(images[0].blob, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(images[1].data.is_empty() && images[1].blob.len() == 64);
+        for by_hash in &images[2..] {
+            assert_eq!(by_hash, &TranscriptImage { blob: hash.clone(), data: Vec::new() });
+        }
+    }
+
+    #[test]
+    fn inline_image_bytes_are_bounded_across_the_transcript_oldest_dropped_first() {
+        let data = STANDARD.encode(vec![1; INLINE_IMAGE_MAX]);
+        let mut model = Model::new();
+        let count = INLINE_IMAGES_MAX / INLINE_IMAGE_MAX + 1;
+        for n in 0..count {
+            let images = vec![Image { data: data.clone(), mime_type: "image/png".into(), ..Image::default() }];
+            model.event(AgentEvent::UserPrompt { text: n.to_string(), images, command: None });
+        }
+        let rows = model.snapshot().rows;
+        assert_eq!(rows.len(), count, "image bytes do not push rows out");
+        assert!(rows[0].images[0].data.is_empty() && !rows[0].images[0].blob.is_empty());
+        assert!(rows[1..].iter().all(|r| r.images[0].data.len() == INLINE_IMAGE_MAX));
     }
 
     #[test]

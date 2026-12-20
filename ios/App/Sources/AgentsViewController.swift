@@ -97,6 +97,60 @@ private final class AgentListCell: UITableViewCell {
     }
 }
 
+private final class RecentSectionHeader: UITableViewHeaderFooterView {
+    static let reuse = "recentHeader"
+    private let button = UIButton(type: .system)
+    private let title = UILabel()
+    private let chevron = UIImageView()
+    private var onToggle: (() -> Void)?
+
+    override init(reuseIdentifier: String?) {
+        super.init(reuseIdentifier: reuseIdentifier)
+        title.font = .preferredFont(forTextStyle: .footnote)
+        title.adjustsFontForContentSizeCategory = true
+        title.textColor = .secondaryLabel
+        chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
+        chevron.tintColor = .secondaryLabel
+        chevron.contentMode = .center
+
+        let row = UIStackView(arrangedSubviews: [title, chevron])
+        row.alignment = .center
+        row.spacing = 6
+        row.isUserInteractionEnabled = false
+        row.accessibilityElementsHidden = true
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        button.accessibilityIdentifier = "recentSectionToggle"
+        button.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.addSubview(row)
+        contentView.addSubview(button)
+        let minHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        minHeight.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            minHeight,
+            button.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            button.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            button.topAnchor.constraint(equalTo: contentView.topAnchor),
+            button.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.leadingAnchor),
+            row.trailingAnchor.constraint(lessThanOrEqualTo: contentView.layoutMarginsGuide.trailingAnchor),
+            row.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 14),
+            row.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(count: Int, expanded: Bool, onToggle: @escaping () -> Void) {
+        self.onToggle = onToggle
+        title.text = "RECENT · \(count)"
+        chevron.image = UIImage(systemName: expanded ? "chevron.down" : "chevron.right")
+        button.accessibilityLabel = "Recent · \(count)"
+        button.accessibilityValue = expanded ? "expanded" : "collapsed"
+    }
+}
+
 final class AgentsViewController: UITableViewController, UISearchResultsUpdating {
     private let agents: [Agent]
     private let scope: String
@@ -113,6 +167,8 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     }
     /// The sections on screen: agents by what they need from the reader, then ended sessions; empty ones are absent.
     private var blocks: [Block] = []
+    private var recentExpanded = false
+    private var showRecent: Bool { recentExpanded || !query.isEmpty }
     private var query = ""
     private var message: String?
     private var hasOverview: Bool
@@ -161,6 +217,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         super.viewDidLoad()
         tableView.accessibilityIdentifier = "agents"
         tableView.register(AgentListCell.self, forCellReuseIdentifier: AgentListCell.reuse)
+        tableView.register(RecentSectionHeader.self, forHeaderFooterViewReuseIdentifier: RecentSectionHeader.reuse)
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 56
         relative.unitsStyle = .abbreviated
@@ -270,6 +327,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             case .success:
                 self.destination = d.name
                 self.recents = RecentDirectories(scope: Self.recentScope(self.scope, d.name))
+                self.recentExpanded = false
                 self.full = Overview(agents: [], ended: [], warnings: [])
                 self.message = d.note.isEmpty ? nil : d.note
                 self.hasOverview = false
@@ -450,15 +508,30 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch blocks[section] {
         case .agents(let group): return agents(group).count
-        case .ended: return shown.ended.count
+        case .ended: return showRecent ? shown.ended.count : 0
         }
     }
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch blocks[section] {
         case .agents(let group): return "\(group.title) · \(agents(group).count)"
-        case .ended: return "Recent · \(shown.ended.count)"
+        case .ended: return query.isEmpty ? nil : "Recent · \(shown.ended.count)"
         }
+    }
+
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        guard case .ended = blocks[section], query.isEmpty else { return nil }
+        let header = tableView.dequeueReusableHeaderFooterView(withIdentifier: RecentSectionHeader.reuse) as! RecentSectionHeader
+        header.configure(count: shown.ended.count, expanded: recentExpanded) { [weak self] in
+            self?.toggleRecent()
+        }
+        return header
+    }
+
+    private func toggleRecent() {
+        recentExpanded.toggle()
+        guard let section = blocks.firstIndex(of: .ended) else { return }
+        tableView.reloadSections(IndexSet(integer: section), with: .automatic)
     }
 
     private var listMessage: String? {

@@ -452,6 +452,23 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_preserves_prompt_image_references_without_payloads() {
+        let hash = "a".repeat(64);
+        let image = crate::message::Image {
+            data: format!("blob:sha256:{hash}"),
+            mime_type: "image/png".into(),
+            ..Default::default()
+        };
+        let blocks = Catchup::new().snapshot_blocks(vec![AgentEvent::UserPrompt {
+            text: "look".into(),
+            command: None,
+            images: vec![image],
+        }]);
+        assert!(matches!(&blocks[0][..], [AgentEvent::UserPrompt { images, .. }]
+            if images.len() == 1 && images[0].blob == hash && images[0].data.is_empty()));
+    }
+
+    #[test]
     fn snapshot_assembles_tool_blocks_and_prose_without_state_or_requests() {
         let mut c = Catchup::new();
         start(&mut c, "entry");

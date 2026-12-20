@@ -43,16 +43,28 @@ pub struct Row {
     pub text: String,
     /// The call a `tool` row stands for; its `text` is the one-line form of it.
     pub tool: Option<tools::ToolRun>,
+    /// The images a `user` row's prompt carried.
+    pub images: Vec<TranscriptImage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct TranscriptImage {
+    /// The hash the agent's host stores the image under, for `transcript_image`; empty when there is none.
+    pub blob: String,
+    /// The bytes of a small image that arrived inline; empty means load them by `blob`.
+    pub data: Vec<u8>,
 }
 
 impl Row {
     pub(crate) fn text(role: &str, text: impl Into<String>) -> Self {
-        Self { role: role.into(), text: text.into(), tool: None }
+        Self { role: role.into(), text: text.into(), tool: None, images: Vec::new() }
     }
 
-    /// Bytes this row holds, for the transcript's bound.
+    /// Bytes this row holds, for the transcript's bound. Image bytes have their own (`INLINE_IMAGES_MAX`).
     pub(crate) fn weight(&self) -> usize {
-        self.text.len() + self.tool.as_ref().map_or(0, tools::ToolRun::weight)
+        self.text.len()
+            + self.tool.as_ref().map_or(0, tools::ToolRun::weight)
+            + self.images.iter().map(|i| i.blob.len() + std::mem::size_of::<TranscriptImage>()).sum::<usize>()
     }
 }
 

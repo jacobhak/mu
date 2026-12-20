@@ -13,8 +13,10 @@ final class ComposerDecisionsUITests: XCTestCase {
     func testModelSheetSearchesTheWholeCatalogueAndSwitches() {
         launch()
         open("release-docs")
-        let model = menuItem(NSPredicate(format: "label BEGINSWITH %@", "Model: "))
-        shot("19-session-menu")
+        let model = app.buttons["model"]
+        XCTAssertTrue(model.waitForExistence(timeout: 20))
+        XCTAssertTrue(model.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+        shot("19-composer-selectors")
         model.tap()
         let picker = app.tables["picker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 10), "model sheet did not open")
@@ -29,7 +31,30 @@ final class ComposerDecisionsUITests: XCTestCase {
         shot("21-models-found")
         row.tap()
         XCTAssertTrue(picker.waitForNonExistence(timeout: 10), "the sheet stayed open after choosing")
-        _ = menuItem(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Model: ", "Lab 58"))
+        XCTAssertTrue(model.wait(for: \.label, toEqual: "Model: Lab 58", timeout: 10))
+    }
+
+    func testComposerSelectorsSitUnderAnAlignedDraft() {
+        launch()
+        open("release-docs")
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        let attach = app.buttons["attach"]
+        let model = app.buttons["model"]
+        let thinking = app.buttons["thinking"]
+        XCTAssertTrue(thinking.waitForExistence(timeout: 10))
+        XCTAssertTrue(thinking.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+        XCTAssertTrue(attach.isHittable && model.isHittable && thinking.isHittable)
+        XCTAssertGreaterThanOrEqual(attach.frame.width, 44, "the paperclip is cramped: \(attach.frame)")
+        XCTAssertEqual(input.frame.minX, attach.frame.maxX, accuracy: 1, "the draft drifts from the paperclip")
+        XCTAssertEqual(input.frame.midY, attach.frame.midY, accuracy: 1, "the draft and paperclip are not level")
+        XCTAssertGreaterThanOrEqual(model.frame.minY, input.frame.maxY - 1, "Model is not under the draft")
+        XCTAssertLessThanOrEqual(model.frame.maxX, thinking.frame.minX + 1, "the selectors overlap")
+        shot("26e-composer-selectors")
+
+        thinking.tap()
+        app.buttons["Low"].tap()
+        XCTAssertTrue(thinking.wait(for: \.label, toEqual: "Thinking: low", timeout: 10))
     }
 
     func testCommandSheetRunsAModeAndLeavesIt() {
@@ -115,7 +140,7 @@ final class ComposerDecisionsUITests: XCTestCase {
         XCTAssertTrue(queue.waitForNonExistence(timeout: 15), "Clear All left the queue")
     }
 
-    func testBusyComposerIsOnlyAttachDraftAndRoundSend() {
+    func testBusyComposerKeepsSelectorsBelowDraft() {
         launch()
         open("notes-sync")
         let input = app.textViews["input"]
@@ -128,14 +153,14 @@ final class ComposerDecisionsUITests: XCTestCase {
         XCTAssertTrue(attach.isHittable && send.isHittable && stop.isHittable)
         XCTAssertEqual(send.frame.width, send.frame.height, accuracy: 1, "Send is not round: \(send.frame)")
         XCTAssertLessThanOrEqual(stop.frame.maxY, input.frame.minY, "Stop crowds the draft")
-        XCTAssertGreaterThan(input.frame.width, app.frame.width * 0.6, "controls crowd the draft: \(input.frame)")
-        for id in ["queueAfterTurn", "model", "thinking", "mode"] {
+        XCTAssertGreaterThan(input.frame.width, app.tables["transcript"].frame.width * 0.6, "controls crowd the draft: \(input.frame)")
+        for id in ["queueAfterTurn", "mode"] {
             XCTAssertFalse(app.buttons[id].exists, "\(id) is still outside the menu")
         }
+        XCTAssertTrue(app.buttons["model"].isHittable && app.buttons["thinking"].isHittable)
         XCTAssertTrue(app.navigationBars.buttons["review"].isHittable)
         shot("26b-composer-busy")
         _ = menuItem(NSPredicate(format: "label BEGINSWITH %@", "Queue after this turn"))
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Model: ")).firstMatch.exists)
         shot("26c-composer-menu")
     }
 

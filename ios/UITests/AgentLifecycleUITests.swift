@@ -20,6 +20,33 @@ final class AgentLifecycleUITests: XCTestCase {
         XCTAssertTrue(app.tables["transcript"].waitForExistence(timeout: 10))
     }
 
+    func testRecentSectionStartsCollapsedAndToggles() {
+        let app = sample()
+        let toggle = app.buttons["recentSectionToggle"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10))
+        XCTAssertEqual(toggle.value as? String, "collapsed")
+        let recentCell = app.cells["ended-c19f7a"]
+        XCTAssertFalse(recentCell.exists)
+
+        let collapsedShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        collapsedShot.name = "40-recent-collapsed"
+        collapsedShot.lifetime = .keepAlways
+        add(collapsedShot)
+
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "expanded")
+        XCTAssertTrue(recentCell.waitForExistence(timeout: 5))
+
+        let expandedShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        expandedShot.name = "41-recent-expanded"
+        expandedShot.lifetime = .keepAlways
+        add(expandedShot)
+
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "collapsed")
+        XCTAssertTrue(recentCell.waitForNonExistence(timeout: 5))
+    }
+
     func testStoppedSessionMovesToRecentAndCanBeResumed() {
         let app = sample()
         let live = app.cells["agent-release-docs"]

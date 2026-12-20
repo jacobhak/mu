@@ -171,7 +171,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         foldButton.translatesAutoresizingMaskIntoConstraints = false
         foldButton.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
         turnPlacement = [
-            foldButton.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 4),
+            foldButton.trailingAnchor.constraint(equalTo: bubble.leadingAnchor),
+            foldButton.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor),
             foldButton.topAnchor.constraint(equalTo: contentView.topAnchor),
             foldButton.widthAnchor.constraint(equalToConstant: 44),
             foldButton.heightAnchor.constraint(equalToConstant: 44),
@@ -256,7 +257,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             let size = (row.text as NSString).size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .body)])
             leading.constant = 56
             leading.priority = UILayoutPriority(750)
-            promptWidth.constant = ceil(size.width) + pad.left + pad.right + 1
+            promptWidth.constant = max(ceil(size.width), row.images.isEmpty ? 0 : 240) + pad.left + pad.right + 1
             trailing.priority = UILayoutPriority(999)
             radius = 14
             body.linkTextAttributes = [.foregroundColor: UIColor.tintColor, .underlineStyle: NSUnderlineStyle.single.rawValue]
@@ -311,7 +312,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             case .text(let value):
                 if index == 0 {
                     _ = display(value, in: body)
-                    body.isHidden = row.role == "thinking" && disclosure?.open == false
+                    body.isHidden = (row.role == "thinking" && disclosure?.open == false) || (row.text.isEmpty && !row.images.isEmpty)
                     continue
                 }
                 block = display(value, in: messageTextView())
@@ -362,6 +363,19 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                 column.insertArrangedSubview(foldButton, at: 1)
             }
         }
+    }
+
+    func addImage() -> UIButton {
+        var config = UIButton.Configuration.plain()
+        config.showsActivityIndicator = true
+        config.contentInsets = .zero
+        let button = UIButton(configuration: config)
+        button.accessibilityIdentifier = "transcriptImage"
+        button.accessibilityLabel = "Loading attached image"
+        button.heightAnchor.constraint(equalToConstant: 120).isActive = true
+        column.addArrangedSubview(button)
+        extraBlocks.append(button)
+        return button
     }
 
     private static func italicize(_ text: NSMutableAttributedString) {
@@ -481,9 +495,9 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
             row.topAnchor.constraint(greaterThanOrEqualTo: header.topAnchor, constant: 4),
             row.bottomAnchor.constraint(lessThanOrEqualTo: header.bottomAnchor, constant: -4),
             row.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -6),
+            row.trailingAnchor.constraint(lessThanOrEqualTo: header.trailingAnchor, constant: -6),
             icon.widthAnchor.constraint(equalToConstant: 20),
-            metaLabel.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor, multiplier: 0.45),
+            metaLabel.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor, multiplier: 0.45),
         ])
     }
 
@@ -545,6 +559,7 @@ final class ComposerTextView: UITextView {
     var onSuggestionStep: ((Int) -> Void)?
 
     private let placeholderLabel = UILabel()
+    private var placeholderTop: NSLayoutConstraint?
     private var lastWidth: CGFloat = 0
 
     override var text: String! {
@@ -561,7 +576,8 @@ final class ComposerTextView: UITextView {
         layer.cornerRadius = 22
         layer.cornerCurve = .continuous
         backgroundColor = .secondarySystemBackground
-        textContainerInset = UIEdgeInsets(top: 11, left: 12, bottom: 11, right: 12)
+        // No leading inset: the paperclip button beside the view already leaves the gap.
+        textContainerInset = UIEdgeInsets(top: 11, left: 0, bottom: 11, right: 12)
         returnKeyType = .default
         placeholderLabel.text = "Message"
         placeholderLabel.font = .preferredFont(forTextStyle: .body)
@@ -570,15 +586,28 @@ final class ComposerTextView: UITextView {
         placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
         placeholderLabel.isUserInteractionEnabled = false
         addSubview(placeholderLabel)
+        let top = placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: textContainerInset.top)
         NSLayoutConstraint.activate([
-            placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 17),
-            placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: textContainerInset.top),
+            placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: textContainer.lineFragmentPadding),
+            top,
         ])
+        placeholderTop = top
+        centerFirstLine()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: ComposerTextView, _) in view.refresh() }
+    }
+
+    private func centerFirstLine() {
+        let inset = max(11, (44 - (font?.lineHeight ?? 22)) / 2)
+        guard textContainerInset.top != inset else { return }
+        textContainerInset.top = inset
+        textContainerInset.bottom = inset
+        placeholderTop?.constant = inset
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     func refresh() {
+        centerFirstLine()
         placeholderLabel.isHidden = !(text ?? "").isEmpty
         let maxHeight = (font?.lineHeight ?? 20) * 6 + textContainerInset.top + textContainerInset.bottom
         let width = bounds.width > 0 ? bounds.width : 200

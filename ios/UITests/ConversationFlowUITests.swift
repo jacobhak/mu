@@ -11,6 +11,29 @@ final class ConversationFlowUITests: XCTestCase {
         app = XCUIApplication()
     }
 
+    func testPromptImageOpensFromTranscript() {
+        app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSeedAttachment"]
+        app.launch()
+        let table = app.tables["transcript"]
+        let send = app.buttons["send"]
+        XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 15))
+        send.tap()
+        let image = table.buttons["transcriptImage"].firstMatch
+        XCTAssertTrue(image.waitForExistence(timeout: 10))
+        reveal(image, in: table)
+        XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 10))
+        if app.frame.width > 760 {
+            XCTAssertEqual(table.frame.midX, app.frame.midX, accuracy: 2)
+            XCTAssertLessThan(table.frame.width, app.frame.width)
+            XCTAssertEqual(app.buttons["attach"].frame.minX - table.frame.minX,
+                           table.frame.maxX - app.buttons["send"].frame.maxX, accuracy: 3)
+        }
+        shot("prompt-image")
+        image.tap()
+        XCTAssertTrue(app.images["artifactImageView"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["removeFromPreview"].exists)
+    }
+
     /// Enters through the Connect screen and the agent list; the other tests launch straight into their agent.
     func testFailedToolDetails() {
         app.launch()

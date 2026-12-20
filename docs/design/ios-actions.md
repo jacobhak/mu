@@ -65,7 +65,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | reply.block_prev reply.block_next | excluded | Prompt navigation does not step through every block. |
 | reply.prev_reply reply.next_reply | excluded | Jump targets are prompts, not assistant replies. |
 | reply.open_in_tile view.ToolOutput | excluded | Details expand inline, not in an independent output tile. |
-| reply.quick_look | excluded | Quick Look is not wired to transcript images. |
+| reply.quick_look | ConversationFlowUITests.testPromptImageOpensFromTranscript | Tap a sent prompt image to open the zoom viewer. |
 | agents.Open tile.Agents palette.AttachAgent | AgentsViewController.open | Open a session from the agent list. |
 | agents.OpenAs | Workspace.open | Replace the current agent or open beside it on iPad; no tabs. |
 | agents.Close | excluded | The agent list is the workspace entry point, not a closable tile. |
@@ -187,7 +187,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.TogglePr session.OpenPrRef | excluded | Neither a PR badge nor a linked reference opens a GitHub panel. |
 | session.ReloadConfig | excluded | No command reloads desktop configuration on the device. |
 | session.OpenBlock | excluded | A transcript block cannot occupy an independent pane. |
-| session.QuickLook | excluded | The attachment viewer cannot fetch transcript image blobs. |
+| session.QuickLook | ConversationFlowUITests.testPromptImageOpensFromTranscript | Preview images attached to prompts, not tool output. |
 | session.HostFileWritten | excluded | The file viewer is read-only and has no write-back event. |
 | session.Remote | AgentsViewController.refreshDestinations | List host destinations separately from the desktop remote command. |
 | session.Move | excluded | The workspace cannot transfer sessions between hosts. |

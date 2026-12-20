@@ -100,7 +100,7 @@ struct Outline {
             let summary = bash && !job.task.isEmpty ? "$ \(job.task)" : job.progress
             let output = tail.isEmpty ? job.output : tail.joined(separator: "\n")
             let text = [summary, output].filter { !$0.isEmpty }.joined(separator: "\n")
-            let row = Row(role: "job", text: text.isEmpty ? title : text, tool: nil)
+            let row = Row(role: "job", text: text.isEmpty ? title : text, tool: nil, images: [])
             index[key] = items.count
             items.append(OutlineItem(
                 key: key, kind: .liveJob(title), own: [], rows: [row], all: [], ancestors: [],

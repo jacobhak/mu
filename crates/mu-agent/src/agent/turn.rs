@@ -298,17 +298,18 @@ impl Agent {
         let mut st = LoopState::default();
         loop {
             self.apply_pending_model();
-            let claude_limit = if self.model.model.is_claude_code() {
-                match self.run_claude_loop(cancel).await {
-                    Ok(flow) => return flow,
-                    Err(limit) => Some(limit),
-                }
+            let runtime_limit = if self.model.model.is_claude_code() {
+                Some(self.run_claude_loop(cancel).await)
+            } else if self.model.model.is_antigravity() {
+                Some(self.run_antigravity_loop(cancel).await)
             } else {
                 None
             };
-            if self.model.model.is_antigravity() {
-                return self.run_antigravity_loop(cancel).await;
-            }
+            let runtime_limit = match runtime_limit {
+                Some(Ok(flow)) => return flow,
+                Some(Err(limit)) => Some(limit),
+                None => None,
+            };
             if self.model.model.is_codex() {
                 return self.run_codex_loop(cancel).await;
             }
@@ -343,7 +344,7 @@ impl Agent {
             }
             // Held until the reply ends: a reply that turns out to be a dismissal is never shown.
             let answering_reminder = self.messages.ends_with_reminder();
-            let (reply, dismissed) = self.stream_failover(cancel, answering_reminder, claude_limit).await;
+            let (reply, dismissed) = self.stream_failover(cancel, answering_reminder, runtime_limit).await;
             let msg = match reply {
                 Ok(m) => m,
                 Err(ProviderError::Aborted) => return Flow::Aborted,
@@ -423,7 +424,7 @@ impl Agent {
         &mut self,
         cancel: &CancellationToken,
         answering_reminder: bool,
-        mut claude_limit: Option<String>,
+        mut runtime_limit: Option<String>,
     ) -> (Result<Message, ProviderError>, bool) {
         self.sync_reloaded_config();
         let chain = self.model.chain.clone();
@@ -444,7 +445,7 @@ impl Agent {
                 return (Err(ProviderError::Aborted), false);
             }
             let threshold = chain.as_ref().map(|c| std::time::Duration::from_millis(c.threshold_ms));
-            let result = match claude_limit.take() {
+            let result = match runtime_limit.take() {
                 Some(msg) => (Err(ProviderError::RateLimit { msg, retry_after: None }), false),
                 None => self.stream_reply(cancel, answering_reminder, &candidate, threshold).await,
             };
