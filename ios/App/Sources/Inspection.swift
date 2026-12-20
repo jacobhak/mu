@@ -1,7 +1,10 @@
 import UIKit
 
-/// An inspector beside the conversation needs room for both; a narrower session (a half-width pane too) pushes it.
 private let sideBySideWidth: CGFloat = 700
+
+private func canShowInspectionBeside(_ host: SessionViewController) -> Bool {
+    host.traitCollection.horizontalSizeClass == .regular && host.view.bounds.width >= sideBySideWidth
+}
 
 func showInspection(from: SessionViewController, agent: Agent, model: SessionModel, tab: Int = 0) {
     let host = from
@@ -9,6 +12,9 @@ func showInspection(from: SessionViewController, agent: Agent, model: SessionMod
     let content = InspectionViewController(agent: agent, model: model, tab: tab) { [weak host] text in
         guard let host else { return }
         host.addFeedback(text)
+        if let panel = host.children.compactMap({ $0 as? InspectionPanel }).first, panel.isOverlay {
+            panel.close()
+        }
         // On a phone the session sits inside a workspace controller that is the one on the stack.
         var owner: UIViewController = host
         while let up = owner.parent, up !== host.navigationController { owner = up }
@@ -16,24 +22,18 @@ func showInspection(from: SessionViewController, agent: Agent, model: SessionMod
             nav.popToViewController(owner, animated: true)
         }
     }
-    guard from.traitCollection.horizontalSizeClass == .regular, from.view.bounds.width >= sideBySideWidth else {
-        if let nav = from.navigationController {
-            nav.pushViewController(content, animated: true)
-        } else {
-            from.present(UINavigationController(rootViewController: content), animated: true)
-        }
-        return
-    }
     if let existing = host.children.compactMap({ $0 as? InspectionPanel }).first {
         existing.show(content)
-    } else {
+    } else if host.traitCollection.userInterfaceIdiom == .pad {
         InspectionPanel(content: content).install(in: host)
+    } else if let nav = host.navigationController {
+        nav.pushViewController(content, animated: true)
+    } else {
+        host.present(UINavigationController(rootViewController: content), animated: true)
     }
 }
 
-func inspectionCodeFont() -> UIFont {
-    UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: 12, weight: .regular))
-}
+func inspectionCodeFont() -> UIFont { MobileStyle.code }
 
 func inspectionMessage(_ error: Error) -> String {
     if case MobileError.Failed(let message) = error { return message }
@@ -64,15 +64,17 @@ class InspectionTableController: UITableViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        statusLabel.font = .preferredFont(forTextStyle: .body)
+        statusLabel.font = MobileStyle.body
         statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
         statusLabel.textAlignment = .center
         retryButton.setTitle("Retry", for: .normal)
+        retryButton.titleLabel?.font = MobileStyle.emphasis
+        retryButton.titleLabel?.adjustsFontForContentSizeCategory = true
         retryButton.addAction(UIAction { [weak self] _ in self?.reload() }, for: .touchUpInside)
         retryButton.accessibilityIdentifier = "inspectionRetry"
-        let retryHeight = retryButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        let retryHeight = retryButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
         retryHeight.priority = .defaultHigh
         retryHeight.isActive = true
         spinner.hidesWhenStopped = true
@@ -81,8 +83,8 @@ class InspectionTableController: UITableViewController {
         spinner.accessibilityIdentifier = "inspectionLoading"
         let stack = UIStackView(arrangedSubviews: [statusLabel, retryButton])
         stack.axis = .vertical
-        stack.spacing = 8
-        stack.layoutMargins = UIEdgeInsets(top: 0, left: 24, bottom: 0, right: 24)
+        stack.spacing = 12
+        stack.directionalLayoutMargins = .init(top: 0, leading: 20, bottom: 0, trailing: 20)
         stack.isLayoutMarginsRelativeArrangement = true
         let background = UIView()
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -99,7 +101,10 @@ class InspectionTableController: UITableViewController {
         tableView.backgroundView = background
         tableView.cellLayoutMarginsFollowReadableWidth = false
         tableView.rowHeight = UITableView.automaticDimension
-        tableView.estimatedRowHeight = 48
+        tableView.estimatedRowHeight = 56
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: InspectionTableController, _) in
+            controller.tableView.reloadData()
+        }
         showStatus(nil)
         reload()
     }
@@ -157,6 +162,7 @@ final class InspectionViewController: UIViewController {
     private let initialTab: Int
     private let feedback: (String) -> Void
     private let segments = UISegmentedControl(items: InspectionViewController.tabs)
+    private lazy var segmentsHeight = segments.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
     private let contentView = UIView()
     private var current: UIViewController?
     private var selectedTab: Int?
@@ -179,37 +185,49 @@ final class InspectionViewController: UIViewController {
         segments.accessibilityIdentifier = "inspectionSegments"
         segments.addAction(UIAction { [weak self] _ in self?.select(self?.segments.selectedSegmentIndex ?? 0) }, for: .valueChanged)
         navigationItem.largeTitleDisplayMode = .never
-        let tabs = UIView()
+        let tabs = UIScrollView()
+        tabs.showsHorizontalScrollIndicator = false
         let divider = UIView()
         divider.backgroundColor = .separator
-        for child in [tabs, contentView] {
+        for child in [tabs, divider, contentView] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
         }
-        for child in [segments, divider] {
-            child.translatesAutoresizingMaskIntoConstraints = false
-            tabs.addSubview(child)
-        }
+        segments.translatesAutoresizingMaskIntoConstraints = false
+        tabs.addSubview(segments)
         let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             tabs.topAnchor.constraint(equalTo: guide.topAnchor),
             tabs.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
             tabs.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
-            segments.topAnchor.constraint(equalTo: tabs.topAnchor, constant: 4),
-            segments.leadingAnchor.constraint(equalTo: tabs.leadingAnchor, constant: 16),
-            segments.trailingAnchor.constraint(equalTo: tabs.trailingAnchor, constant: -16),
-            segments.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-            divider.topAnchor.constraint(equalTo: segments.bottomAnchor, constant: 8),
+            segments.topAnchor.constraint(equalTo: tabs.contentLayoutGuide.topAnchor, constant: 8),
+            segments.bottomAnchor.constraint(equalTo: tabs.contentLayoutGuide.bottomAnchor, constant: -10),
+            segments.leadingAnchor.constraint(equalTo: tabs.contentLayoutGuide.leadingAnchor, constant: 16),
+            segments.trailingAnchor.constraint(equalTo: tabs.contentLayoutGuide.trailingAnchor, constant: -16),
+            segments.widthAnchor.constraint(greaterThanOrEqualTo: tabs.frameLayoutGuide.widthAnchor, constant: -32),
+            tabs.heightAnchor.constraint(equalTo: segments.heightAnchor, constant: 18),
+            segmentsHeight,
+            divider.topAnchor.constraint(equalTo: tabs.bottomAnchor),
             divider.leadingAnchor.constraint(equalTo: tabs.leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: tabs.trailingAnchor),
             divider.heightAnchor.constraint(equalToConstant: 1 / traitCollection.displayScale),
-            divider.bottomAnchor.constraint(equalTo: tabs.bottomAnchor),
-            contentView.topAnchor.constraint(equalTo: tabs.bottomAnchor),
+            contentView.topAnchor.constraint(equalTo: divider.bottomAnchor),
             contentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             contentView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             contentView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
+        updateTabSize()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: InspectionViewController, _) in
+            controller.updateTabSize()
+        }
         select(initialTab)
+    }
+
+    private func updateTabSize() {
+        let font = MobileStyle.summary
+        segments.setTitleTextAttributes([.font: font], for: .normal)
+        segmentsHeight.constant = max(48, ceil(font.lineHeight) + 16)
+        segments.invalidateIntrinsicContentSize()
     }
 
     override var keyCommands: [UIKeyCommand]? {
@@ -251,6 +269,8 @@ final class InspectionViewController: UIViewController {
 final class InspectionPanel: UIViewController {
     private let nav: UINavigationController
     private var widthConstraint: NSLayoutConstraint?
+    private var reservedWidth: CGFloat?
+    fileprivate var isOverlay: Bool { widthConstraint?.multiplier == 1 }
 
     init(content: InspectionViewController) {
         nav = UINavigationController(rootViewController: content)
@@ -275,17 +295,14 @@ final class InspectionPanel: UIViewController {
         host.addChild(self)
         view.translatesAutoresizingMaskIntoConstraints = false
         host.view.addSubview(view)
-        let width = view.widthAnchor.constraint(equalTo: host.view.widthAnchor, multiplier: 0.5)
-        widthConstraint = width
         NSLayoutConstraint.activate([
             view.topAnchor.constraint(equalTo: host.view.topAnchor),
             view.bottomAnchor.constraint(equalTo: host.view.bottomAnchor),
             view.trailingAnchor.constraint(equalTo: host.view.trailingAnchor),
-            width,
         ])
+        fit()
         didMove(toParent: host)
         view.accessibilityIdentifier = "inspectionPanel"
-        host.reserveInspector(width: host.view.bounds.width / 2)
     }
 
     override func viewDidLoad() {
@@ -308,24 +325,30 @@ final class InspectionPanel: UIViewController {
         registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (self: Self, _) in self.fit() }
     }
 
-    /// Half the width when regular, the whole width once the window is narrowed to compact.
     private func fit() {
-        guard let host = parent, let old = widthConstraint else { return }
-        old.isActive = false
-        let compact = traitCollection.horizontalSizeClass == .compact
-        let width = view.widthAnchor.constraint(equalTo: host.view.widthAnchor, multiplier: compact ? 1 : 0.5)
-        width.isActive = true
-        widthConstraint = width
+        guard let host = parent as? SessionViewController else { return }
+        let beside = canShowInspectionBeside(host)
+        let multiplier: CGFloat = beside ? 0.5 : 1
+        if widthConstraint?.multiplier != multiplier {
+            widthConstraint?.isActive = false
+            let width = view.widthAnchor.constraint(equalTo: host.view.widthAnchor, multiplier: multiplier)
+            width.isActive = true
+            widthConstraint = width
+            view.accessibilityViewIsModal = !beside
+        }
+        let inset = beside ? host.view.bounds.width / 2 : 0
+        if reservedWidth != inset {
+            reservedWidth = inset
+            host.reserveInspector(width: inset)
+        }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // The panel inherits the host's safe area, so constrain only the conversation stack.
-        let inset = traitCollection.horizontalSizeClass == .compact ? 0 : view.bounds.width
-        (parent as? SessionViewController)?.reserveInspector(width: inset)
+        fit()
     }
 
-    private func close() {
+    func close() {
         (parent as? SessionViewController)?.reserveInspector(width: 0)
         willMove(toParent: nil)
         view.removeFromSuperview()

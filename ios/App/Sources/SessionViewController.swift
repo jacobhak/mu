@@ -248,7 +248,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             ]),
         ] + (more.menu?.children ?? []))
 
-        statusLabel.font = .preferredFont(forTextStyle: .footnote)
+        let summaryText = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = MobileStyle.summary
+            return attrs
+        }
+        statusLabel.font = MobileStyle.summary
         statusLabel.textColor = .secondaryLabel
         statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.numberOfLines = 0
@@ -259,8 +264,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         reconnectButton.addAction(UIAction { [weak self] _ in self?.attach() }, for: .touchUpInside)
         progressButton.accessibilityIdentifier = "todoProgress"
         progressButton.isHidden = true
-        progressButton.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
-        progressButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        for button in [reconnectButton, retryButton, progressButton] {
+            button.titleLabel?.font = MobileStyle.summary
+            button.titleLabel?.adjustsFontForContentSizeCategory = true
+            for anchor in [button.widthAnchor, button.heightAnchor] {
+                let minimum = anchor.constraint(greaterThanOrEqualToConstant: 48)
+                minimum.priority = UILayoutPriority(999)
+                minimum.isActive = true
+            }
+        }
         progressButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         progressButton.addAction(UIAction { [weak self] _ in self?.showProgress() }, for: .touchUpInside)
         activitySpinner.accessibilityIdentifier = "sessionActivity"
@@ -268,10 +280,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let activity = UIStackView(arrangedSubviews: [
             activitySpinner, statusLabel, interruptButton, reconnectButton, retryButton, UIView(), progressButton,
         ])
-        activity.spacing = 6
+        activity.spacing = 8
         activity.alignment = .center
         activity.isLayoutMarginsRelativeArrangement = true
-        activity.layoutMargins = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 12)
+        activity.layoutMargins = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         table.dataSource = self
@@ -284,7 +296,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.allowsSelection = false
         table.separatorStyle = .none
         table.rowHeight = UITableView.automaticDimension
-        table.estimatedRowHeight = 60
+        table.estimatedRowHeight = 64
         table.keyboardDismissMode = .interactive
         let dismiss = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
         dismiss.cancelsTouchesInView = false
@@ -293,13 +305,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.register(ToolCell.self, forCellReuseIdentifier: ToolCell.reuse)
         table.register(GroupCell.self, forCellReuseIdentifier: GroupCell.reuse)
         table.accessibilityIdentifier = "transcript"
-        table.contentInset = UIEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
+        table.contentInset = UIEdgeInsets(top: 8, left: 0, bottom: 12, right: 0)
         table.cellLayoutMarginsFollowReadableWidth = false
         emptyLabel.text = "No messages yet\nSend a message to start."
         emptyLabel.numberOfLines = 0
         emptyLabel.textAlignment = .center
         emptyLabel.textColor = .secondaryLabel
-        emptyLabel.font = .preferredFont(forTextStyle: .callout)
+        emptyLabel.font = MobileStyle.body
         emptyLabel.adjustsFontForContentSizeCategory = true
         emptyLabel.accessibilityIdentifier = "emptyTranscript"
         emptyLabel.isHidden = true
@@ -313,8 +325,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: emptyBackdrop.trailingAnchor, constant: -32),
         ])
         table.backgroundView = emptyBackdrop
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: SessionViewController, _) in
+            controller.refreshTranscriptType()
+        }
 
-        queueLabel.font = .preferredFont(forTextStyle: .footnote)
+        queueLabel.font = MobileStyle.summary
+        queueLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         queueLabel.adjustsFontForContentSizeCategory = true
         queueLabel.numberOfLines = 3
         queueLabel.accessibilityIdentifier = "queue"
@@ -323,28 +339,32 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         queueLabel.accessibilityHint = "Shows each queued message"
         queueLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(showQueue)))
         clearQueueButton.setTitle("Clear", for: .normal)
+        clearQueueButton.titleLabel?.font = MobileStyle.summary
+        clearQueueButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        clearQueueButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        clearQueueButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         clearQueueButton.accessibilityIdentifier = "clearQueue"
         clearQueueButton.addAction(UIAction { [weak self] _ in self?.clearQueue() }, for: .touchUpInside)
         clearQueueButton.setContentHuggingPriority(.required, for: .horizontal)
         queueBox.addArrangedSubview(queueLabel)
         queueBox.addArrangedSubview(clearQueueButton)
-        queueBox.spacing = 8
+        queueBox.spacing = 10
         queueBox.alignment = .center
         queueBox.isLayoutMarginsRelativeArrangement = true
-        queueBox.layoutMargins = UIEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
+        queueBox.layoutMargins = UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 16)
         queueBox.backgroundColor = .secondarySystemBackground
         queueBox.isHidden = true
 
         approvalTitle.text = "Approval requested"
-        approvalTitle.font = .preferredFont(forTextStyle: .headline)
+        approvalTitle.font = MobileStyle.heading
         approvalTitle.adjustsFontForContentSizeCategory = true
+        approvalTitle.numberOfLines = 0
         approvalText.isEditable = false
-        approvalText.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(
-            for: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        approvalText.font = MobileStyle.code
         approvalText.adjustsFontForContentSizeCategory = true
         approvalText.backgroundColor = .tertiarySystemBackground
         approvalText.layer.cornerRadius = 10
-        approvalText.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
+        approvalText.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
         approvalText.accessibilityIdentifier = "approvalText"
         approvalText.isScrollEnabled = false
         allowButton.setTitle("Allow once", for: .normal)
@@ -357,32 +377,44 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let buttons = UIStackView(arrangedSubviews: [UIView(), denyButton, allowButton])
         buttons.spacing = 12
         for button in [denyButton, allowButton] {
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-            button.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+            button.titleLabel?.font = MobileStyle.summary
             button.titleLabel?.adjustsFontForContentSizeCategory = true
         }
         var allowStyle = UIButton.Configuration.filled()
         allowStyle.baseBackgroundColor = .label
         allowStyle.baseForegroundColor = .systemBackground
         allowStyle.cornerStyle = .medium
+        allowStyle.titleTextAttributesTransformer = summaryText
         allowButton.configuration = allowStyle
         approvalBox.axis = .vertical
-        approvalBox.spacing = 8
+        approvalBox.spacing = 10
         approvalBox.isLayoutMarginsRelativeArrangement = true
-        approvalBox.layoutMargins = UIEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        approvalBox.layoutMargins = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
         detailsButton.setTitle("Details", for: .normal)
+        detailsButton.titleLabel?.font = MobileStyle.summary
+        detailsButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        detailsButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        detailsButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         detailsButton.accessibilityIdentifier = "approvalDetails"
         detailsButton.accessibilityHint = "Reads the whole request in a full sheet"
         detailsButton.addAction(UIAction { [weak self] _ in self?.showApprovalDetails() }, for: .touchUpInside)
         let approvalHeader = UIStackView(arrangedSubviews: [approvalTitle, detailsButton])
         approvalHeader.alignment = .center
-        secretNote.font = .preferredFont(forTextStyle: .footnote)
+        approvalHeader.spacing = 8
+        secretNote.font = MobileStyle.secondary
         secretNote.adjustsFontForContentSizeCategory = true
         secretNote.numberOfLines = 0
         secretNote.accessibilityIdentifier = "secretNote"
         secretNote.isHidden = true
         secretField.placeholder = "Secret (sent once, never saved)"
         secretField.borderStyle = .roundedRect
+        secretField.font = MobileStyle.body
+        secretField.adjustsFontForContentSizeCategory = true
+        let secretHeight = secretField.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        secretHeight.priority = UILayoutPriority(999)
+        secretHeight.isActive = true
         secretField.setContentCompressionResistancePriority(.init(999), for: .vertical)
         secretField.isSecureTextEntry = true
         secretField.autocorrectionType = .no
@@ -397,7 +429,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         secretField.addAction(UIAction { [weak self] _ in self?.secretField.resignFirstResponder() }, for: .primaryActionTriggered)
         let approvalContent = UIStackView(arrangedSubviews: [approvalHeader, approvalText, secretNote])
         approvalContent.axis = .vertical
-        approvalContent.spacing = 8
+        approvalContent.spacing = 10
         approvalScroll.fitPrompt(approvalContent)
         approvalBox.addArrangedSubview(approvalScroll)
         approvalBox.addArrangedSubview(secretField)
@@ -425,11 +457,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         retryButton.addAction(UIAction { [weak self] _ in self?.retry() }, for: .touchUpInside)
 
         earlierButton.configuration = .plain()
+        earlierButton.configuration?.titleTextAttributesTransformer = summaryText
         earlierButton.setTitle("Load earlier history", for: .normal)
         earlierButton.setImage(UIImage(systemName: "clock.arrow.circlepath"), for: .normal)
         earlierButton.accessibilityIdentifier = "earlier"
         earlierButton.addAction(UIAction { [weak self] _ in self?.loadEarlier() }, for: .touchUpInside)
-        earlierButton.frame.size.height = 44
+        earlierButton.frame.size.height = 48
 
         suggestionList.onPick = { [weak self] i in self?.acceptSuggestion(i) }
         input.suggestionsVisible = { [weak self] in self?.suggestionList.isHidden == false }
@@ -465,6 +498,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         stopConfig.imagePadding = 4
         stopConfig.buttonSize = .small
         stopConfig.baseForegroundColor = .systemRed
+        stopConfig.titleTextAttributesTransformer = summaryText
         interruptButton.configuration = stopConfig
         interruptButton.isHidden = true
         interruptButton.accessibilityLabel = "Interrupt"
@@ -479,23 +513,23 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         attachButton.menu = UIMenu(children: [
             UIDeferredMenuElement.uncached { [weak self] completion in completion(self?.composerMenu() ?? []) },
         ])
-        sendButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        sendButton.widthAnchor.constraint(equalToConstant: 48).isActive = true
         sendButton.heightAnchor.constraint(equalTo: sendButton.widthAnchor).isActive = true
-        attachButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        attachButton.widthAnchor.constraint(equalToConstant: 48).isActive = true
         attachButton.heightAnchor.constraint(equalTo: attachButton.widthAnchor).isActive = true
         interruptButton.setContentHuggingPriority(.required, for: .horizontal)
         interruptButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         for anchor in [interruptButton.widthAnchor, interruptButton.heightAnchor] {
-            let minimum = anchor.constraint(greaterThanOrEqualToConstant: 44)
+            let minimum = anchor.constraint(greaterThanOrEqualToConstant: 48)
             minimum.priority = UILayoutPriority(999)
             minimum.isActive = true
         }
         let bar = UIStackView(arrangedSubviews: [attachButton, input, sendButton])
-        bar.spacing = 4
+        bar.spacing = 6
         bar.setCustomSpacing(0, after: attachButton)
         bar.alignment = .bottom
         bar.isLayoutMarginsRelativeArrangement = true
-        bar.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 0, right: 6)
+        bar.layoutMargins = UIEdgeInsets(top: 6, left: 4, bottom: 0, right: 8)
 
         for (button, symbol, id) in [(modelButton, "cpu", "model"), (thinkingButton, "brain", "thinking")] {
             var config = UIButton.Configuration.plain()
@@ -506,13 +540,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             config.titleLineBreakMode = .byTruncatingTail
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
                 var attributes = $0
-                attributes.font = UIFont.preferredFont(forTextStyle: .footnote)
+                attributes.font = MobileStyle.secondary
                 return attributes
             }
             config.baseForegroundColor = .secondaryLabel
             button.configuration = config
             button.accessibilityIdentifier = id
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         }
         // A long model name gives way before the thinking level does.
         modelButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -525,17 +559,22 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         selectors.spacing = 4
         selectors.isLayoutMarginsRelativeArrangement = true
         // Starts where the draft's text does.
-        selectors.layoutMargins = UIEdgeInsets(top: 0, left: 48, bottom: 0, right: 6)
+        selectors.layoutMargins = UIEdgeInsets(top: 0, left: 52, bottom: 0, right: 8)
         composerBar.axis = .vertical
         composerBar.addArrangedSubview(bar)
         composerBar.addArrangedSubview(selectors)
         pending.axis = .vertical
         pending.isLayoutMarginsRelativeArrangement = true
-        pending.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
-        pending.spacing = 8
+        pending.layoutMargins = UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 16)
+        pending.spacing = 10
         pending.addArrangedSubview(approvalBox)
         pending.addArrangedSubview(dock)
         showPending.isHidden = true
+        showPending.titleLabel?.font = MobileStyle.summary
+        showPending.titleLabel?.adjustsFontForContentSizeCategory = true
+        let showPendingHeight = showPending.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        showPendingHeight.priority = UILayoutPriority(999)
+        showPendingHeight.isActive = true
         showPending.accessibilityIdentifier = "showPending"
         showPending.addAction(UIAction { [weak self] _ in
             self?.minimizedQuestion = nil
@@ -551,7 +590,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         composer.layer.cornerCurve = .continuous
         let dockArea = UIStackView(arrangedSubviews: [composer])
         dockArea.isLayoutMarginsRelativeArrangement = true
-        dockArea.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+        dockArea.layoutMargins = UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 16)
         let stack = UIStackView(arrangedSubviews: [
             findBar, table, activity, queueBox, pending, showPending, suggestionList, selectionBar, dockArea,
         ])
@@ -574,7 +613,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         selectionBar.onCopy = { [weak self] in self?.copySelected() }
         selectionBar.onQuote = { [weak self] in self?.quoteSelected() }
         selectionBar.update(count: 0)
-        toast.font = .preferredFont(forTextStyle: .footnote)
+        toast.font = MobileStyle.secondary
         toast.adjustsFontForContentSizeCategory = true
         toast.textColor = .white
         toast.backgroundColor = UIColor.black.withAlphaComponent(0.75)
@@ -588,14 +627,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         NSLayoutConstraint.activate([
             toast.centerXAnchor.constraint(equalTo: table.centerXAnchor),
             toast.topAnchor.constraint(equalTo: table.topAnchor, constant: 8),
-            toast.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            toast.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
             toast.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
         ])
         NSLayoutConstraint.activate([
             latest.centerXAnchor.constraint(equalTo: table.centerXAnchor),
             latest.bottomAnchor.constraint(equalTo: table.bottomAnchor, constant: -8),
-            latest.widthAnchor.constraint(equalToConstant: 44),
-            latest.heightAnchor.constraint(equalToConstant: 44),
+            latest.widthAnchor.constraint(equalToConstant: 48),
+            latest.heightAnchor.constraint(equalToConstant: 48),
         ])
         let pane = UILayoutGuide()
         view.addLayoutGuide(pane)
@@ -610,7 +649,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             stack.topAnchor.constraint(equalTo: pane.topAnchor),
             stack.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
             stack.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 680 + 2 * 16),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth + 2 * TranscriptLayout.margin),
             fill,
             stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
@@ -1431,8 +1470,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             config.baseForegroundColor = .secondaryLabel
             config.buttonSize = .small
             config.title = "\(counts.done)/\(counts.total)"
-            config.imagePadding = 4
-            config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
+            config.imagePadding = 6
+            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+                var attrs = attrs
+                attrs.font = MobileStyle.summary
+                return attrs
+            }
             progressButton.configuration = config
             let current = s.currentTask.map { ", now: \($0.content)" } ?? ""
             progressButton.accessibilityLabel = "Progress, \(counts.done) of \(counts.total) tasks done\(current)"
@@ -1489,6 +1533,21 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private var distanceFromLatest: CGFloat {
         table.contentSize.height + table.adjustedContentInset.bottom - table.bounds.maxY
+    }
+
+    private func refreshTranscriptType() {
+        guard let visible = table.indexPathsForVisibleRows, !visible.isEmpty else { return }
+        let following = distanceFromLatest <= 40 && !selecting && findBar.isHidden
+        let port = following ? nil : viewport()
+        UIView.performWithoutAnimation {
+            table.reconfigureRows(at: visible)
+            view.layoutIfNeeded()
+            if following {
+                table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
+            } else {
+                restore(port)
+            }
+        }
     }
 
     private func transcriptResized(from previous: CGFloat) {

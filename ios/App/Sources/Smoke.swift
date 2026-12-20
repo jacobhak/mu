@@ -119,7 +119,7 @@ final class SplitSmoke {
         ]
         if wide {
             steps += [
-                Step(name: "open echo-b beside", act: { [self] in workspace.smokeTapBanner() }, ready: { [self] in
+                Step(name: "open echo-b beside", act: { [self] in workspace.smokeCompare() }, ready: { [self] in
                     workspace.smokeLayout.ids == ["echo-a", "echo-b"] && workspace.smokeLayout.focused == 1
                         && a?.smokeControlling == true && b?.smokeControlling == true
                 }),

@@ -24,8 +24,10 @@ final class WorkspaceViewController: UIViewController {
         }
     }
 
-    /// Two panes need this much width each side by side; narrower, only the focused pane shows.
-    static let paneWidth: CGFloat = 320
+    /// Below this width only the focused pane shows.
+    static let comparisonWidth: CGFloat = 704
+    weak var tablet: TabletWorkspace?
+    var canCompare: Bool { tablet?.wide ?? sideBySide }
 
     private let scope: String
     private let destination: String
@@ -90,7 +92,7 @@ final class WorkspaceViewController: UIViewController {
         banner.addAction(UIAction { [weak self] _ in self?.openBannerAgent() }, for: .touchUpInside)
         banner.translatesAutoresizingMaskIntoConstraints = false
         bannerHolder.addSubview(banner)
-        let bannerHeight = banner.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        let bannerHeight = banner.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
         bannerHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
             banner.topAnchor.constraint(equalTo: bannerHolder.topAnchor),
@@ -137,7 +139,7 @@ final class WorkspaceViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if !phone, !panes.isEmpty { navigationController?.setNavigationBarHidden(true, animated: animated) }
+        if !phone, tablet == nil, !panes.isEmpty { navigationController?.setNavigationBarHidden(true, animated: animated) }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -155,14 +157,15 @@ final class WorkspaceViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if !phone, isMovingFromParent { navigationController?.setNavigationBarHidden(false, animated: animated) }
+        if !phone, tablet == nil, isMovingFromParent { navigationController?.setNavigationBarHidden(false, animated: animated) }
     }
 
     override func didMove(toParent parent: UIViewController?) {
         super.didMove(toParent: parent)
         // A cancelled edge swipe also calls viewWillDisappear, but never removes the workspace.
-        guard parent == nil else { return }
-        supervisor?.stop()
+        guard parent == nil, tablet?.relocating != true else { return }
+        tablet?.detailRemoved()
+        if tablet == nil { supervisor?.stop() }
         for pane in panes { pane.session.close() }
     }
 
@@ -172,7 +175,7 @@ final class WorkspaceViewController: UIViewController {
     }
 
     private var sideBySide: Bool {
-        !phone && traitCollection.horizontalSizeClass == .regular && view.bounds.width >= 2 * Self.paneWidth + 64
+        !phone && traitCollection.horizontalSizeClass == .regular && view.bounds.width >= Self.comparisonWidth
     }
 
     private func applyLayout() {
@@ -186,7 +189,7 @@ final class WorkspaceViewController: UIViewController {
     }
 
     private func leave() {
-        navigationController?.popViewController(animated: true)
+        if let tablet { tablet.clearDetail() } else { navigationController?.popViewController(animated: true) }
     }
 
     // MARK: panes
@@ -271,7 +274,8 @@ final class WorkspaceViewController: UIViewController {
         }
         do {
             let pane = try makePane(agent)
-            if beside, sideBySide {
+            if beside, canCompare {
+                tablet?.prepareComparison()
                 if panes.count < 2 {
                     panes.append(pane)
                     install(pane, at: 1)
@@ -311,6 +315,7 @@ final class WorkspaceViewController: UIViewController {
         if fromTouch, focused == index { return }
         if focused != index { panes[safe: focused]?.container.endEditing(true) }
         focused = index
+        tablet?.agents.select(panes[index].agent.id)
         applyLayout()
         // Touch focus belongs to the actual control, including text fields inside a request.
         if !fromTouch { panes[index].session.becomeFirstResponder() }
@@ -327,7 +332,14 @@ final class WorkspaceViewController: UIViewController {
                 continue
             }
             let item: UIBarButtonItem
-            if index == 0 {
+            if let tablet, index == 0 || !sideBySide {
+                let wide = tablet.wide
+                item = UIBarButtonItem(image: UIImage(systemName: wide ? "sidebar.left" : "chevron.backward"), primaryAction: UIAction { [weak tablet] _ in
+                    tablet?.toggleSidebar()
+                })
+                item.accessibilityLabel = wide ? "Toggle Agents" : "Back to Agents"
+                item.accessibilityIdentifier = wide ? "toggleAgents" : "back"
+            } else if index == 0 {
                 item = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"), primaryAction: UIAction { [weak self] _ in self?.leave() })
                 item.accessibilityLabel = "Back to Agents"
                 item.accessibilityIdentifier = "back"
@@ -381,7 +393,7 @@ final class WorkspaceViewController: UIViewController {
         refreshBanner()
     }
 
-    private func agentsChanged(_ agents: [AgentStatus], began: [AgentStatus]) {
+    func agentsChanged(_ agents: [AgentStatus], began: [AgentStatus]) {
         for pane in panes {
             guard let listed = agents.first(where: { $0.id == pane.agent.id }), pane.listedTitle != listed.title else { continue }
             pane.listedTitle = listed.title
@@ -411,10 +423,15 @@ final class WorkspaceViewController: UIViewController {
 
     private func openBannerAgent() {
         guard let status = bannerAgent else { return }
-        open(status.agent, beside: true)
+        open(status.agent, beside: false)
     }
 
     private func startSupervisor() {
+        if let tablet {
+            supervisor = tablet.agents.connectWatch()
+            if let supervisor { agentsChanged(supervisor.agents, began: []) }
+            return
+        }
         do {
             let model = try AppModel.shared.openSession(SessionKey(scope: scope, destination: destination, id: "supervisor"))
             let supervisor = Supervisor(model: model, initialAgents: initialAgents)
@@ -430,7 +447,7 @@ final class WorkspaceViewController: UIViewController {
 
     private func resumed() {
         guard started, !panes.isEmpty else { return }
-        if let supervisor {
+        if let supervisor, tablet == nil {
             supervisor.start()
         } else {
             startSupervisor()
@@ -486,7 +503,7 @@ final class WorkspaceViewController: UIViewController {
                 }
             }
         }
-        if sideBySide, !others.isEmpty {
+        if canCompare, !others.isEmpty {
             sections.append(UIMenu(title: "Open beside", options: .displayInline, children: others.map { item($0.agent, status: $0, beside: true) }))
         }
         if panes.count > 1 {
@@ -540,7 +557,7 @@ final class WorkspaceViewController: UIViewController {
     }
 
     @objc private func keyBeside() {
-        guard sideBySide, let status = available(for: nil).first(where: { s in !panes.contains { $0.agent.id == s.id } }) else { return }
+        guard canCompare, let status = available(for: nil).first(where: { s in !panes.contains { $0.agent.id == s.id } }) else { return }
         open(status.agent, beside: true)
     }
 
@@ -571,6 +588,7 @@ final class WorkspaceViewController: UIViewController {
         if let index = panes.firstIndex(where: { $0.agent.id == id }) { focus(index) }
     }
     func smokeTapBanner() { openBannerAgent() }
+    func smokeCompare() { keyBeside() }
     func smokeOpen(_ agent: Agent, beside: Bool) { open(agent, beside: beside) }
     func smokeInspect(tab: Int) {
         if tab == 2 { keyJobs() } else { keyUsage() }

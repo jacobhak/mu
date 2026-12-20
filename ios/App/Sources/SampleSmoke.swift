@@ -28,7 +28,8 @@ enum SampleSmoke {
                 return
             }
             guard nav.transitionCoordinator == nil else { return }
-            if selected == nil, let list = nav.topViewController as? AgentsViewController {
+            let tablet = nav.topViewController as? TabletWorkspace
+            if selected == nil, let list = tablet?.agents ?? nav.topViewController as? AgentsViewController {
                 guard AppModel.shared.isDemo, list.smokeListed.count >= 2,
                       list.smokeFooter?.contains("Simulated") == true else { return }
                 if stage == "list" { finish("offline agents and guidance"); return }
@@ -38,7 +39,7 @@ enum SampleSmoke {
                 list.smokeSelect(id: id)
                 return
             }
-            guard let workspace = nav.viewControllers.compactMap({ $0 as? WorkspaceViewController }).last, let selected,
+            guard let workspace = tablet?.detail ?? nav.viewControllers.compactMap({ $0 as? WorkspaceViewController }).last, let selected,
                   let pane = workspace.smokePane(selected), let snap = pane.smokeSnapshot,
                   snap.ready, !snap.rows.isEmpty else { return }
             if stage == "refresh" {
@@ -55,6 +56,21 @@ enum SampleSmoke {
                         timer.invalidate()
                         SmokeConfig.fail("new message restarted a visible attachment")
                         return
+                    }
+                    if let tablet {
+                        pane.smokeCompose("keep through resize")
+                        let original = tablet.view.bounds
+                        tablet.view.bounds.size.width = 480
+                        tablet.view.layoutIfNeeded()
+                        let stacked = tablet.agents.navigationController?.topViewController === workspace.parent
+                        tablet.view.bounds = original
+                        tablet.view.layoutIfNeeded()
+                        guard stacked, tablet.agents.navigationController?.topViewController === tablet.agents,
+                              pane.view.window != nil, pane.smokeInput == "keep through resize" else {
+                            timer.invalidate()
+                            SmokeConfig.fail("window resize lost the conversation or its draft")
+                            return
+                        }
                     }
                     finish("live updates keep job cells and loaded attachments")
                 }

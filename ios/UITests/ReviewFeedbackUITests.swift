@@ -49,6 +49,10 @@ final class ReviewFeedbackUITests: XCTestCase {
 
         let input = app.textViews["input"]
         XCTAssertTrue(input.waitForExistence(timeout: 20), "composer did not appear")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            app.buttons["toggleAgents"].tap()
+            XCTAssertTrue(row.waitForNonExistence(timeout: 5))
+        }
         input.tap()
         input.typeText("my earlier draft")
 

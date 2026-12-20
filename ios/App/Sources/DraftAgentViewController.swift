@@ -34,6 +34,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        view.directionalLayoutMargins = .init(top: 0, leading: 18, bottom: 0, trailing: 18)
         // Closing the sheet does not cancel a start already sent to the host.
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Close", primaryAction: UIAction { [weak self] _ in
             self?.closing = true
@@ -46,12 +47,12 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
 
         let folder = UILabel()
         folder.text = "Folder"
-        folder.font = .preferredFont(forTextStyle: .headline)
+        folder.font = MobileStyle.heading
         folder.adjustsFontForContentSizeCategory = true
         folder.accessibilityTraits.insert(.header)
         let host = UILabel()
         host.text = destination.isEmpty ? (AppModel.shared.isDemo ? "Sample workspace" : "Connected host") : destination
-        host.font = .preferredFont(forTextStyle: .subheadline)
+        host.font = MobileStyle.summary
         host.adjustsFontForContentSizeCategory = true
         host.textColor = .secondaryLabel
         host.numberOfLines = 0
@@ -64,9 +65,9 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         field.placeholder = destination.isEmpty ? "/path/to/folder" : "Default folder on host"
         field.text = recents.all.first ?? (destination.isEmpty ? "~/" : "")
         field.borderStyle = .roundedRect
-        field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        field.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         field.accessibilityLabel = "Folder on this host"
-        field.font = .preferredFont(forTextStyle: .body)
+        field.font = MobileStyle.body
         field.adjustsFontForContentSizeCategory = true
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
@@ -77,8 +78,9 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         field.accessibilityIdentifier = "draftDirectory"
         field.addAction(UIAction { [weak self] _ in self?.textChanged() }, for: .editingChanged)
 
+        status.font = MobileStyle.secondary
+        matches.font = MobileStyle.emphasis
         for label in [status, matches] {
-            label.font = .preferredFont(forTextStyle: .footnote)
             label.adjustsFontForContentSizeCategory = true
             label.textColor = .secondaryLabel
             label.numberOfLines = 0
@@ -97,18 +99,18 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         table.keyboardDismissMode = .interactive
         table.accessibilityIdentifier = "draftSuggestions"
         table.rowHeight = UITableView.automaticDimension
-        table.estimatedRowHeight = 44
+        table.estimatedRowHeight = 52
         table.register(UITableViewCell.self, forCellReuseIdentifier: "folder")
 
         let top = UIStackView(arrangedSubviews: [place, field, status, matches])
         top.axis = .vertical
-        top.spacing = 8
+        top.spacing = 10
         top.translatesAutoresizingMaskIntoConstraints = false
         table.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(top)
         view.addSubview(table)
         NSLayoutConstraint.activate([
-            top.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            top.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
             top.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             top.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
             table.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 8),
@@ -240,11 +242,13 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         let folder = suggestions[indexPath.row]
         var content = cell.defaultContentConfiguration()
         content.text = folder
+        content.textProperties.font = MobileStyle.body
+        content.textProperties.adjustsFontForContentSizeCategory = true
         content.textProperties.lineBreakMode = .byTruncatingMiddle
         content.textProperties.numberOfLines = 1
         content.image = UIImage(systemName: "folder")
         content.imageProperties.tintColor = .secondaryLabel
-        content.directionalLayoutMargins = .init(top: 12, leading: 0, bottom: 12, trailing: 8)
+        content.directionalLayoutMargins = .init(top: 15, leading: 0, bottom: 15, trailing: 8)
         cell.contentConfiguration = content
         cell.tintColor = .secondaryLabel
         cell.accessoryType = folder == typed ? .checkmark : .none

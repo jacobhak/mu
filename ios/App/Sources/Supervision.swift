@@ -69,9 +69,12 @@ final class TodoViewController: UITableViewController {
         content.text = task.content
         content.textProperties.numberOfLines = 0
         content.textProperties.color = task.status == "in_progress" ? .label : .secondaryLabel
-        content.textProperties.font = .preferredFont(forTextStyle: task.status == "in_progress" ? .headline : .subheadline)
+        content.textProperties.font = task.status == "in_progress" ? MobileStyle.emphasis : MobileStyle.body
         if !task.blocker.isEmpty { content.secondaryText = "Blocked: " + task.blocker }
+        content.secondaryTextProperties.font = MobileStyle.summary
         content.secondaryTextProperties.numberOfLines = 0
+        content.textToSecondaryTextVerticalPadding = 4
+        content.directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 16)
         let symbol = taskSymbol(task.status)
         content.image = UIImage(systemName: symbol.name)
         content.imageProperties.tintColor = symbol.color
@@ -112,7 +115,7 @@ final class JobOutputViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         header.numberOfLines = 0
-        header.font = .preferredFont(forTextStyle: .footnote)
+        header.font = MobileStyle.summary
         header.adjustsFontForContentSizeCategory = true
         header.textColor = .secondaryLabel
         header.accessibilityIdentifier = "jobHeader"
@@ -121,32 +124,32 @@ final class JobOutputViewController: UIViewController {
         stateIcon.widthAnchor.constraint(equalToConstant: 24).isActive = true
         let summary = UIStackView(arrangedSubviews: [stateIcon, header])
         summary.alignment = .top
-        summary.spacing = 8
+        summary.spacing = 10
         let outputLabel = UILabel()
         outputLabel.text = "Output"
-        outputLabel.font = .preferredFont(forTextStyle: .headline)
+        outputLabel.font = MobileStyle.heading
         outputLabel.adjustsFontForContentSizeCategory = true
         outputLabel.accessibilityTraits.insert(.header)
         output.isEditable = false
-        output.font = inspectionCodeFont()
+        output.font = MobileStyle.code
         output.adjustsFontForContentSizeCategory = true
         output.alwaysBounceVertical = true
         output.backgroundColor = .secondarySystemBackground
         output.layer.cornerRadius = 10
-        output.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        output.textContainerInset = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
         output.accessibilityIdentifier = "jobOutput"
         let stack = UIStackView(arrangedSubviews: [summary, outputLabel, output])
         stack.axis = .vertical
-        stack.spacing = 8
-        stack.setCustomSpacing(16, after: summary)
+        stack.spacing = 10
+        stack.setCustomSpacing(18, after: summary)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12),
-            stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -16),
+            stack.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -16),
+            stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -20),
         ])
         let stop = UIBarButtonItem(title: "Stop", primaryAction: UIAction { [weak self] _ in
             guard let self else { return }

@@ -46,6 +46,8 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
             search.searchBar.autocapitalizationType = .none
             search.searchBar.autocorrectionType = .no
             search.searchBar.delegate = self
+            search.searchBar.searchTextField.font = MobileStyle.body
+            search.searchBar.searchTextField.adjustsFontForContentSizeCategory = true
             search.searchBar.searchTextField.accessibilityIdentifier = "pickerSearch"
             navigationItem.searchController = search
             navigationItem.hidesSearchBarWhenScrolling = false
@@ -64,7 +66,7 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "item")
         tableView.cellLayoutMarginsFollowReadableWidth = true
         tableView.rowHeight = UITableView.automaticDimension
-        tableView.estimatedRowHeight = 48
+        tableView.estimatedRowHeight = 52
         tableView.separatorColor = .separator
         navigationItem.largeTitleDisplayMode = .never
         navigationItem.leftBarButtonItem = UIBarButtonItem(
@@ -137,10 +139,11 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         label.numberOfLines = 0
         label.textAlignment = .natural
         label.textColor = .secondaryLabel
-        label.font = .preferredFont(forTextStyle: .callout)
+        label.font = MobileStyle.body
         label.adjustsFontForContentSizeCategory = true
         label.accessibilityIdentifier = "pickerEmpty"
         let box = UIView()
+        box.directionalLayoutMargins = .init(top: 0, leading: 18, bottom: 0, trailing: 18)
         label.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(label)
         NSLayoutConstraint.activate([
@@ -180,13 +183,16 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         var content = cell.defaultContentConfiguration()
         content.text = item.title
         content.secondaryText = item.subtitle.isEmpty ? nil : item.subtitle
+        content.textProperties.font = MobileStyle.body
+        content.textProperties.adjustsFontForContentSizeCategory = true
         content.textProperties.numberOfLines = 0
+        content.secondaryTextProperties.font = MobileStyle.secondary
+        content.secondaryTextProperties.adjustsFontForContentSizeCategory = true
         content.secondaryTextProperties.numberOfLines = 0
         content.secondaryTextProperties.color = .secondaryLabel
         content.textProperties.color = item.enabled ? .label : .secondaryLabel
-        content.directionalLayoutMargins.top = 12
-        content.directionalLayoutMargins.bottom = 12
-        content.textToSecondaryTextVerticalPadding = 2
+        content.directionalLayoutMargins = .init(top: 15, leading: 18, bottom: 15, trailing: 18)
+        content.textToSecondaryTextVerticalPadding = 4
         content.imageProperties.tintColor = .secondaryLabel
         if let symbol = item.symbol { content.image = UIImage(systemName: symbol) }
         let canPick = selectable && item.enabled
@@ -265,24 +271,25 @@ final class TextSheetViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        view.directionalLayoutMargins = .init(top: 0, leading: 18, bottom: 0, trailing: 18)
         let body = UITextView()
         body.isEditable = false
         body.alwaysBounceVertical = true
         body.backgroundColor = .secondarySystemBackground
         body.layer.cornerRadius = 12
         body.layer.cornerCurve = .continuous
-        body.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 15, weight: .regular))
+        body.font = MobileStyle.code
         body.adjustsFontForContentSizeCategory = true
-        body.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        body.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 14, right: 12)
         body.text = text
         body.accessibilityIdentifier = "detailText"
         body.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(body)
         NSLayoutConstraint.activate([
-            body.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            body.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
             body.leadingAnchor.constraint(equalTo: view.readableContentGuide.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: view.readableContentGuide.trailingAnchor),
-            body.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            body.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
         ])
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "Close", primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
@@ -321,12 +328,13 @@ final class ComposerEditorViewController: UIViewController, UITextViewDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        view.directionalLayoutMargins = .init(top: 0, leading: 18, bottom: 0, trailing: 18)
         editor.backgroundColor = .secondarySystemBackground
         editor.layer.cornerRadius = 12
         editor.layer.cornerCurve = .continuous
-        editor.font = .preferredFont(forTextStyle: .body)
+        editor.font = MobileStyle.body
         editor.adjustsFontForContentSizeCategory = true
-        editor.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
+        editor.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 14, right: 12)
         editor.text = initial
         editor.alwaysBounceVertical = true
         editor.keyboardDismissMode = .interactive
@@ -336,10 +344,10 @@ final class ComposerEditorViewController: UIViewController, UITextViewDelegate {
         editor.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(editor)
         NSLayoutConstraint.activate([
-            editor.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            editor.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
             editor.leadingAnchor.constraint(equalTo: view.readableContentGuide.leadingAnchor),
             editor.trailingAnchor.constraint(equalTo: view.readableContentGuide.trailingAnchor),
-            editor.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
+            editor.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
         ])
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "Cancel", primaryAction: UIAction { [weak self] _ in self?.cancelKey() })

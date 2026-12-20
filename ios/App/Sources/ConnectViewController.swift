@@ -73,16 +73,17 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         keyTitle.text = AppModel.shared.isEphemeral
             ? "Ephemeral public key (authorize on the server; lost on quit)"
             : "Device key (kept in this device's Keychain). Authorize this public key on the server."
-        keyTitle.font = .preferredFont(forTextStyle: .footnote)
+        keyTitle.font = MobileStyle.secondary
         keyTitle.adjustsFontForContentSizeCategory = true
         keyTitle.textColor = .secondaryLabel
         keyTitle.numberOfLines = 0
         keyView.isEditable = false
-        keyView.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        keyView.font = MobileStyle.code
         keyView.adjustsFontForContentSizeCategory = true
         keyView.backgroundColor = .secondarySystemBackground
         keyView.accessibilityIdentifier = "publicKey"
-        keyView.heightAnchor.constraint(equalToConstant: 90).isActive = true
+        keyView.textContainerInset = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        keyView.heightAnchor.constraint(equalToConstant: 108).isActive = true
         keyView.layer.cornerRadius = 10
 
         configureAction(copyKey, title: "Copy public key", icon: "document.on.document")
@@ -106,26 +107,29 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
 
         offlineBanner.text = "Offline · No network connection"
         offlineBanner.textColor = .systemRed
-        offlineBanner.font = .preferredFont(forTextStyle: .footnote)
+        offlineBanner.font = MobileStyle.secondary
         offlineBanner.adjustsFontForContentSizeCategory = true
         offlineBanner.numberOfLines = 0
         offlineBanner.isHidden = true
         offlineBanner.accessibilityIdentifier = "offline"
 
         saved.axis = .vertical
-        saved.spacing = 8
+        saved.spacing = 10
         saved.accessibilityIdentifier = "saved"
         refreshSaved()
 
         connectButton.configuration = .borderedProminent()
-        connectButton.setTitle("Connect", for: .normal)
+        connectButton.configuration?.title = "Connect"
+        connectButton.configuration?.titleLineBreakMode = .byWordWrapping
+        connectButton.configuration?.titleTextAttributesTransformer = buttonText { MobileStyle.emphasis }
+        connectButton.titleLabel?.adjustsFontForContentSizeCategory = true
         connectButton.accessibilityIdentifier = "connect"
         connectButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.connect(from: self.connectButton)
         }, for: .touchUpInside)
 
-        status.font = .preferredFont(forTextStyle: .footnote)
+        status.font = MobileStyle.secondary
         status.adjustsFontForContentSizeCategory = true
         status.textColor = .secondaryLabel
         status.numberOfLines = 0
@@ -133,7 +137,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
 
         let keys = UIStackView(arrangedSubviews: [keyTitle, keyView, copyKey, importKey])
         keys.axis = .vertical
-        keys.spacing = 8
+        keys.spacing = 10
         keys.isHidden = true
         configureAction(showKey, title: "SSH key", icon: "chevron.right")
         reserveProgressSpace(in: showKey)
@@ -147,12 +151,12 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             if !keys.isHidden, !self.hasPublicKey { self.loadPublicKey() }
         }, for: .touchUpInside)
 
-        let heading = label("Connect over SSH", style: .headline)
+        let heading = label("Connect over SSH", font: MobileStyle.heading)
         heading.accessibilityTraits.insert(.header)
         let portField = labeledField(port)
-        let portWidth = portField.widthAnchor.constraint(equalToConstant: 96)
+        let portWidth = portField.widthAnchor.constraint(equalToConstant: 100)
         let address = UIStackView(arrangedSubviews: [labeledField(host), portField])
-        address.spacing = 8
+        address.spacing = 10
         let layoutAddress: (UIStackView) -> Void = { address in
             let large = address.traitCollection.preferredContentSizeCategory.isAccessibilityCategory
             if large { portWidth.isActive = false }
@@ -167,40 +171,46 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         let pinHelp = UIButton(type: .system)
         pinHelp.setImage(UIImage(systemName: "info.circle"), for: .normal)
         pinHelp.tintColor = .secondaryLabel
-        pinHelp.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        pinHelp.widthAnchor.constraint(equalToConstant: 48).isActive = true
         pinHelp.accessibilityIdentifier = "fingerprintHelp"
         pinHelp.accessibilityLabel = "How to verify the server fingerprint"
         pinHelp.addAction(UIAction { [weak self] _ in self?.showFingerprintHelp() }, for: .touchUpInside)
         let fingerprint = labeledField(pin, accessory: pinHelp)
         let stack = UIStackView(arrangedSubviews: [offlineBanner, saved])
-        stack.setCustomSpacing(16, after: saved)
+        stack.setCustomSpacing(18, after: saved)
         #if DEBUG
         var config = UIButton.Configuration.gray()
         config.title = "Explore sample workspace"
         config.subtitle = "Try mu offline"
         config.image = UIImage(systemName: "rectangle.stack")
         config.imagePadding = 10
-        config.titlePadding = 2
+        config.titlePadding = 4
+        config.titleLineBreakMode = .byWordWrapping
+        config.subtitleLineBreakMode = .byWordWrapping
+        config.titleTextAttributesTransformer = buttonText { MobileStyle.emphasis }
+        config.subtitleTextAttributesTransformer = buttonText { MobileStyle.secondary }
         config.baseForegroundColor = .label
-        config.contentInsets = .init(top: 8, leading: 12, bottom: 8, trailing: 12)
+        config.contentInsets = .init(top: 10, leading: 14, bottom: 10, trailing: 14)
         config.cornerStyle = .medium
         sample.configuration = config
+        sample.titleLabel?.adjustsFontForContentSizeCategory = true
+        sample.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         reserveProgressSpace(in: sample)
         sample.contentHorizontalAlignment = .leading
         sample.accessibilityIdentifier = "sampleWorkspace"
         sample.addAction(UIAction { [weak self] _ in self?.explore() }, for: .touchUpInside)
         stack.addArrangedSubview(sample)
-        stack.setCustomSpacing(16, after: sample)
+        stack.setCustomSpacing(18, after: sample)
         #endif
         connectButton.configuration?.buttonSize = .medium
         connectButton.configuration?.cornerStyle = .medium
         reserveProgressSpace(in: connectButton, centered: true)
-        connectButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        connectButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         [heading, address, labeledField(user), fingerprint, labeledField(profile), connectButton, status, showKey, keys].forEach {
             stack.addArrangedSubview($0)
         }
         stack.axis = .vertical
-        stack.spacing = 8
+        stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
         scroll.keyboardDismissMode = .interactive
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -211,11 +221,11 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         width.isActive = true
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
-            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -16),
             stack.centerXAnchor.constraint(equalTo: scroll.frameLayoutGuide.centerXAnchor),
             stack.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
             stack.widthAnchor.constraint(lessThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
@@ -228,7 +238,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         saved.arrangedSubviews.forEach { $0.removeFromSuperview() }
         saved.isHidden = list.isEmpty
         guard !list.isEmpty else { return }
-        let title = label("Connections", style: .headline)
+        let title = label("Connections", font: MobileStyle.heading)
         title.accessibilityTraits.insert(.header)
         saved.addArrangedSubview(title)
         for connection in list.reversed() {
@@ -238,15 +248,15 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             config.image = UIImage(systemName: "server.rack")
             config.imagePadding = 10
             config.titleAlignment = .leading
-            config.titlePadding = 2
+            config.titlePadding = 4
+            config.titleLineBreakMode = .byWordWrapping
+            config.subtitleLineBreakMode = .byWordWrapping
+            config.titleTextAttributesTransformer = buttonText { MobileStyle.emphasis }
+            config.subtitleTextAttributesTransformer = buttonText(color: .secondaryLabel) { MobileStyle.secondary }
             config.baseForegroundColor = .label
-            config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                var attributes = attributes
-                attributes.foregroundColor = .secondaryLabel
-                return attributes
-            }
-            config.contentInsets = .init(top: 8, leading: 12, bottom: 8, trailing: 0)
+            config.contentInsets = .init(top: 10, leading: 14, bottom: 10, trailing: 0)
             let open = UIButton(configuration: config)
+            open.titleLabel?.adjustsFontForContentSizeCategory = true
             reserveProgressSpace(in: open)
             open.addAction(UIAction { [weak self, weak open] _ in
                 guard let self, let open, !self.working else { return }
@@ -254,13 +264,13 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                 self.connect(from: open)
             }, for: .touchUpInside)
             open.contentHorizontalAlignment = .leading
-            open.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            open.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
             open.accessibilityHint = "Connect with the saved host key"
             let more = UIButton(type: .system)
             more.setImage(UIImage(systemName: "ellipsis"), for: .normal)
             more.tintColor = .secondaryLabel
             more.accessibilityLabel = "Options for \(connection.name)"
-            more.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            more.widthAnchor.constraint(equalToConstant: 48).isActive = true
             more.showsMenuAsPrimaryAction = true
             more.menu = UIMenu(children: [
                 UIAction(title: "Edit Details", image: UIImage(systemName: "pencil")) { [weak self] _ in
@@ -382,7 +392,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             switch result {
             case .success(let overview):
                 let list = AgentsViewController(agents: overview.agents, scope: "sample")
-                self.navigationController?.pushViewController(list, animated: agent == nil)
+                list.show(in: self.navigationController, animated: agent == nil)
                 if let agent { list.openSample(id: agent) }
             case .failure(let error):
                 presentError(error, from: self, title: "Could not open sample workspace")
@@ -420,30 +430,30 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         #endif
     }
 
-    private func label(_ text: String, style: UIFont.TextStyle) -> UILabel {
+    private func label(_ text: String, font: UIFont) -> UILabel {
         let label = UILabel()
         label.text = text
-        label.font = .preferredFont(forTextStyle: style)
+        label.font = font
         label.adjustsFontForContentSizeCategory = true
         label.numberOfLines = 0
         return label
     }
 
     private func labeledField(_ field: UITextField, accessory: UIButton? = nil) -> UIStackView {
-        let caption = label(field.accessibilityLabel ?? "", style: .footnote)
+        let caption = label(field.accessibilityLabel ?? "", font: MobileStyle.secondary)
         caption.textColor = .secondaryLabel
         caption.isAccessibilityElement = false
         let input: UIView
         if let accessory {
             let row = UIStackView(arrangedSubviews: [field, accessory])
-            row.spacing = 4
+            row.spacing = 6
             input = row
         } else {
             input = field
         }
         let group = UIStackView(arrangedSubviews: [caption, input])
         group.axis = .vertical
-        group.spacing = 3
+        group.spacing = 4
         return group
     }
 
@@ -451,12 +461,26 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         var config = UIButton.Configuration.plain()
         config.title = title
         config.image = UIImage(systemName: icon)
-        config.imagePadding = 8
+        config.imagePadding = 10
+        config.titleLineBreakMode = .byWordWrapping
+        config.titleTextAttributesTransformer = buttonText { MobileStyle.body }
         config.baseForegroundColor = .secondaryLabel
-        config.contentInsets = .init(top: 6, leading: 0, bottom: 6, trailing: 8)
+        config.contentInsets = .init(top: 8, leading: 0, bottom: 8, trailing: 8)
         button.configuration = config
+        button.titleLabel?.adjustsFontForContentSizeCategory = true
         button.contentHorizontalAlignment = .leading
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        let minHeight = button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        minHeight.priority = .defaultHigh
+        minHeight.isActive = true
+    }
+
+    private func buttonText(color: UIColor? = nil, font: @escaping () -> UIFont) -> UIConfigurationTextAttributesTransformer {
+        UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = font()
+            if let color { attributes.foregroundColor = color }
+            return attributes
+        }
     }
 
     private func reserveProgressSpace(in button: UIButton, centered: Bool = false) {
@@ -475,10 +499,10 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
     private func configure(_ f: UITextField, _ name: String, _ id: String, keyboard: UIKeyboardType, placeholder: String? = nil) {
         f.placeholder = placeholder
         f.accessibilityLabel = name
-        f.font = .preferredFont(forTextStyle: .body)
+        f.font = MobileStyle.body
         f.adjustsFontForContentSizeCategory = true
         f.borderStyle = .roundedRect
-        f.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        f.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         f.keyboardType = keyboard
         f.autocapitalizationType = .none
         f.autocorrectionType = .no
@@ -607,7 +631,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                     return
                 }
                 #endif
-                self.navigationController?.pushViewController(list, animated: true)
+                list.show(in: self.navigationController, animated: true)
             case .failure(let error):
                 self.status.text = "Failed: \(error)"
                 if !smoke { presentError(error, from: self, title: "Cannot connect to \(params.host)") }
