@@ -35,10 +35,10 @@ extension ToolRun {
 // MARK: projection
 
 enum GroupKind: Equatable {
-    case turn, work, explore, job
+    case work, explore, job
 }
 
-/// What a group or turn says of itself while folded and open.
+/// What a group says of itself while folded and open.
 struct Heading: Equatable {
     var kind: GroupKind
     var label: String
@@ -57,7 +57,6 @@ struct Heading: Equatable {
 /// them, or a group of them.
 struct OutlineItem: Equatable {
     enum Kind: Equatable {
-        case turn(Heading)
         case group(Heading)
         case liveJob(String)
         case row
@@ -66,13 +65,13 @@ struct OutlineItem: Equatable {
 
     var key: String
     var kind: Kind
-    /// Source rows this item shows itself; a group has none, a turn has its prompt.
+    /// Source rows this item shows itself; a group has none.
     var own: [Int]
     /// The rows' values, so a change in them is a change of the item.
     var rows: [Row]
     /// Own rows and everything below them, shown or folded.
     var all: [Int]
-    /// Keys of the turn and groups that hold this item, outermost first.
+    /// Keys of the groups that hold this item, outermost first.
     var ancestors: [String]
     var indent: Int
     /// Foldable items: whether they are open. Plain messages have none.
@@ -88,7 +87,6 @@ struct Outline {
     /// Per source row, the item that shows it, or the folded item that hides it.
     var owner: [Int: Int] = [:]
 
-    // Live cards follow the history, never becoming descendants of the last prompt.
     mutating func appendJobs(_ jobs: [JobDetail], depth: FoldDepth, folds: [String: Bool]) {
         for job in jobs {
             let key = "live:\(job.started):\(job.name)"
@@ -111,12 +109,8 @@ struct Outline {
 
 private func plural(_ n: Int, _ one: String, _ many: String) -> String { "\(n) \(n == 1 ? one : many)" }
 
-private func firstLine(_ text: String) -> String {
-    text.split(whereSeparator: \.isNewline).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-}
-
 private struct Node {
-    enum Kind { case turn, group, row, thought }
+    enum Kind { case group, row, thought }
 
     var kind: Kind
     var key: String
@@ -200,32 +194,9 @@ private struct Node {
             running: node.running)
         return node
     }
-
-    static func turn(prompt: Int, row: Row, key: String, children: [Node]) -> Node {
-        var node = Node(kind: .turn, key: key, own: [prompt], all: [prompt] + children.flatMap(\.all))
-        node.children = children
-        node.calls = children.reduce(0) { $0 + $1.calls }
-        node.failures = children.reduce(0) { $0 + $1.failures }
-        node.running = children.contains { $0.running }
-        node.required = children.contains { $0.required }
-        node.current = children.flatMap(\.current)
-        let errored = children.contains { $0.kind == .row && $0.tool == nil && $0.severity == .error }
-        node.severity = errored ? .error : node.failures > 0 ? .warn : .ok
-        let shown = node.all.count - 1
-        let size = node.calls > 0 ? plural(node.calls, "tool call", "tool calls")
-            : shown > 0 ? plural(shown, "message", "messages") : ""
-        let failure = node.failures > 0 ? "\(node.failures) of \(node.calls) failed" : nil
-        let activity: String? = node.running ? summarize(node.current) : nil
-        let title = firstLine(row.text)
-        node.heading = Heading(
-            kind: .turn, label: title.isEmpty ? "Prompt" : title, subject: "",
-            facts: [size.isEmpty ? nil : size, failure, activity].compactMap { $0 }.joined(separator: " · "),
-            severity: node.severity, running: node.running)
-        return node
-    }
 }
 
-/// Turns, work groups, explorations and same-job runs from the retained rows, with folds applied.
+/// Work groups, explorations and same-job runs from the retained rows, with folds applied.
 struct OutlineBuilder {
     let rows: [Row]
     let depth: FoldDepth
@@ -277,45 +248,25 @@ struct OutlineBuilder {
 
     private mutating func run() -> Outline {
         keys = Self.keys(for: rows)
-        var sections: [(prompt: Int?, body: [Int])] = []
-        for i in rows.indices {
-            if rows[i].role == "user" {
-                sections.append((i, []))
-            } else if sections.isEmpty || rows[i].role == "woken" {
-                sections.append((nil, [i]))
-            } else {
-                sections[sections.count - 1].body.append(i)
-            }
-        }
-        for section in sections {
-            let children = runs(leaves(section.body))
-            if let prompt = section.prompt {
-                emit(.turn(prompt: prompt, row: rows[prompt], key: "turn:\(keys[prompt])", children: children),
-                     chain: [], indent: 0, visible: true)
-            } else {
-                for node in children { emit(node, chain: [], indent: 0, visible: true) }
-            }
+        for node in runs(leaves()) {
+            emit(node, chain: [], indent: 0, visible: true)
         }
         for (i, item) in out.items.enumerated() { out.index[item.key] = i }
         return out
     }
 
-    private func leaves(_ body: [Int]) -> [Node] {
+    private func leaves() -> [Node] {
         var nodes: [Node] = []
-        var j = 0
-        while j < body.count {
-            let i = body[j]
+        var i = 0
+        while i < rows.count {
             if rows[i].role == "thinking" {
-                var chunk = [i]
-                while j + 1 < body.count, rows[body[j + 1]].role == "thinking" {
-                    j += 1
-                    chunk.append(body[j])
-                }
-                nodes.append(.thought(chunk, key: keys[i], folds: !showThinking))
+                let start = i
+                while i < rows.count, rows[i].role == "thinking" { i += 1 }
+                nodes.append(.thought(Array(start..<i), key: keys[start], folds: !showThinking))
             } else {
                 nodes.append(.leaf(i, rows[i], key: keys[i]))
+                i += 1
             }
-            j += 1
         }
         return nodes
     }
@@ -435,8 +386,6 @@ struct OutlineBuilder {
 
     private func isOpen(_ node: Node) -> Bool? {
         switch node.kind {
-        case .turn:
-            node.children.isEmpty ? nil : node.required || (folds[node.key] ?? true)
         case .group:
             node.required || (folds[node.key]
                 ?? (depth != .compact || node.children.contains { holdsOpenDetail($0) } || holdsPinned(node)))
@@ -455,7 +404,6 @@ struct OutlineBuilder {
         if visible {
             at = out.items.count
             let kind: OutlineItem.Kind = switch node.kind {
-            case .turn: .turn(node.heading ?? Heading(kind: .turn, label: "", subject: "", facts: "", severity: .ok, running: false))
             case .group: .group(node.heading ?? Heading(kind: .work, label: "", subject: "", facts: "", severity: .ok, running: false))
             case .row: .row
             case .thought: .thought
@@ -466,11 +414,11 @@ struct OutlineBuilder {
             for s in own { out.owner[s] = at }
         }
         for s in own { out.chains[s] = ownChain }
-        guard node.kind == .turn || node.kind == .group else { return }
+        guard node.kind == .group else { return }
         let shown = visible && (open ?? false)
         let below = chain + [node.key]
         for child in node.children {
-            emit(child, chain: below, indent: node.kind == .turn ? indent : indent + 1, visible: shown)
+            emit(child, chain: below, indent: indent + 1, visible: shown)
         }
         if visible, !shown, let at {
             for s in node.all where out.owner[s] == nil { out.owner[s] = at }

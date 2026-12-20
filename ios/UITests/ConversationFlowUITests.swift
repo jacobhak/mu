@@ -1,6 +1,6 @@
 import XCTest
 
-/// The conversation on the sample workspace with real touches: turns and work groups fold and unfold through three
+/// The conversation on the sample workspace with real touches: work groups fold and unfold through three
 /// depths, calls open to their details, JSON is compressed, markdown reads as rich text and grids, find walks matches into
 /// folded groups, and blocks are selected and quoted together.
 final class ConversationFlowUITests: XCTestCase {
@@ -96,19 +96,14 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(output.disappears(timeout: 5), "tapping again did not fold the card")
     }
 
-    /// Ctrl+O walks compact, outline, expanded and back; a turn folds to its prompt.
+    /// Ctrl+O walks compact, outline, expanded and back.
     private func foldDepthsAndGroups() {
         let table = app.tables["transcript"]
         menu("Top of Transcript")
 
-        // Compact: the turn is open, its work is folded into groups, and no call is listed.
-        let turn = app.buttons["turnToggle"]
-        XCTAssertTrue(turn.appears(timeout: 10))
-        XCTAssertEqual(turn.value as? String, "expanded")
-        XCTAssertTrue(turn.label.contains("tool calls"), turn.label)
         let prompt = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Edits I make offline'")).firstMatch
-        XCTAssertLessThanOrEqual(turn.frame.maxX, prompt.frame.minX, "response controls must be outside the prompt")
-        XCTAssertTrue(turn.label.contains("failed"), "the folded turn still says something failed: \(turn.label)")
+        XCTAssertTrue(prompt.appears(timeout: 10))
+        XCTAssertFalse(app.buttons["turnToggle"].exists)
         let work = group(containing: "1 of 4 failed")
         reveal(work, in: table)
         XCTAssertEqual(work.value as? String, "collapsed")
@@ -144,21 +139,13 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertEqual(work.value as? String, "collapsed")
         XCTAssertFalse(header(containing: "swift test").exists)
 
-        // One group opens by itself, and a turn folds to its prompt.
+        // One group opens by itself.
         work.tap()
         XCTAssertEqual(work.value as? String, "expanded")
         XCTAssertTrue(header(containing: "swift test").appears(timeout: 5))
         menu("Top of Transcript")
         let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Let me look at how queued edits'")).firstMatch
         XCTAssertTrue(reply.appears(timeout: 5))
-        turn.tap()
-        XCTAssertEqual(turn.value as? String, "collapsed")
-        XCTAssertTrue(reply.disappears(timeout: 5), "a folded turn hides its response")
-        XCTAssertFalse(work.exists)
-        turn.tap()
-        XCTAssertEqual(turn.value as? String, "expanded")
-        XCTAssertTrue(reply.appears(timeout: 5))
-        XCTAssertEqual(work.value as? String, "expanded", "folding the turn keeps what was opened in it")
     }
 
     /// Thinking folds into the work around it, and Show Thinking lays it out as plain text instead.

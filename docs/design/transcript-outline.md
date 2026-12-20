@@ -6,7 +6,7 @@ The transcript is a projection of `AgentView`, not a second event log. A stored 
 
 `mu_front::block::present` adapts calls, results and jobs to a `Presentation` shared with iOS. Activity, subject, state and facts describe the compact row. The original `ToolBlock` values supply details, including commands, diffs, markdown and images. A header or count is a fact about a call, not another call. Unknown tools can still show a label and retained text. A terminal taking input needs its own surface.
 
-`views/transcript/outline.rs` groups work between messages. A prompt heads a turn. Consecutive calls can form a work group, with nested exploration or single-job groups. An exploration-only run has a specific heading rather than two levels with identical contents. A job name is a grouping key, not evidence that the job succeeded or failed. In particular a wait can end while the child keeps running.
+`views/transcript/outline.rs` groups work between messages. Prompts and replies are individual rows, not group headings. Consecutive calls can form a work group, with nested exploration or single-job groups. An exploration-only run has a specific heading rather than two levels with identical contents. A job name is a grouping key, not evidence that the job succeeded or failed. In particular a wait can end while the child keeps running.
 
 ## Selection and identity
 

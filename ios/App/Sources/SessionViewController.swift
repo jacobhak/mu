@@ -111,7 +111,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let toast = UILabel()
     private let composerBar = UIStackView()
 
-    /// What the table shows: the rows folded into turns and groups. Rows stay the retained messages.
+    /// What the table shows after folding work groups. Rows stay the retained messages.
     private var outline = Outline()
     private var items: [OutlineItem] { outline.items }
     private var depth = FoldDepth.compact
@@ -1077,7 +1077,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func cycleDepth() {
         depth = depth.next
-        folds = folds.filter { $0.key.hasPrefix("turn:") }
+        folds.removeAll()
         refold()
         showNote("Transcript detail: \(depth.title)")
     }
@@ -1207,21 +1207,23 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             return
         }
         var operation: String?
+        var status: String?
         if resumed {
-            statusLabel.text = nil
             operation = "Reconnecting"
         } else if let s = snap, s.ready {
-            statusLabel.text = s.control && ["idle", "working"].contains(s.status) ? nil : s.status
+            status = s.control && ["idle", "working"].contains(s.status) ? nil : s.status
             if interrupting { operation = "Interrupting" }
             else if inspecting { operation = "Opening artifact" }
             else if submissions > 0 || s.sending { operation = "Sending" }
             else if commands > 0 { operation = "Running command" }
+            else if s.compacting { operation = "Compacting context" }
             else if s.running, s.approval == nil, s.request == nil { operation = "Working" }
-            if s.running, statusLabel.text == nil { statusLabel.text = operation }
+        } else if let s = snap, !s.status.isEmpty {
+            operation = s.status.prefix(1).uppercased() + s.status.dropFirst()
         } else {
-            statusLabel.text = nil
-            operation = snap?.status ?? "Connecting"
+            operation = "Connecting"
         }
+        statusLabel.text = status ?? operation
         activitySpinner.accessibilityLabel = operation
         if operation != nil { activitySpinner.startAnimating() } else { activitySpinner.stopAnimating() }
     }
@@ -1474,9 +1476,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         return step < 0 ? prompts.last(where: { $0 < top }) : prompts.first(where: { $0 > top })
     }
 
-    /// The same for the table's items: each turn's prompt, folded or open.
+    /// The same for the table's visible items.
     static func promptTarget(items: [OutlineItem], top: Int, step: Int) -> Int? {
-        let prompts = items.indices.filter { if case .turn = items[$0].kind { true } else { false } }
+        let prompts = items.indices.filter { items[$0].rows.first?.role == "user" }
         return step < 0 ? prompts.last(where: { $0 < top }) : prompts.first(where: { $0 > top })
     }
 
@@ -2165,12 +2167,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             var disclosure: Disclosure?
             var jobTitle: String?
             switch item.kind {
-            case .turn(let heading):
-                if let open = item.open {
-                    disclosure = Disclosure(
-                        title: heading.facts.isEmpty ? "Response" : heading.facts, open: open,
-                        identifier: "turnToggle", severity: heading.severity)
-                }
             case .liveJob(let title):
                 if let open = item.open {
                     disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle")
@@ -2188,10 +2184,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             plain.onTableScroll = { [weak self] index, x in self?.tableOffsets[key, default: [:]][index] = x }
             plain.configure(row, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle,
                             tableOffsets: tableOffsets[key] ?? [:])
-            for image in row.images {
-                let button = plain.addImage()
-                loadImage(image, into: button)
-            }
+            plain.configureImages(row.images, load: loadImage)
             plain.onToggle = { [weak self] in self?.toggleFold(key) }
             plain.onQuote = { [weak self] text in self?.quote(text) }
             plain.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
@@ -2608,6 +2601,32 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func smokeSubmit() { submit() }
+
+    func smokeAttachImage() {
+        guard var next = snap, let data = UIImage(systemName: "photo")?.pngData() else { return }
+        next.jobDetails = []
+        next.rows = [
+            Row(role: "user", text: "What’s in this image?", tool: nil, images: [TranscriptImage(blob: "", data: data)]),
+            Row(role: "assistant", text: "I’ll take a look.", tool: nil, images: [])
+        ]
+        apply(next)
+    }
+
+    func smokeImageRefresh() -> Bool? {
+        guard var next = snap, let image = table.findButton("transcriptImage"),
+              image.accessibilityLabel == "View attached image" else { return nil }
+        next.rows.append(Row(role: "assistant", text: "It shows a landscape.", tool: nil, images: []))
+        next.running = true
+        next.status = "working"
+        next.compacting = true
+        apply(next)
+        view.layoutIfNeeded()
+        guard smokeActivityVisible, smokeStatusText == "Compacting context", activitySpinner.accessibilityLabel == smokeStatusText else {
+            SmokeConfig.fail("missing compaction progress")
+            return nil
+        }
+        return table.findButton("transcriptImage") === image && image.configuration?.showsActivityIndicator == false
+    }
 
     func smokeRefresh() -> String? {
         guard var next = snap, let call = next.rows.firstIndex(where: { $0.tool != nil }) else { return "no tool call" }

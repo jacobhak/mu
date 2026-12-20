@@ -577,6 +577,7 @@ struct Model {
     /// When this connection caught up.
     ready_since: Option<tokio::time::Instant>,
     running: bool,
+    compacting: bool,
     bytes: usize,
     ended: Option<String>,
     note: Option<String>,
@@ -644,6 +645,7 @@ impl Model {
             control: self.control,
             ready: self.ready,
             running: self.running,
+            compacting: self.compacting,
             sending: self.ready && (!self.inflight.is_empty() || !self.answering.is_empty()),
             queue: self.queue.clone(),
             request,
@@ -768,6 +770,7 @@ impl Model {
             s.ready = false;
             s.control = false;
             s.running = false;
+            s.compacting = false;
             s.sending = false;
             s.approval = None;
             s.request = None;
@@ -784,6 +787,7 @@ impl Model {
         self.ready_since = None;
         self.control = false;
         self.running = false;
+        self.compacting = false;
         self.open = false;
         self.calls.clear();
         self.missed.clear();
@@ -820,6 +824,7 @@ impl Model {
         self.ready = false;
         self.control = false;
         self.running = false;
+        self.compacting = false;
         self.open = false;
         self.calls.clear();
         self.missed.clear();
@@ -1014,6 +1019,7 @@ impl Model {
         self.ready = false;
         self.control = false;
         self.running = false;
+        self.compacting = false;
         self.open = false;
         self.offered.clear();
         self.requests.clear();
@@ -1448,6 +1454,9 @@ impl Model {
     }
 
     fn event(&mut self, e: AgentEvent) -> Flow {
+        if let Some(compacting) = e.compaction_activity() {
+            self.compacting = compacting;
+        }
         match e {
             AgentEvent::Queue(q) => {
                 let line = |i: &UserInput| match i.images.len() {
@@ -2653,6 +2662,63 @@ mod tests {
         assert!(matches!(rig.agent.recv().await, ClientLine::Message { command: Command::FollowUp(_), .. }));
         assert!(rig.send(" ", vec![], false).await.unwrap_err().contains("empty prompt"));
         rig.until(|s| s.status.contains("empty prompt")).await;
+    }
+
+    #[tokio::test]
+    async fn compaction_activity_is_distinct_from_the_running_turn() {
+        let mut rig = Rig::ready().await;
+        rig.agent.event(AgentEvent::TurnMark { leaf: Some("previous reply".into()) }).await;
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.agent.event(AgentEvent::user_prompt("continue")).await;
+        let s = rig.until(|s| !s.rows.is_empty()).await;
+        assert!(s.running && !s.compacting);
+
+        rig.agent.event(AgentEvent::Compacting).await;
+        let s = rig.until(|s| s.compacting).await;
+        assert!(s.running);
+        assert_eq!(roles(&s), [("user", "continue")]);
+
+        rig.agent.event(AgentEvent::Compacted { before: 318_000, after: 12_000 }).await;
+        assert!(rig.until(|s| !s.compacting).await.running);
+
+        rig.agent.event(AgentEvent::Compacting).await;
+        rig.until(|s| s.compacting).await;
+        rig.agent.event(AgentEvent::Error("compaction failed: summary provider unavailable".into())).await;
+        assert!(rig.until(|s| !s.compacting).await.running);
+
+        rig.agent.event(AgentEvent::Compacting).await;
+        rig.until(|s| s.compacting).await;
+        rig.agent.event(AgentEvent::TurnEnd { aborted: true }).await;
+        assert!(!rig.until(|s| !s.running).await.compacting);
+    }
+
+    #[tokio::test]
+    async fn reconnect_restores_idle_autocompaction_from_the_host_snapshot() {
+        let mut rig = Rig::retrying().await;
+        rig.agent.hello_as(SNAPSHOT_WIRE, Some("same agent")).await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        rig.agent.snapshot(Vec::new(), None).await;
+        rig.wire(WireEvent::CaughtUp).await;
+        assert!(!rig.until(|s| s.ready).await.compacting);
+        rig.drop_link().await;
+
+        let mut host = mu_base::catchup::Catchup::new();
+        host.event(AgentEvent::TurnMark { leaf: Some("previous reply".into()) });
+        host.event(AgentEvent::TurnStart);
+        host.event(AgentEvent::Compacting);
+
+        assert!(matches!(rig.reconnect().await, ClientLine::Hello { snapshot: true, reconnect: true, .. }));
+        rig.agent.hello_as(SNAPSHOT_WIRE, Some("same agent")).await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        let history = vec![AgentEvent::Text("previous reply".into()), AgentEvent::BlockEnd];
+        rig.agent.snapshot(host.snapshot_blocks(history), None).await;
+        for mut line in host.snapshot_state(false) {
+            line.push('\n');
+            rig.agent.raw(line.as_bytes()).await;
+        }
+        let s = rig.until(|s| s.ready).await;
+        assert!(s.running && s.compacting);
+        assert_eq!(roles(&s), [("assistant", "previous reply")]);
     }
 
     #[tokio::test]

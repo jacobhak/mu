@@ -97,6 +97,7 @@ pub struct Catchup {
     cut: bool,
     /// `Some(leaf)` while a turn runs: the session entry it began after.
     base: Option<Option<String>>,
+    compacting: bool,
     last: BTreeMap<State, String>,
     /// Requests waiting for an answer, by id.
     requests: BTreeMap<u64, Request>,
@@ -114,6 +115,9 @@ impl Catchup {
         let state = state_of(&ev);
         let mark = if let AgentEvent::TurnMark { leaf } = &ev { Some(leaf.clone()) } else { None };
         let ends = matches!(ev, AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed);
+        if let Some(compacting) = ev.compaction_activity() {
+            self.compacting = compacting;
+        }
         if ends
             || matches!(
                 ev,
@@ -373,18 +377,21 @@ impl Catchup {
         self.state_lines(skip_terminal, false)
     }
 
-    /// Current state following a transcript snapshot, including the latest output tail of each visible job.
+    /// Current state after the transcript snapshot: also includes active compaction and job output tails.
     pub fn snapshot_state(&self, skip_terminal: bool) -> Vec<String> {
         self.state_lines(skip_terminal, true)
     }
 
-    fn state_lines(&self, skip_terminal: bool, output: bool) -> Vec<String> {
+    fn state_lines(&self, skip_terminal: bool, snapshot: bool) -> Vec<String> {
         let mut out: Vec<String> = self.last.values().cloned().collect();
-        if output {
+        if snapshot {
             out.extend(self.job_tails.lines());
         }
         if self.base.is_some() {
             out.push(event_line(WireEvent::Event(AgentEvent::TurnStart)));
+        }
+        if snapshot && self.compacting {
+            out.push(event_line(WireEvent::Event(AgentEvent::Compacting)));
         }
         let (ids, requests) = self.shown_requests(skip_terminal);
         out.push(event_line(WireEvent::Pending { ids }));
@@ -449,6 +456,29 @@ mod tests {
     fn start(c: &mut Catchup, leaf: &str) {
         c.event(AgentEvent::TurnMark { leaf: Some(leaf.into()) });
         c.event(AgentEvent::TurnStart);
+    }
+
+    #[test]
+    fn snapshot_catchup_reports_only_active_compaction() {
+        let active = |c: &Catchup| {
+            c.snapshot_state(false).iter().any(|line| {
+                matches!(from_line::<AgentLine>(line), Ok(AgentLine::Event(WireEvent::Event(AgentEvent::Compacting))))
+            })
+        };
+        for stop in [
+            AgentEvent::Compacted { before: 318_000, after: 12_000 },
+            AgentEvent::compaction_failed("summary provider unavailable"),
+            AgentEvent::TurnEnd { aborted: true },
+        ] {
+            let mut c = Catchup::new();
+            start(&mut c, "entry");
+            assert!(!active(&c));
+            c.event(AgentEvent::Compacting);
+            c.event(AgentEvent::Error("unrelated tool error".into()));
+            assert!(active(&c));
+            c.event(stop);
+            assert!(!active(&c));
+        }
     }
 
     #[test]

@@ -6,9 +6,8 @@ use crate::theme::metrics;
 use crate::ux::copy::count;
 use mu_base::events::{JobKind, SubagentState};
 use mu_front::agent_view::AgentView;
-use mu_front::block::parts::{job_secs, run_time, skill_call};
+use mu_front::block::parts::{job_secs, run_time};
 use mu_front::block::{Block, BlockId, Entry, JobBlock, Key, NoticeTone, ToolBlock};
-use mu_front::composer::without_image_markers;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::SystemTime;
@@ -16,7 +15,6 @@ use std::time::SystemTime;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RowKind {
     Block,
-    Turn,
     Work,
     Explore,
     Agent,
@@ -84,6 +82,7 @@ struct Node {
     children: Vec<Node>,
     detail: Option<bool>,
     compact: bool,
+    prompt: bool,
     required: bool,
     has_open_detail: bool,
     barrier: bool,
@@ -105,6 +104,7 @@ impl Node {
             children: Vec::new(),
             detail: None,
             compact: false,
+            prompt: false,
             required: false,
             has_open_detail: false,
             barrier: false,
@@ -167,6 +167,7 @@ impl Node {
         let mut node = Self::new(What::Entry(id, e.generation, left));
         node.row = Some(row);
         node.own.push(id);
+        node.prompt = matches!(&e.block, Block::UserPrompt { .. });
         node.required = required;
         node.barrier = barrier;
         node.live = live;
@@ -214,7 +215,7 @@ impl Node {
         node
     }
 
-    fn group(row: RowId, label: String, subject: String, own: Vec<BlockId>, children: Vec<Node>) -> Self {
+    fn group(row: RowId, label: String, subject: String, children: Vec<Node>) -> Self {
         let calls = children.iter().map(|n| n.calls).sum();
         let failed = children.iter().any(|n| n.failed);
         let call_failures = children.iter().map(|n| n.call_failures).sum::<usize>();
@@ -230,25 +231,7 @@ impl Node {
                     Severity::Ok
                 }
             }
-            RowKind::Turn => {
-                if non_call_error {
-                    Severity::Error
-                } else if failed {
-                    Severity::Warn
-                } else {
-                    Severity::Ok
-                }
-            }
-            RowKind::Agent => {
-                if any_error {
-                    Severity::Error
-                } else if failed {
-                    Severity::Warn
-                } else {
-                    Severity::Ok
-                }
-            }
-            RowKind::Block => {
+            RowKind::Agent | RowKind::Block => {
                 if any_error {
                     Severity::Error
                 } else if failed {
@@ -292,11 +275,12 @@ impl Node {
         let facts = [failure, activity].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         Self {
             row: Some(row),
-            own,
+            own: Vec::new(),
             children,
             detail: None,
-            compact: row.kind != RowKind::Turn,
-            what: What::Group(Rc::new(Heading { label, subject, facts, severity, running }), 0),
+            compact: true,
+            prompt: false,
+            what: What::Group(Rc::new(Heading { label, subject, facts, severity, running })),
             required,
             has_open_detail,
             barrier: false,
@@ -387,20 +371,10 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
             .and_then(|jobs| jobs.iter().next().copied());
         Node::entry(v, st, e, live, linked, call.is_some_and(|call| failed_calls.contains(call)))
     };
-    let mut roots = Vec::new();
-    let mut section = Vec::new();
-    let mut prompt = None;
+    let mut nodes = Vec::new();
     let mut entries = v.entries().iter().peekable();
     while let Some(e) = entries.next() {
         match &e.block {
-            Block::UserPrompt { .. } => {
-                finish_turn(&mut roots, prompt, std::mem::take(&mut section), &active);
-                prompt = Some(e);
-            }
-            Block::Woken { .. } => {
-                finish_turn(&mut roots, prompt.take(), std::mem::take(&mut section), &active);
-                section.push(make_entry(e, Vec::new()));
-            }
             Block::Todo { .. } | Block::Terminal { .. } => {}
             Block::Thinking { secs: None, .. } => {
                 let chunks = std::iter::once(e).chain(std::iter::from_fn(|| {
@@ -415,25 +389,25 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
                 node.has_open_detail = !shown && e.fold.expanded();
                 node.thinking = !shown;
                 node.compact = !shown && !e.fold.expanded();
-                section.push(node);
+                nodes.push(node);
             }
             _ => {
                 let live = attached.remove(&e.id).into_iter().flatten().collect();
-                section.push(make_entry(e, live));
+                nodes.push(make_entry(e, live));
             }
         }
     }
     if v.stream.thinking_active() {
         let mut node = Node::new(What::Thinking(v.stream.live_gen(), v.thinking_default()));
         node.running = true;
-        section.push(node);
+        nodes.push(node);
     }
     if v.stream.live_open() {
         let mut node = Node::new(What::Prose(v.stream.live_gen()));
         node.running = true;
-        section.push(node);
+        nodes.push(node);
     }
-    finish_turn(&mut roots, prompt, section, &active);
+    let mut roots = work_runs(nodes, &active);
     match st.job_layout {
         super::JobLayout::Count => {}
         super::JobLayout::Chips if !cards.is_empty() => roots.push(Node::new(What::Chips(cards))),
@@ -455,31 +429,9 @@ pub(super) fn single_line(text: &str) -> String {
         .collect()
 }
 
-fn finish_turn(out: &mut Vec<Node>, prompt: Option<&Entry>, section: Vec<Node>, active: &HashMap<String, LiveJob>) {
-    let children = work_runs(section, active);
-    if let Some(Entry { id, generation, block: Block::UserPrompt { text, .. }, .. }) = prompt {
-        let text = without_image_markers(text);
-        let title = match skill_call(&text) {
-            Some(call) => {
-                format!("/skill:{} {}", single_line(call.name), single_line(call.args)).trim_end().to_string()
-            }
-            None => single_line(&text),
-        };
-        let title = if title.is_empty() { "Prompt".to_string() } else { title };
-        let row = RowId { anchor: *id, kind: RowKind::Turn };
-        let mut node = Node::group(row, title, String::new(), vec![*id], children);
-        if let What::Group(_, version) = &mut node.what {
-            *version = *generation;
-        }
-        out.push(node);
-    } else {
-        out.extend(children);
-    }
-}
-
-fn work_runs(section: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
+fn work_runs(nodes: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
     let mut out = Vec::new();
-    let mut entries = section.into_iter().peekable();
+    let mut entries = nodes.into_iter().peekable();
     while let Some(first) = entries.next() {
         if !first.work() && !first.thinking {
             out.push(first);
@@ -504,7 +456,7 @@ fn work_runs(section: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node>
             } else {
                 count(calls, "tool call", "tool calls")
             };
-            out.push(Node::group(RowId { anchor, kind: RowKind::Work }, title, String::new(), Vec::new(), children));
+            out.push(Node::group(RowId { anchor, kind: RowKind::Work }, title, String::new(), children));
         }
     }
     out
@@ -521,7 +473,7 @@ fn specialize(run: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
                 rows.push(node);
             }
             let label = explore_label(&rows);
-            out.push(Node::group(RowId { anchor, kind: RowKind::Explore }, label, String::new(), Vec::new(), rows));
+            out.push(Node::group(RowId { anchor, kind: RowKind::Explore }, label, String::new(), rows));
         } else if let Some(job) = first.job().map(str::to_string).filter(|name| !name.is_empty()) {
             let mut rows = vec![first];
             while let Some(node) = entries.next_if(|node| node.job() == Some(job.as_str())) {
@@ -538,18 +490,13 @@ fn specialize(run: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
                 } else {
                     "Job"
                 };
-                let mut node = Node::group(
-                    RowId { anchor, kind: RowKind::Agent },
-                    label.to_string(),
-                    single_line(&job),
-                    Vec::new(),
-                    rows,
-                );
+                let mut node =
+                    Node::group(RowId { anchor, kind: RowKind::Agent }, label.to_string(), single_line(&job), rows);
                 if let Some(current) = current
                     && node.live.is_empty()
                 {
                     // This is a current-state badge, not another job card or a rewrite of any poll row.
-                    if let What::Group(h, _) = &mut node.what {
+                    if let What::Group(h) = &mut node.what {
                         let h = Rc::make_mut(h);
                         h.running = true;
                         let state = format!("{} · {}", current.status(), current.seconds);
@@ -586,7 +533,7 @@ fn current_running(nodes: &[Node]) -> Option<String> {
                     }
                 }
                 What::Thinking(..) => out.push("Thinking…".to_string()),
-                What::Group(..) => collect(&n.children, out),
+                What::Group(_) => collect(&n.children, out),
                 _ => {}
             }
         }
@@ -645,22 +592,21 @@ fn flatten(
     let mut sources = Vec::new();
     let mut hidden = Vec::new();
     descendants(&node, &mut sources, &mut hidden);
-    let turn = node.row.is_some_and(|r| r.kind == RowKind::Turn);
-    let group = matches!(node.what, What::Group(..));
+    let group = matches!(node.what, What::Group(_));
     let expanded = if group && !node.children.is_empty() {
         let keep = node.has_open_detail
             || st.cursor.is_some_and(|row| hidden.contains(&row))
             || st.scroll_anchor.is_some_and(|row| hidden.contains(&row))
             || st.selected.iter().any(|row| sources.contains(&row.anchor));
         let explicit = node.row.and_then(|row| st.folds.get(&row)).copied();
-        let default_open = turn || st.depth != FoldDepth::Compact || keep;
+        let default_open = st.depth != FoldDepth::Compact || keep;
         Some(node.required || explicit.unwrap_or(default_open))
     } else {
         node.detail
     };
     let top = match *prev {
         None => 0.0,
-        Some(_) if turn => metrics::TURN_GAP,
+        Some(_) if node.prompt => metrics::TURN_GAP,
         Some(_)
             if matches!(
                 node.what,
@@ -675,7 +621,7 @@ fn flatten(
     };
     *prev = Some(node.compact);
     let summary = match &node.what {
-        What::Group(h, _) => Some(Rc::<str>::from(h.summary())),
+        What::Group(h) => Some(Rc::<str>::from(h.summary())),
         _ => None,
     };
     let row = node.row;
@@ -684,6 +630,7 @@ fn flatten(
         what: node.what,
         top,
         row,
+        prompt: node.prompt,
         own: node.own.into(),
         sources: sources.into(),
         ancestors: ancestors.clone().into(),
@@ -758,30 +705,35 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_turn_keeps_marks_and_reports_its_failed_descendant() {
+    fn closing_work_keeps_its_marks_without_hiding_conversation() {
         let mut v = AgentView::new(false, false);
         v.on_event(AgentEvent::user_prompt("Check the files\nWith tests"));
-        let prompt = v.entries()[0].id;
+        let prompt = RowId::block(v.entries()[0].id);
         let good = call(&mut v, "a", "read", json!({"path":"a"}), ToolOutput::ok("a\ntext"));
         let bad = call(&mut v, "b", "read", json!({"path":"b"}), ToolOutput::err("no such file"));
+        let reply = RowId::block(v.push_block(Block::prose("One file is missing.", true)));
         let row = RowId::block(bad);
         let mut st = TranscriptState { cursor: Some(row), marked: Rc::new(HashSet::from([row])), ..Default::default() };
-        let turn = RowId { anchor: prompt, kind: RowKind::Turn };
-        assert_eq!(keys(&v, &st).last().unwrap().row(), Some(row));
-        set_open(&mut v, &mut st, turn, false);
+        let work = RowId { anchor: good, kind: RowKind::Explore };
+        assert_eq!(keys(&v, &st)[3].row(), Some(row));
+        set_open(&mut v, &mut st, work, false);
         let visible = keys(&v, &st);
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].sources(), [prompt, good, bad]);
-        assert_eq!(visible[0].summary(), Some("Check the files · Failed"));
-        assert_eq!(st.cursor, Some(turn));
+        assert_eq!(visible.iter().filter_map(UnitKey::row).collect::<Vec<_>>(), [prompt, work, reply]);
+        for key in [&visible[0], &visible[2]] {
+            assert_eq!(key.expanded(), None);
+            assert_eq!(key.parent(), None);
+        }
+        assert_eq!(visible[1].sources(), [good, bad]);
+        assert_eq!(visible[1].summary(), Some("Read 2 files · 1 of 2 failed"));
+        assert_eq!(st.cursor, Some(work));
         assert!(st.marked.contains(&row));
-        assert!(visible[0].hidden.contains(&row));
-        assert_eq!(unit_index(&visible, bad), Some(0));
+        assert!(visible[1].hidden.contains(&row));
+        assert_eq!(unit_index(&visible, bad), Some(1));
 
         set_open(&mut v, &mut st, row, true);
         let visible = keys(&v, &st);
-        assert_eq!(visible.last().unwrap().row(), Some(row));
-        assert_eq!(visible.last().unwrap().expanded(), Some(true));
+        assert_eq!(visible[3].row(), Some(row));
+        assert_eq!(visible[3].expanded(), Some(true));
     }
 
     #[test]
@@ -960,7 +912,7 @@ mod tests {
         let visible = keys(&v, &TranscriptState::default());
         assert_eq!(visible.len(), 1);
         match &visible[0].what {
-            What::Group(h, _) => {
+            What::Group(h) => {
                 assert_eq!(h.severity, Severity::Warn, "1 of 3 failed should be Warn, not Error");
                 assert_eq!(h.facts, "1 of 3 failed");
             }
@@ -977,7 +929,7 @@ mod tests {
         let visible = keys(&v, &TranscriptState::default());
         assert_eq!(visible.len(), 1);
         match &visible[0].what {
-            What::Group(h, _) => {
+            What::Group(h) => {
                 assert!(h.running);
                 assert_eq!(h.label, "2 tool calls");
                 assert_eq!(h.facts, "Run cargo test -p mu-gui");

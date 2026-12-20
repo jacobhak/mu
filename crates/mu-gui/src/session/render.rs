@@ -73,18 +73,6 @@ impl SessionView {
         self.sync_units();
     }
 
-    pub(super) fn reveal_source(&mut self, id: BlockId) -> Option<RowId> {
-        let row = RowId::block(id);
-        if crate::cursor::index(&self.unit_keys, row).is_some() {
-            return Some(row);
-        }
-        let all = transcript::all_keys(&self.agent, &self.transcript);
-        let key = crate::cursor::index(&all, row).map(|i| &all[i])?;
-        self.transcript.folds.extend(key.ancestors().into_iter().map(|ancestor| (ancestor, true)));
-        self.sync_units();
-        Some(row)
-    }
-
     pub(super) fn reveal_cursor(&mut self) {
         let Some(row) = self.cursor.as_ref().and_then(|c| c.at) else { return };
         let Some(i) = crate::cursor::index(&self.unit_keys, row) else { return };
@@ -105,10 +93,7 @@ impl SessionView {
         let jobs = self.active_jobs();
         let turn = (jobs > 0)
             .then(|| {
-                let start = self
-                    .unit_keys
-                    .iter()
-                    .rposition(|k| k.row().is_some_and(|r| r.kind == transcript::RowKind::Turn))?;
+                let start = self.unit_keys.iter().rposition(UnitKey::is_prompt)?;
                 let end = self.unit_keys.iter().rposition(|k| !k.is_live_job())?;
                 Some((start, end))
             })

@@ -2099,30 +2099,31 @@ fn the_transcript_cursor_is_the_reply_context_and_its_keys_are_the_keymaps(cx: &
 }
 
 #[gpui::test]
-fn a_reply_jump_reveals_its_folded_turn(cx: &mut TestAppContext) {
+fn reply_jumps_skip_prompts_in_both_directions(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     event(vcx, &view, AgentEvent::user_prompt("question"));
     event(vcx, &view, AgentEvent::Text("answer".into()));
     event(vcx, &view, AgentEvent::BlockEnd);
     event(vcx, &view, AgentEvent::user_prompt("next question"));
-    let (turn, reply) = view.read_with(vcx, |v, _| {
-        let turn = RowId { anchor: v.agent.entries()[0].id, kind: transcript::RowKind::Turn };
-        let reply = v.agent.entries().iter().find(|e| matches!(e.block, Block::Prose { .. })).unwrap().id;
-        (turn, RowId::block(reply))
+    event(vcx, &view, AgentEvent::Text("next answer".into()));
+    event(vcx, &view, AgentEvent::BlockEnd);
+    let replies = view.read_with(vcx, |v, _| {
+        v.agent
+            .entries()
+            .iter()
+            .filter(|e| matches!(e.block, Block::Prose { .. }))
+            .map(|e| RowId::block(e.id))
+            .collect::<Vec<_>>()
     });
+    assert_eq!(replies.len(), 2);
     view.update_in(vcx, |v, window, cx| {
-        v.fold_row(turn, false);
-        assert!(crate::cursor::index(&v.unit_keys, reply).is_none());
         v.enter_cursor();
         v.settle(window, cx);
     });
     vcx.simulate_keystrokes("shift-tab");
-    view.update_in(vcx, |v, _, _| {
-        assert_eq!(v.transcript.cursor, Some(reply));
-        assert!(crate::cursor::index(&v.unit_keys, reply).is_some());
-        v.fold_row(turn, false);
-        assert_eq!(v.transcript.cursor, Some(turn));
-    });
+    view.read_with(vcx, |v, _| assert_eq!(v.transcript.cursor, Some(replies[0])));
+    vcx.simulate_keystrokes("tab");
+    view.read_with(vcx, |v, _| assert_eq!(v.transcript.cursor, Some(replies[1])));
 }
 
 /// A chip is a pop-up button: a click opens its picker, a click on a row chooses, and a draft's settings (what its

@@ -2249,7 +2249,7 @@ impl SessionView {
         self.transcript.depth = next;
         let f = Fold::from(next == transcript::FoldDepth::Expanded);
         self.agent.set_default_fold(f);
-        self.transcript.folds.retain(|row, _| row.kind == transcript::RowKind::Turn);
+        self.transcript.folds.clear();
         self.transcript.job_folds.clear();
     }
 

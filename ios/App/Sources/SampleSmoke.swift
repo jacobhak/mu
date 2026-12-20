@@ -42,11 +42,21 @@ enum SampleSmoke {
                   let pane = workspace.smokePane(selected), let snap = pane.smokeSnapshot,
                   snap.ready, !snap.rows.isEmpty else { return }
             if stage == "refresh" {
-                if let problem = pane.smokeRefresh() {
-                    timer.invalidate()
-                    SmokeConfig.fail(problem)
-                } else {
-                    finish("cells survive background command updates")
+                if !submitted {
+                    if let problem = pane.smokeRefresh() {
+                        timer.invalidate()
+                        SmokeConfig.fail(problem)
+                        return
+                    }
+                    pane.smokeAttachImage()
+                    submitted = true
+                } else if let kept = pane.smokeImageRefresh() {
+                    guard kept else {
+                        timer.invalidate()
+                        SmokeConfig.fail("new message restarted a visible attachment")
+                        return
+                    }
+                    finish("live updates keep job cells and loaded attachments")
                 }
                 return
             }

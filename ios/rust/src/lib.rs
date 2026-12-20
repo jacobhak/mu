@@ -97,6 +97,7 @@ pub struct Snapshot {
     pub control: bool,
     pub ready: bool,
     pub running: bool,
+    pub compacting: bool,
     pub sending: bool,
     pub queue: Vec<String>,
     pub jobs: Vec<String>,

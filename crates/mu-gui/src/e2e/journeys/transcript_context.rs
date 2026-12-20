@@ -15,6 +15,28 @@ fn select_both_blocks(app: &mut App) {
 }
 
 #[gpui::test]
+fn prompts_and_replies_have_no_disclosure_and_stay_visible(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    let view = a_short_conversation(&mut app);
+    app.wait_for("the completed reply", |app| app.vcx.read_entity(&view, |v, _| !v.agent().busy()));
+
+    for _ in 0..3 {
+        app.press("ctrl-shift-r home z");
+        app.drain();
+        assert!(app.bounds("block-prompt").is_some());
+        assert!(app.bounds("block-reply").is_some());
+        assert!(app.bounds("outline-collapse").is_none());
+        assert!(app.bounds("outline-expand").is_none());
+        app.press("left right y");
+        assert_eq!(app.clipboard().as_deref(), Some("hi"));
+        app.press("down z left right y");
+        assert_eq!(app.clipboard().as_deref(), Some("hello from the fake"));
+        app.press("escape ctrl-o");
+    }
+}
+
+#[gpui::test]
 fn quote_selection_and_quote_block_have_distinct_scopes(cx: &mut TestAppContext) {
     let _env = env();
     let mut app = App::launch(cx);

@@ -503,7 +503,7 @@ impl Agent {
     /// A failed compaction is an error unless the run was cancelled.
     fn report_compaction_failure(&self, e: impl std::fmt::Display, cancel: &CancellationToken) {
         if !cancel.is_cancelled() {
-            self.error(format!("compaction failed: {e}"));
+            self.emit(AgentEvent::compaction_failed(e));
         }
     }
 
