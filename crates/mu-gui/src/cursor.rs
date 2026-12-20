@@ -27,7 +27,6 @@ pub enum Out {
     Quote(Vec<String>),
     Copy(String),
     Fold(RowId, bool),
-    Reveal(BlockId),
     Open(BlockId),
     QuickLook(BlockId),
 }
@@ -166,8 +165,7 @@ impl Cursor {
                         entries.iter().take(at).rev().filter(reply).nth(n as usize - 1)
                     };
                     if let Some(e) = target {
-                        self.clear_range();
-                        return Out::Reveal(e.id);
+                        self.point(RowId::block(e.id));
                     }
                 }
             }
@@ -223,8 +221,8 @@ impl Cursor {
                     return Out::Copy(texts.join("\n\n"));
                 }
             }
-            "open_in_tile" if row.kind == RowKind::Block => return Out::Open(row.anchor),
-            "quick_look" if matches!(row.kind, RowKind::Block | RowKind::Turn) => return Out::QuickLook(row.anchor),
+            "open_in_tile" if row.kind == RowKind::Block && !key.is_prompt() => return Out::Open(row.anchor),
+            "quick_look" if row.kind == RowKind::Block => return Out::QuickLook(row.anchor),
             _ => {}
         }
         Out::Nothing
@@ -398,27 +396,29 @@ mod tests {
     }
 
     #[test]
-    fn folding_moves_focus_to_the_turn_but_keeps_hidden_marks_and_subtree_copy() {
+    fn folding_moves_focus_to_the_group_but_keeps_hidden_marks_and_subtree_copy() {
         let mut v = view(&[]);
         v.on_event(mu_base::events::AgentEvent::user_prompt("question\nfull prompt"));
-        v.local(Block::Notice { text: "child".into(), tone: NoticeTone::Info });
+        let first = v.push_block(Block::Tool(ToolBlock::Text { text: "first".into(), heading: false }));
+        v.push_block(Block::Tool(ToolBlock::Text { text: "second".into(), heading: false }));
         let mut st = TranscriptState::default();
+        let group = RowId { anchor: first, kind: RowKind::Work };
+        let child = RowId::block(first);
+        transcript::set_open(&mut v, &mut st, group, true);
         let old = transcript::keys(&v, &st);
-        let turn = old[0].row().expect("turn");
-        let child = old[1].row().expect("child");
         let mut c = Cursor::default();
-        c.point(turn);
+        c.point(group);
         assert_eq!(c.run("right", &v, &st, &old), Out::Nothing);
         assert_eq!(c.at, Some(child));
         c.run("mark", &v, &st, &old);
-        transcript::set_open(&mut v, &mut st, turn, false);
+        transcript::set_open(&mut v, &mut st, group, false);
         let closed = transcript::keys(&v, &st);
         c.reconcile(&v, &st, &old, &closed);
-        assert_eq!(c.at, Some(turn));
-        assert_eq!(c.run("right", &v, &st, &closed), Out::Fold(turn, true));
+        assert_eq!(c.at, Some(group));
+        assert_eq!(c.run("right", &v, &st, &closed), Out::Fold(group, true));
         c.run("mark", &v, &st, &closed);
-        assert_eq!(c.run("copy", &v, &st, &closed), Out::Copy("question\n\nchild".into()));
-        assert_eq!(c.run("copy_block", &v, &st, &closed), Out::Copy("question\nfull prompt\n\nchild".into()));
+        assert_eq!(c.run("copy", &v, &st, &closed), Out::Copy("2 tool calls\n\nfirst".into()));
+        assert_eq!(c.run("copy_block", &v, &st, &closed), Out::Copy("Tool\nfirst\n\nTool\nsecond".into()));
     }
 
     #[test]

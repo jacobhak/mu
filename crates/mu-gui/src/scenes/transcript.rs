@@ -484,7 +484,7 @@ fn turn_events() -> Vec<AgentEvent> {
     ]
 }
 
-/// The turn a finished agent leaves: folded at rest, or expanded (`expanded`), with its subagent rows open.
+/// A finished turn, with its work folded or expanded.
 fn turn(expanded: bool) -> AgentView {
     let mut v = build(true, turn_events());
     turn_subagent_costs(&mut v);

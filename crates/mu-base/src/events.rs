@@ -875,11 +875,27 @@ pub enum AgentEvent {
     },
 }
 
+const COMPACTION_ERROR_PREFIX: &str = "compaction failed: ";
+
 impl AgentEvent {
     pub fn to_origin(self, origin: Option<u64>) -> Self {
         match origin {
             Some(origin) => Self::To { origin, event: Box::new(self) },
             None => self,
+        }
+    }
+
+    pub fn compaction_failed(error: impl std::fmt::Display) -> Self {
+        Self::Error(format!("{COMPACTION_ERROR_PREFIX}{error}"))
+    }
+
+    /// Whether this event changes compaction activity. Other errors may arrive during a background compaction.
+    pub fn compaction_activity(&self) -> Option<bool> {
+        match self {
+            Self::Compacting => Some(true),
+            Self::Compacted { .. } | Self::TurnMark { .. } | Self::TurnEnd { .. } | Self::TurnFailed => Some(false),
+            Self::Error(message) if message.starts_with(COMPACTION_ERROR_PREFIX) => Some(false),
+            _ => None,
         }
     }
 }

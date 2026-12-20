@@ -526,13 +526,6 @@ impl SessionView {
             }
             CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             CursorOut::Fold(row, open) => self.fold_row(row, open),
-            CursorOut::Reveal(id) => {
-                if let Some(row) = self.reveal_source(id)
-                    && let Some(cursor) = &mut self.cursor
-                {
-                    cursor.point(row);
-                }
-            }
             CursorOut::Open(id) => {
                 if let Some(entry) = self.agent.entry(id) {
                     if crate::views::output::Output::of(entry, self.agent.home()).is_some() {

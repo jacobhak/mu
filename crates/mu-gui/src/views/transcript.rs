@@ -222,6 +222,7 @@ pub struct UnitKey {
     top: f32,
     refs: u64,
     row: Option<RowId>,
+    prompt: bool,
     own: Rc<[BlockId]>,
     sources: Rc<[BlockId]>,
     ancestors: Rc<[RowId]>,
@@ -236,7 +237,7 @@ pub struct UnitKey {
 enum What {
     Entry(BlockId, u64, Option<Duration>),
     Tool(BlockId, u64, Rc<Presentation>),
-    Group(Rc<Heading>, u64),
+    Group(Rc<Heading>),
     Job(LiveJob),
     Chips(Vec<LiveJob>),
     Thoughts { rows: Vec<(BlockId, u64)>, shown: bool },
@@ -245,6 +246,9 @@ enum What {
 }
 
 impl UnitKey {
+    pub fn is_prompt(&self) -> bool {
+        self.prompt
+    }
     pub fn is_live_job(&self) -> bool {
         matches!(self.what, What::Job(_) | What::Chips(_))
     }
@@ -294,7 +298,6 @@ pub fn render_unit(
     let Some(key) = keys.get(ix) else { return div().into_any_element() };
     let entry = match &key.what {
         What::Entry(id, ..) | What::Tool(id, ..) => v.entry(*id),
-        What::Group(..) => key.row.filter(|r| r.kind == RowKind::Turn).and_then(|r| v.entry(r.anchor)),
         _ => None,
     };
     #[cfg(test)]
@@ -308,8 +311,7 @@ pub fn render_unit(
     let cursor = key.row.is_some_and(|r| st.cursor == Some(r));
     let marked = key.row.is_some_and(|r| st.marked.contains(&r));
     let hidden_marks = key.hidden.iter().any(|r| st.marked.contains(r));
-    let header = matches!(key.what, What::Tool(..))
-        || matches!(key.what, What::Group(..)) && (entry.is_none() || key.expanded == Some(false));
+    let header = matches!(key.what, What::Tool(..) | What::Group(_));
     let tint = if cursor {
         Some(if header { c.t.selection } else { c.t.text_selection })
     } else if key.row.is_some_and(|r| st.selected.contains(&r)) || key.hidden.iter().any(|r| st.selected.contains(r)) {
@@ -361,7 +363,7 @@ pub fn render_unit(
                 .mx_auto()
                 .min_w_0()
                 .when_some(tint, |d, bg| d.bg(bg).rounded(pt(metrics::RADIUS)))
-                .pl(pt(key.ancestors.iter().filter(|r| r.kind != RowKind::Turn).count() as f32 * metrics::COLUMN))
+                .pl(pt(key.ancestors.len() as f32 * metrics::COLUMN))
                 .child(draw_unit(&cx, &here, key, entry, cursor, hidden_marks)),
         )
         .into_any_element()
@@ -384,7 +386,7 @@ fn draw_unit(
     match &key.what {
         What::Entry(_, _, left) => e.map_or_else(|| div().into_any_element(), |e| entry(cx, e, here, *left)),
         What::Tool(_, _, p) => e.map_or_else(|| div().into_any_element(), |e| tool_row(cx, here, key, e, p, cursor)),
-        What::Group(h, _) => group_row(cx, here, key, e, h, cursor, hidden_marks),
+        What::Group(h) => group_row(cx, here, key, h, cursor, hidden_marks),
         What::Job(job) => job_row(cx, here, job),
         What::Chips(jobs) => div()
             .flex()
@@ -504,24 +506,11 @@ fn group_row(
     cx: &Cx<'_>,
     here: &Here,
     key: &UnitKey,
-    e: Option<&Entry>,
     heading: &Heading,
     cursor: bool,
     hidden_marks: bool,
 ) -> AnyElement {
     let Some(row) = key.row else { return div().into_any_element() };
-    if key.expanded != Some(false)
-        && let Some(e) = e
-    {
-        return div()
-            .flex()
-            .items_start()
-            .min_w_0()
-            .gap(pt(metrics::STACK))
-            .child(disclosure(cx, here, key))
-            .child(div().flex_1().min_w_0().child(entry(cx, e, here, None)))
-            .into_any_element();
-    }
     let glyph = match row.kind {
         RowKind::Explore => Icon::Search,
         RowKind::Agent => Icon::Bot,

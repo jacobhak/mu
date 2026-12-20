@@ -2,12 +2,10 @@ import UIKit
 
 // MARK: transcript
 
-/// The fold control of a message that heads or hides other rows: a turn's prompt, or a thought.
 struct Disclosure: Equatable {
     var title: String
     var open: Bool
     var identifier: String
-    var severity: Severity = .ok
 }
 
 private func messageTextView() -> UITextView {
@@ -104,6 +102,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     private let bubble = UIView()
     private let body = messageTextView()
     private var extraBlocks: [UIView] = []
+    private var images: [TranscriptImage] = []
+    private var imageButtons: [UIButton] = []
     var currentMatchRect: CGRect? {
         for block in [body] + extraBlocks {
             if let text = block as? UITextView, let rect = FindMark.rect(in: text, relativeTo: self) { return rect }
@@ -153,7 +153,6 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     private var stackTop: NSLayoutConstraint!
     private var stackBottom: NSLayoutConstraint!
     private var centered: NSLayoutConstraint!
-    private var turnPlacement: [NSLayoutConstraint] = []
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -170,14 +169,6 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         body.delegate = self
         foldButton.translatesAutoresizingMaskIntoConstraints = false
         foldButton.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
-        turnPlacement = [
-            foldButton.trailingAnchor.constraint(equalTo: bubble.leadingAnchor),
-            foldButton.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor),
-            foldButton.topAnchor.constraint(equalTo: contentView.topAnchor),
-            foldButton.widthAnchor.constraint(equalToConstant: 44),
-            foldButton.heightAnchor.constraint(equalToConstant: 44),
-            foldButton.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor),
-        ]
         let stack = column
         stack.addArrangedSubview(roleLabel)
         stack.addArrangedSubview(body)
@@ -322,60 +313,48 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                 grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
                 block = grid
             }
-            column.addArrangedSubview(block)
+            column.insertArrangedSubview(block, at: column.arrangedSubviews.count - imageButtons.count)
             extraBlocks.append(block)
         }
-        NSLayoutConstraint.deactivate(turnPlacement)
         foldButton.removeFromSuperview()
         if let disclosure {
-            let isTurn = row.role == "user"
             var config = UIButton.Configuration.plain()
-            if isTurn {
-                config.image = UIImage(
-                    systemName: disclosure.open ? "chevron.down" : "chevron.forward",
-                    withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small))
-            } else {
-                config.title = disclosure.title
-                config.image = UIImage(systemName: disclosure.open ? "chevron.down" : "chevron.forward",
-                                       withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small))
-                config.imagePadding = 6
-            }
+            config.title = disclosure.title
+            config.image = UIImage(systemName: disclosure.open ? "chevron.down" : "chevron.forward",
+                                   withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small))
+            config.imagePadding = 6
             config.contentInsets = .zero
-            config.baseForegroundColor = switch disclosure.severity {
-            case .error: .systemRed
-            case .warn: .systemOrange
-            case .ok: .secondaryLabel
-            }
+            config.baseForegroundColor = .secondaryLabel
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
                 attrs.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: 12, weight: .semibold))
                 return attrs
             }
             foldButton.configuration = config
-            foldButton.contentHorizontalAlignment = isTurn ? .center : .leading
+            foldButton.contentHorizontalAlignment = .leading
             foldButton.accessibilityIdentifier = disclosure.identifier
             foldButton.accessibilityLabel = disclosure.title
             foldButton.accessibilityValue = disclosure.open ? "expanded" : "collapsed"
-            if isTurn {
-                contentView.addSubview(foldButton)
-                NSLayoutConstraint.activate(turnPlacement)
-            } else {
-                column.insertArrangedSubview(foldButton, at: 1)
-            }
+            column.insertArrangedSubview(foldButton, at: 1)
         }
     }
 
-    func addImage() -> UIButton {
-        var config = UIButton.Configuration.plain()
-        config.showsActivityIndicator = true
-        config.contentInsets = .zero
-        let button = UIButton(configuration: config)
-        button.accessibilityIdentifier = "transcriptImage"
-        button.accessibilityLabel = "Loading attached image"
-        button.heightAnchor.constraint(equalToConstant: 120).isActive = true
-        column.addArrangedSubview(button)
-        extraBlocks.append(button)
-        return button
+    func configureImages(_ images: [TranscriptImage], load: (TranscriptImage, UIButton) -> Void) {
+        guard images != self.images else { return }
+        self.images = images
+        for button in imageButtons { button.removeFromSuperview() }
+        imageButtons = images.map { image in
+            var config = UIButton.Configuration.plain()
+            config.showsActivityIndicator = true
+            config.contentInsets = .zero
+            let button = UIButton(configuration: config)
+            button.accessibilityIdentifier = "transcriptImage"
+            button.accessibilityLabel = "Loading attached image"
+            button.heightAnchor.constraint(equalToConstant: 120).isActive = true
+            column.addArrangedSubview(button)
+            load(image, button)
+            return button
+        }
     }
 
     private static func italicize(_ text: NSMutableAttributedString) {

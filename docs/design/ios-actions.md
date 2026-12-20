@@ -5,7 +5,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | Desktop IDs | Mobile evidence | Behavior or exact difference |
 | --- | --- | --- |
 | chat.toggle_expanded depth.Compact depth.Outline depth.Expanded | ConversationFlowUITests.testNotesConversation | Cycle from collapsed work to open groups to open details and back. |
-| row.Turn row.Work row.Explore transcript.Group transcript.Entry | ConversationFlowUITests.testNotesConversation | Disclose a turn, consecutive work, or reads and searches. |
+| row.Work row.Explore transcript.Group transcript.Entry | ConversationFlowUITests.testNotesConversation | Expand consecutive work or reads and searches without hiding messages. |
 | transcript.Job transcript.Chips | ConversationFlowUITests.testLiveJobTail | Expand recent job output independently or with transcript detail. The jobs button provides the compact count and opens the list. |
 | transcript.Prose | ConversationFlowUITests.testNotesConversation | Read formatted assistant text and search it without markup. |
 | row.Agent | ConversationFlowUITests.testNotesConversation | Group calls for one job. |
