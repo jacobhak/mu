@@ -2,6 +2,11 @@ import UIKit
 
 // MARK: transcript
 
+enum TranscriptLayout {
+    static let maxWidth: CGFloat = 640
+    static let margin: CGFloat = 16
+}
+
 struct Disclosure: Equatable {
     var title: String
     var open: Bool
@@ -47,14 +52,14 @@ private final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
         ])
         let limit = UIFontMetrics.default.scaledValue(for: 210)
         let widths = rows[0].indices.map { column in
-            min(limit, rows.reduce(CGFloat(64)) { max($0, ceil($1[column].size().width) + 22) })
+            min(limit, rows.reduce(CGFloat(64)) { max($0, ceil($1[column].size().width) + 26) })
         }
         for (index, row) in rows.enumerated() {
             let line = UIStackView()
             line.spacing = 1
             for (column, value) in row.enumerated() {
                 let cell = makeCell(value)
-                cell.textContainerInset = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+                cell.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
                 cell.backgroundColor = index == 0 ? .secondarySystemBackground : .systemBackground
                 cell.widthAnchor.constraint(equalToConstant: widths[column]).isActive = true
                 line.addArrangedSubview(cell)
@@ -80,7 +85,9 @@ private final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     func revealMatch(relativeTo view: UIView) -> CGRect? {
         for cell in cells {
             if let rect = FindMark.rect(in: cell, relativeTo: self) {
-                scrollRectToVisible(rect.insetBy(dx: -10, dy: 0), animated: false)
+                let column = cell.convert(cell.bounds, to: self)
+                let target = column.width <= bounds.width ? column : rect.insetBy(dx: -10, dy: 0)
+                scrollRectToVisible(target, animated: false)
                 onScroll?(contentOffset.x)
                 return convert(rect, to: view)
             }
@@ -147,7 +154,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     }
     private var leading: NSLayoutConstraint!
     private var trailing: NSLayoutConstraint!
-    private lazy var promptWidth = bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 680)
+    private lazy var promptWidth = bubble.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth)
     private var stackLeading: NSLayoutConstraint!
     private var stackTrailing: NSLayoutConstraint!
     private var stackTop: NSLayoutConstraint!
@@ -161,26 +168,26 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         selectedBackgroundView = UIView()
         multipleSelectionBackgroundView = UIView()
         backgroundColor = .clear
-        roleLabel.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(
-            for: .systemFont(ofSize: 12, weight: .semibold))
+        roleLabel.font = MobileStyle.font(15, weight: .semibold)
         roleLabel.adjustsFontForContentSizeCategory = true
         roleLabel.textColor = .secondaryLabel
         roleLabel.isAccessibilityElement = false
         body.delegate = self
         foldButton.translatesAutoresizingMaskIntoConstraints = false
         foldButton.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
+        foldButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         let stack = column
         stack.addArrangedSubview(roleLabel)
         stack.addArrangedSubview(body)
         stack.axis = .vertical
-        stack.spacing = 3
+        stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         bubble.layer.cornerCurve = .continuous
         bubble.translatesAutoresizingMaskIntoConstraints = false
         bubble.addSubview(stack)
         contentView.addSubview(bubble)
-        leading = bubble.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16)
-        trailing = bubble.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16)
+        leading = bubble.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin)
+        trailing = bubble.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin)
         // The side that does not anchor the bubble gives way, so a wide pane keeps a readable column.
         leading.priority = UILayoutPriority(999)
         trailing.priority = UILayoutPriority(750)
@@ -191,11 +198,11 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         stackTrailing = stack.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -14)
         NSLayoutConstraint.activate([
             leading, trailing,
-            bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
-            bubble.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: 16),
-            bubble.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
-            bubble.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
-            bubble.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
+            bubble.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
+            bubble.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: TranscriptLayout.margin),
+            bubble.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
+            bubble.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 9),
+            bubble.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -9),
             stackTop, stackBottom, stackLeading, stackTrailing,
         ])
     }
@@ -234,8 +241,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         var small = false
         var pad = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
         var radius: CGFloat = 16
-        leading.constant = 16 + CGFloat(indent) * 14
-        trailing.constant = -16
+        leading.constant = TranscriptLayout.margin + CGFloat(indent) * 14
+        trailing.constant = -TranscriptLayout.margin
         leading.priority = UILayoutPriority(999)
         trailing.priority = UILayoutPriority(750)
         centered.isActive = false
@@ -244,9 +251,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         switch row.role {
         case "user":
             fill = .secondarySystemBackground
-            pad = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
-            let size = (row.text as NSString).size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .body)])
-            leading.constant = 56
+            pad = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
+            let size = (row.text as NSString).size(withAttributes: [.font: MobileStyle.body])
+            leading.constant = 48 + TranscriptLayout.margin
             leading.priority = UILayoutPriority(750)
             promptWidth.constant = max(ceil(size.width), row.images.isEmpty ? 0 : 240) + pad.left + pad.right + 1
             trailing.priority = UILayoutPriority(999)
@@ -257,7 +264,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             color = .secondaryLabel
             mono = true
             radius = 10
-            pad = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+            pad = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
         case "thinking":
             color = .secondaryLabel
         case "notice", "woken":
@@ -269,7 +276,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         case "error":
             fill = UIColor.systemRed.withAlphaComponent(0.14)
             radius = 12
-            pad = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+            pad = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
         default:
             break
         }
@@ -327,7 +334,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             config.baseForegroundColor = .secondaryLabel
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
-                attrs.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: 12, weight: .semibold))
+                attrs.font = MobileStyle.font(16, weight: .semibold)
                 return attrs
             }
             foldButton.configuration = config
@@ -366,11 +373,10 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     }
 
     static func styled(_ text: String, color: UIColor, mono: Bool, small: Bool = false) -> NSAttributedString {
-        let base = UIFont.preferredFont(forTextStyle: small ? .footnote : .body)
-        let code = UIFontMetrics(forTextStyle: .callout).scaledFont(
-            for: .monospacedSystemFont(ofSize: 14, weight: .regular))
+        let code = MobileStyle.code
+        let base = mono ? code : small ? MobileStyle.summary : MobileStyle.body
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = small || mono ? 1 : 3
+        style.lineSpacing = small || mono ? 2 : 4
         style.alignment = small ? .center : .natural
         let out = NSMutableAttributedString()
         for (i, part) in text.components(separatedBy: "```").enumerated() {
@@ -380,16 +386,14 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                     block = block[block.index(after: nl)...]
                 }
                 out.append(NSAttributedString(string: String(block), attributes: [
-                    .font: mono ? UIFontMetrics(forTextStyle: .footnote).scaledFont(
-                        for: .monospacedSystemFont(ofSize: 13, weight: .regular)) : code,
+                    .font: code,
                     .foregroundColor: color,
                     .backgroundColor: UIColor.tertiarySystemFill,
                     .paragraphStyle: style,
                 ]))
             } else {
                 out.append(NSAttributedString(string: part, attributes: [
-                    .font: mono ? UIFontMetrics(forTextStyle: .footnote).scaledFont(
-                        for: .monospacedSystemFont(ofSize: 13, weight: .regular)) : base,
+                    .font: base,
                     .foregroundColor: color,
                     .paragraphStyle: style,
                 ]))
@@ -434,11 +438,12 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         backgroundColor = .clear
         icon.contentMode = .scaleAspectFit
         icon.setContentHuggingPriority(.required, for: .horizontal)
-        titleLabel.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: 13, weight: .semibold))
+        titleLabel.font = MobileStyle.emphasis
         titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.numberOfLines = 2
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        metaLabel.font = .preferredFont(forTextStyle: .caption2)
+        metaLabel.font = MobileStyle.secondary
         metaLabel.adjustsFontForContentSizeCategory = true
         metaLabel.lineBreakMode = .byTruncatingTail
         metaLabel.textAlignment = .right
@@ -447,7 +452,7 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
         chevron.setContentHuggingPriority(.required, for: .horizontal)
         let row = UIStackView(arrangedSubviews: [chevron, icon, titleLabel, metaLabel])
-        row.spacing = 6
+        row.spacing = 8
         row.alignment = .center
         row.isUserInteractionEnabled = false
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -459,22 +464,22 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         header.accessibilityIdentifier = "groupHeader"
         header.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
         header.addInteraction(UIContextMenuInteraction(delegate: self))
-        let fill = header.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -32)
+        let fill = header.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -2 * TranscriptLayout.margin)
         fill.priority = UILayoutPriority(750)
-        leadingEdge = header.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16)
+        leadingEdge = header.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin)
         NSLayoutConstraint.activate([
             leadingEdge,
-            header.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
+            header.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
             fill,
-            header.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
+            header.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
             header.topAnchor.constraint(equalTo: contentView.topAnchor),
             header.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-            header.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            header.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
             row.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            row.topAnchor.constraint(greaterThanOrEqualTo: header.topAnchor, constant: 4),
-            row.bottomAnchor.constraint(lessThanOrEqualTo: header.bottomAnchor, constant: -4),
-            row.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(lessThanOrEqualTo: header.trailingAnchor, constant: -6),
+            row.topAnchor.constraint(greaterThanOrEqualTo: header.topAnchor, constant: 6),
+            row.bottomAnchor.constraint(lessThanOrEqualTo: header.bottomAnchor, constant: -6),
+            row.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 8),
+            row.trailingAnchor.constraint(lessThanOrEqualTo: header.trailingAnchor, constant: -8),
             icon.widthAnchor.constraint(equalToConstant: 20),
             metaLabel.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor, multiplier: 0.45),
         ])
@@ -488,7 +493,7 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
     }
 
     func configure(_ heading: Heading, open: Bool, indent: Int) {
-        leadingEdge.constant = 16 + CGFloat(indent) * 14
+        leadingEdge.constant = TranscriptLayout.margin + CGFloat(indent) * 14
         let symbol = switch heading.kind {
         case _ where heading.severity == .error: "exclamationmark.circle"
         case _ where heading.running: "circle.dotted"
@@ -550,16 +555,16 @@ final class ComposerTextView: UITextView {
 
     init() {
         super.init(frame: .zero, textContainer: nil)
-        font = .preferredFont(forTextStyle: .body)
+        font = MobileStyle.body
         adjustsFontForContentSizeCategory = true
-        layer.cornerRadius = 22
+        layer.cornerRadius = 24
         layer.cornerCurve = .continuous
         backgroundColor = .secondarySystemBackground
         // No leading inset: the paperclip button beside the view already leaves the gap.
-        textContainerInset = UIEdgeInsets(top: 11, left: 0, bottom: 11, right: 12)
+        textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 12)
         returnKeyType = .default
         placeholderLabel.text = "Message"
-        placeholderLabel.font = .preferredFont(forTextStyle: .body)
+        placeholderLabel.font = MobileStyle.body
         placeholderLabel.adjustsFontForContentSizeCategory = true
         placeholderLabel.textColor = .placeholderText
         placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -576,7 +581,7 @@ final class ComposerTextView: UITextView {
     }
 
     private func centerFirstLine() {
-        let inset = max(11, (44 - (font?.lineHeight ?? 22)) / 2)
+        let inset = max(12, (48 - (font?.lineHeight ?? 22)) / 2)
         guard textContainerInset.top != inset else { return }
         textContainerInset.top = inset
         textContainerInset.bottom = inset
@@ -598,7 +603,7 @@ final class ComposerTextView: UITextView {
         let maxHeight = (font?.lineHeight ?? 20) * 6 + textContainerInset.top + textContainerInset.bottom
         let width = bounds.width > 0 ? bounds.width : 200
         let h = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        return CGSize(width: UIView.noIntrinsicMetric, height: min(max(h, 44), maxHeight))
+        return CGSize(width: UIView.noIntrinsicMetric, height: min(max(h, 48), maxHeight))
     }
 
     override func layoutSubviews() {
@@ -680,12 +685,12 @@ final class AttachmentStrip: UIScrollView {
     init() {
         super.init(frame: .zero)
         showsHorizontalScrollIndicator = false
-        stack.spacing = 8
+        stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: contentLayoutGuide.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: contentLayoutGuide.trailingAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: contentLayoutGuide.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: contentLayoutGuide.trailingAnchor, constant: -16),
             stack.topAnchor.constraint(equalTo: contentLayoutGuide.topAnchor, constant: 4),
             stack.bottomAnchor.constraint(equalTo: contentLayoutGuide.bottomAnchor, constant: -4),
             stack.heightAnchor.constraint(equalTo: frameLayoutGuide.heightAnchor, constant: -8),
@@ -796,9 +801,9 @@ final class RequestDock: UIView {
         accessibilityIdentifier = "request"
         submitButton.addAction(UIAction { [weak self] _ in self?.submit() }, for: .touchUpInside)
         content.axis = .vertical
-        content.spacing = 8
+        content.spacing = 10
         content.isLayoutMarginsRelativeArrangement = true
-        content.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 8, trailing: 12)
+        content.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 10, trailing: 16)
         scroll.translatesAutoresizingMaskIntoConstraints = false
         fit = scroll.fitPrompt(content)
         NotificationCenter.default.addObserver(self, selector: #selector(revealAnswer),
@@ -807,22 +812,27 @@ final class RequestDock: UIView {
         submit.title = "Submit"
         submit.baseBackgroundColor = .label
         submit.baseForegroundColor = .systemBackground
+        submit.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = MobileStyle.emphasis
+            return attrs
+        }
         submitButton.configuration = submit
         submitButton.accessibilityIdentifier = "submitRequest"
-        submitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        submitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         let actions = UIStackView(arrangedSubviews: [UIView(), submitButton])
         footer.axis = .vertical
-        footer.spacing = 6
+        footer.spacing = 8
         footer.addArrangedSubview(actions)
         footer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(footer)
         addSubview(scroll)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -4),
-            footer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            footer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            footer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6),
+            footer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            footer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            footer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
@@ -873,7 +883,7 @@ final class RequestDock: UIView {
         title.text = request.title
         title.accessibilityIdentifier = "requestTitle"
         let document = Self.showsDocument(request)
-        title.font = .preferredFont(forTextStyle: document ? .headline : .subheadline)
+        title.font = document ? MobileStyle.heading : MobileStyle.summary
         title.textColor = document ? .label : .secondaryLabel
         title.adjustsFontForContentSizeCategory = true
         title.numberOfLines = 0
@@ -884,10 +894,10 @@ final class RequestDock: UIView {
         minimize.accessibilityLabel = "Minimize question"
         minimize.accessibilityIdentifier = "minimizeQuestion"
         minimize.addAction(UIAction { [weak self] _ in self?.onMinimize?() }, for: .touchUpInside)
-        let minimizeWidth = minimize.widthAnchor.constraint(equalToConstant: 44)
+        let minimizeWidth = minimize.widthAnchor.constraint(equalToConstant: 48)
         minimizeWidth.priority = UILayoutPriority(999)
         minimizeWidth.isActive = true
-        minimize.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        minimize.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         headerButtons = [minimize]
         var headerViews: [UIView] = [title]
         if Self.wantsRoom(request) {
@@ -898,10 +908,10 @@ final class RequestDock: UIView {
                 ? "Answer \(request.questions.count) questions in full screen" : "Read in full screen"
             expand.accessibilityIdentifier = "expandQuestion"
             expand.addAction(UIAction { [weak self] _ in self?.onExpand?() }, for: .touchUpInside)
-            let expandWidth = expand.widthAnchor.constraint(equalToConstant: 44)
+            let expandWidth = expand.widthAnchor.constraint(equalToConstant: 48)
             expandWidth.priority = UILayoutPriority(999)
             expandWidth.isActive = true
-            expand.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            expand.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
             headerButtons.append(expand)
             headerViews.append(expand)
         }
@@ -914,7 +924,7 @@ final class RequestDock: UIView {
             if request.questions.count > 1 {
                 let caption = UILabel()
                 caption.text = "Question \(q + 1) of \(request.questions.count)"
-                caption.font = .preferredFont(forTextStyle: .caption1)
+                caption.font = MobileStyle.secondary
                 caption.textColor = .secondaryLabel
                 caption.adjustsFontForContentSizeCategory = true
                 content.addArrangedSubview(caption)
@@ -931,9 +941,14 @@ final class RequestDock: UIView {
                     .filter { !$0.isEmpty }.joined(separator: "\n")
                 config.subtitle = details.isEmpty ? nil : details
                 config.subtitleLineBreakMode = .byWordWrapping
+                config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+                    var attrs = attrs
+                    attrs.font = MobileStyle.body
+                    return attrs
+                }
                 config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                     var attrs = attrs
-                    attrs.font = .preferredFont(forTextStyle: .footnote)
+                    attrs.font = MobileStyle.secondary
                     attrs.foregroundColor = .secondaryLabel
                     return attrs
                 }
@@ -941,12 +956,12 @@ final class RequestDock: UIView {
                 config.titleLineBreakMode = .byWordWrapping
                 config.image = UIImage(systemName: question.multi ? "square" : "circle")
                 config.imagePadding = 10
-                config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8)
+                config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
                 config.baseForegroundColor = .label
                 config.background.cornerRadius = 8
                 let button = UIButton(configuration: config)
                 button.contentHorizontalAlignment = .leading
-                button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+                button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
                 button.accessibilityIdentifier = "option-\(q)-\(o)"
                 button.addAction(UIAction { [weak self, weak button] _ in
                     guard let self, let button else { return }
@@ -958,15 +973,15 @@ final class RequestDock: UIView {
                     content.setCustomSpacing(0, after: button)
                     content.addArrangedSubview(inspectButton(q, o, artifact))
                 } else if o + 1 < question.options.count {
-                    content.setCustomSpacing(2, after: button)
+                    content.setCustomSpacing(4, after: button)
                 }
             }
             optionButtons.append(buttons)
             let field = UITextField()
             field.borderStyle = .roundedRect
-            field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            field.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
             field.placeholder = question.options.isEmpty ? "Answer" : "Other or note"
-            field.font = .preferredFont(forTextStyle: .body)
+            field.font = MobileStyle.body
             field.adjustsFontForContentSizeCategory = true
             field.accessibilityIdentifier = "answer-\(q)"
             field.returnKeyType = .done
@@ -989,7 +1004,7 @@ final class RequestDock: UIView {
             let label = UILabel()
             label.numberOfLines = 0
             label.text = text
-            label.font = .preferredFont(forTextStyle: .headline)
+            label.font = MobileStyle.emphasis
             label.adjustsFontForContentSizeCategory = true
             return label
         }
@@ -1012,7 +1027,7 @@ final class RequestDock: UIView {
             }
         }
         let card = UIStackView()
-        card.spacing = 8
+        card.spacing = 10
         populate(card)
         card.registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (stack: UIStackView, _) in populate(stack) }
         card.axis = .vertical
@@ -1053,12 +1068,12 @@ final class RequestDock: UIView {
         config.titleLineBreakMode = .byWordWrapping
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
             var attrs = attrs
-            attrs.font = .preferredFont(forTextStyle: .footnote)
+            attrs.font = MobileStyle.secondary
             return attrs
         }
         let button = UIButton(configuration: config)
         button.contentHorizontalAlignment = .leading
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         button.isEnabled = viewable
         button.accessibilityIdentifier = "artifact-\(q)-\(o)"
         button.addAction(UIAction { [weak self] _ in self?.onInspect?(q, o) }, for: .touchUpInside)
@@ -1144,12 +1159,12 @@ final class SuggestionList: UIView {
         addSubview(scroll)
         let fit = scroll.heightAnchor.constraint(equalTo: rows.heightAnchor)
         fit.priority = UILayoutPriority(749)
-        let cap = scroll.heightAnchor.constraint(lessThanOrEqualToConstant: 184)
+        let cap = scroll.heightAnchor.constraint(lessThanOrEqualToConstant: 208)
         cap.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: TranscriptLayout.margin),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -TranscriptLayout.margin),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
             rows.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             rows.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
@@ -1187,21 +1202,21 @@ final class SuggestionList: UIView {
             config.baseForegroundColor = item.available ? .label : .secondaryLabel
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
-                attrs.font = .preferredFont(forTextStyle: .headline)
+                attrs.font = MobileStyle.emphasis
                 return attrs
             }
             config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
-                attrs.font = UIFont.preferredFont(forTextStyle: .footnote)
+                attrs.font = MobileStyle.secondary
                 attrs.foregroundColor = UIColor.secondaryLabel
                 return attrs
             }
-            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
             config.background.cornerRadius = 8
             config.background.backgroundColor = i == selected ? .secondarySystemFill : .clear
             let button = UIButton(configuration: config)
             button.contentHorizontalAlignment = .leading
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
             button.isEnabled = item.available
             if i == selected { button.accessibilityTraits.insert(.selected) }
             button.accessibilityIdentifier = "suggestion-\(item.name)"
@@ -1286,10 +1301,9 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
             let text = UITextView()
             text.isEditable = false
             text.alwaysBounceVertical = true
-            text.font = UIFontMetrics(forTextStyle: .body).scaledFont(
-                for: .monospacedSystemFont(ofSize: 14, weight: .regular))
+            text.font = MobileStyle.code
             text.adjustsFontForContentSizeCategory = true
-            text.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+            text.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
             text.text = content.text ?? "This image could not be decoded."
             text.accessibilityIdentifier = "artifactText"
             text.translatesAutoresizingMaskIntoConstraints = false

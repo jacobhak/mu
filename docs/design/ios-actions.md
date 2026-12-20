@@ -152,7 +152,8 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | window.zoom | excluded | A pane cannot temporarily fill the split workspace. |
 | window.zoom_in window.zoom_out window.zoom_reset | excluded | Text size follows Dynamic Type, not app zoom. |
 | window.zoom_window system.Zoom | excluded | The system controls the outer window frame. |
-| window.toggle_left_bar window.focus_left_bar | excluded | The agent list is a separate navigation screen, not a left sidebar. |
+| window.toggle_left_bar | TabletWorkspace.toggleSidebar | Show or hide Agents on a wide iPad. |
+| window.focus_left_bar | excluded | No keyboard command focuses the agent list. |
 | window.toggle_right_bar window.focus_right_bar | excluded | The tablet inspector is not a focusable desktop right sidebar. |
 | window.open_view picker.Views | Inspection.select | Switch among mobile inspector views. |
 | window.pin_view | excluded | Inspectors cannot be pinned across session changes. |

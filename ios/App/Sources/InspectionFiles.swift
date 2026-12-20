@@ -39,8 +39,8 @@ final class InspectionFilesController: InspectionTableController {
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { entries.count }
 
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        entries.isEmpty ? nil : "Outline · \(directory)"
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        entries.isEmpty ? nil : MobileStyle.sectionLabel("Outline · \(directory)")
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -49,11 +49,12 @@ final class InspectionFilesController: InspectionTableController {
             ?? UITableViewCell(style: .default, reuseIdentifier: "outlineEntry")
         var content = cell.defaultContentConfiguration()
         content.text = entry.name
-        content.textProperties.font = .preferredFont(forTextStyle: .subheadline)
+        content.textProperties.font = MobileStyle.body
         content.textProperties.numberOfLines = 0
         content.image = UIImage(systemName: entry.dir ? "folder" : "doc")
         content.imageProperties.tintColor = .secondaryLabel
-        content.imageProperties.reservedLayoutSize = CGSize(width: 20, height: 20)
+        content.imageProperties.reservedLayoutSize = CGSize(width: 22, height: 22)
+        content.directionalLayoutMargins = .init(top: 14, leading: 16, bottom: 14, trailing: 16)
         cell.contentConfiguration = content
         cell.accessoryType = .disclosureIndicator
         return cell
@@ -94,21 +95,24 @@ final class InspectionFileController: UIViewController {
         view.backgroundColor = .systemBackground
         textView.isEditable = false
         textView.font = inspectionCodeFont()
-        textView.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        textView.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        textView.textContainer.lineFragmentPadding = 0
         textView.adjustsFontForContentSizeCategory = true
         textView.alwaysBounceVertical = true
         textView.accessibilityIdentifier = "inspectionFileText"
         textView.isHidden = true
         status.isHidden = true
         status.numberOfLines = 0
-        status.font = .preferredFont(forTextStyle: .body)
+        status.font = MobileStyle.body
         status.adjustsFontForContentSizeCategory = true
         status.textAlignment = .center
         status.textColor = .secondaryLabel
         status.accessibilityIdentifier = "inspectionFileStatus"
         retry.setTitle("Retry", for: .normal)
+        retry.titleLabel?.font = MobileStyle.emphasis
+        retry.titleLabel?.adjustsFontForContentSizeCategory = true
         retry.isHidden = true
-        let retryHeight = retry.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        let retryHeight = retry.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
         retryHeight.priority = .defaultHigh
         retryHeight.isActive = true
         retry.addAction(UIAction { [weak self] _ in self?.load() }, for: .touchUpInside)
@@ -118,7 +122,7 @@ final class InspectionFileController: UIViewController {
         spinner.accessibilityIdentifier = "inspectionFileLoading"
         let notice = UIStackView(arrangedSubviews: [status, retry])
         notice.axis = .vertical
-        notice.spacing = 8
+        notice.spacing = 12
         preview.contentMode = .scaleAspectFit
         preview.accessibilityLabel = title
         preview.isAccessibilityElement = false

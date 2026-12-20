@@ -94,11 +94,12 @@ enum Markdown {
             guard !dashes.isEmpty, dashes.allSatisfy({ $0 == "-" }) else { return nil }
             alignments.append(left && right ? .center : right ? .right : left ? .left : .natural)
         }
-        let body = UIFont.preferredFont(forTextStyle: .body)
+        let body = MobileStyle.body
         func row(_ values: [String], font: UIFont) -> [NSAttributedString] {
             alignments.indices.map { column in
                 let style = NSMutableParagraphStyle()
                 style.alignment = alignments[column]
+                style.lineSpacing = 3
                 return inline(column < values.count ? values[column] : "", base: font, color: color, style: style)
             }
         }
@@ -149,34 +150,30 @@ enum Markdown {
         return (marker, count, rest)
     }
 
-    static var codeFont: UIFont {
-        UIFontMetrics(forTextStyle: .callout).scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .regular))
-    }
-
     private static func codeHeader(_ language: String) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
-        style.firstLineHeadIndent = 10
-        style.headIndent = 10
-        style.paragraphSpacingBefore = 8
-        style.paragraphSpacing = 2
+        style.firstLineHeadIndent = 12
+        style.headIndent = 12
+        style.paragraphSpacingBefore = 10
+        style.paragraphSpacing = 4
         return NSAttributedString(string: language + "\n", attributes: [
-            .font: UIFont.preferredFont(forTextStyle: .caption1), .foregroundColor: UIColor.secondaryLabel,
+            .font: MobileStyle.secondary, .foregroundColor: UIColor.secondaryLabel,
             .paragraphStyle: style, .markdownBlock: "code",
         ])
     }
 
     private static func codeLine(_ line: String, color: UIColor, edge: (first: Bool, last: Bool)) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = 1
-        style.firstLineHeadIndent = 10
-        style.headIndent = 10
-        style.tailIndent = -10
-        style.paragraphSpacingBefore = edge.first ? 6 : 0
-        style.paragraphSpacing = edge.last ? 8 : 0
+        style.lineSpacing = 2
+        style.firstLineHeadIndent = 12
+        style.headIndent = 12
+        style.tailIndent = -12
+        style.paragraphSpacingBefore = edge.first ? 8 : 0
+        style.paragraphSpacing = edge.last ? 10 : 0
         style.lineBreakMode = .byCharWrapping
         let shown = line.isEmpty ? " " : line
         return NSAttributedString(string: shown + "\n", attributes: [
-            .font: codeFont, .foregroundColor: color,
+            .font: MobileStyle.code, .foregroundColor: color,
             .paragraphStyle: style, .markdownBlock: "code",
         ])
     }
@@ -184,16 +181,15 @@ enum Markdown {
     private static func block(_ raw: String, color: UIColor, last: Bool) -> NSAttributedString {
         var text = raw.trimmingCharacters(in: .whitespaces)
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = 3
-        style.paragraphSpacing = last ? 8 : 3
-        var base = UIFont.preferredFont(forTextStyle: .body)
+        style.lineSpacing = 4
+        style.paragraphSpacing = last ? 12 : 4
+        var base = MobileStyle.body
         var color = color
         var marker = ""
         if let level = heading(text) {
             text = String(text.drop(while: { $0 == "#" })).trimmingCharacters(in: .whitespaces)
-            let size: UIFont.TextStyle = level == 1 ? .title2 : level == 2 ? .title3 : .headline
-            base = bold(UIFont.preferredFont(forTextStyle: size))
-            style.paragraphSpacingBefore = 6
+            base = MobileStyle.font(level == 1 ? 24 : level == 2 ? 22 : 19, weight: .bold)
+            style.paragraphSpacingBefore = 8
         } else if let (bullet, rest) = listItem(text) {
             marker = bullet + "\t"
             text = rest
@@ -257,7 +253,7 @@ enum Markdown {
             var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: color, .paragraphStyle: style]
             var font = base
             if intent.contains(.code) {
-                font = .monospacedSystemFont(ofSize: base.pointSize * 0.88, weight: .regular)
+                font = MobileStyle.code
                 attrs[.backgroundColor] = UIColor.tertiarySystemFill
             } else {
                 var traits: UIFontDescriptor.SymbolicTraits = []

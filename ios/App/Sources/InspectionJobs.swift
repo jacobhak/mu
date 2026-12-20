@@ -41,10 +41,10 @@ final class InspectionJobsController: InspectionTableController {
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { jobs.count }
 
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
         guard !jobs.isEmpty else { return nil }
         let running = jobs.filter(\.isActive).count
-        return "\(running) running · \(jobs.count - running) finished"
+        return MobileStyle.sectionLabel("\(running) running · \(jobs.count - running) finished")
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
@@ -73,17 +73,19 @@ final class InspectionJobsController: InspectionTableController {
             ?? UITableViewCell(style: .subtitle, reuseIdentifier: "jobRow")
         var content = cell.defaultContentConfiguration()
         content.text = job.name
-        content.textProperties.font = .preferredFont(forTextStyle: .headline)
+        content.textProperties.font = MobileStyle.heading
         content.textProperties.numberOfLines = 0
         let stopFailure = stops.failure(job.name)
         content.secondaryText = [jobSummary(job), stopFailure].compactMap { $0 }.joined(separator: "\n")
-        content.secondaryTextProperties.font = .preferredFont(forTextStyle: .footnote)
+        content.secondaryTextProperties.font = MobileStyle.summary
         content.secondaryTextProperties.numberOfLines = 0
         content.secondaryTextProperties.color = .secondaryLabel
+        content.textToSecondaryTextVerticalPadding = 4
+        content.directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 16)
         let symbol = jobStatusSymbol(job)
         content.image = UIImage(systemName: symbol.name)
         content.imageProperties.tintColor = symbol.color
-        content.imageProperties.reservedLayoutSize = CGSize(width: 20, height: 20)
+        content.imageProperties.reservedLayoutSize = CGSize(width: 22, height: 22)
         cell.contentConfiguration = content
         let stopping = stops.isStopping(job.name)
         let accessory: UIView

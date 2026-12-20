@@ -37,27 +37,34 @@ final class InspectionReviewController: InspectionTableController {
         tableView.register(DiffCell.self, forCellReuseIdentifier: DiffCell.reuse)
         tableView.sectionHeaderTopPadding = 0
         tableView.separatorStyle = .none
-        summary.font = .preferredFont(forTextStyle: .footnote)
+        summary.font = MobileStyle.summary
         summary.adjustsFontForContentSizeCategory = true
         summary.numberOfLines = 0
         summary.accessibilityIdentifier = "reviewSummary"
-        tableView.contentInset.bottom = 72
-        tableView.verticalScrollIndicatorInsets.bottom = 72
         tableView.refreshControl = UIRefreshControl()
         tableView.refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
         installBar()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: InspectionReviewController, _) in
+            controller.quoteButton.setNeedsUpdateConfiguration()
+            controller.view.setNeedsLayout()
+        }
     }
 
     private func installBar() {
         func style(_ button: UIButton, _ title: String?, _ symbol: String, _ label: String, _ id: String) {
             var config = UIButton.Configuration.plain()
             config.title = title
-            config.image = UIImage(systemName: symbol)
-            config.imagePadding = 4
-            config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14)
+            config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium))
+            config.imagePadding = 6
+            config.contentInsets = .init(top: 10, leading: 12, bottom: 10, trailing: 12)
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var attributes = incoming
+                attributes.font = MobileStyle.emphasis
+                return attributes
+            }
             button.configuration = config
-            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
             button.accessibilityLabel = label
             button.accessibilityIdentifier = id
         }
@@ -79,13 +86,32 @@ final class InspectionReviewController: InspectionTableController {
     }
 
     private func updateBar() {
+        guard bar.superview != nil else { return }
+        if bar.isHidden {
+            setBarInset(0)
+            return
+        }
         let count = picked.count
         quoteButton.isEnabled = count > 0
-        quoteButton.configuration?.title = count > 0 ? "Quote \(count)" : "Quote"
-        let size = bar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        let title = count > 0 ? "Quote \(count)" : "Quote"
+        if quoteButton.configuration?.title != title { quoteButton.configuration?.title = title }
         let area = tableView.bounds.inset(by: tableView.safeAreaInsets)
+        let available = max(144, area.width - 32)
+        var size = bar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        if size.width > available {
+            size = bar.systemLayoutSizeFitting(CGSize(width: available, height: 0),
+                                               withHorizontalFittingPriority: .required,
+                                               verticalFittingPriority: .fittingSizeLevel)
+        }
         bar.frame = CGRect(x: area.midX - size.width / 2, y: area.maxY - size.height - 12, width: size.width, height: size.height)
         tableView.bringSubviewToFront(bar)
+        setBarInset(size.height + 24)
+    }
+
+    private func setBarInset(_ bottom: CGFloat) {
+        guard tableView.contentInset.bottom != bottom else { return }
+        tableView.verticalScrollIndicatorInsets.bottom = bottom
+        tableView.contentInset.bottom = bottom
     }
 
     override func viewDidLayoutSubviews() {
@@ -96,12 +122,13 @@ final class InspectionReviewController: InspectionTableController {
 
     private func layoutSummary() {
         let width = tableView.bounds.width
-        guard width > 32 else { return }
-        let height = ceil(summary.sizeThatFits(CGSize(width: width - 32, height: .greatestFiniteMagnitude)).height)
-        let frame = CGRect(x: 16, y: 8, width: width - 32, height: height)
-        if tableView.tableHeaderView?.frame.size != CGSize(width: width, height: height + 16) {
-            let header = UIView(frame: CGRect(x: 0, y: 0, width: width, height: height + 16))
-            summary.frame = frame
+        let insets = tableView.safeAreaInsets
+        let available = width - insets.left - insets.right - 32
+        guard available > 0 else { return }
+        let height = ceil(summary.sizeThatFits(CGSize(width: available, height: .greatestFiniteMagnitude)).height)
+        summary.frame = CGRect(x: insets.left + 16, y: 12, width: available, height: height)
+        if tableView.tableHeaderView?.frame.size != CGSize(width: width, height: height + 24) {
+            let header = UIView(frame: CGRect(x: 0, y: 0, width: width, height: height + 24))
             header.addSubview(summary)
             tableView.tableHeaderView = header
         }
@@ -159,9 +186,9 @@ final class InspectionReviewController: InspectionTableController {
         unfolded[files[section].path]?.count ?? 0
     }
 
-    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        guard section == files.count - 1, let review else { return nil }
-        return review.omitted > 0 ? "\(review.omitted) more files not shown; totals reflect listed files." : nil
+    override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        guard section == files.count - 1, let review, review.omitted > 0 else { return nil }
+        return MobileStyle.sectionLabel("\(review.omitted) more files not shown; totals reflect listed files.", footer: true)
     }
 
     override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
@@ -169,7 +196,7 @@ final class InspectionReviewController: InspectionTableController {
         let button = UIButton(type: .system)
         let open = unfolded[file.path] != nil
         let icon = UIImageView(image: UIImage(systemName: open ? "chevron.down" : "chevron.right"))
-        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
+        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .subheadline, scale: .small)
         icon.tintColor = .secondaryLabel
         icon.contentMode = .center
         let path = UILabel()
@@ -177,23 +204,28 @@ final class InspectionReviewController: InspectionTableController {
         path.adjustsFontForContentSizeCategory = true
         path.lineBreakMode = .byTruncatingHead
         path.text = file.path
+        path.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let totals = UILabel()
-        totals.font = inspectionCodeFont()
+        totals.font = MobileStyle.secondary
         totals.adjustsFontForContentSizeCategory = true
         totals.textColor = .secondaryLabel
         if file.binary { totals.text = "Binary" } else { totals.attributedText = counts(file.plus, file.minus) }
-        totals.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let row = UIStackView(arrangedSubviews: [icon, path, totals])
-        row.alignment = .center
-        row.spacing = 8
+        let name = UIStackView(arrangedSubviews: [icon, path])
+        name.alignment = .center
+        name.spacing = 8
+        let large = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+        let row = UIStackView(arrangedSubviews: [name, totals])
+        row.axis = large ? .vertical : .horizontal
+        row.alignment = large ? .fill : .center
+        row.spacing = large ? 4 : 12
         row.isUserInteractionEnabled = false
         row.accessibilityElementsHidden = true
         row.translatesAutoresizingMaskIntoConstraints = false
         button.addSubview(row)
         NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: 14),
-            row.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 16),
-            row.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -16),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            row.leadingAnchor.constraint(equalTo: button.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            row.trailingAnchor.constraint(equalTo: button.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             row.centerYAnchor.constraint(equalTo: button.centerYAnchor),
         ])
         button.backgroundColor = open ? .secondarySystemBackground : .systemBackground
@@ -205,7 +237,10 @@ final class InspectionReviewController: InspectionTableController {
     }
 
     override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
-        max(44, UIFontMetrics(forTextStyle: .footnote).scaledValue(for: 36, compatibleWith: traitCollection))
+        let path = inspectionCodeFont().lineHeight
+        let totals = MobileStyle.secondary.lineHeight
+        let large = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+        return max(48, ceil(large ? path + 4 + totals : max(path, totals)) + 16)
     }
 
     private func toggle(_ section: Int) {
@@ -330,35 +365,45 @@ private final class DiffCell: UITableViewCell {
     static let reuse = "diff"
     private let number = UILabel()
     private let label = UILabel()
-    private lazy var touchHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+    private lazy var touchHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
+    private lazy var gutterWidth = number.widthAnchor.constraint(equalToConstant: 0)
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         selectionStyle = .none
-        let font = inspectionCodeFont()
         label.adjustsFontForContentSizeCategory = true
-        number.adjustsFontForContentSizeCategory = true
-        number.font = font
-        number.textColor = .tertiaryLabel
         number.textAlignment = .right
-        number.setContentHuggingPriority(.required, for: .horizontal)
-        label.font = font
+        number.adjustsFontSizeToFitWidth = true
+        number.minimumScaleFactor = 0.6
+        label.font = inspectionCodeFont()
         label.numberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
         let row = UIStackView(arrangedSubviews: [number, label])
         row.spacing = 8
         row.alignment = .firstBaseline
         row.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(row)
+        gutterWidth.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
-            number.widthAnchor.constraint(equalToConstant: 40),
-            row.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 1),
-            row.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -1),
-            row.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
-            row.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+            gutterWidth,
+            number.widthAnchor.constraint(lessThanOrEqualTo: contentView.widthAnchor, multiplier: 0.24),
+            row.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -4),
+            row.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            row.leadingAnchor.constraint(equalTo: contentView.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: contentView.safeAreaLayoutGuide.trailingAnchor, constant: -12),
         ])
+        updateGutter()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (cell: DiffCell, _) in cell.updateGutter() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private func updateGutter() {
+        let font = MobileStyle.font(14, monospaced: true)
+        number.font = font
+        gutterWidth.constant = ceil(("+0000" as NSString).size(withAttributes: [.font: font]).width)
+    }
 
     func configure(_ line: DiffLine, picked: Bool) {
         let marker: String

@@ -76,8 +76,8 @@ final class InspectionUsageController: InspectionTableController {
 
     override func numberOfSections(in tableView: UITableView) -> Int { sections.count }
 
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        sections[section].0
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        MobileStyle.sectionLabel(sections[section].0)
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -98,10 +98,13 @@ final class InspectionUsageController: InspectionTableController {
         var content = cell.defaultContentConfiguration()
         content.text = name
         content.secondaryText = value.isEmpty ? nil : value
-        content.textProperties.font = .preferredFont(forTextStyle: .subheadline)
+        content.textProperties.font = MobileStyle.body
         content.textProperties.numberOfLines = 0
+        content.secondaryTextProperties.font = MobileStyle.summary
         content.secondaryTextProperties.numberOfLines = 0
         content.secondaryTextProperties.color = .secondaryLabel
+        content.textToSecondaryTextVerticalPadding = 4
+        content.directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 16)
         cell.contentConfiguration = content
         return cell
     }
@@ -115,8 +118,8 @@ private final class UsageLimitCell: UITableViewCell {
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
-        name.font = .preferredFont(forTextStyle: .subheadline)
-        status.font = .preferredFont(forTextStyle: .footnote)
+        name.font = MobileStyle.body
+        status.font = MobileStyle.summary
         status.textColor = .secondaryLabel
         for label in [name, status] {
             label.adjustsFontForContentSizeCategory = true
@@ -124,8 +127,9 @@ private final class UsageLimitCell: UITableViewCell {
         }
         let stack = UIStackView(arrangedSubviews: [name, bar, status])
         stack.axis = .vertical
-        stack.spacing = 6
+        stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 16)
         contentView.addSubview(stack)
         let margins = contentView.layoutMarginsGuide
         NSLayoutConstraint.activate([

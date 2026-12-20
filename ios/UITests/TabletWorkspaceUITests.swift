@@ -1,6 +1,67 @@
 import XCTest
 
 final class TabletWorkspaceUITests: XCTestCase {
+    private func openBeside(_ app: XCUIApplication) {
+        let title = app.navigationBars.buttons.matching(NSPredicate(format: "label ENDSWITH 'Actions Menu'")).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        title.tap()
+        let beside = app.descendants(matching: .any).matching(identifier: "beside-notes-sync").firstMatch
+        XCTAssertTrue(beside.waitForExistence(timeout: 5))
+        beside.tap()
+    }
+
+    func testSidebarSwitchesOneConversationAndRestoresSelection() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let docs = app.cells["agent-release-docs"]
+        XCTAssertTrue(docs.waitForExistence(timeout: 10))
+        docs.tap()
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        XCTAssertLessThan(docs.frame.maxX, input.frame.minX)
+        XCTAssertTrue(docs.isSelected)
+        shot(app, "sidebar")
+        app.buttons["toggleAgents"].tap()
+        XCTAssertTrue(docs.waitForNonExistence(timeout: 5))
+        app.buttons["toggleAgents"].tap()
+        XCTAssertTrue(docs.waitForExistence(timeout: 5))
+        let waiting = app.buttons["waitingBanner"]
+        XCTAssertTrue(waiting.waitForExistence(timeout: 10))
+        waiting.tap()
+        let notes = app.cells["agent-notes-sync"]
+        XCTAssertTrue(notes.isSelected)
+        XCTAssertEqual(app.textViews.matching(identifier: "input").count, 1)
+        docs.tap()
+        XCTAssertTrue(docs.isSelected)
+        app.terminate()
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        XCTAssertTrue(docs.isSelected)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCTAssertTrue(docs.waitForExistence(timeout: 5))
+        XCTAssertLessThan(docs.frame.maxX, input.frame.minX)
+        shot(app, "sidebar-landscape")
+    }
+
+    func testAccessibleTextExpandsRows() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let notes = app.cells["agent-notes-sync"]
+        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        XCTAssertGreaterThan(notes.frame.height, 150)
+        XCTAssertTrue(notes.isHittable)
+        shot(app, "sidebar-large-text")
+    }
+
     func testSwitchTypingBetweenTwoVisibleSessions() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires two visible panes")
         continueAfterFailure = false
@@ -10,9 +71,7 @@ final class TabletWorkspaceUITests: XCTestCase {
         let docs = app.cells["agent-release-docs"]
         XCTAssertTrue(docs.waitForExistence(timeout: 10))
         docs.tap()
-        let waiting = app.buttons["waitingBanner"]
-        XCTAssertTrue(waiting.waitForExistence(timeout: 10))
-        waiting.tap()
+        openBeside(app)
         let fields = app.textViews.matching(identifier: "input")
         let left = fields.element(boundBy: 0)
         let right = fields.element(boundBy: 1)
@@ -48,9 +107,7 @@ final class TabletWorkspaceUITests: XCTestCase {
         let docs = app.cells["agent-release-docs"]
         XCTAssertTrue(docs.waitForExistence(timeout: 10))
         docs.tap()
-        let waiting = app.buttons["waitingBanner"]
-        XCTAssertTrue(waiting.waitForExistence(timeout: 10))
-        waiting.tap()
+        openBeside(app)
         let right = app.textViews.matching(identifier: "input").element(boundBy: 1)
         XCTAssertTrue(right.waitForExistence(timeout: 10))
         right.tap()
@@ -87,8 +144,8 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertTrue(notes.label.hasPrefix("Fix offline sync conflicts"))
         XCTAssertTrue(notes.label.contains("Needs you"))
         XCTAssertTrue(docs.label.hasPrefix("Document the release process"))
-        XCTAssertGreaterThanOrEqual(notes.frame.height, 44)
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Needs you'")).firstMatch.exists)
+        XCTAssertGreaterThanOrEqual(notes.frame.height, 70)
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == 'Needs you · 3'")).count, 1)
         shot(app, "30-list-groups")
 
         let search = app.searchFields.firstMatch

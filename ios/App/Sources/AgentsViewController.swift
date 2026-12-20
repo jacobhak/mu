@@ -18,16 +18,15 @@ private final class AgentListCell: UITableViewCell {
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
-        title.font = .preferredFont(forTextStyle: .body)
-        title.numberOfLines = 2
-        for label in [location, status] { label.font = .preferredFont(forTextStyle: .caption1) }
+        title.font = MobileStyle.heading
+        for label in [location, status] { label.font = MobileStyle.secondary }
         for label in [title, location, status] { label.adjustsFontForContentSizeCategory = true }
         location.textColor = .secondaryLabel
         location.lineBreakMode = .byTruncatingHead
         status.setContentHuggingPriority(.required, for: .horizontal)
         status.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let folder = UIImageView(image: UIImage(systemName: "folder", withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1)))
+        let folder = UIImageView(image: UIImage(systemName: "folder", withConfiguration: UIImage.SymbolConfiguration(textStyle: .subheadline)))
         folder.tintColor = .tertiaryLabel
         folder.adjustsImageSizeForAccessibilityContentSizeCategory = true
         folder.setContentHuggingPriority(.required, for: .horizontal)
@@ -40,16 +39,15 @@ private final class AgentListCell: UITableViewCell {
         metadata.spacing = 8
         let column = UIStackView(arrangedSubviews: [metadata, title])
         column.axis = .vertical
-        column.spacing = 2
+        column.spacing = 5
         column.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(column)
         let margins = contentView.layoutMarginsGuide
         NSLayoutConstraint.activate([
             column.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
             column.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
-            column.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
-            column.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8),
-            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            column.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
+            column.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -12),
         ])
         isAccessibilityElement = true
         updateLayout()
@@ -99,7 +97,7 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
 
     override init(reuseIdentifier: String?) {
         super.init(reuseIdentifier: reuseIdentifier)
-        title.font = .preferredFont(forTextStyle: .footnote)
+        title.font = MobileStyle.summary
         title.adjustsFontForContentSizeCategory = true
         title.textColor = .secondaryLabel
         chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
@@ -118,7 +116,7 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addSubview(row)
         contentView.addSubview(button)
-        let minHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        let minHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
         minHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
             minHeight,
@@ -138,7 +136,7 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
     func configure(count: Int?, expanded: Bool, onToggle: @escaping () -> Void) {
         self.onToggle = onToggle
         let label = count.map { "Recent · \($0)" } ?? "Recent"
-        title.text = label.uppercased()
+        title.text = label
         chevron.image = UIImage(systemName: expanded ? "chevron.down" : "chevron.right")
         button.accessibilityLabel = label
         button.accessibilityValue = expanded ? "expanded" : "collapsed"
@@ -147,6 +145,78 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
 
 final class AgentsViewController: UITableViewController, UISearchResultsUpdating {
     private var firstAppearance = true
+    weak var tablet: TabletWorkspace? {
+        didSet {
+            guard tablet != nil else { return }
+            let exit = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"), primaryAction: UIAction { [weak self] _ in
+                self?.tablet?.navigationController?.popViewController(animated: true)
+            })
+            exit.accessibilityLabel = "Back to Connections"
+            navigationItem.leftBarButtonItems = [exit, destinationItem].compactMap { $0 }
+        }
+    }
+    private var selection: String?
+    private var selectionKey: String { "mu.selectedAgent.\(recents.scope)" }
+
+    func select(_ id: String?) {
+        guard selection != id else { return }
+        selection = id
+        if let id { UserDefaults.standard.set(id, forKey: selectionKey) }
+        for path in tableView.indexPathsForVisibleRows ?? [] {
+            if let cell = tableView.cellForRow(at: path) { highlight(cell, at: path) }
+        }
+    }
+
+    private func highlight(_ cell: UITableViewCell, at path: IndexPath) {
+        let active = selection != nil && agent(at: path)?.id == selection
+        cell.backgroundColor = active ? view.tintColor.withAlphaComponent(0.18) : .secondarySystemGroupedBackground
+        if active { cell.accessibilityTraits.insert(.selected) } else { cell.accessibilityTraits.remove(.selected) }
+    }
+
+    func restoreSelection() {
+        guard let id = UserDefaults.standard.string(forKey: selectionKey),
+              let row = full.agents.first(where: { $0.id == id }), row.state != "locked", row.note.isEmpty else { return }
+        open(row.agent, smoke: false)
+    }
+
+    private var watch: Supervisor?
+
+    private func startWatch() {
+        guard let tablet, watch == nil else { return }
+        let key = SessionKey(scope: scope, destination: destination, id: "supervisor")
+        do {
+            let watch = Supervisor(model: try AppModel.shared.openSession(key), initialAgents: full.agents)
+            watch.onChange = { [weak self, weak tablet, weak watch] agents, began in
+                guard let self, let watch, self.watch === watch else { return }
+                if watch.failure == nil { self.refreshIfChanged(agents) }
+                tablet?.detail?.agentsChanged(agents, began: began)
+            }
+            self.watch = watch
+            watch.start()
+        } catch {
+            recordFailure(error, title: "Cannot follow agents")
+        }
+    }
+
+    func connectWatch() -> Supervisor? {
+        startWatch()
+        return watch
+    }
+
+    @objc func stopWatch() {
+        watch?.stop()
+        watch = nil
+    }
+
+    private func refreshIfChanged(_ live: [AgentStatus]) {
+        // Watch rows omit actions, start times and controllers. Fetch full rows only on change.
+        guard !loading, !switching, !tableView.isEditing else { return }
+        let known = Dictionary(full.agents.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if known.count != live.count || live.contains(where: { row in
+            guard let old = known[row.id] else { return true }
+            return old.state != row.state || old.title != row.title || old.note != row.note || old.cwd != row.cwd
+        }) { reload() }
+    }
     private let scope: String
     private var recents: RecentDirectories
     private var stoppedDirs: [String] = []
@@ -220,7 +290,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         tableView.register(AgentListCell.self, forCellReuseIdentifier: AgentListCell.reuse)
         tableView.register(RecentSectionHeader.self, forHeaderFooterViewReuseIdentifier: RecentSectionHeader.reuse)
         tableView.rowHeight = UITableView.automaticDimension
-        tableView.estimatedRowHeight = 56
+        tableView.estimatedRowHeight = 76
         relative.unitsStyle = .abbreviated
         let add = UIBarButtonItem(systemItem: .add, primaryAction: UIAction { [weak self] _ in self?.newAgent() })
         add.accessibilityIdentifier = "newAgent"
@@ -235,6 +305,8 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         search.searchBar.autocapitalizationType = .none
         search.searchBar.accessibilityIdentifier = "searchSessions"
         search.searchBar.placeholder = "Search agents and sessions"
+        search.searchBar.searchTextField.font = MobileStyle.body
+        search.searchBar.searchTextField.adjustsFontForContentSizeCategory = true
         search.searchBar.returnKeyType = .done
         navigationItem.searchController = search
         navigationItem.hidesSearchBarWhenScrolling = false
@@ -243,16 +315,21 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         refreshControl = UIRefreshControl()
         refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
         NotificationCenter.default.addObserver(self, selector: #selector(returned), name: UIScene.willEnterForegroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(stopWatch), name: UIScene.didEnterBackgroundNotification, object: nil)
         applyFilter()
     }
 
     @objc private func returned() {
-        if isCurrent, !smokeRun { reload() }
+        if isCurrent, !smokeRun {
+            startWatch()
+            reload()
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         guard !smokeRun else { return }
+        startWatch()
         if !firstAppearance { reload() }
         firstAppearance = false
     }
@@ -274,7 +351,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     private func updateDestinationMenu() {
         guard full.sources else {
             navigationItem.subtitle = nil
-            navigationItem.leftBarButtonItem = nil
+            setDestinationItem(nil)
             return
         }
         let current = destination.isEmpty ? "This host" : destination
@@ -300,7 +377,18 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         item.accessibilityLabel = "Destination, \(current)"
         item.accessibilityIdentifier = "destination"
         item.isEnabled = !switching && pendingRows.isEmpty
-        navigationItem.leftBarButtonItem = item
+        setDestinationItem(item)
+    }
+
+    private var destinationItem: UIBarButtonItem?
+
+    private func setDestinationItem(_ item: UIBarButtonItem?) {
+        destinationItem = item
+        if tablet != nil {
+            navigationItem.leftBarButtonItems = [navigationItem.leftBarButtonItems?.first, item].compactMap { $0 }
+        } else {
+            navigationItem.leftBarButtonItem = item
+        }
     }
 
     private var switching = false
@@ -312,12 +400,13 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         progressItem.isHidden = !busy
         if busy { listSpinner.startAnimating() } else { listSpinner.stopAnimating() }
         addButton?.isEnabled = !switching
-        navigationItem.leftBarButtonItem?.isEnabled = !switching && pendingRows.isEmpty
+        destinationItem?.isEnabled = !switching && pendingRows.isEmpty
     }
 
     private func choose(_ d: Destination) {
         guard !switching, pendingRows.isEmpty, d.name != destination else { return }
         switching = true
+        tablet?.detail?.view.isUserInteractionEnabled = false
         generation += 1
         history = .unloaded
         loading = false
@@ -326,8 +415,11 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         Lifecycle.select(d.name) { [weak self] result in
             guard let self else { return }
             self.switching = false
+            self.tablet?.detail?.view.isUserInteractionEnabled = true
             switch result {
             case .success(let overview):
+                self.tablet?.clearDetail()
+                self.stopWatch()
                 self.destination = d.name
                 self.recents = RecentDirectories(scope: Self.recentScope(self.scope, d.name))
                 self.recentExpanded = false
@@ -339,6 +431,8 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                 self.updateDestinationMenu()
                 self.loadHistoryIfNeeded()
                 self.applyFilter()
+                self.startWatch()
+                self.tablet?.restoreIfWide()
             case .failure(let error):
                 self.recordFailure(error, title: "Cannot switch destination")
             }
@@ -542,11 +636,11 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         label.textAlignment = .center
         label.adjustsFontForContentSizeCategory = true
         let text = NSMutableAttributedString(
-            string: headline ?? "", attributes: [.font: UIFont.preferredFont(forTextStyle: .headline), .foregroundColor: UIColor.label])
+            string: headline ?? "", attributes: [.font: MobileStyle.heading, .foregroundColor: UIColor.label])
         if let detail {
             text.append(NSAttributedString(
                 string: (headline == nil ? "" : "\n") + detail,
-                attributes: [.font: UIFont.preferredFont(forTextStyle: .subheadline), .foregroundColor: UIColor.secondaryLabel]))
+                attributes: [.font: MobileStyle.summary, .foregroundColor: UIColor.secondaryLabel]))
         }
         label.attributedText = text
         label.accessibilityIdentifier = "agentsEmpty"
@@ -587,24 +681,15 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         }
     }
 
-    override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
-        if traitCollection.preferredContentSizeCategory.isAccessibilityCategory { return UITableView.automaticDimension }
-        return UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 36, compatibleWith: traitCollection)
-    }
-
     override func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
         self.tableView(tableView, titleForFooterInSection: section) == nil ? .leastNormalMagnitude : UITableView.automaticDimension
     }
 
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        switch blocks[section] {
-        case .agents(let group): return "\(group.title) · \(agents(group).count)"
-        case .ended: return query.isEmpty ? nil : "Recent · \(shown.ended.count)"
-        }
-    }
-
     override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
-        guard case .ended = blocks[section], query.isEmpty else { return nil }
+        if case .agents(let group) = blocks[section] {
+            return MobileStyle.sectionLabel("\(group.title) · \(agents(group).count)")
+        }
+        if !query.isEmpty { return MobileStyle.sectionLabel("Recent · \(shown.ended.count)") }
         let header = tableView.dequeueReusableHeaderFooterView(withIdentifier: RecentSectionHeader.reuse) as! RecentSectionHeader
         let count = history == .loaded || !shown.ended.isEmpty ? shown.ended.count : nil
         header.configure(count: count, expanded: recentExpanded) { [weak self] in
@@ -658,6 +743,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                            spokenDetail: when.map { "Ended, updated \($0)" } ?? "Ended", color: .secondaryLabel,
                            muted: false, progress: pendingRows[session.listRowID])
         }
+        if tablet != nil { highlight(cell, at: indexPath) }
         return cell
     }
 
@@ -725,6 +811,13 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                 children.append(UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right.square"), attributes: blocked ? .disabled : []) { _ in
                     self.open(a.agent, smoke: false)
                 })
+                if let detail = self.tablet?.detail, detail.canCompare, self.selection != a.id {
+                    let beside = UIAction(title: "Open Beside", image: UIImage(systemName: "rectangle.split.2x1"), attributes: blocked ? .disabled : []) { [weak detail] _ in
+                        detail?.open(a.agent, beside: true)
+                    }
+                    beside.accessibilityIdentifier = "beside-\(a.id)"
+                    children.append(beside)
+                }
             }
             children.append(UIAction(title: "Copy Directory", image: UIImage(systemName: "doc.on.doc")) { _ in
                 UIPasteboard.general.string = a.cwd
@@ -751,7 +844,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         pendingRows[id] = progress
         let cell = tableView.visibleCells.first { $0.accessibilityIdentifier == id } as? AgentListCell
         cell?.updateProgress(progress)
-        navigationItem.leftBarButtonItem?.isEnabled = !switching && pendingRows.isEmpty
+        destinationItem?.isEnabled = !switching && pendingRows.isEmpty
     }
 
     private func settle(_ id: String) {
@@ -870,10 +963,18 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     private func open(_ agent: Agent, smoke: Bool) {
         guard isCurrent, !switching, pendingRows[agent.listRowID] == nil else { return }
+        if let detail = tablet?.detail {
+            detail.open(agent, beside: false)
+            return
+        }
         let workspace = WorkspaceViewController(
             scope: scope, destination: destination, agent: agent, smoke: smoke, drafts: drafts,
             initialAgents: !loading && !listFailed && full.agents.contains(where: { $0.id == agent.id }) ? full.agents : nil)
-        navigationController?.pushViewController(workspace, animated: !smoke)
+        if let tablet {
+            tablet.showDetail(workspace)
+        } else {
+            navigationController?.pushViewController(workspace, animated: !smoke)
+        }
     }
 
     #if DEBUG
