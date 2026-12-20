@@ -448,9 +448,19 @@ async fn resume_script(
         let request = ApprovalRequest {
             tool: "bash".into(),
             call_id: "secret-1".into(),
-            title: "bash: gh auth status".into(),
+            title: "bash: check repository status".into(),
             reason: "needs a token".into(),
-            body: "gh auth status".into(),
+            body: r#"for repo in client server worker; do
+  cd "/home/smoke/work/$repo"
+  gh auth status
+  gh run list --limit 5
+  gh pr status
+  gh issue list
+  gh release list
+  gh workflow list
+  gh repo view
+done"#
+                .into(),
             from: None,
             grant: None,
             models: Vec::new(),

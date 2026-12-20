@@ -758,7 +758,31 @@ final class AttachmentStrip: UIScrollView {
     }
 }
 
-// MARK: ask / plan requests
+// MARK: approvals and requests
+
+extension UIScrollView {
+    @discardableResult
+    func fitPrompt(_ content: UIStackView) -> NSLayoutConstraint {
+        keyboardDismissMode = .interactive
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        // Fit below the rows' compression resistance and the transcript's preferred reading space.
+        let fit = heightAnchor.constraint(equalTo: content.heightAnchor)
+        fit.priority = UILayoutPriority(749)
+        let readable = heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        readable.priority = UILayoutPriority(751)
+        NSLayoutConstraint.activate([
+            readable,
+            content.topAnchor.constraint(equalTo: contentLayoutGuide.topAnchor),
+            content.bottomAnchor.constraint(equalTo: contentLayoutGuide.bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: contentLayoutGuide.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: contentLayoutGuide.trailingAnchor),
+            content.widthAnchor.constraint(equalTo: frameLayoutGuide.widthAnchor),
+            fit,
+        ])
+        return fit
+    }
+}
 
 final class RequestDock: UIView {
     private var displayed: Request?
@@ -769,7 +793,6 @@ final class RequestDock: UIView {
     var onExpand: (() -> Void)?
     /// The request is shown whole, in a sheet, rather than in the conversation's few lines.
     private(set) var expanded = false
-    private var cap: NSLayoutConstraint!
     private var fit: NSLayoutConstraint!
     private var headerButtons: [UIButton] = []
     /// The user asked to look at the artifact of an option: question and option, zero-based.
@@ -797,12 +820,10 @@ final class RequestDock: UIView {
         content.spacing = 8
         content.isLayoutMarginsRelativeArrangement = true
         content.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 8, trailing: 12)
-        content.translatesAutoresizingMaskIntoConstraints = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.keyboardDismissMode = .interactive
+        fit = scroll.fitPrompt(content)
         NotificationCenter.default.addObserver(self, selector: #selector(revealAnswer),
                                                name: UIResponder.keyboardDidShowNotification, object: nil)
-        scroll.addSubview(content)
         var submit = UIButton.Configuration.filled()
         submit.title = "Submit"
         submit.baseBackgroundColor = .label
@@ -817,9 +838,6 @@ final class RequestDock: UIView {
         footer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(footer)
         addSubview(scroll)
-        fit = scroll.heightAnchor.constraint(equalTo: content.heightAnchor)
-        // Below the stack's compression resistance, so a tall request scrolls instead of squeezing its rows.
-        fit.priority = UILayoutPriority(749)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -4),
@@ -828,15 +846,7 @@ final class RequestDock: UIView {
             footer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
-            content.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            content.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            content.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
-            fit,
         ])
-        cap = scroll.heightAnchor.constraint(lessThanOrEqualToConstant: 320)
-        cap.isActive = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -856,7 +866,6 @@ final class RequestDock: UIView {
         expanded = on
         // The sheet sets the viewport height. Matching it would stretch short questions to fill an iPad.
         fit.isActive = !on
-        cap.isActive = !on
         headerButtons.forEach { $0.isHidden = on }
         updateSurface()
     }

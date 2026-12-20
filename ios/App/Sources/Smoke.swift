@@ -309,6 +309,13 @@ final class ResumeSmoke {
             Step(name: "secret requested and masked", act: {}, ready: { [self] in
                 pane?.smokeSnapshot?.approval?.secret != nil && pane?.smokeSecretIsMasked == true
             }),
+            Step(name: "masked field visible while editing", act: { [self] in
+                pane?.smokeFocusSecret()
+            }, ready: { [self] in
+                guard let pane, pane.smokeKeyboardShown else { return false }
+                check(pane.smokeRevealSecret(), "secret note or field clipped above the keyboard")
+                return true
+            }),
             Step(name: "secret sent over the wire", act: { [self] in
                 check(pane?.smokeSnapshot?.approval?.secret?.env == "SMOKE_TOKEN", "secret request not shown")
                 pane?.smokeEnterSecret(value)
