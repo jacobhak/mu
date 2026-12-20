@@ -47,6 +47,31 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// Whether a reply is nothing but the CLI's quota warning, which it sends as ordinary assistant text
+/// with no error code.
+fn is_quota_warning(text: &str) -> bool {
+    let Some(mut rest) = text
+        .trim()
+        .strip_prefix(
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ",
+        )
+        .and_then(|s| s.strip_suffix('.'))
+    else {
+        return false;
+    };
+    let mut timed = false;
+    for unit in ['h', 'm', 's'] {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits > 0
+            && let Some(after) = rest[digits..].strip_prefix(unit)
+        {
+            rest = after;
+            timed = true;
+        }
+    }
+    timed && rest.is_empty()
+}
+
 /// The quota key of an Antigravity model: the account's limits are per model group, not per provider.
 const QUOTA_KEY_PREFIX: &str = "antigravity/";
 const QUOTA_KEY_GEMINI: &str = "antigravity/gemini";
@@ -635,18 +660,18 @@ impl Agent {
         self.antigravity.as_ref()?.context_window
     }
 
-    /// Main turn loop for `RuntimeKind::Antigravity` models.
-    pub(super) async fn run_antigravity_loop(&mut self, cancel: &CancellationToken) -> Flow {
+    /// Like `run_claude_loop`, returns a rate limit for the provider failover loop.
+    pub(super) async fn run_antigravity_loop(&mut self, cancel: &CancellationToken) -> Result<Flow, String> {
         let fresh_session = match self.ensure_antigravity_runtime().await {
             Ok(fresh) => fresh,
             Err(e) => {
                 self.error(format!("error: {e}"));
-                return Flow::Failed;
+                return Ok(Flow::Failed);
             }
         };
 
         let Some(last_msg) = self.messages.last().cloned() else {
-            return Flow::Done;
+            return Ok(Flow::Done);
         };
         let mut prompt_blocks = user_message_to_acp_blocks(&last_msg);
         if fresh_session && let Some(handoff) = self.build_antigravity_handoff() {
@@ -655,7 +680,7 @@ impl Agent {
 
         let (handle, session_id) = match self.antigravity.as_ref() {
             Some(rt) => (rt.handle.clone(), rt.session_id.clone()),
-            None => return Flow::Failed,
+            None => return Ok(Flow::Failed),
         };
 
         'turn: loop {
@@ -664,7 +689,7 @@ impl Agent {
                 Err(e) => {
                     self.drop_antigravity();
                     self.error(format!("error: failed to send prompt to antigravity acp: {e}"));
-                    return Flow::Failed;
+                    return Ok(Flow::Failed);
                 }
             };
 
@@ -688,7 +713,7 @@ impl Agent {
 
                 let ev = {
                     let Some(rt) = self.antigravity.as_mut() else {
-                        return Flow::Failed;
+                        return Ok(Flow::Failed);
                     };
                     tokio::select! {
                         biased;
@@ -821,23 +846,23 @@ impl Agent {
                             let Some(prompt_done) = prompt_done else {
                                 self.antigravity = None;
                                 if cancel.is_cancelled() {
-                                    return Flow::Aborted;
+                                    return Ok(Flow::Aborted);
                                 }
                                 self.error("error: Antigravity ACP exited while a tool was running".to_string());
-                                return Flow::Failed;
+                                return Ok(Flow::Failed);
                             };
                             if prompt_done.is_err() {
                                 self.antigravity = None;
                             }
                             if cancel.is_cancelled() {
-                                return Flow::Aborted;
+                                return Ok(Flow::Aborted);
                             }
                             if self.antigravity.is_none() {
                                 self.error("error: Antigravity ACP exited while a tool was running".to_string());
-                                return Flow::Failed;
+                                return Ok(Flow::Failed);
                             }
                             if self.ports.inbox.borrow().stop {
-                                return Flow::Stopped;
+                                return Ok(Flow::Stopped);
                             }
                             let before = self.messages.len();
                             self.take_steer();
@@ -900,7 +925,7 @@ impl Agent {
                     Event::Acp(Some(Inbound::Eof { stderr_tail, .. })) => {
                         self.antigravity = None;
                         if cancel.is_cancelled() {
-                            return Flow::Aborted;
+                            return Ok(Flow::Aborted);
                         }
                         let tail = stderr_tail_str(Some(&stderr_tail), &handle);
                         let msg = if tail.is_empty() {
@@ -909,12 +934,12 @@ impl Agent {
                             format!("Antigravity ACP exited: {}", secrets::redact(&tail, &self.cwd).text)
                         };
                         self.error(format!("error: {msg}"));
-                        return Flow::Failed;
+                        return Ok(Flow::Failed);
                     }
                     Event::Acp(None) => {
                         self.antigravity = None;
                         if cancel.is_cancelled() {
-                            return Flow::Aborted;
+                            return Ok(Flow::Aborted);
                         }
                         let tail = handle.stderr_tail();
                         let msg = if tail.is_empty() {
@@ -923,7 +948,7 @@ impl Agent {
                             format!("Antigravity ACP exited: {}", secrets::redact(&tail, &self.cwd).text)
                         };
                         self.error(format!("error: {msg}"));
-                        return Flow::Failed;
+                        return Ok(Flow::Failed);
                     }
                     Event::PromptDone(res) => break res,
                 }
@@ -953,7 +978,7 @@ impl Agent {
                 Ok(Ok(v)) => mu_antigravity::protocol::parse_prompt_result(&v),
                 Ok(Err(rpc_err)) => {
                     if cancel.is_cancelled() {
-                        return Flow::Aborted;
+                        return Ok(Flow::Aborted);
                     }
                     let msg = if is_auth_error(&rpc_err) {
                         format!(
@@ -964,12 +989,12 @@ impl Agent {
                         format!("Antigravity ACP error: {rpc_err}")
                     };
                     self.error(format!("error: {}", secrets::redact(&msg, &self.cwd).text));
-                    return Flow::Failed;
+                    return Ok(Flow::Failed);
                 }
                 Err(_) => {
                     self.antigravity = None;
                     if cancel.is_cancelled() {
-                        return Flow::Aborted;
+                        return Ok(Flow::Aborted);
                     }
                     let tail = handle.stderr_tail();
                     let msg = if tail.is_empty() {
@@ -978,9 +1003,28 @@ impl Agent {
                         format!("Antigravity ACP exited: {}", secrets::redact(&tail, &self.cwd).text)
                     };
                     self.error(format!("error: {msg}"));
-                    return Flow::Failed;
+                    return Ok(Flow::Failed);
                 }
             };
+
+            let mut usage = prompt_res.usage.as_ref().map(prompt_usage_to_mu).unwrap_or_default();
+
+            if self.model.chain.is_some()
+                && !cancel.is_cancelled()
+                && prompt_res.stop_reason != "cancelled"
+                && streamed_thinking.is_empty()
+                && is_quota_warning(&streamed_text)
+            {
+                if usage.input + usage.output + usage.cache_read + usage.cache_write > 0 {
+                    self.costs.cost.record(&self.model.model.provider, &self.model.model.id, &mut usage);
+                    self.emit_status();
+                }
+                self.drop_antigravity();
+                if self.ports.inbox.borrow().stop {
+                    return Ok(Flow::Stopped);
+                }
+                return Err(streamed_text.trim().to_string());
+            }
 
             let mut assistant_blocks = Vec::new();
             if !streamed_thinking.is_empty() {
@@ -993,8 +1037,6 @@ impl Agent {
             if !streamed_text.is_empty() {
                 assistant_blocks.push(Block::Text { text: streamed_text });
             }
-
-            let mut usage = prompt_res.usage.as_ref().map(prompt_usage_to_mu).unwrap_or_default();
 
             let stop = if cancel.is_cancelled() || (prompt_res.stop_reason == "cancelled" && !urgent_sent) {
                 StopReason::Aborted
@@ -1049,10 +1091,10 @@ impl Agent {
             }
 
             if cancel.is_cancelled() {
-                return Flow::Aborted;
+                return Ok(Flow::Aborted);
             }
             if self.ports.inbox.borrow().stop {
-                return Flow::Stopped;
+                return Ok(Flow::Stopped);
             }
 
             // Deliver any queued steering messages, finished background jobs, or `mu notify` notes
@@ -1068,9 +1110,9 @@ impl Agent {
             }
 
             if prompt_res.stop_reason == "cancelled" {
-                return Flow::Aborted;
+                return Ok(Flow::Aborted);
             }
-            return Flow::Done;
+            return Ok(Flow::Done);
         }
     }
 
@@ -1342,6 +1384,144 @@ mod tests {
         assert_eq!(clip("ééé", 2), "éé…[cut]");
     }
 
+    const QUOTA_WARNING: &str =
+        "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h54m1s.\n";
+
+    #[test]
+    fn only_the_exact_quota_warning_is_a_rate_limit() {
+        let warning = |resets: &str| QUOTA_WARNING.replace("4h54m1s", resets);
+        for resets in ["4h54m1s", "54m1s", "1s", "4h", "4h1s", "120h0m0s"] {
+            assert!(is_quota_warning(&warning(resets)), "{resets}");
+        }
+        for resets in ["", "soon", "4", "h", "1s4h", "4h54m1s. Try later", "4h 54m"] {
+            assert!(!is_quota_warning(&warning(resets)), "{resets}");
+        }
+        assert!(!is_quota_warning(&format!("The CLI printed: {}", QUOTA_WARNING.trim())));
+        assert!(!is_quota_warning(&format!("{QUOTA_WARNING}That is the message to match.")));
+        assert!(!is_quota_warning(&format!("```\n{}\n```", QUOTA_WARNING.trim())));
+        assert!(!is_quota_warning("⚠ Individual quota reached."));
+        assert!(!is_quota_warning("429 rate limit exceeded"));
+    }
+
+    /// A fake `agy` that reads `a.txt` through mu's MCP server and then answers with only the quota
+    /// warning. `hold` keeps the prompt open until `session/cancel` arrives.
+    fn quota_limited_agent(
+        dir: &Path,
+        hold: bool,
+    ) -> (Agent, tokio::sync::mpsc::UnboundedReceiver<AgentEvent>, String) {
+        std::fs::write(dir.join("a.txt"), "a file\n").expect("a file to read");
+        let call =
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"path":"a.txt"}}}"#;
+        let first = r#"curl -s -X POST "$URL" -H "Authorization: Bearer $TOK" -H 'content-type: application/json' -d '@CALL@' > /dev/null
+        printf '%s\n' '@UPDATE@'
+        @HOLD@
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id""#
+            .replace("@UPDATE@", &serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"ag-park-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":QUOTA_WARNING}}
+            }}).to_string())
+            .replace("@HOLD@", if hold {
+                r#"while IFS= read -r next; do case "$next" in *'"method":"session/cancel"'*) break ;; esac; done"#
+            } else { "" });
+        let fake_bin = scripted_agy(dir, call, &first);
+
+        let mut cfg = Configs::default();
+        cfg.mu.antigravity.enabled = true;
+        cfg.mu.antigravity.command = Some(fake_bin.display().to_string());
+
+        let reply = crate::testing::assistant(vec![Block::text("from the fallback")], StopReason::Stop);
+        let (mut a, rx) = agent_with(vec![Ok(reply)], cfg);
+        a.cwd = dir.to_path_buf();
+        a.tools = Tools::new(dir.to_path_buf(), a.ports.plugins.clone());
+        a.model.model = ModelSpec::antigravity("gemini-4-neon-low");
+        let original = a.model.model.id.clone();
+        (a, rx, original)
+    }
+
+    fn assistant_texts(a: &Agent) -> Vec<String> {
+        a.messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { content, .. } => Some(text_of(content)),
+                _ => None,
+            })
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+
+    fn chain(original: &str) -> Option<ModelChain> {
+        Some(ModelChain { models: vec![original.into(), "example/fallback".into()], index: 0, threshold_ms: 30_000 })
+    }
+
+    #[test]
+    fn a_quota_warning_after_a_tool_hands_the_turn_to_the_fallback() {
+        run(async {
+            let dir = tmp_dir();
+            let (mut a, mut rx, original) = quota_limited_agent(&dir, false);
+            a.model.chain = chain(&original);
+
+            a.turn(Some("look around".into())).await;
+            let evs = drain(&mut rx);
+
+            assert_eq!(a.model.model.id, "example/fallback");
+            assert_eq!(assistant_texts(&a), ["from the fallback"], "the warning is not in the history");
+            assert_eq!(results(&a).len(), 1, "the completed tool is kept and not run again");
+            assert!(evs.iter().any(|e| matches!(e, AgentEvent::FailoverEnd { success: true, .. })));
+            assert!(matches!(evs.last(), Some(AgentEvent::TurnEnd { aborted: false })));
+            assert!(a.antigravity.is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn a_quota_warning_without_a_chain_stays_an_ordinary_reply() {
+        run(async {
+            let dir = tmp_dir();
+            let (mut a, mut rx, original) = quota_limited_agent(&dir, false);
+
+            a.turn(Some("look around".into())).await;
+            let evs = drain(&mut rx);
+
+            assert_eq!(a.model.model.id, original);
+            assert_eq!(assistant_texts(&a), [QUOTA_WARNING]);
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Failover { .. })));
+            a.shutdown_antigravity().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn a_quota_warning_on_a_cancelled_turn_does_not_fail_over() {
+        run(async {
+            let dir = tmp_dir();
+            let (mut a, mut rx, original) = quota_limited_agent(&dir, true);
+            a.model.chain = chain(&original);
+            let inbox = a.ports.inbox.clone();
+            let observer = tokio::task::spawn_local(async move {
+                let mut seen = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    if matches!(&ev, AgentEvent::Text(t) if t == QUOTA_WARNING) {
+                        inbox.borrow().cancel.cancel();
+                    }
+                    let end = matches!(ev, AgentEvent::TurnEnd { .. });
+                    seen.push(ev);
+                    if end {
+                        break;
+                    }
+                }
+                seen
+            });
+
+            a.turn(Some("look around".into())).await;
+            let evs = observer.await.expect("observer");
+
+            assert_eq!(a.model.model.id, original);
+            assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Failover { .. })));
+            assert!(matches!(evs.last(), Some(AgentEvent::TurnEnd { aborted: true })));
+            a.shutdown_antigravity().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
     #[test]
     fn failover_compatibility_rejects_antigravity_models() {
         let model = ModelSpec::antigravity("gemini-4-neon-low");
@@ -1506,6 +1686,10 @@ done
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id""#
                 .to_string()
         };
+        scripted_agy(dir, call, &first)
+    }
+
+    fn scripted_agy(dir: &Path, call: &str, first: &str) -> PathBuf {
         let script = r#"#!/bin/sh
 LOG="@LOG@"
 N=0
@@ -1536,7 +1720,7 @@ while IFS= read -r line; do
   esac
 done
 "#
-        .replace("@FIRST@", &first)
+        .replace("@FIRST@", first)
         .replace("@CALL@", call)
         .replace("@LOG@", &dir.join("park.log").display().to_string());
         let bin = dir.join("fake-agy");

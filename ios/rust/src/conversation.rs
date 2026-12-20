@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::wire::{Action, ArtifactType, snapshot_token};
+use crate::wire::{Action, ArtifactType, IMAGE_MAX, snapshot_token};
 use crate::{MobileClient, MobileError, failed};
 
 /// The largest artifact fetched for display, in bytes of the stored copy: one host reply holds its base64.
@@ -26,6 +26,12 @@ const MAX_NAME: usize = 200;
 const SNAPSHOT_PAGE_WAIT: Duration = Duration::from_secs(30);
 
 impl MobileClient {
+    fn stored_bytes(&self, blob: String) -> Result<Vec<u8>, MobileError> {
+        let args = serde_json::to_value(ImageBytes { blob }).map_err(failed)?;
+        let reply: ImageReply = self.host_answer(IMAGE_BYTES, args)?;
+        STANDARD.decode(reply.data_b64).map_err(|e| failed(format!("bad artifact data: {e}")))
+    }
+
     fn require_idle(&self, what: &str) -> Result<(), MobileError> {
         if self.snapshot().running {
             Err(failed(format!("Finish or interrupt the running turn to {what}")))
@@ -292,6 +298,21 @@ impl MobileClient {
         self.dispatch(Action::SetThinking(parsed), None)
     }
 
+    /// The bytes of a transcript image whose row did not carry them, from the agent's host. Blocks on the network.
+    pub fn transcript_image(&self, blob: String) -> Result<Vec<u8>, MobileError> {
+        if !blob_name(&blob) {
+            return Err(failed("This image has no stored copy"));
+        }
+        let bytes = self.stored_bytes(blob)?;
+        if bytes.len() > IMAGE_MAX {
+            return Err(failed("The image is too large to view here"));
+        }
+        if mu_base::image::sniff(&bytes).is_none() {
+            return Err(failed("The stored image is not a png, jpeg, gif or webp image"));
+        }
+        Ok(bytes)
+    }
+
     /// The artifact of an option of the question on screen: an image or document fetched from the agent's host, on
     /// the user's request. A web link is opened by the app after confirming; a path on the agent's machine is not
     /// shown.
@@ -330,9 +351,7 @@ impl MobileClient {
                 if !blob_name(&artifact.blob) {
                     return Err(failed("The agent named no stored copy of this artifact"));
                 }
-                let args = serde_json::to_value(ImageBytes { blob: artifact.blob.clone() }).map_err(failed)?;
-                let reply: ImageReply = self.host_answer(IMAGE_BYTES, args)?;
-                let bytes = STANDARD.decode(reply.data_b64).map_err(|e| failed(format!("bad artifact data: {e}")))?;
+                let bytes = self.stored_bytes(artifact.blob.clone())?;
                 if bytes.len() as u64 > ARTIFACT_MAX {
                     return Err(failed("The artifact is too large to view here"));
                 }
@@ -796,6 +815,11 @@ mod tests {
         assert!(client.open_artifact(5, 0, 3).unwrap_err().to_string().contains("not a png"));
         let fetched: Vec<_> = calls("image_bytes").iter().map(|a| a["blob"].as_str().unwrap().to_owned()).collect();
         assert_eq!(fetched, ["img1", "doc1", "bad1"], "the link is never fetched from the host");
+
+        assert_eq!(client.transcript_image("img1".into()).unwrap(), PNG);
+        assert!(client.transcript_image("bad1".into()).unwrap_err().to_string().contains("not a png"));
+        assert!(client.transcript_image("../escape".into()).unwrap_err().to_string().contains("no stored copy"));
+        assert_eq!(calls("image_bytes").len(), 5, "a bad name is never sent to the host");
         service.abort();
     }
 }

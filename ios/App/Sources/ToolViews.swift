@@ -77,7 +77,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         metaLabel.textColor = .secondaryLabel
         metaLabel.setContentHuggingPriority(.required, for: .horizontal)
         metaLabel.numberOfLines = 2
-        metaLabel.textAlignment = .right
+        metaLabel.textAlignment = .natural
         metaLabel.lineBreakMode = .byTruncatingTail
         metaLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         chevron.tintColor = .secondaryLabel
@@ -85,7 +85,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
         chevron.setContentHuggingPriority(.required, for: .horizontal)
 
-        let row = UIStackView(arrangedSubviews: [chevron, statusIcon, titleLabel, metaLabel])
+        let row = UIStackView(arrangedSubviews: [chevron, statusIcon, titleLabel, metaLabel, UIView()])
         row.spacing = 6
         row.alignment = .center
         row.isUserInteractionEnabled = false
@@ -181,7 +181,8 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         contentView.addSubview(stack)
         let fill = stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16)
         fill.priority = UILayoutPriority(999)
-        for view in [titleLabel, inputText, outputText, empty] {
+        titleLabel.setContentCompressionResistancePriority(UILayoutPriority(749), for: .horizontal)
+        for view in [inputText, outputText, empty] {
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         }

@@ -85,6 +85,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let interruptButton = UIButton(type: .system)
     private let reviewButton = UIButton(type: .system)
     private let attachButton = UIButton(type: .system)
+    private let modelButton = UIButton(type: .system)
+    private let thinkingButton = UIButton(type: .system)
     private let strip = AttachmentStrip()
     private let reconnectButton = UIButton(type: .system)
     private let queueBox = UIStackView()
@@ -474,7 +476,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         attachButton.setImage(UIImage(systemName: "paperclip"), for: .normal)
         attachButton.accessibilityLabel = "Attach or insert"
         attachButton.accessibilityIdentifier = "attach"
-        attachButton.accessibilityHint = "Attachments, commands and session settings"
+        attachButton.accessibilityHint = "Attachments, commands and mode"
         attachButton.showsMenuAsPrimaryAction = true
         attachButton.preferredMenuElementOrder = .fixed
         attachButton.menu = UIMenu(children: [
@@ -482,22 +484,54 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         ])
         sendButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
         sendButton.heightAnchor.constraint(equalTo: sendButton.widthAnchor).isActive = true
-        for b in [interruptButton, attachButton] {
-            b.setContentHuggingPriority(.required, for: .horizontal)
-            b.setContentCompressionResistancePriority(.required, for: .horizontal)
-            let width = b.widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
-            width.priority = UILayoutPriority(999)
-            width.isActive = true
-            let height = b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
-            height.priority = UILayoutPriority(999)
-            height.isActive = true
+        attachButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        attachButton.heightAnchor.constraint(equalTo: attachButton.widthAnchor).isActive = true
+        interruptButton.setContentHuggingPriority(.required, for: .horizontal)
+        interruptButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        for anchor in [interruptButton.widthAnchor, interruptButton.heightAnchor] {
+            let minimum = anchor.constraint(greaterThanOrEqualToConstant: 44)
+            minimum.priority = UILayoutPriority(999)
+            minimum.isActive = true
         }
-        let bar = composerBar
-        [attachButton, input, sendButton].forEach(bar.addArrangedSubview)
+        let bar = UIStackView(arrangedSubviews: [attachButton, input, sendButton])
         bar.spacing = 4
+        bar.setCustomSpacing(0, after: attachButton)
         bar.alignment = .bottom
         bar.isLayoutMarginsRelativeArrangement = true
-        bar.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 6)
+        bar.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 0, right: 6)
+
+        for (button, symbol, id) in [(modelButton, "cpu", "model"), (thinkingButton, "brain", "thinking")] {
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: symbol)
+            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .footnote)
+            config.imagePadding = 4
+            config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 5, bottom: 0, trailing: 8)
+            config.titleLineBreakMode = .byTruncatingTail
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+                var attributes = $0
+                attributes.font = UIFont.preferredFont(forTextStyle: .footnote)
+                return attributes
+            }
+            config.baseForegroundColor = .secondaryLabel
+            button.configuration = config
+            button.accessibilityIdentifier = id
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        }
+        // A long model name gives way before the thinking level does.
+        modelButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        modelButton.addAction(UIAction { [weak self] _ in self?.chooseModel() }, for: .touchUpInside)
+        thinkingButton.showsMenuAsPrimaryAction = true
+        thinkingButton.menu = UIMenu(children: [
+            UIDeferredMenuElement.uncached { [weak self] completion in completion(self?.thinkingMenu() ?? []) },
+        ])
+        let selectors = UIStackView(arrangedSubviews: [modelButton, thinkingButton, UIView()])
+        selectors.spacing = 4
+        selectors.isLayoutMarginsRelativeArrangement = true
+        // Starts where the draft's text does.
+        selectors.layoutMargins = UIEdgeInsets(top: 0, left: 48, bottom: 0, right: 6)
+        composerBar.axis = .vertical
+        composerBar.addArrangedSubview(bar)
+        composerBar.addArrangedSubview(selectors)
         pending.axis = .vertical
         pending.isLayoutMarginsRelativeArrangement = true
         pending.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
@@ -513,7 +547,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }, for: .touchUpInside)
 
         input.backgroundColor = .clear
-        let composer = UIStackView(arrangedSubviews: [strip, bar])
+        let composer = UIStackView(arrangedSubviews: [strip, composerBar])
         composer.axis = .vertical
         composer.backgroundColor = .secondarySystemBackground
         composer.layer.cornerRadius = 16
@@ -566,11 +600,21 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             latest.widthAnchor.constraint(equalToConstant: 44),
             latest.heightAnchor.constraint(equalToConstant: 44),
         ])
-        conversationEdge = stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor)
+        let pane = UILayoutGuide()
+        view.addLayoutGuide(pane)
+        conversationEdge = pane.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor)
+        let fill = stack.widthAnchor.constraint(equalTo: pane.widthAnchor)
+        fill.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            pane.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            pane.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            pane.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
             conversationEdge,
+            stack.topAnchor.constraint(equalTo: pane.topAnchor),
+            stack.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 680 + 2 * 16),
+            fill,
             stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
 
@@ -1030,9 +1074,26 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         earlierButton.configuration?.showsActivityIndicator = loadingEarlier
         retryButton.isEnabled = controlling && (snap?.canRetry ?? false)
         retryButton.isHidden = !retryButton.isEnabled
+
+        let modelName = snap?.model ?? ""
+        modelButton.configuration?.title = modelName.isEmpty ? "Model" : modelName
+        modelButton.accessibilityLabel = modelName.isEmpty ? "Model" : "Model: \(modelName)"
+        modelButton.isEnabled = controlling
+        let level = snap?.thinking ?? ""
+        thinkingButton.isHidden = snap?.reasoning != true
+        thinkingButton.configuration?.title = level
+        thinkingButton.accessibilityLabel = "Thinking: \(level)"
+        thinkingButton.isEnabled = controlling
     }
 
-    /// Built each time the attachment menu opens. A read-only session still shows its settings, disabled.
+    private func thinkingMenu() -> [UIMenuElement] {
+        model.client.thinkingLevels().map { name in
+            UIAction(title: name.capitalized, state: name == snap?.thinking ? .on : .off) { [weak self] _ in
+                self?.setThinking(name)
+            }
+        }
+    }
+
     private func composerMenu() -> [UIMenuElement] {
         let attributes: UIMenuElement.Attributes = controlling ? [] : .disabled
         func action(_ title: String, _ symbol: String, _ run: @escaping (SessionViewController) -> Void) -> UIAction {
@@ -1057,27 +1118,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             action("Commands…", "slash.circle") { $0.chooseCommand() },
             action("Full-Screen Editor", "arrow.up.left.and.arrow.down.right") { $0.openEditor() },
         ]))
-        let modelName = snap?.model ?? ""
-        var settings: [UIMenuElement] = [
-            action(modelName.isEmpty ? "Model" : "Model: \(modelName)", "cpu") { $0.chooseModel() },
-        ]
-        if snap?.reasoning == true {
-            let level = snap?.thinking ?? ""
-            let title = "Thinking: \(level)"
-            if controlling {
-                settings.append(UIMenu(title: title, image: UIImage(systemName: "brain"), children: model.client.thinkingLevels().map { name in
-                    UIAction(title: name.capitalized, state: name == level ? .on : .off) { [weak self] _ in
-                        self?.setThinking(name)
-                    }
-                }))
-            } else {
-                settings.append(action(title, "brain") { _ in })
-            }
-        }
         if let mode = snap?.mode, !mode.isEmpty {
-            settings.append(action("Leave \(mode) mode", "xmark.circle") { $0.leaveMode() })
+            menu.append(UIMenu(options: .displayInline, children: [
+                action("Leave \(mode) mode", "xmark.circle") { $0.leaveMode() },
+            ]))
         }
-        menu.append(UIMenu(options: .displayInline, children: settings))
         return menu
     }
 
@@ -1700,6 +1745,51 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         present(alert, animated: true, completion: shown)
     }
 
+    private let transcriptImages: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.totalCostLimit = 12 << 20
+        return cache
+    }()
+
+    private func loadImage(_ image: TranscriptImage, into button: UIButton) {
+        let cache = transcriptImages
+        model.call({ client -> (Data, UIImage) in
+            let key = image.blob as NSString
+            let data: Data
+            if !image.data.isEmpty {
+                data = image.data
+            } else if let cached = cache.object(forKey: key) {
+                data = cached as Data
+            } else {
+                data = try client.transcriptImage(blob: image.blob)
+                cache.setObject(data as NSData, forKey: key, cost: data.count)
+            }
+            guard let thumbnail = UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 720, height: 360)) else {
+                throw MobileError.Failed(message: "Image unavailable")
+            }
+            return (data, thumbnail)
+        }) { [weak self, weak button] result in
+            guard let button else { return }
+            button.configuration?.showsActivityIndicator = false
+            switch result {
+            case .failure:
+                button.setTitle("Image unavailable", for: .normal)
+                button.accessibilityLabel = "Image unavailable"
+            case .success(let (data, thumbnail)):
+                let preview = UIImageView(frame: button.bounds)
+                preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                preview.contentMode = .scaleAspectFit
+                preview.image = thumbnail
+                button.addSubview(preview)
+                button.accessibilityLabel = "View attached image"
+                button.addAction(UIAction { [weak self] _ in
+                    let content = ArtifactContent(kind: .image, name: "Attachment", mimeType: "", text: nil, image: data)
+                    self?.showArtifact(content) {}
+                }, for: .touchUpInside)
+            }
+        }
+    }
+
     // MARK: attachments
 
     private static let maxAttachments = 4
@@ -1988,7 +2078,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             cell = tool
         default:
             let plain = tableView.dequeueReusableCell(withIdentifier: TranscriptCell.reuse, for: indexPath) as! TranscriptCell
-            var row = item.rows.first ?? Row(role: "notice", text: "", tool: nil)
+            var row = item.rows.first ?? Row(role: "notice", text: "", tool: nil, images: [])
             var disclosure: Disclosure?
             var jobTitle: String?
             switch item.kind {
@@ -2005,7 +2095,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                     jobTitle = title
                 }
             case .thought:
-                row = Row(role: "thinking", text: item.rows.map(\.text).joined(separator: "\n\n"), tool: nil)
+                row = Row(role: "thinking", text: item.rows.map(\.text).joined(separator: "\n\n"), tool: nil, images: [])
                 if let open = item.open {
                     disclosure = Disclosure(title: "Thinking", open: open, identifier: "thoughtToggle")
                 }
@@ -2015,6 +2105,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             plain.onTableScroll = { [weak self] index, x in self?.tableOffsets[key, default: [:]][index] = x }
             plain.configure(row, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle,
                             tableOffsets: tableOffsets[key] ?? [:])
+            for image in row.images {
+                let button = plain.addImage()
+                loadImage(image, into: button)
+            }
             plain.onToggle = { [weak self] in self?.toggleFold(key) }
             plain.onQuote = { [weak self] text in self?.quote(text) }
             plain.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
