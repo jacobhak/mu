@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -f /usr/local/var/mac-heavy-slots/simulator && ${MAC_SIMULATOR_SLOT:-} != 1 ]]; then
+    exec /usr/local/bin/mac-heavy-slot simulator -- "$0" "$@"
+fi
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 case ${1:-iphone} in

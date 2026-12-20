@@ -1,21 +1,18 @@
 #!/usr/bin/env bash
 # Decides which CI checks a PR needs based on files changed between HEAD^1 and HEAD.
-# Prints key=value lines for $GITHUB_OUTPUT: core, gui, bundle, scripts.
+# Prints key=value lines for $GITHUB_OUTPUT: core, gui, bundle, scripts, iphone.
 # Fails safe (all true) whenever a diff cannot be computed. Pass --stdin to classify paths from stdin (tests).
 set -euo pipefail
 
 if [ "${1:-}" = "--stdin" ]; then
   changed=$(cat)
 else
-  if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-    printf 'core=true\ngui=true\nbundle=true\nscripts=true\n'
-    exit 0
-  fi
-  changed=$(git diff --name-only HEAD^1 HEAD)
+  # Classify both ends of a move, including a deletion from a checked directory.
+  changed=$(git diff --no-renames --name-only HEAD^1 HEAD) || changed=''
 fi
 
 if [ -z "$changed" ]; then
-  printf 'core=true\ngui=true\nbundle=true\nscripts=true\n'
+  printf 'core=true\ngui=true\nbundle=true\nscripts=true\niphone=true\n'
   exit 0
 fi
 
@@ -23,6 +20,7 @@ core=false
 gui=false
 bundle=false
 scripts=false
+iphone=false
 
 while IFS= read -r f; do
   [ -n "$f" ] || continue
@@ -67,6 +65,17 @@ while IFS= read -r f; do
       scripts=true
       ;;
   esac
+
+  # Linux checks the desktop action inventory. The simulator exercises the app and its linked crates.
+  case "$f" in
+    */README.md|*/AGENTS.md) ;;
+    ios/App/*|ios/UITests/*|ios/MuSpike.xcodeproj/*|ios/Debug.xcconfig|ios/rust/*|\
+    ios/scripts/build.sh|ios/scripts/uitest.sh|docs/design/ios-actions.md|\
+    crates/mu-base/*|crates/mu-common/*|crates/mu-front/*|crates/mu-github/*|\
+    Cargo.toml|rust-toolchain.toml|.cargo/*|scripts/ci-paths.sh|.github/workflows/ci.yml)
+      iphone=true
+      ;;
+  esac
 done <<< "$changed"
 
-printf 'core=%s\ngui=%s\nbundle=%s\nscripts=%s\n' "$core" "$gui" "$bundle" "$scripts"
+printf 'core=%s\ngui=%s\nbundle=%s\nscripts=%s\niphone=%s\n' "$core" "$gui" "$bundle" "$scripts" "$iphone"
