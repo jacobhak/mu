@@ -348,6 +348,10 @@ fn assert_shared(term: &mut Term, other: &mut Client) {
     other.prompt("from alpha");
     other.until(|v| event_is(v, "TurnEnd"));
     term.wait_for("from alpha");
+    // Text typed while the terminal still sees the turn running is sent as steering, which an idle agent
+    // hands back. This notice follows TurnEnd on the stream, so the terminal is idle once it shows it.
+    other.send(&json!({"command": {"Command": {"KillJobs": null}}}));
+    term.wait_for("killed 0 job(s)");
     term.command("from remote");
     let seen = other.until(|v| event_is(v, "TurnEnd"));
     assert!(seen.iter().any(|v| v["event"]["Event"]["UserPrompt"]["text"] == "from remote"), "{seen:?}");

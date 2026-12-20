@@ -35,7 +35,6 @@ private final class AgentListCell: UITableViewCell {
         let project = UIStackView(arrangedSubviews: [folder, location])
         project.alignment = .center
         project.spacing = 4
-        accessoryView = UIView(frame: CGRect(origin: .zero, size: spinner.intrinsicContentSize))
         [project, status].forEach(metadata.addArrangedSubview)
         metadata.alignment = .center
         metadata.spacing = 8
@@ -84,14 +83,8 @@ private final class AgentListCell: UITableViewCell {
 
     func updateProgress(_ progress: String?) {
         let pending = progress != nil
-        if pending, let accessoryView {
-            spinner.frame = accessoryView.bounds
-            accessoryView.addSubview(spinner)
-            spinner.startAnimating()
-        } else {
-            spinner.stopAnimating()
-            spinner.removeFromSuperview()
-        }
+        accessoryView = pending ? spinner : nil
+        if pending { spinner.startAnimating() } else { spinner.stopAnimating() }
         selectionStyle = pending ? .none : .default
         accessibilityValue = progress
     }
@@ -168,7 +161,6 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         add.accessibilityIdentifier = "newAgent"
         addButton = add
         listSpinner.accessibilityIdentifier = "agentsLoading"
-        listSpinner.hidesWhenStopped = false
         navigationItem.rightBarButtonItems = [add, progressItem]
         updateListProgress()
         navigationItem.backButtonDisplayMode = .minimal
@@ -249,8 +241,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     private func updateListProgress() {
         let busy = loading || switching
         listSpinner.accessibilityLabel = switching ? "Switching destination" : "Loading agents"
-        listSpinner.isAccessibilityElement = busy
-        listSpinner.alpha = busy ? 1 : 0
+        progressItem.isHidden = !busy
         if busy { listSpinner.startAnimating() } else { listSpinner.stopAnimating() }
         addButton?.isEnabled = !switching
         navigationItem.leftBarButtonItem?.isEnabled = !switching && pendingRows.isEmpty
@@ -452,6 +443,15 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         case .agents(let group): return agents(group).count
         case .ended: return shown.ended.count
         }
+    }
+
+    override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        if traitCollection.preferredContentSizeCategory.isAccessibilityCategory { return UITableView.automaticDimension }
+        return UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 36, compatibleWith: traitCollection)
+    }
+
+    override func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
+        self.tableView(tableView, titleForFooterInSection: section) == nil ? .leastNormalMagnitude : UITableView.automaticDimension
     }
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {

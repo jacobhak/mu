@@ -135,6 +135,10 @@ pub fn info(path: &Path) -> Option<SessionInfo> {
 
 /// Title, working directory and first prompt of one session file; reads only its first lines.
 fn read_info(path: PathBuf) -> Option<SessionInfo> {
+    read_session(path, false)
+}
+
+fn read_session(path: PathBuf, roots_only: bool) -> Option<SessionInfo> {
     let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
     let f = std::io::BufReader::new(File::open(&path).ok()?);
     let mut title = None;
@@ -144,6 +148,7 @@ fn read_info(path: PathBuf) -> Option<SessionInfo> {
         let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
         match v["type"].as_str() {
             Some("title") if i == 0 => title = slot_title(&v),
+            Some("session") if roots_only && v["parentSession"].is_string() => return None,
             Some("session") => cwd = v["cwd"].as_str().map(PathBuf::from),
             Some("title_change") => title = v["title"].as_str().filter(|t| !t.is_empty()).map(String::from),
             Some("message") if first_prompt.is_empty() && v["message"]["role"] == "user" => {
@@ -182,9 +187,8 @@ pub fn last_cwd(path: &Path) -> Option<PathBuf> {
     super::format::load(path).ok()?.cwd
 }
 
-/// The newest `limit` sessions (of `only_cwd`'s project, or of every project), newest first.
-/// File names start with a timestamp, so they are sorted without opening anything; only the
-/// files that make the cut are read.
+/// The newest `limit` top-level sessions in one project or across all projects, newest first.
+/// Timestamped file names let us stop reading once enough matching sessions are found.
 pub fn list_recent(cwd: &Path, only_cwd: Option<&Path>, limit: usize) -> Vec<SessionInfo> {
     list_recent_in(&paths::Home::from_env(), cwd, only_cwd, limit)
 }
@@ -200,7 +204,7 @@ pub fn list_recent_in(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>, l
         },
     };
     let files = dirs.iter().flat_map(|d| jsonl_files(d)).collect();
-    recent(files, only_cwd, limit, read_info)
+    recent(files, only_cwd, limit, |path| read_session(path, true))
 }
 
 fn recent(
@@ -305,6 +309,30 @@ mod tests {
         assert_eq!(last_cwd(&s.path).as_deref(), Some(b));
         s.rewind_after(&first).unwrap();
         assert_eq!(last_cwd(&s.path), None);
+    }
+
+    #[test]
+    fn recent_skips_subagents_before_the_limit_but_keeps_forks() {
+        let tmp = mu_testutil::tmp();
+        let home = paths::Home::at(tmp.path());
+        let cwd = Path::new("/opt/recent");
+        let dir = home.session_dir(cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("1_root.jsonl");
+        let fork = dir.join("2_fork.jsonl");
+        let child = dir.join("3_child.jsonl");
+        let header = serde_json::json!({"type": "session", "cwd": cwd});
+        std::fs::write(&root, header.to_string()).unwrap();
+        for (path, key) in [(&fork, "forkedFrom"), (&child, "parentSession")] {
+            let mut session = header.clone();
+            session[key] = serde_json::json!(root);
+            std::fs::write(path, session.to_string()).unwrap();
+        }
+        for scope in [Some(cwd), None] {
+            let rows = list_recent_in(&home, cwd, scope, 2);
+            assert_eq!(rows.iter().map(|s| &s.path).collect::<Vec<_>>(), [&fork, &root]);
+        }
+        assert_eq!(header_cwd(&child).as_deref(), Some(cwd));
     }
 
     #[test]

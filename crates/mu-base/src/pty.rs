@@ -29,6 +29,10 @@ pub fn bash_on_path() -> Option<PathBuf> {
 pub struct PtyIo {
     master: AsyncFd<OwnedFd>,
     pid: i32,
+    // macOS discards unread output on the last slave close. Keep it open so the session
+    // leader drains output before revoking the terminal. Readers must run alongside wait().
+    #[cfg(target_os = "macos")]
+    _slave: OwnedFd,
 }
 
 pub struct Pty {
@@ -96,7 +100,10 @@ pub fn spawn_without(
     }
     cmd.stdin(Stdio::from(slave.try_clone()?));
     cmd.stdout(Stdio::from(slave.try_clone()?));
-    cmd.stderr(Stdio::from(slave));
+    cmd.stderr(Stdio::from(slave.try_clone()?));
+    #[cfg(target_os = "macos")]
+    let keep_open = slave.try_clone()?;
+    drop(slave);
     // SAFETY: only async-signal-safe calls (setsid, ioctl) between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
@@ -108,14 +115,19 @@ pub fn spawn_without(
         });
     }
     let child = cmd.spawn();
-    // Close the parent's copies of the slave so reads see EOF/EIO when the child side closes.
     drop(cmd);
     let child = child?;
     let pid = child.id().map(|p| p as i32).unwrap_or(0);
     let interest = tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE;
     // SAFETY: `master` is an owned, non-blocking descriptor that stays open as long as the `AsyncFd`.
     let master = unsafe { AsyncFd::register_with_interest(master, interest) }?;
-    Ok(Pty { io: std::rc::Rc::new(PtyIo { master, pid }), child })
+    let io = PtyIo {
+        master,
+        pid,
+        #[cfg(target_os = "macos")]
+        _slave: keep_open,
+    };
+    Ok(Pty { io: std::rc::Rc::new(io), child })
 }
 
 impl PtyIo {
@@ -465,6 +477,27 @@ mod tests {
             .expect("a process blocked in read on the terminal");
             kill(pty).await;
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn output_survives_the_command_closing_its_terminal_before_the_first_read() {
+        let dir = mu_testutil::tmp();
+        let mut p = spawn("echo done; exec </dev/null >/dev/null 2>&1; touch closed", &dir, 80, 24, &[]).unwrap();
+        mu_testutil::wait_until("the command to close its terminal", || dir.join("closed").exists()).await;
+        let limit = std::time::Duration::from_secs(10);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = tokio::time::timeout(limit, p.io.read(&mut buf)).await.expect("end of output").unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("done"), "{s:?}");
+        let status = tokio::time::timeout(limit, p.child.wait()).await.expect("exit once read");
+        assert!(status.unwrap().success());
     }
 
     fn clean(s: &str) -> String {
