@@ -70,6 +70,7 @@ for kind in "$@"; do
     journey "$kind-sample" -MuSampleSmoke list
     journey "$kind-choice" -MuSampleSmoke ask
     journey "$kind-code" -MuSampleSmoke diff
+    journey "$kind-refresh" -MuSampleSmoke refresh
     xcrun simctl ui "$udid" appearance dark
     journey "$kind-followup" -MuSampleSmoke chat
     xcrun simctl ui "$udid" appearance light

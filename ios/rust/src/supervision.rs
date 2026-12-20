@@ -105,7 +105,7 @@ impl MobileClient {
     /// Usage over the last seven days, where the host or the attached agent supports the call.
     pub fn usage(&self) -> Result<UsageSummary, MobileError> {
         let args =
-            serde_json::to_value(UsageArgs { range: UsageRange::Days7, refresh_limits: false }).map_err(failed)?;
+            serde_json::to_value(UsageArgs { range: UsageRange::Days7, refresh_limits: true }).map_err(failed)?;
         self.host_answer::<UsageReply>(USAGE, args).map(summarize)
     }
 }
@@ -185,13 +185,17 @@ mod tests {
                 });
                 return Ok(());
             }
-            let Some((_, rest)) = command.split_once("attach --stdio '") else {
+            let agent = if let Some((_, rest)) = command.split_once("attach --stdio '") {
+                let agent = rest.trim_end_matches('\'').to_owned();
+                self.log.lock().unwrap().attached.push(agent.clone());
+                Some(agent)
+            } else if command.contains("host --stdio") {
+                None
+            } else {
                 session.channel_failure(channel)?;
                 return Ok(());
             };
-            let agent = rest.trim_end_matches('\'').to_owned();
             session.channel_success(channel)?;
-            self.log.lock().unwrap().attached.push(agent.clone());
             let (tx, rx) = mpsc::channel(16);
             self.stdin.insert(channel, tx);
             let handle = session.handle();
@@ -217,12 +221,12 @@ mod tests {
         }
     }
 
-    /// An agent that controls its client and answers every prompt with `<agent> heard <text>`.
+    /// A host with cached and fresh limits, or an attached agent that echoes prompts.
     async fn serve(
         mut rx: mpsc::Receiver<Vec<u8>>,
         handle: &server::Handle,
         channel: ChannelId,
-        agent: String,
+        agent: Option<String>,
         log: Arc<Mutex<Log>>,
     ) -> anyhow::Result<()> {
         let send = |line: String| async move { handle.data(channel, format!("{line}\n").into_bytes()).await };
@@ -240,11 +244,26 @@ mod tests {
                             host: serde_json::json!({}),
                         };
                         let _ = send(to_line(&hello)).await;
+                        if agent.is_none() {
+                            continue;
+                        }
                         let role = AgentEvent::Role { control: true, controller: None };
                         let _ = send(event_line(WireEvent::Event(role))).await;
                         let _ = send(event_line(WireEvent::CaughtUp)).await;
                     }
+                    ClientLine::Host { id, args, .. } => {
+                        let used = if args["refresh_limits"] == true { 0.75 } else { 0.25 };
+                        let reply = serde_json::json!({
+                            "stats": UsageStats::default(), "host": "box",
+                            "limits": {"fetched_at": 0, "accounts": [{
+                                "source": "gateway", "fetched_at": 0, "provider": "demo",
+                                "limits": [{"id": "5h", "label": "5 hours", "used_fraction": used}],
+                            }]},
+                        });
+                        let _ = send(to_line(&AgentLine::HostReply { id, result: Ok(reply) })).await;
+                    }
                     ClientLine::Message { id, command: Command::Prompt(input) } => {
+                        let agent = agent.as_ref().unwrap();
                         log.lock().unwrap().prompts.entry(agent.clone()).or_default().push(input.text.clone());
                         let _ = send(to_line(&AgentLine::Receipt { id, accepted: true })).await;
                         let reply = AgentEvent::Text(format!("{agent} heard {}", input.text));
@@ -259,8 +278,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn two_sessions_receive_only_their_own_input_and_one_ending_leaves_the_other_working() {
+    fn connected() -> (tokio::runtime::Runtime, Arc<Mutex<Log>>, MobileClient) {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let pin = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
@@ -277,12 +295,18 @@ mod tests {
         rt.spawn(async move {
             let _ = host.run_on_socket(config, &listener).await;
         });
+        let client = MobileClient::new().unwrap();
+        client.connect("127.0.0.1".into(), port, "tester".into(), pin, String::new()).unwrap();
+        (rt, log, client)
+    }
+
+    #[test]
+    fn two_sessions_receive_only_their_own_input_and_one_ending_leaves_the_other_working() {
+        let (rt, log, parent) = connected();
         let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(wait_until(what, ready));
         let prompts = |agent: &str| log.lock().unwrap().prompts.get(agent).cloned().unwrap_or_default();
         let texts = |c: &MobileClient| c.snapshot().rows.into_iter().map(|r| r.text).collect::<Vec<_>>();
 
-        let parent = MobileClient::new().unwrap();
-        parent.connect("127.0.0.1".into(), port, "tester".into(), pin, String::new()).unwrap();
         let (a, b) = (parent.session_client().unwrap(), parent.session_client().unwrap());
         a.attach("alpha".into(), false).unwrap();
         b.attach("beta".into(), false).unwrap();
@@ -321,6 +345,12 @@ mod tests {
     fn a_session_client_needs_a_chosen_host() {
         let error = MobileClient::new().unwrap().session_client().err().unwrap();
         assert!(error.to_string().contains("host"));
+    }
+
+    #[test]
+    fn usage_refreshes_limits_instead_of_returning_the_cached_value() {
+        let (_rt, _, client) = connected();
+        assert_eq!(client.usage().unwrap().limits[0].used_percent, Some(75.0));
     }
 
     #[test]
