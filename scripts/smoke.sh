@@ -2,7 +2,7 @@
 # Live end-to-end checks through a gateway plugin (spends a few cents of haiku). Opt-in; not part of `cargo test`.
 # Usage: scripts/smoke.sh [path-to-mu]   Needs: tmux, jq, and a gateway plugin directory (default
 # ~/.mu/plugins/gateway, as install.sh writes it; MU_SMOKE_GATEWAY_PLUGIN overrides). The plugin's omp is
-# MU_GATEWAY_OMP, else ~/.mu/bin/omp.
+# MU_GATEWAY_OMP, else ~/.mu/bin/omp; it is linked into the scratch $MU_HOME/bin, where mu looks for the backend.
 set -uo pipefail
 mu="$(readlink -f "${1:-target/release/mu}")"
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,6 +18,9 @@ if [ ! -d "$gateway_plugin" ]; then
 fi
 mkdir -p "$MU_HOME/plugins" && ln -s "$gateway_plugin" "$MU_HOME/plugins/gateway"
 [ -n "${MU_GATEWAY_OMP:-}" ] || ! [ -x "$HOME/.mu/bin/omp" ] || export MU_GATEWAY_OMP="$HOME/.mu/bin/omp"
+if [ -n "${MU_GATEWAY_OMP:-}" ]; then
+  mkdir -p "$MU_HOME/bin" && ln -s "$(readlink -f "$MU_GATEWAY_OMP")" "$MU_HOME/bin/omp"
+fi
 work="$(mktemp -d)"
 tm="mu-smoke-$$"
 fail=0
