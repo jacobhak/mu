@@ -18,7 +18,7 @@ extension Row {
             return [run.shownLabel, ToolCell.subject(run), run.facts,
                     run.detail ? ToolCell.shownInput(run) : "", run.detail ? run.output : ""]
         }
-        if role == "assistant" { return [Markdown.render(text).string] }
+        if role == "assistant" { return Markdown.segments(text) }
         return [text]
     }
 }

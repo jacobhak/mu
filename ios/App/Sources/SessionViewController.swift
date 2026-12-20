@@ -82,8 +82,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var minimizedQuestion: UInt64?
     private let input = ComposerTextView()
     private let sendButton = UIButton(type: .system)
-    private let queueButton = UIButton(type: .system)
     private let interruptButton = UIButton(type: .system)
+    private let reviewButton = UIButton(type: .system)
     private let attachButton = UIButton(type: .system)
     private let strip = AttachmentStrip()
     private let reconnectButton = UIButton(type: .system)
@@ -98,12 +98,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let secretNote = UILabel()
     private let secretField = UITextField()
     private let dock = RequestDock()
-    private let controlsBar = UIStackView()
-    private let modelButton = UIButton(type: .system)
-    private let modeButton = UIButton(type: .system)
     private let detailsButton = UIButton(type: .system)
     private var questionSheet: QuestionSheetViewController?
-    private let thinkingButton = UIButton(type: .system)
     private let retryButton = UIButton(type: .system)
     private let earlierButton = UIButton(type: .system)
     private let suggestionList = SuggestionList()
@@ -126,7 +122,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var matches: [(row: Int, occurrence: Int)] = []
     private var matchIndex: Int?
     private var matchPath: [String] = []
-    private var renderedText: [String: String] = [:]
+    private var renderedText: [String: [String]] = [:]
+    private var tableOffsets: [String: [Int: CGFloat]] = [:]
     private var selecting = false
     private var selected: Set<String> = []
     private var toastWork: DispatchWorkItem?
@@ -141,7 +138,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var loadingEarlier = false
     private var afterEarlier: (() -> Void)?
     private var inspecting = false
-    private var thinkingMenuFor: String?
 
     private var smokeStage = 0
     private var secretApproval: UInt64?
@@ -178,13 +174,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        let review = UIButton(type: .system)
-        review.accessibilityLabel = "Review"
-        review.setImage(UIImage(systemName: "doc.text.magnifyingglass"), for: .normal)
-        review.addAction(UIAction { [weak self] _ in self?.review() }, for: .touchUpInside)
-        review.setContentCompressionResistancePriority(.required, for: .horizontal)
-        review.accessibilityIdentifier = "review"
-        let more = UIBarButtonItem(image: UIImage(systemName: "ellipsis.circle"), menu: UIMenu(children: [
+        reviewButton.setImage(UIImage(systemName: "doc.text.magnifyingglass"), for: .normal)
+        reviewButton.addAction(UIAction { [weak self] _ in self?.review() }, for: .touchUpInside)
+        reviewButton.accessibilityLabel = "Review"
+        reviewButton.accessibilityIdentifier = "review"
+        let more = UIButton(type: .system)
+        more.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
+        more.showsMenuAsPrimaryAction = true
+        more.menu = UIMenu(children: [
             UIDeferredMenuElement.uncached { [weak self] completion in
                 let detach = UIAction(title: "Detach", image: UIImage(systemName: "rectangle.portrait.and.arrow.right"),
                                       attributes: self?.detached == false ? [] : .disabled) { [weak self] _ in self?.detach() }
@@ -198,10 +195,17 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             UIAction(title: "Clear Queue", image: UIImage(systemName: "trash"), attributes: .destructive) {
                 [weak self] _ in self?.clearQueue()
             },
-        ]))
+        ])
         more.accessibilityLabel = "More"
         more.accessibilityIdentifier = "more"
-        navigationItem.rightBarButtonItem = more
+        // A single item keeps long titles from folding both actions into a second More menu.
+        let actions = UIStackView(arrangedSubviews: [reviewButton, more])
+        for button in [reviewButton, more] {
+            button.tintColor = .label
+            button.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        }
+        navigationItem.rightBarButtonItem = UIBarButtonItem(customView: actions)
         more.menu = UIMenu(children: [
             UIMenu(options: .displayInline, children: [
                 UIDeferredMenuElement.uncached { [weak self] completion in
@@ -262,7 +266,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }, for: .touchUpInside)
         activitySpinner.accessibilityIdentifier = "sessionActivity"
         activitySpinner.isAccessibilityElement = true
-        let activity = UIStackView(arrangedSubviews: [statusLabel, reconnectButton, retryButton, UIView(), progressButton, jobsButton])
+        let activity = UIStackView(arrangedSubviews: [
+            activitySpinner, statusLabel, interruptButton, reconnectButton, retryButton, UIView(), progressButton, jobsButton,
+        ])
         activity.spacing = 6
         activity.alignment = .center
         activity.isLayoutMarginsRelativeArrangement = true
@@ -414,51 +420,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         dock.onInspect = { [weak self] q, o in self?.inspectArtifact(q, o) }
         dock.onExpand = { [weak self] in self?.expandQuestion() }
 
-        modelButton.setTitle("Model", for: .normal)
-        modelButton.accessibilityIdentifier = "model"
-        modelButton.addAction(UIAction { [weak self] _ in self?.chooseModel() }, for: .touchUpInside)
-        modeButton.showsMenuAsPrimaryAction = true
-        modeButton.accessibilityIdentifier = "mode"
-        modeButton.isHidden = true
-        thinkingButton.showsMenuAsPrimaryAction = true
-        thinkingButton.accessibilityIdentifier = "thinking"
         retryButton.setTitle("Retry", for: .normal)
         retryButton.accessibilityIdentifier = "retry"
         retryButton.accessibilityHint = "Resends the last request after a failed or stopped turn"
         retryButton.addAction(UIAction { [weak self] _ in self?.retry() }, for: .touchUpInside)
-        for b in [modelButton, thinkingButton, modeButton, review] {
-            b.tintColor = .secondaryLabel
-            b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-            if b !== review {
-                b.semanticContentAttribute = .forceRightToLeft
-                b.setImage(UIImage(systemName: "chevron.down", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10)), for: .normal)
-            }
-            b.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
-            b.titleLabel?.adjustsFontForContentSizeCategory = true
-            b.titleLabel?.lineBreakMode = .byTruncatingTail
-        }
-        // A long model name gives way before the mode and thinking level do.
-        modelButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        modeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        controlsBar.addArrangedSubview(modelButton)
-        controlsBar.addArrangedSubview(thinkingButton)
-        controlsBar.addArrangedSubview(modeButton)
-        let activitySlot = UIView()
-        activitySpinner.translatesAutoresizingMaskIntoConstraints = false
-        activitySlot.addSubview(activitySpinner)
-        NSLayoutConstraint.activate([
-            activitySpinner.centerYAnchor.constraint(equalTo: activitySlot.centerYAnchor),
-            activitySpinner.trailingAnchor.constraint(equalTo: activitySlot.trailingAnchor),
-            activitySpinner.leadingAnchor.constraint(greaterThanOrEqualTo: activitySlot.leadingAnchor),
-        ])
-        controlsBar.addArrangedSubview(activitySlot)
-        controlsBar.addArrangedSubview(review)
-        controlsBar.spacing = 10
-        review.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-        controlsBar.isLayoutMarginsRelativeArrangement = true
-        controlsBar.layoutMargins = UIEdgeInsets(top: 0, left: 14, bottom: 0, right: 4)
-        controlsBar.accessibilityIdentifier = "controls"
-        controlsBar.isHidden = true
 
         earlierButton.configuration = .plain()
         earlierButton.setTitle("Load earlier history", for: .normal)
@@ -489,59 +454,50 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         var sendConfig = UIButton.Configuration.filled()
         sendConfig.image = UIImage(systemName: "arrow.up")
         sendConfig.cornerStyle = .capsule
-        sendConfig.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8)
+        sendConfig.contentInsets = .zero
         sendButton.configuration = sendConfig
         sendButton.accessibilityLabel = "Send"
         sendButton.accessibilityIdentifier = "send"
         sendButton.accessibilityHint = "Sends the message"
         sendButton.addAction(UIAction { [weak self] _ in self?.submit() }, for: .touchUpInside)
-        queueButton.setTitle("Queue", for: .normal)
-        queueButton.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
-        queueButton.accessibilityIdentifier = "queueAfterTurn"
-        queueButton.accessibilityHint = "Sends after this turn, behind steering messages"
-        queueButton.addAction(UIAction { [weak self] _ in self?.submit(afterTurn: true) }, for: .touchUpInside)
-        interruptButton.setImage(UIImage(systemName: "stop.circle.fill"), for: .normal)
-        interruptButton.tintColor = .systemRed
+        var stopConfig = UIButton.Configuration.plain()
+        stopConfig.image = UIImage(systemName: "stop.circle.fill")
+        stopConfig.title = "Stop"
+        stopConfig.imagePadding = 4
+        stopConfig.buttonSize = .small
+        stopConfig.baseForegroundColor = .systemRed
+        interruptButton.configuration = stopConfig
+        interruptButton.isHidden = true
         interruptButton.accessibilityLabel = "Interrupt"
         interruptButton.accessibilityIdentifier = "interrupt"
         interruptButton.addAction(UIAction { [weak self] _ in self?.interrupt() }, for: .touchUpInside)
         attachButton.setImage(UIImage(systemName: "paperclip"), for: .normal)
         attachButton.accessibilityLabel = "Attach or insert"
         attachButton.accessibilityIdentifier = "attach"
+        attachButton.accessibilityHint = "Attachments, commands and session settings"
         attachButton.showsMenuAsPrimaryAction = true
-        var sources: [UIMenuElement] = []
-        if UIImagePickerController.isSourceTypeAvailable(.camera) {
-            sources.append(UIAction(title: "Take Photo", image: UIImage(systemName: "camera")) { [weak self] _ in
-                self?.openCamera()
-            })
-        }
-        sources.append(UIAction(title: "Photo Library", image: UIImage(systemName: "photo")) { [weak self] _ in
-            self?.openPhotos()
-        })
-        sources.append(UIAction(title: "Files", image: UIImage(systemName: "folder")) { [weak self] _ in
-            self?.openFiles()
-        })
-        sources.append(UIMenu(options: .displayInline, children: [
-            UIAction(title: "Commands…", image: UIImage(systemName: "slash.circle")) { [weak self] _ in self?.chooseCommand() },
-            UIAction(title: "Full-Screen Editor", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")) {
-                [weak self] _ in self?.openEditor()
-            },
-        ]))
-        attachButton.menu = UIMenu(children: sources)
-        for b in [sendButton, queueButton, interruptButton, attachButton] {
+        attachButton.preferredMenuElementOrder = .fixed
+        attachButton.menu = UIMenu(children: [
+            UIDeferredMenuElement.uncached { [weak self] completion in completion(self?.composerMenu() ?? []) },
+        ])
+        sendButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        sendButton.heightAnchor.constraint(equalTo: sendButton.widthAnchor).isActive = true
+        for b in [interruptButton, attachButton] {
             b.setContentHuggingPriority(.required, for: .horizontal)
             b.setContentCompressionResistancePriority(.required, for: .horizontal)
             let width = b.widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
             width.priority = UILayoutPriority(999)
             width.isActive = true
-            b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            let height = b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            height.priority = UILayoutPriority(999)
+            height.isActive = true
         }
         let bar = composerBar
-        [attachButton, input, queueButton, sendButton, interruptButton].forEach(bar.addArrangedSubview)
+        [attachButton, input, sendButton].forEach(bar.addArrangedSubview)
         bar.spacing = 4
         bar.alignment = .bottom
         bar.isLayoutMarginsRelativeArrangement = true
-        bar.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 0, right: 4)
+        bar.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 6)
         pending.axis = .vertical
         pending.isLayoutMarginsRelativeArrangement = true
         pending.layoutMargins = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
@@ -557,7 +513,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }, for: .touchUpInside)
 
         input.backgroundColor = .clear
-        let composer = UIStackView(arrangedSubviews: [strip, bar, controlsBar])
+        let composer = UIStackView(arrangedSubviews: [strip, bar])
         composer.axis = .vertical
         composer.backgroundColor = .secondarySystemBackground
         composer.layer.cornerRadius = 16
@@ -836,6 +792,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             if secretApproval != nil { clearSecret(); secretApproval = nil }
         }
         if let r = s.request, s.control, s.ready {
+            if dock.requestID != r.id, input.isFirstResponder, traitCollection.horizontalSizeClass == .compact {
+                dismissKeyboard()
+            }
             dock.configure(r)
             dock.isHidden = false
         } else {
@@ -1063,58 +1022,71 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func updateConversationControls() {
         let ready = !detached && (snap?.ready ?? false)
-        controlsBar.isHidden = detached || selecting
         let hasEarlier = ready && snap?.earlier != nil
         if hasEarlier != (table.tableHeaderView != nil) {
             table.tableHeaderView = hasEarlier ? earlierButton : nil
         }
         earlierButton.isEnabled = !loadingEarlier
         earlierButton.configuration?.showsActivityIndicator = loadingEarlier
-        let can = controlling
+        retryButton.isEnabled = controlling && (snap?.canRetry ?? false)
+        retryButton.isHidden = !retryButton.isEnabled
+    }
+
+    /// Built each time the attachment menu opens. A read-only session still shows its settings, disabled.
+    private func composerMenu() -> [UIMenuElement] {
+        let attributes: UIMenuElement.Attributes = controlling ? [] : .disabled
+        func action(_ title: String, _ symbol: String, _ run: @escaping (SessionViewController) -> Void) -> UIAction {
+            UIAction(title: title, image: UIImage(systemName: symbol), attributes: attributes) { [weak self] _ in
+                if let self { run(self) }
+            }
+        }
+        var menu: [UIMenuElement] = []
+        if running, hasContent {
+            let queue = action("Queue after this turn", "text.badge.plus") { $0.submit(afterTurn: true) }
+            queue.subtitle = "Runs when the turn ends"
+            menu.append(UIMenu(options: .displayInline, children: [queue]))
+        }
+        var sources: [UIMenuElement] = []
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            sources.append(action("Take Photo", "camera") { $0.openCamera() })
+        }
+        sources.append(action("Photo Library", "photo") { $0.openPhotos() })
+        sources.append(action("Files", "folder") { $0.openFiles() })
+        menu.append(UIMenu(options: .displayInline, children: sources))
+        menu.append(UIMenu(options: .displayInline, children: [
+            action("Commands…", "slash.circle") { $0.chooseCommand() },
+            action("Full-Screen Editor", "arrow.up.left.and.arrow.down.right") { $0.openEditor() },
+        ]))
         let modelName = snap?.model ?? ""
-        modelButton.setTitle(modelName.isEmpty ? "Model" : modelName, for: .normal)
-        modelButton.accessibilityLabel = "Model: \(modelName)"
-        thinkingButton.isHidden = snap?.reasoning != true
-        modelButton.isEnabled = can
+        var settings: [UIMenuElement] = [
+            action(modelName.isEmpty ? "Model" : "Model: \(modelName)", "cpu") { $0.chooseModel() },
+        ]
         if snap?.reasoning == true {
             let level = snap?.thinking ?? ""
-            thinkingButton.setTitle(level, for: .normal)
-            thinkingButton.accessibilityLabel = "Thinking: \(level)"
-            thinkingButton.isEnabled = can
-            if thinkingMenuFor != level {
-                thinkingMenuFor = level
-                let levels = model.client.thinkingLevels()
-                thinkingButton.menu = UIMenu(children: levels.map { name in
+            let title = "Thinking: \(level)"
+            if controlling {
+                settings.append(UIMenu(title: title, image: UIImage(systemName: "brain"), children: model.client.thinkingLevels().map { name in
                     UIAction(title: name.capitalized, state: name == level ? .on : .off) { [weak self] _ in
                         self?.setThinking(name)
                     }
-                })
+                }))
+            } else {
+                settings.append(action(title, "brain") { _ in })
             }
-        } else {
-            thinkingMenuFor = nil
-            thinkingButton.menu = nil
         }
-        retryButton.isEnabled = can && (snap?.canRetry ?? false)
-        retryButton.isHidden = !retryButton.isEnabled
-        let mode = snap?.mode ?? ""
-        modeButton.isHidden = mode.isEmpty
-        if !mode.isEmpty {
-            modeButton.setTitle(mode, for: .normal)
-            modeButton.accessibilityLabel = "Mode: \(mode)"
-            modeButton.isEnabled = can
-            modeButton.menu = UIMenu(children: [
-                UIAction(title: "Leave \(mode) mode", image: UIImage(systemName: "xmark.circle")) { [weak self] _ in
-                    self?.leaveMode()
-                },
-            ])
+        if let mode = snap?.mode, !mode.isEmpty {
+            settings.append(action("Leave \(mode) mode", "xmark.circle") { $0.leaveMode() })
         }
+        menu.append(UIMenu(options: .displayInline, children: settings))
+        return menu
+    }
+
+    private var hasContent: Bool {
+        !attachments.isEmpty || !(input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func updateSendButtons() {
-        let hasContent = !attachments.isEmpty || !(input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         sendButton.isEnabled = controlling && hasContent
-        queueButton.isEnabled = sendButton.isEnabled
-        queueButton.isHidden = !running || !hasContent
         sendButton.accessibilityHint = running
             ? "Steers the running turn between tool calls. Touch and hold to queue instead."
             : "Sends the message"
@@ -1141,6 +1113,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             else if submissions > 0 || s.sending { operation = "Sending" }
             else if commands > 0 { operation = "Running command" }
             else if s.running, s.approval == nil, s.request == nil { operation = "Working" }
+            if s.running, statusLabel.text == nil { statusLabel.text = operation }
         } else {
             statusLabel.text = nil
             operation = snap?.status ?? "Connecting"
@@ -1161,7 +1134,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         interruptButton.isHidden = !running
         interruptButton.isEnabled = can && !interrupting
         updateActivity()
-        attachButton.isEnabled = can
+        attachButton.isEnabled = !detached && (snap?.ready ?? false)
+        reviewButton.isEnabled = !detached
         // The draft stays editable while the connection is being reopened; only sending waits for control.
         let reconnecting = !detached && (snap?.reconnecting ?? false)
         input.isEditable = can || reconnecting || suspended
@@ -2038,7 +2012,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             default:
                 break
             }
-            plain.configure(row, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle)
+            plain.onTableScroll = { [weak self] index, x in self?.tableOffsets[key, default: [:]][index] = x }
+            plain.configure(row, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle,
+                            tableOffsets: tableOffsets[key] ?? [:])
             plain.onToggle = { [weak self] in self?.toggleFold(key) }
             plain.onQuote = { [weak self] text in self?.quote(text) }
             plain.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
@@ -2094,10 +2070,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func segments(_ row: Row) -> [String] {
         guard row.role == "assistant", row.tool == nil else { return row.segments }
         if renderedText.count > 2000 { renderedText.removeAll() }
-        if let hit = renderedText[row.text] { return [hit] }
-        let text = Markdown.render(row.text).string
+        if let hit = renderedText[row.text] { return hit }
+        let text = row.segments
         renderedText[row.text] = text
-        return [text]
+        return text
     }
 
     private func find(_ query: String) {
@@ -2204,7 +2180,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         dismissKeyboard()
         if !findBar.isHidden { closeFind() }
         composerBar.isHidden = true
-        controlsBar.isHidden = true
         updatePending()
         suggestionList.isHidden = true
         selectionBar.isHidden = false

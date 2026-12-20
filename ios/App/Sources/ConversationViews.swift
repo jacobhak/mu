@@ -10,23 +10,119 @@ struct Disclosure: Equatable {
     var severity: Severity = .ok
 }
 
+private func messageTextView() -> UITextView {
+    let view = UITextView()
+    view.isEditable = false
+    view.isSelectable = true
+    view.isScrollEnabled = false
+    view.backgroundColor = .clear
+    view.textContainerInset = .zero
+    view.textContainer.lineFragmentPadding = 0
+    view.adjustsFontForContentSizeCategory = true
+    view.dataDetectorTypes = .link
+    view.linkTextAttributes = [.foregroundColor: UIColor.tintColor]
+    return view
+}
+
+private final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
+    private var cells: [UITextView] = []
+    var restoredOffset: CGFloat?
+    var onScroll: ((CGFloat) -> Void)?
+
+    init(_ rows: [[NSAttributedString]], makeCell: (NSAttributedString) -> UITextView) {
+        super.init(frame: .zero)
+        delegate = self
+        showsVerticalScrollIndicator = false
+        layer.cornerRadius = 8
+        let grid = UIStackView()
+        grid.axis = .vertical
+        grid.spacing = 1
+        grid.backgroundColor = .separator
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: contentLayoutGuide.topAnchor),
+            grid.bottomAnchor.constraint(equalTo: contentLayoutGuide.bottomAnchor),
+            grid.leadingAnchor.constraint(equalTo: contentLayoutGuide.leadingAnchor),
+            grid.trailingAnchor.constraint(equalTo: contentLayoutGuide.trailingAnchor),
+            grid.heightAnchor.constraint(equalTo: frameLayoutGuide.heightAnchor),
+        ])
+        let limit = UIFontMetrics.default.scaledValue(for: 210)
+        let widths = rows[0].indices.map { column in
+            min(limit, rows.reduce(CGFloat(64)) { max($0, ceil($1[column].size().width) + 22) })
+        }
+        for (index, row) in rows.enumerated() {
+            let line = UIStackView()
+            line.spacing = 1
+            for (column, value) in row.enumerated() {
+                let cell = makeCell(value)
+                cell.textContainerInset = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+                cell.backgroundColor = index == 0 ? .secondarySystemBackground : .systemBackground
+                cell.widthAnchor.constraint(equalToConstant: widths[column]).isActive = true
+                line.addArrangedSubview(cell)
+                cells.append(cell)
+            }
+            grid.addArrangedSubview(line)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let x = restoredOffset, bounds.width > 0, contentSize.width > 0 else { return }
+        restoredOffset = nil
+        contentOffset.x = min(x, max(0, contentSize.width - bounds.width))
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if isDragging || isDecelerating { onScroll?(max(0, contentOffset.x)) }
+    }
+
+    func revealMatch(relativeTo view: UIView) -> CGRect? {
+        for cell in cells {
+            if let rect = FindMark.rect(in: cell, relativeTo: self) {
+                scrollRectToVisible(rect.insetBy(dx: -10, dy: 0), animated: false)
+                onScroll?(contentOffset.x)
+                return convert(rect, to: view)
+            }
+        }
+        return nil
+    }
+}
+
 final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     static let reuse = "TranscriptCell"
     var onQuote: ((String) -> Void)?
     var onSelect: (() -> Void)?
     var onToggle: (() -> Void)?
+    var onTableScroll: ((Int, CGFloat) -> Void)?
 
     private let column = UIStackView()
     private let foldButton = UIButton(type: .system)
     private let roleLabel = UILabel()
     private let bubble = UIView()
-    private let body = UITextView()
-    var currentMatchRect: CGRect? { FindMark.rect(in: body, relativeTo: self) }
+    private let body = messageTextView()
+    private var extraBlocks: [UIView] = []
+    var currentMatchRect: CGRect? {
+        for block in [body] + extraBlocks {
+            if let text = block as? UITextView, let rect = FindMark.rect(in: text, relativeTo: self) { return rect }
+            if let grid = block as? MarkdownGrid, let rect = grid.revealMatch(relativeTo: self) { return rect }
+        }
+        return nil
+    }
     private var blockFills: [UIView] = []
 
     override func layoutSubviews() {
         super.layoutSubviews()
         var used = 0
+        for case let textView as UITextView in [body] + extraBlocks where !textView.isHidden {
+            drawBlocks(in: textView, used: &used)
+        }
+        while blockFills.count > used { blockFills.removeLast().removeFromSuperview() }
+    }
+
+    private func drawBlocks(in body: UITextView, used: inout Int) {
         let text = body.textStorage
         text.enumerateAttribute(.markdownBlock, in: NSRange(location: 0, length: text.length)) { [self] kind, range, _ in
             guard let kind = kind as? String,
@@ -48,7 +144,6 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             fill.layer.cornerRadius = quote ? 1.5 : 6
             used += 1
         }
-        while blockFills.count > used { blockFills.removeLast().removeFromSuperview() }
     }
     private var leading: NSLayoutConstraint!
     private var trailing: NSLayoutConstraint!
@@ -72,14 +167,6 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         roleLabel.adjustsFontForContentSizeCategory = true
         roleLabel.textColor = .secondaryLabel
         roleLabel.isAccessibilityElement = false
-        body.isEditable = false
-        body.isSelectable = true
-        body.isScrollEnabled = false
-        body.backgroundColor = .clear
-        body.textContainerInset = .zero
-        body.textContainer.lineFragmentPadding = 0
-        body.adjustsFontForContentSizeCategory = true
-        body.dataDetectorTypes = .link
         body.delegate = self
         foldButton.translatesAutoresizingMaskIntoConstraints = false
         foldButton.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
@@ -114,6 +201,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             leading, trailing,
             bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
             bubble.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: 16),
+            bubble.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
             bubble.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
             bubble.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
             stackTop, stackBottom, stackLeading, stackTrailing,
@@ -135,11 +223,12 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
 
     override func setEditing(_ editing: Bool, animated: Bool) {
         super.setEditing(editing, animated: animated)
-        body.isUserInteractionEnabled = !editing
+        column.isUserInteractionEnabled = !editing
         foldButton.isUserInteractionEnabled = !editing
     }
 
-    func configure(_ row: Row, find: FindHighlight? = nil, disclosure: Disclosure? = nil, indent: Int = 0, jobTitle: String? = nil) {
+    func configure(_ row: Row, find: FindHighlight? = nil, disclosure: Disclosure? = nil, indent: Int = 0,
+                   jobTitle: String? = nil, tableOffsets: [Int: CGFloat] = [:]) {
         let name = disclosure == nil ? jobTitle ?? Self.label(for: row.role) : Self.label(for: row.role)
         let compactJob = row.role == "job" && disclosure?.open == false
         body.textContainer.maximumNumberOfLines = compactJob ? 4 : 0
@@ -202,15 +291,39 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         promptWidth.isActive = row.role == "user"
         centered.isActive = row.role == "notice" || row.role == "woken"
         body.accessibilityLabel = row.role == "user" ? "You" : name
-        let text = row.role == "assistant"
-            ? NSMutableAttributedString(attributedString: Markdown.render(row.text, color: color))
-            : NSMutableAttributedString(attributedString: Self.styled(row.text, color: color, mono: mono, small: small))
-        if row.role == "thinking" { Self.italicize(text) }
-        if let find {
-            var counter = 0
-            FindMark.paint(text, query: find.query, counter: &counter, current: find.current)
+        for block in extraBlocks { block.removeFromSuperview() }
+        extraBlocks.removeAll()
+        var counter = 0
+        func display(_ value: NSAttributedString, in view: UITextView) -> UITextView {
+            let text = NSMutableAttributedString(attributedString: value)
+            if row.role == "thinking" { Self.italicize(text) }
+            if let find { FindMark.paint(text, query: find.query, counter: &counter, current: find.current) }
+            view.attributedText = text
+            view.delegate = self
+            return view
         }
-        body.attributedText = text
+        let parts: [Markdown.Part] = row.role == "assistant" ? Markdown.parts(row.text, color: color)
+            : [.text(Self.styled(row.text, color: color, mono: mono, small: small))]
+        body.isHidden = true
+        for (index, part) in parts.enumerated() {
+            let block: UIView
+            switch part {
+            case .text(let value):
+                if index == 0 {
+                    _ = display(value, in: body)
+                    body.isHidden = row.role == "thinking" && disclosure?.open == false
+                    continue
+                }
+                block = display(value, in: messageTextView())
+            case .table(let rows):
+                let grid = MarkdownGrid(rows) { display($0, in: messageTextView()) }
+                grid.restoredOffset = tableOffsets[index]
+                grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
+                block = grid
+            }
+            column.addArrangedSubview(block)
+            extraBlocks.append(block)
+        }
         NSLayoutConstraint.deactivate(turnPlacement)
         foldButton.removeFromSuperview()
         if let disclosure {
@@ -249,7 +362,6 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                 column.insertArrangedSubview(foldButton, at: 1)
             }
         }
-        body.isHidden = disclosure.map { row.role == "thinking" && !$0.open } ?? false
     }
 
     private static func italicize(_ text: NSMutableAttributedString) {
@@ -856,21 +968,38 @@ final class RequestDock: UIView {
     }
 
     private func questionBody(_ text: String, document: Bool) -> UIView {
-        let label = UILabel()
-        label.numberOfLines = 0
-        if document || text.contains("\n") {
-            label.attributedText = Markdown.render(text)
-            label.registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (label: UILabel, _) in
-                label.attributedText = Markdown.render(text)
-            }
-        } else {
+        if !document && !text.contains("\n") {
+            let label = UILabel()
+            label.numberOfLines = 0
             label.text = text
             label.font = .preferredFont(forTextStyle: .headline)
             label.adjustsFontForContentSizeCategory = true
+            return label
         }
-        guard document else { return label }
-        let card = UIStackView(arrangedSubviews: [label])
+        func populate(_ stack: UIStackView) {
+            stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            for part in Markdown.parts(text) {
+                switch part {
+                case .text(let value):
+                    let label = UILabel()
+                    label.numberOfLines = 0
+                    label.attributedText = value
+                    stack.addArrangedSubview(label)
+                case .table(let rows):
+                    stack.addArrangedSubview(MarkdownGrid(rows) { value in
+                        let view = messageTextView()
+                        view.attributedText = value
+                        return view
+                    })
+                }
+            }
+        }
+        let card = UIStackView()
+        card.spacing = 8
+        populate(card)
+        card.registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (stack: UIStackView, _) in populate(stack) }
         card.axis = .vertical
+        guard document else { return card }
         card.isLayoutMarginsRelativeArrangement = true
         card.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
         card.backgroundColor = .tertiarySystemFill
