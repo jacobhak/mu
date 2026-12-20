@@ -53,11 +53,11 @@ enum Lifecycle {
             }
         }
 
-        var message: String {
+        var confirmationMessage: String? {
             switch self {
             case .cancel: return "Interrupts the running turn. The agent keeps running."
             case .restart: return "Replaces the agent process and keeps its session. A busy agent restarts when its turn ends."
-            case .stop: return "Ends the agent process. Its session can be resumed later."
+            case .stop: return nil
             }
         }
     }

@@ -688,9 +688,9 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         guard !switching, let a = agent(at: indexPath), pendingRows[a.listRowID] == nil else { return nil }
         let swipes = actions(for: a).reversed().map { action in
-            // Confirmation is still pending; the table must not animate a deletion.
+            // Actions run asynchronously and show row progress; the table must not animate a deletion.
             let item = UIContextualAction(style: .normal, title: action.rawValue) { [weak self] _, _, done in
-                self?.confirm(action, a)
+                self?.handle(action, a)
                 done(false)
             }
             item.backgroundColor = action == .stop ? .systemRed : action == .restart ? .systemIndigo : .systemOrange
@@ -733,7 +733,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                 var attributes: UIMenuElement.Attributes = action == .stop ? .destructive : []
                 if blocked { attributes.insert(.disabled) }
                 let item = UIAction(title: action.rawValue, attributes: attributes) { _ in
-                    self.confirm(action, a)
+                    self.handle(action, a)
                 }
                 if action == .stop {
                     children.append(UIMenu(options: .displayInline, children: [item]))
@@ -767,31 +767,40 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         if let actionPresenter { presentError(error, from: actionPresenter, title: title) }
     }
 
-    private func confirm(_ action: Lifecycle.Action, _ a: AgentStatus) {
+    private func handle(_ action: Lifecycle.Action, _ a: AgentStatus) {
+        guard let message = action.confirmationMessage else {
+            perform(action, a)
+            return
+        }
         let id = a.listRowID
         guard !switching, pendingRows[id] == nil, let actionPresenter else { return }
         let name = a.listTitle
-        let alert = UIAlertController(title: "\(action.rawValue) “\(name)”?", message: action.message, preferredStyle: .alert)
+        let alert = UIAlertController(title: "\(action.rawValue) “\(name)”?", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Not Now", style: .cancel))
-        alert.addAction(UIAlertAction(title: action.rawValue, style: action == .stop ? .destructive : .default) { [weak self] _ in
-            guard let self, !self.switching, self.pendingRows[id] == nil else { return }
-            self.actionFailure = nil
-            self.setProgress(action.accessibilityProgress, row: id)
-            Lifecycle.perform(action, id: a.id) { [weak self] error in
-                guard let self else { return }
-                if let error {
-                    self.setProgress(nil, row: id)
-                    self.recordFailure(error, title: "\(action.rawValue) failed")
-                } else {
-                    // The last live row in this directory may just have disappeared.
-                    if action == .stop, self.destination.isEmpty {
-                        self.stoppedDirs = [a.cwd] + self.stoppedDirs.filter { $0 != a.cwd }.prefix(4)
-                    }
-                    self.settle(id)
-                }
-            }
+        alert.addAction(UIAlertAction(title: action.rawValue, style: .default) { [weak self] _ in
+            self?.perform(action, a)
         })
         actionPresenter.present(alert, animated: true)
+    }
+
+    private func perform(_ action: Lifecycle.Action, _ a: AgentStatus) {
+        let id = a.listRowID
+        guard !switching, pendingRows[id] == nil else { return }
+        actionFailure = nil
+        setProgress(action.accessibilityProgress, row: id)
+        Lifecycle.perform(action, id: a.id) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.setProgress(nil, row: id)
+                self.recordFailure(error, title: "\(action.rawValue) failed")
+            } else {
+                // The last live row in this directory may just have disappeared.
+                if action == .stop, self.destination.isEmpty {
+                    self.stoppedDirs = [a.cwd] + self.stoppedDirs.filter { $0 != a.cwd }.prefix(4)
+                }
+                self.settle(id)
+            }
+        }
     }
 
     private func confirmUnlock(_ a: AgentStatus) {

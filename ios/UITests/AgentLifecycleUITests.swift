@@ -68,11 +68,12 @@ final class AgentLifecycleUITests: XCTestCase {
         XCTAssertTrue(live.waitForExistence(timeout: 10))
         search(app, for: "release-docs")
 
-        confirm("Stop", on: live, in: app)
+        swipeAction("Stop", on: live, in: app)
+        XCTAssertFalse(app.alerts.firstMatch.exists, "Stopping an agent should not require confirmation")
 
         let ended = app.cells["ended-release-docs"]
         XCTAssertTrue(ended.waitForExistence(timeout: 15))
-        XCTAssertFalse(live.exists, "The confirmed stop was not reflected in the live list")
+        XCTAssertFalse(live.exists, "The stop was not reflected in the live list")
         ended.tap()
         let title = app.navigationBars.buttons.matching(NSPredicate(
             format: "label BEGINSWITH 'Document the release process' AND label ENDSWITH 'Actions Menu'")).firstMatch
@@ -87,7 +88,8 @@ final class AgentLifecycleUITests: XCTestCase {
         let size = live.frame.size
         let spinner = app.activityIndicators["agent-release-docs-progress"]
         XCTAssertFalse(spinner.exists)
-        confirm("Stop", on: live, in: app)
+        swipeAction("Stop", on: live, in: app)
+        XCTAssertFalse(app.alerts.firstMatch.exists, "Stopping an agent should not require confirmation")
         XCTAssertTrue(spinner.waitForExistence(timeout: 5))
         XCTAssertEqual(live.label, label)
         XCTAssertEqual(live.frame.size, size)
@@ -120,11 +122,15 @@ final class AgentLifecycleUITests: XCTestCase {
         search.typeText(id)
     }
 
-    private func confirm(_ action: String, on row: XCUIElement, in app: XCUIApplication) {
+    private func swipeAction(_ action: String, on row: XCUIElement, in app: XCUIApplication) {
         row.swipeLeft()
         let button = app.buttons[action]
         XCTAssertTrue(button.waitForExistence(timeout: 5))
         button.tap()
+    }
+
+    private func confirm(_ action: String, on row: XCUIElement, in app: XCUIApplication) {
+        swipeAction(action, on: row, in: app)
         let confirmation = app.alerts.buttons[action]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
         confirmation.tap()
