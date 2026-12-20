@@ -777,6 +777,8 @@ mod tests {
 
     fn agent(id: &str, title: &str, started: i64, waiting: bool) -> AgentRow {
         AgentRow {
+            modified: None,
+            first_prompt: None,
             repo: None,
             prs: Vec::new(),
             id: id.into(),

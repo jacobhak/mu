@@ -3,11 +3,10 @@
 use super::*;
 
 impl Shell {
-    /// Ctrl+X b and Cmd+P: the agent palette. The agents load in the background and the list fills when they come.
+    /// Ctrl+X b and Cmd+P: the agent palette.
     pub(super) fn agent_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.focused_session().or(self.tab().last_session);
-        let generation = self.open_palette(Mode::Agent, Vec::new(), target, window, cx);
-        self.load_agents(generation, cx);
+        self.open_palette(Mode::Agent, palette::agents(&self.roster.local), target, window, cx);
     }
 
     /// The full palette: every action with its binding, the layouts, the views, and then the agents and the focused
@@ -21,8 +20,8 @@ impl Shell {
         }
         items.extend(palette::layouts(&layout_list(&self.layouts)));
         items.extend(palette::views());
+        items.extend(palette::agents(&self.roster.local));
         let generation = self.open_palette(Mode::Full, items, target, window, cx);
-        self.load_agents(generation, cx);
         let host = target.and_then(|k| self.sessions.get(&k)).and_then(|v| v.read(cx).host());
         if let Some(host) = host {
             cx.spawn(async move |this, cx| {
@@ -144,21 +143,14 @@ impl Shell {
         self.after_change(window, cx);
     }
 
-    /// The agents `mu agent list` shows, into the open palette of `generation`.
-    fn load_agents(&mut self, generation: u64, cx: &mut Context<Self>) {
-        let mu = self.mu();
-        cx.spawn(async move |this, cx| {
-            let rows = guard::spawn(cx.background_executor(), move || launch::list_agents(&mu)).await;
-            let items = rows.map(|rows| palette::agents(&rows));
-            ux::gone::update(&this, cx, |this, cx| {
-                match items {
-                    Ok(items) => this.extend_palette(generation, items),
-                    Err(e) => this.note = Some(e.into()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    /// An agent can start or exit while the palette is open, including before the initial listing arrives.
+    pub(super) fn sync_agent_palette(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.palette else { return };
+        if matches!(p.model.mode, Mode::Agent | Mode::Full) {
+            p.model.items.retain(|i| !matches!(i, Item::Agent { .. }));
+            p.model.items.extend(palette::agents(&self.roster.local));
+            cx.notify();
+        }
     }
 
     /// Adds `items` to the palette if it is still the one of `generation`.

@@ -34,7 +34,7 @@ pub struct Config {
 /// workers may run on an untrusted remote. `state_key` is the SSH ed25519 private key that unlocks the agent's
 /// sealed state (default `~/.ssh/id_ed25519`). `reconnect_timeout` is how many seconds a launched task's lost
 /// stream is retried before the launcher fetches what the worker has and finishes (default 600).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Remote {
     pub adapter: String,

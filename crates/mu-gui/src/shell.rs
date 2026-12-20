@@ -462,7 +462,7 @@ impl Shell {
         let weak = cx.weak_entity();
         let hub = Hub::join(cx, home, notify, weak);
         let sub = cx.subscribe_in(&hub, window, |this, hub, ev: &HubEvent, window, cx| match ev {
-            HubEvent::Polled { local, remote } => this.on_polled(*local, *remote, window, cx),
+            HubEvent::Polled { local, remote } => this.on_polled(*local, remote.as_ref(), window, cx),
             HubEvent::Changed => {
                 this.sync_prs(cx);
                 this.push_listing(cx);
@@ -878,6 +878,7 @@ impl Shell {
             self.bind_remote(key, &row_key, saved, cx);
         }
         self.attach_link(key, None, link, Role::Control, window, cx);
+        self.hub.read(cx).refresh_sources();
         self.push_listing(cx);
         Ok(())
     }
@@ -2598,7 +2599,6 @@ impl Shell {
         crate::settings::close_unused(cx, &left);
         let claim = crate::windows::claim(cx, &self.home, Some(me));
         let home = self.home.clone();
-        let mu = self.mu();
         let create_dir = target.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let loaded = guard::spawn(cx.background_executor(), move || {
@@ -2609,7 +2609,7 @@ impl Shell {
                 let cfg = Configs::load_in(&home);
                 let layouts = Layouts::load(&home);
                 let workspace = match claim.read() {
-                    Ok(w) => w.map(|w| (w, launch::list_agents(&mu))),
+                    Ok(w) => w.map(|w| (w, crate::hub::Local::restore(&home))),
                     Err(why) => {
                         problems.push(why);
                         None
@@ -2626,8 +2626,8 @@ impl Shell {
                 this.layouts = layouts;
                 this.apply_config(&cfg, window, cx);
                 let restored = match &workspace {
-                    Some((saved, Ok(live))) => this.restore_workspace(saved, live, window, cx),
-                    Some((_, Err(why))) => {
+                    Some((saved, (Ok(live), _))) => this.restore_workspace(saved, live, window, cx),
+                    Some((_, (Err(why), _))) => {
                         problems.push(format!(
                             "the window's last layout was not restored, as the agents cannot be listed: {why}"
                         ));
@@ -2648,10 +2648,8 @@ impl Shell {
                     }
                     .into(),
                 );
-                if let Some((_, Ok(live))) = workspace {
-                    this.seed_listing(live, cx);
-                }
-                this.hub.update(cx, |h, cx| h.start(cx));
+                let seed = workspace.and_then(|(_, (rows, stream))| stream.map(|stream| (stream, rows)));
+                this.hub.update(cx, |h, cx| h.start(seed, cx));
                 this.focus_default(window, cx);
                 this.after_change(window, cx);
             });

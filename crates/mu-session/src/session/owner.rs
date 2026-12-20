@@ -387,12 +387,24 @@ pub fn live_sessions_without_header_parents() -> Vec<LiveSession> {
     scan_records(&paths::profile_home().join("run")).map(|r| into_live(r, |_| None)).collect()
 }
 
+pub type LiveAgent = (LiveSession, Option<String>, Option<Build>);
+
 /// The session, owner and build of each agent, from the same locked record.
-pub fn live_agents() -> impl Iterator<Item = (LiveSession, Option<String>, Option<Build>)> {
-    scan_records(&paths::profile_home().join("run")).filter(|r| r.kind.as_deref() == Some("agent")).map(|mut r| {
-        let (owner, build) = (r.owner.take(), r.build.take());
-        (into_live(r, |_| None), owner, build)
-    })
+pub fn live_agents() -> impl Iterator<Item = LiveAgent> {
+    scan_records(&paths::profile_home().join("run")).filter_map(into_agent)
+}
+
+/// Reads one agent's locked owner record in the run directory, even if its session file is missing.
+pub fn live_agent_record(record: &Path) -> Option<LiveAgent> {
+    into_agent(read_record(record)?)
+}
+
+fn into_agent(mut r: LiveRecord) -> Option<LiveAgent> {
+    if r.kind.as_deref() != Some("agent") {
+        return None;
+    }
+    let (owner, build) = (r.owner.take(), r.build.take());
+    Some((into_live(r, |_| None), owner, build))
 }
 
 fn scan_records(run_dir: &Path) -> impl Iterator<Item = LiveRecord> + use<> {

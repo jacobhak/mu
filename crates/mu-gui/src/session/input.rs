@@ -83,10 +83,14 @@ impl SessionView {
     }
 
     fn connection_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let typing = self.wants_composer();
+        if typing && self.editing_reconnect && !keys::is(&key, Prim::Cancel) {
+            return false;
+        }
         let Some(Dock::Connection(state, focus)) = &mut self.dialogs.shown else { return false };
         let (leading, primary) = state.buttons();
         let count = leading.len() + usize::from(primary.is_some());
-        if let Some(action) = focus.key(&key, count, false) {
+        if let Some(action) = focus.key(&key, count, typing) {
             let state = state.clone();
             match action {
                 ButtonKey::Moved => {}

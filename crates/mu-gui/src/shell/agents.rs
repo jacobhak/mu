@@ -22,7 +22,7 @@ pub(super) fn fits(width: f32, bars: [Option<f32>; 2], columns: usize, min: usiz
 }
 
 impl Shell {
-    /// The session sources `[sessions] sources` names: each poll reads their rows. Call it before `start_polling`.
+    /// The session sources configured for the window's profile.
     pub fn set_sources(&mut self, sources: Vec<Vec<String>>, cx: &mut Context<Self>) {
         let notify = self.opts.notify;
         self.hub.update(cx, |h, cx| h.configure(sources, notify, cx));
@@ -105,14 +105,12 @@ impl Shell {
         .detach();
     }
 
-    /// A listing of this machine's agents made just now to restore the window: the profile's first poll uses it.
-    pub(crate) fn seed_listing(&mut self, rows: Vec<crate::launch::AgentRow>, cx: &mut Context<Self>) {
-        self.hub.update(cx, |h, _| h.seed(rows));
-    }
-
-    /// Starts the list's polls: `mu agent list` and the session sources, every `POLL` and on each activation of the
-    /// window. A poll runs off the UI thread, and none starts while another runs.
-    pub fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start_discovery(
+        &mut self,
+        restored: Option<crate::hub::Restored>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.activation = Some(cx.observe_window_activation(window, move |this, window, cx| {
             let active = window.is_window_active();
             if active {
@@ -123,7 +121,7 @@ impl Shell {
             }
             this.on_window_activation(active, window, cx);
         }));
-        self.hub.update(cx, |h, cx| h.start(cx));
+        self.hub.update(cx, |h, cx| h.start(restored, cx));
     }
 
     /// Tells the shell and its sessions when the window gains or loses focus, so spinners and frame timers pause in
@@ -141,18 +139,20 @@ impl Shell {
         self.hub.update(cx, |h, cx| h.poll(cx));
     }
 
-    /// Part of the hub's poll came back: the window takes in the roster, and the list shows it when it changed
-    /// anything. A poll that finds what it found before leaves the window as it is: it comes every 2 s, and a redraw
-    /// of a long transcript each time is most of an idle window's CPU.
+    /// Do not redraw a long transcript just because a listing confirmed the existing rows.
     pub(super) fn on_polled(
         &mut self,
         local: Option<Instant>,
-        remote: Option<Instant>,
+        remote: Option<&crate::hub::Checked>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (before, note) = (self.listing(cx), self.roster.note.clone());
+        let agents_changed = self.palette.is_some() && self.roster.local != self.hub.read(cx).roster().local;
         self.roster = self.hub.read(cx).roster().clone();
+        if agents_changed {
+            self.sync_agent_palette(cx);
+        }
         self.feed_places(cx);
         self.reconcile(local, remote, window, cx);
         self.sync_prs(cx);
@@ -165,7 +165,7 @@ impl Shell {
     fn reconcile(
         &mut self,
         local: Option<Instant>,
-        remote: Option<Instant>,
+        remote: Option<&crate::hub::Checked>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -174,17 +174,34 @@ impl Shell {
             let (seen, asked) = {
                 let v = view.read(cx);
                 let asked = match v.target() {
-                    Some(binding::Target::Remote { .. }) => remote,
+                    Some(binding::Target::Remote { host, .. }) => {
+                        remote.filter(|r| r.hosts.as_ref().is_none_or(|hosts| hosts.contains(host))).map(|r| r.asked)
+                    }
                     _ => local,
                 };
                 let Some(asked) = asked else { continue };
                 (v.target().map_or(binding::Seen::Unknown, |t| self.roster.seen(t, v.client_id())), asked)
             };
-            view.update(cx, |v, cx| match v.observe(seen, asked) {
-                binding::Act::Keep => {}
-                binding::Act::Reconnect => v.reconnect_now(window, cx),
-                binding::Act::Gone => v.agent_gone(window, cx),
+            let confirm = view.update(cx, |v, cx| {
+                match v.observe(seen, asked) {
+                    binding::Act::Keep => {
+                        return match seen {
+                            binding::Seen::Absent => matches!(
+                                v.phase(),
+                                Phase::Live | Phase::Reconnecting | Phase::Attaching | Phase::Detached
+                            ),
+                            binding::Seen::Listed { ours: Some(false) } => v.phase() == Phase::Live,
+                            _ => false,
+                        };
+                    }
+                    binding::Act::Reconnect => v.reconnect_now(window, cx),
+                    binding::Act::Gone => v.agent_gone(window, cx),
+                }
+                false
             });
+            if confirm && let Some(target) = view.read(cx).target().cloned() {
+                self.hub.update(cx, |h, cx| h.confirm(&target, cx));
+            }
         }
     }
 
@@ -223,7 +240,7 @@ impl Shell {
     fn stop_closed(&mut self, closed: &[Closed], cx: &mut Context<Self>) {
         for c in closed {
             if self.listed_idle(&c.row) && !self.agent_shown(&c.row, cx) {
-                let done = self.stop_listed_agent(&c.row, cx).map(|job| self.report_job(job, cx));
+                let done = self.stop_listed_agent(&c.row, cx).map(|job| self.report_job(job, &c.row, cx));
                 self.refused(done);
             }
         }
@@ -456,8 +473,27 @@ impl Shell {
         self.push_listing(cx);
     }
 
+    pub(crate) fn shows_recent(&self) -> bool {
+        if !matches!(self.opts.gui.agent_list, AgentScope::Project | AgentScope::All) {
+            return false;
+        }
+        let Some(tab) = self.tabs.get(self.active) else { return false };
+        let visible = |bar: &Option<crate::tiling::Bar>| {
+            bar.as_ref().is_some_and(|bar| match bar.mode {
+                crate::tiling::BarMode::Stacked => bar.views.contains(&ViewKind::Agents),
+                crate::tiling::BarMode::Tabbed => bar.views.get(bar.selected) == Some(&ViewKind::Agents),
+            })
+        };
+        tab.tiles.iter().any(|(id, kind)| tab.zoom.is_none_or(|z| z == *id) && *kind == ViewKind::Agents)
+            || tab.left_on && visible(&tab.left)
+            || tab.right_on && visible(&tab.right)
+    }
+
     /// Gives the agent list views the rows as they are now.
     pub(super) fn push_listing(&self, cx: &mut Context<Self>) {
+        if self.shows_recent() {
+            self.hub.update(cx, |h, cx| h.scan_recent(cx));
+        }
         let listing = self.listing(cx);
         for h in self.views.iter().filter(|h| h.kind == ViewKind::Agents) {
             h.view.update(cx, |v, cx| v.set_listing(listing.clone(), cx));
@@ -864,9 +900,14 @@ impl Shell {
     }
 
     /// Runs `job` in the background and shows its failure in the status bar.
-    fn report_job(&mut self, job: Task<Result<(), String>>, cx: &mut Context<Self>) {
+    fn report_job(&mut self, job: Task<Result<(), String>>, row: &str, cx: &mut Context<Self>) {
+        let remote = row.contains('/').then(|| self.hub.downgrade());
         cx.spawn(async move |this, cx| {
-            if let Err(why) = job.await {
+            let result = job.await;
+            if let Some(hub) = remote {
+                ux::gone::update(&hub, cx, |h, _| h.refresh_sources());
+            }
+            if let Err(why) = result {
                 ux::gone::update(&this, cx, |this, cx| {
                     this.note = Some(why.into());
                     cx.notify();
@@ -1101,7 +1142,10 @@ impl Shell {
                 Ok(line) => line,
                 Err(why) => why,
             };
-            ux::gone::update(&this, cx, |this, cx| this.tell(key, &said, cx));
+            ux::gone::update(&this, cx, |this, cx| {
+                this.hub.read(cx).refresh_sources();
+                this.tell(key, &said, cx);
+            });
         })
         .detach();
     }
@@ -1202,7 +1246,7 @@ impl Shell {
                 guard::spawn(cx.background_executor(), move || run_blocking(&home, &argv).map(drop))
             }
         };
-        self.report_job(job, cx);
+        self.report_job(job, key, cx);
         Ok(())
     }
 }

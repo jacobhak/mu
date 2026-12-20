@@ -185,6 +185,10 @@ pub struct AgentRow {
     /// Unix seconds.
     pub started: i64,
     #[serde(default)]
+    pub modified: Option<i64>,
+    #[serde(default)]
+    pub first_prompt: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     /// Who started the agent (`gui:<pid>` for this app), when it said.
     #[serde(default)]
@@ -492,6 +496,8 @@ mod tests {
                 running: true,
                 waiting: true,
                 locked: false,
+                modified: None,
+                first_prompt: None,
                 repo: None,
                 prs: Vec::new(),
             }

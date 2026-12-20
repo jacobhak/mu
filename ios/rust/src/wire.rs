@@ -252,6 +252,7 @@ where
             host_only: false,
             history: History::Recent(0),
             snapshot: true,
+            history_checkpoint: None,
         };
         let mut line = to_line(&hello).into_bytes();
         line.push(b'\n');

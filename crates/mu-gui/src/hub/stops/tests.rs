@@ -18,7 +18,6 @@ fn hub(home: &Home, cx: &mut TestAppContext) -> Entity<Hub> {
 /// Queues `name()`, as if a poll ran so that none is started; that poll's result is `stale`.
 async fn queue(hub: &Entity<Hub>, stale: Remote, cx: &mut TestAppContext) {
     let task = hub.update(cx, |h, cx| {
-        h.polling = true;
         h.poll_asked = Some(Instant::now() - std::time::Duration::from_secs(1));
         h.queue_stop(name(), cx)
     });

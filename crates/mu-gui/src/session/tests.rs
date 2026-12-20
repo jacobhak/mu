@@ -153,6 +153,7 @@ fn a_subagents_host_usage_updates_while_running_and_is_read_again_at_finish(cx: 
         reply
     };
 
+    event(vcx, &view, AgentEvent::HistoryCheckpoint);
     event(vcx, &view, AgentEvent::Jobs(vec![row.clone()]));
     vcx.run_until_parked();
     next_read(0, false)
@@ -171,6 +172,19 @@ fn a_subagents_host_usage_updates_while_running_and_is_read_again_at_finish(cx: 
             v.agent.job_row(&row, std::time::SystemTime::now()),
             JobBlock::Row { tokens: Some(100), context: Some(90), cost: CostState::Known(0.25), .. }
         ));
+    });
+
+    event(vcx, &view, AgentEvent::ReplayRetained);
+    event(vcx, &view, AgentEvent::Jobs(vec![row.clone()]));
+    event(vcx, &view, AgentEvent::Replay(false));
+    view.read_with(vcx, |v, _| {
+        assert!(
+            matches!(
+                v.agent.job_row(&row, std::time::SystemTime::now()),
+                JobBlock::Row { tokens: Some(100), context: Some(90), cost: CostState::Known(0.25), .. }
+            ),
+            "reconnecting must not blank usage while the child is waiting"
+        );
     });
 
     vcx.executor().advance_clock(mu_front::limits::CHILD_USAGE_POLL);
@@ -1516,6 +1530,24 @@ fn a_long_transcript_builds_only_the_units_in_view(cx: &mut TestAppContext) {
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     let again = crate::views::transcript::BUILT.with(|n| n.replace(0));
     assert!(again < 100, "{again} units built for a second frame");
+}
+
+#[gpui::test]
+fn queued_text_does_not_redraw_the_transcript_before_the_next_frame(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    view.update(vcx, |v, _| v.set_smooth_streaming(true));
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Text("first ".into()));
+    let draw = |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.draw(cx).clear(cx));
+    draw(vcx);
+    let before = crate::pane::draws("transcript");
+    event(vcx, &view, AgentEvent::Text("second".into()));
+    draw(vcx);
+    assert_eq!(crate::pane::draws("transcript"), before, "the second chunk is still queued");
+    event(vcx, &view, AgentEvent::BlockEnd);
+    draw(vcx);
+    assert!(crate::pane::draws("transcript") > before);
+    view.read_with(vcx, |v, _| assert_eq!(v.agent.replies(), ["first second"]));
 }
 
 /// A reply streaming into a 2,000-unit transcript builds only the units in view for each frame, the streaming

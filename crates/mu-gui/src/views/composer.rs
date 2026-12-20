@@ -113,6 +113,9 @@ pub enum ComposerEvent {
     ChipOpened(Chip),
     /// The session bar's PR badge was pressed: the window opens or closes the PR panel.
     PrBadge,
+    FocusConnection {
+        backwards: bool,
+    },
 }
 
 /// The composer as the session shows it: the typed text, the commands and choices it completes from, and what
@@ -136,6 +139,7 @@ pub struct ComposerView {
     placeholder: String,
     /// The host the session is attaching to: the placeholder says so.
     attaching: Option<String>,
+    pub(crate) tab_to_connection: bool,
     grown: bool,
     receded: bool,
     running: bool,
@@ -210,6 +214,7 @@ impl ComposerView {
             tokens_on: false,
             placeholder,
             attaching: None,
+            tab_to_connection: false,
             grown: false,
             receded: false,
             running: false,
@@ -651,6 +656,10 @@ impl ComposerView {
         }
         if self.input.composing(window, cx) {
             return false;
+        }
+        if self.tab_to_connection && (keys::is(&key, Prim::Tab) || keys::is_back_tab(&key)) {
+            cx.emit(ComposerEvent::FocusConnection { backwards: keys::is_back_tab(&key) });
+            return true;
         }
         if !takes_key(&key) {
             return false;

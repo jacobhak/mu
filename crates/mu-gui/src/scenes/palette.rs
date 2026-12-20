@@ -152,6 +152,8 @@ fn agent_rows() -> Vec<AgentRow> {
     vec![
         AgentRow {
             id: "a1".into(),
+            modified: None,
+            first_prompt: None,
             repo: None,
             prs: Vec::new(),
             cwd: "/Users/me/code/private/mu".into(),
@@ -166,6 +168,8 @@ fn agent_rows() -> Vec<AgentRow> {
         },
         AgentRow {
             id: "a2".into(),
+            modified: None,
+            first_prompt: None,
             repo: None,
             prs: Vec::new(),
             cwd: "/Users/me/code/pod-adapter".into(),
@@ -180,6 +184,8 @@ fn agent_rows() -> Vec<AgentRow> {
         },
         AgentRow {
             id: "a3".into(),
+            modified: None,
+            first_prompt: None,
             repo: None,
             prs: Vec::new(),
             cwd: "/Users/me/code/private/mu".into(),
@@ -194,6 +200,8 @@ fn agent_rows() -> Vec<AgentRow> {
         },
         AgentRow {
             id: "a4".into(),
+            modified: None,
+            first_prompt: None,
             repo: None,
             prs: Vec::new(),
             cwd: "/Users/me/code/private/mu".into(),

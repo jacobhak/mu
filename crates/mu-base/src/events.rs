@@ -668,6 +668,10 @@ pub enum AgentEvent {
     /// `Replay(true)` before what it missed (the view starts afresh and stays quiet: no bell), and
     /// `Replay(false)` when it is caught up.
     Replay(bool),
+    /// The client has received the stored prefix of a catch-up. The view can keep it for a reconnect.
+    HistoryCheckpoint,
+    /// A replay of just the active turn and current state, keeping the previous stored prefix.
+    ReplayRetained,
     /// Sent first in a catch-up that was cut to its tail (`History::Recent`): the stored conversation goes further
     /// back, up to and including the session entry `upto`, which the host call `history_page` reads.
     Earlier {

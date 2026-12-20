@@ -84,6 +84,7 @@ impl Hub {
                         for name in names {
                             h.stops.pending.entry(name).or_default();
                         }
+                        h.poll(cx);
                     }
                     Err(why) => h.stops.load_error = Some(why),
                 }
@@ -94,12 +95,18 @@ impl Hub {
     }
 
     /// Acts on the queued stops against the sources' rows, asked for at `asked`.
-    pub(super) fn reconcile_stops(&mut self, asked: Instant, cx: &mut Context<Self>) {
+    pub(super) fn reconcile_stops(&mut self, checked: &super::Checked, cx: &mut Context<Self>) {
         if !self.stops.loaded {
             return;
         }
+        let mut recheck = false;
         for (name, entry) in &mut self.stops.pending {
-            if entry.running || entry.requested.is_some_and(|at| asked < at) {
+            if entry.running || checked.hosts.as_ref().is_some_and(|hosts| !hosts.contains(&name.0)) {
+                continue;
+            }
+            // Recovery after a failed refresh can be an unsolicited delta on the pre-stop listing.
+            if entry.requested.is_some_and(|at| checked.asked < at) {
+                recheck = true;
                 continue;
             }
             let listed = self.roster.remote.iter().any(|r| watch::remote_key(r) == *name);
@@ -141,6 +148,7 @@ impl Hub {
                     match done {
                         Ok(()) => {
                             h.stops.pending.remove(&name);
+                            h.refresh_sources();
                         }
                         Err((confirmed, why)) => {
                             if let Some(entry) = h.stops.pending.get_mut(&name) {
@@ -154,6 +162,9 @@ impl Hub {
                 });
             })
             .detach();
+        }
+        if recheck {
+            self.confirm_stream(false, cx);
         }
     }
 }

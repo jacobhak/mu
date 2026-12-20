@@ -45,7 +45,10 @@ fn dispatch() -> Result<i32> {
             Ok(r) => run::run(&cli, Some(r)),
             Err(other) => Ok(plans_cli::run_cli(other, &std::env::current_dir()?)),
         },
-        Some(Sub::Agent { cmd: Some(cli::AgentCmd::List { json, mobile, watch_states }), .. }) => {
+        Some(Sub::Agent { cmd: Some(cli::AgentCmd::List { watch: true, remote, .. }), .. }) => {
+            cli::agents::watch_list(remote)
+        }
+        Some(Sub::Agent { cmd: Some(cli::AgentCmd::List { json, mobile, watch_states, .. }), .. }) => {
             cli::agents::list(json, mobile, watch_states)
         }
         Some(Sub::Agent { cmd: Some(cli::AgentCmd::Stop { id }), .. }) => cli::agents::stop(&id),

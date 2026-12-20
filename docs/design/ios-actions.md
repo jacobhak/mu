@@ -19,6 +19,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | composer.Error | excluded | No host path paste or unreadable host image path warning. |
 | composer.Chose chip.Thinking | SessionViewController.setThinking | Choose a thinking level for this session. |
 | composer.PrBadge | excluded | No linked pull request badge in the session bar. |
+| composer.FocusConnection | excluded | Tab navigation from a draft to the reconnect buttons is desktop-only. |
 | chat.abort composer.Abort | SessionViewController.interrupt | Interrupt the current turn. |
 | chat.queue | ComposerDecisionsUITests.testQueueSteerAndMultilineEditor | Queue a follow-up during a turn. |
 | chat.pop_queue composer.PopQueue | excluded | The queue can be cleared but its last item cannot be restored for editing. |

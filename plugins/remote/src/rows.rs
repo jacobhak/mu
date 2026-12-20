@@ -1,5 +1,7 @@
 //! `list`, `check` and `rows`.
 
+mod watch;
+
 use crate::adapter::{Adapter, AgentInfo, ClientInfo};
 use crate::config::{Config, Remote};
 use anyhow::{Result, bail};
@@ -191,6 +193,14 @@ pub(crate) fn started_row(name: &str, r: &Remote, adapter: &Adapter, id: &str) -
     Ok(row(name, &exe, &AgentInfo { id: id.to_string(), ..Default::default() }, key.as_deref()))
 }
 
+fn capability(name: &str, exe: &Path, adapter: &Adapter, stale: usize) -> Value {
+    let mut capability = target(name, exe, stale);
+    if adapter.offers_host() {
+        capability["host"] = json!([exe.to_string_lossy(), "host", name]);
+    }
+    capability
+}
+
 fn lines_of(name: &str, r: &Remote, exe: &Path) -> Vec<Value> {
     let Ok(adapter) = Adapter::from_config(name, r) else { return Vec::new() };
     if !adapter.trusted() {
@@ -201,11 +211,7 @@ fn lines_of(name: &str, r: &Remote, exe: &Path) -> Vec<Value> {
     };
     let key = r.state_key.is_some().then(|| adapter.state_key_path());
     let stale = found.iter().filter(|a| a.is_agent() && a.stale).count();
-    let mut capability = target(name, exe, stale);
-    if adapter.offers_host() {
-        capability["host"] = json!([exe.to_string_lossy(), "host", name]);
-    }
-    let mut out = vec![capability];
+    let mut out = vec![capability(name, exe, &adapter, stale)];
     out.extend(found.iter().filter(|a| a.is_agent()).map(|a| row(name, exe, a, key.as_deref())));
     out
 }
@@ -215,6 +221,9 @@ pub fn rows(name: Option<&str>) -> Result<i32> {
     check_contract(std::env::var("MU_SOURCES_CONTRACT").ok().as_deref())?;
     let cfg = Config::load()?;
     let exe = std::env::current_exe()?;
+    if matches!(std::env::var("MU_SOURCES_WATCH").as_deref(), Ok("1")) {
+        return watch::run(cfg, name, &exe);
+    }
     let chosen: Vec<(&String, &Remote)> = match name {
         Some(n) => match cfg.remote.get_key_value(n) {
             Some(kv) => vec![kv],

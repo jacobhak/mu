@@ -16,10 +16,9 @@ use crate::unlock::{self, Calls, Terminal};
 use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command};
 use mu_base::live::ClientInfo;
 use mu_base::message::UserInput;
-use mu_base::wire::RECEIPT_WIRE;
 use mu_base::wire::{
-    AgentLine, ClientAdapter, ClientLine, Decoded, History, Incoming, MIN_WIRE, Role, WIRE, WireCommand, WireMismatch,
-    decode_line, hello_range, negotiate_wire, to_line,
+    AgentLine, ClientAdapter, ClientLine, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History, Incoming,
+    MIN_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand, WireMismatch, decode_line, hello_range, negotiate_wire, to_line,
 };
 use mu_common::paths::Home;
 use mu_common::rpc::{Framed, Line};
@@ -159,6 +158,10 @@ pub struct Conn {
     /// The wire negotiated with the agent.
     pub wire: u32,
     process_token: Option<String>,
+    /// `Some("")` opts in without a complete prefix to offer on the next hello.
+    history_checkpoint: Option<String>,
+    history_retained: bool,
+    caught_up: bool,
     /// The connection that controls the session, as the agent last said.
     pub controller: Option<ClientInfo>,
 }
@@ -171,9 +174,20 @@ pub async fn connect_shared(
     who: &Who,
     join: Join,
 ) -> Result<(Conn, HostInfo), Refused> {
-    match connect(link, notices, who, join).await {
+    connect_shared_with_history(link, notices, who, join, None).await
+}
+
+async fn connect_shared_with_history(
+    link: &Link,
+    notices: &UnboundedSender<String>,
+    who: &Who,
+    join: Join,
+    checkpoint: Option<&str>,
+) -> Result<(Conn, HostInfo), Refused> {
+    match connect_with_history(link, notices, who, join, checkpoint).await {
         Err(Refused::Busy { .. }) if join.role == Role::Control && !join.take => {
-            let (mut conn, info) = connect(link, notices, who, Join { role: Role::Observe, ..join }).await?;
+            let observe = Join { role: Role::Observe, ..join };
+            let (mut conn, info) = connect_with_history(link, notices, who, observe, checkpoint).await?;
             let _ = notices.send(RESTART_TO_SEND.into());
             conn.asked = join.role;
             Ok((conn, info))
@@ -188,6 +202,16 @@ pub async fn connect(
     notices: &UnboundedSender<String>,
     who: &Who,
     join: Join,
+) -> Result<(Conn, HostInfo), Refused> {
+    connect_with_history(link, notices, who, join, None).await
+}
+
+async fn connect_with_history(
+    link: &Link,
+    notices: &UnboundedSender<String>,
+    who: &Who,
+    join: Join,
+    checkpoint: Option<&str>,
 ) -> Result<(Conn, HostInfo), Refused> {
     let command = link.describe();
     let mut child = link.process().spawn().map_err(|e| format!("cannot run {command}: {e}"))?;
@@ -222,6 +246,7 @@ pub async fn connect(
         host_only: join.host_only,
         history: join.history,
         snapshot: false,
+        history_checkpoint: checkpoint.map(str::to_owned),
     };
     if let Err(e) = stdin.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await {
         return Err(ended(&mut child, stderr_task, &seen, format!("{command}: {e}")).await);
@@ -237,14 +262,17 @@ pub async fn connect(
             return Err(ended(&mut child, stderr_task, &seen, none).await);
         }
     };
-    let (info, wire, process_token) = match serde_json::from_value::<AgentLine>(value) {
+    let (info, wire, process_token, history_retained) = match serde_json::from_value::<AgentLine>(value) {
         Ok(AgentLine::Hello { wire, min_wire, host, .. }) => {
             let (agent_min, agent_max) = hello_range(wire, min_wire);
             let wire = negotiate_wire(agent_min, agent_max, MIN_WIRE, WIRE).map_err(Refused::Wire)?;
             let process_token = host["process_token"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            let history_retained = wire >= HISTORY_CHECKPOINT_WIRE
+                && checkpoint.is_some_and(|s| !s.is_empty())
+                && host["history_retained"].as_bool() == Some(true);
             let info = serde_json::from_value::<HostInfo>(host)
                 .map_err(|e| format!("the agent's host facts are unreadable: {e}"))?;
-            (info, wire, process_token)
+            (info, wire, process_token, history_retained)
         }
         Ok(AgentLine::Busy { host, since }) => return Err(Refused::Busy { host, since }),
         Ok(AgentLine::Error(e)) => return Err(e.into()),
@@ -303,6 +331,9 @@ pub async fn connect(
             history: join.history,
             wire,
             process_token,
+            history_checkpoint: checkpoint.map(|s| if history_retained { s } else { "" }.to_owned()),
+            history_retained,
+            caught_up: false,
             controller: None,
         },
         info,
@@ -457,8 +488,23 @@ pub async fn session(conn: &mut Conn, w: &mut Wires) -> End {
     connected(conn, w, &mut Outbox::default()).await
 }
 
+fn pushed(conn: &mut Conn, w: &Wires, name: String, data: serde_json::Value) {
+    if name == HISTORY_CHECKPOINT
+        && conn.wire >= HISTORY_CHECKPOINT_WIRE
+        && !conn.caught_up
+        && !conn.history_retained
+        && let (Some(checkpoint), Some(token)) = (&mut conn.history_checkpoint, data.as_str())
+    {
+        *checkpoint = token.to_owned();
+        let _ = w.events.send(AgentEvent::HistoryCheckpoint);
+    } else {
+        w.host.push(name, data);
+    }
+}
+
 async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
-    let _ = w.events.send(AgentEvent::Replay(true));
+    let replay = if conn.history_retained { AgentEvent::ReplayRetained } else { AgentEvent::Replay(true) };
+    let _ = w.events.send(replay);
     loop {
         tokio::select! {
             line = next_line(&mut conn.backlog, &mut conn.lines) => match line {
@@ -476,6 +522,7 @@ async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
                         }
                     }
                     Incoming::CaughtUp => {
+                        conn.caught_up = true;
                         let _ = w.events.send(AgentEvent::Replay(false));
                     }
                     Incoming::Detached(reason) => {
@@ -493,7 +540,7 @@ async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
                 },
                 Some(AgentLine::Receipt { id, accepted }) => outbox.receipt(id, accepted, &w.events),
                 Some(AgentLine::HostReply { id, result }) => w.host.reply(id, result),
-                Some(AgentLine::Pushed { name, data }) => w.host.push(name, data),
+                Some(AgentLine::Pushed { name, data }) => pushed(conn, w, name, data),
                 Some(AgentLine::TunnelLine { id, line }) => w.host.tunnel_line(id, line),
                 Some(AgentLine::TunnelClose { id, error }) => w.host.tunnel_closed(id, error),
                 Some(AgentLine::Error(e)) => {
@@ -551,6 +598,7 @@ async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
                                 }
                             }
                             Incoming::CaughtUp => {
+                                conn.caught_up = true;
                                 let _ = w.events.send(AgentEvent::Replay(false));
                             }
                             Incoming::Detached(reason) => {
@@ -562,7 +610,7 @@ async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
                         },
                         AgentLine::Receipt { id, accepted } => outbox.receipt(id, accepted, &w.events),
                         AgentLine::HostReply { id, result } => w.host.reply(id, result),
-                        AgentLine::Pushed { name, data } => w.host.push(name, data),
+                        AgentLine::Pushed { name, data } => pushed(conn, w, name, data),
                         AgentLine::Error(e) => {
                             let _ = w.events.send(AgentEvent::Error(e));
                         }
@@ -721,7 +769,8 @@ pub async fn open(
     history: History,
 ) -> Opened {
     let join = Join { reconnect: false, take: false, role, attend: true, host_only: false, history };
-    match connect_shared(link, notices, who, join).await {
+    let checkpoint = matches!(history, History::Recent(_)).then_some("");
+    match connect_shared_with_history(link, notices, who, join, checkpoint).await {
         Ok((mut conn, info)) => {
             let mut term = UiTerminal { notices: notices.clone(), events: events.clone(), secrets: secrets.clone() };
             settle_state(&mut conn, link, &mut term).await;
@@ -757,93 +806,102 @@ async fn run_connections(
 ) {
     let role = first.asked;
     let history = first.history;
+    let mut checkpoint = None;
     let mut next = Some(first);
     let mut pause = Duration::ZERO;
     // The user asked for the next attempt: it is made without a notice or a pause.
     let mut now = false;
     loop {
-        let mut conn = match next.take() {
-            Some(c) => c,
-            None => {
-                let mut failure: Option<String> = None;
-                let mut attempts = 0u32;
-                loop {
-                    if !now {
-                        let how = "/reconnect retries now, Ctrl-C quits";
-                        let text = match &failure {
-                            None => reconnect_notice(pause, how),
-                            Some(e) => format!(
-                                "reconnecting failed (attempt {attempts}): {e}; trying again in {}s · {how}",
-                                pause.as_secs()
-                            ),
-                        };
-                        let _ = w.events.send(AgentEvent::Notice(text));
-                        let sleep = tokio::time::sleep(pause);
-                        tokio::pin!(sleep);
-                        while !pause.is_zero() {
-                            tokio::select! {
-                                () = &mut sleep => break,
-                                c = w.commands.recv() => match c {
-                                    None | Some(Command::Exit) => {
-                                        let _ = w.events.send(AgentEvent::Exit);
-                                        return;
-                                    }
-                                    Some(Command::Cancel) => {}
-                                    Some(c) => outbox.offline(c, &w.events),
-                                },
-                                wish = w.host.wished() => match wish {
-                                    Wish::Detach => {
-                                        let _ = w.events.send(AgentEvent::Exit);
-                                        return;
-                                    }
-                                    Wish::Reconnect => {
-                                        let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
-                                        pause = Duration::ZERO;
-                                        break;
-                                    }
-                                },
-                            }
-                        }
-                    }
-                    now = false;
-                    attempts += 1;
-                    pause = longer(pause);
-                    let join = Join { reconnect: true, take: false, role, attend: true, host_only: false, history };
-                    let result = match connect_unless_quit(&link, &notices, &who, join, w, outbox).await {
-                        Attempt::Done(r) => *r,
-                        Attempt::Quit => {
-                            let _ = w.events.send(AgentEvent::Exit);
-                            return;
-                        }
-                        Attempt::Again => {
-                            let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
-                            pause = Duration::ZERO;
-                            now = true;
-                            continue;
-                        }
-                    };
-                    match result {
-                        Ok((mut c, _)) => {
-                            match &w.secrets {
-                                Some(secrets) => {
-                                    let mut term = UiTerminal {
-                                        notices: notices.clone(),
-                                        events: w.events.clone(),
-                                        secrets: secrets.clone(),
-                                    };
-                                    settle_state(&mut c, &link, &mut term).await;
+        let mut conn =
+            match next.take() {
+                Some(c) => c,
+                None => {
+                    let mut failure: Option<String> = None;
+                    let mut attempts = 0u32;
+                    loop {
+                        if !now {
+                            let how = "/reconnect retries now, Ctrl-C quits";
+                            let text = match &failure {
+                                None => reconnect_notice(pause, how),
+                                Some(e) => format!(
+                                    "reconnecting failed (attempt {attempts}): {e}; trying again in {}s · {how}",
+                                    pause.as_secs()
+                                ),
+                            };
+                            let _ = w.events.send(AgentEvent::Notice(text));
+                            let sleep = tokio::time::sleep(pause);
+                            tokio::pin!(sleep);
+                            while !pause.is_zero() {
+                                tokio::select! {
+                                    () = &mut sleep => break,
+                                    c = w.commands.recv() => match c {
+                                        None | Some(Command::Exit) => {
+                                            let _ = w.events.send(AgentEvent::Exit);
+                                            return;
+                                        }
+                                        Some(Command::Cancel) => {}
+                                        Some(c) => outbox.offline(c, &w.events),
+                                    },
+                                    wish = w.host.wished() => match wish {
+                                        Wish::Detach => {
+                                            let _ = w.events.send(AgentEvent::Exit);
+                                            return;
+                                        }
+                                        Wish::Reconnect => {
+                                            let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
+                                            pause = Duration::ZERO;
+                                            break;
+                                        }
+                                    },
                                 }
-                                None => settle_state(&mut c, &link, &mut NoticeTerminal(notices.clone())).await,
                             }
-                            break c;
                         }
-                        Err(Refused::Busy { host, .. }) => failure = Some(format!("{host} has this session")),
-                        Err(Refused::Failed(e)) => failure = Some(e),
-                        Err(Refused::Wire(m)) => failure = Some(m.to_string()),
+                        now = false;
+                        attempts += 1;
+                        pause = longer(pause);
+                        let join = Join { reconnect: true, take: false, role, attend: true, host_only: false, history };
+                        let result =
+                            match connect_unless_quit(&link, &notices, &who, join, checkpoint.as_deref(), w, outbox)
+                                .await
+                            {
+                                Attempt::Done(r) => *r,
+                                Attempt::Quit => {
+                                    let _ = w.events.send(AgentEvent::Exit);
+                                    return;
+                                }
+                                Attempt::Again => {
+                                    let _ = w.events.send(AgentEvent::Notice("reconnecting now…".into()));
+                                    pause = Duration::ZERO;
+                                    now = true;
+                                    continue;
+                                }
+                            };
+                        match result {
+                            Ok((mut c, _)) => {
+                                match &w.secrets {
+                                    Some(secrets) => {
+                                        let mut term = UiTerminal {
+                                            notices: notices.clone(),
+                                            events: w.events.clone(),
+                                            secrets: secrets.clone(),
+                                        };
+                                        settle_state(&mut c, &link, &mut term).await;
+                                    }
+                                    None => settle_state(&mut c, &link, &mut NoticeTerminal(notices.clone())).await,
+                                }
+                                break c;
+                            }
+                            Err(Refused::Busy { host, .. }) => failure = Some(format!("{host} has this session")),
+                            Err(Refused::Failed(e)) => failure = Some(e),
+                            Err(Refused::Wire(m)) => failure = Some(m.to_string()),
+                        }
                     }
                 }
-            }
-        };
+            };
+        if checkpoint.is_some() && (outbox.process_token.is_none() || outbox.process_token != conn.process_token) {
+            w.adapter.clear_requests();
+            while w.replies.try_recv().is_ok() {}
+        }
         if !outbox.resend(&conn, w) {
             continue;
         }
@@ -852,6 +910,10 @@ async fn run_connections(
         let since = tokio::time::Instant::now();
         let end = connected(&mut conn, w, outbox).await;
         w.host.disconnect();
+        // A dropped live-state replay doesn't invalidate a previously completed stored prefix.
+        checkpoint = conn
+            .history_checkpoint
+            .map(|key| if conn.history_retained || conn.caught_up { key } else { String::new() });
         match end {
             End::Over => return,
             End::Lost if conn.detached.get() => {
@@ -886,11 +948,12 @@ async fn connect_unless_quit(
     notices: &UnboundedSender<String>,
     who: &Who,
     join: Join,
+    checkpoint: Option<&str>,
     w: &mut Wires,
     outbox: &mut Outbox,
 ) -> Attempt {
     let Wires { commands, events, host, .. } = w;
-    let attempt = connect_shared(link, notices, who, join);
+    let attempt = connect_shared_with_history(link, notices, who, join, checkpoint);
     tokio::pin!(attempt);
     loop {
         tokio::select! {
@@ -1082,6 +1145,9 @@ mod tests {
             history: History::All,
             wire: WIRE,
             process_token: Some("first".into()),
+            history_checkpoint: None,
+            history_retained: false,
+            caught_up: false,
             controller: None,
         };
         let host = RemoteHost::new(HostInfo::default());
@@ -1489,6 +1555,67 @@ mod tests {
 
     async fn caught_up(events: &mut UnboundedReceiver<AgentEvent>) {
         while !matches!(within(events.recv()).await, AgentEvent::Replay(false)) {}
+    }
+
+    #[test]
+    fn reconnect_offers_only_a_completed_checkpoint_and_accepts_only_a_capable_peer() {
+        local(async {
+            for (retained, finished, version) in [
+                (false, false, WIRE),
+                (false, true, WIRE),
+                (false, true, HISTORY_CHECKPOINT_WIRE - 1),
+                (true, false, WIRE),
+                (true, true, WIRE),
+            ] {
+                let (mut conn, w, mut rig) = rig();
+                conn.history = History::Recent(123);
+                conn.history_retained = retained;
+                conn.history_checkpoint = Some(if retained { "stored".into() } else { String::new() });
+                let sent = Scratch::new("history-hello");
+                let mut answer = process_hello("first");
+                if let AgentLine::Hello { wire, host, .. } = &mut answer {
+                    *wire = version;
+                    host["history_retained"] = json!(finished || retained);
+                }
+                let status = to_line(&AgentLine::HostReply { id: u64::MAX - 1, result: Err("unsupported".into()) });
+                let exit = to_line(&AgentLine::Event(WireEvent::Event(AgentEvent::Exit)));
+                let script = format!(
+                    "printf '%s\\n' \"$_l\" > '{}'; read _status; printf '%s\\n' '{status}' '{exit}'",
+                    sent.0.display()
+                );
+                let (notices, _kept) = unbounded_channel();
+                let driven = tokio::task::spawn_local(drive(link(&answer, &script), who(), conn, w, notices));
+                if retained {
+                    assert!(matches!(within(rig.events.recv()).await, AgentEvent::ReplayRetained));
+                } else {
+                    assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
+                    rig.lines
+                        .send(AgentLine::Pushed { name: HISTORY_CHECKPOINT.into(), data: json!("stored") })
+                        .unwrap();
+                    assert!(matches!(within(rig.events.recv()).await, AgentEvent::HistoryCheckpoint));
+                }
+                if finished {
+                    rig.lines.send(AgentLine::Event(WireEvent::CaughtUp)).unwrap();
+                    caught_up(&mut rig.events).await;
+                }
+                drop(rig.lines);
+                assert!(notice(&mut rig.events).await.starts_with(RECONNECT_NOTICE));
+                let event = within(rig.events.recv()).await;
+                if (finished || retained) && version >= HISTORY_CHECKPOINT_WIRE {
+                    assert!(matches!(event, AgentEvent::ReplayRetained));
+                } else {
+                    assert!(matches!(event, AgentEvent::Replay(true)));
+                }
+                assert!(matches!(within(rig.events.recv()).await, AgentEvent::Exit));
+                within_long(driven).await;
+                let ClientLine::Hello { history_checkpoint, .. } =
+                    from_line(&std::fs::read_to_string(&sent.0).unwrap()).unwrap()
+                else {
+                    panic!("not a hello");
+                };
+                assert_eq!(history_checkpoint.as_deref(), Some(if finished || retained { "stored" } else { "" }));
+            }
+        });
     }
 
     #[test]

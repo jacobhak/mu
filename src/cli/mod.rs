@@ -275,6 +275,12 @@ pub enum AgentCmd {
         /// Only the fields used by the open workspace's agent switcher.
         #[arg(long, requires = "mobile")]
         watch_states: bool,
+        /// Stream an initial JSON snapshot and changes. Send `refresh` on stdin to reconcile; EOF exits.
+        #[arg(long, requires = "json", conflicts_with = "mobile")]
+        watch: bool,
+        /// Stream only the agent fields the remote adapter uses.
+        #[arg(long, requires = "watch")]
+        remote: bool,
     },
     /// End a running agent here: it ends its jobs and plugins and exits, as `/quit` does. ID is a session id or a prefix of one.
     Stop { id: String },
@@ -336,6 +342,11 @@ mod tests {
         assert!(Cli::try_parse_from(["mu", "attach", "--stdio", "abc", "--socket", "/x"]).is_err());
         assert!(Cli::try_parse_from(["mu", "agent", "--detach"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["mu", "agent", "list", "--json", "--watch"]).is_ok());
+        assert!(Cli::try_parse_from(["mu", "agent", "list", "--json", "--watch", "--remote"]).is_ok());
+        assert!(Cli::try_parse_from(["mu", "agent", "list", "--json", "--remote"]).is_err());
+        assert!(Cli::try_parse_from(["mu", "agent", "list", "--watch"]).is_err());
+        assert!(Cli::try_parse_from(["mu", "agent", "list", "--json", "--mobile", "--watch"]).is_err());
         assert!(Cli::try_parse_from(["mu", "agent", "list", "--json", "--mobile"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "list", "--mobile"]).is_err());
         assert!(Cli::try_parse_from(["mu", "agent", "list", "--json", "--watch-states"]).is_err());
