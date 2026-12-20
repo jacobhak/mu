@@ -220,7 +220,7 @@ final class ConversationFlowUITests: XCTestCase {
         cycleDetail(keyboard: true)
         app.typeKey(.downArrow, modifierFlags: [.command, .control])
         XCTAssertEqual(card.value as? String, "expanded")
-        reveal(card, in: app.tables["transcript"])
+        reveal(card, in: app.tables["transcript"], olderFirst: false)
         card.tap()
         XCTAssertEqual(card.value as? String, "collapsed")
     }
@@ -418,12 +418,19 @@ final class ConversationFlowUITests: XCTestCase {
         func shown() -> Bool {
             guard element.exists else { return false }
             let frame = element.frame
-            return !frame.isEmpty && table.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) && element.isHittable
+            var visible = table.frame
+            let composer = app.textViews["input"]
+            if composer.exists && !composer.frame.isEmpty {
+                visible = CGRect(
+                    x: visible.minX, y: visible.minY,
+                    width: visible.width, height: max(0, composer.frame.minY - visible.minY))
+            }
+            return !frame.isEmpty && visible.contains(CGPoint(x: frame.midX, y: frame.midY)) && element.isHittable
         }
         func step(older: Bool) {
-            // Drag in the gutter, outside selectable text, tool context menus and the jump button.
-            let from = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.25 : 0.75))
-            let to = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.75 : 0.25))
+            // Drag in the visible gutter above the floating composer, outside text, menus and the jump button.
+            let from = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.15 : 0.65))
+            let to = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.65 : 0.15))
             from.press(forDuration: 0.1, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2)
         }
         for older in [olderFirst, !olderFirst] {
