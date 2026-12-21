@@ -24,39 +24,16 @@ if [ "${MU_GUI_SKIP_CLIPPY:-0}" != "1" ]; then
   # `--features shots` is a superset of the crate's code; default-feature compilation is covered by release/bundle builds.
   cargo clippy -p mu-gui --all-targets --features shots --locked -- -D warnings
 fi
-# Runs the full unit/e2e suite and the shots::check fixtures in one test binary.
-cargo test -p mu-gui --features shots --locked --no-run
-# Build while the tests wait on agents, at lower priority than the tests, when either post-test step is enabled.
-need_bg_build=0
-if [ "${MU_GUI_SKIP_PERF_BUDGET:-0}" != "1" ] || [ "${MU_GUI_SKIP_SHOTS:-0}" != "1" ]; then
-  need_bg_build=1
+# When shots will run, build both the mu-gui binary and test binary in one cargo pass so nextest
+# does not block on a competing background cargo build's target lock.
+if [ "${MU_GUI_SKIP_SHOTS:-0}" != "1" ]; then
+  cargo build -p mu-gui --bin mu-gui --tests --features shots --locked
 fi
-if [ "$need_bg_build" = "1" ]; then
-  builds=$(mktemp)
-  (
-    if [ "${MU_GUI_SKIP_PERF_BUDGET:-0}" != "1" ]; then
-      nice cargo test -p mu-gui --release --locked --no-run
-    fi
-    if [ "${MU_GUI_SKIP_SHOTS:-0}" != "1" ]; then
-      nice cargo build -p mu-gui --features shots --locked
-    fi
-  ) >"$builds" 2>&1 &
-  build_job=$!
-fi
-tests=0
 if [ "${MU_CI_NO_NEXTEST:-0}" != "1" ] && command -v cargo-nextest >/dev/null 2>&1; then
-  cargo nextest run --no-fail-fast -p mu-gui --features shots --locked || tests=$?
+  cargo nextest run --no-fail-fast -p mu-gui --features shots --locked
 else
-  cargo test -p mu-gui --features shots --locked || tests=$?
+  cargo test -p mu-gui --features shots --locked
 fi
-built=0
-if [ "$need_bg_build" = "1" ]; then
-  wait "$build_job" || built=$?
-  cat "$builds"
-  rm -f "$builds"
-fi
-[ "$tests" = 0 ] || exit "$tests"
-[ "$built" = 0 ] || exit "$built"
 # The frame-time budgets (crates/mu-gui/src/session/tests.rs) are asserted in a release build only, and run with
 # nothing else of this script's beside them.
 # Set MU_GUI_SKIP_PERF_BUDGET=1 to skip when another job (e.g. macos) already enforces it.

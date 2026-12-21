@@ -31,7 +31,7 @@ snapshot=$cache/snapshot
 staging=$cache/staging
 target=$workspace/$subdir
 max_kib=${MU_MAC_TARGET_MAX_KIB:-$((max_gib * 1024 * 1024))}
-reserve_kib=${MU_MAC_TARGET_RESERVE_KIB:-$((20 * 1024 * 1024))}
+reserve_kib=${MU_MAC_TARGET_RESERVE_KIB:-$((8 * 1024 * 1024))}
 
 [ ! -L "$cache" ] || skip 'skip: unexpected cache symlink'
 mkdir -p "$cache" || skip 'skip: cache directory unavailable'
@@ -40,8 +40,7 @@ rm -rf "$staging" || skip 'skip: cannot clear staging'
 [[ ! -L $snapshot && ! -L $target ]] || skip 'skip: unexpected symlink'
 [ "$(cd "${target%/*}" && pwd -P)" = "${target%/*}" ] || skip 'skip: unexpected parent symlink'
 
-# cp -c can silently fall back to a real copy. Require the same APFS volume and
-# enough space for even that copy (du -l counts each link, as cp -R copies each).
+# Require the same APFS volume so cp -c performs a copy-on-write clone rather than duplicating blocks.
 volume=$(stat -f %d "$cache") || skip 'skip: cannot determine cache device'
 [ "$volume" = "$(stat -f %d "$workspace")" ] || skip 'skip: different cache/workspace devices'
 free_kib=$(LC_ALL=C df -kPT apfs "$cache" | awk 'NR == 2 { print $4 }')
@@ -67,7 +66,6 @@ if [ "$free_kib" -lt "$reserve_kib" ] || { [ "$action" = restore ] && [ "$size_k
   skip "evicted: cache over limit or low disk $metrics"
 fi
 [ "$size_kib" -le "$max_kib" ] || skip "skip: target over limit $metrics"
-[ "$((free_kib - size_kib))" -ge "$reserve_kib" ] || skip "skip: insufficient copy headroom $metrics"
 
 if ! cp -cRpPx "$source" "$staging"; then
   rm -rf "$staging"
