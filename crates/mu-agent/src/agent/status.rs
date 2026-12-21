@@ -90,15 +90,21 @@ impl Agent {
         self.model.model.native || self.model.model.is_external_runtime() || self.model.model.is_unselected()
     }
 
-    /// No quota is fetched: the model is native, unselected, or runs in an external runtime that reports none.
-    /// Antigravity reports its account's limits through `agy usage`.
+    /// No quota is fetched for native or unselected models, or disabled Claude Code.
     fn quota_idle(&self) -> bool {
+        if self.model.model.is_claude_code() {
+            return !self.ports.providers.cfg().mu.claude.enabled;
+        }
         self.gateway_idle() && !self.model.model.is_antigravity() && !self.model.model.is_codex()
     }
 
     /// What the quota tracker follows for the current model.
     fn quota_key(&self) -> String {
-        antigravity::quota_key(&self.model.model)
+        if self.model.model.is_claude_code() {
+            claude::QUOTA_KEY.into()
+        } else {
+            antigravity::quota_key(&self.model.model)
+        }
     }
 
     /// A native model's reasoning support is what its spec says; unknown-price catalogue heuristics
@@ -217,7 +223,6 @@ impl Agent {
     /// sends the last status again with the new windows. Without this a fetch finished mid-turn
     /// waited for the next reply to be applied or to start the following one.
     pub(crate) fn watch_quota(&self) {
-        self.costs.quota.borrow_mut().set_provider(&self.quota_key());
         let (quota, last, events) =
             (self.costs.quota.clone(), self.costs.last_status.clone(), self.ports.events.clone());
         let mut wake = quota.borrow_mut().take_wake();
@@ -300,8 +305,12 @@ impl Agent {
     pub(super) fn sync_model_state(&mut self) {
         {
             let mut quota = self.costs.quota.borrow_mut();
+            let key = self.quota_key();
+            if quota.provider() != key {
+                quota.set_provider(&key);
+                quota.provider_changed();
+            }
             quota.set_paused(self.quota_idle());
-            quota.set_provider(&self.quota_key());
         }
         if !self.gateway_idle() && !self.model.pricing_checked {
             self.model.pricing_checked = true;
@@ -311,7 +320,6 @@ impl Agent {
 
     pub(crate) fn emit_status(&self) {
         let s = self.snapshot();
-        self.costs.quota.borrow_mut().set_provider(&self.quota_key());
         *self.costs.last_status.borrow_mut() = Some(s.clone());
         self.emit(AgentEvent::Status(s));
     }
@@ -388,9 +396,6 @@ impl Agent {
                 if let Some(s) = self.session.as_mut() {
                     s.model_change(&spec.id);
                     s.custom("model_chain", json!(self.model.chain));
-                }
-                if self.quota_key() != antigravity::quota_key(&spec) {
-                    self.costs.quota.borrow_mut().provider_changed();
                 }
                 if !spec.is_claude_code() {
                     self.drop_claude();

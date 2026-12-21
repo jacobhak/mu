@@ -5,17 +5,22 @@
 //! jobs, and canonical v3 JSONL transcript.
 
 use super::*;
+use mu_base::events::{ProviderUsage, QuotaWindow};
 use mu_base::message::Usage;
 use mu_claude::{
     Client, ClientHandle, HostReply, HostRequest, HostRequestKind, Inbound, PromptPriority, SpawnOpts, StreamFrame,
-    UserMessage, classify_auth_error, resolve_command,
+    UserMessage, classify_auth_error, resolve_command, usage,
 };
+use mu_provider::gateway::quota::LocalFn as LocalQuotaFn;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(super) const CLAUDE_CHECKPOINT_TYPE: &str = "claude_runtime_v1";
+// The slash keeps this local source distinct from gateway provider names.
+pub(super) const QUOTA_KEY: &str = "claude-code/account";
 const MCP_PREFIX: &str = "mcp__mu__";
 const HANDOFF_MAX_CHARS: usize = 24_000;
 
@@ -227,6 +232,38 @@ fn extract_usage_totals(res: &mu_claude::ResultFrame) -> CumulativeUsage {
     u
 }
 
+fn usage_windows(buckets: &[usage::Bucket], now_secs: i64) -> Vec<QuotaWindow> {
+    let mut windows: Vec<QuotaWindow> = buckets
+        .iter()
+        .filter_map(|b| {
+            let label = match b.window.as_str() {
+                "5h" => "5h",
+                "weekly" => "7d",
+                _ => return None,
+            };
+            let label = b.model.as_ref().map_or_else(|| label.into(), |m| format!("{label} {m}"));
+            let resets_in =
+                b.resets_at.map_or(Duration::ZERO, |t| Duration::from_secs(t.saturating_sub(now_secs).max(0) as u64));
+            Some(QuotaWindow { label, used_percent: b.used_percent, resets_in })
+        })
+        .collect();
+    windows.sort_by_key(|w| w.label != "5h");
+    windows
+}
+
+fn resolve_claude_env(cfg: &Configs) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let cfg = &cfg.mu.claude;
+    if !cfg.enabled {
+        return Err("Claude Code runtime is disabled (`[claude] enabled = false` in config.toml)".into());
+    }
+    let base_dir = Home::from_env().profile_home();
+    let cmd = resolve_command(cfg.command.as_deref(), &base_dir).ok_or_else(|| {
+        let name = cfg.command.as_deref().unwrap_or("claude");
+        format!("Claude Code CLI `{name}` not found. Install Claude Code or set `[claude] command` in config.toml.")
+    })?;
+    Ok((cmd, cfg.config_dir.clone()))
+}
+
 fn claude_rate_limit(detail: &str) -> bool {
     let message = detail.trim();
     matches!(message, "You've hit your 5-hour limit" | "You've hit your weekly limit" | "rate_limit_error")
@@ -236,6 +273,21 @@ fn claude_rate_limit(detail: &str) -> bool {
 }
 
 impl Agent {
+    pub(super) fn install_claude_quota(&self) {
+        let providers = self.ports.providers.clone();
+        let read: LocalQuotaFn = Rc::new(move |key| {
+            let cfg = providers.cfg();
+            Box::pin(async move {
+                let (command, config_dir) = resolve_claude_env(&cfg).ok()?;
+                let report = usage::fetch(&command, config_dir.as_deref()).await.ok()?;
+                let windows =
+                    report.map_or_else(Vec::new, |r| usage_windows(&r.buckets, jiff::Timestamp::now().as_second()));
+                Some(ProviderUsage { provider: key, windows })
+            })
+        });
+        self.costs.quota.borrow_mut().add_local(QUOTA_KEY.into(), read);
+    }
+
     /// Tear down any live Claude Code subprocess and clean up its temp prompt file.
     pub(super) async fn shutdown_claude(&mut self) {
         if let Some(rt) = self.claude.take() {
@@ -283,17 +335,7 @@ impl Agent {
 
     /// Resolve the configured `claude` binary and optional `CLAUDE_CONFIG_DIR`.
     pub(super) fn resolve_claude_env(&self) -> Result<(PathBuf, Option<PathBuf>), String> {
-        let cfg_snap = self.ports.providers.cfg();
-        let cfg = &cfg_snap.mu.claude;
-        if !cfg.enabled {
-            return Err("Claude Code runtime is disabled (`[claude] enabled = false` in config.toml)".into());
-        }
-        let base_dir = mu_common::paths::Home::from_env().profile_home();
-        let cmd = resolve_command(cfg.command.as_deref(), &base_dir).ok_or_else(|| {
-            let name = cfg.command.as_deref().unwrap_or("claude");
-            format!("Claude Code CLI `{name}` not found. Install Claude Code or set `[claude] command` in config.toml.")
-        })?;
-        Ok((cmd, cfg.config_dir.clone()))
+        resolve_claude_env(&self.ports.providers.cfg())
     }
 
     /// Build a bounded, redacted context handoff from prior mu messages when starting a fresh CLI
@@ -1109,6 +1151,125 @@ mod tests {
         assert!(claude_rate_limit("rate_limit_error"));
         assert!(!claude_rate_limit("API Error: 529 overloaded_error"));
         assert!(!claude_rate_limit("tool failed: API Error: 429 from a different service"));
+    }
+
+    #[test]
+    fn maps_account_and_model_windows_without_losing_precision() {
+        let buckets = [
+            usage::Bucket { window: "weekly".into(), model: None, used_percent: 54.6, resets_at: Some(2000) },
+            usage::Bucket { window: "5h".into(), model: None, used_percent: 100.0, resets_at: Some(1500) },
+            usage::Bucket { window: "weekly".into(), model: Some("Opus".into()), used_percent: 18.0, resets_at: None },
+            usage::Bucket {
+                window: "weekly".into(),
+                model: Some("Sonnet".into()),
+                used_percent: 22.0,
+                resets_at: Some(900),
+            },
+        ];
+        let windows = usage_windows(&buckets, 1000);
+        let shown: Vec<_> = windows.iter().map(|w| (w.label.as_str(), w.used_percent, w.resets_in.as_secs())).collect();
+        assert_eq!(shown, [("5h", 100.0, 500), ("7d", 54.6, 1000), ("7d Opus", 18.0, 0), ("7d Sonnet", 22.0, 0)]);
+    }
+
+    #[test]
+    fn claude_quota_refreshes_without_a_turn_and_follows_the_runtime() {
+        async fn wait_for_percent(events: &mut UnboundedReceiver<AgentEvent>, percent: f64) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(event) = events.recv().await {
+                    if let AgentEvent::Status(s) = event
+                        && let Some(u) = s.usage
+                        && u.windows.iter().any(|w| w.label == "5h" && w.used_percent == percent)
+                    {
+                        assert!(s.model_id.starts_with("claude-code/"));
+                        assert!(s.subscription);
+                        return;
+                    }
+                }
+                panic!("the event channel closed");
+            })
+            .await
+            .expect("the status driver reports the new Claude Code quota");
+        }
+
+        run(async {
+            let dir = tmp_dir();
+            let fake = dir.join("fake-claude");
+            mu_testutil::write_executable(
+                &fake,
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"subtype":"get_usage"'*)
+      IFS= read -r percent < "${CLAUDE_CONFIG_DIR:?}/percent" || exit 1
+      if [ "$percent" = none ]; then
+        printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"rate_limits_available":false}}}\n' "$id"
+        continue
+      fi
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"subscription_type":"pro","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":%s,"utilization_precise":%s,"resets_at":"2099-01-01T00:00:00Z"}}}}}\n' "$id" "$percent" "$percent"
+      ;;
+    *) exit 1 ;;
+  esac
+done
+"#,
+            );
+            let percent_path = dir.join("percent");
+            std::fs::write(&percent_path, "42\n").unwrap();
+            let mut cfg = Configs::default();
+            cfg.mu.claude.command = Some(fake.display().to_string());
+            cfg.mu.claude.config_dir = Some(dir.clone());
+            let (mut a, mut events) = agent_with(vec![], cfg);
+            let (peeked, mut peeks) = unbounded_channel();
+            {
+                let mut quota = a.costs.quota.borrow_mut();
+                quota.enabled = true;
+                quota.set_peek(Rc::new(move || {
+                    let _ = peeked.send(());
+                    Box::pin(async { None })
+                }));
+            }
+            a.install_claude_quota();
+            a.set_model("claude-code-proxy/example");
+            a.watch_quota();
+            tokio::time::timeout(Duration::from_secs(10), peeks.recv())
+                .await
+                .expect("a similarly named gateway provider does not use Claude Code")
+                .unwrap();
+
+            a.set_model("claude-code/sonnet");
+            wait_for_percent(&mut events, 42.0).await;
+            a.set_model("claude-code/opus");
+            assert_eq!(a.snapshot().usage.unwrap().windows[0].used_percent, 42.0);
+            std::fs::write(&percent_path, "72\n").unwrap();
+            a.refresh_status().await;
+            wait_for_percent(&mut events, 72.0).await;
+            assert!(a.messages.is_empty());
+
+            a.set_model("claude-code-proxy/example");
+            assert!(a.snapshot().usage.is_none());
+            tokio::time::timeout(Duration::from_secs(10), peeks.recv())
+                .await
+                .expect("switching away resumes the gateway quota source")
+                .unwrap();
+
+            let mut saved = SessionFile::create(&a.cwd, None).unwrap();
+            saved.model_change("claude-code/sonnet");
+            let path = saved.path.clone();
+            drop(saved);
+            a.model.model = ModelSpec::unselected();
+            a.sync_model_state();
+            std::fs::write(&percent_path, "98\n").unwrap();
+            assert!(a.load_session(&path).await);
+            wait_for_percent(&mut events, 98.0).await;
+            std::fs::write(&percent_path, "none\n").unwrap();
+            a.refresh_status().await;
+            mu_testutil::wait_until("no plan limits", || !a.snapshot().subscription).await;
+            assert!(a.snapshot().usage.is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+        });
     }
 
     #[test]

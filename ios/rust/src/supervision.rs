@@ -266,8 +266,10 @@ mod tests {
                         let reply = serde_json::json!({
                             "stats": UsageStats::default(), "host": "box",
                             "limits": {"fetched_at": 0, "accounts": [{
-                                "source": "gateway", "fetched_at": 0, "provider": "demo",
-                                "limits": [{"id": "5h", "label": "5 hours", "used_fraction": used}],
+                                "source": "codex", "fetched_at": 0, "provider": "claude-code",
+                                "account_label": "dev@example.com",
+                                "limits": [{"id": "claude-code-5h", "label": "Claude Code", "window_label": "5h",
+                                            "used_fraction": used, "resets_at": 1797869400000_i64}],
                             }]},
                         });
                         let _ = send(to_line(&AgentLine::HostReply { id, result: Ok(reply) })).await;
@@ -367,7 +369,12 @@ mod tests {
     #[test]
     fn usage_refreshes_limits_instead_of_returning_the_cached_value() {
         let (_rt, _, client) = connected();
-        assert_eq!(client.usage().unwrap().limits[0].used_percent, Some(75.0));
+        let summary = client.usage().unwrap();
+        let row = &summary.limits[0];
+        assert_eq!(row.account, "dev@example.com");
+        assert_eq!(row.label, "Claude Code · 5h");
+        assert_eq!(row.used_percent, Some(75.0));
+        assert_eq!(row.resets_at, Some(1_797_869_400_000));
     }
 
     #[test]

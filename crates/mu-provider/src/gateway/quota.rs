@@ -51,7 +51,7 @@ pub fn parse_usage(body: &str, provider: &str, now_ms: i64) -> Option<ProviderUs
 }
 
 /// Reads the usage of a key (`antigravity/gemini`) from a local program instead of the gateway. `None`: the
-/// read failed.
+/// read failed. A successful local read with no windows means the account has no subscription limits.
 pub type LocalFn = Rc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<ProviderUsage>>>>>;
 
 pub enum Fetch {
@@ -199,14 +199,17 @@ impl QuotaTracker {
 
     /// The windows for `provider`, if the last fetch was for it.
     pub fn usage_for(&self, provider: &str) -> Option<ProviderUsage> {
-        self.usage.clone().filter(|q| q.provider == provider)
+        self.usage.as_ref().filter(|q| q.provider == provider && !q.windows.is_empty()).cloned()
     }
 
     /// Whether `provider` bills a subscription. Every request goes through the gateway, which reports
     /// usage windows only for subscription (OAuth) accounts; a provider that keeps answering without
     /// any is metered by API key. Assumed subscription until that is known.
     pub fn is_subscription(&self, provider: &str) -> bool {
-        self.usage_for(provider).is_some() || self.failures < 3
+        match self.usage.as_ref().filter(|q| q.provider == provider) {
+            Some(q) => !q.windows.is_empty() || self.local_for(provider).is_none(),
+            None => self.failures < 3,
+        }
     }
 
     /// The provider changed: what was learned about the old one no longer applies.

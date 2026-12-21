@@ -582,6 +582,7 @@ impl Agent {
         }
         self.install_antigravity_quota();
         self.install_codex_quota();
+        self.install_claude_quota();
         self.sync_model_state();
         let providers = self.ports.providers.clone();
         let mut discovery = tokio::task::spawn_local(async move { providers.refresh_direct_models(false).await });
@@ -821,7 +822,12 @@ impl Agent {
                 self.model.chain = chain;
             }
         }
-        if old.mu.github != new.mu.github {
+        let claude_enabled_changed =
+            self.model.model.is_claude_code() && old.mu.claude.enabled != new.mu.claude.enabled;
+        if claude_enabled_changed {
+            self.sync_model_state();
+        }
+        if claude_enabled_changed || old.mu.github != new.mu.github {
             self.emit_status();
         }
     }

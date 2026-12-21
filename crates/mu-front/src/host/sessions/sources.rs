@@ -389,11 +389,20 @@ impl Worker {
 
     async fn attempt(&self, asked: Instant, probe: bool, refresh: &mut watch::Receiver<()>) -> Run {
         let Some(mut process) = Process::spawn(&self.home, &self.argv, probe) else { return Run::Poll(None, false) };
-        let result = self.read(asked, probe, &mut process.child, refresh).await;
+        let Some(stdout) = process.child.stdout.take() else { return Run::Poll(None, false) };
+        let mut records = Records { reader: BufReader::new(stdout), line: Vec::new() };
+        let result = self.read(asked, probe, &mut process.child, &mut records, refresh).await;
         if probe {
-            // EOF lets `mu remote rows` clean up the transports it put into their own process groups.
+            // A final frame must not block or break the pipe before the watcher can clean up on stdin EOF.
             drop(process.child.stdin.take());
-            if timeout(CLOSE_WAIT, process.child.wait()).await.is_err() {
+            let close = async {
+                let mut sink = tokio::io::sink();
+                tokio::select! {
+                    status = process.child.wait() => status,
+                    _ = tokio::io::copy(&mut records.reader, &mut sink) => process.child.wait().await,
+                }
+            };
+            if timeout(CLOSE_WAIT, close).await.is_err() {
                 mu_base::process::kill_group(process.pgid, libc::SIGTERM);
                 let _ = timeout(CLOSE_WAIT, process.child.wait()).await;
             }
@@ -401,10 +410,15 @@ impl Worker {
         result
     }
 
-    async fn read(&self, asked: Instant, probe: bool, child: &mut Child, refresh: &mut watch::Receiver<()>) -> Run {
-        let Some(stdout) = child.stdout.take() else { return Run::Poll(None, false) };
+    async fn read(
+        &self,
+        asked: Instant,
+        probe: bool,
+        child: &mut Child,
+        records: &mut Records,
+        refresh: &mut watch::Receiver<()>,
+    ) -> Run {
         let deadline = Timer::now() + SOURCE_WAIT;
-        let mut records = Records { reader: BufReader::new(stdout), line: Vec::new() };
         let mut out = String::new();
         if probe {
             let first = tokio::select! {
@@ -418,7 +432,7 @@ impl Worker {
             if let Some(value) = first.as_deref().and_then(|line| serde_json::from_str::<Value>(line).ok())
                 && value.get("watch").and_then(Value::as_u64) == Some(1)
             {
-                return self.stream(asked, value, child, &mut records, refresh).await;
+                return self.stream(asked, value, child, records, refresh).await;
             }
             drop(child.stdin.take());
             out = first.unwrap_or_default();
@@ -427,7 +441,7 @@ impl Worker {
         let collect = async {
             let read = async {
                 let remaining = MAX_SOURCE_BYTES - out.len();
-                let got = records.reader.take(remaining as u64 + 1).read_to_string(&mut out).await?;
+                let got = (&mut records.reader).take(remaining as u64 + 1).read_to_string(&mut out).await?;
                 if got > remaining {
                     return Err(output_too_large());
                 }

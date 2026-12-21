@@ -2,7 +2,7 @@
 
 use mu_claude::{
     Client, HostReply, HostRequestKind, Inbound, PromptPriority, Readiness, SpawnOpts, StreamFrame, UserMessage,
-    complete_once, probe_readiness,
+    complete_once, probe_readiness, usage,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -71,6 +71,69 @@ done
         other => panic!("expected Ready, got {other:?}"),
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn usage_uses_only_control_requests_and_closes_on_success_and_failure() {
+    let dir = temp_dir("usage");
+    let fake = write_fake_script(
+        &dir,
+        "claude-usage",
+        r#"#!/bin/sh
+case "$CLAUDE_CONFIG_DIR" in
+  "$(dirname "$0")/success"|"$(dirname "$0")/failure") ;;
+  *) exit 1 ;;
+esac
+for flag in --setting-sources= --strict-mcp-config --safe-mode --no-session-persistence; do
+  case " $* " in *" $flag "*) ;; *) exit 2 ;; esac
+done
+case " $* " in *" --mcp-config "*|*" --replay-user-messages "*) exit 3 ;; esac
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$CLAUDE_CONFIG_DIR/requests"
+  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"account":{"email":"test@example.com"}}}}\n' "$id"
+      ;;
+    *'"subtype":"get_usage"'*)
+      if [ "${CLAUDE_CONFIG_DIR##*/}" = failure ]; then
+        printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"quota read failed"}}\n' "$id"
+      else
+        printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"subscription_type":"pro","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":23}}}}}\n' "$id"
+      fi
+      ;;
+    *) exit 4 ;;
+  esac
+done
+: > "$CLAUDE_CONFIG_DIR/closed"
+"#,
+    );
+    for variant in ["success", "failure"] {
+        let config = dir.join(variant);
+        std::fs::create_dir(&config).expect("mkdir");
+        let result = usage::fetch(&fake, Some(&config)).await;
+        if variant == "success" {
+            let report = result.expect("usage probe").expect("subscription report");
+            assert_eq!(report.plan.as_deref(), Some("pro"));
+            assert_eq!(report.email.as_deref(), Some("test@example.com"));
+            assert_eq!(
+                report.buckets,
+                vec![usage::Bucket { window: "5h".into(), model: None, used_percent: 23.0, resets_at: None }]
+            );
+        } else {
+            let err = result.expect_err("control error should propagate");
+            assert!(format!("{err:#}").contains("quota read failed"));
+        }
+        assert!(config.join("closed").is_file(), "child did not finish after stdin closed");
+        let transcript = std::fs::read_to_string(config.join("requests")).expect("control transcript");
+        let frames: Vec<Value> =
+            transcript.lines().map(|line| serde_json::from_str(line).expect("JSON frame")).collect();
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|f| f["type"] == "control_request"));
+        assert_eq!(frames[0]["request"], json!({"subtype": "initialize"}));
+        assert_eq!(frames[1]["request"], json!({"subtype": "get_usage", "skip_behaviors": true}));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

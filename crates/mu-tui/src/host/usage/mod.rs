@@ -15,9 +15,11 @@ fn query(local: &Rc<Local>, args: Value) -> Answer {
     let profile = local.profile_home.clone();
     let peek = local.providers.gateway_peek_fn();
     let start = local.plugins.gateway_start();
-    let agy_config = local.providers.cfg().mu.antigravity.command.clone();
-    let codex_enabled = local.providers.cfg().mu.codex.enabled;
-    let codex_config = local.providers.cfg().mu.codex.command.clone();
+    let cfg = local.providers.cfg();
+    let agy_config = cfg.mu.antigravity.command.clone();
+    let codex_enabled = cfg.mu.codex.enabled;
+    let codex_config = cfg.mu.codex.command.clone();
+    let claude = cfg.mu.claude.clone();
     pending(args, move |args: UsageArgs| async move {
         let now = jiff::Timestamp::now().as_millisecond();
         let stats_home = profile.clone();
@@ -49,9 +51,24 @@ fn query(local: &Rc<Local>, args: Value) -> Answer {
                     None => start().await,
                 }
             };
-            let refreshed =
-                limits::refresh_limits(&profile, endpoint, agy.as_deref(), codex.as_deref(), limits.as_ref(), now)
-                    .await;
+            let gateway = limits::fetch_gateway(endpoint, now);
+            let claude = limits::fetch_claude_code(
+                &profile,
+                claude.enabled,
+                claude.command.as_deref(),
+                claude.config_dir.as_deref(),
+                now,
+            );
+            let refreshed = limits::refresh_limits(
+                &profile,
+                gateway,
+                agy.as_deref(),
+                codex.as_deref(),
+                claude,
+                limits.as_ref(),
+                now,
+            )
+            .await;
             limits = refreshed.snapshot;
             if limits.is_some() || refreshed.limits_error.is_some() {
                 limits_error = refreshed.limits_error;
