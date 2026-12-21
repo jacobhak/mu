@@ -438,7 +438,7 @@ mod tests {
             tokio::sync::watch::channel(crate::Snapshot { request: Some(request), ..Default::default() });
         let (input, _actions) = mpsc::channel(1);
         let task = client.runtime.spawn(std::future::pending());
-        client.state.lock().unwrap().session = Some(crate::Session { task, input, view, attach: Default::default() });
+        client.state.lock().unwrap().session = Some(crate::Session { task, input, view });
         client
     }
 

@@ -327,13 +327,6 @@ pub fn load_remotes() -> BTreeMap<String, MuRemote> {
     remotes
 }
 
-/// Check for session sources without loading model and provider configuration.
-pub fn has_session_sources() -> bool {
-    let (mut table, remotes) = load_config_with_remotes(&paths::Home::from_env(), &mut Vec::new());
-    let sessions: mu::MuSessions = table.remove("sessions").and_then(|v| v.try_into().ok()).unwrap_or_default();
-    sessions.sources_for(!remotes.is_empty()).iter().any(|source| !source.is_empty())
-}
-
 fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
     let (table, remote) = load_config_with_remotes(home, warn);
     let section =

@@ -8,7 +8,6 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     }
     private static var pendingStarts: Set<Start> = []
     private let recents: RecentDirectories
-    private let destination: String
     private let onStarted: (Agent) -> Void
     private let field = UITextField()
     private let table = UITableView(frame: .zero, style: .plain)
@@ -21,9 +20,8 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     private var closing = false
     private var pending: DispatchWorkItem?
 
-    init(recents: RecentDirectories, destination: String = "", onStarted: @escaping (Agent) -> Void) {
+    init(recents: RecentDirectories, onStarted: @escaping (Agent) -> Void) {
         self.recents = recents
-        self.destination = destination
         self.onStarted = onStarted
         super.init(nibName: nil, bundle: nil)
         title = "New Agent"
@@ -51,7 +49,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         folder.adjustsFontForContentSizeCategory = true
         folder.accessibilityTraits.insert(.header)
         let host = UILabel()
-        host.text = destination.isEmpty ? (AppModel.shared.isDemo ? "Sample workspace" : "Connected host") : destination
+        host.text = AppModel.shared.isDemo ? "Sample workspace" : "Connected host"
         host.font = MobileStyle.summary
         host.adjustsFontForContentSizeCategory = true
         host.textColor = .secondaryLabel
@@ -62,8 +60,8 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         place.alignment = .firstBaseline
         host.textAlignment = .right
 
-        field.placeholder = destination.isEmpty ? "/path/to/folder" : "Default folder on host"
-        field.text = recents.all.first ?? (destination.isEmpty ? "~/" : "")
+        field.placeholder = "/path/to/folder"
+        field.text = recents.all.first ?? "~/"
         field.borderStyle = .roundedRect
         field.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         field.accessibilityLabel = "Folder on this host"
@@ -118,7 +116,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
             table.trailingAnchor.constraint(equalTo: top.trailingAnchor),
             table.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
-        if recents.all.isEmpty, destination.isEmpty {
+        if recents.all.isEmpty {
             textChanged()
         } else {
             showRecents()
@@ -148,8 +146,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     private func showRecents() {
         generation += 1
         pending?.cancel()
-        // Destination folders are not listed by the gateway; only show recents for this destination.
-        setStatus(destination.isEmpty ? nil : "Enter the full path, or leave it blank for the default folder.")
+        setStatus(nil)
         showSuggestions(recents.all, title: "Recent folders")
     }
 
@@ -162,7 +159,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
 
     private func textChanged() {
         guard !starting else { return }
-        guard destination.isEmpty, !typed.isEmpty else {
+        guard !typed.isEmpty else {
             showRecents()
             return
         }
@@ -193,7 +190,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     private func start() {
         guard !starting, !closing else { return }
         let dir = typed
-        guard !dir.isEmpty || !destination.isEmpty else {
+        guard !dir.isEmpty else {
             setStatus("Enter a folder")
             return
         }
@@ -209,7 +206,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         table.isUserInteractionEnabled = false
         view.endEditing(true)
         navigationItem.rightBarButtonItem?.isEnabled = false
-        let announcement = destination.isEmpty ? "Starting an agent in \(dir)" : "Starting an agent on \(destination)"
+        let announcement = "Starting an agent in \(dir)"
         setProgress(announcement)
         UIAccessibility.post(notification: .announcement, argument: announcement)
         Lifecycle.start(cwd: dir) { [weak self, recents] result in
@@ -267,7 +264,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         pending?.cancel()
         field.text = suggestions[indexPath.row]
         field.resignFirstResponder()
-        if destination.isEmpty { setStatus(nil) }
+        setStatus(nil)
         tableView.reloadData()
     }
 }

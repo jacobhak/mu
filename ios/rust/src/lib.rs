@@ -1,7 +1,7 @@
 mod conversation;
 #[cfg(any(test, feature = "demo"))]
 mod demo;
-mod gateway;
+mod host_update;
 mod inspect;
 mod lifecycle;
 mod presentations;
@@ -171,52 +171,25 @@ fn failed(message: impl std::fmt::Display) -> MobileError {
     MobileError::Failed { message: message.to_string() }
 }
 
-/// Where agents are: on the SSH host itself, or at a destination its session sources reach.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Route {
-    Direct,
-    Remote(String),
-}
-
 struct Host {
     connection: ssh::Connection,
     profile: String,
-    route: Route,
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The attach command of the session in a remote destination, once the gateway has named it.
-type AttachSlot = Arc<Mutex<Option<String>>>;
-
 impl Host {
-    fn at(&self, route: Route) -> Host {
-        Host { connection: self.connection.clone(), profile: self.profile.clone(), route }
-    }
-
     async fn run(
         &self,
         id: String,
         take: bool,
         input: mpsc::Receiver<wire::Action>,
         state: watch::Sender<Snapshot>,
-        slot: AttachSlot,
     ) -> anyhow::Result<()> {
-        let (this, id, slot) = (self, &id, &slot);
-        let connect = move |hello| async move {
-            timeout(CONNECT_TIMEOUT, async {
-                let connection = &this.connection;
-                let command = match &this.route {
-                    Route::Direct => ssh::attach_command(&this.profile, id)?,
-                    Route::Remote(name) => {
-                        let command = gateway::attach_command(connection, &this.profile, name, id).await?;
-                        *slot.lock().unwrap() = Some(command.clone());
-                        command
-                    }
-                };
-                connection.stream(command, Some(hello)).await
-            })
-            .await?
+        let command = ssh::attach_command(&self.profile, &id)?;
+        let connect = |hello| {
+            let stream = self.connection.stream(command.clone(), Some(hello));
+            async move { timeout(CONNECT_TIMEOUT, stream).await? }
         };
         wire::run(connect, take, input, state).await
     }
@@ -226,7 +199,6 @@ struct Session {
     task: JoinHandle<()>,
     input: mpsc::Sender<wire::Action>,
     view: watch::Receiver<Snapshot>,
-    attach: AttachSlot,
 }
 
 impl Drop for Session {
@@ -329,7 +301,7 @@ impl MobileClient {
         profile: String,
     ) -> Result<lifecycle::Overview, MobileError> {
         let connection = ssh::Connection::new(self.identity.clone(), host, port, user, pin);
-        let host = Arc::new(Host { connection, profile, route: Route::Direct });
+        let host = Arc::new(Host { connection, profile });
         *self.state.lock().unwrap() = ClientState::default();
         let agents = self
             .runtime
@@ -349,10 +321,8 @@ impl MobileClient {
         let (input, actions) = mpsc::channel(16);
         let (output, mut view) = watch::channel(Snapshot { status: "Connecting…".into(), ..Default::default() });
         view.mark_changed();
-        let attach = AttachSlot::default();
-        let slot = attach.clone();
         let task = self.runtime.spawn(async move {
-            let result = host.run(id, take, actions, output.clone(), slot).await;
+            let result = host.run(id, take, actions, output.clone()).await;
             output.send_modify(|s| {
                 s.reconnecting = false;
                 s.paused = false;
@@ -367,7 +337,7 @@ impl MobileClient {
                 };
             });
         });
-        state.session = Some(Session { task, input, view, attach });
+        state.session = Some(Session { task, input, view });
         Ok(())
     }
 
@@ -443,7 +413,7 @@ mod tests {
         let (output, view) = watch::channel(Snapshot::default());
         let (input, _actions) = mpsc::channel(1);
         let task = client.runtime.spawn(std::future::pending());
-        client.state.lock().unwrap().session = Some(Session { task, input, view, attach: AttachSlot::default() });
+        client.state.lock().unwrap().session = Some(Session { task, input, view });
         assert!(client.changed_snapshot().is_none());
         output.send_modify(|s| s.rows.push(Row::text("assistant", "hello")));
         assert_eq!(client.changed_snapshot().unwrap().rows[0].text, "hello");
@@ -462,7 +432,7 @@ mod tests {
         let task = client.runtime.spawn(async move {
             drop(actions.recv().await.unwrap());
         });
-        client.state.lock().unwrap().session = Some(Session { task, input, view, attach: AttachSlot::default() });
+        client.state.lock().unwrap().session = Some(Session { task, input, view });
         assert!(client.prompt("keep this draft".into()).is_err());
     }
 

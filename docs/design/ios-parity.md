@@ -4,7 +4,7 @@ Compare the [desktop guide](../desktop-app.md). **Adapted** means the mobile wor
 
 | Workflow | Mobile coverage |
 | --- | --- |
-| Install and update | Adapted: opt-in Xcode builds. Distribution, automatic updates and host software maintenance are deferred. |
+| Install and update | Adapted: install the app separately. Check and update mu on the connected SSH host from Agents. |
 | Start, attach, observe, detach and stop | Adapted: agents run on the SSH host and survive app exit. Only explicit lifecycle actions stop agents. |
 | Search, resume and rename | Adapted: live list and recent directory history rather than a global session archive. |
 | Profiles and accounts | Adapted: saved SSH endpoints with a mu profile and one device key. Host provider setup, OAuth and API key management are deferred. |
@@ -14,7 +14,7 @@ Compare the [desktop guide](../desktop-app.md). **Adapted** means the mobile wor
 | Pictures and documents | Adapted: Photos, camera, paste and Files input; bounded host file previews. Transcript Quick Look and drag-and-drop are deferred. |
 | Questions, approvals and plans | Adapted: inline request controls, image and document viewer and confirmed web links. Opening arbitrary remote files in another app is deferred. |
 | Live jobs and waiting agents | Adapted: foreground waiting indicators, haptics, job details and usage. Todo progress, job attention chips, recent job output (last 40 lines as the agent streams it) and stopping a running job are adapted. Full command output history, child transcripts and parked plans are deferred. |
-| Remote agents | Adapted: SSH is the entry point; moving sessions, managing trusted destinations and upgrading remote software are deferred. |
+| Remote agents | Adapted: connect directly over SSH. Moving sessions and managing the host’s own remotes are not supported. |
 | Change review | Adapted: branch or working tree diff, navigation between changes, selected excerpts with line numbers in the session draft, folder browser and file view. |
 | GitHub | Deferred: linked references, pull request list, checks, threads, commits, files changed, comments, reviews, editing, merge and stack operations. |
 | Notifications | Deferred: background delivery, scheduled prompts and GitHub notifications. |

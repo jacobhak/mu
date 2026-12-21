@@ -106,8 +106,6 @@ for kind in "$@"; do
     journey "$kind-artifact" -MuSmoke "$port" "$pin" -MuArtifact
     journey "$kind-review" -MuSmoke "$port" "$pin" -MuReview
     journey "$kind-terminals" -MuSmoke "$port" "$pin" -MuSmokeLifecycle
-    journey "$kind-gateway" -MuSmoke "$port" "$pin" -MuGateway
-    journey "$kind-gateway-review" -MuSmoke "$port" "$pin" -MuGateway -MuReview
     journey "$kind-banner" -MuSmoke "$port" "$pin" -MuSplit -MuBanner
     journey "$kind-split" -MuSmoke "$port" "$pin" -MuSplit
     journey "$kind-resume" -MuSmoke "$port" "$pin" -MuResume

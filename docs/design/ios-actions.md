@@ -27,7 +27,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | chat.model_picker composer.ChipWanted chip.Model | ComposerDecisionsUITests.testModelSheetSearchesTheWholeCatalogueAndSwitches | Search models and switch the session. |
 | chat.mode_picker chip.Mode | excluded | Slash modes do not replace the desktop permission-mode picker. |
 | chat.folder_picker | DraftAgentViewController.textChanged | Complete a remote working directory when starting an agent. |
-| chat.host_picker | AgentsViewController.updateDestinationMenu | Choose the destination before starting a draft. |
+| chat.host_picker | ConnectViewController.fill | Choose a saved SSH connection before starting a draft. |
 | chat.toggle_todo | SessionViewController.showProgress | Open progress in a sheet rather than a tile overlay. |
 | chat.preview_attachment composer.Preview | ComposerDecisionsUITests.testAttachmentPreviewZoomsAndRemoves | Open an attached image before sending. |
 | chat.toggle_grow | SessionViewController.openEditor | Expand to the full-screen editor. |
@@ -162,7 +162,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | window.quit | excluded | iOS manages app termination and backgrounding. |
 | system.Hide system.HideOthers system.ShowAll | excluded | Cross-app visibility belongs to the system app switcher. |
 | system.Minimize system.FullScreen | excluded | Window presentation is controlled by iPadOS or iOS. |
-| system.Updates | excluded | Xcode-installed builds do not run the desktop updater. |
+| system.Updates | AgentLifecycleUITests.testInstallHostUpdate | Software Update manages the SSH host, not the mobile app. |
 | system.Usage view.Usage | Workspace.keyUsage | Open usage for the current host. |
 | usage.Refresh | InspectionUsage.reload | Reload the usage summary. |
 | usage.Tab usage.NextTab usage.PrevTab | excluded | Usage shows combined sections instead of limits, costs and tokens tabs. |
@@ -170,7 +170,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | view.Session | SessionViewController.apply | Follow the live session transcript. |
 | session.StartAgent | DraftAgentViewController.start | Launch an agent in the selected directory. |
 | session.CancelStart | excluded | The launch sheet cannot cancel an in-flight start. |
-| session.PickedHost | AgentsViewController.choose | Select a destination before creating the agent. |
+| session.PickedHost | ConnectViewController.fill | Select the host on the connection screen. |
 | session.Picker | SessionViewController.chooseCommand | Search supported commands in a sheet; individual desktop pickers are listed separately. |
 | session.Attach | SessionViewController.attach | Attach over the selected SSH connection. |
 | session.Notify | Workspace.refreshBanner | Show foreground attention banners, without OS background notifications. |
@@ -190,7 +190,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.QuickLook | ConversationFlowUITests.testPromptImageOpensFromTranscript | Preview images attached to prompts, not tool output. |
 | session.QuickLookFile | ConversationFlowUITests.testPresentedArtifactsAndNativeChartsStayVisibleOnReplay | Open a presented image at full size. |
 | session.HostFileWritten | excluded | The file viewer is read-only and has no write-back event. |
-| session.Remote | AgentsViewController.updateDestinationMenu | List host destinations when the menu opens, separately from the desktop remote command. |
+| session.Remote | excluded | Connect directly instead of listing another host’s session sources. |
 | session.Move | excluded | The workspace cannot transfer sessions between hosts. |
 | dock.Ask | ComposerDecisionsUITests.testSeveralQuestionsAreAnsweredInTheirOwnSheet | Answer multiple pending questions in one sheet. |
 | dock.Approve | ComposerDecisionsUITests.testLongApprovalIsReadInFullAndAllowed | Review the full command and approve once. |
@@ -213,8 +213,8 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | mcp.Reconnect mcp.Test | excluded | No connection or diagnostic actions for MCP servers. |
 | mcp.Login | excluded | No OAuth flow for MCP servers. |
 | mcp.Remove | excluded | No host server removal action. |
-| updates.Check | excluded | No installed desktop version checks on the phone. |
-| updates.All updates.One | excluded | Cannot upgrade one or all installations from the device. |
+| updates.Check updates.One | AgentLifecycleUITests.testInstallHostUpdate | Check and update mu on the connected host. |
+| updates.All | excluded | Only one SSH connection is active at a time. |
 | view.Agents | AgentsViewController.applyFilter | Browse live agents and recent sessions. |
 | view.Jobs | InspectionJobs.InspectionJobsController | Inspect the session's background jobs. |
 | view.Review | ReviewFeedbackUITests.testQuotingReviewLinesKeepsTheDraftAndSendsNothing | Inspect changes and quote selected lines. |

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
-use crate::{Agent, Host, MobileClient, MobileError, Route, failed, gateway, ssh};
+use crate::{Agent, Host, MobileClient, MobileError, failed, ssh};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,10 +33,8 @@ pub struct AgentStatus {
     pub state: String,
     /// The host name of the connection that controls the agent; empty when none does.
     pub controller: String,
-    /// What the destination offers for this agent, from `cancel`, `restart` and `stop`.
+    /// Actions the host offers for this agent, from `cancel`, `restart` and `stop`.
     pub actions: Vec<String>,
-    /// Why the agent cannot be opened; empty when it can.
-    pub note: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -53,7 +51,6 @@ pub struct EndedSession {
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct Overview {
     pub agents: Vec<AgentStatus>,
-    pub sources: bool,
     pub ended: Vec<EndedSession>,
     /// Directories whose history could not be read. The live list is complete when this is nonempty.
     pub warnings: Vec<String>,
@@ -62,7 +59,8 @@ pub struct Overview {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Listing {
-    sources: bool,
+    #[serde(rename = "sources")]
+    _sources: Option<serde::de::IgnoredAny>,
     agents: Vec<ListRow>,
 }
 
@@ -93,7 +91,6 @@ pub(crate) fn parse_agents(text: &str) -> Result<Overview> {
             };
             AgentStatus {
                 actions: actions.iter().map(|a| (*a).to_owned()).collect(),
-                note: String::new(),
                 id: r.id,
                 title: r.title.unwrap_or_default(),
                 cwd: r.cwd,
@@ -103,7 +100,7 @@ pub(crate) fn parse_agents(text: &str) -> Result<Overview> {
             }
         })
         .collect();
-    Ok(Overview { agents, sources: listing.sources, ..Overview::default() })
+    Ok(Overview { agents, ..Overview::default() })
 }
 
 #[derive(Deserialize)]
@@ -119,8 +116,6 @@ struct WatchRow {
     title: Option<String>,
     cwd: String,
     state: String,
-    #[serde(default)]
-    note: String,
 }
 
 #[derive(Deserialize)]
@@ -225,50 +220,20 @@ pub(crate) async fn host_call(host: &Host, call: &str, args: Value) -> Result<Va
     host_call_in(host, None, call, args).await
 }
 
-async fn host_call_in(host: &Host, cwd: Option<&str>, call: &str, args: Value) -> Result<Value> {
-    let mut answers = host_calls(host, cwd, vec![(call.to_owned(), args)]).await?;
-    Ok(answers.remove(0))
-}
-
-/// Several calls in order on one `mu host --stdio` process: the host remembers what an earlier call listed.
-pub(crate) async fn host_calls(host: &Host, cwd: Option<&str>, calls: Vec<(String, Value)>) -> Result<Vec<Value>> {
-    let name = calls.first().map(|c| c.0.clone()).unwrap_or_default();
-    timeout(CALL_TIMEOUT * calls.len().max(1) as u32, async {
+pub(crate) async fn host_call_in(host: &Host, cwd: Option<&str>, call: &str, args: Value) -> Result<Value> {
+    timeout(CALL_TIMEOUT, async {
         let stream = host.connection.host_stream(&host.profile, cwd).await?;
-        exchange_many(stream, Via::Host, calls).await
+        exchange(stream, Via::Host, call, args).await
     })
     .await
-    .map_err(|_| anyhow!("{name} timed out after {}s", CALL_TIMEOUT.as_secs()))?
+    .map_err(|_| anyhow!("{call} timed out after {}s", CALL_TIMEOUT.as_secs()))?
 }
 
-/// Several calls in order on one `mu host --stdio --sources` process, which also runs the host's session sources.
-pub(crate) async fn gateway_calls(host: &Host, calls: Vec<(String, Value)>) -> Result<Vec<Value>> {
-    timeout(Duration::from_secs(60), gateway_calls_on(&host.connection, &host.profile, calls))
-        .await
-        .map_err(|_| anyhow!("the gateway's session sources did not answer in time"))?
-}
-
-/// `gateway_calls` on a connection that is already open.
-pub(crate) async fn gateway_calls_on(
-    connection: &ssh::Connection,
-    profile: &str,
-    calls: Vec<(String, Value)>,
-) -> Result<Vec<Value>> {
-    let stream = connection.gateway_stream(profile).await?;
-    exchange_many(stream, Via::Host, calls).await.map_err(|e| {
-        if format!("{e:#}").contains("closed the connection before answering") {
-            e.context("the SSH host's mu may be too old to act as a gateway (it needs `mu host --stdio --sources`)")
-        } else {
-            e
-        }
-    })
-}
-
-/// One host call answered by the agent an attach `command` reaches: the agent's machine, not the SSH host.
+/// One host call answered directly by the agent over its attach stream.
 pub(crate) async fn observer_call(host: &Host, command: &str, call: &str, args: Value) -> Result<Value> {
     timeout(CALL_TIMEOUT, async {
         let stream = host.connection.command_stream(command).await?;
-        Ok(exchange_many(stream, Via::Observer, vec![(call.to_owned(), args)]).await?.remove(0))
+        exchange(stream, Via::Observer, call, args).await
     })
     .await
     .map_err(|_| anyhow!("{call} timed out after {}s", CALL_TIMEOUT.as_secs()))?
@@ -283,21 +248,12 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, line: &ClientLine) -> Result<()>
 
 /// How the hello presents the client: to a host process, or as a non-attending observer of an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Via {
+enum Via {
     Host,
     Observer,
 }
 
-#[cfg(test)]
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: S, call: &str, args: Value) -> Result<Value> {
-    Ok(exchange_many(stream, Via::Host, vec![(call.to_owned(), args)]).await?.remove(0))
-}
-
-pub(crate) async fn exchange_many<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    via: Via,
-    calls: Vec<(String, Value)>,
-) -> Result<Vec<Value>> {
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: S, via: Via, call: &str, args: Value) -> Result<Value> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader.take(REPLY_MAX_BYTES)).lines();
     let hello = ClientLine::Hello {
@@ -338,22 +294,19 @@ pub(crate) async fn exchange_many<S: AsyncRead + AsyncWrite + Unpin>(
         AgentLine::Error(e) => bail!("the host process refused the connection: {e}"),
         _ => bail!("the stream is not from a mu host process"),
     }
-    let mut answers = Vec::new();
-    for (n, (call, args)) in calls.into_iter().enumerate() {
-        let id = n as u64 + 1;
-        send(&mut writer, &ClientLine::Host { id, call: call.clone(), args }).await?;
-        let result = loop {
-            if let AgentLine::HostReply { id: got, result } = next().await?
-                && got == id
-            {
-                break result;
-            }
-        };
-        answers.push(result.map_err(|e| anyhow!("{call}: {e}"))?);
-    }
+    let id = 1;
+    send(&mut writer, &ClientLine::Host { id, call: call.to_owned(), args }).await?;
+    let result = loop {
+        if let AgentLine::HostReply { id: got, result } = next().await?
+            && got == id
+        {
+            break result;
+        }
+    };
+    let answer = result.map_err(|e| anyhow!("{call}: {e}"))?;
     // Best effort: the process also ends when the channel closes.
     let _ = send(&mut writer, &ClientLine::Detach).await;
-    Ok(answers)
+    Ok(answer)
 }
 
 async fn command(host: &Host, command: String) -> Result<String> {
@@ -386,23 +339,15 @@ impl MobileClient {
     /// Live rows only. History is requested separately when expanded or searched.
     pub fn agent_overview(&self) -> Result<Overview, MobileError> {
         let host = self.host()?;
-        match &host.route {
-            Route::Direct => self.block(host.connection.list(&host.profile)),
-            Route::Remote(name) => self.block(gateway::overview(&host, name)),
-        }
+        self.block(host.connection.list(&host.profile))
     }
 
     /// The workspace switcher needs neither agent actions nor discovery metadata.
     pub fn workspace_agents(&self) -> Result<Vec<AgentStatus>, MobileError> {
         let host = self.host()?;
         let watch: Watch = self.block(async {
-            match &host.route {
-                Route::Direct => {
-                    let cmd = format!("{} --watch-states", ssh::list_command(&host.profile)?);
-                    serde_json::from_str(&command(&host, cmd).await?).context("unreadable workspace states")
-                }
-                Route::Remote(name) => gateway::ask(&host, json!({"op":"watch", "remote":name})).await,
-            }
+            let cmd = format!("{} --watch-states", ssh::list_command(&host.profile)?);
+            serde_json::from_str(&command(&host, cmd).await?).context("unreadable workspace states")
         })?;
         Ok(watch
             .agents
@@ -412,7 +357,6 @@ impl MobileClient {
                 title: r.title.unwrap_or_default(),
                 cwd: r.cwd,
                 state: r.state,
-                note: r.note,
                 actions: Vec::new(),
                 started: 0,
                 controller: String::new(),
@@ -423,9 +367,6 @@ impl MobileClient {
     /// Refresh history after showing the live list, without listing agents again.
     pub fn with_recent(&self, overview: Overview, dirs: Vec<String>) -> Result<Overview, MobileError> {
         let host = self.host()?;
-        if host.route != Route::Direct {
-            return Ok(overview);
-        }
         let mut unique = Vec::new();
         for dir in dirs {
             if !dir.trim().is_empty() && !unique.contains(&dir) {
@@ -448,9 +389,6 @@ impl MobileClient {
     /// Directories on the host that continue what was typed; a bare name is relative to the home directory.
     pub fn complete_directories(&self, partial: String) -> Result<Vec<String>, MobileError> {
         let host = self.host()?;
-        if let Route::Remote(name) = &host.route {
-            return Err(gateway::unsupported(name, "Directory completion"));
-        }
         self.block(async {
             let value = host_call(&host, "complete_dirs", json!(dir_query(&partial))).await?;
             serde_json::from_value(value).context("unreadable directory list")
@@ -460,45 +398,30 @@ impl MobileClient {
     /// Starts a new detached agent in `cwd` (`~` and `~/…` expand on the host).
     pub fn start_agent(&self, cwd: String) -> Result<Agent, MobileError> {
         let host = self.host()?;
-        match &host.route {
-            Route::Direct => self.block(start(&host, &cwd, None)),
-            Route::Remote(name) => self.block(gateway::start(&host, name, &cwd)),
-        }
+        self.block(start(&host, &cwd, None))
     }
 
     /// Resumes the ended session file `path` in `cwd`, or returns the live agent that already holds it.
     pub fn resume_session(&self, path: String, cwd: String) -> Result<Agent, MobileError> {
         let host = self.host()?;
-        if let Route::Remote(name) = &host.route {
-            return Err(gateway::unsupported(name, "Resuming an ended session"));
-        }
         self.block(start(&host, &cwd, Some(&path)))
     }
 
     /// Cancels the running turn; the agent stays.
     pub fn cancel_agent(&self, id: String) -> Result<(), MobileError> {
         let host = self.host()?;
-        if let Route::Remote(name) = &host.route {
-            return self.block(gateway::act(&host, name, &id, "cancel"));
-        }
         self.block(async { command(&host, ssh::agent_command(&host.profile, "cancel", &id)?).await.map(drop) })
     }
 
     /// Ends the agent process.
     pub fn stop_agent(&self, id: String) -> Result<(), MobileError> {
         let host = self.host()?;
-        if let Route::Remote(name) = &host.route {
-            return self.block(gateway::act(&host, name, &id, "stop"));
-        }
         self.block(async { command(&host, ssh::agent_command(&host.profile, "stop", &id)?).await.map(drop) })
     }
 
     /// Replaces the agent process with one from the installed `mu`, keeping its session.
     pub fn restart_agent(&self, id: String) -> Result<(), MobileError> {
         let host = self.host()?;
-        if let Route::Remote(name) = &host.route {
-            return Err(gateway::unsupported(name, "Restart"));
-        }
         self.block(async {
             let out = command(&host, ssh::restart_command(&host.profile, &id, RESTART_WAIT)?).await?;
             parse_restart(&out)
@@ -517,9 +440,7 @@ mod tests {
             {"id":"a","kind":"agent","cwd":"/a","state":"running","controller":"laptop","started":123},
             {"id":"b","kind":"tui","cwd":"/b","state":"waiting"}
         ]});
-        let result = parse_agents(&data.to_string()).unwrap();
-        assert!(result.sources);
-        let rows = result.agents;
+        let rows = parse_agents(&data.to_string()).unwrap().agents;
         assert_eq!(rows[0].controller, "laptop");
         assert_eq!(rows[0].actions, ["cancel", "restart", "stop"]);
         assert_eq!(rows[1].state, "waiting");
@@ -612,8 +533,9 @@ mod tests {
             panic!("not a host call")
         };
         let push = AgentLine::Pushed { name: "n".into(), data: Value::Null };
+        let stale = AgentLine::HostReply { id: id + 1, result: Ok(Value::Null) };
         let reply = AgentLine::HostReply { id, result: reply };
-        let out = format!("{}\n{}\n", to_line(&push), to_line(&reply));
+        let out = format!("{}\n{}\n{}\n", to_line(&push), to_line(&stale), to_line(&reply));
         w.write_all(out.as_bytes()).await.unwrap();
         let mut rest = vec![format!("{call} {args}")];
         while let Some(l) = lines.next_line().await.unwrap() {
@@ -626,7 +548,7 @@ mod tests {
     async fn a_host_call_sends_hello_then_call_then_detach_and_returns_the_reply() {
         let (client, server) = duplex(1 << 16);
         let peer = tokio::spawn(peer(server, Ok(json!(["~/code/"])), None));
-        let value = exchange(client, "complete_dirs", json!("~/c")).await.unwrap();
+        let value = exchange(client, Via::Host, "complete_dirs", json!("~/c")).await.unwrap();
         assert_eq!(value, json!(["~/code/"]));
         let rest = peer.await.unwrap();
         assert_eq!(rest[0], "complete_dirs \"~/c\"");
@@ -637,24 +559,24 @@ mod tests {
     async fn host_call_errors_name_the_call_the_refusal_or_the_lost_connection() {
         let (client, server) = duplex(1 << 16);
         let peer1 = tokio::spawn(peer(server, Err("no such thing".into()), None));
-        let e = exchange(client, "bogus", Value::Null).await.unwrap_err().to_string();
+        let e = exchange(client, Via::Host, "bogus", Value::Null).await.unwrap_err().to_string();
         assert_eq!(e, "bogus: no such thing");
         peer1.await.unwrap();
 
         let (client, server) = duplex(1 << 16);
         let peer2 = tokio::spawn(peer(server, Ok(Value::Null), Some(AgentLine::Error("go away".into()))));
-        let e = exchange(client, "x", Value::Null).await.unwrap_err().to_string();
+        let e = exchange(client, Via::Host, "x", Value::Null).await.unwrap_err().to_string();
         assert!(e.contains("refused") && e.contains("go away"), "{e}");
         peer2.await.unwrap();
 
         let (client, server) = duplex(1 << 16);
         let old = AgentLine::Hello { wire: 1, min_wire: Some(1), version: "old".into(), host: json!({}) };
         let peer3 = tokio::spawn(peer(server, Ok(Value::Null), Some(old)));
-        assert!(exchange(client, "x", Value::Null).await.is_err());
+        assert!(exchange(client, Via::Host, "x", Value::Null).await.is_err());
         peer3.await.unwrap();
 
         let (client, server) = duplex(1 << 16);
         drop(server);
-        assert!(exchange(client, "x", Value::Null).await.is_err());
+        assert!(exchange(client, Via::Host, "x", Value::Null).await.is_err());
     }
 }
