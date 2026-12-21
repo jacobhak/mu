@@ -7,6 +7,12 @@ use mu_session::session::{control, list, listen, owner};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+mod watch;
+
+pub fn watch_list(remote: bool) -> Result<i32> {
+    watch::run(remote)
+}
+
 fn started(s: &LiveSession) -> i64 {
     s.started.parse::<jiff::Timestamp>().map_or(0, |t| t.as_second())
 }

@@ -159,6 +159,15 @@ pub fn live_title(path: &Path, prompt_fallback: bool) -> Option<String> {
     read_fields(std::io::BufReader::new(file), Fields::LiveTitle)?.title
 }
 
+/// The desktop's untitled live rows use the same fallback as their recent-session cards.
+pub fn live_first_prompt(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+    std::io::BufReader::new(File::open(path).ok()?).lines().map_while(Result::ok).find_map(|line| {
+        let v: Value = serde_json::from_str(&line).ok()?;
+        (v["type"] == "message").then(|| prompt_text(v, false)).flatten().filter(|s| !s.is_empty())
+    })
+}
+
 fn read_session(path: PathBuf, roots_only: bool) -> Option<SessionInfo> {
     let modified = path.metadata().ok()?.modified().ok()?;
     let f = std::io::BufReader::new(File::open(&path).ok()?);
@@ -180,6 +189,21 @@ enum Fields {
     DesktopRecent,
 }
 
+fn prompt_text(mut entry: Value, mobile: bool) -> Option<String> {
+    if entry["message"]["role"] != "user" {
+        return None;
+    }
+    let Message::User { content, .. } = serde_json::from_value(entry["message"].take()).ok()? else { return None };
+    let plain = content.into_iter().find_map(|b| match b {
+        mu_base::message::Block::Text { text } if mobile => {
+            text.lines().map(str::trim).find(|s| !s.is_empty()).map(String::from)
+        }
+        mu_base::message::Block::Text { text } => Some(text.replace('\n', " ")),
+        _ => None,
+    })?;
+    Some(plain.chars().take(80).collect())
+}
+
 fn read_fields(f: impl std::io::BufRead, fields: Fields) -> Option<Header> {
     let roots_only = !matches!(fields, Fields::Full { roots_only: false } | Fields::LiveTitle);
     let mobile = matches!(fields, Fields::LiveTitle | Fields::MobileRecent);
@@ -198,22 +222,8 @@ fn read_fields(f: impl std::io::BufRead, fields: Fields) -> Option<Header> {
             Some("session") if roots_only && v["parentSession"].is_string() => return None,
             Some("session") => cwd = v["cwd"].as_str().map(PathBuf::from),
             Some("title_change") if !has_slot => title = slot_title(&v),
-            Some("message") if first_prompt.is_empty() && v["message"]["role"] == "user" => {
-                if let Ok(Message::User { content, .. }) = serde_json::from_value(v["message"].clone()) {
-                    first_prompt = content
-                        .iter()
-                        .find_map(|b| match b {
-                            mu_base::message::Block::Text { text } if mobile => {
-                                text.lines().map(str::trim).find(|s| !s.is_empty()).map(String::from)
-                            }
-                            mu_base::message::Block::Text { text } => Some(text.replace('\n', " ")),
-                            _ => None,
-                        })
-                        .unwrap_or_default()
-                        .chars()
-                        .take(80)
-                        .collect();
-                }
+            Some("message") if first_prompt.is_empty() => {
+                first_prompt = prompt_text(v, mobile).unwrap_or_default();
             }
             _ => {}
         }
@@ -251,9 +261,20 @@ pub fn list_recent_in(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>, l
 }
 
 /// Desktop cards use the whole first prompt only as a fallback. PRs come from the live roster.
-pub fn list_recent_rows_in(home: &paths::Home, cwd: &Path, limit: usize) -> Vec<SessionInfo> {
-    recent(session_files(home, cwd, None), None, limit, |path| {
+pub fn list_recent_rows_in(
+    home: &paths::Home,
+    cwd: &Path,
+    limit: usize,
+    live: &HashSet<String>,
+    cached: &[SessionInfo],
+) -> Vec<SessionInfo> {
+    let mut files = session_files(home, cwd, None);
+    files.retain(|p| !live.contains(&id_of(p)));
+    recent(files, None, limit, |path| {
         let modified = path.metadata().ok()?.modified().ok()?;
+        if let Some(row) = cached.iter().find(|r| r.path == path && r.modified == modified) {
+            return Some(row.clone());
+        }
         let f = std::io::BufReader::new(File::open(&path).ok()?);
         let Header { title, first_prompt, cwd } = read_fields(f, Fields::DesktopRecent)?;
         Some(SessionInfo { path, title, first_prompt, modified, cwd, prs: Default::default() })
@@ -474,7 +495,7 @@ mod tests {
         crate::session::prs::set_repo(&titled.path, Some(repo)).unwrap();
 
         let dirs = [cwd.to_path_buf()];
-        let desktop = list_recent_rows_in(&paths::Home::from_env(), cwd, 100);
+        let desktop = list_recent_rows_in(&paths::Home::from_env(), cwd, 100, &HashSet::new(), &[]);
         let named = desktop.iter().find(|s| s.path == titled.path).unwrap();
         assert_eq!(named.title.as_deref(), Some("A title"));
         assert!(named.first_prompt.is_empty() && named.prs == Default::default());
@@ -513,5 +534,12 @@ mod tests {
         assert_eq!(got[0].cwd.as_deref(), Some(cwd));
         assert!(list_recent_in(&home, cwd, Some(Path::new("/opt/other")), 3).is_empty());
         assert_eq!(list_recent_in(&home, cwd, None, 100).len(), 4);
+        let live = HashSet::from([id_of(&made[3])]);
+        let mut cached = list_recent_rows_in(&home, cwd, 1, &live, &[]);
+        assert_eq!(cached[0].path, made[2], "live files do not consume the history budget");
+        cached[0].title = Some("cached".into());
+        assert_eq!(list_recent_rows_in(&home, cwd, 1, &live, &cached)[0].title.as_deref(), Some("cached"));
+        cached[0].modified = std::time::UNIX_EPOCH;
+        assert_eq!(list_recent_rows_in(&home, cwd, 1, &live, &cached)[0].title, None);
     }
 }

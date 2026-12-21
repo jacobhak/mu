@@ -47,7 +47,13 @@ impl Places {
             .recent
             .iter()
             .filter_map(|s| s.cwd.clone().map(|cwd| (unix(s.modified), cwd)))
-            .chain(roster.local.iter().filter(|a| !a.cwd.is_empty()).map(|a| (a.started, PathBuf::from(&a.cwd))))
+            .chain(
+                roster
+                    .local
+                    .iter()
+                    .filter(|a| !a.cwd.is_empty())
+                    .map(|a| (a.started.max(a.modified.unwrap_or(0)), PathBuf::from(&a.cwd))),
+            )
             .collect();
         let remote = roster
             .remote

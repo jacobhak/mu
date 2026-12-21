@@ -17,8 +17,9 @@ use mu_base::events::{AgentEvent, Command};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
 use mu_base::wire::{
-    AgentLine, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, WIRE,
-    WireCommand, WireEvent, decode_line, event_line, hello_range, negotiate_wire, to_line,
+    AgentLine, ClientLine, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History, MIN_WIRE, RECEIPT_WIRE, Role,
+    SNAPSHOT_PAGE, SNAPSHOT_WIRE, WIRE, WireCommand, WireEvent, decode_line, event_line, hello_range, negotiate_wire,
+    to_line,
 };
 use mu_common::paths;
 use mu_common::rpc::{Framed, Line};
@@ -27,6 +28,7 @@ use mu_session::session::listen;
 use mu_session::session::owner;
 use mu_tui::host::Host;
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -77,6 +79,23 @@ struct Hello {
     attend: bool,
     history: History,
     snapshot: bool,
+    history_checkpoint: Option<String>,
+}
+
+/// The stored prefix depends on both the file and where the live turn starts.
+#[derive(PartialEq, Eq)]
+struct HistoryRevision {
+    path: PathBuf,
+    file: (u64, u64, u64),
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    base: Option<Option<String>>,
+    budget: usize,
+}
+
+struct HistoryCheckpoint {
+    revision: HistoryRevision,
+    token: String,
 }
 
 /// What a connection's tasks tell the loop.
@@ -137,6 +156,7 @@ struct Server {
     accepted_messages: HashMap<String, u64>,
     origins: HashMap<String, u64>,
     process_token: String,
+    history_checkpoint: Option<HistoryCheckpoint>,
     /// The terminal that hosts the session, if any.
     hosted: Option<ClientInfo>,
     local: Option<Terminal>,
@@ -223,6 +243,7 @@ impl Server {
             accepted_messages: HashMap::new(),
             origins: HashMap::new(),
             process_token: uuid::Uuid::new_v4().to_string(),
+            history_checkpoint: None,
             hosted: None,
             local: None,
             tunnels: HashMap::new(),
@@ -558,9 +579,8 @@ impl Server {
 
     /// The stored conversation up to where the turn in progress began, as lines: all of it, or (`Recent`) its tail
     /// with `Earlier` first when there is more.
-    fn history(&self, how: History) -> Vec<String> {
-        let Some(path) = &self.session else { return Vec::new() };
-        let Ok(loaded) = format::load(path) else { return Vec::new() };
+    fn history(&self, how: History) -> Option<Vec<String>> {
+        let loaded = format::load(self.session.as_deref()?).ok()?;
         let upto = match self.catchup.turn_base() {
             None => loaded.messages.len(),
             Some(None) => 0,
@@ -575,7 +595,7 @@ impl Server {
             mu_base::wire::without_image_data(&mut e);
             event_line(WireEvent::Event(e))
         };
-        match how {
+        Some(match how {
             History::Recent(budget) => {
                 let (events, earlier) = mu_base::message::history_page(
                     &loaded.messages[..upto],
@@ -591,7 +611,48 @@ impl Server {
                     .collect()
             }
             _ => mu_base::message::history_events(&loaded.messages[..upto]).into_iter().map(strip).collect(),
+        })
+    }
+
+    fn history_revision(&self, budget: usize) -> Option<HistoryRevision> {
+        let path = self.session.as_ref()?;
+        let m = std::fs::metadata(path).ok()?;
+        Some(HistoryRevision {
+            path: path.clone(),
+            file: (m.dev(), m.ino(), m.len()),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+            base: self.catchup.turn_base().map(|leaf| leaf.map(str::to_owned)),
+            budget,
+        })
+    }
+
+    fn recent_history(&mut self, budget: usize, revision: Option<HistoryRevision>) -> Vec<String> {
+        let Some(mut history) = self.history(History::Recent(budget)) else { return Vec::new() };
+        if let Some(revision) = revision
+            && Some(&revision) == self.history_revision(budget).as_ref()
+        {
+            if self.history_checkpoint.as_ref().is_none_or(|old| old.revision != revision) {
+                self.history_checkpoint = Some(HistoryCheckpoint { revision, token: uuid::Uuid::new_v4().to_string() });
+            }
+            if let Some(checkpoint) = &self.history_checkpoint {
+                history.push(to_line(&AgentLine::Pushed {
+                    name: HISTORY_CHECKPOINT.into(),
+                    data: serde_json::Value::String(checkpoint.token.clone()),
+                }));
+            }
         }
+        history
+    }
+
+    fn catch_up_recent(
+        &mut self,
+        retained: bool,
+        skip_terminal: bool,
+        load: impl FnOnce(&mut Self) -> Vec<String>,
+    ) -> Vec<String> {
+        let history = if retained { Vec::new() } else { load(self) };
+        self.catchup.catch_up_recent(history, skip_terminal)
     }
 
     /// Only a reconnect with the same message sequence supersedes a socket.
@@ -623,8 +684,22 @@ impl Server {
             writer,
             written,
         };
+        let recent = match (hello.snapshot, hello.history, hello.history_checkpoint) {
+            (false, History::Recent(budget), Some(offered)) => {
+                let revision = self.history_revision(budget);
+                let retained = self
+                    .history_checkpoint
+                    .as_ref()
+                    .is_some_and(|old| Some(&old.revision) == revision.as_ref() && old.token == offered);
+                Some((budget, revision, retained))
+            }
+            _ => None,
+        };
         let mut host = serde_json::to_value(self.host.info()).unwrap_or_default();
         host["process_token"] = serde_json::Value::String(self.process_token.clone());
+        if recent.as_ref().is_some_and(|(_, _, retained)| *retained) {
+            host["history_retained"] = serde_json::Value::Bool(true);
+        }
         let greeting =
             AgentLine::Hello { wire: hello.wire, min_wire: Some(MIN_WIRE), version: env!("MU_VERSION").into(), host };
         let _ = conn.writer.send(to_line(&greeting));
@@ -637,10 +712,13 @@ impl Server {
             conn.snapshot = Some(pages);
             let _ = conn.writer.send(to_line(&AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data }));
             self.catchup.snapshot_state(skip_terminal)
+        } else if let Some((budget, revision, retained)) = recent {
+            // A match needs only the stat, not a read or a parsed copy of the session.
+            self.catch_up_recent(retained, skip_terminal, |s| s.recent_history(budget, revision))
         } else {
             match hello.history {
                 History::None => self.catchup.catch_up_state(skip_terminal),
-                how => self.catchup.catch_up_as(self.history(how), skip_terminal),
+                how => self.catchup.catch_up_as(self.history(how).unwrap_or_default(), skip_terminal),
             }
         };
         for line in lines {
@@ -934,12 +1012,31 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
     let hello = tokio::time::timeout(limit, lines.next_line()).await;
     let Ok(Some(Line::Value(v))) = hello else { return };
     let hello = match serde_json::from_value::<ClientLine>(v) {
-        Ok(ClientLine::Hello { wire, min_wire, host, client, role, attend, host_only, history, snapshot, .. }) => {
+        Ok(ClientLine::Hello {
+            wire,
+            min_wire,
+            host,
+            client,
+            role,
+            attend,
+            host_only,
+            history,
+            snapshot,
+            history_checkpoint,
+            ..
+        }) => {
             let (client_min, client_max) = hello_range(wire, min_wire);
             let refusal = match negotiate_wire(MIN_WIRE, WIRE, client_min, client_max) {
-                Ok(wire) if !host_only => {
-                    Ok(Hello { wire, client, host, role, attend, history, snapshot: snapshot && wire >= SNAPSHOT_WIRE })
-                }
+                Ok(wire) if !host_only => Ok(Hello {
+                    wire,
+                    client,
+                    host,
+                    role,
+                    attend,
+                    history,
+                    snapshot: snapshot && wire >= SNAPSHOT_WIRE,
+                    history_checkpoint: history_checkpoint.filter(|_| wire >= HISTORY_CHECKPOINT_WIRE),
+                }),
                 Ok(_) => {
                     Err("this is an agent, not a host process: connect to `mu host --stdio` for host calls".to_string())
                 }
@@ -1135,4 +1232,41 @@ fn stop(asked: &mut bool, cmd: &UnboundedSender<Command>, code: i32) {
     // first ends the turn; when idle it does nothing.
     let _ = cmd.send(Command::Cancel);
     let _ = cmd.send(Command::Exit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mu_base::events::StatusSnapshot;
+    use mu_front::host::{HostInfo, remote::RemoteHost};
+
+    #[test]
+    fn retained_history_never_calls_the_loader_and_replays_the_live_turn_and_requests() {
+        let (cmd, _commands) = unbounded_channel();
+        let host = RemoteHost::new(HostInfo::default());
+        let mut server = Server::new(host, cmd, MuAgent::default(), MuNotify::default());
+        let (reply, _answer) = oneshot::channel();
+        for event in [
+            AgentEvent::TurnMark { leaf: Some("stored-leaf".into()) },
+            AgentEvent::TurnStart,
+            AgentEvent::Text("live output".into()),
+            AgentEvent::Status(StatusSnapshot::default()),
+            AgentEvent::Ask { questions: Vec::new(), reply },
+        ] {
+            server.catchup.event(event);
+        }
+        let lines = server.catch_up_recent(true, false, |_| panic!("retained history read the session file"));
+        let lines: Vec<AgentLine> = lines.iter().map(|line| mu_base::wire::from_line(line).unwrap()).collect();
+        assert!(matches!(
+            lines.as_slice(),
+            [AgentLine::Event(WireEvent::Event(AgentEvent::TurnMark { leaf })),
+             AgentLine::Event(WireEvent::Event(AgentEvent::TurnStart)),
+             AgentLine::Event(WireEvent::Event(AgentEvent::Text(text))), ..,
+             AgentLine::Event(WireEvent::Pending { ids }),
+             AgentLine::Event(WireEvent::Ask { id, .. }),
+             AgentLine::Event(WireEvent::CaughtUp)]
+            if leaf.as_deref() == Some("stored-leaf") && text == "live output" && ids.as_slice() == [*id]
+        ));
+        assert!(lines.iter().any(|line| matches!(line, AgentLine::Event(WireEvent::Event(AgentEvent::Status(_))))));
+    }
 }

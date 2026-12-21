@@ -1545,6 +1545,8 @@ fn a_row_carries_its_sessions_pr_only_while_pr_features_are_on(cx: &mut TestAppC
     };
     let row = AgentRow {
         id: "a".into(),
+        modified: None,
+        first_prompt: None,
         cwd: "/w/mu".into(),
         started: 1,
         title: Some("one".into()),
@@ -1820,6 +1822,8 @@ fn every_focus_action_leaves_one_visible_focus(cx: &mut TestAppContext) {
     shell.update_in(vcx, |s, window, cx| {
         s.opts.gui.agent_list = mu_base::config::AgentScope::All;
         s.roster.local.push(AgentRow {
+            modified: None,
+            first_prompt: None,
             repo: None,
             prs: Vec::new(),
             id: "a".into(),
@@ -2282,6 +2286,8 @@ mod opening {
         one_tile(&shell, vcx, OpenSession::Split, None);
         open(&shell, vcx, "b", None);
         let roster_row = |id: &str, started: i64| AgentRow {
+            modified: None,
+            first_prompt: None,
             repo: None,
             prs: Vec::new(),
             id: id.into(),

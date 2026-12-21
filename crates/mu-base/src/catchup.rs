@@ -338,6 +338,14 @@ impl Catchup {
     }
 
     fn catch_up_as_at(&self, history: Vec<String>, skip_terminal: bool, now: Instant) -> Vec<String> {
+        self.catch_up_lines(history, skip_terminal, now, false)
+    }
+
+    pub fn catch_up_recent(&self, history: Vec<String>, skip_terminal: bool) -> Vec<String> {
+        self.catch_up_lines(history, skip_terminal, Instant::now(), true)
+    }
+
+    fn catch_up_lines(&self, history: Vec<String>, skip_terminal: bool, now: Instant, recent: bool) -> Vec<String> {
         let retry = self.retry.and_then(|(i, until)| {
             let left = until.saturating_duration_since(now);
             if left.is_zero() {
@@ -351,6 +359,9 @@ impl Catchup {
             Some((i, event_line(WireEvent::Event(AgentEvent::Retry { attempt, max_attempts, delay: left, reason }))))
         });
         let mut out = history;
+        if recent && let Some(leaf) = &self.base {
+            out.push(event_line(WireEvent::Event(AgentEvent::TurnMark { leaf: leaf.clone() })));
+        }
         if self.cut {
             out.push(event_line(WireEvent::Event(AgentEvent::Notice(TRUNCATED.into()))));
         }
@@ -361,6 +372,9 @@ impl Catchup {
             }
         }
         out.extend(self.last.values().cloned());
+        if recent {
+            out.extend(self.job_tails.lines());
+        }
         let (ids, requests) = self.shown_requests(skip_terminal);
         out.push(event_line(WireEvent::Pending { ids }));
         out.extend(requests);

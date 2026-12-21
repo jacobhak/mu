@@ -213,6 +213,10 @@ pub fn list() -> String {
     "mu agent list --json".to_string()
 }
 
+pub fn watch() -> String {
+    format!("{} --watch --remote", list())
+}
+
 /// `prefix` and `args`, each argument quoted for the remote shell.
 fn with_args(prefix: &str, args: &[String]) -> String {
     args.iter().fold(prefix.to_string(), |s, a| format!("{s} {}", quote(a)))

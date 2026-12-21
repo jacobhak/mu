@@ -313,6 +313,7 @@ pub(crate) async fn exchange_many<S: AsyncRead + AsyncWrite + Unpin>(
         host_only: via == Via::Host,
         history: History::None,
         snapshot: false,
+        history_checkpoint: None,
     };
     send(&mut writer, &hello).await?;
     let mut next = async || -> Result<AgentLine> {

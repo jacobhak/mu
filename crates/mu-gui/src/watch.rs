@@ -463,13 +463,13 @@ pub fn rows(
     let local = roster.local.iter().map(|a| {
         let tile = shown.get(&a.id);
         let facts = facts(&a.id);
-        let file = files.get(&a.id);
+        let file = files.get(&a.id).filter(|_| a.modified.is_none());
         let running = a.running || facts.running || tile.is_some_and(|t| t.running);
         let waiting = a.waiting || a.locked || facts.waiting_since.is_some() || tile.is_some_and(|t| t.waiting);
-        let active = a.started.max(file.map_or(0, |s| unix(s.modified)));
+        let active = a.started.max(a.modified.unwrap_or_else(|| file.map_or(0, |s| unix(s.modified))));
         let title = a.title.as_deref().or(facts.title.as_deref()).or(file.and_then(|s| s.title.as_deref()));
-        let named =
-            session_title(title, file.map_or("", |s| &s.first_prompt)).or_else(|| tile.and_then(|t| t.title.clone()));
+        let prompt = a.first_prompt.as_deref().unwrap_or_else(|| file.map_or("", |s| &s.first_prompt));
+        let named = session_title(title, prompt).or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: a.id.clone(),
             pr: None,
@@ -694,6 +694,8 @@ mod tests {
 
     fn local(id: &str, title: Option<&str>, waiting: bool, running: bool) -> AgentRow {
         AgentRow {
+            modified: None,
+            first_prompt: None,
             repo: None,
             prs: Vec::new(),
             id: id.into(),

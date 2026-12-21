@@ -43,6 +43,7 @@ pub struct Preload {
     /// The window as it was left, and the agents running now (what its sessions attach to): read together, as a
     /// session whose agent is not listed is started again on its file.
     workspace: Option<(Workspace, Result<Vec<AgentRow>, String>)>,
+    local: Option<crate::hub::Local>,
     /// Why the window could not be prepared (a saved layout that cannot be read, a profile folder that cannot be
     /// made), for the alert.
     problem: Option<String>,
@@ -60,11 +61,19 @@ impl Preload {
             .and_then(|_| std::fs::create_dir_all(home.profile_home()).err())
             .map(|e| format!("the profile's folder could not be created: {e}"));
         let problem = Some(problem.into_iter().chain(folder).collect::<Vec<_>>().join("\n")).filter(|p| !p.is_empty());
+        let mut local = None;
         let workspace = workspace.map(|w| {
-            let listed = Self::listed(earlier, &home).map(|rows| Ok(rows.to_vec()));
-            (w, listed.unwrap_or_else(|| launch::list_agents(&launch::Mu::new(&home))))
+            let listed = match Self::listed(earlier, &home) {
+                Some(rows) => Ok(rows.to_vec()),
+                None => {
+                    let (rows, stream) = crate::hub::Local::restore(&home);
+                    local = stream;
+                    rows
+                }
+            };
+            (w, listed)
         });
-        Self { cfg: Configs::load_in(&home), layouts: Layouts::load(&home), home, workspace, problem }
+        Self { cfg: Configs::load_in(&home), layouts: Layouts::load(&home), home, workspace, local, problem }
     }
 
     /// A window that opens the layout parked for its profile (`found`, as a claim or a take read it), else a new tab.
@@ -203,7 +212,7 @@ pub fn open_main_window(
     pre: Preload,
     mut warnings: Vec<String>,
 ) -> Option<(WindowHandle<Root>, Entity<Shell>)> {
-    let Preload { cfg, layouts, home, workspace, problem } = pre;
+    let Preload { cfg, layouts, home, workspace, local, problem } = pre;
     warnings.splice(0..0, cfg.warnings.clone());
     warnings.extend(problem);
     let km = Rc::new(keys::build(&cfg.mu.keys).0);
@@ -278,10 +287,7 @@ pub fn open_main_window(
                 s.show_agent_list(window, cx);
             }
             s.persist_workspace_on(window, cx);
-            if let Some((_, Ok(live))) = workspace {
-                s.seed_listing(live, cx);
-            }
-            s.start_polling(window, cx);
+            s.start_discovery(local.zip(workspace.map(|(_, live)| live)), window, cx);
             s.listen(window, cx);
         });
         // The window has not been drawn yet: the composer takes the keys once it has.

@@ -2,7 +2,8 @@
 //! scripted client speaking the wire lines over the agent's Unix socket.
 use mu_base::events::Command as AgentCommand;
 use mu_base::wire::{
-    ClientLine, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, WIRE, WireCommand, to_line,
+    ClientLine, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE,
+    SNAPSHOT_WIRE, WIRE, WireCommand, to_line,
 };
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::{Value, json};
@@ -152,11 +153,11 @@ impl Client {
         let _ = self.writer.flush();
     }
 
-    fn read_raw(&mut self) -> Option<Value> {
+    fn read_counted(&mut self) -> Option<(usize, Value)> {
         let mut line = String::new();
         match self.reader.read_line(&mut line) {
             Ok(0) => None,
-            Ok(_) => Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{line:?}: {e}"))),
+            Ok(n) => Some((n, serde_json::from_str(&line).unwrap_or_else(|e| panic!("{line:?}: {e}")))),
             Err(e) => panic!("reading the agent: {e}"),
         }
     }
@@ -176,7 +177,7 @@ impl Client {
 
     /// The next line, `None` at the end of the stream.
     fn next(&mut self) -> Option<Value> {
-        self.read_raw()
+        self.read_counted().map(|(_, v)| v)
     }
 
     /// Reads until `done` accepts a line; returns all lines read, that one last.
@@ -225,6 +226,7 @@ fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> Clie
         host_only: false,
         history: mu_base::wire::History::All,
         snapshot: false,
+        history_checkpoint: None,
     }
 }
 
@@ -437,6 +439,7 @@ fn a_host_only_hello_is_refused_by_an_agent() {
         host_only: true,
         history: mu_base::wire::History::All,
         snapshot: false,
+        history_checkpoint: None,
     });
     let reply = c.next().unwrap();
     assert!(reply["error"].as_str().unwrap().contains("not a host process"), "{reply}");
@@ -916,7 +919,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":38,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":39,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -2257,6 +2260,7 @@ fn hello_history(host: &str, history: mu_base::wire::History, attend: bool) -> C
         host_only: false,
         history,
         snapshot: false,
+        history_checkpoint: None,
     }
 }
 
@@ -2390,6 +2394,80 @@ fn big_session(home: &Path, cwd: &Path, turns: usize, kb: usize) -> (PathBuf, u6
 
 fn fs_text(file: &Path) -> String {
     String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned()
+}
+
+#[test]
+fn a_completed_recent_history_checkpoint_skips_the_stored_bytes_until_the_session_changes() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    let (file, _) = big_session(&home, &cwd, 2, 32);
+    let resume = ["--resume", file.to_str().unwrap()];
+    let mut agent = Agent::start(&home, &cwd, &resume);
+    let join = |agent: &Agent, offered: &str, version: u32| {
+        let mut c = Client::connect(&agent.socket);
+        let mut hello = hello_history("desktop", History::Recent(1), true);
+        let ClientLine::Hello { wire, history_checkpoint, reconnect, .. } = &mut hello else { unreachable!() };
+        *wire = version;
+        *history_checkpoint = Some(offered.into());
+        *reconnect = !offered.is_empty();
+        c.send(&hello);
+        let host = c.next().unwrap()["hello"]["host"].clone();
+        let mut bytes = 0;
+        let mut lines = Vec::new();
+        loop {
+            let (n, line) = c.read_counted().unwrap();
+            bytes += n;
+            let done = caught_up(&line);
+            lines.push(line);
+            if done {
+                return (host, bytes, lines);
+            }
+        }
+    };
+    let token = |lines: &[Value]| -> String {
+        lines.iter().find(|v| v["pushed"]["name"] == HISTORY_CHECKPOINT).unwrap()["pushed"]["data"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (host, bytes, lines) = join(&agent, "", WIRE);
+    assert!(host["history_retained"].is_null());
+    assert_eq!(prompts(&lines), ["q2"]);
+    assert!(bytes > 64 * 1024, "the large transcript was actually sent: {bytes}");
+    let checkpoint = token(&lines);
+
+    let (host, small, lines) = join(&agent, &checkpoint, WIRE);
+    assert_eq!(host["history_retained"], true);
+    assert!(small < bytes / 8, "the unchanged prefix is not on the reconnect stream: {small} vs {bytes}");
+    assert!(prompts(&lines).is_empty());
+    assert!(event_is(&lines[0], "Role"));
+    assert!(lines.iter().any(|v| event_is(v, "Status")));
+    assert!(lines.iter().any(|v| v["event"].get("Pending").is_some()));
+
+    let (host, _, lines) = join(&agent, &checkpoint, HISTORY_CHECKPOINT_WIRE - 1);
+    assert!(host["history_retained"].is_null());
+    assert_eq!(prompts(&lines), ["q2"]);
+    assert!(lines.iter().all(|v| v["pushed"]["name"] != HISTORY_CHECKPOINT));
+
+    let old = fs_text(&file);
+    let changed = old.replace("\"content\":\"q2\"", "\"content\":\"v2\"");
+    assert_ne!(old, changed);
+    assert_eq!(old.len(), changed.len());
+    std::fs::write(&file, changed).unwrap();
+    let (host, _, lines) = join(&agent, &checkpoint, WIRE);
+    assert!(host["history_retained"].is_null(), "a same-length edit invalidates the checkpoint");
+    assert_eq!(prompts(&lines), ["v2"]);
+    let updated = token(&lines);
+    assert_ne!(updated, checkpoint);
+
+    let mut driver = control(&agent, "driver", false);
+    driver.command(AgentCommand::Exit);
+    assert!(agent.wait_exit().success());
+    let agent = Agent::start(&home, &cwd, &resume);
+    let (host, _, lines) = join(&agent, &updated, WIRE);
+    assert!(host["history_retained"].is_null(), "a new process does not own the old checkpoint");
+    assert_eq!(prompts(&lines), ["v2"]);
+    assert_ne!(token(&lines), updated);
 }
 
 #[test]

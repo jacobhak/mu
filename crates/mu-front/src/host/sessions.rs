@@ -12,6 +12,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+mod sources;
+pub use sources::follow_sources;
+
 pub const RECENT_SESSIONS: &str = "recent_sessions";
 pub const SESSION_OWNER: &str = "session_owner";
 pub const SESSION_EXISTS: &str = "session_exists";
@@ -389,35 +392,56 @@ impl SourceRow {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 struct SourceListing {
     rows: Vec<(LiveRow, Actions, bool)>,
     complete_hosts: HashSet<String>,
     failed_hosts: HashSet<String>,
+    targets: Vec<(String, Vec<String>)>,
+    maintain: Vec<(String, Maintain)>,
+    host_commands: Vec<(String, String)>,
+}
+
+impl SourceListing {
+    fn record(&mut self, source: &str, v: serde_json::Value) -> Option<()> {
+        if v.get("id").is_some() {
+            let row = serde_json::from_value::<SourceRow>(v).ok()?;
+            let listed = row.clients.is_some();
+            let (row, actions) = row.row(source);
+            self.rows.push((row, actions, listed));
+            return Some(());
+        }
+        let remote = v.get("remote")?;
+        let Some(host) = remote.as_str().filter(|host| !host.trim().is_empty()) else { return Some(()) };
+        if v.get("list_complete").and_then(serde_json::Value::as_bool) == Some(true) {
+            self.complete_hosts.insert(host.to_string());
+        } else if v.get("list_failed").and_then(serde_json::Value::as_bool) == Some(true) {
+            self.failed_hosts.insert(host.to_string());
+        }
+        if let Some(command) = v.get("host").and_then(|v| Words::deserialize(v).ok()).and_then(Words::line) {
+            self.host_commands.push((host.trim().to_string(), command));
+        }
+        if let Ok(t) = serde_json::from_value::<SourceTarget>(v) {
+            let name = t.remote.trim();
+            if let Some(new) = t.new {
+                self.targets.push((name.to_string(), new));
+            }
+            if t.update.is_some() || t.status.is_some() {
+                self.maintain.push((
+                    name.to_string(),
+                    Maintain { update: t.update, status: t.status, stale_agents: t.stale_agents },
+                ));
+            }
+        }
+        Some(())
+    }
 }
 
 fn source_listing(source: &str, out: &str) -> SourceListing {
     let mut listing = SourceListing::default();
     let mut rejected = false;
     for line in out.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if line.starts_with('{')
-            && let Ok(row) = serde_json::from_str::<SourceRow>(line)
-        {
-            let listed = row.clients.is_some();
-            let (row, actions) = row.row(source);
-            listing.rows.push((row, actions, listed));
-        } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
-            && v.get("id").is_none()
-            && let Some(remote) = v.get("remote")
-        {
-            if let Some(host) = remote.as_str().filter(|host| !host.trim().is_empty()) {
-                if v.get("list_complete").and_then(serde_json::Value::as_bool) == Some(true) {
-                    listing.complete_hosts.insert(host.to_string());
-                } else if v.get("list_failed").and_then(serde_json::Value::as_bool) == Some(true) {
-                    listing.failed_hosts.insert(host.to_string());
-                }
-            }
-        } else {
+        if serde_json::from_str(line).ok().and_then(|v| listing.record(source, v)).is_none() {
             rejected = true;
         }
     }
@@ -426,53 +450,6 @@ fn source_listing(source: &str, out: &str) -> SourceListing {
         listing.complete_hosts.clear();
     }
     listing
-}
-
-/// The remotes a source's output says can start an agent, with the command that does.
-fn source_targets(out: &str) -> Vec<(String, Vec<String>)> {
-    out.lines()
-        .filter_map(|l| {
-            let v: serde_json::Value = serde_json::from_str(l).ok()?;
-            if v.get("id").is_some() {
-                return None;
-            }
-            let t: SourceTarget = serde_json::from_value(v).ok()?;
-            let name = t.remote.trim().to_string();
-            (!name.is_empty()).then_some(())?;
-            Some((name, t.new?))
-        })
-        .collect()
-}
-
-/// The remotes a source's output offers `update` or `status` for.
-fn source_maintain(out: &str) -> Vec<(String, Maintain)> {
-    out.lines()
-        .filter_map(|l| {
-            let v: serde_json::Value = serde_json::from_str(l).ok()?;
-            if v.get("id").is_some() {
-                return None;
-            }
-            let t: SourceTarget = serde_json::from_value(v).ok()?;
-            let name = t.remote.trim().to_string();
-            (!name.is_empty() && (t.update.is_some() || t.status.is_some()))
-                .then_some((name, Maintain { update: t.update, status: t.status, stale_agents: t.stale_agents }))
-        })
-        .collect()
-}
-
-fn source_hosts(out: &str) -> Vec<(String, String)> {
-    out.lines()
-        .filter_map(|line| {
-            let v: serde_json::Value = serde_json::from_str(line).ok()?;
-            if v.get("id").is_some() {
-                return None;
-            }
-            let name = v.get("remote")?.as_str()?.trim();
-            (!name.is_empty()).then_some(())?;
-            let host = Words::deserialize(v.get("host")?).ok()?;
-            Some((name.into(), host.line()?))
-        })
-        .collect()
 }
 
 /// The combined connection evidence of the source rows for one agent.
@@ -540,49 +517,65 @@ pub struct SourcePoll {
     pub failed_hosts: HashSet<String>,
 }
 
+impl Remote {
+    fn add_source<'a>(&mut self, argv: &[String], listings: Option<impl Iterator<Item = &'a SourceListing>>) {
+        let Some(listings) = listings else {
+            self.sources.insert(argv.to_vec(), None);
+            return;
+        };
+        let start = self.rows.len();
+        let mut complete = HashSet::new();
+        let mut failed = HashSet::new();
+        for listing in listings {
+            self.host_commands.extend(listing.host_commands.iter().cloned());
+            self.maintain.extend(listing.maintain.iter().cloned());
+            self.targets.extend(listing.targets.iter().cloned());
+            complete.extend(listing.complete_hosts.iter().cloned());
+            failed.extend(listing.failed_hosts.iter().cloned());
+            for (row, actions, listed) in &listing.rows {
+                if let Some(host) = &row.host {
+                    let key = (host.clone(), row.agent_id());
+                    let evidence = ClientEvidence::of(row, *listed);
+                    match self.client_evidence.entry(key.clone()) {
+                        Entry::Occupied(mut entry) => entry.get_mut().merge(evidence),
+                        Entry::Vacant(entry) => {
+                            entry.insert(evidence);
+                        }
+                    }
+                    self.actions.insert(key, actions.clone());
+                }
+                self.rows.push(row.clone());
+            }
+        }
+        failed.retain(|host| !complete.contains(host));
+        self.complete_hosts.extend(complete);
+        self.sources.insert(argv.to_vec(), Some(SourcePoll { rows: start..self.rows.len(), failed_hosts: failed }));
+    }
+}
+
 /// Runs every source at once and collects what they print. A source that fails or is slow adds none.
 pub async fn remote_rows(home: &Home, sources: &[Vec<String>]) -> Remote {
     let mut runs = tokio::task::JoinSet::new();
-    for argv in sources.iter().filter(|s| !s.is_empty()).cloned() {
+    for (index, argv) in sources.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
         let home = home.clone();
+        let argv = argv.clone();
         runs.spawn(async move {
-            let mut cmd = home.tokio_command(&argv[0]);
-            cmd.args(&argv[1..]).env(mu_base::contracts::SOURCES_ENV, mu_base::contracts::SOURCES.to_string());
-            let out = mu_base::process::run_capture(cmd, SOURCE_WAIT).await;
-            (argv, out)
+            let cmd = sources::source_command(&home, &argv);
+            let listing =
+                mu_base::process::run_capture(cmd, SOURCE_WAIT).await.map(|out| source_listing(&argv[0], &out));
+            (index, listing)
         });
     }
-    let mut remote = Remote::default();
+    let mut listings = HashMap::new();
     while let Some(done) = runs.join_next().await {
-        let Ok((argv, out)) = done else { continue };
-        let Some(out) = out else {
-            remote.sources.insert(argv, None);
-            continue;
-        };
-        let mut listing = source_listing(&argv[0], &out);
-        listing.failed_hosts.retain(|host| !listing.complete_hosts.contains(host));
-        remote.host_commands.extend(source_hosts(&out));
-        remote.maintain.extend(source_maintain(&out));
-        remote.complete_hosts.extend(listing.complete_hosts);
-        let start = remote.rows.len();
-        for (row, a, listed) in listing.rows {
-            if let Some(host) = &row.host {
-                let id = row.live.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                let key = (host.clone(), id);
-                let evidence = ClientEvidence::of(&row, listed);
-                match remote.client_evidence.entry(key.clone()) {
-                    Entry::Occupied(mut entry) => entry.get_mut().merge(evidence),
-                    Entry::Vacant(entry) => {
-                        entry.insert(evidence);
-                    }
-                }
-                remote.actions.insert(key, a);
-            }
-            remote.rows.push(row);
+        if let Ok((index, listing)) = done {
+            listings.insert(index, listing);
         }
-        let poll = SourcePoll { rows: start..remote.rows.len(), failed_hosts: listing.failed_hosts };
-        remote.sources.insert(argv, Some(poll));
-        remote.targets.extend(source_targets(&out));
+    }
+    let mut remote = Remote::default();
+    for (index, argv) in sources.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
+        let listing = listings.get(&index).and_then(Option::as_ref);
+        remote.add_source(argv, listing.map(std::iter::once));
     }
     remote
 }
@@ -943,7 +936,10 @@ mod tests {
             "{\"id\":\"a\",\"remote\":\"row\",\"new\":[\"x\"]}\n",
             "not json\n",
         );
-        assert_eq!(source_targets(out), [("far".to_string(), vec!["x".to_string(), "new".into(), "far".into()])]);
+        assert_eq!(
+            source_listing("prog", out).targets,
+            [("far".to_string(), vec!["x".to_string(), "new".into(), "far".into()])]
+        );
         let rows = source_listing("prog", out).rows;
         assert_eq!(rows.len(), 1, "a target line is not a row");
         assert_eq!(rows[0].0.host.as_deref(), Some("prog"));
@@ -1009,13 +1005,13 @@ mod tests {
             "{\"remote\":\"old\",\"new\":[\"x\"]}\n",
             "{\"remote\":\"bad\",\"update\":\"x\"}\n",
         );
-        let found = source_maintain(out);
+        let found = source_listing("prog", out).maintain;
         assert_eq!(found.len(), 1, "a remote that offers neither is not listed");
         assert_eq!(found[0].0, "far");
         assert_eq!(found[0].1.argv("update"), Some(&vec!["x".to_string(), "update".into(), "far".into()]));
         assert_eq!(found[0].1.argv("status").map(Vec::len), Some(4));
         assert_eq!(found[0].1.stale_agents, 2);
-        assert_eq!(source_targets(out).len(), 2, "update and status do not change what `new` offers");
+        assert_eq!(source_listing("prog", out).targets.len(), 2, "update and status do not change what `new` offers");
     }
 
     #[test]

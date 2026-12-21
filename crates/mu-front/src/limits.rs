@@ -40,8 +40,12 @@ pub const HANDOFF_WAIT: Duration = Duration::from_secs(2);
 /// The longest request line the running desktop app reads from a second launch, in bytes.
 pub const HANDOFF_LINE_BYTES: u64 = 4096;
 
-/// How often `mu agent list` is polled.
+/// Delay before asking for independent confirmation of a missing agent or connection.
 pub const LIST_POLL: Duration = Duration::from_secs(2);
+/// Minimum interval between scans of the desktop's visible session history.
+pub const RECENT_EVERY: Duration = Duration::from_secs(30);
+/// Maximum wait for the local agent watch to return a requested listing.
+pub const LIST_WAIT: Duration = Duration::from_secs(15);
 
 /// How often the desktop reads new usage from a running child's session.
 pub const CHILD_USAGE_POLL: Duration = Duration::from_secs(1);

@@ -153,6 +153,15 @@ struct TurnStart {
     leaf: Option<String>,
 }
 
+/// The stored prefix's non-block indexes. Its blocks live in `entries`, including any earlier pages.
+struct HistoryCheckpoint {
+    end: BlockId,
+    replies: Vec<String>,
+    reply_blocks: VecDeque<std::ops::Range<u64>>,
+    bash_cmds: Vec<String>,
+    recent_files: VecDeque<String>,
+}
+
 /// The first id a view hands out: earlier pages (`prepend`) take the ids below.
 const FIRST_ID: u64 = 1 << 40;
 
@@ -241,6 +250,8 @@ pub struct AgentView {
     notify_cfg: MuNotify,
     /// A client is being shown what it missed: nothing rings.
     pub catching_up: bool,
+    pub replaying_retained: bool,
+    history_checkpoint: Option<HistoryCheckpoint>,
     /// The stored conversation goes further back than the view holds: the session entry the earlier history ends at
     /// (`AgentEvent::Earlier`, `host::history::HISTORY_PAGE`). `None` when the view holds it all.
     earlier: Option<String>,
@@ -351,6 +362,8 @@ impl AgentView {
             bell: WokenBell::default(),
             notify_cfg: MuNotify::default(),
             catching_up: false,
+            replaying_retained: false,
+            history_checkpoint: None,
             earlier: None,
             fresh: (show_thinking, smooth),
             home: None,
@@ -801,6 +814,50 @@ impl AgentView {
         }
     }
 
+    fn fresh_replay(&mut self) -> Self {
+        let mut next = Self::new(self.fresh.0, self.fresh.1)
+            .with_blobs(self.blobs.clone())
+            .with_notify(self.notify_cfg)
+            .with_fold(self.start_fold)
+            .with_retention(self.retention)
+            .with_home(self.home.take());
+        next.browsing = self.browsing;
+        next.term_size = self.term_size;
+        next.catching_up = true;
+        next
+    }
+
+    /// Replace the live suffix, not the bounded window of stored blocks the reader already holds.
+    fn replay_retained(&mut self, checkpoint: HistoryCheckpoint) {
+        let mut next = self.fresh_replay();
+        next.replaying_retained = true;
+        next.status = std::mem::take(&mut self.status);
+        next.earlier = self.earlier.take();
+        next.next_id = self.next_id;
+        next.low_id = self.low_id;
+        next.changes = std::mem::take(&mut self.changes);
+        next.entries = std::mem::take(&mut self.entries);
+        next.entries.retain(|entry| {
+            let keep = entry.id < checkpoint.end;
+            if !keep {
+                next.changes.push(Change::Removed(entry.id));
+            }
+            keep
+        });
+        next.turns = std::mem::take(&mut self.turns);
+        next.turns.retain(|turn| turn.first < checkpoint.end);
+        next.images_asked = std::mem::take(&mut self.images_asked);
+        next.images_asked.retain(|(id, _)| *id < checkpoint.end);
+        next.stream.set_show_thinking(self.stream.show_thinking());
+        next.default_fold = self.default_fold;
+        next.stream.replies.clone_from(&checkpoint.replies);
+        next.reply_blocks.clone_from(&checkpoint.reply_blocks);
+        next.bash_cmds.clone_from(&checkpoint.bash_cmds);
+        next.recent_files.clone_from(&checkpoint.recent_files);
+        next.history_checkpoint = Some(checkpoint);
+        *self = next;
+    }
+
     /// Applies one agent event.
     pub fn on_event(&mut self, e: AgentEvent) -> Vec<Effect> {
         self.on_event_at(e, Instant::now())
@@ -849,23 +906,32 @@ impl AgentView {
                     self.turns.push_back(TurnStart { first: BlockId(self.next_id), leaf });
                 }
             }
-            AgentEvent::Replay(true) => {
-                let (notify_cfg, (show, smooth)) = (self.notify_cfg, self.fresh);
-                let (size, fold, retention, browsing) =
-                    (self.term_size, self.start_fold, self.retention, self.browsing);
-                *self = AgentView::new(show, smooth)
-                    .with_blobs(self.blobs.clone())
-                    .with_notify(notify_cfg)
-                    .with_fold(fold)
-                    .with_retention(retention)
-                    .with_home(self.home.take());
-                self.browsing = browsing;
-                self.term_size = size;
-                self.changes.push(Change::Reset);
-                self.catching_up = true;
-                fx.push(Effect::Restarted);
+            AgentEvent::HistoryCheckpoint => {
+                self.end_text_block();
+                self.remove_open_calls(false);
+                self.history_checkpoint = Some(HistoryCheckpoint {
+                    end: BlockId(self.next_id),
+                    replies: self.stream.replies.clone(),
+                    reply_blocks: self.reply_blocks.clone(),
+                    bash_cmds: self.bash_cmds.clone(),
+                    recent_files: self.recent_files.clone(),
+                });
             }
-            AgentEvent::Replay(false) => self.catching_up = false,
+            AgentEvent::Replay(true) | AgentEvent::ReplayRetained => {
+                if matches!(e, AgentEvent::ReplayRetained)
+                    && let Some(checkpoint) = self.history_checkpoint.take()
+                {
+                    self.replay_retained(checkpoint);
+                } else {
+                    *self = self.fresh_replay();
+                    self.changes.push(Change::Reset);
+                    fx.push(Effect::Restarted);
+                }
+            }
+            AgentEvent::Replay(false) => {
+                self.catching_up = false;
+                self.replaying_retained = false;
+            }
             AgentEvent::Earlier { upto } => self.earlier = Some(upto),
             AgentEvent::TurnStart => {
                 self.running = true;
@@ -1986,6 +2052,46 @@ mod tests {
         v.set_browsing(false);
         v.take_changes();
         assert!(v.held_bytes() <= 3000);
+    }
+
+    #[test]
+    fn reconnect_keeps_paged_blocks_and_replaces_the_unfinished_turn() {
+        let mut v = AgentView::new(true, false).with_retention(Retention::Window { cap: 10_000 });
+        let prompt = |text: &str| AgentEvent::UserPrompt { text: text.into(), images: Vec::new(), command: None };
+        v.on_event(AgentEvent::Replay(true));
+        v.on_event(AgentEvent::Earlier { upto: "page".into() });
+        v.on_event(prompt("stored"));
+        v.on_event(AgentEvent::Text("stored reply".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        v.on_event(AgentEvent::HistoryCheckpoint);
+        v.on_event(AgentEvent::Replay(false));
+        v.prepend(vec![prompt("paged")], Some("older".into()));
+        let retained: Vec<_> = v.entries().iter().map(|e| e.id).collect();
+
+        v.on_event(AgentEvent::TurnStart);
+        v.on_event(prompt("active"));
+        v.on_event(AgentEvent::Text("incomplete".into()));
+        let prior_turn = v.entries().last().unwrap().id;
+        assert!(v.running);
+        v.on_event(AgentEvent::ReplayRetained);
+        assert!(v.catching_up && !v.running);
+        assert_eq!(v.entries().iter().map(|e| e.id).collect::<Vec<_>>(), retained);
+        assert_eq!(v.earlier(), Some("older"));
+        assert_eq!(v.replies(), ["stored reply"]);
+
+        v.on_event(AgentEvent::TurnStart);
+        v.on_event(prompt("active"));
+        v.on_event(AgentEvent::Text("updated".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        v.on_event(AgentEvent::Replay(false));
+        assert!(v.running && !v.catching_up);
+        assert_eq!(v.replies(), ["stored reply", "updated"]);
+        assert_eq!(v.entries().len(), retained.len() + 2);
+        assert!(v.entry(prior_turn).is_none(), "the replaced live entries' ids are not reused");
+
+        v.on_event(AgentEvent::Replay(true));
+        assert!(v.entries().is_empty());
+        assert_eq!(v.earlier(), None);
     }
 
     #[test]

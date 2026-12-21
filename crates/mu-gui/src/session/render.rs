@@ -16,7 +16,11 @@ impl SessionView {
         let top = (!self.list.is_following_tail()).then(|| self.list.logical_scroll_top());
         let top_row = top.and_then(|top| self.unit_keys.get(top.item_ix)).and_then(UnitKey::row);
         self.transcript.scroll_anchor = top_row;
-        let keys = if self.agent.catching_up { Vec::new() } else { transcript::keys(&self.agent, &self.transcript) };
+        let keys = if self.agent.catching_up && !self.agent.replaying_retained {
+            Vec::new()
+        } else {
+            transcript::keys(&self.agent, &self.transcript)
+        };
         if keys == self.unit_keys {
             return false;
         }

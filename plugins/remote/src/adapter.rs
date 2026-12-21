@@ -270,7 +270,7 @@ pub fn scrub_env(cmd: &mut Command) {
     }
 }
 
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     // SAFETY: plain signal to a process group this module created with `process_group(0)`.
     unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
 }
@@ -634,8 +634,16 @@ impl Adapter {
     }
 
     pub fn list(&self, timeout: Option<Duration>) -> Result<Vec<AgentInfo>> {
-        let cmd = self.command("list", &[], || Ok(ssh::list()))?;
-        parse_list(&self.capture("list", cmd, timeout, &mut |_| {})?)
+        parse_list(&self.capture("list", self.list_command()?, timeout, &mut |_| {})?)
+    }
+
+    pub(crate) fn list_command(&self) -> Result<Command> {
+        self.command("list", &[], || Ok(ssh::list()))
+    }
+
+    pub(crate) fn watch_command(&self) -> Result<Option<Command>> {
+        // Only the built-in SSH and reference local adapters are known to implement this verb.
+        self.offers_host().then(|| self.command("watch", &[], || Ok(ssh::watch()))).transpose()
     }
 
     pub fn offers_host(&self) -> bool {

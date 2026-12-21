@@ -45,6 +45,8 @@ A call that passes its time limit is killed with its process group. `forward` mu
 
 **`list` fields.** `id` is required. `kind` is `agent` or `worker` (default `agent`). Use `mu agent list --json` for agent fields, including `client` and the optional `clients` list. Preserve `client_id` when reported, and omit `clients` if the connections are unknown rather than returning an empty list. Unknown fields are ignored.
 
+For trusted remotes using SSH or the reference `local` adapter, `mu-remote` can stream `mu agent list --json --watch --remote` via the internal `watch` verb. It sends `refresh` on stdin and waits for a delta with `"refresh":true` before requesting another reconciliation. Unsolicited deltas are not refresh replies. If the verb or flags are unsupported, `mu-remote` falls back to an adaptive `list` poll. Other adapters use `list` for discovery. A requested poll starts a new `list`; an already running background poll does not acknowledge the request. The one-shot adapter contract is unchanged.
+
 **`start --dir PATH`.** `PATH` is where the caller wants the checkout. An adapter may place it elsewhere, as long as `connect`, `fetch` and `stop` find the worker (or agent) by the ID `start` printed. A worker's `PATH` is under the remote's `work_dir` setting (default `/work`) when it has one.
 
 The last four verbs are what [`mu-remote helper`](../README.md#files-and-ports) runs for mu (`MU_ATTACH_HELPER`); `mu-remote` picks `LOCAL`. They run only for a trusted remote ([trust](trust.md)). A version 1 adapter keeps working without them: `mu-remote helper` answers exit code 64 for each, and mu does without.

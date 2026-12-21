@@ -42,13 +42,11 @@ struct HostProc {
 
 impl HostProc {
     fn start(home: &Path, cwd: &Path) -> Self {
-        let mut child = mu(home, cwd)
-            .args(["host", "--stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        Self::spawn(mu(home, cwd).args(["host", "--stdio"]))
+    }
+
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout: ChildStdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
@@ -77,6 +75,7 @@ impl HostProc {
     }
 
     /// The next line; `None` at the end of the stream.
+    #[track_caller]
     fn next(&mut self) -> Option<Value> {
         self.lines.recv_timeout(Duration::from_secs(20)).expect("a line within 20 s")
     }
@@ -118,6 +117,149 @@ impl Drop for HostProc {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn watched_record(run: &Path, session: &Path, second: u32) -> (std::fs::File, std::path::PathBuf) {
+    let id = mu_session::session::list::id_of(session);
+    let record = run.join(format!("{id}.json"));
+    let tmp = run.join(format!(".{id}.tmp"));
+    let mut file = std::fs::File::create(&tmp).unwrap();
+    mu_base::process::try_flock(&file, libc::LOCK_EX).unwrap();
+    let row = json!({
+        "pid": std::process::id(), "print_run": false, "kind": "agent", "running": false,
+        "started": format!("2026-11-30T10:00:{second:02}Z"), "session": session.canonicalize().unwrap(),
+        "cwd": session.parent().unwrap(), "version": "test-build", "wire": 38, "min_wire": 26,
+    });
+    file.write_all(row.to_string().as_bytes()).unwrap();
+    std::fs::rename(tmp, &record).unwrap();
+    (file, record)
+}
+
+#[test]
+fn agent_list_watch_streams_only_changed_rows() {
+    use mu_base::prlink::GithubRepo;
+    use std::os::unix::fs::FileExt;
+    use std::time::UNIX_EPOCH;
+
+    let home = home();
+    let cwd = mu_testutil::tmp();
+    let run = home.join("run");
+    std::fs::create_dir(&run).unwrap();
+    let outside = cwd.join("resumed-from-here");
+    std::fs::create_dir(&outside).unwrap();
+    let a = outside.join("first.jsonl");
+    let b = outside.join("second.jsonl");
+    let slot = r#"{"type":"title","v":1,"title":""}"#;
+    let message = json!({ "type": "message", "message": mu_base::message::Message::user("first\nline") });
+    std::fs::write(&a, format!("{slot:255}\n{message}\n")).unwrap();
+    std::fs::write(&b, "").unwrap();
+    let (a_held, a_rec) = watched_record(&run, &a, 0);
+    let (_b_held, b_rec) = watched_record(&run, &b, 1);
+
+    let one_shot = mu(&home, &cwd).args(["agent", "list", "--json"]).output().unwrap();
+    assert!(one_shot.status.success());
+    let ordinary: Vec<Value> = BufReader::new(one_shot.stdout.as_slice())
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    let mut watch = HostProc::spawn(mu(&home, &cwd).args(["agent", "list", "--json", "--watch"]));
+    let first = watch.next().unwrap();
+    assert_eq!(first["reset"], true);
+    assert_eq!(first["removed"], json!([]));
+    let rows = first["upsert"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "first");
+    assert_eq!(rows[0]["first_prompt"], "first line");
+    assert!(rows[0]["modified"].is_i64());
+    for (row, mut expected) in rows.iter().zip(ordinary) {
+        let fields = expected.as_object_mut().unwrap();
+        for key in ["kind", "version", "stale", "wire", "min_wire"] {
+            fields.remove(key);
+        }
+        expected["first_prompt"] = if expected["id"] == "first" { json!("first line") } else { Value::Null };
+        let path = if expected["id"] == "first" { &a } else { &b };
+        let modified = path.metadata().unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        expected["modified"] = json!(modified);
+        assert_eq!(*row, expected);
+    }
+
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&a_rec).unwrap()).unwrap();
+    record["running"] = json!(true);
+    // Like owner::rewrite_with, close the writer after each update. FSEvents can wait for that close.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&a_rec)
+        .unwrap()
+        .write_all_at(format!("{record} ").as_bytes(), 0)
+        .unwrap();
+    let next = watch.next().unwrap();
+    assert_eq!(next["reset"], false);
+    assert_eq!(next["removed"], json!([]));
+    assert_eq!(next["upsert"].as_array().unwrap().len(), 1);
+    assert_eq!(next["upsert"][0]["id"], "first");
+    assert_eq!(next["upsert"][0]["running"], true);
+
+    let modified = rows[0]["modified"].as_u64().unwrap() + 10;
+    std::fs::File::open(&a).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(modified)).unwrap();
+    let next = watch.next().unwrap();
+    assert_eq!(next["upsert"].as_array().unwrap().len(), 1);
+    assert_eq!(next["upsert"][0]["modified"], modified);
+    assert_eq!(next["upsert"][0]["first_prompt"], "first line");
+
+    mu_session::session::file::rewrite_title_slot(&a, "Renamed", "user").unwrap();
+    let next = watch.next().unwrap();
+    assert_eq!(next["upsert"].as_array().unwrap().len(), 1);
+    assert_eq!(next["upsert"][0]["title"], "Renamed");
+    assert!(next["upsert"][0].get("first_prompt").is_none());
+
+    let repo = GithubRepo { host: "github.com".into(), owner: "acme".into(), name: "widget".into() };
+    mu_session::session::prs::set_repo(&a, Some(repo.clone())).unwrap();
+    let next = watch.next().unwrap();
+    assert_eq!(next["upsert"].as_array().unwrap().len(), 1);
+    assert_eq!(next["upsert"][0]["repo"], json!(repo));
+
+    // No directory change accompanies dropping a flock; a repair may already be queued before the refresh.
+    mu_base::process::try_flock(&a_held, libc::LOCK_UN).unwrap();
+    writeln!(watch.stdin.as_mut().unwrap(), "refresh").unwrap();
+    let next = watch.next().unwrap();
+    if next.get("refresh").is_none() {
+        assert_eq!(next, json!({ "reset": false, "upsert": [], "removed": ["first"] }));
+        assert_eq!(watch.next().unwrap(), json!({ "reset": false, "upsert": [], "removed": [], "refresh": true }));
+    } else {
+        assert_eq!(next, json!({ "reset": false, "upsert": [], "removed": ["first"], "refresh": true }));
+    }
+    std::fs::remove_file(b_rec).unwrap();
+    assert_eq!(watch.next().unwrap(), json!({ "reset": false, "upsert": [], "removed": ["second"] }));
+    writeln!(watch.stdin.as_mut().unwrap(), "refresh").unwrap();
+    assert_eq!(watch.next().unwrap(), json!({ "reset": false, "upsert": [], "removed": [], "refresh": true }));
+    drop(watch.stdin.take());
+    assert!(watch.next().is_none());
+    assert!(watch.child.wait().unwrap().success());
+}
+
+#[test]
+fn agent_list_watch_finds_the_first_agent_and_can_project_remote_rows() {
+    let home = home();
+    let cwd = mu_testutil::tmp();
+    let mut watch = HostProc::spawn(mu(&home, &cwd).args(["agent", "list", "--json", "--watch", "--remote"]));
+    assert_eq!(watch.next().unwrap(), json!({ "reset": true, "upsert": [], "removed": [] }));
+    let run = home.join("run");
+    std::fs::create_dir(&run).unwrap();
+    let session = cwd.join("somewhere-else.jsonl");
+    std::fs::write(&session, "").unwrap();
+    let (_held, _) = watched_record(&run, &session, 0);
+    let delta = watch.next().unwrap();
+    assert_eq!(delta["reset"], false);
+    assert_eq!(delta["removed"], json!([]));
+    assert_eq!(
+        delta["upsert"],
+        json!([{
+            "id": "somewhere-else", "kind": "agent", "cwd": cwd.path(), "started": 1796032800_i64, "title": null,
+            "client": null, "clients": [], "running": false, "waiting": false, "locked": false,
+            "version": "test-build", "stale": true
+        }])
+    );
 }
 
 #[test]

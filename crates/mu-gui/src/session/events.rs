@@ -118,13 +118,33 @@ pub(super) struct UsageRead {
 impl SessionView {
     #[cfg(any(test, feature = "shots"))]
     pub fn on_out(&mut self, out: SessionOut, window: &mut Window, cx: &mut Context<Self>) {
-        self.take_out(out, window, cx);
+        self.on_batch([out], window, cx);
+    }
+
+    pub(super) fn on_batch(
+        &mut self,
+        batch: impl IntoIterator<Item = SessionOut>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut queued = self.animating
+            && self.pace() == Pace::Reveal
+            && self.conn.is_none()
+            && self.agent.retry_wait.is_none()
+            && self.list.is_following_tail();
+        let visible = self.agent.stream.live_gen();
+        for out in batch {
+            queued &= matches!(out, SessionOut::Event(AgentEvent::Text(_)));
+            self.take_out(out, window, cx);
+        }
+        // The reveal timer owns the next draw unless text became visible or the last tick committed blocks.
+        if queued && self.agent.stream.live_gen() == visible && !self.sync_history() {
+            return;
+        }
         self.settle(window, cx);
     }
 
-    /// One message from the bridge, without the settling that follows a change: a replay's messages come in
-    /// batches and settle once.
-    pub(super) fn take_out(&mut self, out: SessionOut, window: &mut Window, cx: &mut Context<Self>) {
+    fn take_out(&mut self, out: SessionOut, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.conn, Some(ConnState::Moving { .. })) {
             return;
         }
@@ -544,11 +564,19 @@ impl SessionView {
         if matches!(e, AgentEvent::PtyOpen { .. }) {
             self.fit_pty_to_window(window);
         }
-        let streams = !matches!(e, AgentEvent::Status(_));
+        let streams = !matches!(e, AgentEvent::Status(_) | AgentEvent::HistoryCheckpoint);
         let call_delta = matches!(e, AgentEvent::ToolCallDelta { .. });
         let caught_up = matches!(e, AgentEvent::Replay(false));
-        let replay = matches!(e, AgentEvent::Replay(_));
+        let replay = matches!(e, AgentEvent::Replay(_) | AgentEvent::ReplayRetained);
         let new_root = matches!(&e, AgentEvent::Status(s) if s.session_path != self.agent.status.session_path);
+        if matches!(e, AgentEvent::Replay(true) | AgentEvent::ReplayRetained) {
+            self.paging = false;
+            self.history_generation += 1;
+        }
+        if matches!(e, AgentEvent::ReplayRetained) {
+            *self.transcript.live.borrow_mut() = None;
+            self.reply = None;
+        }
         if matches!(e, AgentEvent::Replay(true)) {
             self.reset_outline();
             self.child_usage.clear();
@@ -581,6 +609,13 @@ impl SessionView {
                         self.agent.catching_up = false;
                         self.conn = Some(ConnState::Exited { host, can_restart: self.can_restart() });
                     } else {
+                        // A killed agent can release its lock without writing a directory entry.
+                        if self.phase() != Phase::Reconnecting
+                            && let Some(target) = self.target()
+                            && let Some(hub) = crate::hub::Hub::of(cx, &self.home)
+                        {
+                            hub.update(cx, |h, cx| h.confirm(target, cx));
+                        }
                         self.reconnect_at = Instant::now().checked_add(Duration::from_secs(info.secs));
                         self.conn =
                             Some(ConnState::Reconnecting { host, secs: info.secs, can_restart: self.can_restart() });
@@ -800,7 +835,9 @@ impl SessionView {
             .retain(|name, read| read.final_read || running.iter().any(|(n, path)| n == name && path == &read.path));
         let Some(host) = self.host.clone().filter(|_| !self.ended && !self.agent.catching_up) else { return };
         for (name, path) in running {
-            if self.child_usage.contains_key(&name) {
+            if let Some(read) = self.child_usage.get(&name).filter(|r| !r.final_read) {
+                // A retained replay rebuilds the job row, but the next tail read may have nothing new.
+                read.tail.usage.apply(&mut self.agent, &name);
                 continue;
             }
             let (job, session, host) = (name.clone(), path.clone(), host.clone());

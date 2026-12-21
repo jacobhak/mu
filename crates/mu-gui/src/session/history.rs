@@ -13,15 +13,13 @@ use mu_front::host::{decode, encode};
 use mu_front::limits::{BROWSING_FACTOR, PAGE_BYTES, WINDOW_CAP_BYTES, WINDOW_SCREENS};
 
 impl SessionView {
-    /// Takes what the view reports (`take_changes`, which also lets go of what the window no longer holds) and tells
-    /// it whether the reader is browsing.
-    pub(super) fn sync_history(&mut self) {
+    /// Whether any transcript entries changed, including evictions from the history window.
+    pub(super) fn sync_history(&mut self) -> bool {
         // Browsing first: taking is what lets go of what the window no longer holds, and how much it may hold
         // follows the reader's place. A reader back at the end must release what browsing kept in this call, since
         // nothing calls it again until the next event or page. The list reads the entries, not the changes.
         self.agent.set_browsing(!self.list.is_following_tail());
-        // gate: allow(swallowed-error) the changes themselves are not wanted: taking them is the point
-        let _ = self.agent.take_changes();
+        !self.agent.take_changes().is_empty()
     }
 
     /// How many units the viewport shows, as the last frame laid them out.
@@ -42,7 +40,7 @@ impl SessionView {
     /// the page before the first turn held, and puts it in front. The window grows up to `BROWSING_FACTOR` times its
     /// size while the reader browses; past that it stops, and the reader goes on from the end again.
     pub(super) fn page_if_needed(&mut self, cx: &mut Context<Self>) {
-        if self.paging || self.agent.catching_up || self.draft.is_some() {
+        if self.paging || self.agent.catching_up || self.conn.is_some() || self.draft.is_some() {
             return;
         }
         let Some(upto) = self.agent.earlier().map(str::to_string) else { return };
@@ -57,10 +55,14 @@ impl SessionView {
             return;
         }
         self.paging = true;
+        let generation = self.history_generation;
         let args = PageArgs { session: session.into(), upto: Some(upto.clone()), budget: PAGE_BYTES };
         cx.spawn(async move |this, cx| {
             let reply = host.call(HISTORY_PAGE, encode(&args)).await;
             ux::gone::update(&this, cx, |this, cx| {
+                if this.history_generation != generation {
+                    return;
+                }
                 this.paging = false;
                 match decode::<Page>(reply) {
                     // The view started afresh meanwhile (a replay): the page is not for it.
@@ -69,6 +71,7 @@ impl SessionView {
                         this.sync_history();
                     }
                     Ok(_) => {}
+                    Err(why) if mu_front::host::remote::connection_gone(&why) => {}
                     Err(why) => {
                         this.agent.give_up_earlier();
                         this.agent.local(Block::Error { text: format!("cannot read earlier history: {why}") });

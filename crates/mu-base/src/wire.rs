@@ -61,10 +61,14 @@ use tokio::sync::{mpsc, oneshot};
 /// 36: `ApprovalRequest::secret` and `ApprovalDecision::Allow::secret` for one-time command secrets.
 /// 37: host calls `dependencies`, `dependency_plan`, `dependency_run` and `dependency_cancel`, and the pushed `dependency_step`.
 /// 38: interactive clients share sessions (including terminal-hosted sessions); opt-in `session_snapshot` pages.
+/// 39: opt-in `history_checkpoint` for a desktop connection that retained stored history across reconnects.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 38;
+pub const WIRE: u32 = 39;
+
+pub const HISTORY_CHECKPOINT_WIRE: u32 = 39;
+pub const HISTORY_CHECKPOINT: &str = "history_checkpoint";
 
 pub const SNAPSHOT_WIRE: u32 = 38;
 pub const SNAPSHOT_PAGE: &str = "session_snapshot";
@@ -287,6 +291,10 @@ pub enum ClientLine {
         /// Request a transcript snapshot instead of event history. Older agents use `history`.
         #[serde(default)]
         snapshot: bool,
+        /// Opt in to retaining `Recent` history. Empty on the first attempt; otherwise the token from a
+        /// completed catch-up. Older agents ignore this and send the usual history.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_checkpoint: Option<String>,
     },
     Command(WireCommand),
     /// Ordered user input (`Prompt`, `FollowUp`, `Steer`, or `Interrupt`). The hello's nonempty `client`
@@ -702,6 +710,11 @@ impl ClientAdapter {
         if let Ok(mut l) = self.live.lock() {
             l.insert(id, task.abort_handle());
         }
+    }
+
+    /// A restarted agent may reuse request ids but cannot have any of the old requests.
+    pub fn clear_requests(&self) {
+        self.settle(&[]);
     }
 
     /// The agent's pending ids: a request shown for any other id is forgotten, which closes its

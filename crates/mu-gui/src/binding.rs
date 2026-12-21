@@ -104,6 +104,8 @@ pub struct Binding {
     pub target: Target,
     /// The phase the last observation found, and since when (as first observed).
     phase: Option<(Phase, Instant)>,
+    /// Count a missing agent or connection only once per reconciliation, even if it emits several deltas.
+    last_miss: Option<Instant>,
     /// Polls in a row that did not list the agent.
     absent: u8,
     /// Polls in a row that listed the agent without a connection of this machine, while the tile was live.
@@ -112,7 +114,7 @@ pub struct Binding {
 
 impl Binding {
     pub fn new(target: Target) -> Self {
-        Self { target, phase: None, absent: 0, orphaned: 0 }
+        Self { target, phase: None, last_miss: None, absent: 0, orphaned: 0 }
     }
 
     /// Folds in a poll that was asked at `asked`, while the tile is in `phase` (observed at `now`).
@@ -125,6 +127,12 @@ impl Binding {
         let since = self.phase.map_or(now, |(_, t)| t);
         if asked < since {
             return Act::Keep;
+        }
+        if matches!(seen, Seen::Absent | Seen::Listed { ours: Some(false) }) {
+            if self.last_miss.is_some_and(|last| asked <= last) {
+                return Act::Keep;
+            }
+            self.last_miss = Some(asked);
         }
         match (phase, seen) {
             (Phase::Draft | Phase::Starting | Phase::Failed | Phase::Exited, _) => Act::Keep,
@@ -178,6 +186,17 @@ mod tests {
         b.observe(Phase::Live, Seen::Listed { ours: Some(true) }, t0, t0);
         assert_eq!(polls(&mut b, Phase::Live, Seen::Absent, 1, t0), Act::Keep, "one poll may be mid-write");
         assert_eq!(polls(&mut b, Phase::Live, Seen::Absent, 1, t0 + Duration::from_secs(5)), Act::Gone);
+    }
+
+    #[test]
+    fn unrelated_deltas_cannot_confirm_a_missing_agent() {
+        let t0 = Instant::now();
+        let mut b = local();
+        for i in 0..5 {
+            assert_eq!(b.observe(Phase::Live, Seen::Absent, t0, t0 + Duration::from_secs(i)), Act::Keep);
+        }
+        let next = t0 + Duration::from_secs(5);
+        assert_eq!(b.observe(Phase::Live, Seen::Absent, next, next), Act::Gone);
     }
 
     #[test]

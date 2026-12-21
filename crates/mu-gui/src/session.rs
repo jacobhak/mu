@@ -397,6 +397,7 @@ pub struct SessionView {
     /// The connection's state while it is not live; `None` when it is.
     conn: Option<ConnState>,
     reconnect_at: Option<Instant>,
+    editing_reconnect: bool,
     /// The bridge has ended: nothing more is sent.
     ended: bool,
     /// The tile's remote offers an update from here: what a wire mismatch with it can be mended by.
@@ -426,6 +427,7 @@ pub struct SessionView {
     ask_layout: AskLayout,
     /// A page of earlier history is being read (`history.rs`).
     paging: bool,
+    history_generation: u64,
     /// The tile has the focus, as the last frame saw it.
     focused: bool,
     animating: bool,
@@ -519,6 +521,7 @@ impl SessionView {
             dialogs: Dialogs::default(),
             conn: Some(ConnState::Attaching { host: host_name, messages: None }),
             reconnect_at: None,
+            editing_reconnect: false,
             ended: false,
             updatable: false,
             restartable: false,
@@ -541,6 +544,7 @@ impl SessionView {
             artifact_pane: Pane::new("artifact", &cx.entity(), Self::draw_artifact, cx),
             ask_layout: AskLayout::default(),
             paging: false,
+            history_generation: 0,
             focused: false,
             animating: false,
             visible: true,
@@ -715,6 +719,12 @@ impl SessionView {
             && let Some(d) = &mut self.draft
         {
             d.open = Some(open);
+            if open == tile::Open::Folder
+                && d.host == DraftHost::Local
+                && let Some(hub) = crate::hub::Hub::of(cx, &self.home)
+            {
+                hub.update(cx, |h, cx| h.scan_recent(cx));
+            }
             d.sel = match open {
                 tile::Open::Host => d.places.hosts().iter().position(|h| *h == d.host).unwrap_or(0),
                 tile::Open::Folder => d.places.folders(&d.host, &d.dir).iter().position(|p| *p == d.dir).unwrap_or(0),
@@ -1408,12 +1418,7 @@ impl SessionView {
                     }
                 }
                 let full = batch.len() == BATCH;
-                let alive = this.update_in(cx, |this, window, cx| {
-                    for out in batch {
-                        this.take_out(out, window, cx);
-                    }
-                    this.settle(window, cx);
-                });
+                let alive = this.update_in(cx, |this, window, cx| this.on_batch(batch, window, cx));
                 if alive.is_err() {
                     break;
                 }
@@ -2273,6 +2278,12 @@ impl SessionView {
             ComposerEvent::ChipWanted(chip) => self.chip_wanted(*chip, window, cx),
             ComposerEvent::ChipOpened(chip) => self.chip_opened(*chip, window, cx),
             ComposerEvent::PrBadge => cx.emit(SessionEvent::TogglePr),
+            ComposerEvent::FocusConnection { backwards } => {
+                if let Some(Dock::Connection(_, focus)) = &mut self.dialogs.shown {
+                    self.editing_reconnect = false;
+                    *focus = if *backwards { Default::default() } else { ux::buttons::ButtonFocus::at(0) };
+                }
+            }
         }
         self.settle(window, cx);
     }
@@ -2587,11 +2598,15 @@ impl SessionView {
         matches!(&self.dialogs.shown, Some(d) if !matches!(d, Dock::Connection(..)))
     }
 
-    /// The composer takes the keys unless a request, a connection's dock (attaching leaves it the keys: a message can
-    /// be typed meanwhile, and Esc still reaches the dock), overlay, cursor or terminal has them.
     pub fn wants_composer(&self) -> bool {
-        !self.request_docked()
-            && !matches!(&self.dialogs.shown, Some(Dock::Connection(c, _)) if !matches!(c, ConnState::Attaching { .. }))
+        let dock_allows_typing = match &self.dialogs.shown {
+            None | Some(Dock::Connection(ConnState::Attaching { .. }, _)) => true,
+            Some(Dock::Connection(ConnState::Reconnecting { .. } | ConnState::Exited { .. }, _)) => {
+                self.editing_reconnect
+            }
+            _ => false,
+        };
+        dock_allows_typing
             && self.cursor.is_none()
             && self.reply.is_none()
             && self.agent.pty.is_none()
@@ -2655,7 +2670,10 @@ impl SessionView {
         let receded = self.request_docked();
         let agent = &self.agent;
         let attaching = self.attaching_host();
-        self.composer.update(cx, |c, cx| c.sync(agent, receded, None, attaching.as_deref(), window, cx));
+        self.composer.update(cx, |c, cx| {
+            c.tab_to_connection = self.editing_reconnect;
+            c.sync(agent, receded, None, attaching.as_deref(), window, cx);
+        });
         if !self.held_back.is_empty() && !self.composer.read(cx).has_focus(window, cx) {
             let items = std::mem::take(&mut self.held_back);
             self.restore(items, window, cx);
@@ -2665,6 +2683,16 @@ impl SessionView {
     /// After anything changed: the dialogs, the composer and the focus follow it, and the frames run while needed.
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.deliver_scheduled();
+        // A confirmed exit must not take the keys from a draft or undo a deliberate Tab to the buttons.
+        if !matches!(self.conn, Some(ConnState::Reconnecting { .. } | ConnState::Exited { .. })) {
+            self.editing_reconnect = false;
+        } else if !matches!(
+            self.dialogs.shown,
+            Some(Dock::Connection(ConnState::Reconnecting { .. } | ConnState::Exited { .. }, _))
+        ) {
+            let composer = self.composer.read(cx);
+            self.editing_reconnect = !composer.text(cx).is_empty() || !composer.images().is_empty();
+        }
         self.settle_dialogs();
         self.sync_artifacts(cx);
         self.sync_history();

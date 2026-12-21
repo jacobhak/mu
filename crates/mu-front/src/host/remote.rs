@@ -15,6 +15,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
 
 const LOST: &str = "the connection to the agent was lost";
+const NOT_CONNECTED: &str = "not connected to the agent";
+
+pub fn connection_gone(error: &str) -> bool {
+    matches!(error, LOST | NOT_CONNECTED)
+}
 
 /// What the user asked of the connection itself, for the driver to carry out: a call cannot, since it
 /// only ever reaches a live connection.
@@ -123,7 +128,7 @@ impl Host for RemoteHost {
     }
 
     fn tunnel(&self, session: &str) -> Result<Tunnel, String> {
-        let Some(out) = self.out.borrow().clone() else { return Err("not connected to the agent".into()) };
+        let Some(out) = self.out.borrow().clone() else { return Err(NOT_CONNECTED.into()) };
         let id = self.next.get() + 1;
         self.next.set(id);
         let (tx, rx) = unbounded_channel();
@@ -149,7 +154,7 @@ impl Host for RemoteHost {
             return Answer::Ready(Ok(Value::Null));
         }
         let Some(out) = self.out.borrow().clone() else {
-            return Answer::Ready(Err("not connected to the agent".into()));
+            return Answer::Ready(Err(NOT_CONNECTED.into()));
         };
         let id = self.next.get() + 1;
         self.next.set(id);

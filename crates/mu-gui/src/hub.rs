@@ -1,13 +1,10 @@
-//! What the windows of one profile share: the agent list's poll, the followers of the agents no window shows and
-//! the notifications they make, and the prompt history. A window joins its profile's hub when it opens (or switches
-//! profile) and holds it; the hub is dropped with the profile's last window, which ends the poll and the followers.
-//!
-//! The hub polls and tells its windows (`HubEvent::Polled`), each of which takes the rows into its own roster. This
-//! machine's agents, the session sources and the "Recent" scan are read and published apart, so none waits for another.
-//! The followers cover the agents none of the profile's windows shows, so one event is one notification however many
-//! windows the profile has.
+//! Each profile owns one local watch and one subscription per session source, independent of the number of windows.
+//! Sources and Recent publish independently. Releasing the hub closes its subscriptions.
 
+mod local;
 mod stops;
+
+pub(crate) use local::Local;
 
 use crate::guard;
 use crate::launch::{self, AgentRow};
@@ -19,24 +16,41 @@ use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, WeakEntity};
 use mu_base::config::MuNotify;
 use mu_common::paths::Home;
-use mu_front::host::sessions::{LiveRow, Remote, remote_rows};
+use mu_front::host::sessions::{LiveRow, Remote, follow_sources};
+use mu_front::limits::{LIST_POLL, RECENT_EVERY};
 use mu_session::session::list::list_recent_rows_in;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+use tokio::sync::mpsc;
 
-/// The agent list's poll interval.
-const POLL: Duration = Duration::from_secs(2);
+pub(crate) type Restored = (Local, Result<Vec<AgentRow>, String>);
 
-/// How often the session files are scanned for "Recent".
-const RECENT_EVERY: Duration = Duration::from_secs(30);
+struct SubscriptionTask {
+    refresh: mpsc::Sender<()>,
+    _task: Task<()>,
+    confirming: bool,
+}
 
-/// What a hub tells its windows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl SubscriptionTask {
+    fn refresh(&self) {
+        // A pending refresh already covers the request; closing the task drops the receiver.
+        ux::gone::reply(self.refresh.try_send(()));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub asked: Instant,
+    /// A frame from one host is not evidence about the other hosts in the cached listing.
+    pub hosts: Option<HashSet<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HubEvent {
     /// Part of a poll came back: the roster may have changed. `local` and `remote` say when this machine's listing
     /// and the sources' rows were asked for, when this publication brings them.
-    Polled { local: Option<Instant>, remote: Option<Instant> },
+    Polled { local: Option<Instant>, remote: Option<Checked> },
     /// A followed agent's status changed: the list reads it again.
     Changed,
     /// `config.toml` or `models.toml` changed on disk (or `/reload` ran).
@@ -53,26 +67,20 @@ pub struct Hub {
     pub(crate) software: crate::updates::Software,
     roster: Roster,
     pub(crate) last_used_host: DraftHost,
-    /// `[sessions] sources`, which each poll reads.
+    /// `[sessions] sources` in configuration order.
     sources: Vec<Vec<String>>,
     /// Last-known agent rows, including unlisted rows, owned by the command that supplied them.
     remote_history: BTreeMap<Vec<String>, Vec<LiveRow>>,
     stops: stops::Stops,
-    /// Whether this machine's agents are being listed.
-    polling: bool,
+    local: Option<SubscriptionTask>,
+    remote: Option<SubscriptionTask>,
     adopted: bool,
-    /// Whether the session sources are being read.
-    fetching: bool,
-    /// Whether the session files are being scanned.
     scanning: bool,
-    /// When this machine's agents were last asked for.
-    poll_asked: Option<Instant>,
-    /// A listing made to restore a window, which the first poll takes instead of listing again.
-    seed: Option<Vec<AgentRow>>,
-    /// When the session files were last scanned for the list's "Recent" (a scan reads every project's directory, so
-    /// it runs less often than the poll).
+    recent_requested: bool,
     recent_at: Option<Instant>,
     ticker: Option<Task<()>>,
+    #[cfg(test)]
+    poll_asked: Option<Instant>,
     config_watch: Option<Task<()>>,
     reloaded: Option<Result<std::rc::Rc<mu_base::config::Configs>, Vec<String>>>,
     watch: Entity<Watch>,
@@ -140,12 +148,13 @@ impl Hub {
             software: Default::default(),
             sources: Vec::new(),
             remote_history: BTreeMap::new(),
-            polling: false,
+            local: None,
+            remote: None,
             adopted: false,
-            fetching: false,
             scanning: false,
+            recent_requested: false,
+            #[cfg(test)]
             poll_asked: None,
-            seed: None,
             recent_at: None,
             ticker: None,
             config_watch: None,
@@ -196,10 +205,6 @@ impl Hub {
 
     pub fn roster(&self) -> &Roster {
         &self.roster
-    }
-
-    pub fn poll_asked(&self) -> Instant {
-        self.poll_asked.unwrap_or_else(Instant::now)
     }
 
     pub fn watch(&self) -> &Entity<Watch> {
@@ -266,9 +271,15 @@ impl Hub {
 
     /// Takes in `[sessions] sources` (call before `start`) and the `[notify]` switches.
     pub fn configure(&mut self, sources: Vec<Vec<String>>, notify: MuNotify, cx: &mut Context<Self>) {
-        self.remote_history.retain(|source, _| sources.contains(source));
-        self.sources = sources;
         self.set_notify(notify, cx);
+        if self.sources != sources {
+            self.remote = None;
+            self.remote_history.retain(|source, _| sources.contains(source));
+            self.sources = sources;
+            if self.ticker.is_some() {
+                self.start_sources(cx);
+            }
+        }
     }
 
     /// The `[notify]` switches changed.
@@ -277,123 +288,149 @@ impl Hub {
         self.watch.update(cx, |w, _| w.set_notify(notify));
     }
 
-    /// Starts the polls, every `POLL` and one now: `mu agent list` and the session sources. The first window of
-    /// the profile starts them; the others find them running.
-    pub fn start(&mut self, cx: &mut Context<Self>) {
-        if self.ticker.is_none() {
-            self.ticker = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(POLL).await;
-                    if this.update(cx, |h, cx| h.poll(cx)).is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
-        self.start_config_watch(cx);
-        self.poll(cx);
-    }
-
-    /// A listing of this machine's agents made just now: the first poll publishes it instead of listing again. A hub
-    /// that has already polled has newer rows and ignores it.
-    pub fn seed(&mut self, rows: Vec<AgentRow>) {
-        if self.poll_asked.is_none() {
-            self.seed = Some(rows);
-        }
-    }
-
-    /// Starts whatever part of a poll is not already running.
-    pub fn poll(&mut self, cx: &mut Context<Self>) {
-        self.load_stops(cx);
-        self.poll_local(cx);
-        self.poll_sources(cx);
-        self.scan_recent(cx);
-    }
-
-    fn poll_local(&mut self, cx: &mut Context<Self>) {
-        if self.polling {
+    pub fn start(&mut self, restored: Option<Restored>, cx: &mut Context<Self>) {
+        if self.ticker.is_some() {
+            // A new window needs the current roster, not another discovery request.
+            cx.emit(HubEvent::Polled { local: None, remote: None });
             return;
         }
-        self.polling = true;
-        self.poll_asked = Some(Instant::now());
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(RECENT_EVERY).await;
+                if this
+                    .update(cx, |h, cx| {
+                        h.sync_followers(cx);
+                        h.check_software(cx);
+                        h.scan_if_visible(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        self.start_config_watch(cx);
+        self.load_stops(cx);
+        self.start_sources(cx);
+        let (stream, initial) = match restored {
+            Some((stream, rows)) => (stream, Some(rows)),
+            None => match Local::start(&self.home) {
+                Ok(stream) => (stream, None),
+                Err(why) => {
+                    self.receive_local(Instant::now(), Err(why), cx);
+                    return;
+                }
+            },
+        };
+        let Local { refresh, mut updates } = stream;
+        let task = cx.spawn(async move |this, cx| {
+            if let Some(initial) = initial {
+                let update = initial.map(|upsert| local::Change { reset: true, upsert, removed: Vec::new() });
+                ux::gone::update(&this, cx, |h, cx| h.receive_local(Instant::now(), update, cx));
+            }
+            while let Some((asked, update)) = updates.recv().await {
+                ux::gone::update(&this, cx, |h, cx| h.receive_local(asked, update, cx));
+            }
+        });
+        self.local = Some(SubscriptionTask { refresh, _task: task, confirming: false });
+    }
+
+    fn start_sources(&mut self, cx: &mut Context<Self>) {
+        if self.sources.is_empty() {
+            self.apply_remote(Remote::default());
+            cx.emit(HubEvent::Polled { local: None, remote: None });
+            return;
+        }
+        let (home, sources) = (self.home.clone(), self.sources.clone());
+        let (refresh, requests) = mpsc::channel(1);
+        let (out, mut updates) = mpsc::channel(8);
+        if let Err(e) = crate::io::connect(move || follow_sources(home, sources, requests, out)) {
+            self.roster.note = Some(format!("Cannot watch session sources: {e}"));
+            cx.emit(HubEvent::Polled { local: None, remote: None });
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            while let Some((asked, remote, hosts)) = updates.recv().await {
+                ux::gone::update(&this, cx, |h, cx| {
+                    h.apply_remote(remote);
+                    h.publish(None, Some(Checked { asked, hosts: Some(hosts) }), cx);
+                });
+            }
+        });
+        self.remote = Some(SubscriptionTask { refresh, _task: task, confirming: false });
+    }
+
+    pub fn poll(&mut self, cx: &mut Context<Self>) {
+        self.load_stops(cx);
         #[cfg(test)]
         {
             self.polls += 1;
         }
-        let listing = match self.seed.take() {
-            Some(rows) => Task::ready(Ok(rows)),
-            None => {
-                let mu = launch::Mu::new(&self.home);
-                guard::spawn(cx.background_executor(), move || launch::list_agents(&mu))
-            }
-        };
-        cx.spawn(async move |this, cx| {
-            let local = listing.await;
-            ux::gone::update(&this, cx, |h, cx| {
-                h.polling = false;
-                h.apply_local(local);
-                if h.roster.local_listed && !h.adopted {
-                    h.adopted = true;
-                    let rows = h.roster.local.clone();
-                    let path = launch::Started::path(&h.home);
-                    guard::spawn(cx.background_executor(), move || {
-                        ux::best_effort(launch::adopt_orphans(&rows, &path));
-                    })
-                    .detach();
-                }
-                let asked = h.poll_asked();
-                // With no sources there is nothing else to wait for: the remote rows are known to be none.
-                let remote = h.sources.is_empty().then(|| {
-                    h.apply_remote(Remote::default());
-                    asked
-                });
-                h.publish(Some(asked), remote, cx);
-            });
-        })
-        .detach();
+        if let Some(local) = &self.local {
+            local.refresh();
+        }
+        self.refresh_sources();
     }
 
-    fn poll_sources(&mut self, cx: &mut Context<Self>) {
-        if self.fetching || self.sources.is_empty() {
+    pub fn refresh_sources(&self) {
+        if let Some(remote) = &self.remote {
+            remote.refresh();
+        }
+    }
+
+    /// A missing client or agent needs a second independent observation, even if nothing else changes.
+    pub fn confirm(&mut self, target: &crate::binding::Target, cx: &mut Context<Self>) {
+        self.confirm_stream(matches!(target, crate::binding::Target::Local { .. }), cx);
+    }
+
+    fn confirm_stream(&mut self, local: bool, cx: &mut Context<Self>) {
+        let Some(stream) = (if local { &mut self.local } else { &mut self.remote }) else { return };
+        if std::mem::replace(&mut stream.confirming, true) {
             return;
         }
-        self.fetching = true;
-        let asked = Instant::now();
-        let home = self.home.clone();
-        let sources = self.sources.clone();
-        let configured = sources.clone();
-        let rows = guard::spawn(cx.background_executor(), move || fetch_sources(&home, &sources));
         cx.spawn(async move |this, cx| {
-            let remote = rows.await;
-            ux::gone::update(&this, cx, |h, cx| {
-                h.fetching = false;
-                if h.sources == configured {
-                    h.apply_remote(remote);
-                    h.publish(None, Some(asked), cx);
-                } else {
-                    h.poll_sources(cx);
+            cx.background_executor().timer(LIST_POLL).await;
+            ux::gone::update(&this, cx, |h, _| {
+                if let Some(stream) = if local { &mut h.local } else { &mut h.remote } {
+                    stream.confirming = false;
+                    stream.refresh();
                 }
             });
         })
         .detach();
     }
 
-    /// Scans the newest session files of every project, when the last scan is old enough.
-    fn scan_recent(&mut self, cx: &mut Context<Self>) {
+    fn scan_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.members.iter().filter_map(WeakEntity::upgrade).any(|s| s.read(cx).shows_recent()) {
+            self.scan_recent(cx);
+        }
+    }
+
+    pub fn scan_recent(&mut self, cx: &mut Context<Self>) {
+        if !self.roster.local_listed && self.roster.note.is_none() {
+            self.recent_requested = true;
+            return;
+        }
         if self.scanning || self.recent_at.is_some_and(|t| t.elapsed() < RECENT_EVERY) {
             return;
         }
         self.scanning = true;
         self.recent_at = Some(Instant::now());
         let home = self.home.clone();
+        let live = self.roster.local.iter().map(|r| r.id.clone()).collect();
+        let cached = self.roster.recent.clone();
         let scan = guard::spawn(cx.background_executor(), move || {
             let cwd = std::env::current_dir().unwrap_or_else(|_| mu_common::paths::home());
-            list_recent_rows_in(&home, &cwd, watch::RECENT_SCAN)
+            list_recent_rows_in(&home, &cwd, watch::RECENT_SCAN, &live, &cached)
         });
         cx.spawn(async move |this, cx| {
             let recent = scan.await;
             ux::gone::update(&this, cx, |h, cx| {
                 h.scanning = false;
+                if h.recent_at.is_none() {
+                    h.scan_if_visible(cx);
+                    return;
+                }
                 h.roster.recent = recent;
                 h.publish(None, None, cx);
             });
@@ -404,31 +441,54 @@ impl Hub {
     /// Takes a whole poll's result at once.
     #[cfg(test)]
     pub fn polled(&mut self, (local, remote, recent): Polled, cx: &mut Context<Self>) {
-        self.polling = false;
         if let Some(recent) = recent {
             self.roster.recent = recent;
         }
-        self.apply_local(local);
         self.apply_remote(remote);
-        let asked = self.poll_asked();
-        self.publish(Some(asked), Some(asked), cx);
-    }
-
-    /// This machine's rows are replaced (a failed `mu agent list` keeps the last ones).
-    fn apply_local(&mut self, local: Result<Vec<AgentRow>, String>) {
+        let asked = self.poll_asked.unwrap_or_else(Instant::now);
         self.roster.local_listed = local.is_ok();
         match local {
             Ok(rows) => {
-                // If a previously live local agent disappeared, refresh Recent on the next poll so it shows up
-                // promptly as resumable instead of waiting up to RECENT_EVERY (30 s).
-                if self.roster.local.iter().any(|old| !rows.iter().any(|cur| cur.id == old.id)) {
-                    self.recent_at = None;
-                }
                 self.roster.local = rows;
                 self.roster.note = None;
             }
             Err(why) => self.roster.note = Some(why),
         }
+        self.publish(Some(asked), Some(Checked { asked, hosts: None }), cx);
+    }
+
+    fn receive_local(&mut self, asked: Instant, update: Result<local::Change, String>, cx: &mut Context<Self>) {
+        self.roster.local_listed = update.is_ok();
+        match update {
+            Ok(change) => {
+                let removed = !change.removed.is_empty()
+                    || (change.reset
+                        && self.roster.local.iter().any(|old| !change.upsert.iter().any(|a| a.id == old.id)));
+                change.apply(&mut self.roster.local);
+                self.roster.note = None;
+                if removed {
+                    self.recent_at = None;
+                    self.scan_if_visible(cx);
+                }
+                if !self.adopted {
+                    self.adopted = true;
+                    let rows = self.roster.local.clone();
+                    let path = launch::Started::path(&self.home);
+                    guard::spawn(cx.background_executor(), move || {
+                        ux::best_effort(launch::adopt_orphans(&rows, &path))
+                    })
+                    .detach();
+                }
+            }
+            Err(why) => self.roster.note = Some(why),
+        }
+        if std::mem::take(&mut self.recent_requested) {
+            self.scan_recent(cx);
+        }
+        if self.sources.is_empty() {
+            self.check_software(cx);
+        }
+        self.publish(Some(asked), None, cx);
     }
 
     fn apply_remote(&mut self, remote: Remote) {
@@ -444,9 +504,9 @@ impl Hub {
     }
 
     /// Acts on what was just applied and tells the windows: the followers cover the listed agents no window shows.
-    fn publish(&mut self, local: Option<Instant>, remote: Option<Instant>, cx: &mut Context<Self>) {
-        if let Some(asked) = remote {
-            self.reconcile_stops(asked, cx);
+    fn publish(&mut self, local: Option<Instant>, remote: Option<Checked>, cx: &mut Context<Self>) {
+        if let Some(checked) = &remote {
+            self.reconcile_stops(checked, cx);
             self.check_software(cx);
         }
         if local.is_some() {
@@ -531,12 +591,6 @@ impl Hub {
             }
         }
     }
-}
-
-/// The sources' rows, on a background thread.
-fn fetch_sources(home: &Home, sources: &[Vec<String>]) -> Remote {
-    mu_base::runtime::current_thread_runtime()
-        .map_or_else(|_| Remote::default(), |rt| rt.block_on(remote_rows(home, sources)))
 }
 
 #[cfg(test)]

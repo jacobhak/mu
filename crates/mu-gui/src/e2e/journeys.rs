@@ -212,6 +212,44 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn live_windows_and_palettes_share_one_watch_and_only_all_loads_ended_sessions(cx: &mut TestAppContext) {
+    let env = Env::new("[gui]\nagent_list = \"live\"\n", model());
+    let sessions = env.home().session_dir(env.work.path());
+    std::fs::create_dir_all(&sessions).unwrap();
+    let ended = sessions.join("2026-11-30_ended.jsonl");
+    let slot = r#"{"type":"title","v":1,"title":"Ended conversation"}"#;
+    let header = json!({"type":"session","version":3,"id":"ended","cwd":env.work.path()});
+    std::fs::write(&ended, format!("{slot:255}\n{header}\n")).unwrap();
+    let wrapper = env.home.join("count-listings");
+    mu_testutil::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = 'agent list' ]; then printf '%s\\n' \"$*\" >> \"$MU_HOME/listings\"; fi\nexec '{}' \"$@\"\n",
+            env.mu.display()
+        ),
+    );
+    // SAFETY: Env holds the environment lock and restores MU_BIN on drop.
+    unsafe { std::env::set_var("MU_BIN", &wrapper) };
+    let mut app = App::launch(cx);
+    let hub = app.shell.read_with(&app.vcx, |s, _| s.hub());
+    app.wait_for("the initial live list", |app| app.vcx.read_entity(&hub, |h, _| h.roster().local_listed));
+    let mut second = app.open_window(cx, None);
+    second.press("cmd-p");
+    let id = env.start_agent(&launch::AgentStart::default());
+    let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).unwrap();
+    app.wait_for("the new agent in Live", |app| app.vcx.read_entity(&list, |v, _| v.agents_shown() == [id.clone()]));
+    second.press("escape");
+    app.vcx.executor().advance_clock(mu_front::limits::RECENT_EVERY * 2);
+    app.drain();
+    assert!(app.vcx.read_entity(&hub, |h, _| h.roster().recent.is_empty()));
+    let all = list_of_all(&mut app);
+    app.wait_for("All to include the ended conversation", |app| {
+        app.vcx.read_entity(&all, |v, _| v.agents_shown().iter().any(|key| key.ends_with("_ended.jsonl")))
+    });
+    assert_eq!(std::fs::read_to_string(env.home.join("listings")).unwrap(), "agent list --json --watch\n");
+}
+
+#[gpui::test]
 fn the_agent_list_filters_and_terminates(cx: &mut TestAppContext) {
     let env = env();
     let mut app = App::launch(cx);
@@ -1076,6 +1114,7 @@ fn a_tile_stays_a_controller_when_another_connection_joins(cx: &mut TestAppConte
         host_only: false,
         history: History::None,
         snapshot: false,
+        history_checkpoint: None,
     };
     let line = to_line(&hello) + "\n";
     other.stdin.as_mut().expect("its stdin").write_all(line.as_bytes()).expect("the hello");
@@ -1376,14 +1415,17 @@ fn a_remote_agents_request_is_answered_from_its_tile(cx: &mut TestAppContext) {
 fn the_sidebar_keeps_remote_agents_when_the_host_disconnects(cx: &mut TestAppContext) {
     let env = remote_env();
     let offline = env.home.join("offline");
+    let pid = env.home.join("watch-pid");
     let adapter = env.home.join("remote-state/bin/mu-remote-local");
     let real = adapter.with_extension("real");
     std::fs::rename(&adapter, &real).unwrap();
     mu_testutil::write_executable(
         &adapter,
         format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then echo 'no route to host' >&2; exit 1; fi\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nif [ -e '{}' ]; then echo 'no route to host' >&2; exit 1; fi\n\
+             if [ \"$1\" = watch ]; then echo $$ > '{}'; fi\nexec '{}' \"$@\"\n",
             offline.display(),
+            pid.display(),
             real.display()
         ),
     );
@@ -1408,7 +1450,10 @@ fn the_sidebar_keeps_remote_agents_when_the_host_disconnects(cx: &mut TestAppCon
     });
 
     std::fs::write(&offline, "").unwrap();
-    app.wait_for("the poll that cannot reach the remote", |app| !reachable(app));
+    let watch = std::fs::read_to_string(pid).unwrap().trim().parse::<i32>().unwrap();
+    // SAFETY: this test's adapter execs the listing stream in place.
+    assert_eq!(unsafe { libc::kill(watch, libc::SIGKILL) }, 0);
+    app.wait_for("the disconnected remote watch", |app| !reachable(app));
     let rows = shown(&app);
     assert!(rows.contains(&key), "a failed remote listing hid {key} from the sidebar: {rows:?}");
 
@@ -1995,17 +2040,15 @@ exec cat row
     assert_eq!(all[1]["hello"]["client"], id, "the reconnect reused the tile's UUID");
 }
 
-/// Killing a local agent abruptly (`SIGKILL`) drops the pipe into `Reconnecting` with `Restart`; pressing Return
-/// stops the retry loop and restarts the agent in place on the same session.
-#[gpui::test]
-fn a_killed_local_agent_can_be_restarted_from_reconnecting(cx: &mut TestAppContext) {
-    let env = env();
-    let mut app = App::launch(cx);
+fn drop_agent(env: &Env, app: &mut App, draft: &str) -> String {
     let view = app.session();
-    send(&mut app, "before crash");
+    send(app, "before crash");
     app.wait_for("the reply", |app| {
         app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
     });
+    if !draft.is_empty() {
+        app.type_text(draft);
+    }
     let id = env.agents().remove(0).id;
     let rec: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(env.home.join("run").join(format!("{id}.json"))).expect("owner record"),
@@ -2016,6 +2059,48 @@ fn a_killed_local_agent_can_be_restarted_from_reconnecting(cx: &mut TestAppConte
     unsafe { libc::kill(pid, libc::SIGKILL) };
 
     app.wait_for("reconnecting dock", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("reconnecting")));
+    id
+}
+
+#[gpui::test]
+fn typing_a_space_across_a_disconnect_keeps_the_draft_instead_of_restarting(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    drop_agent(&env, &mut app, "keep");
+    app.press("space");
+    app.vcx.read_entity(&view, |v, _| assert!(v.dock_line().contains("reconnecting"), "Space restarted the agent"));
+    app.type_text("this draft");
+    app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), "keep this draft"));
+    app.press("tab enter");
+    app.vcx.read_entity(&view, |v, cx| {
+        assert_eq!(v.phase(), crate::binding::Phase::Detached, "Tab selects Cancel");
+        assert_eq!(v.composer_text(cx), "keep this draft");
+    });
+}
+
+#[gpui::test]
+fn confirming_a_crash_does_not_take_keys_from_an_existing_draft(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let id = drop_agent(&env, &mut app, "keep");
+    app.wait_for("confirmed exit", |app| app.vcx.read_entity(&view, |v, _| v.dock_line().contains("exited")));
+    app.press("space n");
+    app.type_text("otes");
+    app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), "keep notes"));
+    app.press("shift-tab enter");
+    app.wait_for("the restarted agent", |app| app.vcx.read_entity(&view, |v, _| v.ready()));
+    assert_eq!(env.agents()[0].id, id);
+    app.vcx.read_entity(&view, |v, cx| assert_eq!(v.composer_text(cx), "keep notes"));
+}
+
+#[gpui::test]
+fn a_killed_local_agent_can_be_restarted_from_reconnecting(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let id = drop_agent(&env, &mut app, "");
     app.press("enter");
     app.wait_for("the restarted agent to attach", |app| {
         app.vcx.read_entity(&view, |v, _| v.ready() && v.transcript_text().contains("hello from the fake"))
@@ -2243,8 +2328,6 @@ fn a_window_on_another_profile_lists_only_that_profiles_agents(cx: &mut TestAppC
     crate::guard::background(|| launch::stop_agent(&mu, &there)).expect("the agent stops");
 }
 
-/// Two windows on one profile are one hub: one poll loop, and one notification for an event of an agent no window
-/// shows.
 #[gpui::test]
 fn windows_on_one_profile_share_one_hub_and_notify_once(cx: &mut TestAppContext) {
     let _env = env();

@@ -108,6 +108,7 @@ case $verb in
   version) echo '{"contract":2}' ;;
   start) verb_start "$@" ;;
   list) verb_list ;;
+  watch) exec "$mu" agent list --json --watch --remote ;;
   connect) exec mu-remote bridge "$1" ;;
   fetch) exec mu-remote worker bundle "$1" ;;
   stop) verb_stop "$@" ;;
