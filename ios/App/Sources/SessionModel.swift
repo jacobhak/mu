@@ -33,6 +33,22 @@ final class DraftStore {
     func setReading(_ anchor: ReadingAnchor, for key: SessionKey) { anchors[key] = anchor }
 }
 
+enum TranscriptChange: Equatable {
+    case unchanged, assistantTail(key: String?), other
+
+    static func between(_ old: [Row], _ new: [Row]) -> TranscriptChange {
+        guard old.count == new.count else { return .other }
+        guard let before = old.last, let after = new.last else { return .unchanged }
+        guard old.dropLast().elementsEqual(new.dropLast()) else { return .other }
+        if before == after { return .unchanged }
+        guard before.role == "assistant", after.role == "assistant", before.tool == nil, after.tool == nil,
+              before.images == after.images else { return .other }
+        let sameKey = OutlineBuilder.messageKeyBase(before) == OutlineBuilder.messageKeyBase(after)
+        let key = sameKey ? nil : OutlineBuilder.keys(for: new).last
+        return .assistantTail(key: key)
+    }
+}
+
 /// One session's client, queues and snapshot. Other sessions can share its SSH transport, not its agent channel.
 final class SessionModel {
     let key: SessionKey
@@ -74,11 +90,12 @@ final class SessionModel {
         }
     }
 
-    func changedSnapshot(_ completion: @escaping (Snapshot?) -> Void) {
+    func changedSnapshot(from rows: [Row], _ completion: @escaping (Snapshot?, TranscriptChange) -> Void) {
         let client = client
         queue.async {
             let s = client.changedSnapshot()
-            DispatchQueue.main.async { completion(s) }
+            let change = s.map { TranscriptChange.between(rows, $0.rows) } ?? .unchanged
+            DispatchQueue.main.async { completion(s, change) }
         }
     }
 
