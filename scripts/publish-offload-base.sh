@@ -90,6 +90,37 @@ sha256_file() {
   fi
 }
 
+prewarm_gui=${MU_OFFLOAD_PREWARM_GUI:-0}
+[ "$arch" = amd64 ] || prewarm_gui=0
+
+base=$REGISTRY/arc-mu-runner$suffix@$("$crane" digest "$REGISTRY/arc-mu-runner$suffix:latest")
+
+deps_key=$(
+  {
+    printf 'v1\ngui=%s\n%s\n%s\n' "$prewarm_gui" "$base" "$GITHUB_WORKSPACE"
+    git -C "$GITHUB_WORKSPACE" ls-files '*Cargo.toml' '*Cargo.lock' rust-toolchain.toml .cargo/config.toml | LC_ALL=C sort | while IFS= read -r f; do
+      [ -f "$GITHUB_WORKSPACE/$f" ] || continue
+      printf '%s %s\n' "$f" "$(sha256_file "$GITHUB_WORKSPACE/$f")"
+    done
+  } | sha256_stdin
+)
+
+deps_tag=$image:deps-$arch
+cached_key=$("$crane" config "$deps_tag" 2>/dev/null | jq -r '.config.Labels["org.mu.deps-key"] // empty' || true)
+deps_hit=0
+if [ -n "$cached_key" ] && [ "$cached_key" = "$deps_key" ]; then
+  deps_hit=1
+elif [ "$prewarm_gui" = "1" ]; then
+  # Pre-compile mu-gui's third-party deps (GPUI/wgpu/wayland) once per deps-key miss so gui-linux
+  # and `offload run -p mu-gui` start with warm deps.
+  echo "publish-offload-base: pre-warming mu-gui deps for $deps_tag"
+  if [ -n "${MU_OFFLOAD_PREWARM_GUI_CMD:-}" ]; then
+    (cd "$GITHUB_WORKSPACE" && bash -c "$MU_OFFLOAD_PREWARM_GUI_CMD")
+  else
+    (cd "$GITHUB_WORKSPACE" && cargo test -p mu-gui --features shots --locked --no-run)
+  fi
+fi
+
 if [ -n "${MU_OFFLOAD_WORKSPACE_CRATES:-}" ]; then
   ws_crates=$MU_OFFLOAD_WORKSPACE_CRATES
 else
@@ -120,21 +151,25 @@ if [ -d "$target_dir" ]; then
   while IFS= read -r -d '' entry; do
     base_name=$(basename "$entry")
     case "$base_name" in
-      debug | CACHEDIR.TAG) ;;
+      debug | CACHEDIR.TAG | tmp) ;;
       *) ws_paths+=("${entry#/}") ;;
     esac
   done < <(find "$target_dir" -mindepth 1 -maxdepth 1 -print0)
   if [ -d "$target_dir/debug" ]; then
     while IFS= read -r -d '' entry; do
       base_name=$(basename "$entry")
-      [ "$base_name" = build ] && continue
-      ws_paths+=("${entry#/}")
+      case "$base_name" in
+        build | incremental) ;;
+        *) ws_paths+=("${entry#/}") ;;
+      esac
     done < <(find "$target_dir/debug" -mindepth 1 -maxdepth 1 -print0)
   fi
   if [ -d "$target_dir/debug/build" ]; then
     while IFS= read -r -d '' entry; do
       crate_name=$(basename "$entry")
       if is_ws_crate "$crate_name"; then
+        # Keep mu-gui's large workspace artifacts out of the per-merge workspace layer when only pre-warming deps.
+        [ "$prewarm_gui" = "1" ] && [ "$crate_name" = "mu-gui" ] && continue
         ws_paths+=("${entry#/}")
       else
         deps_paths+=("${entry#/}")
@@ -167,21 +202,7 @@ pack_layer() {
   du -h "$out"
 }
 
-base=$REGISTRY/arc-mu-runner$suffix@$("$crane" digest "$REGISTRY/arc-mu-runner$suffix:latest")
-
-deps_key=$(
-  {
-    printf 'v1\n%s\n%s\n' "$base" "$GITHUB_WORKSPACE"
-    git -C "$GITHUB_WORKSPACE" ls-files '*Cargo.toml' '*Cargo.lock' rust-toolchain.toml .cargo/config.toml | LC_ALL=C sort | while IFS= read -r f; do
-      [ -f "$GITHUB_WORKSPACE/$f" ] || continue
-      printf '%s %s\n' "$f" "$(sha256_file "$GITHUB_WORKSPACE/$f")"
-    done
-  } | sha256_stdin
-)
-
-deps_tag=$image:deps-$arch
-cached_key=$("$crane" config "$deps_tag" 2>/dev/null | jq -r '.config.Labels["org.mu.deps-key"] // empty' || true)
-if [ -n "$cached_key" ] && [ "$cached_key" = "$deps_key" ]; then
+if [ "$deps_hit" = "1" ]; then
   deps_base=$image@$("$crane" digest "$deps_tag")
   echo "publish-offload-base: reusing deps layer ($deps_tag, key=${deps_key:0:12})"
 elif [ "${#deps_paths[@]}" -gt 0 ]; then

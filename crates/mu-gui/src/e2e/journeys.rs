@@ -6,6 +6,10 @@ use gpui::{TestAppContext, px};
 mod role_failover;
 mod transcript_context;
 
+fn wait_for_reply(app: &mut App, view: &Entity<SessionView>, what: &str, text: &str) {
+    app.wait_for(what, |app| app.vcx.read_entity(view, |v, _| !v.running() && v.transcript_text().contains(text)));
+}
+
 #[gpui::test]
 fn usage_is_operable_by_keyboard_and_shows_a_sessionless_hosts_usage(cx: &mut TestAppContext) {
     use mu_base::wire::{AgentLine, ClientLine, WIRE, to_line};
@@ -287,9 +291,7 @@ fn stop_agent_closes_only_its_split_without_an_idle_prompt(cx: &mut TestAppConte
     app.press("ctrl-x 3");
     let second = app.newest_session();
     send(&mut app, "hello");
-    app.wait_for("the agent to reply", |app| {
-        app.vcx.read_entity(&second, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    wait_for_reply(&mut app, &second, "the agent to reply", "hello from the fake");
     second.update_in(&mut app.vcx, |_, _, cx| cx.emit(crate::session::SessionEvent::StopAgent));
     app.wait_for("the split to close", |app| app.shell.read_with(&app.vcx, |s, _| s.session_views().len() == 1));
     assert_eq!(app.session(), first);
@@ -1091,9 +1093,7 @@ fn a_tile_stays_a_controller_when_another_connection_joins(cx: &mut TestAppConte
     let mut app = App::launch(cx);
     let view = app.session();
     send(&mut app, "hi");
-    app.wait_for("the reply", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    wait_for_reply(&mut app, &view, "the reply", "hello from the fake");
     let id = env.agents()[0].id.clone();
 
     // the other connection joins as a controller and holds its connection while its stdin stays open
@@ -1315,9 +1315,7 @@ fn a_new_draft_remembers_the_host_of_an_older_draft_that_started(cx: &mut TestAp
     app.press("cmd-w");
 
     send(&mut app, "hello");
-    app.wait_for("the older local draft's reply", |app| {
-        app.vcx.read_entity(&older, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    wait_for_reply(&mut app, &older, "the older local draft's reply", "hello from the fake");
     app.press("cmd-t");
     let next = app.newest_session();
     assert_eq!(
@@ -1898,9 +1896,7 @@ fn a_stopped_local_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
     let mut app = App::launch(cx);
     let view = app.session();
     send(&mut app, "first hello");
-    app.wait_for("the first reply", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    wait_for_reply(&mut app, &view, "the first reply", "hello from the fake");
     let id = env.agents().remove(0).id;
 
     crate::guard::background(|| crate::launch::stop_agent(&env.mu(), &id)).expect("stop the agent");
@@ -2033,9 +2029,7 @@ exec cat row
 fn drop_agent(env: &Env, app: &mut App, draft: &str) -> String {
     let view = app.session();
     send(app, "before crash");
-    app.wait_for("the reply", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    wait_for_reply(app, &view, "the reply", "hello from the fake");
     if !draft.is_empty() {
         app.type_text(draft);
     }
@@ -2663,9 +2657,7 @@ fn a_closed_window_is_parked_and_the_next_window_on_its_profile_picks_it_up_once
     let view = second.session();
     second.wait_for("the second window's draft", |second| second.vcx.read_entity(&view, |v, _| v.is_draft()));
     send(&mut second, "hi");
-    second.wait_for("the reply", |second| {
-        second.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    wait_for_reply(&mut second, &view, "the reply", "hello from the fake");
     let id = env.agents_in(&other).remove(0).id;
     app.wait_for("the window in windows.json", |_| {
         open_windows(&env).is_some_and(|f| f.windows.iter().any(|w| w.workspace.sessions.contains_key(&id)))

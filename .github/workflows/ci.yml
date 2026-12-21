@@ -24,15 +24,19 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       # actions/checkout@v4 wipes the workspace when no .git/ exists yet (even with clean: false).
-      # Stash the offload-base pre-built target/ outside the workspace for PRs so incremental builds work.
+      # Stash the offload-base pre-built target/ outside the workspace so incremental builds work.
+      # On pushes to main, reset periodically once target/ grows past 6 GiB to bound stale hashes.
       - name: stash prebuilt target
-        if: github.event_name == 'pull_request'
-        run: '[ -d target ] && mv target "$RUNNER_TEMP/prebuilt-target" || true'
+        run: |
+          if [ -d target ]; then
+            if [ "${{ github.event_name }}" != "push" ] || [ "$(du -sk target | cut -f1)" -lt 6291456 ]; then
+              mv target "$RUNNER_TEMP/prebuilt-target"
+            fi
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
       - name: restore prebuilt target
-        if: github.event_name == 'pull_request'
         run: '[ -d "$RUNNER_TEMP/prebuilt-target" ] && mv "$RUNNER_TEMP/prebuilt-target" target || true'
       - name: check changed paths
         if: github.event_name == 'pull_request'
@@ -56,6 +60,7 @@ jobs:
         if: github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true'
         env:
           REGISTRY: ${{ secrets.OFFLOAD_REGISTRY }}
+          MU_OFFLOAD_PREWARM_GUI: "1"
         run: scripts/publish-offload-base.sh
       - if: always() && (github.event_name == 'push' || steps.paths.outputs.core == 'true')
         run: sccache --show-stats || true
@@ -71,7 +76,14 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 4
     steps:
+      - name: stash prebuilt target
+        run: |
+          if [ -d target ] && [ "$(du -sk target | cut -f1)" -lt 6291456 ]; then
+            mv target "$RUNNER_TEMP/prebuilt-target"
+          fi
       - uses: actions/checkout@v4
+      - name: restore prebuilt target
+        run: '[ -d "$RUNNER_TEMP/prebuilt-target" ] && mv "$RUNNER_TEMP/prebuilt-target" target || true'
       - run: rustup toolchain install && rustup component add rustfmt clippy
       - run: scripts/ci-checks.sh
       - name: publish offload base

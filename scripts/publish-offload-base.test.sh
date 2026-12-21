@@ -196,4 +196,37 @@ deps_digest_3=$(cat "$state/tags/$(printf 'reg.test/offload-base/mu:deps-%s' "$a
 [ "$(grep -c '^append ' "$log")" -eq 2 ] || fail "expected 2 crane appends when deps change"
 grep -Fq "deleted reg.test/offload-base/mu@$deps_digest_2" "$state/deleted.log" || fail "old deps-$arch not deleted"
 
+# 4. GUI pre-warm: MU_OFFLOAD_PREWARM_GUI=1 runs pre-warm hook on deps miss, puts third-party crate in
+#    deps layer, keeps mu-gui out of workspace layer, and skips pre-warm on warm deps reuse.
+if [ "$arch" = amd64 ]; then
+  : > "$log"
+  prewarm_count=$root/prewarm.count
+  printf '0\n' > "$prewarm_count"
+  prewarm_cmd="n=\$(cat '$prewarm_count'); printf '%s\n' \"\$((n + 1))\" > '$prewarm_count'; mkdir -p target/debug/build/gpui-dep/h3/out target/debug/build/mu-gui/h4/out; printf 'gpui-rlib' > target/debug/build/gpui-dep/h3/out/libgpui.rlib; printf 'gui-bin' > target/debug/build/mu-gui/h4/out/mu-gui"
+
+  MU_OFFLOAD_WORKSPACE_CRATES=$'mu\nmu-gui' \
+    MU_OFFLOAD_PREWARM_GUI=1 \
+    MU_OFFLOAD_PREWARM_GUI_CMD="$prewarm_cmd" \
+    run_publish >/dev/null
+
+  [ "$(cat "$prewarm_count")" -eq 1 ] || fail "expected prewarm hook to run once on deps miss"
+  deps_digest_4=$(cat "$state/tags/$(printf 'reg.test/offload-base/mu:deps-%s' "$arch" | tr '/:@' '___')")
+  main_digest_4=$(cat "$state/tags/$(printf 'reg.test/offload-base/mu:main-%s' "$arch" | tr '/:@' '___')")
+  # Look up the latest deps tarball (just before mutate bumped the seq).
+  deps_seq_4=$((16#${deps_digest_4#sha256:} - 1))
+  deps_tar_4="$state/layers/sha256_$(printf '%064x' "$deps_seq_4").tar.gz"
+  ws_tar_4="$state/layers/$(printf '%s' "$main_digest_4" | tr ':' '_').tar.gz"
+
+  tar -tzf "$deps_tar_4" | grep -Fq "${ws#/}/target/debug/build/gpui-dep/h3/out/libgpui.rlib" || fail "deps layer missing prewarmed gpui-dep"
+  tar -tzf "$ws_tar_4" | grep -Fq "${ws#/}/target/debug/build/mu-gui" && fail "workspace layer should exclude mu-gui when prewarming GUI deps"
+
+  # Warm publish with same deps_key: prewarm hook must NOT run again.
+  MU_OFFLOAD_WORKSPACE_CRATES=$'mu\nmu-gui' \
+    MU_OFFLOAD_PREWARM_GUI=1 \
+    MU_OFFLOAD_PREWARM_GUI_CMD="$prewarm_cmd" \
+    run_publish >/dev/null
+
+  [ "$(cat "$prewarm_count")" -eq 1 ] || fail "expected prewarm hook to be skipped on deps reuse"
+fi
+
 echo "publish-offload-base.test.sh: ok"
