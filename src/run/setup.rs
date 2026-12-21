@@ -50,6 +50,20 @@ pub struct Loaded {
     warnings: Vec<String>,
 }
 
+impl Loaded {
+    /// Merges additional per-session MCP servers (such as ACP `mcpServers`) into the loaded list.
+    /// A server with the same name as a configured one replaces it.
+    pub fn merge_mcp_servers(&mut self, extra: Vec<mu_tools::mcp::config::McpServer>) {
+        for s in extra {
+            if let Some(slot) = self.servers.iter_mut().find(|e| e.name == s.name) {
+                *slot = s;
+            } else {
+                self.servers.push(s);
+            }
+        }
+    }
+}
+
 pub fn load(cwd: &std::path::Path) -> Loaded {
     let cfgs = config::Configs::load();
     let ctx = context::Context::load_for(cwd, &cfgs);

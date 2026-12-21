@@ -38,6 +38,7 @@ encoding_rs = "0.8"
 httpdate = "1"
 tokio = "1"
 tokio-util = "0.7"
+agent-client-protocol = { version = "5.9", default-features = false, features = ["unstable_protocol_v2"] }
 notify = "8"
 serde_yaml_ng = "0.10"
 toml = "1"
@@ -112,7 +113,8 @@ mu-tools.workspace = true
 mu-front.workspace = true
 mu-tui.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync", "process", "io-util", "io-std", "fs", "net"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["compat"] }
+agent-client-protocol.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true

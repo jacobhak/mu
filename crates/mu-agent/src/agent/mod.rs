@@ -11,10 +11,10 @@ mod history;
 mod images;
 mod mcp_http_loopback;
 mod state;
-pub use state::RunConfig;
 use state::{
     CompactionFlow, Costs, Mailbox, Memo, ModelChain, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox,
 };
+pub use state::{RunConfig, SystemPromptMode, SystemPromptOverride};
 use std::cell::{Cell, RefCell};
 mod inbox;
 use inbox::{inbox_cmd, promote_queued, report_dropped, steer_now};
@@ -163,6 +163,15 @@ enum Step {
     Wake,
     /// `/retry`: the history already ends where the request belongs, so there is nothing to add.
     Retry,
+}
+
+pub(super) fn apply_system_prompt(base: String, custom: Option<&SystemPromptOverride>) -> String {
+    match custom {
+        None => base,
+        Some(SystemPromptOverride { mode: SystemPromptMode::Override, content }) => content.clone(),
+        Some(SystemPromptOverride { mode: SystemPromptMode::Append, content }) if content.is_empty() => base,
+        Some(SystemPromptOverride { mode: SystemPromptMode::Append, content }) => format!("{base}\n\n{content}"),
+    }
 }
 
 /// The hidden prompt that starts executing an approved document.
@@ -554,6 +563,7 @@ impl Agent {
         } else {
             prompt
         };
+        let prompt = apply_system_prompt(prompt, self.run.system_prompt.as_ref());
         secrets::redact(&prompt, &self.cwd).text
     }
 

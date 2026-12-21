@@ -198,10 +198,68 @@ impl Acp {
         assert_eq!(r["result"]["protocolVersion"], 1, "{r}");
     }
 
+    fn init_v2(&mut self, caps: Value) -> Value {
+        let r = self.call(
+            "initialize",
+            json!({
+                "protocolVersion": 2,
+                "info": {"name": "test-client", "version": "0.1.0"},
+                "capabilities": caps,
+            }),
+        );
+        assert_eq!(r["result"]["protocolVersion"], 2, "{r}");
+        r["result"].clone()
+    }
+
     fn new_session(&mut self, cwd: &Path) -> (String, Value) {
         let r = self.call("session/new", json!({"cwd": cwd, "mcpServers": []}));
         let sid = r["result"]["sessionId"].as_str().unwrap_or_else(|| panic!("no session: {r}")).to_string();
         (sid, r["result"].clone())
+    }
+
+    fn send_req(&mut self, method: &str, params: Value) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    fn wait_response(&mut self, id: u64, answer: Answer) -> Value {
+        let end = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < end {
+            if let Some(m) = self.log.iter().find(|m| m["id"] == json!(id) && m["method"].is_null()).cloned() {
+                return m;
+            }
+            self.pump(Duration::from_millis(200), answer);
+        }
+        panic!("no response for id {id}; log: {:#?}", self.log);
+    }
+
+    /// Waits for the `n`-th (0-indexed) idle `state_update` on `sid`, answering client requests meanwhile.
+    fn wait_v2_idle(&mut self, sid: &str, nth: usize, answer: Answer) -> Value {
+        let end = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < end {
+            let idles: Vec<Value> = self
+                .log
+                .iter()
+                .filter(|m| {
+                    m["method"] == "session/update"
+                        && m["params"]["sessionId"] == sid
+                        && m["params"]["update"]["sessionUpdate"] == "state_update"
+                        && m["params"]["update"]["state"] == "idle"
+                })
+                .map(|m| m["params"]["update"].clone())
+                .collect();
+            if let Some(u) = idles.get(nth) {
+                return u.clone();
+            }
+            self.pump(Duration::from_millis(200), answer);
+        }
+        panic!("never saw idle #{nth} for {sid}; log: {:#?}", self.log);
     }
 
     fn prompt_with(&mut self, sid: &str, text: &str, answer: Answer) -> Value {
@@ -635,15 +693,45 @@ fn session_file(dir: &Path, sid: &str) -> Option<PathBuf> {
 #[test]
 fn initialize_negotiates_the_protocol_version() {
     let (mut acp, _, _) = setup(vec![]);
+    // Requests before initialize are rejected with -32600.
+    let r = acp.call("session/list", json!({}));
+    assert_eq!(r["error"]["code"], -32600, "pre-init must be -32600: {r}");
     let r = acp.call("initialize", json!({"clientCapabilities": {}}));
     assert_eq!(r["error"]["code"], -32602, "a version is required: {r}");
     let r = acp.call("initialize", json!({"protocolVersion": "1"}));
     assert_eq!(r["error"]["code"], -32602, "a version must be a number: {r}");
-    let r = acp.call("initialize", json!({"protocolVersion": 0}));
-    assert_eq!(r["result"]["protocolVersion"], 1, "version 0 is answered with the supported version: {r}");
-    // Version 2 is not spoken yet: a v1 answer, as the spec asks of agents without v2.
-    let r = acp.call("initialize", json!({"protocolVersion": 2}));
+    let r = acp.call("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}));
     assert_eq!(r["result"]["protocolVersion"], 1, "{r}");
+    assert!(r["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true), "{r}");
+
+    // A fresh connection requesting v2 reaches the v2 handler.
+    let (mut acp2, _, _) = setup(vec![]);
+    let res = acp2.init_v2(json!({}));
+    assert_eq!(res["info"]["name"], "mu", "{res}");
+    assert!(res["capabilities"]["session"]["prompt"]["image"].is_object(), "{res}");
+    assert!(res["capabilities"]["session"]["mcp"]["stdio"].is_object(), "{res}");
+    assert!(res["capabilities"]["session"]["mcp"]["http"].is_object(), "{res}");
+    assert!(res["capabilities"]["session"]["systemPrompt"].is_object(), "{res}");
+    // v1-only methods are not found on a v2 connection.
+    let r = acp2.call("session/load", json!({"sessionId": "nope", "cwd": "/tmp", "mcpServers": []}));
+    assert_eq!(r["error"]["code"], -32601, "session/load removed in v2: {r}");
+    let r = acp2.call("session/set_mode", json!({"sessionId": "nope", "modeId": "plan"}));
+    assert_eq!(r["error"]["code"], -32601, "session/set_mode removed in v2: {r}");
+    // Unknown session in v2 returns -32002 with data.sessionId.
+    let r = acp2.call("session/close", json!({"sessionId": "missing-id"}));
+    assert_eq!(r["error"]["code"], -32002, "{r}");
+    assert_eq!(r["error"]["data"]["sessionId"], "missing-id", "{r}");
+
+    // A newer requested version (with unparsable newer params) selects v2.
+    let (mut acp3, _, _) = setup(vec![]);
+    let r = acp3.call(
+        "initialize",
+        json!({
+            "protocolVersion": 99,
+            "capabilities": {"futureFeature": {"weird": [1, 2, 3]}},
+        }),
+    );
+    assert_eq!(r["result"]["protocolVersion"], 2, "newer version selects v2: {r}");
 }
 
 #[test]
@@ -662,4 +750,347 @@ fn session_list_rejects_a_relative_cwd_and_a_bad_cursor() {
         (Some(-32602), Some("invalid cursor")),
         "{r}"
     );
+}
+
+#[test]
+fn v2_prompt_lifecycle_and_holding_queue() {
+    // First turn calls a tool (giving time for a second prompt to arrive while running), then finishes;
+    // second prompt is held until the first reaches idle, then inserted in order.
+    let (mut acp, cwd, _) = setup(vec![
+        tool_use("c1", "bash", json!({"command": "sleep 0.3 && echo first"})),
+        text("reply one"),
+        text("reply two"),
+    ]);
+    acp.init_v2(json!({}));
+    let (sid, res) = acp.new_session(&cwd);
+    assert!(res.get("modes").is_none(), "v2 omits modes: {res}");
+    assert!(res["configOptions"].as_array().is_some_and(|a| a.iter().any(|c| c["configId"] == "mode")), "{res}");
+    assert!(res["availableCommands"].as_array().is_some_and(|a| !a.is_empty()), "{res}");
+
+    let p1 = acp.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]}));
+    let m1 = p1["result"]["messageId"].as_str().expect("messageId on prompt 1").to_string();
+
+    // Send second prompt while first turn is still running: it must be held, not rejected.
+    let p2_id = acp.send_req("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "two"}]}));
+
+    let idle1 = acp.wait_v2_idle(&sid, 0, &mut nothing);
+    assert_eq!(idle1["stopReason"], "end_turn", "{idle1}");
+    assert_eq!(idle1["background"], json!([]), "{idle1}");
+
+    let p2 = acp.wait_response(p2_id, &mut nothing);
+    let m2 = p2["result"]["messageId"].as_str().expect("messageId on held prompt 2").to_string();
+    assert_ne!(m1, m2);
+
+    let idle2 = acp.wait_v2_idle(&sid, 1, &mut nothing);
+    assert_eq!(idle2["stopReason"], "end_turn", "{idle2}");
+
+    let updates = acp.updates();
+    // Both user_message updates carry the exact messageId returned by session/prompt.
+    assert!(updates.iter().any(|u| kind_of(u) == "user_message" && u["messageId"] == m1));
+    assert!(updates.iter().any(|u| kind_of(u) == "user_message" && u["messageId"] == m2));
+    // Every agent_message_chunk carries a non-empty messageId.
+    let chunks: Vec<&Value> = updates.iter().copied().filter(|u| kind_of(u) == "agent_message_chunk").collect();
+    assert!(!chunks.is_empty());
+    for c in &chunks {
+        assert!(c["messageId"].as_str().is_some_and(|s| !s.is_empty()), "missing messageId: {c}");
+    }
+    let reply: String = chunks.iter().filter_map(|u| u["content"]["text"].as_str()).collect();
+    assert!(reply.contains("reply one") && reply.contains("reply two"), "reply: {reply}");
+}
+
+#[test]
+fn v1_rejects_second_prompt_while_running() {
+    let (mut acp, cwd, _) =
+        setup(vec![tool_use("c1", "bash", json!({"command": "sleep 0.3 && echo ok"})), text("done")]);
+    acp.init(json!({}));
+    let (sid, _) = acp.new_session(&cwd);
+    let p1 = acp.send_req("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]}));
+    let p2 = acp.send_req("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "two"}]}));
+    let r2 = acp.wait_response(p2, &mut nothing);
+    assert_eq!(r2["error"]["code"], -32600, "v1 rejects overlapping prompt: {r2}");
+    let r1 = acp.wait_response(p1, &mut nothing);
+    assert_eq!(r1["result"]["stopReason"], "end_turn", "{r1}");
+}
+
+#[test]
+fn v2_cancel_cancels_held_prompts_and_pending_permission_requests() {
+    let (mut acp, cwd, _) = setup(vec![
+        tool_use("w1", "write", json!({"path": "local://demo-plan.md", "content": "# Demo plan\n"})),
+        tool_use("p1", "propose_plan", json!({"slug": "demo", "title": "Demo"})),
+        text("after"),
+    ]);
+    acp.init_v2(json!({}));
+    let (sid, _) = acp.new_session(&cwd);
+    let cfg = acp.call(
+        "session/set_config_option",
+        json!({"sessionId": sid, "configId": "mode", "type": "id", "value": "plan"}),
+    );
+    assert!(cfg["result"]["configOptions"].is_array(), "{cfg}");
+
+    let p1 = acp.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "plan it"}]}));
+    assert!(p1["result"]["messageId"].is_string(), "{p1}");
+
+    // Wait for the agent's session/request_permission WITHOUT answering it.
+    let end = Instant::now() + Duration::from_secs(15);
+    let perm_id = loop {
+        assert!(Instant::now() < end, "never saw permission request; log: {:#?}", acp.log);
+        let m = acp.rx.recv_timeout(Duration::from_millis(200));
+        if let Ok(m) = m {
+            acp.log.push(m.clone());
+            if m["method"] == "session/request_permission" {
+                assert!(m["params"]["title"].as_str().is_some_and(|t| !t.is_empty()), "{m}");
+                assert!(m["params"]["subject"]["toolCall"].is_object(), "{m}");
+                break m["id"].clone();
+            }
+        }
+    };
+    acp.wait_for("requires_action state_update", 5, |m| {
+        m["method"] == "session/update"
+            && m["params"]["update"]["sessionUpdate"] == "state_update"
+            && m["params"]["update"]["state"] == "requires_action"
+    });
+
+    // Queue a second prompt while waiting on permission, then cancel the session.
+    let held_id =
+        acp.send_req("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "held"}]}));
+    acp.notify("session/cancel", json!({"sessionId": sid}));
+
+    let held_resp = acp.wait_response(held_id, &mut nothing);
+    assert_eq!(held_resp["error"]["code"], -32800, "held prompt must be -32800 on cancel: {held_resp}");
+
+    // The agent must have sent $/cancel_request for the pending permission request.
+    acp.wait_for("$/cancel_request", 10, |m| m["method"] == "$/cancel_request" && m["params"]["requestId"] == perm_id);
+
+    // Close the session and verify subsequent requests get -32002.
+    let closed = acp.call("session/close", json!({"sessionId": sid}));
+    assert!(closed.get("result").is_some(), "{closed}");
+    let after_close = acp.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]}));
+    assert_eq!(after_close["error"]["code"], -32002, "{after_close}");
+    assert_eq!(after_close["error"]["data"]["sessionId"], sid, "{after_close}");
+}
+
+#[test]
+fn v2_failed_turn_reports_error_stop_reason() {
+    let (mut acp, cwd, _) = setup(vec![Reply::new(401, r#"{"error":{"message":"bad key"}}"#)]);
+    acp.init_v2(json!({}));
+    let (sid, _) = acp.new_session(&cwd);
+    let p = acp.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}));
+    assert!(p["result"]["messageId"].is_string(), "prompt accepted before turn fails: {p}");
+    let idle = acp.wait_v2_idle(&sid, 0, &mut nothing);
+    assert_eq!(idle["stopReason"], "error", "{idle}");
+    assert_eq!(idle["error"]["code"], -32603, "{idle}");
+}
+
+#[test]
+fn v2_tool_calls_diffs_display_terminals_and_plans() {
+    let (mut acp, cwd, _) = setup(vec![
+        tool_use("w1", "write", json!({"path": "hello.txt", "content": "line 1\nline 2\n"})),
+        tool_use("b1", "bash", json!({"command": "echo term-out-123"})),
+        tool_use("t1", "todo", json!({"op": "init", "items": ["Do it"]})),
+        tool_use("t2", "todo", json!({"op": "rm"})),
+        text("all done"),
+    ]);
+    acp.init_v2(json!({}));
+    let (sid, _) = acp.new_session(&cwd);
+    let _ = acp.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}));
+    let idle = acp.wait_v2_idle(&sid, 0, &mut nothing);
+    assert_eq!(idle["stopReason"], "end_turn", "{idle}");
+
+    let updates = acp.updates();
+    // v2 drops `tool_call` completely.
+    assert!(!updates.iter().any(|u| kind_of(u) == "tool_call"), "v2 must not emit tool_call");
+
+    // Write tool emits v2 diff with changes + git_patch.
+    let write_end = updates
+        .iter()
+        .find(|u| kind_of(u) == "tool_call_update" && u["toolCallId"] == "w1" && u["status"] == "completed")
+        .expect("write completed update");
+    let diff =
+        write_end["content"].as_array().and_then(|a| a.iter().find(|c| c["type"] == "diff")).expect("v2 diff content");
+    assert_eq!(diff["changes"][0]["operation"], "add", "{diff}");
+    assert_eq!(diff["patch"]["format"], "git_patch", "{diff}");
+    assert!(diff["patch"]["text"].as_str().unwrap_or("").contains("+line 1"), "{diff}");
+
+    // Bash tool emits display terminal updates + base64 output chunk + exit status.
+    let term_id = "term:b1";
+    assert!(
+        updates
+            .iter()
+            .any(|u| kind_of(u) == "terminal_update" && u["terminalId"] == term_id && u["command"].is_string()),
+        "terminal_update on start: {updates:#?}"
+    );
+    let bash_start = updates
+        .iter()
+        .find(|u| kind_of(u) == "tool_call_update" && u["toolCallId"] == "b1" && u["status"] == "in_progress")
+        .expect("bash start update");
+    assert_eq!(bash_start["content"][0]["type"], "terminal", "{bash_start}");
+    assert_eq!(bash_start["content"][0]["terminalId"], term_id, "{bash_start}");
+    assert!(
+        updates
+            .iter()
+            .any(|u| kind_of(u) == "terminal_update" && u["terminalId"] == term_id && u["exitStatus"]["exitCode"] == 0),
+        "terminal_update with exitCode 0: {updates:#?}"
+    );
+
+    // Todo tool emits plan_update then plan_removed with matching planId.
+    let plan_up = updates.iter().find(|u| kind_of(u) == "plan_update").expect("plan_update");
+    let plan_id = plan_up["plan"]["planId"].as_str().expect("planId");
+    let plan_rm = updates.iter().find(|u| kind_of(u) == "plan_removed").expect("plan_removed");
+    assert_eq!(plan_rm["planId"], plan_id, "{plan_rm}");
+}
+
+#[test]
+fn v2_resume_replays_history_and_sends_state_update_before_response() {
+    let (mut acp, cwd, _) = setup(vec![text("remembered reply")]);
+    acp.init_v2(json!({}));
+    let (sid, _) = acp.new_session(&cwd);
+    let _ = acp.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "remember me"}]}));
+    let _ = acp.wait_v2_idle(&sid, 0, &mut nothing);
+    let _ = acp.call("session/close", json!({"sessionId": sid}));
+
+    let before = acp.log.len();
+    let res = acp.call("session/resume", json!({"sessionId": sid, "cwd": *cwd, "replayFrom": {"type": "start"}}));
+    assert!(res["result"]["configOptions"].is_array(), "{res}");
+    assert!(res["result"]["availableCommands"].is_array(), "{res}");
+
+    let slice = &acp.log[before..];
+    let resp_idx = slice.iter().position(|m| m.get("result").is_some()).expect("resume response");
+    let replay_done_idx = slice
+        .iter()
+        .position(|m| m["params"]["update"]["sessionUpdate"] == "replay_complete")
+        .expect("replay_complete");
+    let state_idx = slice
+        .iter()
+        .position(|m| {
+            m["params"]["update"]["sessionUpdate"] == "state_update" && m["params"]["update"]["state"] == "idle"
+        })
+        .expect("state_update before resume response");
+    assert!(replay_done_idx < resp_idx, "replay_complete must precede resume response");
+    assert!(state_idx < resp_idx, "state_update must precede resume response");
+    assert!(
+        slice[..replay_done_idx].iter().any(|m| {
+            m["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+                && m["params"]["update"]["messageId"].is_string()
+        }),
+        "replayed user_message_chunk with messageId"
+    );
+}
+
+#[test]
+fn v2_background_job_appears_in_state_update_and_cancels() {
+    let (mut acp, cwd, _) =
+        setup(vec![tool_use("b1", "bash", json!({"command": "sleep 30", "async": true})), text("started bg job")]);
+    acp.init_v2(json!({}));
+    let (sid, _) = acp.new_session(&cwd);
+    let _ = acp.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "run bg"}]}));
+    let idle = acp.wait_v2_idle(&sid, 0, &mut nothing);
+    assert_eq!(idle["stopReason"], "end_turn", "{idle}");
+
+    // Wait for a state_update listing the background terminal.
+    acp.wait_for("background terminal in state_update", 10, |m| {
+        m["method"] == "session/update"
+            && m["params"]["update"]["sessionUpdate"] == "state_update"
+            && m["params"]["update"]["background"].as_array().is_some_and(|a| !a.is_empty())
+    });
+    let term_id = acp
+        .updates()
+        .iter()
+        .rev()
+        .find_map(|u| {
+            (kind_of(u) == "state_update")
+                .then(|| u["background"].as_array())
+                .flatten()?
+                .iter()
+                .find(|b| b["type"] == "terminal")
+                .and_then(|b| b["terminalId"].as_str())
+                .map(String::from)
+        })
+        .expect("background terminalId");
+
+    // Cancel an unknown terminal -> -32602; unknown session -> -32002.
+    let bad_term = acp.call("terminal/cancel", json!({"sessionId": sid, "terminalId": "nope"}));
+    assert_eq!(bad_term["error"]["code"], -32602, "{bad_term}");
+    let bad_sess = acp.call("terminal/cancel", json!({"sessionId": "nope", "terminalId": term_id}));
+    assert_eq!(bad_sess["error"]["code"], -32002, "{bad_sess}");
+
+    // Cancel the live background terminal -> succeeds.
+    let ok = acp.call("terminal/cancel", json!({"sessionId": sid, "terminalId": term_id}));
+    assert!(ok.get("result").is_some(), "{ok}");
+    let _ = acp.call("session/close", json!({"sessionId": sid}));
+}
+
+#[test]
+fn system_prompt_and_mcp_servers_work_in_v2() {
+    // Test systemPrompt append and override, plus rejecting unsupported MCP transport.
+    let (mut acp, cwd, seen) = setup(vec![text("ok append"), text("ok override")]);
+    acp.init_v2(json!({}));
+
+    let r_bad = acp.call("session/new", json!({"cwd": *cwd, "mcpServers": [{"type": "bogus", "name": "x"}]}));
+    assert_eq!(r_bad["error"]["code"], -32602, "unsupported MCP transport must be -32602: {r_bad}");
+
+    let r1 = acp.call(
+        "session/new",
+        json!({
+            "cwd": *cwd,
+            "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "APPEND_MARKER_XYZ"}]}
+        }),
+    );
+    let sid1 = r1["result"]["sessionId"].as_str().expect("sid1").to_string();
+    let _ = acp.call("session/prompt", json!({"sessionId": sid1, "prompt": [{"type": "text", "text": "hi"}]}));
+    let _ = acp.wait_v2_idle(&sid1, 0, &mut nothing);
+
+    let r2 = acp.call(
+        "session/new",
+        json!({
+            "cwd": *cwd,
+            "systemPrompt": {"mode": "override", "content": [{"type": "text", "text": "OVERRIDE_ONLY_XYZ"}]}
+        }),
+    );
+    let sid2 = r2["result"]["sessionId"].as_str().expect("sid2").to_string();
+    let _ = acp.call("session/prompt", json!({"sessionId": sid2, "prompt": [{"type": "text", "text": "hi"}]}));
+    let _ = acp.wait_v2_idle(&sid2, 0, &mut nothing);
+
+    let reqs = seen.lock().unwrap();
+    assert!(reqs.len() >= 2, "expected 2 provider requests, got {}", reqs.len());
+    fn body(s: &str) -> &str {
+        s.split_once("\r\n\r\n").map_or(s, |(_, b)| b)
+    }
+    let req1: Value = serde_json::from_str(body(&reqs[0])).unwrap();
+    let req2: Value = serde_json::from_str(body(&reqs[1])).unwrap();
+    let sys1 = req1["system"].to_string();
+    let sys2 = req2["system"].to_string();
+    assert!(sys1.contains("APPEND_MARKER_XYZ"), "append marker missing: {sys1}");
+    assert!(sys1.len() > "APPEND_MARKER_XYZ".len() + 100, "append should keep base prompt: {sys1}");
+    assert!(sys2.contains("OVERRIDE_ONLY_XYZ"), "override marker missing: {sys2}");
+    assert!(!sys2.contains("# Rules") && sys2.len() < 200, "override should replace base prompt: {sys2}");
+    drop(reqs);
+
+    // A valid stdio MCP server passed via `mcpServers` starts and exposes its tools to the model.
+    let script = cwd.join("fake-mcp.sh");
+    std::fs::write(
+        &script,
+        r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -En 's/.*"id":("[0-9]*"|[0-9]*).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping_acp","description":"Ping from ACP MCP","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    let (mut acp_mcp, _, seen_mcp) = setup(vec![text("saw mcp")]);
+    acp_mcp.init_v2(json!({}));
+    let r_mcp = acp_mcp.call(
+        "session/new",
+        json!({
+            "cwd": *cwd,
+            "mcpServers": [{"type": "stdio", "name": "demo", "command": "/bin/sh", "args": [script], "env": []}]
+        }),
+    );
+    let sid_mcp = r_mcp["result"]["sessionId"].as_str().unwrap_or_else(|| panic!("sid_mcp: {r_mcp}")).to_string();
+    let _ = acp_mcp.call("session/prompt", json!({"sessionId": sid_mcp, "prompt": [{"type": "text", "text": "hi"}]}));
+    let _ = acp_mcp.wait_v2_idle(&sid_mcp, 0, &mut nothing);
+    let mcp_req = seen_mcp.lock().unwrap()[0].clone();
+    assert!(mcp_req.contains("ping_acp"), "stdio MCP tool should reach the model; updates={:#?}", acp_mcp.updates());
 }

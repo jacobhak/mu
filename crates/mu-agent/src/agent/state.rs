@@ -21,6 +21,20 @@ use std::rc::Rc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
+/// How a client-provided system prompt combines with mu's built-in prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemPromptMode {
+    Append,
+    Override,
+}
+
+/// Client-provided system prompt (ACP `systemPrompt` session capability).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemPromptOverride {
+    pub mode: SystemPromptMode,
+    pub content: String,
+}
+
 /// How a run is configured by its front end (`mu` print, interactive, subagent, `/review`, ACP).
 /// Passed in through `AgentInit`; the agent never changes it after `new`.
 #[derive(Default)]
@@ -64,6 +78,8 @@ pub struct RunConfig {
     pub headless_modes: bool,
     /// A subagent's tool-experiment arm, from its parent; `Some(None)` keeps it out of the test.
     pub parent_arm: Option<Option<mu_base::config::ToolArm>>,
+    /// Client-provided system prompt (ACP `systemPrompt`): appended to or replacing mu's prompt.
+    pub system_prompt: Option<SystemPromptOverride>,
 }
 
 /// Messages queued while a turn runs, plus the turn's cancellation token. Only the agent loop touches it;

@@ -2,7 +2,6 @@
 //! `available_commands_update` and run when a prompt starts with them.
 
 use mu_tools::context::Context;
-use serde_json::{Value, json};
 
 /// Built-in commands that mean something here: name, description, input hint.
 const BUILTIN: [(&str, &str, Option<&str>); 3] = [
@@ -10,6 +9,14 @@ const BUILTIN: [(&str, &str, Option<&str>); 3] = [
     ("review", "Review changes against the approved plan", Some("focus")),
     ("rename", "Rename this session", Some("title")),
 ];
+
+/// A slash command advertised to an ACP client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CommandInfo {
+    pub name: String,
+    pub description: String,
+    pub hint: Option<String>,
+}
 
 /// What a prompt asks for.
 #[derive(Debug, PartialEq)]
@@ -30,17 +37,13 @@ pub(super) enum Parsed {
     Reply(String),
 }
 
-fn command(name: &str, description: &str, hint: Option<&str>) -> Value {
-    let mut c = json!({"name": name, "description": description});
-    if let Some(h) = hint {
-        c["input"] = json!({"hint": h});
-    }
-    c
+fn command(name: &str, description: &str, hint: Option<&str>) -> CommandInfo {
+    CommandInfo { name: name.into(), description: description.into(), hint: hint.map(Into::into) }
 }
 
 /// The commands a client can offer: the built-ins above, the modes, prompt templates and skills.
-pub(super) fn available(ctx: &Context) -> Vec<Value> {
-    let mut out: Vec<Value> = BUILTIN.iter().map(|(n, d, h)| command(n, d, *h)).collect();
+pub(super) fn available(ctx: &Context) -> Vec<CommandInfo> {
+    let mut out: Vec<CommandInfo> = BUILTIN.iter().map(|(n, d, h)| command(n, d, *h)).collect();
     out.extend(ctx.modes.iter().filter(|m| m.command).map(|m| command(&m.name, &m.description, Some("prompt"))));
     out.extend(ctx.commands.iter().map(|c| command(&c.name, &c.description, Some("arguments"))));
     out.extend(ctx.skills.iter().map(|s| command(&format!("skill:{}", s.name), &s.description, Some("arguments"))));
@@ -94,11 +97,11 @@ mod tests {
     #[test]
     fn built_ins_templates_and_skills_are_advertised_with_hints() {
         let a = available(&ctx());
-        let names: Vec<&str> = a.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = a.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["compact", "review", "rename", "plan", "fix"]);
-        assert_eq!(a[0]["input"]["hint"], "what to keep");
-        assert_eq!(a[3]["input"]["hint"], "prompt");
-        assert_eq!(a[4]["description"], "Fix a thing");
+        assert_eq!(a[0].hint.as_deref(), Some("what to keep"));
+        assert_eq!(a[3].hint.as_deref(), Some("prompt"));
+        assert_eq!(a[4].description, "Fix a thing");
     }
 
     #[test]
