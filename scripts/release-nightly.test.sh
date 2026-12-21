@@ -40,6 +40,7 @@ git commit -qam second
 sha=$(git rev-parse HEAD)
 tag="mu-20260103-$sha"
 printf 'asset\n' > dist/mu-test.tar.gz
+printf 'ipa\n' > dist/mu-ios-unsigned.ipa
 printf 'checksum\n' > dist/SHA256SUMS
 select_release() { "$here/release-nightly.sh" select "$1"; }
 release() { jq -n --arg tag "$1" --argjson draft "$2" '[], [{tag_name:$tag,draft:$draft,created_at:"2026-01-01T00:00:00Z",published_at:(if $draft then null else "2026-01-02T00:00:00Z" end)}]' > "$tmp/releases.json"; }
@@ -66,6 +67,7 @@ rm "$tmp/fail-upload"
 expect "$(select_release "$sha")" "$(printf 'build=true\ntag=%s' "$tag")"
 expect "$(jq -Rn '[inputs | select(startswith("release create "))] | length' < "$tmp/calls")" 1
 expect "$(jq -Rn '[inputs | select(startswith("release upload "))] | length' < "$tmp/calls")" 2
+grep -Fq "release upload $tag dist/mu-test.tar.gz dist/mu-ios-unsigned.ipa dist/SHA256SUMS --clobber" "$tmp/calls"
 release "$tag" false
 expect "$(select_release "$sha")" 'build=false'
 "$here/release-nightly.sh" publish "$sha" "$tag"
