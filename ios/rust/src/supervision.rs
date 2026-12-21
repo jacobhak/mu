@@ -90,6 +90,15 @@ fn summarize(reply: UsageReply) -> UsageSummary {
     }
 }
 
+/// Formats a quota reset timestamp (Unix ms) relative to `now_ms`, matching desktop usage view.
+#[uniffi::export]
+pub fn format_usage_reset(resets_at: Option<i64>, now_ms: i64) -> Option<String> {
+    mu_front::host::usage::view::reset(resets_at, now_ms).map(|text| {
+        let mut chars = text.chars();
+        chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+    })
+}
+
 #[uniffi::export]
 impl MobileClient {
     /// Shares the runtime and SSH transport, not the attachment, input or snapshot. The route stays fixed even
@@ -383,5 +392,21 @@ mod tests {
         assert_eq!((s.host.as_str(), s.replies, s.cost, s.limits_error.as_str()), ("box", 3, 1.5, "expired"));
         assert_eq!(s.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["p/dear", "p/cheap"]);
         assert_eq!(s.models[0].tokens, 15);
+    }
+
+    #[test]
+    fn format_usage_reset_matches_desktop_relative_format() {
+        const NOW: i64 = 1_797_853_352_000;
+        const MINUTE: i64 = 60_000;
+        const HOUR: i64 = 60 * MINUTE;
+        const DAY: i64 = 24 * HOUR;
+
+        assert_eq!(format_usage_reset(None, NOW), None);
+        assert_eq!(format_usage_reset(Some(NOW), NOW).as_deref(), Some("Reset due"));
+        assert_eq!(format_usage_reset(Some(NOW - 5_000), NOW).as_deref(), Some("Reset due"));
+        assert_eq!(format_usage_reset(Some(NOW + 9_000), NOW).as_deref(), Some("Resets in 9s"));
+        assert_eq!(format_usage_reset(Some(NOW + 15 * MINUTE), NOW).as_deref(), Some("Resets in 15m"));
+        assert_eq!(format_usage_reset(Some(NOW + 4 * HOUR + 30 * MINUTE), NOW).as_deref(), Some("Resets in 4h 30m"));
+        assert_eq!(format_usage_reset(Some(NOW + 5 * DAY + 4 * HOUR), NOW).as_deref(), Some("Resets in 5d 4h"));
     }
 }
