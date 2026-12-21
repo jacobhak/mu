@@ -7,6 +7,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Set MU_CI_PLATFORM_ONLY=1 on macOS PRs to run only platform-sensitive checks (Linux `check` runs the full suite).
+if [ "${MU_CI_PLATFORM_ONLY:-0}" = "1" ]; then
+  cargo check --workspace --exclude mu-gui --all-targets --locked
+  cargo test -p mu-base -p mu-common -p mu-tools -p mu-tui --lib --locked
+  cargo test -p mu --bin mu --locked
+  scripts/install.test.sh
+  exit 0
+fi
+
 cargo fmt --all --check
 scripts/shellcheck.sh
 scripts/cargo-deny.sh

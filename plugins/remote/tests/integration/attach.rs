@@ -3,7 +3,7 @@
 //! encrypted, keys are pinned, and the state-sealing prompts work through `mu --attach`.
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use super::common;
 
 use common::{Agent, Pid, TempDir, Term, agent_list, home_with_key, mu_bin, pid_of, serve, sse, tmp, wait_until};
 use serde_json::{Value, json};

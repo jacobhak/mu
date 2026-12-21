@@ -3,7 +3,7 @@
 //! the model.
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use super::common;
 
 use common::{MODEL, TempDir, home_with_key, mu, repo, sh, tmp};
 use serde_json::{Value, json};

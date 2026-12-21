@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Decides which CI checks a PR needs based on files changed between HEAD^1 and HEAD.
-# Prints key=value lines for $GITHUB_OUTPUT: core, gui, bundle, scripts, iphone.
+# Prints key=value lines for $GITHUB_OUTPUT: core, gui, gui_ui, bundle, scripts, iphone, iphone_rust.
 # Fails safe (all true) whenever a diff cannot be computed. Pass --stdin to classify paths from stdin (tests).
 set -euo pipefail
 
@@ -12,15 +12,17 @@ else
 fi
 
 if [ -z "$changed" ]; then
-  printf 'core=true\ngui=true\nbundle=true\nscripts=true\niphone=true\n'
+  printf 'core=true\ngui=true\ngui_ui=true\nbundle=true\nscripts=true\niphone=true\niphone_rust=true\n'
   exit 0
 fi
 
 core=false
 gui=false
+gui_ui=false
 bundle=false
 scripts=false
 iphone=false
+iphone_rust=false
 
 while IFS= read -r f; do
   [ -n "$f" ] || continue
@@ -51,6 +53,16 @@ while IFS= read -r f; do
   case "$f" in
     */README.md|*/AGENTS.md) ;;
     Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|\
+    crates/mu-gui/*|crates/mu-front/*|\
+    scripts/gui-checks.sh|scripts/ci-paths.sh|\
+    .github/workflows/ci.yml|.github/runner/*)
+      gui_ui=true
+      ;;
+  esac
+
+  case "$f" in
+    */README.md|*/AGENTS.md) ;;
+    Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|\
     plugins/mcp-http/*|assets/mu.icns|assets/mu.png|\
     scripts/package-gui.sh|scripts/lib-layout.sh|scripts/build-mcp-http.sh|scripts/ci-paths.sh|\
     .github/workflows/ci.yml)
@@ -66,16 +78,26 @@ while IFS= read -r f; do
       ;;
   esac
 
-  # Linux checks the desktop action inventory. The simulator exercises the app and its linked crates.
+  # Simulator XCUITest runs for iOS app/test/bridge changes and wire/transcript parity inputs.
   case "$f" in
     */README.md|*/AGENTS.md) ;;
     ios/App/*|ios/UITests/*|ios/MuSpike.xcodeproj/*|ios/Debug.xcconfig|ios/rust/*|\
     ios/scripts/build.sh|ios/scripts/uitest.sh|docs/design/ios-actions.md|\
-    crates/mu-base/*|crates/mu-common/*|crates/mu-front/*|crates/mu-github/*|\
-    Cargo.toml|rust-toolchain.toml|.cargo/*|scripts/ci-paths.sh|.github/workflows/ci.yml)
+    crates/mu-base/src/wire.rs|crates/mu-front/src/block/*|crates/mu-front/src/transcript*|\
+    scripts/ci-paths.sh|.github/workflows/ci.yml)
       iphone=true
+      ;;
+  esac
+
+  # Rust-only compile/unit checks for crates linked into ios/rust without booting the Simulator.
+  case "$f" in
+    */README.md|*/AGENTS.md) ;;
+    ios/rust/*|crates/mu-base/*|crates/mu-common/*|crates/mu-front/*|crates/mu-github/*|\
+    Cargo.toml|rust-toolchain.toml|.cargo/*|scripts/ci-paths.sh|.github/workflows/ci.yml)
+      iphone_rust=true
       ;;
   esac
 done <<< "$changed"
 
-printf 'core=%s\ngui=%s\nbundle=%s\nscripts=%s\niphone=%s\n' "$core" "$gui" "$bundle" "$scripts" "$iphone"
+printf 'core=%s\ngui=%s\ngui_ui=%s\nbundle=%s\nscripts=%s\niphone=%s\niphone_rust=%s\n' \
+  "$core" "$gui" "$gui_ui" "$bundle" "$scripts" "$iphone" "$iphone_rust"

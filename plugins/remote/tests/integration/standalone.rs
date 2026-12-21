@@ -2,7 +2,7 @@
 
 #[test]
 fn uses_no_mu_crate() {
-    let manifest: toml::Table = include_str!("../Cargo.toml").parse().unwrap();
+    let manifest: toml::Table = include_str!("../../Cargo.toml").parse().unwrap();
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
         let Some(deps) = manifest.get(section).and_then(|d| d.as_table()) else { continue };
         for (name, spec) in deps {
