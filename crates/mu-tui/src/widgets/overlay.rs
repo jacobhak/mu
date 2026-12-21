@@ -356,20 +356,10 @@ pub enum OverlayEvent {
     TakeSession(PathBuf),
     /// Join a session on another host: the panel closes and `mu --attach COMMAND` runs on the terminal.
     AttachSession(AttachTarget),
-    /// Show a launched job's diff in the panel.
-    DiffResult {
-        job: String,
-        result: crate::host::results::ResultArgs,
-    },
     /// Forward the job's listening ports and open the first one; an empty `ports` says so.
     OpenPorts {
         job: String,
         ports: Vec<u16>,
-    },
-    /// Apply a launched job's result with a three-way merge.
-    ApplyResult {
-        job: String,
-        result: crate::host::results::ResultArgs,
     },
     /// Open a memory file in `$EDITOR`.
     MemoryOpen(PathBuf),
@@ -639,12 +629,6 @@ impl Overlay {
                 }
                 JobsResult::Take { session } => (None, Some(OverlayEvent::TakeSession(session))),
                 JobsResult::Attach { target } => (None, Some(OverlayEvent::AttachSession(target))),
-                JobsResult::Diff { job, result } => {
-                    (Some(Overlay::Jobs { st }), Some(OverlayEvent::DiffResult { job, result }))
-                }
-                JobsResult::Apply { job, result } => {
-                    (Some(Overlay::Jobs { st }), Some(OverlayEvent::ApplyResult { job, result }))
-                }
                 JobsResult::OpenPorts { job, ports } => {
                     (Some(Overlay::Jobs { st }), Some(OverlayEvent::OpenPorts { job, ports }))
                 }

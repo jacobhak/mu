@@ -28,7 +28,7 @@ while IFS= read -r f; do
   [ -n "$f" ] || continue
 
   case "$f" in
-    crates/mu-gui/*|plugins/gateway-pi/*|plugins/remote/scripts/*|*/README.md|*/AGENTS.md) ;;
+    crates/mu-gui/*|plugins/gateway-pi/*|*/README.md|*/AGENTS.md) ;;
     Cargo.toml|Cargo.lock|build.rs|clippy.toml|rust-toolchain.toml|upstream.toml|.cargo/*|\
     src/*|tests/*|crates/*|plugins/*|\
     scripts/ci-checks.sh|scripts/build-mcp-http.sh|scripts/ci-paths.sh|scripts/ci-test-crates.sh|\
@@ -38,9 +38,9 @@ while IFS= read -r f; do
   esac
 
   case "$f" in
-    plugins/remote/scripts/*|*/README.md|*/AGENTS.md) ;;
+    */README.md|*/AGENTS.md) ;;
     Cargo.toml|Cargo.lock|build.rs|clippy.toml|rust-toolchain.toml|.cargo/*|\
-    src/*|plugins/remote/*|\
+    src/*|\
     crates/mu-gui/*|crates/mu-front/*|crates/mu-base/*|crates/mu-common/*|\
     crates/mu-session/*|crates/mu-agent/*|crates/mu-antigravity/*|crates/mu-claude/*|\
     crates/mu-provider/*|crates/mu-tools/*|crates/mu-testutil/*|\
@@ -72,7 +72,7 @@ while IFS= read -r f; do
 
   case "$f" in
     */README.md|*/AGENTS.md) ;;
-    *.sh|.githooks/*|plugins/remote/adapters/*|plugins/gateway-pi/*|\
+    *.sh|.githooks/*|plugins/gateway-pi/*|\
     deny.toml|rustfmt.toml|.github/workflows/ci.yml)
       scripts=true
       ;;

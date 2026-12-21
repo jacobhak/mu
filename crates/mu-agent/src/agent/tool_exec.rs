@@ -37,7 +37,7 @@ impl Agent {
             .base_defs
             .get_or_init(|| {
                 let plugins = &self.ports.plugins;
-                Tools::definitions().into_iter().chain(plugins.tool_defs()).chain(plugins.relay_tool_defs()).collect()
+                Tools::definitions().into_iter().chain(plugins.tool_defs()).collect()
             })
             .clone();
         let jobs = self.tools.jobs.is_some();
@@ -62,8 +62,6 @@ impl Agent {
         }
         let roles: Vec<String> = self.delegated_roles().into_iter().map(|(n, _)| format!("@{n}")).collect();
         *self.tools.delegated.borrow_mut() = roles.clone();
-        *self.tools.agent_models.borrow_mut() =
-            self.ctx.agents.iter().map(|a| (a.name.clone(), a.model.clone())).collect();
         let role_names: Vec<&str> = roles.iter().map(String::as_str).collect();
         v.push(Tools::task_def(jobs, &self.ctx.agents, &role_names));
         if jobs {

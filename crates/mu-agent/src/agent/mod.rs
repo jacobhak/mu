@@ -379,19 +379,11 @@ impl Agent {
             permissions.set_mode(m);
         }
         tools.permissions = permissions;
-        tools.launch = i.run.task_launch.clone();
-        tools.mirror = i.run.mirror_session;
         tools.tool_arm.set(new_tool_arm(&i.run, &i.providers.cfg()));
         let budget = (i.run.subagent && (i.run.request_budget > 0 || i.run.cost_cap > 0.0))
             .then(|| budget::Budget::new(i.run.request_budget, i.run.budget_notice, i.run.cost_cap));
         let (title_tx, title_rx) = unbounded_channel();
-        let chain = if let Some((fallbacks, threshold_ms)) = &i.run.relayed_model_chain {
-            let mut models = vec![i.model.id.clone()];
-            models.extend(fallbacks.iter().filter(|s| *s != &i.model.id).cloned());
-            (models.len() > 1).then_some(ModelChain { models, index: 0, threshold_ms: *threshold_ms })
-        } else {
-            i.run.model_selector.as_deref().and_then(|s| model_chain(&i.providers.cfg(), s, &i.model.id))
-        };
+        let chain = i.run.model_selector.as_deref().and_then(|s| model_chain(&i.providers.cfg(), s, &i.model.id));
         Self {
             tools,
             cwd: i.cwd.clone(),
@@ -585,7 +577,7 @@ impl Agent {
     ) {
         {
             let mut quota = self.costs.quota.borrow_mut();
-            quota.enabled = !self.ports.providers.is_relayed();
+            quota.enabled = true;
             quota.set_peek(self.ports.providers.gateway_peek_fn());
         }
         self.install_antigravity_quota();
@@ -820,18 +812,6 @@ impl Agent {
     fn sync_reloaded_config(&mut self) {
         let Some(old) = self.pending_config.borrow_mut().take() else { return };
         let new = self.ports.providers.cfg();
-        if !self.run.subagent
-            && (old.mu.task.launcher != new.mu.task.launcher || old.mu.task.launch != new.mu.task.launch)
-        {
-            let launch = (!new.mu.task.launcher.is_empty() && !new.mu.task.launch.is_empty()).then(|| {
-                mu_tools::tools::subagent::WorkerLaunch {
-                    launcher: new.mu.task.launcher.clone(),
-                    kinds: new.mu.task.launch.clone(),
-                }
-            });
-            self.run.task_launch = launch.clone();
-            self.tools.launch = launch;
-        }
         if old.mu.experiment.tools != new.mu.experiment.tools {
             self.tools.tool_arm.set(new_tool_arm(&self.run, &new));
         }

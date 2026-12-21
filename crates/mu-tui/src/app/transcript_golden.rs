@@ -61,8 +61,6 @@ fn job(name: &str, kind: JobKind, state: SubagentState, task: &str) -> SubagentS
         note,
         session: None,
         model: Some("worker · anthropic/claude".into()),
-        changes: None,
-        progress: None,
         ports: Vec::new(),
         call: None,
         result_line: None,

@@ -189,7 +189,7 @@ final class JobOutputViewController: UIViewController {
         let atEnd = output.contentOffset.y + output.bounds.height >= output.contentSize.height - 24
         var text = job.tail.joined(separator: "\n")
         if text.isEmpty {
-            text = [job.result, job.output, job.progress].first { !$0.isEmpty }
+            text = [job.result, job.output].first { !$0.isEmpty }
                 ?? (job.isActive ? "No output yet." : "No output was kept.")
         }
         if output.text != text {
@@ -307,6 +307,5 @@ private func jobFacts(_ job: JobDetail) -> String {
     if !job.ports.isEmpty { parts.append("port " + job.ports.map(String.init).joined(separator: ", ")) }
     var text = parts.joined(separator: " · ")
     if !job.task.isEmpty { text += "\n" + job.task }
-    if !job.progress.isEmpty { text += "\n" + job.progress }
     return text
 }

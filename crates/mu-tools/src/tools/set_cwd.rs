@@ -33,9 +33,6 @@ impl Tools {
     /// Changes nothing itself: the agent switches when it sees `setCwd` in the details, the way it
     /// acts on `enterMode`.
     pub fn set_cwd_tool(&self, a: Args) -> ToolOutput {
-        if self.mirror {
-            return ToolOutput::err("set_cwd is not available here: this session is mirrored by its parent");
-        }
         let target = match self.set_cwd_target(&a.path) {
             Ok(t) => t,
             Err(e) => return ToolOutput::err(e),
@@ -94,17 +91,6 @@ mod tests {
         let out = t.set_cwd_tool(args("file"));
         assert!(out.is_error && out.text.contains("not a directory"), "{}", out.text);
         assert!(t.set_cwd_tool(args("local://x")).is_error);
-        std::fs::remove_dir_all(&d).ok();
-    }
-
-    #[test]
-    fn a_mirrored_session_refuses() {
-        let d = temp();
-        let mut t = Tools::for_test();
-        t.cwd = d.clone();
-        t.mirror = true;
-        let out = t.set_cwd_tool(args("sub"));
-        assert!(out.is_error && out.details.is_none() && out.text.contains("mirrored"), "{}", out.text);
         std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -29,7 +29,7 @@ Pass immutable snapshots and batched insert/update/remove operations across UniF
 
 ## Remote operations
 
-An SSH endpoint can both run agents and act as a gateway to its configured `[sessions] sources`, including `mu-remote`. Configure the gateway once. Run source commands, helpers and state-key operations where those programs and files live, not on the phone. Do not assume a source ID is a local socket ID. Validate the following against the [remote contracts](../remote-contracts.md) before freezing the transport interface.
+An SSH endpoint can both run agents and act as a gateway to its configured `[sessions] sources`, including `mu remote rows`. Configure the gateway once. Run source commands, helpers and state-key operations where those programs and files live, not on the phone. Do not assume a source ID is a local socket ID. Validate the following against the [remote contracts](../remote-contracts.md) before freezing the transport interface.
 
 | Operation | Direct host | Through a gateway |
 | --- | --- | --- |

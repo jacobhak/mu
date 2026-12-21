@@ -18,7 +18,7 @@ Do not add a GitHub Actions cache (no `rust-cache`) to CI.
 
 Start work in a worktree with `scripts/start.sh <branch>`, never in the main checkout.
 
-Run builds, tests and checks as `offload run -- <command>` (for example `offload run -- cargo test -p <crate>`), never locally. macOS: `offload run --os macos -- <command>` (the LAN Mac over ssh). A subagent that builds must run where `offload` is available: with a `[task] launcher`, list only agent kinds that need no build in `launch` (workers behind a launcher have no toolchain or `offload`).
+Run builds, tests and checks as `offload run -- <command>` (for example `offload run -- cargo test -p <crate>`), never locally. macOS: `offload run --os macos -- <command>` (the LAN Mac over ssh).
 
 `scripts/install.sh --from-source` (so `scripts/ship.sh`'s install step) builds on an offload node when it can: on Linux, with `offload` installed (one that has `run --fetch`/`--arch`) and an `offload.toml`. Set `MU_BUILD_SHA` to give that build the real commit, since the job's checkout is a snapshot commit. `MU_INSTALL_OFFLOAD=0` forces a local build; so does any other platform, no `offload`, or a failed offloaded build.
 

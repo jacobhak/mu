@@ -60,8 +60,6 @@ jobs.open_replace: Shift+Enter
 jobs.switch_tab: Tab, Shift+Tab
 jobs.kill: x
 jobs.kill_all: X
-jobs.diff: d
-jobs.apply: a
 jobs.message: n
 jobs.stop: s
 jobs.terminate: S

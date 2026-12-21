@@ -6,8 +6,8 @@ fn fixture(dir: &Path, name: &str, body: &str) -> Vec<String> {
     let path = dir.join(name);
     mu_testutil::write_executable(&path, format!("#!/bin/sh\nset -eu\n{body}\n"));
     let mut argv = vec![path.to_string_lossy().into_owned()];
-    if name == "mu-remote" {
-        argv.push("rows".into());
+    if name == "mu" {
+        argv.extend(["remote".into(), "rows".into()]);
     }
     argv
 }
@@ -40,9 +40,9 @@ async fn only_acknowledgements_advance_evidence_for_the_named_remote() {
     let dir = mu_testutil::tmp();
     let argv = fixture(
         dir.path(),
-        "mu-remote",
+        "mu",
         r#"
-[ "$MU_SOURCES_WATCH" = 1 ] && [ "$1" = rows ]
+[ "$MU_SOURCES_WATCH" = 1 ] && [ "$1" = remote ] && [ "$2" = rows ]
 [ ! -e "$0.started" ]
 : > "$0.started"
 printf '%s\n' '{"watch":1,"remote":"a","reset":true,"upsert":[{"host":"a","id":"one","title":"before"},{"host":"a","id":"two"},{"host":"a","id":"three"}],"removed":[],"target":{"remote":"a","list_complete":true,"new":["new-a"]}}'
@@ -106,7 +106,7 @@ if ! IFS= read -r request; then : > "$0.eof"; fi
     assert_eq!(fresh, only("a"));
     drop(refresh);
     end(task).await;
-    assert!(dir.path().join("mu-remote.eof").exists(), "watch child is allowed to stop on EOF");
+    assert!(dir.path().join("mu.eof").exists(), "watch child is allowed to stop on EOF");
 }
 
 #[tokio::test]
@@ -114,7 +114,7 @@ async fn failed_remote_hides_rows_and_capabilities_until_recovered_then_malforme
     let dir = mu_testutil::tmp();
     let argv = fixture(
         dir.path(),
-        "mu-remote",
+        "mu",
         r#"
 printf '%s\n' '{"watch":1,"remote":"far","reset":false,"upsert":[],"removed":[],"target":{"remote":"far","list_failed":true}}'
 IFS= read -r request
@@ -175,7 +175,7 @@ async fn legacy_rows_and_other_sources_are_independent_and_an_action_wakes_their
     let dir = mu_testutil::tmp();
     let legacy = fixture(
         dir.path(),
-        "mu-remote",
+        "mu",
         r#"
 if [ -e "$0.started" ]; then
     [ -z "${MU_SOURCES_WATCH-}" ]

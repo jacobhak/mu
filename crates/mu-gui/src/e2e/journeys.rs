@@ -163,12 +163,7 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
     // the window opens on a draft: no agent runs yet, and the chips show what one will start with
     assert!(env.agents().is_empty(), "launching starts no agent");
     assert!(app.vcx.read_entity(&view, |v, _| v.is_draft()));
-    // a first message starts the agent; it shows at once, then the streamed reply comes
-    send(&mut app, "hi");
-    // Reply text can appear before TurnEnd; Enter still steers until then.
-    app.wait_for("the completed reply", |app| {
-        app.vcx.read_entity(&view, |v, _| !v.running() && v.transcript_text().contains("hello from the fake"))
-    });
+    send_first_turn(&mut app, &view);
     let started = env.agents();
     assert_eq!(started.len(), 1, "one agent runs");
     assert_eq!(started[0].owner.as_deref(), Some(format!("gui:{}", std::process::id()).as_str()));
@@ -388,13 +383,18 @@ fn a_click_on_a_row_of_the_setup_panel_chooses_it(cx: &mut TestAppContext) {
     assert!(!app.shell.read_with(&app.vcx, |s, _| s.setup_open()), "choosing a theme by click closes the picker");
 }
 
+fn send_first_turn(app: &mut App, view: &Entity<SessionView>) {
+    send(app, "hi");
+    // Reply text can appear before TurnEnd; another submission still steers until then.
+    app.wait_for("the completed reply", |app| {
+        app.vcx.read_entity(view, |v, _| !v.running() && v.transcript_text().contains("hello from the fake"))
+    });
+}
+
 /// A session with a prompt and the fake's reply on screen.
 fn a_short_conversation(app: &mut App) -> Entity<SessionView> {
     let view = app.session();
-    send(app, "hi");
-    app.wait_for("the reply", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    send_first_turn(app, &view);
     app.wait_for("the blocks to be laid out", |app| {
         app.bounds("block-prompt").is_some() && app.bounds("block-reply").is_some()
     });
@@ -1394,10 +1394,10 @@ fn move_accepts_a_named_source_and_local_destination(cx: &mut TestAppContext) {
 fn a_remote_agents_request_is_answered_from_its_tile(cx: &mut TestAppContext) {
     let env = remote_env();
     let mut app = App::launch(cx);
-    // The reference `local` adapter takes the folder as a name: the agent runs in `agents/<last component>` under
-    // its own state directory (docs/adapters.md, "start --dir"). Other adapters, ssh's among them, `cd` to the path.
-    let dir = env.home.join("remote-state/local/agents/sub");
-    draft_on(&mut app, "here", &env.work.path().join("sub"));
+    // ssh runs the start command after `cd` to the folder, so it must exist there.
+    let dir = env.work.path().join("sub");
+    std::fs::create_dir_all(&dir).unwrap();
+    draft_on(&mut app, "here", &dir);
     let view = app.session();
     send(&mut app, "run it");
     app.wait_for("the approval", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "approve"));
@@ -1409,7 +1409,7 @@ fn a_remote_agents_request_is_answered_from_its_tile(cx: &mut TestAppContext) {
     assert_eq!(app.vcx.read_entity(&view, |v, _| v.host_name().to_string()), "here", "the header names the remote");
     let agents = env.agents();
     assert_eq!(agents.len(), 1, "one agent runs: {agents:?}");
-    assert_eq!(std::path::Path::new(&agents[0].cwd), dir, "the draft's folder reached the adapter");
+    assert_eq!(std::path::Path::new(&agents[0].cwd), dir, "the draft's folder reached the remote");
     assert!(env.started().ids().is_empty(), "an agent a remote started is not the app's to stop on quit");
 }
 
@@ -1418,19 +1418,6 @@ fn the_sidebar_keeps_remote_agents_when_the_host_disconnects(cx: &mut TestAppCon
     let env = remote_env();
     let offline = env.home.join("offline");
     let pid = env.home.join("watch-pid");
-    let adapter = env.home.join("remote-state/bin/mu-remote-local");
-    let real = adapter.with_extension("real");
-    std::fs::rename(&adapter, &real).unwrap();
-    mu_testutil::write_executable(
-        &adapter,
-        format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then echo 'no route to host' >&2; exit 1; fi\n\
-             if [ \"$1\" = watch ]; then echo $$ > '{}'; fi\nexec '{}' \"$@\"\n",
-            offline.display(),
-            pid.display(),
-            real.display()
-        ),
-    );
 
     let mut app = App::launch(cx);
     draft_on(&mut app, "here", env.work.path());
@@ -1453,7 +1440,7 @@ fn the_sidebar_keeps_remote_agents_when_the_host_disconnects(cx: &mut TestAppCon
 
     std::fs::write(&offline, "").unwrap();
     let watch = std::fs::read_to_string(pid).unwrap().trim().parse::<i32>().unwrap();
-    // SAFETY: this test's adapter execs the listing stream in place.
+    // SAFETY: the fake ssh execs the listing stream in place.
     assert_eq!(unsafe { libc::kill(watch, libc::SIGKILL) }, 0);
     app.wait_for("the disconnected remote watch", |app| !reachable(app));
     let rows = shown(&app);
@@ -1534,6 +1521,7 @@ fn the_remote_command_starts_notifies_and_stops_an_agent_on_a_remote(cx: &mut Te
         app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "here"))
     });
     let dir = env.work.path().join("sub");
+    std::fs::create_dir(&dir).unwrap();
     send(&mut app, &format!("/remote new here {}", dir.display()));
     let view = app.newest_session();
     app.wait_for("a draft on the remote", |app| {
@@ -1547,7 +1535,7 @@ fn the_remote_command_starts_notifies_and_stops_an_agent_on_a_remote(cx: &mut Te
     app.wait_for("the agent's row", |app| app.shell.read_with(&app.vcx, |s, _| !s.remote_agent_ids().is_empty()));
     let id = app.shell.read_with(&app.vcx, |s, _| s.remote_agent_ids().remove(0));
     send(&mut app, &format!("/remote notify {id} look at this"));
-    app.wait_for("the adapter's answer", |app| {
+    app.wait_for("the remote's answer", |app| {
         app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("message to"))
     });
     send(&mut app, "/remote stop nothing-like-this");
@@ -2191,12 +2179,13 @@ fn a_stopped_remote_agent_can_be_restarted_in_place(cx: &mut TestAppContext) {
 #[gpui::test]
 fn new_agent_on_an_exited_remote_tile_keeps_its_folder(cx: &mut TestAppContext) {
     let env = remote_env();
-    let remote = remote_bin();
     let run_remote = |args: &[&str]| {
-        let output = std::process::Command::new(&remote).args(args).output().expect("mu-remote");
+        let output = std::process::Command::new(&env.mu).arg("remote").args(args).output().expect("mu remote");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         output.stdout
     };
+    // A relative folder is the remote login's, which is the home.
+    std::fs::create_dir_all(env.home.join("remote-project")).unwrap();
     run_remote(&["new", "here", "--dir", "remote-project"]);
     let agent = env.agents().remove(0);
     let dir = PathBuf::from(agent.cwd);
@@ -2206,7 +2195,11 @@ fn new_agent_on_an_exited_remote_tile_keeps_its_folder(cx: &mut TestAppContext) 
     std::fs::write(&listing, run_remote(&["rows", "here"])).expect("the last remote listing");
     crate::launch::stop_agent(&env.mu(), &agent.id).expect("stop the remote agent");
     let sources = json!([["/bin/cat", listing]]);
-    std::fs::write(env.home.join("config.toml"), format!("[sessions]\nsources = {sources}\n")).expect("config.toml");
+    std::fs::write(
+        env.home.join("config.toml"),
+        format!("[sessions]\nsources = {sources}\n[remote.here]\nhost = 'here'\n"),
+    )
+    .expect("config.toml");
 
     let mut app = App::launch(cx);
     assert_ne!(dir, crate::launch::start_dir(), "the remote folder differs from the app's start dir");
@@ -2772,10 +2765,7 @@ fn the_pr_panel_sends_a_failing_check_to_the_agent_as_a_message(cx: &mut TestApp
     let _env = env();
     let mut app = App::launch(cx);
     let view = app.session();
-    send(&mut app, "hi");
-    app.wait_for("the completed reply", |app| {
-        app.vcx.read_entity(&view, |v, _| !v.running() && v.transcript_text().contains("hello from the fake"))
-    });
+    send_first_turn(&mut app, &view);
     let id = app.vcx.read_entity(&view, |v, _| v.agent_id().map(str::to_string)).expect("the attached agent's id");
 
     let world = World::new(&[(214, "jh/pr-chips", "main")]);

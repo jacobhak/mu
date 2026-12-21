@@ -102,7 +102,7 @@ impl Peer {
 
 async fn discover(home: &Home) -> Result<Remote> {
     let config_home = home.clone();
-    let sources = tokio::task::spawn_blocking(move || Configs::load_in(&config_home).mu.sessions.effective_sources())
+    let sources = tokio::task::spawn_blocking(move || Configs::load_in(&config_home).mu.session_sources())
         .await
         .map_err(|e| anyhow!("could not load configured session sources: {e}"))?;
     Ok(remote_rows(home, &sources).await)
@@ -110,7 +110,7 @@ async fn discover(home: &Home) -> Result<Remote> {
 
 fn host_command<'a>(remote: &'a Remote, name: &str) -> Result<&'a str> {
     remote.host_commands.get(name).map(String::as_str).ok_or_else(|| {
-        anyhow!("{name}: no trusted host command from the configured session sources; check trust, connectivity and mu-remote version")
+        anyhow!("{name}: no trusted host command from the configured session sources; check [remote.NAME] in config.toml, connectivity and the remote's mu version")
     })
 }
 

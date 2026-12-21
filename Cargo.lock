@@ -845,15 +845,6 @@ dependencies = [
 
 [[package]]
 name = "blake2"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
-dependencies = [
- "digest 0.10.7",
-]
-
-[[package]]
-name = "blake2"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
@@ -6081,7 +6072,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eba631c4b2a4cb0e7eca54e416eadfd1a61346eaaee96688e8fa6b1260facb57"
 dependencies = [
  "async-trait",
- "blake2 0.11.0",
+ "blake2",
  "bstr",
  "clru",
  "digest 0.11.3",
@@ -6121,7 +6112,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0477524efdd0f5a8959b3442129452309354360dadf3565e9482f592464e986d"
 dependencies = [
  "async-trait",
- "blake2 0.11.0",
+ "blake2",
  "bstr",
  "digest 0.11.3",
  "either",
@@ -6160,7 +6151,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6144feaf22f59dd2c65333c34187a664634d545c216f0242c02a7cf688edd56"
 dependencies = [
  "async-trait",
- "blake2 0.11.0",
+ "blake2",
  "dunce",
  "futures",
  "gix",
@@ -6183,7 +6174,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55cf027ca97220abebfc8c87613f69126730535836a3e8f3968bdf64b3022f17"
 dependencies = [
  "async-trait",
- "blake2 0.11.0",
+ "blake2",
  "bstr",
  "digest 0.11.3",
  "dunce",
@@ -6224,7 +6215,7 @@ version = "0.47.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1d32a882ff2453e9becbbca1dee041d8162240aaf020e11994a4ab88643c2e9"
 dependencies = [
- "blake2 0.11.0",
+ "blake2",
  "futures",
  "itertools 0.15.0",
  "jj-core",
@@ -7206,27 +7197,6 @@ dependencies = [
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.17+spec-1.1.0",
- "uuid",
-]
-
-[[package]]
-name = "mu-remote"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "libc",
- "notify",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "snow",
- "ssh-key",
- "tokio",
- "tokio-util",
- "toml 1.2.3+spec-1.1.0",
  "uuid",
 ]
 
@@ -10724,23 +10694,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "snow"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82"
-dependencies = [
- "aes-gcm",
- "blake2 0.10.6",
- "chacha20poly1305",
- "curve25519-dalek",
- "getrandom 0.3.4",
- "ring",
- "rustc_version",
- "sha2 0.10.9",
- "subtle",
 ]
 
 [[package]]

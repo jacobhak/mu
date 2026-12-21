@@ -442,8 +442,6 @@ async fn echo_script(
                         note: None,
                         session: None,
                         model: None,
-                        changes: None,
-                        progress: None,
                         ports: vec![8080],
                         call: None,
                         result_line: None,

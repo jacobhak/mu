@@ -3,6 +3,7 @@
 use super::retry::MuRetry;
 use crate::permissions::{PermissionMode, RuleSet};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -37,6 +38,56 @@ pub struct MuConfig {
     pub gui: MuGui,
     pub autocompact: MuAutocompact,
     pub experiment: MuExperiment,
+    /// `[remote.NAME]`: the SSH hosts `mu remote` reaches. Read from the profile's own config files only, never a
+    /// project's: listing a host here is what trusts it.
+    #[serde(skip)]
+    pub remote: BTreeMap<String, MuRemote>,
+}
+
+impl MuConfig {
+    /// The commands that list agents on other machines: `[sessions] sources` when set (`[]` included), else
+    /// `mu remote rows` when a `[remote.NAME]` is configured and a `mu` binary is found.
+    pub fn session_sources(&self) -> Vec<Vec<String>> {
+        self.sessions.sources_for(!self.remote.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MuRemote {
+    pub host: String,
+    #[serde(default)]
+    pub state_key: Option<String>,
+}
+
+/// The `[remote]` table: each entry that parses and names a usable host. The others are skipped with a warning.
+pub(super) fn parse_remotes(table: Option<&toml::Value>, warn: &mut Vec<String>) -> BTreeMap<String, MuRemote> {
+    let mut out = BTreeMap::new();
+    let Some(table) = table else { return out };
+    let Some(table) = table.as_table() else {
+        warn.push("config.toml: ignoring [remote]: expected a table of [remote.NAME] sections".to_string());
+        return out;
+    };
+    for (name, value) in table {
+        if name == "local"
+            || name.is_empty()
+            || name.starts_with('-')
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            warn.push(format!("config.toml: ignoring invalid or reserved remote name {name:?}"));
+            continue;
+        }
+        match value.clone().try_into::<MuRemote>() {
+            Ok(r) if r.host.is_empty() || r.host.contains(char::is_whitespace) || r.host.starts_with('-') => {
+                warn.push(format!("config.toml: ignoring [remote.{name}]: host {:?} is not an ssh host alias", r.host));
+            }
+            Ok(r) => {
+                out.insert(name.clone(), r);
+            }
+            Err(e) => warn.push(format!("config.toml: ignoring [remote.{name}]: {e}")),
+        }
+    }
+    out
 }
 
 /// `[gui]`: the desktop app's agent list in the left bar, and what the agent number keys (`agent_N`) reach.
@@ -396,7 +447,7 @@ impl Default for MuGithub {
 /// `[sessions]`: `sources` are commands that list agents on other machines for the Sessions tab.
 /// Each prints JSON lines in the shape of `mu agent list --json`, plus `host` and `hint` (and
 /// optionally `attach`, a command that opens the row); see docs/remote-contracts.md. Unset, the list is
-/// `mu-remote rows` when mu-remote is installed; any list, `[]` included, replaces that.
+/// `mu remote rows` when `[remote.NAME]` hosts are configured; any list, `[]` included, replaces that.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuSessions {
@@ -404,25 +455,41 @@ pub struct MuSessions {
 }
 
 impl MuSessions {
-    /// The commands to run: the configured ones, else `mu-remote rows` if a `mu-remote` sits beside this
-    /// `mu` or on the `PATH`.
-    pub fn effective_sources(&self) -> Vec<Vec<String>> {
+    /// The commands to run: the configured ones, else `mu remote rows` when `hosts` is true.
+    pub(super) fn sources_for(&self, hosts: bool) -> Vec<Vec<String>> {
         if let Some(s) = &self.sources {
             return s.clone();
         }
+        if !hosts {
+            return Vec::new();
+        }
         let exe = std::env::current_exe().ok();
-        default_sources(exe.as_deref().and_then(std::path::Path::parent), std::env::var_os("PATH").as_deref())
+        let found =
+            mu_binary(std::env::var_os("MU_BIN").as_deref(), exe.as_deref(), std::env::var_os("PATH").as_deref());
+        found.map(|p| vec![vec![p.to_string_lossy().into_owned(), "remote".into(), "rows".into()]]).unwrap_or_default()
     }
 }
 
-fn default_sources(beside: Option<&std::path::Path>, path: Option<&std::ffi::OsStr>) -> Vec<Vec<String>> {
-    let found = beside
+/// The `mu` binary to run `remote rows` with: `MU_BIN`, this executable when it is `mu`, else the `mu` beside it
+/// (the desktop app is `mu-gui`) or on the `PATH`.
+fn mu_binary(
+    env: Option<&std::ffi::OsStr>,
+    exe: Option<&std::path::Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    if let Some(p) = env.filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(exe) = exe.filter(|e| e.file_name().is_some_and(|n| n == "mu")) {
+        return Some(exe.to_path_buf());
+    }
+    exe.and_then(Path::parent)
+        .map(Path::to_path_buf)
         .into_iter()
-        .map(std::path::Path::to_path_buf)
         .chain(path.into_iter().flat_map(std::env::split_paths))
-        .map(|d| d.join("mu-remote"))
-        .find(|p| p.is_file());
-    found.map(|p| vec![vec![p.to_string_lossy().into_owned(), "rows".into()]]).unwrap_or_default()
+        .map(|d| d.join("mu"))
+        .find(|p| p.is_file())
 }
 
 /// `[keys.<context>]`: `action = "chord"` or `action = ["chord", ...]`. The UI owns the context and
@@ -644,24 +711,17 @@ impl Default for MuAsk {
 
 /// `[task]`: a subagent's soft request budget. Crossing it steers a wrap-up notice (`budget_notice`);
 /// at 1.5x the run is stopped and asked for its partial result; 0 turns the guard off. A `scout` is
-/// capped at 100 however high the budget is, as in omp. `launcher` is a command (argv) that runs
-/// the agent kinds listed in `launch` (`task`, `scout`, a custom agent's name) in place of
-/// `mu --headless`; any other kind, and every kind when either is empty, runs here. `max_cost` is
-/// the most (USD) the model calls a launched worker makes through its parent may cost, per worker; 0
-/// turns the cap off.
+/// capped at 100 however high the budget is, as in omp.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct MuTask {
     pub soft_request_budget: u32,
     pub budget_notice: bool,
-    pub launcher: Vec<String>,
-    pub launch: Vec<String>,
-    pub max_cost: f64,
 }
 
 impl Default for MuTask {
     fn default() -> Self {
-        Self { soft_request_budget: 200, budget_notice: true, launcher: Vec::new(), launch: Vec::new(), max_cost: 5.0 }
+        Self { soft_request_budget: 200, budget_notice: true }
     }
 }
 
@@ -925,23 +985,48 @@ pub(super) fn check_predict(p: &MuPredict, warn: &mut Vec<String>) {
 #[cfg(test)]
 mod sessions_tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
-    fn mu_remote_is_the_default_source_unless_the_config_says_otherwise() {
+    fn mu_binary_is_this_mu_else_the_one_beside_it_or_on_the_path() {
         let t = std::env::temp_dir().join(format!("mu-sources-{}", std::process::id()));
         let (bin, other) = (t.join("bin"), t.join("other"));
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        assert!(default_sources(Some(&bin), Some(other.as_os_str())).is_empty());
-        std::fs::write(other.join("mu-remote"), "").unwrap();
-        let on_path = vec![vec![other.join("mu-remote").to_string_lossy().into_owned(), "rows".to_string()]];
-        assert_eq!(default_sources(Some(&bin), Some(other.as_os_str())), on_path);
-        std::fs::write(bin.join("mu-remote"), "").unwrap();
-        let beside = vec![vec![bin.join("mu-remote").to_string_lossy().into_owned(), "rows".to_string()]];
-        assert_eq!(default_sources(Some(&bin), Some(other.as_os_str())), beside, "beside mu wins");
+        let gui = bin.join("mu-gui");
+        let path = Some(other.as_os_str());
+        assert_eq!(mu_binary(None, Some(&gui), path), None);
+        std::fs::write(other.join("mu"), "").unwrap();
+        assert_eq!(mu_binary(None, Some(&gui), path), Some(other.join("mu")));
+        std::fs::write(bin.join("mu"), "").unwrap();
+        assert_eq!(mu_binary(None, Some(&gui), path), Some(bin.join("mu")), "beside the app wins");
+        assert_eq!(mu_binary(None, Some(&other.join("mu")), path), Some(other.join("mu")), "this mu wins");
+        assert_eq!(mu_binary(Some("/x/mu".as_ref()), Some(&gui), path), Some(PathBuf::from("/x/mu")), "MU_BIN wins");
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn remote_rows_are_a_source_only_with_hosts_and_an_explicit_list_overrides() {
+        let unset = MuSessions::default();
+        assert!(unset.sources_for(false).is_empty(), "no hosts, no source");
         let empty = MuSessions { sources: Some(vec![]) };
-        assert!(empty.effective_sources().is_empty(), "an explicit empty list turns the default off");
+        assert!(empty.sources_for(true).is_empty(), "an explicit empty list turns the default off");
+        let own = MuSessions { sources: Some(vec![vec!["x".into()]]) };
+        assert_eq!(own.sources_for(false), vec![vec!["x".to_string()]]);
+    }
+
+    #[test]
+    fn remote_sections_need_a_host_and_bad_ones_are_skipped_with_a_warning() {
+        let table: toml::Table = "[a]\nhost = \"box\"\nstate_key = \"k\"\n[b]\nhost = \"box2\"\n[c]\nstate_key = \"k\"\n[d]\nhost = \"-oProxyCommand=x\"\n[e]\nhost = \"\""
+            .parse()
+            .unwrap();
+        let mut warn = Vec::new();
+        let got = parse_remotes(Some(&toml::Value::Table(table)), &mut warn);
+        assert_eq!(got["a"], MuRemote { host: "box".into(), state_key: Some("k".into()) });
+        assert_eq!(got["b"], MuRemote { host: "box2".into(), state_key: None });
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(warn.len(), 3, "{warn:?}");
+        assert!(parse_remotes(None, &mut warn).is_empty());
     }
 }
 

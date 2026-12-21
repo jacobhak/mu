@@ -1,4 +1,5 @@
 mod cli;
+mod remote;
 mod run;
 mod update;
 mod workflow;
@@ -92,6 +93,7 @@ fn subcommand(sub: Sub) -> Result<i32> {
         Sub::Models { cmd } => cli::models::run(cmd),
         Sub::Predict { cmd } => cli::predict::run(cmd),
         Sub::MigrateProfile { name, dry_run } => workflow::migrate::run(&name, dry_run),
+        Sub::Remote { cmd } => remote::run(cmd),
         Sub::Attach { session, socket, .. } => cli::attach::run(session.as_deref(), socket),
         Sub::Contracts => {
             println!("{}", mu_base::contracts::json());

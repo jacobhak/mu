@@ -188,6 +188,11 @@ pub enum Sub {
         #[command(subcommand)]
         cmd: Option<AgentCmd>,
     },
+    /// Start, join and manage agents on trusted SSH hosts.
+    Remote {
+        #[command(subcommand)]
+        cmd: crate::remote::RemoteCommand,
+    },
     /// Join a running `mu agent` from this process's stdin and stdout: copies lines to and from its socket.
     /// With no session it finds the one agent running in this directory.
     Attach {
@@ -278,7 +283,7 @@ pub enum AgentCmd {
         /// Stream an initial JSON snapshot and changes. Send `refresh` on stdin to reconcile; EOF exits.
         #[arg(long, requires = "json", conflicts_with = "mobile")]
         watch: bool,
-        /// Stream only the agent fields the remote adapter uses.
+        /// Stream only the agent fields `mu remote rows` uses.
         #[arg(long, requires = "watch")]
         remote: bool,
     },

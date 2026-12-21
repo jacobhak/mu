@@ -1,10 +1,11 @@
-//! `mu-remote helper NAME ID VERB ARGS…`: what `MU_ATTACH_HELPER` runs for mu (`mu --attach` started by
-//! `client::run`). mu does not know ssh or kubectl; this maps its four verbs (`forward PORT`, `unforward PORT
-//! LOCAL`, `read PATH`, `write PATH`) onto the remote's adapter. Exit 64 means "not supported here".
+//! `mu remote helper NAME ID VERB ARGS…`: what `MU_ATTACH_HELPER` runs for mu (`mu remote open`). mu does not know
+//! ssh; this maps its four verbs (`forward PORT`, `unforward PORT LOCAL`, `read PATH`, `write PATH`) onto the
+//! remote's host. Exit 64 means "not supported here".
 
-use crate::adapter::{Adapter, Unsupported};
-use crate::config::Config;
+use super::config;
+use super::host::{Remote, Unsupported};
 use anyhow::{Context, Result, bail};
+use mu_base::contracts::{HELPER, HELPER_ENV};
 use std::io::Write;
 use std::net::TcpListener;
 use std::time::Duration;
@@ -13,30 +14,23 @@ const NOT_SUPPORTED: i32 = 64;
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 const FORWARD_TRIES: usize = 3;
 
-/// The helper contract this program speaks (docs/remote-contracts.md, E).
-const HELPER_CONTRACT: &str = "1";
-
-pub fn run(name: &str, id: &str, verb: &str, args: &[String]) -> Result<i32> {
-    if let Ok(n) = std::env::var("MU_ATTACH_HELPER_CONTRACT")
-        && n != HELPER_CONTRACT
+pub fn run(name: &str, verb: &str, args: &[String]) -> Result<i32> {
+    if let Ok(n) = std::env::var(HELPER_ENV)
+        && n != HELPER.to_string()
     {
-        eprintln!("mu-remote: helper contract {n} is not supported (this mu-remote speaks {HELPER_CONTRACT})");
+        eprintln!("mu remote: helper contract {n} is not supported (this mu speaks {HELPER})");
         return Ok(NOT_SUPPORTED);
     }
     if !matches!(verb, "forward" | "unforward" | "read" | "write") {
-        eprintln!("mu-remote: helper: unknown verb {verb}");
+        eprintln!("mu remote: helper: unknown verb {verb}");
         return Ok(NOT_SUPPORTED);
     }
-    let cfg = Config::load()?;
-    let (name, remote) = cfg.pick(Some(name))?;
-    let adapter = Adapter::from_config(name, remote)?;
-    if !adapter.trusted() {
-        bail!("remote {name} is not trusted");
-    }
-    match dispatch(&adapter, id, verb, args) {
+    let remotes = config::load();
+    let remote = config::pick(&remotes, name)?;
+    match dispatch(remote, verb, args) {
         Err(e) => match e.downcast_ref::<Unsupported>() {
             Some(u) => {
-                eprintln!("mu-remote: {u}");
+                eprintln!("mu remote: {u}");
                 Ok(NOT_SUPPORTED)
             }
             None => Err(e),
@@ -45,22 +39,20 @@ pub fn run(name: &str, id: &str, verb: &str, args: &[String]) -> Result<i32> {
     }
 }
 
-fn dispatch(adapter: &Adapter, id: &str, verb: &str, args: &[String]) -> Result<()> {
+fn dispatch(remote: &Remote, verb: &str, args: &[String]) -> Result<()> {
     match (verb, args) {
         ("forward", [port]) => {
-            let local = forward(adapter, id, parse_port(port)?)?;
+            let local = forward(remote, parse_port(port)?)?;
             println!("{{\"local\":{local}}}");
             Ok(())
         }
-        ("unforward", [port, local]) => {
-            adapter.unforward(id, parse_port(port)?, parse_port(local)?, Some(FORWARD_TIMEOUT))
-        }
+        ("unforward", [port, local]) => remote.unforward(parse_port(port)?, parse_port(local)?, Some(FORWARD_TIMEOUT)),
         ("read", [path]) => {
             let mut out = std::io::stdout();
-            adapter.read(id, path, &mut out)?;
+            remote.read(path, &mut out)?;
             out.flush().context("cannot write to stdout")
         }
-        ("write", [path]) => adapter.write(id, path, &mut std::io::stdin()),
+        ("write", [path]) => remote.write(path, &mut std::io::stdin()),
         _ => bail!("helper {verb}: wrong arguments"),
     }
 }
@@ -84,12 +76,12 @@ fn address_in_use(e: &anyhow::Error) -> bool {
 }
 
 /// Forwards `port` of the agent's machine to a free local port and returns that port. The port is free when
-/// picked; another process may take it before the adapter binds it, so a bind failure is retried.
-fn forward(adapter: &Adapter, id: &str, port: u16) -> Result<u16> {
+/// picked; another process may take it before ssh binds it, so a bind failure is retried.
+fn forward(remote: &Remote, port: u16) -> Result<u16> {
     let mut last = None;
     for attempt in 0..FORWARD_TRIES {
         let local = pick_local(port, attempt == 0)?;
-        match adapter.forward(id, port, local, Some(FORWARD_TIMEOUT)) {
+        match remote.forward(port, local, Some(FORWARD_TIMEOUT)) {
             Ok(()) => return Ok(local),
             Err(e) if address_in_use(&e) => last = Some(e),
             Err(e) => return Err(e),

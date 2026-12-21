@@ -80,7 +80,7 @@ The TUI leaves any partial response visible as incomplete, announces the candida
 
 The chain, threshold and progress are saved in the session and restored on resume (or fork/rewind on the active branch), rather than silently adopting later configuration edits. A pinned model on resume takes precedence. To use changed settings in an existing session, switch to the role again. `/modelset new` copies the active set's failover settings; rename moves them and delete removes them. Switching sets selects the new set's session model and policy as described above; editing a saved role alone does not switch the current session.
 
-Role-selected subagents also use their role's chain. For relayed task workers, the parent passes the allowed role alternatives and threshold through the provider relay; a direct model selection has no role chain. This is not a general failover policy for one-shot internal requests such as title generation, compaction or plugin model calls.
+Role-selected subagents also use their role's chain. A direct model selection has no role chain. This is not a general failover policy for one-shot internal requests such as title generation, compaction or plugin model calls.
 
 ### Importing omp's config
 

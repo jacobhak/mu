@@ -11,7 +11,7 @@
 - [Ghost text](ghost-text.md): prompt prediction and the opt-in SmolLM engine
 - [MCP servers](mcp.md)
 - [Agent Client Protocol](acp.md): `mu --acp`
-- [Remote use](remote.md): `mu agent`, `mu --attach`: the agent on one machine, the terminal UI on another; the launcher, attach and session-source contracts for programs that reach other machines
+- [Remote use](remote.md): `mu agent`, `mu --attach`: the agent on one machine, the terminal UI on another; named remotes over ssh (`mu remote`); the agent, attach, session-source and helper contracts for programs that reach other machines
 - [Remote contracts](remote-contracts.md): the versioned contracts a program that reaches other machines is built on (`mu contracts`)
 - [Optional dependencies](dependencies.md): omp, pi, Claude Code, Codex, Antigravity, the prediction weights and MCP commands: `mu dependencies`, `mu doctor`, which gateway runs, and the host calls a front end uses
 - [Providers](providers.md): API keys for Anthropic, OpenAI and Baseten, custom vLLM/OpenAI-compatible endpoints (`mu providers`), Sign in with ChatGPT, `mu auth`, `/login`, routing and thinking per provider, what needs a gateway plugin
@@ -27,4 +27,4 @@
 - [Tool experiment](tool-experiment.md): the `[experiment] tools` A/B test of a smaller tool set in real sessions
 - [mu documents itself](self-documentation.md): `mu://`, these pages and generated references for the agent to read and search
 
-Design and measurements: [`DESIGN.md`](../DESIGN.md). mu-remote, the in-tree program built on the remote contracts: [`plugins/remote/`](../plugins/remote/README.md). Ghost-text evaluation record: [`ghost-text/`](ghost-text/README.md). Desktop app principles: [`DESIGN.md`](../DESIGN.md#desktop-app).
+Design and measurements: [`DESIGN.md`](../DESIGN.md). Ghost-text evaluation record: [`ghost-text/`](ghost-text/README.md). Desktop app principles: [`DESIGN.md`](../DESIGN.md#desktop-app).

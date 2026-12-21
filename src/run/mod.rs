@@ -8,7 +8,6 @@ mod headless;
 pub mod host;
 mod hosted;
 pub mod migration;
-mod relay;
 mod serve;
 pub mod setup;
 mod signals;
@@ -17,7 +16,7 @@ mod state;
 mod unlock;
 
 use crate::cli::Cli;
-use crate::cli::select::{agent_selector, model_label, pick_model, pick_model_or_none, pick_model_with};
+use crate::cli::select::{agent_selector, model_label, pick_model, pick_model_or_none};
 use crate::workflow::{deliver, plans_cli::PlanRun};
 use anyhow::{Result, anyhow, bail};
 use mu_agent::agent;
@@ -148,18 +147,8 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
             "--resume without a session opens the session picker, which needs the interactive mode; pass a session id or path"
         );
     }
-    let mut cwd = std::env::current_dir()?;
+    let cwd = std::env::current_dir()?;
     let mut resume = find_resume(cli, &cwd)?;
-    // A mirror of a launched worker's session opens in a worktree at what the worker produced.
-    if let Some(p) = &mut resume
-        && let Some(dir) = mu_session::session::mirror::checkout(p).map_err(|e| anyhow!("{e}"))?
-    {
-        if let Ok(abs) = std::fs::canonicalize(p.as_path()) {
-            *p = abs;
-        }
-        std::env::set_current_dir(&dir)?;
-        cwd = std::env::current_dir()?;
-    }
     let Setup { cfgs, ctx, host, providers, notice_tx, notice_rx } = setup::setup(&cwd);
     // Before anything reads a credential: a sealed store opens only with the key.
     if agent {
@@ -190,30 +179,12 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
     if task_resume.is_some() {
         resume = task_resume.clone();
     }
-    let resume_model = task
-        .as_ref()
-        .filter(|p| relays(p) && task_resume.is_some() && cli.model.is_none() && !p["model"].is_string())
-        .and_then(|p| p["resumeModel"].as_str())
-        .map(String::from);
-    let sel = match resume_model {
-        Some(model) => Some(model),
-        None => select_model(cli, &cfgs, agent_def.as_ref(), task.as_ref())?,
-    };
+    let sel = select_model(cli, &cfgs, agent_def.as_ref(), task.as_ref())?;
     let def_thinking = agent_def.as_ref().and_then(|d| d.thinking.as_deref()).and_then(models::Thinking::parse);
     let role_sel = sel.clone();
     let level = cli_thinking.or(def_thinking);
-    // A relayed worker has no credentials: its parent resolves the selector, before any runtime exists.
-    let stdio = task.as_ref().filter(|p| relays(p)).map(|_| Rc::new(relay::StdioRelay::new()));
     let mut deferred_model = None;
-    let (spec, thinking) = if let Some(r) = &stdio {
-        let picked = pick_model_with(&cfgs, sel, level, |s| {
-            let resolved = relay::resolve_first(s)?;
-            providers.remember_relayed(s, &resolved.spec, resolved.thinking);
-            Ok((resolved.spec, resolved.thinking))
-        })?;
-        providers.set_relay(r.clone());
-        picked
-    } else if interactive {
+    let (spec, thinking) = if interactive {
         match pick_model_or_none(&cfgs, &providers, sel.clone(), level) {
             // A locked agent cannot read the key store yet: it starts with no model and takes this one
             // once a client has unlocked it.
@@ -226,16 +197,8 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
     } else {
         pick_model(&cfgs, &providers, sel, level)?
     };
-    if stdio.is_some() {
-        host.set_relay_tools(task.as_ref().and_then(|p| p.get("relayTools")));
-        host.set_relay_allow(task.as_ref().and_then(|p| p.get("relayModels")));
-    }
-    // The one reader of stdin, from here on: relay answers go to the relay, the rest to the subagent run.
-    let lines = if task.is_some() {
-        relay::spawn_reader(stdio.as_ref().map(|r| r.routes()))
-    } else {
-        tokio::sync::mpsc::unbounded_channel().1
-    };
+    // The one reader of stdin, from here on: the parent's steering and approval lines for the subagent run.
+    let lines = if task.is_some() { spawn_reader() } else { tokio::sync::mpsc::unbounded_channel().1 };
     let model_label = model_label(role_sel.as_deref(), &spec.id);
 
     if terminal && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -258,21 +221,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
         ..Default::default()
     };
     if let Some(p) = &task {
-        if stdio.is_some()
-            && let (Some(role), Ok(allow)) = (
-                role_sel.as_deref().and_then(|s| s.strip_prefix('@')).map(|s| models::split_level(s).0),
-                serde_json::from_value::<mu_tools::tools::relay::RelayAllow>(p["relayModels"].clone()),
-            )
-        {
-            run.relayed_model_chain = allow.failover.get(&role).cloned().map(|c| (c, allow.failover_threshold_ms));
-        }
         apply_task(&mut run, p, &cfgs);
-    }
-    run.task_launch = task_launch(task.as_ref(), &cfgs);
-    if let Some(launch) = &run.task_launch
-        && let Some(w) = check_task_launch(launch, &cwd)
-    {
-        let _ = notice_tx.send(format!("warning: {w}"));
     }
     drop(notice_tx);
     if let Some(d) = &agent_def {
@@ -378,7 +327,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
                 let printer = spawn_notice_printer(notice_rx);
                 plugin::process::exit_on_signals();
                 host.warnings.iter().for_each(|w| eprintln!("warning: {w}"));
-                let code = print(run, stop, handle.cmd, handle.ev, host.relay_spend()).await;
+                let code = print(run, stop, handle.cmd, handle.ev).await;
                 (RunOutcome::Exit(code), Some(printer))
             }
         };
@@ -494,128 +443,21 @@ fn apply_task(run: &mut agent::RunConfig, p: &Value, cfgs: &mu_base::config::Con
     };
     run.cost_cap = p["maxCost"].as_f64().unwrap_or(0.0);
     run.budget_notice = cfgs.mu.task.budget_notice;
-    run.mirror_session = mirrors_session(p);
     run.parent_arm = p["toolArm"].as_str().map(mu_base::config::ToolArm::parse);
 }
 
-/// Whether the parent asked this run to send its model calls to it.
-fn relays(p: &Value) -> bool {
-    p["relay"] == true
-}
-
-/// Whether the parent asked for this run's session file over the stream.
-fn mirrors_session(p: &Value) -> bool {
-    p["mirrorSession"] == true
-}
-
-/// The launcher `task` subagents of some kinds go through. A subagent (it has a task payload) gets
-/// none: its own subagents spawn locally.
-pub(crate) fn task_launch(
-    task: Option<&Value>,
-    cfgs: &mu_base::config::Configs,
-) -> Option<mu_tools::tools::subagent::WorkerLaunch> {
-    let t = &cfgs.mu.task;
-    if task.is_some() || t.launcher.is_empty() || t.launch.is_empty() {
-        return None;
-    }
-    Some(mu_tools::tools::subagent::WorkerLaunch { launcher: t.launcher.clone(), kinds: t.launch.clone() })
-}
-
-fn program_exists(prog: &str) -> bool {
-    if prog.is_empty() {
-        return false;
-    }
-    if prog.contains('/') || prog.contains(std::path::MAIN_SEPARATOR) {
-        return std::path::Path::new(prog).is_file();
-    }
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(prog).is_file()))
-}
-
-fn find_git_root(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
-    cwd.ancestors().find(|d| d.join(".git").exists()).map(std::path::Path::to_path_buf)
-}
-
-/// Checks at startup that `[task] launcher` is usable, returning a warning message if not.
-///
-/// For any launcher, verifies that `launcher[0]` exists. When the launcher is `mu-remote launch ...`,
-/// also runs it with `--check` (a local config/adapter/trust check with no network calls) so a
-/// missing remote, an ssh-only remote, an uninstalled adapter or a trust refusal is reported at
-/// startup rather than burning a turn on a failed subagent.
-pub(crate) fn check_task_launch(
-    launch: &mu_tools::tools::subagent::WorkerLaunch,
-    cwd: &std::path::Path,
-) -> Option<String> {
-    let prog = launch.launcher.first()?;
-    if !program_exists(prog) {
-        return Some(format!(
-            "[task] launcher `{prog}` was not found; subagents for {} will fail until it is installed or `[task] launcher` is removed",
-            launch.kinds.join(", ")
-        ));
-    }
-    let is_mu_remote_launch = std::path::Path::new(prog).file_name().is_some_and(|n| n == "mu-remote")
-        && launch.launcher.get(1).is_some_and(|s| s == "launch");
-    if !is_mu_remote_launch {
-        return None;
-    }
-    let mut cmd = std::process::Command::new(prog);
-    cmd.args(&launch.launcher[1..])
-        .arg("--check")
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .env(mu_base::contracts::LAUNCHER_ENV, mu_base::contracts::LAUNCHER.to_string())
-        .env("MU_TASK_AGENT_DIR", paths::omp_agent_dir());
-    if let Some(root) = find_git_root(cwd) {
-        cmd.env("MU_TASK_ROOT", root);
-    }
-    // A concurrent fork can hold a just-written launcher open for writing until it execs (ETXTBSY).
-    let mut tries = 0;
-    let spawned = loop {
-        match cmd.spawn() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            r => break r,
-        }
-    };
-    let Ok(mut child) = spawned else {
-        return Some(format!("[task] launcher `{prog}` could not be started"));
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Some(format!("[task] launcher `{}` timed out during startup check", launch.launcher.join(" ")));
+/// The one thread that reads stdin; the receiver gets each line the parent sends after the task.
+fn spawn_reader() -> UnboundedReceiver<String> {
+    use std::io::BufRead;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(std::result::Result::ok) {
+            if tx.send(line).is_err() {
+                break;
             }
         }
-    };
-    if status.success() {
-        return None;
-    }
-    let mut stderr = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
-    }
-    // Older `mu-remote` builds without `--check` exit 2 with clap's unknown-argument error.
-    if status.code() == Some(2) && stderr.contains("unexpected argument '--check'") {
-        return None;
-    }
-    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let detail = lines
-        .iter()
-        .rev()
-        .find_map(|l| l.strip_prefix("mu-remote: "))
-        .or_else(|| lines.first().copied())
-        .unwrap_or("startup check failed");
-    Some(format!("[task] launcher: {detail}"))
+    });
+    rx
 }
 
 fn require_output_schema(run: &mut agent::RunConfig, s: &Value) -> Result<()> {
@@ -651,7 +493,7 @@ async fn tui(
 ) -> RunOutcome {
     host.set_interactive();
     let local = mu_tui::host::local::LocalHost::new(ui.providers.clone(), ui.ctx.clone(), host.clone(), ui.cwd.clone())
-        .with_session_sources(ui.cfgs.mu.sessions.effective_sources());
+        .with_session_sources(ui.cfgs.mu.session_sources());
     // Loopback: every host call answers later, as a remote host's do.
     let host_for_ui: Rc<dyn mu_tui::host::Host> =
         if mu_base::wire::loopback_on() { Rc::new(mu_tui::host::Deferred(local)) } else { Rc::new(local) };
@@ -689,9 +531,8 @@ async fn print(
     stop: UnboundedReceiver<()>,
     cmd: UnboundedSender<events::Command>,
     ev: UnboundedReceiver<events::AgentEvent>,
-    spend: Rc<mu_tools::tools::relay::RelaySpend>,
 ) -> i32 {
-    headless::print_mode_with(run.first, run.expect_park, cmd, ev, run.max_cost, stop, Some(spend)).await
+    headless::print_mode(run.first, run.expect_park, cmd, ev, run.max_cost, stop).await
 }
 
 /// `--headless`: the task's prompt runs as a subagent, its `model` line first.
@@ -707,34 +548,24 @@ async fn subagent(
     let task = p["task"].as_str().unwrap_or("");
     let prompt = extra.map_or(task.to_string(), |c| format!("{c}\n\n{task}"));
     println!("{}", json!({"type": "model", "label": model_label}));
-    headless::subagent_mode(prompt, output_schema, mirrors_session(p), cmd, ev, lines).await
+    headless::subagent_mode(prompt, output_schema, cmd, ev, lines).await
 }
 
 /// The subagent task on stdin, and the agent it names: a project agent, else one of mu's built-in
 /// `task` and `scout`, whose tool allowlist and instructions then come from that definition.
 fn read_task(ctx: &context::Context) -> Result<(Value, Option<context::AgentDef>)> {
+    use std::io::BufRead;
+    let mut stdin = std::io::stdin().lock();
+    mu_common::sealed::unlock_subagent(&paths::profile_home(), &mut stdin)?;
     // Only the first line: later lines are the parent's approval answers, read as they arrive.
     let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
+    stdin.read_line(&mut input)?;
     task_line(ctx, &input)
-}
-
-/// A worker runs only the version of mu that sent it the task: the wire between them is not
-/// versioned otherwise. A payload that carries no version (a hand-written one) is accepted.
-fn check_version(p: &Value) -> Result<()> {
-    match p["muVersion"].as_str() {
-        Some(v) if v != mu_tools::tools::subagent::MU_VERSION => bail!(
-            "this worker is mu {} but the parent that sent the task is mu {v}; use the same version on both",
-            mu_tools::tools::subagent::MU_VERSION
-        ),
-        _ => Ok(()),
-    }
 }
 
 /// The first line as a payload and the agent it names; a payload without `agent` runs the worker.
 fn task_line(ctx: &context::Context, input: &str) -> Result<(Value, Option<context::AgentDef>)> {
     let p: Value = serde_json::from_str(input).map_err(|e| anyhow::anyhow!("bad subagent input: {e}"))?;
-    check_version(&p)?;
     let mut def = None;
     if let Some(name) = p["agent"].as_str() {
         match ctx.agents.iter().find(|a| a.name == name).cloned().or_else(|| context::builtin_agent(name)) {
@@ -764,17 +595,6 @@ fn task_output_schema(payload: &Value, def: Option<&context::AgentDef>) -> Optio
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn a_process_started_with_a_task_payload_spawns_locally() {
-        let mut cfgs = mu_base::config::Configs::default();
-        assert!(task_launch(None, &cfgs).is_none(), "nothing configured");
-        cfgs.mu.task.launch = vec!["task".into()];
-        assert!(task_launch(None, &cfgs).is_none(), "kinds without a launcher");
-        cfgs.mu.task.launcher = vec!["/bin/launcher".into()];
-        assert!(task_launch(Some(&json!({"task": "t"})), &cfgs).is_none());
-        assert!(task_launch(None, &cfgs).is_some_and(|l| l.runs("task") && !l.runs("scout")));
-    }
 
     #[test]
     fn a_task_can_lower_its_budget_and_cap_its_cost() {
@@ -843,50 +663,5 @@ mod tests {
         let (_, def) = task_line(&ctx, "{\"task\":\"t\"}\n").unwrap();
         assert!(def.is_none(), "no agent in the payload means the default worker");
         assert!(task_line(&ctx, "{\"task\":\"t\",\"agent\":\"nope\"}\n").is_err());
-    }
-
-    #[test]
-    fn check_task_launch_warns_on_missing_binary_and_mu_remote_check_failures() {
-        let dir = std::env::temp_dir().join(format!("mu-check-launch-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let missing = mu_tools::tools::subagent::WorkerLaunch {
-            launcher: vec!["/nonexistent/mu-launcher".into()],
-            kinds: vec!["scout".into()],
-        };
-        let w = check_task_launch(&missing, &dir).expect("missing binary warns");
-        assert!(w.contains("/nonexistent/mu-launcher") && w.contains("scout"), "{w}");
-
-        // A non-mu-remote launcher is not executed during startup validation.
-        let other = dir.join("custom-launcher");
-        mu_testutil::write_executable(&other, "#!/bin/sh\nexit 1\n");
-        let custom = mu_tools::tools::subagent::WorkerLaunch {
-            launcher: vec![other.to_string_lossy().into_owned(), "launch".into(), "x".into()],
-            kinds: vec!["task".into()],
-        };
-        assert!(check_task_launch(&custom, &dir).is_none());
-
-        // A fake `mu-remote` failing `--check` produces a clean warning.
-        let fake = dir.join("mu-remote");
-        mu_testutil::write_executable(
-            &fake,
-            "#!/bin/sh\necho 'mu-remote: unknown remote `workers` (configured: devbox (ssh); ssh cannot run workers)' >&2\nexit 1\n",
-        );
-        let bad = mu_tools::tools::subagent::WorkerLaunch {
-            launcher: vec![fake.to_string_lossy().into_owned(), "launch".into(), "workers".into()],
-            kinds: vec!["scout".into()],
-        };
-        let w = check_task_launch(&bad, &dir).expect("failing mu-remote --check warns");
-        assert_eq!(w, "[task] launcher: unknown remote `workers` (configured: devbox (ssh); ssh cannot run workers)");
-
-        // An older `mu-remote` without `--check` exits 2 with clap's message and is ignored.
-        std::fs::write(&fake, "#!/bin/sh\necho \"error: unexpected argument '--check' found\" >&2\nexit 2\n").unwrap();
-        assert!(check_task_launch(&bad, &dir).is_none());
-
-        // A passing `--check` produces no warning.
-        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-        assert!(check_task_launch(&bad, &dir).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

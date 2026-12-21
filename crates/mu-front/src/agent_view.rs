@@ -893,7 +893,6 @@ impl AgentView {
                 | AgentEvent::Todo(_)
                 | AgentEvent::TurnStart
                 | AgentEvent::Retry { .. }
-                | AgentEvent::ChildEntry { .. }
         ) {
             self.stream.flush_reveal();
             self.drain();
@@ -1225,8 +1224,6 @@ impl AgentView {
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
             AgentEvent::TurnFailed => self.bell.on_turn_failed(),
             AgentEvent::Exit | AgentEvent::ToolSkipped { .. } | AgentEvent::To { .. } => {}
-            // A nested session's lines are read from its file, on demand (`history_page`).
-            AgentEvent::ChildEntry { .. } => {}
         }
         fx
     }
@@ -1408,8 +1405,6 @@ mod tests {
             note: None,
             session: None,
             model: None,
-            changes: None,
-            progress: None,
             ports: Vec::new(),
             call: None,
             result_line: None,
@@ -1980,16 +1975,6 @@ mod tests {
         assert!(pending(&v).contains("compacted 100→40 tokens"));
         assert_eq!(v.entries().len(), 1, "the running entry became the result");
         assert_eq!(v.entries()[0].block, Block::Compaction(Compaction::Done { before: 100, after: 40 }));
-    }
-
-    #[test]
-    fn a_nested_sessions_lines_are_not_this_transcript_and_are_not_kept() {
-        let mut v = view();
-        let line = json!({"type":"message","id":"e","parentId":null,"message":
-            {"role":"user","content":"one","timestamp":1}})
-        .to_string();
-        v.on_event(AgentEvent::ChildEntry { file: "a.jsonl".into(), line });
-        assert!(v.entries().is_empty());
     }
 
     /// A turn as the live stream sends it: its mark, the prompt and a reply of `size` bytes.

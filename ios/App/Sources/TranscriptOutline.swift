@@ -95,7 +95,7 @@ struct Outline {
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             let open = folds[key] ?? (depth == .expanded)
             let tail = job.tail.suffix(open ? job.tail.count : 3)
-            let summary = bash && !job.task.isEmpty ? "$ \(job.task)" : job.progress
+            let summary = bash && !job.task.isEmpty ? "$ \(job.task)" : ""
             let output = tail.isEmpty ? job.output : tail.joined(separator: "\n")
             let text = [summary, output].filter { !$0.isEmpty }.joined(separator: "\n")
             let row = Row(role: "job", text: text.isEmpty ? title : text, tool: nil, images: [])

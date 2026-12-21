@@ -296,8 +296,8 @@ pub(super) fn source_command(home: &Home, argv: &[String]) -> Command {
 }
 
 fn can_watch(argv: &[String]) -> bool {
-    matches!(argv, [program, rows] | [program, rows, _]
-        if Path::new(program).file_name().is_some_and(|name| name == "mu-remote") && rows == "rows")
+    matches!(argv, [program, remote, rows] | [program, remote, rows, _]
+        if Path::new(program).file_name().is_some_and(|name| name == "mu") && remote == "remote" && rows == "rows")
 }
 
 struct Process {
@@ -391,7 +391,7 @@ impl Worker {
         let Some(mut process) = Process::spawn(&self.home, &self.argv, probe) else { return Run::Poll(None, false) };
         let result = self.read(asked, probe, &mut process.child, refresh).await;
         if probe {
-            // EOF lets mu-remote clean up the transports it put into their own process groups.
+            // EOF lets `mu remote rows` clean up the transports it put into their own process groups.
             drop(process.child.stdin.take());
             if timeout(CLOSE_WAIT, process.child.wait()).await.is_err() {
                 mu_base::process::kill_group(process.pgid, libc::SIGTERM);

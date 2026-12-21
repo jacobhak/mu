@@ -375,8 +375,8 @@ mod tests {
                         file: "/r/r1.jsonl".into(),
                         cwd: "/srv/w".into(),
                         attach: Some(SavedAttach {
-                            command: "mu-remote attach dev-vm r1".into(),
-                            helper: Some("mu-remote helper".into()),
+                            command: "mu remote connect dev-vm r1".into(),
+                            helper: Some("mu remote helper".into()),
                             state_key: Some("/k/r1".into()),
                             host: Some("dev-vm".into()),
                         }),

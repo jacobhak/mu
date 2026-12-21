@@ -259,7 +259,7 @@ mod tests {
         let notes = host_notes([("idle", &unavailable), ("devbox", &failure)], &limits);
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[0].text, "devbox: Could not refresh · Permission denied · Stale limits");
-        assert_eq!(notes[1].text, "idle: Usage needs a running agent or a newer mu-remote.");
+        assert_eq!(notes[1].text, "idle: Usage needs a running agent or a newer mu on the remote.");
     }
 
     #[test]

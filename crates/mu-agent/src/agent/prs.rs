@@ -41,7 +41,7 @@ impl Agent {
 
     /// Writes the repository into the session's PR file and takes the links from it.
     pub(super) fn sync_pr_meta(&self) {
-        let links = match self.session.as_ref().filter(|_| !self.tools.mirror) {
+        let links = match self.session.as_ref() {
             Some(s) => {
                 if self.github_enabled() {
                     let _ = prs::set_repo(&s.path, self.costs.repo.borrow().clone());
@@ -55,7 +55,7 @@ impl Agent {
 
     /// Links (or unlinks) a PR; the status goes out again when that changed something.
     pub(super) fn record_pr(&mut self, target: &PrTarget, source: LinkSource, unlink: bool) {
-        let Some(s) = self.session.as_ref().filter(|_| !self.tools.mirror) else { return };
+        let Some(s) = self.session.as_ref() else { return };
         let changed = if unlink {
             prs::remove_link(&s.path, target)
         } else {

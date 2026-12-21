@@ -266,7 +266,7 @@ pub fn open_main_window(
     });
     let (Ok(handle), Some(shell)) = (handle, shell_view) else { return None };
     windows::register(cx, handle, &shell, home.clone(), workspace.as_ref().map(|(w, _)| w.clone()));
-    let sources = cfg.mu.sessions.effective_sources();
+    let sources = cfg.mu.session_sources();
     shell.update(cx, |s, cx| {
         s.set_sources(sources, cx);
         s.enable_updates(cfg.mu.update.check, cx);

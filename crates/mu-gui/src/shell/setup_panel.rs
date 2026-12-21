@@ -134,7 +134,7 @@ impl Shell {
             }
         }
         self.opts.draft = crate::session::DraftSettings::from_config(cfg);
-        let sources = cfg.mu.sessions.effective_sources();
+        let sources = cfg.mu.session_sources();
         self.hub.update(cx, |h, cx| h.configure(sources, notify, cx));
         self.enable_updates(cfg.mu.update.check, cx);
         self.start_prs(cfg.mu.github.enabled, window, cx);

@@ -1,20 +1,15 @@
-//! The built-in `ssh` adapter: the contract's verbs as `ssh -T -o BatchMode=yes HOST mu ...` (`connect` runs
-//! `mu-remote bridge` there). Every call shares one multiplexed connection (ControlMaster), which also carries
-//! the port forwards.
+//! The command lines `mu remote` runs: `ssh -T -o BatchMode=yes HOST mu ...`. Every call shares one multiplexed
+//! connection (ControlMaster), which also carries the port forwards.
 
-use crate::adapter::{Start, StartAgent};
+use super::host::StartAgent;
 use anyhow::{Context, Result, bail};
+use mu_common::text::sh_quote as quote;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The ssh program; `MU_SSH_PROGRAM` replaces it (tests use a fake).
 pub fn program() -> String {
     std::env::var("MU_SSH_PROGRAM").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "ssh".to_string())
-}
-
-/// `s` as one word of the remote shell's command line.
-pub fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// The directory of the ssh control sockets: `$XDG_RUNTIME_DIR/mu-remote` when that is set and absolute, else
@@ -32,7 +27,7 @@ fn control_dir_in(runtime: Option<&str>) -> Result<PathBuf> {
         None => PathBuf::from(format!("/tmp/mu-remote-{uid}")),
     };
     if std::fs::symlink_metadata(&dir).is_err() {
-        crate::fs::create_private_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        mu_common::fs::create_private_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     let m = std::fs::symlink_metadata(&dir).with_context(|| dir.display().to_string())?;
     if !m.is_dir() || m.uid() != uid || m.mode() & 0o777 != 0o700 {
@@ -81,7 +76,7 @@ fn under_profile(profile: Option<&str>, remote: &str) -> String {
 /// mu profile.
 pub fn argv(host: &str, remote: &str) -> Vec<String> {
     let mut a = options();
-    a.extend([host.to_string(), under_profile(crate::paths::profile().as_deref(), remote)]);
+    a.extend([host.to_string(), under_profile(mu_common::paths::safe_profile().as_deref(), remote)]);
     a
 }
 
@@ -165,8 +160,9 @@ pub fn read(path: &str) -> String {
 }
 
 pub fn write(path: &str) -> String {
-    let q = quote(path);
-    format!("umask 077; mkdir -p -- \"$(dirname -- {q})\" && [ ! -e {q} ] && cat > {q}")
+    // Noclobber makes file creation exclusive; the guards also reject non-regular files and dangling symlinks.
+    let script = r#"umask 077; mkdir -p -- "$(dirname -- "$1")" && [ ! -e "$1" ] && [ ! -L "$1" ] && cat > "$1""#;
+    format!("sh -C -c {} sh {}", quote(script), quote(path))
 }
 
 /// `path` quoted for the remote shell, with a leading `~` left for it to expand.
@@ -178,10 +174,7 @@ fn quote_path(path: &str) -> String {
     }
 }
 
-fn start_agent(a: &StartAgent) -> Result<String> {
-    if a.bundle.is_some() {
-        bail!("the ssh adapter cannot take a repository bundle");
-    }
+pub fn start(a: &StartAgent) -> String {
     let mut cmd = String::new();
     if let Some(dir) = &a.dir {
         cmd.push_str(&format!("cd {} && ", quote_path(dir)));
@@ -195,18 +188,7 @@ fn start_agent(a: &StartAgent) -> Result<String> {
     } else if a.continue_latest {
         cmd.push_str(" -c");
     }
-    Ok(cmd)
-}
-
-pub fn start(s: &Start) -> Result<String> {
-    match s {
-        Start::Agent(a) => start_agent(a),
-        Start::Worker { .. } => {
-            bail!(
-                "the ssh adapter cannot run workers; use a pod or local remote, or drop `[task] launcher` to run subagents locally"
-            )
-        }
-    }
+    cmd
 }
 
 pub fn list() -> String {
@@ -226,14 +208,6 @@ pub fn status() -> String {
     "mu update --check --json".to_string()
 }
 
-pub fn version() -> String {
-    "mu --version".to_string()
-}
-
-pub fn contracts() -> String {
-    "mu contracts".to_string()
-}
-
 pub fn update(args: &[String]) -> String {
     with_args("mu update", args)
 }
@@ -243,7 +217,11 @@ pub fn restart(args: &[String]) -> String {
 }
 
 pub fn connect(id: &str) -> String {
-    format!("mu-remote bridge {}", quote(id))
+    format!("mu attach --stdio {}", quote(id))
+}
+
+pub fn host_stream() -> String {
+    "mu host --stdio".to_string()
 }
 
 pub fn stop(id: &str) -> String {
@@ -269,12 +247,14 @@ pub fn hint(stderr: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn quoting_survives_the_remote_shell() {
         assert_eq!(quote("a b"), "'a b'");
         assert_eq!(quote("it's"), r"'it'\''s'");
-        assert_eq!(connect("a;rm -rf /"), "mu-remote bridge 'a;rm -rf /'");
+        assert_eq!(connect("a;rm -rf /"), "mu attach --stdio 'a;rm -rf /'");
+        assert_eq!(host_stream(), "mu host --stdio");
     }
 
     #[test]
@@ -285,16 +265,11 @@ mod tests {
             model: Some("p/m".into()),
             ..Default::default()
         };
-        assert_eq!(
-            start(&Start::Agent(a)).unwrap(),
-            "cd '/w/my repo' && mu agent --detach --model 'p/m' --resume 'abc'"
-        );
+        assert_eq!(start(&a), "cd '/w/my repo' && mu agent --detach --model 'p/m' --resume 'abc'");
         let c = StartAgent { continue_latest: true, ..Default::default() };
-        assert_eq!(start(&Start::Agent(c)).unwrap(), "mu agent --detach -c");
+        assert_eq!(start(&c), "mu agent --detach -c");
         let d = StartAgent { dir: Some("/w/x y".into()), ..Default::default() };
-        assert_eq!(start(&Start::Agent(d)).unwrap(), "cd '/w/x y' && mu agent --detach");
-        let w = Start::Worker { launch: "l".into(), bundle: "/b".into(), dir: "/d".into() };
-        assert!(start(&w).unwrap_err().to_string().contains("cannot run workers"));
+        assert_eq!(start(&d), "cd '/w/x y' && mu agent --detach");
     }
 
     #[test]
@@ -322,7 +297,7 @@ mod tests {
         assert_eq!(a[3..7], ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"], "a dead link ends");
         // The runner's own profile (MU_PROFILE) goes to the remote too; `the_active_profile_goes_to_the_remote_mu`
         // covers that line.
-        let remote = under_profile(crate::paths::profile().as_deref(), "mu agent list --json");
+        let remote = under_profile(mu_common::paths::safe_profile().as_deref(), "mu agent list --json");
         assert_eq!(a[a.len() - 2..], ["devbox".to_string(), remote]);
         let dir = control_dir().unwrap();
         assert_eq!(
@@ -415,7 +390,36 @@ mod tests {
         assert_eq!(stop("a'b"), r"mu agent stop 'a'\''b'");
         assert_eq!(cancel("a'b"), r"mu agent cancel 'a'\''b'");
         assert_eq!(notify("a'b"), r"mu notify 'a'\''b' -");
-        assert_eq!(write("/a b"), "umask 077; mkdir -p -- \"$(dirname -- '/a b')\" && [ ! -e '/a b' ] && cat > '/a b'");
+    }
+
+    #[test]
+    fn concurrent_writes_leave_only_the_successful_upload() {
+        let t = mu_testutil::tmp();
+        let race = r#"
+            printf 'first\n' | sh -c "$1" & first=$!
+            printf 'second\n' | sh -c "$1" & second=$!
+            if wait "$first"; then printf 'first\n'; fi
+            if wait "$second"; then printf 'second\n'; fi
+        "#;
+        for i in 0..16 {
+            let path = t.path().join(format!("a folder/it's upload {i}"));
+            let out = Command::new("sh").args(["-c", race, "sh", &write(path.to_str().unwrap())]).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(out.stdout == b"first\n" || out.stdout == b"second\n", "expected one success: {out:?}");
+            assert_eq!(std::fs::read(path).unwrap(), out.stdout);
+        }
+    }
+
+    #[test]
+    fn write_does_not_follow_a_dangling_symlink() {
+        let t = mu_testutil::tmp();
+        let target = t.path().join("missing");
+        let path = t.path().join("upload");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let out = Command::new("sh").args(["-c", &write(path.to_str().unwrap())]).output().unwrap();
+        assert!(!out.status.success());
+        assert_eq!(std::fs::read_link(path).unwrap(), target);
+        assert!(!target.exists());
     }
 
     #[test]
@@ -432,10 +436,10 @@ mod tests {
     #[test]
     fn the_control_directory_is_private_or_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let t = crate::testutil::tmp();
-        let root = t.to_string_lossy().into_owned();
+        let t = mu_testutil::tmp();
+        let root = t.path().to_string_lossy().into_owned();
         let dir = control_dir_in(Some(root.as_str())).unwrap();
-        assert_eq!(dir, t.join("mu-remote"));
+        assert_eq!(dir, t.path().join("mu-remote"));
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap(); // allow-exec-mode: directory
         let e = control_dir_in(Some(root.as_str())).unwrap_err().to_string();

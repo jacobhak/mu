@@ -1,8 +1,7 @@
 //! The GUI's streaming source. Each remote owns its transport and only a successful list proves absence.
 
-use super::{ANSWER_TIMEOUT, capability, row};
-use crate::adapter::{Adapter, AgentInfo, kill_group, parse_list};
-use crate::config::{Config, Remote};
+use super::{ANSWER_TIMEOUT, config, row, target};
+use crate::remote::host::{AgentInfo, Remote, kill_group, parse_list};
 use anyhow::{Context, Result, ensure};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -21,12 +20,15 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-fn trusted(cfg: Config, name: Option<&str>) -> BTreeMap<String, Remote> {
-    cfg.remote.into_iter().filter(|(n, r)| r.trusted && name.is_none_or(|name| name == n)).collect()
+fn selected(mut cfg: BTreeMap<String, Remote>, name: Option<&str>) -> BTreeMap<String, Remote> {
+    if let Some(name) = name {
+        cfg.retain(|n, _| name == n);
+    }
+    cfg
 }
 
-pub(super) fn run(cfg: Config, name: Option<&str>, exe: &Path) -> Result<i32> {
-    let desired = trusted(cfg, name);
+pub(super) fn run(cfg: BTreeMap<String, Remote>, name: Option<&str>, exe: &Path) -> Result<i32> {
+    let desired = selected(cfg, name);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(serve(desired, name, exe))?;
     Ok(0)
@@ -58,10 +60,7 @@ struct Refresh {
 
 fn config_changes() -> (Option<notify::RecommendedWatcher>, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel(1);
-    let paths = std::iter::once(crate::paths::config_file())
-        .chain(crate::paths::profile_config_file())
-        .filter_map(|path| std::path::absolute(path).ok())
-        .collect::<Vec<_>>();
+    let paths = config::files().into_iter().filter_map(|path| std::path::absolute(path).ok()).collect::<Vec<_>>();
     let names = paths.iter().filter_map(|path| path.file_name().map(ToOwned::to_owned)).collect::<Vec<_>>();
     let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
         if ev.is_err()
@@ -113,16 +112,16 @@ async fn serve(mut desired: BTreeMap<String, Remote>, name: Option<&str>, exe: &
             }
         }
         for (remote, config) in std::mem::take(&mut desired) {
-            let Ok(adapter) = Adapter::from_config(&remote, &config) else { continue };
+            let host = config.clone();
             let (refresh, requests) = mpsc::channel(1);
             let cancel = stop.child_token();
-            let key = config.state_key.is_some().then(|| adapter.state_key_path());
+            let key = config.state_key.is_some().then(|| host.state_key_path());
             let writer = stop.clone();
             let child_cancel = cancel.clone();
             let exe = exe.to_owned();
             let task = tokio::spawn(async move {
                 let mut listing = Listing {
-                    adapter: &adapter,
+                    host: &host,
                     exe: &exe,
                     key: key.as_deref(),
                     writer: &writer,
@@ -169,7 +168,7 @@ async fn serve(mut desired: BTreeMap<String, Remote>, name: Option<&str>, exe: &
             }
         }
         // If a file can no longer be read or parsed, don't carry on talking to previously trusted hosts.
-        desired = trusted(Config::load().unwrap_or_default(), name);
+        desired = selected(config::load(), name);
     }
     stop.cancel();
     for active in running.into_values() {
@@ -221,7 +220,7 @@ impl Difference {
 }
 
 struct Listing<'a> {
-    adapter: &'a Adapter,
+    host: &'a Remote,
     exe: &'a Path,
     key: Option<&'a Path>,
     writer: &'a CancellationToken,
@@ -232,7 +231,7 @@ struct Listing<'a> {
 
 impl Listing<'_> {
     fn update(&mut self, diff: Difference) -> bool {
-        let remote = self.adapter.name();
+        let remote = self.host.name();
         let next: BTreeMap<_, _> = diff
             .upsert
             .into_iter()
@@ -254,7 +253,7 @@ impl Listing<'_> {
             }
         }
         let stale = self.rows.values().filter(|row| row["stale"] == true).count();
-        let target = capability(remote, self.exe, self.adapter, stale);
+        let target = target(remote, self.exe, stale);
         let reset = !std::mem::replace(&mut self.listed, true);
         let changed = reset || !upsert.is_empty() || !removed.is_empty() || self.target.as_ref() != Some(&target);
         if changed || diff.refresh {
@@ -265,7 +264,7 @@ impl Listing<'_> {
     }
 
     fn unavailable(&mut self, refresh: bool) {
-        let remote = self.adapter.name();
+        let remote = self.host.name();
         let target = failed(remote);
         if self.target.as_ref() != Some(&target) || refresh {
             emit(self.writer, frame(remote, false, Vec::new(), Vec::new(), &target, refresh));
@@ -291,7 +290,7 @@ impl Backoff {
 
 async fn discover(listing: &mut Listing<'_>, mut refresh: mpsc::Receiver<Refresh>, stop: CancellationToken) {
     let mut backoff = Backoff::default();
-    let mut streaming = listing.adapter.offers_host();
+    let mut streaming = true;
     let mut requested: Option<Refresh> = None;
     while !stop.is_cancelled() {
         let changed = if streaming {
@@ -317,7 +316,7 @@ async fn discover(listing: &mut Listing<'_>, mut refresh: mpsc::Receiver<Refresh
                     requested = Some(next);
                     continue;
                 }
-                found = poll(listing.adapter, due) => found,
+                found = poll(listing.host, due) => found,
             };
             match found {
                 Ok(upsert) => listing.update(Difference {
@@ -376,8 +375,8 @@ impl Drop for Process {
     }
 }
 
-async fn poll(adapter: &Adapter, due: Instant) -> Result<Vec<AgentInfo>> {
-    let mut process = Process::spawn(adapter.list_command()?, Stdio::null())?;
+async fn poll(host: &Remote, due: Instant) -> Result<Vec<AgentInfo>> {
+    let mut process = Process::spawn(host.list_command(), Stdio::null())?;
     let output = timeout_at(due, async {
         let mut out = String::new();
         process.0.stdout.take().context("missing list stdout")?.read_to_string(&mut out).await?;
@@ -401,7 +400,7 @@ async fn stream(
     requested: &mut Option<Refresh>,
     stop: &CancellationToken,
 ) -> End {
-    let Ok(Some(cmd)) = listing.adapter.watch_command() else { return End::Unsupported };
+    let cmd = listing.host.watch_command();
     let Ok(mut process) = Process::spawn(cmd, Stdio::piped()) else { return End::Lost { listed: false } };
     let (Some(mut to), Some(from)) = (process.0.stdin.take(), process.0.stdout.take()) else {
         process.stop().await;

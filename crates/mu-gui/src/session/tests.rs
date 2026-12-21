@@ -104,8 +104,6 @@ fn subagent_on_host() -> mu_base::events::SubagentStatus {
         note: None,
         session: Some(PathBuf::from("/remote/child.jsonl")),
         model: None,
-        changes: None,
-        progress: None,
         ports: Vec::new(),
         call: None,
         result_line: None,
@@ -2872,12 +2870,10 @@ fn pointer_text_selection_copies_from_live_background_command(cx: &mut TestAppCo
         note: None,
         cwd: std::path::PathBuf::from("/repo"),
         session: None,
-        changes: None,
         ports: Vec::new(),
         call: None,
         model: None,
         delivered: false,
-        progress: None,
         result_line: None,
     };
     event(vcx, &view, AgentEvent::Jobs(vec![status]));
@@ -2932,12 +2928,10 @@ fn live_background_bash_job_starts_compact_and_toggles_expanded(cx: &mut TestApp
         ended: None,
         session: None,
         cwd: std::path::PathBuf::from("/tmp"),
-        changes: None,
         ports: Vec::new(),
         call: None,
         model: None,
         delivered: false,
-        progress: None,
         result_line: None,
     };
     event(vcx, &view, AgentEvent::Jobs(vec![status]));

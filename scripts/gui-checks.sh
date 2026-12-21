@@ -11,13 +11,12 @@ if [ "${MU_GUI_CHECK_ONLY:-0}" = "1" ]; then
   exit 0
 fi
 
-# The end-to-end tests (crates/mu-gui/src/e2e) run the real `mu`, and `mu-remote` for the remote journeys: build them
-# first and hand the tests their paths, unless the caller already built up-to-date binaries (avoids a second full
-# workspace build when feature sets differ from `cargo test --workspace --exclude mu-gui`).
-if [ -z "${MU_BIN:-}" ] || [ -z "${MU_REMOTE_BIN:-}" ]; then
-  cargo build -p mu -p mu-remote --locked
-  export MU_BIN="${MU_BIN:-$PWD/target/debug/mu}"
-  export MU_REMOTE_BIN="${MU_REMOTE_BIN:-$PWD/target/debug/mu-remote}"
+# The end-to-end tests (crates/mu-gui/src/e2e) run the real `mu`: build it first and hand the tests its path, unless
+# the caller already built an up-to-date binary (avoids a second full workspace build when feature sets differ from
+# `cargo test --workspace --exclude mu-gui`).
+if [ -z "${MU_BIN:-}" ]; then
+  cargo build -p mu --locked
+  export MU_BIN="$PWD/target/debug/mu"
 fi
 
 # Set MU_GUI_SKIP_CLIPPY=1 when another job (e.g. gui-linux) already ran clippy on this commit.

@@ -622,8 +622,6 @@ mod tests {
             note: None,
             session: None,
             model: None,
-            changes: None,
-            progress: None,
             ports: Vec::new(),
             call: None,
             result_line: None,

@@ -20,7 +20,7 @@ pub enum Issue {
     Failed(String),
 }
 
-pub const NEEDS_AGENT_OR_REMOTE: &str = "Usage needs a running agent or a newer mu-remote.";
+pub const NEEDS_AGENT_OR_REMOTE: &str = "Usage needs a running agent or a newer mu on the remote.";
 const NEEDS_UPDATE: &str = "Update mu on this host to see its usage.";
 
 pub enum Target {
@@ -31,8 +31,7 @@ pub enum Target {
 
 pub async fn discover(home: &Home) -> BTreeMap<String, Target> {
     let config_home = home.clone();
-    let sources =
-        tokio::task::spawn_blocking(move || Configs::load_in(&config_home).mu.sessions.effective_sources()).await;
+    let sources = tokio::task::spawn_blocking(move || Configs::load_in(&config_home).mu.session_sources()).await;
     match sources {
         Ok(sources) => targets(sessions::remote_rows(home, &sources).await),
         Err(e) => BTreeMap::from([("Remote sources".into(), Target::Unavailable(Issue::Failed(e.to_string())))]),
@@ -115,7 +114,7 @@ pub async fn query_link(
 fn refusal(refused: Refused, host_only: bool) -> Issue {
     match refused {
         Refused::Failed(why)
-            if host_only && why.lines().any(|line| line.trim() == "error: unexpected argument '--host' found") =>
+            if host_only && why.lines().any(|line| line.trim() == "error: unrecognized subcommand 'host'") =>
         {
             Issue::Unavailable(NEEDS_AGENT_OR_REMOTE)
         }
@@ -153,8 +152,7 @@ mod tests {
     fn real_connection_failures_are_not_availability_notes() {
         let refused = Refused::Failed("Permission denied".into());
         assert_eq!(refusal(refused, true), Issue::Failed("Permission denied".into()));
-        let refused =
-            Refused::Failed("error: unexpected argument '--host' found\n\nUsage: mu-remote bridge <ID>".into());
+        let refused = Refused::Failed("error: unrecognized subcommand 'host'\n\nUsage: mu [OPTIONS] [COMMAND]".into());
         assert_eq!(refusal(refused, true), Issue::Unavailable(NEEDS_AGENT_OR_REMOTE));
         let refused = Refused::Wire(mu_base::wire::WireMismatch { agent: (20, 20), client: (30, 32) });
         assert_eq!(refusal(refused, false), Issue::Unavailable(NEEDS_UPDATE));

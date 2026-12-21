@@ -20,7 +20,7 @@ impl MoveRequest {
                 profile.filter(|p| !p.is_empty()).map_or(String::new(), |p| format!(" --profile {}", sh_quote(p)));
             format!("mu{flag} --resume {}", sh_quote(&self.id))
         } else {
-            format!("mu-remote {} --resume {}", sh_quote(&self.source), sh_quote(&self.id))
+            format!("mu remote open {} --resume {}", sh_quote(&self.source), sh_quote(&self.id))
         }
     }
 }
@@ -301,7 +301,7 @@ sources = [["printf", '%s\n',
         accept(&mut app);
         assert!(app.move_exit.is_none());
         assert!(!app.quitting);
-        assert!(transcript_text(&app).contains(&format!("resume with mu-remote 'buildbox' --resume '{ID}'")));
+        assert!(transcript_text(&app).contains(&format!("resume with mu remote open 'buildbox' --resume '{ID}'")));
     }
 
     #[test]
@@ -309,6 +309,6 @@ sources = [["printf", '%s\n',
         let request = MoveRequest { source: "local".into(), id: ID.into(), destination: "buildbox".into() };
         assert_eq!(request.resume_hint(Some("work")), format!("mu --profile 'work' --resume '{ID}'"));
         let request = MoveRequest { source: "buildbox".into(), destination: "local".into(), ..request };
-        assert_eq!(request.resume_hint(None), format!("mu-remote 'buildbox' --resume '{ID}'"));
+        assert_eq!(request.resume_hint(None), format!("mu remote open 'buildbox' --resume '{ID}'"));
     }
 }

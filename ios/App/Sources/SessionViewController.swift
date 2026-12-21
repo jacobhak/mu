@@ -2811,7 +2811,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         next.jobDetails = (1...3).map { n in
             JobDetail(
                 name: "bg_\(n)", kind: "bash", state: "running", task: "make \(n)", output: "", note: "", model: "",
-                ports: [], tools: 0, started: Int64(n), tail: ["step 1"], result: "", progress: "")
+                ports: [], tools: 0, started: Int64(n), tail: ["step 1"], result: "")
         }
         func cells() -> [String: UITableViewCell] {
             table.layoutIfNeeded()

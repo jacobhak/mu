@@ -720,7 +720,6 @@ impl Model {
                 crate::JobDetail {
                     tail: tail.cloned().unwrap_or_default(),
                     result: j.result_line.as_deref().map(|r| plain(r, 240)).unwrap_or_default(),
-                    progress: j.progress.as_deref().map(|r| plain(r, 120)).unwrap_or_default(),
                     name: plain(&j.name, 60),
                     kind: if bash { "bash".into() } else { plain(&j.agent, 40) },
                     state: match j.state {
@@ -2925,8 +2924,6 @@ mod tests {
             note: None,
             session: None,
             model: None,
-            changes: None,
-            progress: None,
             ports: vec![],
             call: None,
             result_line: Some("done".into()),
@@ -2961,8 +2958,6 @@ mod tests {
             note: None,
             session: None,
             model: None,
-            changes: None,
-            progress: None,
             ports: vec![],
             call: None,
             result_line: None,

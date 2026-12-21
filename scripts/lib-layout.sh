@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # First-party binaries shipped in a release and bundled alongside mu-gui.
-MU_BINS=(mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory mu-remote)
+MU_BINS=(mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory)
 
 stage_gateways() {
   local root="$1" dest="$2"

@@ -62,10 +62,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 37: host calls `dependencies`, `dependency_plan`, `dependency_run` and `dependency_cancel`, and the pushed `dependency_step`.
 /// 38: interactive clients share sessions (including terminal-hosted sessions); opt-in `session_snapshot` pages.
 /// 39: opt-in `history_checkpoint` for a desktop connection that retained stored history across reconnects.
+/// 40: `SubagentStatus` has no `changes` or `progress`, `AgentEvent::ChildEntry` and the `result_diff` and `result_apply` host calls are gone (remote workers are retired); an old peer's fields are ignored.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 39;
+pub const WIRE: u32 = 40;
 
 pub const HISTORY_CHECKPOINT_WIRE: u32 = 39;
 pub const HISTORY_CHECKPOINT: &str = "history_checkpoint";
@@ -1129,12 +1130,6 @@ mod tests {
             note: Some("n".into()),
             session: Some("/s".into()),
             model: None,
-            changes: Some(crate::events::JobChanges {
-                r#ref: "refs/mu/result/x".into(),
-                base: "0".repeat(40),
-                applied: false,
-            }),
-            progress: None,
             ports: vec![3000, 8080],
             call: Some("c1".into()),
             result_line: Some("done".into()),
@@ -1183,7 +1178,6 @@ mod tests {
             },
             AgentEvent::Retry { attempt: 2, max_attempts: 5, delay: Duration::from_millis(1500), reason: "r".into() },
             AgentEvent::Notice("n".into()),
-            AgentEvent::ChildEntry { file: "f".into(), line: "l".into() },
             AgentEvent::Error("e".into()),
             AgentEvent::Compacting,
             AgentEvent::Compacted { before: 9, after: 3 },

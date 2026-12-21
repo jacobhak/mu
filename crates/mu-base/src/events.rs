@@ -599,15 +599,6 @@ pub enum JobKind {
     Bash,
 }
 
-/// What a launched worker left: its result ref, the commit it is a diff from, and whether the
-/// diff is in the working tree.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct JobChanges {
-    pub r#ref: String,
-    pub base: String,
-    pub applied: bool,
-}
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SubagentStatus {
     pub name: String,
@@ -631,12 +622,6 @@ pub struct SubagentStatus {
     /// The model a subagent runs on, as `role · provider/model` (no role when named directly); known
     /// once its process has resolved it.
     pub model: Option<String>,
-    /// The result a launched subagent left to apply.
-    #[serde(default)]
-    pub changes: Option<JobChanges>,
-    /// The latest step of a worker still being started on a remote ("pulling image", …); gone once connected.
-    #[serde(default)]
-    pub progress: Option<String>,
     /// The ports a running bash job's processes listen on, sorted.
     #[serde(default)]
     pub ports: Vec<u16>,
@@ -784,11 +769,6 @@ pub enum AgentEvent {
     /// is timed by the view.
     Thought {
         secs: u64,
-    },
-    /// A line of a nested child's session file, passing through a mirrored worker to its parent.
-    ChildEntry {
-        file: String,
-        line: String,
     },
     Error(String),
     Compacting,

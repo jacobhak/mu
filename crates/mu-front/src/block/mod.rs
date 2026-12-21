@@ -760,8 +760,6 @@ mod tests {
             note: Some("exit 2".into()),
             session: None,
             model: Some("m".into()),
-            changes: None,
-            progress: None,
             ports: Vec::new(),
             call: None,
             result_line: None,

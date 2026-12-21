@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/jacobhak/mu/main/scripts/install.sh
 scripts/install.sh --from-source .            # build and install a checkout
 ```
 
-The installer verifies the download against the release's checksums and, where available, its build attestation. It puts `mu`, `mu-remote`, `mu-gateway` and the plugins under `~/.mu` and links `mu`, `mu-remote` and `mu-gateway` into `~/.local/bin`. `mu-remote`: remotes (agents and tasks on other machines); see [plugins/remote/README.md](plugins/remote/README.md). A private fork needs an authenticated `gh` for `install.sh` and `mu update`.
+The installer verifies the download against the release's checksums and, where available, its build attestation. It puts `mu`, `mu-gateway` and the plugins under `~/.mu` and links `mu` and `mu-gateway` into `~/.local/bin`. `mu remote` reaches agents on other machines over ssh; see [docs/remote.md](docs/remote.md#named-remotes), which also covers moving off the retired `mu-remote`. A private fork needs an authenticated `gh` for `install.sh` and `mu update`.
 
 Start `mu`, run `/login` to connect a provider, then `/model` to choose a model. Use `/dependencies` to manage [optional tools](docs/dependencies.md) or `mu doctor` to check your setup. Web search, fetch and MCP sign-in (`/mcp login <name>`) need no gateway.
 
@@ -54,7 +54,7 @@ Start `mu`, run `/login` to connect a provider, then `/model` to choose a model.
 ### Manual build
 
 ```sh
-cargo build --release --workspace        # target/release/{mu,mu-gateway,mu-web,mu-predict,mu-memory,mu-remote}
+cargo build --release --workspace        # target/release/{mu,mu-gateway,mu-web,mu-predict,mu-memory}
 scripts/build-mcp-http.sh                # target/release/mu-mcp-http (see docs/mcp.md)
 mkdir -p ~/.mu/plugins
 for p in gateway web memory predict; do ln -sfn "$PWD/plugins/$p" ~/.mu/plugins/$p; done

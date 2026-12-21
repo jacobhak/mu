@@ -176,6 +176,23 @@ pub fn is_unlocked() -> bool {
     global().is_some()
 }
 
+/// Only a local copy of this executable may inherit the unlocked profile through its private stdin.
+pub fn subagent_key(exe: &Path) -> Option<Dk> {
+    let dk = global().clone()?;
+    (crate::paths::self_exe().ok()? == exe).then_some(dk)
+}
+
+/// NUL cannot begin a JSON task. Keep the key out of the task, command line and environment.
+pub fn unlock_subagent(home: &Path, input: &mut impl std::io::BufRead) -> Result<(), SealedError> {
+    if input.fill_buf()?.first() == Some(&0) {
+        input.consume(1);
+        let mut dk = Dk([0; 32]);
+        input.read_exact(&mut dk.0)?;
+        unlock_with_dk(home, &dk)?;
+    }
+    Ok(())
+}
+
 fn state_path(profile_home: &Path) -> PathBuf {
     profile_home.join("keys").join("state.key")
 }

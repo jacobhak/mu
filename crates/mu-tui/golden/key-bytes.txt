@@ -1,4 +1,4 @@
-a                   Char('a') KeyModifiers(0x0) Press => jobs.apply pr.send
+a                   Char('a') KeyModifiers(0x0) Press => pr.send
 G                   Char('G') KeyModifiers(SHIFT) Press => jobs.bottom jobs_view.bottom reply.bottom review.doc_bottom
 \x01                Char('a') KeyModifiers(CONTROL) Press => editor.home reply.unit_start
 \x03                Char('c') KeyModifiers(CONTROL) Press => app.quit review.cancel
@@ -45,7 +45,7 @@ G                   Char('G') KeyModifiers(SHIFT) Press => jobs.bottom jobs_view
 \x1b[27;3;13~       Enter KeyModifiers(ALT) Press => editor.newline jobs.open_split
 \x1b[107;9u         Char('k') KeyModifiers(SUPER) Press => window.full_palette
 \x1b[107;5u         Char('k') KeyModifiers(CONTROL) Press => editor.kill_eol
-\x1b[97;1:2u        Char('a') KeyModifiers(0x0) Repeat => jobs.apply pr.send
+\x1b[97;1:2u        Char('a') KeyModifiers(0x0) Repeat => pr.send
 \x1b[97;5:2u        Char('a') KeyModifiers(CONTROL) Repeat => editor.home reply.unit_start
 \x1b[97;5:3u        Char('a') KeyModifiers(CONTROL) Release => editor.home reply.unit_start
 \x1b[1;5:2A         Up KeyModifiers(CONTROL) Repeat => -

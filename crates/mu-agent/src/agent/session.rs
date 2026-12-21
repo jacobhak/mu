@@ -160,18 +160,6 @@ impl Agent {
     /// Switches to the session file at `path`, whatever brought it about. The conversation is
     /// replayed to the front end only when it is not already on screen.
     pub(super) async fn reopen(&mut self, path: &Path, how: Reopen) -> bool {
-        // The worktree a mirror resumes in is the process's directory, which a running agent keeps.
-        if matches!(how, Reopen::Resume)
-            && mu_session::session::mirror::header(path).is_some_and(|h| h.mirrored)
-            && !mu_session::session::mirror::is_in_worktree(path, &self.cwd)
-        {
-            let id = mu_session::session::list::id_of(path);
-            self.error(format!(
-                "{} is a mirror of a remote task: open it with `mu --resume {id}` (or `mu take {id}`), which checks out its result in a worktree",
-                path.display()
-            ));
-            return false;
-        }
         let loaded = match format::load(path) {
             Ok(l) => l,
             Err(e) => {
@@ -213,16 +201,6 @@ impl Agent {
         self.reset_conversation();
         let stored_mode = loaded.mode.as_ref().filter(|(m, _)| m != "none").cloned();
         let last_cwd = loaded.cwd.clone();
-        if self.ports.providers.is_relayed() {
-            if !self.run.pin_model
-                && let Some(model) = loaded.model.as_deref()
-            {
-                let _ = self.ports.providers.resolve_relayed(model).await;
-            }
-            if let Some(model) = stored_mode.as_ref().and_then(|(_, data)| data["prevModel"].as_str()) {
-                let _ = self.ports.providers.resolve_relayed(model).await;
-            }
-        }
         self.apply_loaded_settings(&loaded, &mut s);
         let resume_hits = self.restore_history(loaded);
         s.set_owner_cwd(&self.cwd);
@@ -232,7 +210,6 @@ impl Agent {
         self.sync_pr_meta();
         // Before the stored mode, which is looked up in the context of the directory it worked in.
         if matches!(how, Reopen::Resume)
-            && !self.tools.mirror
             && let Some(dir) = last_cwd.filter(|d| *d != self.cwd)
         {
             if dir.is_dir() {

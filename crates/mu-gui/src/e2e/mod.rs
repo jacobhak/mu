@@ -171,19 +171,8 @@ pub struct Env {
     cwd: PathBuf,
 }
 
-const VARS: [&str; 11] = [
-    "MU_HOME",
-    "MU_TEST_HOME",
-    "HOME",
-    "MU_BIN",
-    "MU_PROFILE",
-    "OMP_PROFILE",
-    "PI_PROFILE",
-    "PATH",
-    "MU_REMOTE_CONFIG",
-    "MU_REMOTE_HOME",
-    "MU_REMOTE_MU",
-];
+const VARS: [&str; 9] =
+    ["MU_HOME", "MU_TEST_HOME", "HOME", "MU_BIN", "MU_PROFILE", "OMP_PROFILE", "PI_PROFILE", "PATH", "MU_SSH_PROGRAM"];
 
 impl Env {
     /// `config` is the text of `config.toml`; `say` answers the fake model.
@@ -216,9 +205,10 @@ impl Env {
         Self { _turn: turn, home, work, mu, saved, cwd }
     }
 
-    /// `new`, plus a remote named `here` (mu-remote's `local` adapter: its agents are real `mu` agents on this
-    /// machine) and one named `broken` (its start command exits 1 with a message), both listed through
-    /// `[sessions] sources`, as the app finds remotes.
+    /// `new`, plus a remote named `here` (`[remote.here]` in `config.toml`, reached through a fake ssh that runs the
+    /// command on this machine, so its agents are real `mu` agents here) and one named `broken` (its start command
+    /// exits 1 with a message), both listed through `[sessions] sources`, as the app finds remotes. The fake ssh
+    /// fails while `offline` exists in the home, and writes the pid of each `--watch` command to `watch-pid`.
     pub fn with_remote(config: &str, say: Say) -> Self {
         Self::with_remotes(config, say, false)
     }
@@ -233,7 +223,6 @@ impl Env {
 
     fn with_remotes(config: &str, say: Say, fleet: bool) -> Self {
         let env = Self::new(config, say);
-        let remote = remote_bin();
         let script = |name: &str, body: String| {
             let path = env.home.join(name);
             mu_testutil::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
@@ -244,8 +233,10 @@ impl Env {
             "broken-source",
             format!("echo '{}'", json!({"remote": "broken", "new": [fails.display().to_string()]})),
         );
-        let mut sources =
-            vec![vec![remote.display().to_string(), "rows".to_string()], vec![source.display().to_string()]];
+        let mut sources = vec![
+            vec![env.mu.display().to_string(), "remote".to_string(), "rows".to_string()],
+            vec![source.display().to_string()],
+        ];
         if fleet {
             let said = |remote: &str| {
                 json!({"remote": remote, "status": "updated", "from": "1", "to": "2", "reason": null,
@@ -295,21 +286,25 @@ impl Env {
         }
         let mut text = std::fs::read_to_string(env.home.join("config.toml")).expect("config.toml");
         text.push_str(&format!("\n[sessions]\nsources = {}\n", json!(sources)));
+        text.push_str("\n[remote.here]\nhost = \"here\"\n");
         std::fs::write(env.home.join("config.toml"), text).expect("config.toml");
-        let remote_config = env.home.join("remote.toml");
-        std::fs::write(&remote_config, "[remote.here]\nadapter = \"local\"\ntrusted = true\n").expect("remote.toml");
-        let dirs = [env.mu.parent(), remote.parent()].into_iter().flatten().map(|d| d.display().to_string());
+        let (offline, pid) = (env.home.join("offline"), env.home.join("watch-pid"));
+        let ssh = script(
+            "fake-ssh",
+            format!(
+                "for last; do :; done\nif [ -e '{}' ]; then echo 'no route to host' >&2; exit 1; fi\n\
+                 cd \"$HOME\" || exit 1\ncase \"$last\" in *--watch*) echo $$ > '{}'; exec sh -c \"exec $last\" ;; esac\nexec sh -c \"$last\"",
+                offline.display(),
+                pid.display()
+            ),
+        );
+        let dirs = env.mu.parent().into_iter().map(|d| d.display().to_string());
         let path = dirs.chain(["/usr/bin".into(), "/bin".into(), "/usr/sbin".into(), "/sbin".into()]);
         // SAFETY: see `new`.
         unsafe {
             std::env::set_var("PATH", path.collect::<Vec<_>>().join(":"));
-            std::env::set_var("MU_REMOTE_CONFIG", &remote_config);
-            std::env::set_var("MU_REMOTE_HOME", env.home.join("remote-state"));
-            std::env::set_var("MU_REMOTE_MU", &env.mu);
+            std::env::set_var("MU_SSH_PROGRAM", &ssh);
         }
-        let installed = std::process::Command::new(&remote).args(["install-adapter", "local"]).output();
-        let installed = installed.expect("mu-remote install-adapter");
-        assert!(installed.status.success(), "{}", String::from_utf8_lossy(&installed.stderr));
         env
     }
 
@@ -447,20 +442,6 @@ fn mu_bin() -> PathBuf {
     let built = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mu");
     assert!(built.is_file(), "build mu first (`cargo build -p mu`) or set MU_BIN: {} is missing", built.display());
     built.canonicalize().expect("mu's path")
-}
-
-/// The `mu-remote` the checks run: `MU_REMOTE_BIN`, else the workspace's debug build.
-fn remote_bin() -> PathBuf {
-    if let Some(p) = std::env::var_os("MU_REMOTE_BIN").filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
-    }
-    let built = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mu-remote");
-    assert!(
-        built.is_file(),
-        "build mu-remote first (`cargo build -p mu-remote`) or set MU_REMOTE_BIN: {} is missing",
-        built.display()
-    );
-    built.canonicalize().expect("mu-remote's path")
 }
 
 /// Lets the window of `owner` run until `done` holds, at most `limit`: each look runs what is queued and draws a

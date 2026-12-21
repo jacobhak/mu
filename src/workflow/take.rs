@@ -4,7 +4,6 @@
 use mu_common::paths;
 use mu_session::session::control::{Recheck, Want, recheck, signal};
 use mu_session::session::list::{find, header_cwd, last_cwd};
-use mu_session::session::mirror::checkout;
 use mu_session::session::owner::{Owner, is_free, owner};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -43,7 +42,7 @@ pub fn release(path: &Path, who: &str, ask: bool) -> anyhow::Result<Option<i32>>
         }
         Owner::Unknown => {
             eprintln!(
-                "{who}: the session is locked by a process that left no owner record (an older mu, another MU_HOME, or a mirror of a remote subagent's session that is still running); stop it yourself or wait for it"
+                "{who}: the session is locked by a process that left no owner record (an older mu or another MU_HOME); stop it yourself or wait for it"
             );
             Ok(Some(1))
         }
@@ -67,9 +66,8 @@ pub fn release_quiet(path: &Path) -> Result<(), String> {
         Owner::Live { pid, print_run: false, .. } => {
             Err(format!("pid {pid} has the session open in an interactive mu (or a subagent/ACP); close it there"))
         }
-        Owner::Unknown => Err("the session is locked by a process that left no owner record (an older mu, another \
-                               MU_HOME, or a mirror of a remote subagent's session that is still running); stop it \
-                               yourself or wait for it"
+        Owner::Unknown => Err("the session is locked by a process that left no owner record (an older mu or another \
+                               MU_HOME); stop it yourself or wait for it"
             .into()),
         Owner::Live { pid, print_run: true, started, .. } => match stop_and_wait(path, pid, &started) {
             Ok(None) => Ok(()),
@@ -161,21 +159,12 @@ fn stop_and_wait(path: &Path, pid: u32, started: &str) -> anyhow::Result<Option<
 
 fn resume(path: &Path) -> anyhow::Result<i32> {
     use std::os::unix::process::CommandExt;
-    match checkout(path) {
-        Ok(Some(dir)) => std::env::set_current_dir(&dir)?,
-        Ok(None) => {
-            let last = last_cwd(path).filter(|d| d.is_dir());
-            if let Some(dir) = last.or_else(|| header_cwd(path)) {
-                if dir.is_dir() {
-                    std::env::set_current_dir(&dir)?;
-                } else {
-                    eprintln!("mu take: {} no longer exists; staying in the current directory", dir.display());
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("mu take: {e}");
-            return Ok(1);
+    let last = last_cwd(path).filter(|d| d.is_dir());
+    if let Some(dir) = last.or_else(|| header_cwd(path)) {
+        if dir.is_dir() {
+            std::env::set_current_dir(&dir)?;
+        } else {
+            eprintln!("mu take: {} no longer exists; staying in the current directory", dir.display());
         }
     }
     let exe = paths::self_exe()?;

@@ -54,8 +54,6 @@ pub struct RunConfig {
     pub pin_model: bool,
     /// Selector that chose the initial model, preserving role provenance.
     pub model_selector: Option<String>,
-    /// Chain received from the parent of a relayed worker, with its wait threshold in milliseconds.
-    pub relayed_model_chain: Option<(Vec<String>, u64)>,
     /// `--resume` with an explicit `--thinking`: the resumed session keeps the flag's level.
     pub pin_thinking: bool,
     /// `--permissions`: overrides the config's mode.
@@ -69,11 +67,6 @@ pub struct RunConfig {
     pub cost_cap: f64,
     /// Whether the wrap-up notice is injected when the budget is crossed.
     pub budget_notice: bool,
-    /// `[task] launcher`: the command `task` subagents of some kinds go through. `None` in a subagent.
-    pub task_launch: Option<mu_tools::tools::subagent::WorkerLaunch>,
-    /// The parent asked for this run's session file over the stream: its own children's lines pass
-    /// on to the parent too.
-    pub mirror_session: bool,
     /// A headless `mu plan` run: the active mode's headless note is added to its prompt.
     pub headless_modes: bool,
     /// A subagent's tool-experiment arm, from its parent; `Some(None)` keeps it out of the test.

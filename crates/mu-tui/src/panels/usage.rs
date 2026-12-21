@@ -454,7 +454,7 @@ mod tests {
             "work · Pro",
             "updated 3m ago",
             "resets in 15m",
-            "legacy: Usage needs a running agent or a newer mu-remote.",
+            "legacy: Usage needs a running agent or a newer mu on the remote.",
         ] {
             assert!(limits.contains(text), "missing {text}: {limits}");
         }

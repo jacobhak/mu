@@ -288,7 +288,7 @@ When the `task` tool is available, SHOULD use it instead of doing everything inl
 - Unmapped code spanning several areas → `scout` agents rather than reading file after file yourself.\n\
 - Do it yourself: a single small edit, a slice you already have open, a direct question, a prerequisite the others depend on.\n\
 - Agents start blank: give each full requirements, never rely on conversation history. NEVER spawn then idle, and NEVER serialize independent work.\n\
-- Use `task` for structured `yield` output, remote/custom launchers, worktrees, or non-Claude models; when Claude's native `Agent` tool is enabled, it may be used for lightweight in-session Claude delegates.\n",
+- Use `task` for structured `yield` output, worktrees, or non-Claude models; when Claude's native `Agent` tool is enabled, it may be used for lightweight in-session Claude delegates.\n",
         );
         if !i.roles.is_empty() {
             s.push_str("\n- A task runs on its agent's model. Set its `model` to one of these roles only when the role's description fits that task:\n");
