@@ -31,7 +31,7 @@ while IFS= read -r f; do
     crates/mu-gui/*|plugins/gateway-pi/*|plugins/remote/scripts/*|*/README.md|*/AGENTS.md) ;;
     Cargo.toml|Cargo.lock|build.rs|clippy.toml|rust-toolchain.toml|upstream.toml|.cargo/*|\
     src/*|tests/*|crates/*|plugins/*|\
-    scripts/ci-checks.sh|scripts/build-mcp-http.sh|scripts/ci-paths.sh|\
+    scripts/ci-checks.sh|scripts/build-mcp-http.sh|scripts/ci-paths.sh|scripts/ci-test-crates.sh|\
     .github/workflows/ci.yml|.github/runner/*)
       core=true
       ;;

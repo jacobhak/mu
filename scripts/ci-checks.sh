@@ -7,11 +7,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+run_cargo_test() {
+  if [ "${MU_CI_NO_NEXTEST:-0}" != "1" ] && command -v cargo-nextest >/dev/null 2>&1; then
+    cargo nextest run --no-fail-fast "$@"
+  else
+    cargo test "$@"
+  fi
+}
+
 # Set MU_CI_PLATFORM_ONLY=1 on macOS PRs to run only platform-sensitive checks (Linux `check` runs the full suite).
 if [ "${MU_CI_PLATFORM_ONLY:-0}" = "1" ]; then
   cargo check --workspace --exclude mu-gui --all-targets --locked
-  cargo test -p mu-base -p mu-common -p mu-tools -p mu-tui --lib --locked
-  cargo test -p mu --bin mu --locked
+  run_cargo_test -p mu-base -p mu-common -p mu-tools -p mu-tui --lib --locked
+  run_cargo_test -p mu --bin mu --locked
   scripts/install.test.sh
   exit 0
 fi
@@ -34,17 +42,38 @@ scripts/check-test-scripts.sh
 if [ "${MU_CI_SKIP_RUST:-0}" != "1" ]; then
   # mu-gui (the desktop app) is checked by scripts/gui-checks.sh, in its own CI step: it needs system libraries the
   # runners for this script need not have, and a GPU stack that takes minutes to build.
-  cargo clippy --workspace --exclude mu-gui --all-targets --locked -- -D warnings
-  cargo test --workspace --exclude mu-gui --locked
-  # The terminal UI's tests again with every command and event sent through the wire form (see mu_base::wire).
-  MU_WIRE_LOOPBACK=1 cargo test -p mu-tui -p mu-front --lib --locked
-  scripts/build-mcp-http.sh test
+  scope="ALL"
+  if [ "${MU_CI_PR_SCOPE:-0}" = "1" ]; then
+    scope=$(scripts/ci-test-crates.sh)
+  fi
+  if [ "$scope" = "ALL" ]; then
+    cargo clippy --workspace --exclude mu-gui --all-targets --locked -- -D warnings
+    run_cargo_test --workspace --exclude mu-gui --locked
+    # The terminal UI's tests again with every command and event sent through the wire form (see mu_base::wire).
+    MU_WIRE_LOOPBACK=1 run_cargo_test -p mu-tui -p mu-front --lib --locked
+    scripts/build-mcp-http.sh test
+  else
+    pkg_args=()
+    need_loopback=0
+    while IFS= read -r c; do
+      [ -n "$c" ] || continue
+      pkg_args+=(-p "$c")
+      case "$c" in mu-tui|mu-front) need_loopback=1 ;; esac
+    done <<< "$scope"
+    echo "ci-checks: scoped PR crates: ${pkg_args[*]}"
+    cargo clippy "${pkg_args[@]}" --all-targets --locked -- -D warnings
+    run_cargo_test "${pkg_args[@]}" --locked
+    if [ "$need_loopback" = "1" ]; then
+      MU_WIRE_LOOPBACK=1 run_cargo_test -p mu-tui -p mu-front --lib --locked
+    fi
+  fi
   if command -v jq > /dev/null 2>&1; then scripts/maint/check.test.sh; fi
 fi
 scripts/install.test.sh
 scripts/ci-paths.test.sh
 # The release and pod tests are skipped with a note when jq is missing; MU_REQUIRE_JQ=1 makes that a failure.
 if command -v jq > /dev/null 2>&1; then
+  scripts/ci-test-crates.test.sh
   scripts/release-nightly.test.sh
   scripts/publish-offload-base.test.sh
   plugins/remote/scripts/test-pod-run.sh

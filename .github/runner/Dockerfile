@@ -50,6 +50,18 @@ RUN case "$(uname -m)" in \
       "sccache-v${SCCACHE_VERSION}-${arch}-unknown-linux-musl/sccache" \
     && rm /tmp/sccache.tar.gz
 
+ARG NEXTEST_VERSION=0.9.154
+RUN case "$(uname -m)" in \
+      x86_64) arch=x86_64; sha=20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1 ;; \
+      aarch64) arch=aarch64; sha=175cfa276c1a5f13e26ea45ff75fed7e97e22b38d06bcd1dd0645d9c420c6358 ;; \
+      *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/cargo-nextest.tar.gz \
+      "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-${arch}-unknown-linux-musl.tar.gz" \
+    && echo "${sha}  /tmp/cargo-nextest.tar.gz" | sha256sum --check --quiet \
+    && tar -xzf /tmp/cargo-nextest.tar.gz -C /usr/local/bin cargo-nextest \
+    && rm /tmp/cargo-nextest.tar.gz
+
 # Entrypoint that trusts the cluster CA (for in-cluster MinIO) alongside system CAs and starts sccache
 # before launching the runner. Setting RUSTC_WRAPPER=sccache also makes cc-rs wrap C builds (tree-sitter, ring).
 RUN printf '%s\n' \
