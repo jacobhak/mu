@@ -18,6 +18,7 @@ final class InspectionJobsController: InspectionTableController {
     override func viewDidLoad() {
         super.viewDidLoad()
         tableView.accessibilityIdentifier = "inspectionJobs"
+        tableView.register(JobInspectionCell.self, forCellReuseIdentifier: JobInspectionCell.reuse)
         tableView.sectionHeaderTopPadding = 0
         stops.onChange = { [weak self] in
             guard let self else { return }
@@ -69,25 +70,57 @@ final class InspectionJobsController: InspectionTableController {
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let job = jobs[indexPath.row]
-        let cell = tableView.dequeueReusableCell(withIdentifier: "jobRow")
-            ?? UITableViewCell(style: .subtitle, reuseIdentifier: "jobRow")
-        var content = cell.defaultContentConfiguration()
+        let cell = tableView.dequeueReusableCell(withIdentifier: JobInspectionCell.reuse, for: indexPath) as! JobInspectionCell
+        cell.configure(job, clock: model.elapsedClock, stopping: stops.isStopping(job.name), stopFailure: stops.failure(job.name))
+        return cell
+    }
+}
+
+private final class JobInspectionCell: UITableViewCell {
+    static let reuse = "jobRow"
+    private let summary = UIListContentView(configuration: .subtitleCell())
+    private let elapsed = ElapsedLabel()
+    private var stopStatus: String?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        let stack = UIStackView(arrangedSubviews: [summary, elapsed])
+        stack.axis = .vertical
+        stack.spacing = 4
+        stack.isLayoutMarginsRelativeArrangement = true
+        stack.directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: contentView.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+        ])
+        isAccessibilityElement = true
+        elapsed.isAccessibilityElement = false
+        elapsed.onValue = { [weak self] value in self?.updateAccessibilityValue(value) }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(_ job: JobDetail, clock: ElapsedClock, stopping: Bool, stopFailure: String?) {
+        var content = UIListContentConfiguration.subtitleCell()
         content.text = job.name
         content.textProperties.font = MobileStyle.heading
         content.textProperties.numberOfLines = 0
-        let stopFailure = stops.failure(job.name)
-        content.secondaryText = [jobSummary(job), stopFailure].compactMap { $0 }.joined(separator: "\n")
+        let facts = jobSummary(job)
+        content.secondaryText = [facts, stopFailure].compactMap { $0 }.joined(separator: "\n")
         content.secondaryTextProperties.font = MobileStyle.summary
         content.secondaryTextProperties.numberOfLines = 0
         content.secondaryTextProperties.color = .secondaryLabel
         content.textToSecondaryTextVerticalPadding = 4
-        content.directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 16)
+        content.directionalLayoutMargins = .zero
         let symbol = jobStatusSymbol(job)
         content.image = UIImage(systemName: symbol.name)
         content.imageProperties.tintColor = symbol.color
         content.imageProperties.reservedLayoutSize = CGSize(width: 22, height: 22)
-        cell.contentConfiguration = content
-        let stopping = stops.isStopping(job.name)
+        summary.configuration = content
         let accessory: UIView
         if stopping {
             let spinner = UIActivityIndicatorView(style: .medium)
@@ -102,9 +135,16 @@ final class InspectionJobsController: InspectionTableController {
             accessory = chevron
         }
         accessory.frame.size = CGSize(width: 20, height: 20)
-        cell.accessoryView = accessory
-        cell.accessibilityIdentifier = "job-\(job.name)"
-        cell.accessibilityValue = stopping ? "Stopping job" : stopFailure
-        return cell
+        accessoryView = accessory
+        accessibilityIdentifier = "job-\(job.name)"
+        accessibilityLabel = "\(job.name), \(facts)"
+        stopStatus = stopping ? "Stopping job" : stopFailure
+        elapsed.configure(job.workTiming, clock: clock, label: "Elapsed time")
+        updateAccessibilityValue(elapsed.accessibilityValue)
+    }
+
+    private func updateAccessibilityValue(_ time: String?) {
+        if let time, let stopStatus { accessibilityValue = "\(time), \(stopStatus)" }
+        else { accessibilityValue = time ?? stopStatus }
     }
 }

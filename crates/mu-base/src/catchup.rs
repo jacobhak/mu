@@ -6,7 +6,7 @@
 //! the turn in progress, that turn's events, the latest status, jobs, queue and todo, every request
 //! still waiting for an answer, then `CaughtUp` and any model retry still in backoff.
 
-use crate::events::{AgentEvent, Command, answers_line, decision_line};
+use crate::events::{AgentEvent, Command, Timing, answers_line, decision_line};
 use crate::wire::{AgentAdapter, AgentLine, WireCommand, WireEvent, event_line, from_line, to_line};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -91,6 +91,7 @@ pub struct Catchup {
     turn: Vec<(bool, String)>,
     turn_bytes: usize,
     transcript: Transcript,
+    turn_started_ms: Option<i64>,
     job_tails: JobTails,
     /// The retry's index in the turn log and when its backoff expires.
     retry: Option<(usize, Instant)>,
@@ -111,10 +112,24 @@ impl Catchup {
 
     /// Takes one event from the agent and returns the line to send to a connected client.
     pub fn event(&mut self, ev: AgentEvent) -> String {
+        if let AgentEvent::Timing(timing) = &ev {
+            let line = event_line(WireEvent::Event(AgentEvent::Timing(timing.clone())));
+            if self.base.is_some() {
+                if let Timing::Turn { started_ms, duration_ms: None } = timing {
+                    self.turn_started_ms = Some(*started_ms);
+                } else {
+                    self.transcript.event(ev);
+                }
+            }
+            return line;
+        }
         let boundary = is_boundary(&ev);
         let state = state_of(&ev);
         let mark = if let AgentEvent::TurnMark { leaf } = &ev { Some(leaf.clone()) } else { None };
         let ends = matches!(ev, AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed);
+        if ends || mark.is_some() {
+            self.turn_started_ms = None;
+        }
         if let Some(compacting) = ev.compaction_activity() {
             self.compacting = compacting;
         }
@@ -314,6 +329,11 @@ impl Catchup {
     /// that began before any entry existed.
     pub fn turn_base(&self) -> Option<Option<&str>> {
         self.base.as_ref().map(|l| l.as_deref())
+    }
+
+    /// The active turn's start, even if its first block is off the latest snapshot page.
+    pub fn turn_started_ms(&self) -> Option<i64> {
+        self.turn_started_ms
     }
 
     /// The stored conversation followed by the materialized blocks of the active turn.

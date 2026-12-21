@@ -22,7 +22,7 @@ use crate::tools::subagent::{
     BackgroundResult, ChildControl, Outcome, RESULT_PREVIEW_CHARS, preview_result, run_child_controlled,
 };
 use crate::tools::task::MAX_TASKS;
-use mu_base::events::{AgentEvent, EventTx, JobKind, SubagentState, SubagentStatus};
+use mu_base::events::{AgentEvent, EventTx, JobKind, SubagentState, SubagentStatus, Timing};
 use mu_base::text::truncate_text;
 use mu_base::tool::BashMeta;
 
@@ -366,7 +366,9 @@ struct Job {
     state: SubagentState,
     text: String,
     started: SystemTime,
+    started_mono: Option<Instant>,
     ended: Option<SystemTime>,
+    duration_ms: Option<u64>,
     delivered: bool,
     notice_owned: bool,
     /// Counted and shown as a background job. A foreground call's job is not, so the call keeps its
@@ -424,10 +426,12 @@ impl Job {
             spec,
             work,
             last,
+            started_mono: (state == SubagentState::Running).then(Instant::now),
             state,
             text: String::new(),
             started: SystemTime::now(),
             ended: None,
+            duration_ms: None,
             delivered: false,
             ports: Vec::new(),
             result_line: None,
@@ -438,6 +442,12 @@ impl Job {
             kept: String::new(),
             start: None,
         }
+    }
+
+    fn timing(&self) -> Option<Timing> {
+        let duration_ms = self.duration_ms?;
+        let started_ms = self.started.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis().try_into().ok()?;
+        Some(Timing::Job { name: self.spec.id.clone(), started_ms, duration_ms })
     }
 }
 
@@ -522,6 +532,7 @@ pub struct JobsHandle {
     wait_generation: Cell<u64>,
     active_wait: RefCell<Option<(u64, CancellationToken)>>,
     matches: RefCell<Vec<Matched>>,
+    timings: RefCell<Vec<Timing>>,
     wake: UnboundedSender<()>,
     events: EventTx,
 }
@@ -536,6 +547,7 @@ impl JobsHandle {
             wait_generation: Cell::new(0),
             active_wait: RefCell::new(None),
             matches: RefCell::default(),
+            timings: RefCell::default(),
             wake,
             events,
         })
@@ -788,6 +800,16 @@ impl JobsHandle {
         let _ = self.events.send(AgentEvent::Jobs(self.snapshot()));
     }
 
+    fn emit_timing(&self, timing: Timing) {
+        let _ = self.events.send(AgentEvent::Timing(timing.clone()));
+        self.timings.borrow_mut().push(timing);
+    }
+
+    /// Completed job timings not yet written to the session.
+    pub fn take_timings(&self) -> Vec<Timing> {
+        std::mem::take(&mut *self.timings.borrow_mut())
+    }
+
     /// Watches the listening ports of the running bash jobs, every `PORT_EVERY`, until none is left.
     /// One scan runs at a time, however many jobs start.
     fn scan_ports(self: &Rc<Self>) {
@@ -867,20 +889,17 @@ impl JobsHandle {
     /// Lists a job started for a foreground call: the call was interrupted, so its command runs on
     /// as an ordinary background job from now on. `false` when there is no such job.
     pub fn promote(&self, id: &str) -> bool {
-        let found = {
+        let timing = {
             let mut jobs = self.inner.borrow_mut();
-            match jobs.iter_mut().find(|j| j.spec.id == id) {
-                Some(j) if !j.listed => {
-                    j.listed = true;
-                    true
-                }
-                _ => false,
-            }
+            let Some(j) = jobs.iter_mut().find(|j| j.spec.id == id && !j.listed) else { return false };
+            j.listed = true;
+            j.timing()
         };
-        if found {
-            self.emit();
+        self.emit();
+        if let Some(timing) = timing {
+            self.emit_timing(timing);
         }
-        found
+        true
     }
 
     /// The one place a job ends: records its outcome. `handed_back`: the caller waiting on the job
@@ -892,9 +911,11 @@ impl JobsHandle {
 
     /// `complete` without starting what was waiting for a slot or for this job.
     fn finish_job(&self, seq: u64, done: Finished, handed_back: bool) {
-        if let Some(mut j) = self.job_mut(seq) {
+        let timing = if let Some(mut j) = self.job_mut(seq).filter(|j| j.ended.is_none()) {
             j.state = if done.ok { SubagentState::Done } else { SubagentState::Failed };
             j.ended = Some(SystemTime::now());
+            j.duration_ms =
+                j.started_mono.take().map(|start| start.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
             if matches!(j.work, Work::Subagent { .. }) {
                 j.result_line = done.text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| one_line(l, 200));
             }
@@ -917,6 +938,12 @@ impl JobsHandle {
                     *meta = done.meta;
                 }
             }
+            if j.listed { j.timing() } else { None }
+        } else {
+            None
+        };
+        if let Some(timing) = timing {
+            self.emit_timing(timing);
         }
         self.notify.notify_waiters();
         if !handed_back {
@@ -1001,6 +1028,7 @@ impl JobsHandle {
             }
             job.state = SubagentState::Running;
             job.started = SystemTime::now();
+            job.started_mono = Some(Instant::now());
             return Step::Start(job.seq, start, payload);
         }
         Step::Idle
@@ -1365,6 +1393,7 @@ impl JobsHandle {
         self.kill(None);
         self.inner.borrow_mut().clear();
         self.matches.borrow_mut().clear();
+        self.timings.borrow_mut().clear();
         self.notify.notify_waiters();
         self.emit();
     }
@@ -1949,7 +1978,7 @@ pub(crate) mod tests {
             "cat <<'EOF'\n{\"type\":\"session\",\"path\":\"/s/r.jsonl\"}\n{\"type\":\"tool\",\"name\":\"read\",\"summary\":\"a.rs\"}\n{\"type\":\"result\",\"text\":\"report\"}\nEOF\n",
         );
         let (wake, mut woken) = tokio::sync::mpsc::unbounded_channel();
-        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let h = JobsHandle::new(wake, events);
         let mut seen = Vec::new();
         let out = tokio::task::LocalSet::new()
@@ -1970,6 +1999,16 @@ pub(crate) mod tests {
         assert_eq!((snap[0].name.as_str(), snap[0].agent.as_str()), ("review", "review-lead"));
         assert_eq!((snap[0].state.clone(), snap[0].tools, snap[0].delivered), (SubagentState::Done, 1, true));
         assert_eq!(snap[0].session.as_deref(), Some(std::path::Path::new("/s/r.jsonl")));
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|e| if let AgentEvent::Timing(timing) = e { Some(timing) } else { None })
+            .collect();
+        let [Timing::Job { name, started_ms, .. }] = events.as_slice() else {
+            panic!("expected one timing: {events:?}");
+        };
+        assert_eq!(name, "review");
+        assert_eq!(*started_ms as u128, snap[0].started.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis());
+        assert_eq!(h.take_timings(), events);
+        assert!(h.take_timings().is_empty());
         assert!(!h.has_undelivered() && woken.try_recv().is_err(), "the model is not told");
         let _ = std::fs::remove_dir_all(&base);
     }

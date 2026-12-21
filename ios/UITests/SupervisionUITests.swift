@@ -59,6 +59,29 @@ final class SupervisionUITests: XCTestCase {
         shot("43-job-stopped")
     }
 
+    func testReviewShowsLiveAndFinalJobDurations() {
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
+        app.launch()
+        openJobs()
+        let running = app.cells["job-dev-server"]
+        let finished = app.cells["job-release-build"]
+        XCTAssertTrue(running.waitForExistence(timeout: 15))
+        XCTAssertTrue(finished.waitForExistence(timeout: 10))
+        let initial = running.value as? String ?? ""
+        let final = finished.value as? String ?? ""
+        XCTAssertFalse(initial.isEmpty, "The running job is missing its elapsed time")
+        XCTAssertFalse(final.isEmpty, "The finished job is missing its duration")
+        let changes = NSPredicate(format: "value != %@", initial)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: changes, object: running)], timeout: 5), .completed)
+        XCTAssertEqual(finished.value as? String, final)
+        shot("45-job-timings")
+
+        finished.tap()
+        let details = app.staticTexts["jobDetailElapsed"]
+        XCTAssertTrue(details.waitForExistence(timeout: 5))
+        XCTAssertEqual(details.value as? String, final)
+    }
+
     func testPendingJobStopKeepsItsOutputAndNavigationAvailable() {
         app.launchArguments += ["-MuHoldJobStop"]
         app.launch()
@@ -96,7 +119,7 @@ final class SupervisionUITests: XCTestCase {
         shot("44-job-stopping")
         app.navigationBars["dev-server"].buttons.matching(NSPredicate(format: "identifier != %@", "stopJob")).firstMatch.tap()
         XCTAssertTrue(job.waitForExistence(timeout: 10), "Back was blocked by the pending request")
-        XCTAssertEqual(job.value as? String, "Stopping job")
+        XCTAssertTrue((job.value as? String)?.hasSuffix("Stopping job") == true)
         XCTAssertFalse(job.label.localizedCaseInsensitiveContains("stopping"))
         XCTAssertEqual(job.frame.height, rowHeight, "Stopping resized the job row")
 

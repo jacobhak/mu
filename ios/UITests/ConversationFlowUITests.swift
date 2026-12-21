@@ -29,6 +29,71 @@ final class ConversationFlowUITests: XCTestCase {
         shot("history-2-loaded-by-scrolling")
     }
 
+    func testRecordedTurnAndToolDurationsAreFrozenInHistory() {
+        app.launchArguments = ["-MuSampleAgent", "history-audit"]
+        app.launch()
+        let transcript = app.tables["transcript"]
+        let history = transcript.staticTexts.matching(identifier: "historyTiming")
+        let turn = history.matching(NSPredicate(format: "label == 'Turn'")).firstMatch
+        let job = history.matching(NSPredicate(format: "label == 'ExportCheck'")).firstMatch
+        let tool = transcript.staticTexts["toolElapsed"]
+        XCTAssertTrue(turn.waitForExistence(timeout: 20))
+        XCTAssertTrue(tool.waitForExistence(timeout: 5))
+        XCTAssertEqual(turn.label, "Turn")
+        XCTAssertEqual(turn.value as? String, "1 minute, 5.2 seconds")
+        XCTAssertEqual(tool.value as? String, "3.2 seconds")
+        XCTAssertEqual(job.value as? String, "42.5 seconds")
+        XCTAssertFalse(app.staticTexts["turnElapsed"].exists, "Replay must not start a live clock")
+        shot("timing-history")
+
+        let changes = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            turn.value as? String != "1 minute, 5.2 seconds" || tool.value as? String != "3.2 seconds"
+        }, object: nil)
+        changes.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [changes], timeout: 2), .completed, "Recorded durations changed with wall time")
+    }
+
+    func testLiveTurnAndJobClocksTickWithoutAConnection() {
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
+        app.launch()
+        let turn = app.staticTexts["turnElapsed"]
+        let job = app.tables["transcript"].staticTexts.matching(NSPredicate(
+            format: "identifier == 'liveJobElapsed' AND label CONTAINS 'dev-server'"
+        )).firstMatch
+        XCTAssertTrue(turn.waitForExistence(timeout: 20))
+        XCTAssertTrue(job.waitForExistence(timeout: 10))
+        XCTAssertFalse((turn.value as? String ?? "").contains("Estimated"))
+        XCTAssertFalse((job.value as? String ?? "").contains("Estimated"))
+        shot("timing-live")
+
+        menu("Detach")
+        let reconnect = app.buttons["reconnect"]
+        XCTAssertTrue(reconnect.waitForExistence(timeout: 5))
+        assertClockAdvances(turn, estimated: true)
+        assertClockAdvances(job, estimated: true)
+        shot("timing-estimated")
+
+        reconnect.tap()
+        let authoritative = NSPredicate(format: "exists == true AND NOT (value BEGINSWITH 'Estimated: ')")
+        for clock in [turn, job] {
+            let expectation = XCTNSPredicateExpectation(predicate: authoritative, object: clock)
+            XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 15), .completed, "Clock stayed estimated after reconnect")
+        }
+        shot("timing-reconnected")
+    }
+
+    private func assertClockAdvances(_ element: XCUIElement, estimated: Bool, file: StaticString = #filePath, line: UInt = #line) {
+        guard let before = element.value as? String else {
+            XCTFail("No accessible duration for \(element)", file: file, line: line)
+            return
+        }
+        XCTAssertEqual(before.hasPrefix("Estimated: "), estimated, file: file, line: line)
+        let changes = NSPredicate(format: "exists == true AND value != %@", before)
+        let expectation = XCTNSPredicateExpectation(predicate: changes, object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 5), .completed, "Clock did not tick", file: file, line: line)
+        XCTAssertEqual((element.value as? String)?.hasPrefix("Estimated: "), estimated, file: file, line: line)
+    }
+
     func testPromptImageOpensFromTranscript() {
         app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSeedAttachment"]
         app.launch()
@@ -518,23 +583,19 @@ final class ConversationFlowUITests: XCTestCase {
 
     private func reveal(_ element: XCUIElement, in table: XCUIElement, olderFirst: Bool = true,
                         file: StaticString = #filePath, line: UInt = #line) {
+        // The dock can cover most of the table while an approval is pending.
         var visible = table.frame
-        let composer = app.textViews["input"]
-        if composer.exists && !composer.frame.isEmpty {
-            visible = CGRect(
-                x: visible.minX, y: visible.minY,
-                width: visible.width, height: max(0, composer.frame.minY - visible.minY))
-        }
+        let dockTop = app.otherElements["sessionDock"].frame.minY
+        let height = max(0, dockTop - visible.minY) / visible.height
+        visible.size.height *= height
         func shown() -> Bool {
-            guard element.exists else { return false }
-            let frame = element.frame
+            guard let frame = try? element.snapshot().frame else { return false }
             return !frame.isEmpty && visible.contains(CGPoint(x: frame.midX, y: frame.midY)) && element.isHittable
         }
         func step(older: Bool) {
-            // Drag in the visible gutter above the floating composer, outside text, menus and the jump button.
-            let from = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.15 : 0.65))
-            let to = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.65 : 0.15))
-            from.press(forDuration: 0.01, thenDragTo: to, withVelocity: .fast, thenHoldForDuration: 0.0)
+            let from = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: height * (older ? 0.15 : 0.85)))
+            let to = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: height * (older ? 0.85 : 0.15)))
+            from.press(forDuration: 0.01, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.3)
         }
         for older in [olderFirst, !olderFirst] {
             for _ in 0..<5 {

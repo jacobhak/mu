@@ -38,12 +38,12 @@ impl Agent {
             }
             self.push(Message::user(&jobs::matches_notice(&matches)));
         }
-        if done.is_empty() {
-            return !matches.is_empty();
+        if !done.is_empty() {
+            self.emit(AgentEvent::JobsDelivered(done.iter().map(|d| d.id.clone()).collect()));
+            self.push(Message::user(&jobs::notice(&done)));
         }
-        self.emit(AgentEvent::JobsDelivered(done.iter().map(|d| d.id.clone()).collect()));
-        self.push(Message::user(&jobs::notice(&done)));
-        true
+        self.flush_job_timings();
+        !matches.is_empty() || !done.is_empty()
     }
 
     /// Is there a `mu notify` message to deliver? `wake`: for a turn nobody asked for, so

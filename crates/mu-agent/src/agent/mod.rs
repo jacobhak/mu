@@ -42,7 +42,7 @@ use crate::policy::ToolPolicy;
 use crate::prompt::{self, PromptInput};
 use mu_base::ask_nudge;
 use mu_base::config::{Configs, watch::ConfigWatcher};
-use mu_base::events::{AgentEvent, Command, EventTx, ModeAction, PlanMeta, QueueState, StatusSnapshot};
+use mu_base::events::{AgentEvent, Command, EventTx, ModeAction, PlanMeta, QueueState, StatusSnapshot, Timing};
 use mu_base::git;
 use mu_base::mem;
 use mu_base::message::UserInput;
@@ -68,6 +68,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::time::Instant;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
@@ -94,6 +95,7 @@ pub struct Agent {
     resumed: bool,
     user_turn: u32,
     turn_msgs: Vec<Value>,
+    tool_clocks: BTreeMap<String, (Clock, Option<u64>)>,
     /// A subagent's soft request budget; `None` on every other run.
     budget: Option<budget::Budget>,
     /// Warm local Claude Code CLI subprocess, when driving a `claude-code/...` model.
@@ -113,6 +115,21 @@ pub struct Agent {
     /// Test seam: the executable `/review` runs as its child instead of this mu.
     #[cfg(test)]
     review_child: Option<PathBuf>,
+}
+
+struct Clock {
+    started_ms: i64,
+    start: Instant,
+}
+
+impl Clock {
+    fn start() -> Self {
+        Self { started_ms: now_ms(), start: Instant::now() }
+    }
+
+    fn duration_ms(&self, end: Instant) -> u64 {
+        end.duration_since(self.start).as_millis().try_into().unwrap_or(u64::MAX)
+    }
 }
 
 pub struct ModeState {
@@ -438,6 +455,7 @@ impl Agent {
             resumed: false,
             user_turn: 0,
             turn_msgs: Vec::new(),
+            tool_clocks: BTreeMap::new(),
             budget,
             claude: None,
             claude_checkpoint: None,
@@ -488,9 +506,41 @@ impl Agent {
     }
 
     /// Starts a turn for the front end: where the session stands, then `TurnStart`.
-    pub(super) fn emit_turn_start(&self) {
+    fn emit_turn_start(&self) -> Clock {
+        let clock = Clock::start();
         self.emit(AgentEvent::TurnMark { leaf: self.session.as_ref().and_then(|s| s.leaf().map(String::from)) });
         self.emit(AgentEvent::TurnStart);
+        self.emit(AgentEvent::Timing(Timing::Turn { started_ms: clock.started_ms, duration_ms: None }));
+        clock
+    }
+
+    fn emit_turn_end(&mut self, clock: Clock, aborted: bool) {
+        let timing =
+            Timing::Turn { started_ms: clock.started_ms, duration_ms: Some(clock.duration_ms(Instant::now())) };
+        self.tool_clocks.clear();
+        self.flush_job_timings();
+        self.persist_timing(&timing);
+        if let Some(s) = &self.session {
+            s.sync();
+        }
+        self.emit(AgentEvent::Timing(timing));
+        self.emit(AgentEvent::TurnEnd { aborted });
+    }
+
+    fn persist_timing(&mut self, timing: &Timing) {
+        if let Some(s) = &mut self.session
+            && let Ok(v) = serde_json::to_value(timing)
+        {
+            s.custom("muTiming", v);
+        }
+    }
+
+    fn flush_job_timings(&mut self) {
+        if let Some(jobs) = &self.tools.jobs {
+            for timing in jobs.take_timings() {
+                self.persist_timing(&timing);
+            }
+        }
     }
 
     pub fn notice(&self, s: impl Into<String>) {
@@ -647,10 +697,12 @@ impl Agent {
                 }
                 }
             };
+            self.flush_job_timings();
             if !self.command(cmd, &mut q).await {
                 break;
             }
         }
+        self.flush_job_timings();
         self.emit(AgentEvent::Exit);
     }
 

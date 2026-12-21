@@ -17,15 +17,25 @@ const PREVIEW_CHARS: usize = 300;
 pub(super) struct Pages(HashMap<String, Value>);
 
 impl Pages {
-    pub(super) fn attach(catchup: &Catchup, path: Option<&Path>) -> (Self, Value) {
+    pub(super) fn attach(catchup: &Catchup, path: Option<&Path>, timings: bool) -> (Self, Value) {
         let (mut history, earlier) = match (path, catchup.turn_base()) {
             (None, _) | (_, Some(None)) => (Vec::new(), None),
-            (Some(path), base) => {
-                format::history_page(path, base.flatten(), PAGE_BYTES, events_size).unwrap_or_default()
+            (Some(path), base) => if timings {
+                format::timed_history_page(path, base.flatten(), PAGE_BYTES, events_size)
+            } else {
+                format::history_page(path, base.flatten(), PAGE_BYTES, events_size)
             }
+            .unwrap_or_default(),
         };
         history.iter_mut().for_each(without_image_data);
-        Self::paginate(sized(catchup.snapshot_blocks(history)), earlier)
+        let mut blocks = catchup.snapshot_blocks(history);
+        if !timings {
+            blocks.retain_mut(|block| {
+                block.retain(|e| !matches!(e, AgentEvent::Timing(_)));
+                !block.is_empty()
+            });
+        }
+        Self::paginate(sized(blocks), earlier)
     }
 
     fn paginate(blocks: Vec<(Vec<AgentEvent>, usize)>, mut earlier: Option<String>) -> (Self, Value) {
@@ -127,6 +137,51 @@ fn block_bytes(block: &[AgentEvent]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_keeps_tool_clocks_with_their_calls_and_the_turn_clock_outside_the_pages() {
+        use mu_base::events::Timing;
+        let mut catchup = Catchup::new();
+        catchup.event(AgentEvent::TurnMark { leaf: None });
+        catchup.event(AgentEvent::TurnStart);
+        catchup.event(AgentEvent::Timing(Timing::Turn { started_ms: 100, duration_ms: None }));
+        for id in ["first", "second"] {
+            catchup.event(AgentEvent::ToolStart {
+                id: id.into(),
+                name: "bash".into(),
+                args: serde_json::json!({}),
+                builtin: true,
+            });
+            catchup.event(AgentEvent::Timing(Timing::Tool { id: id.into(), started_ms: 110, duration_ms: None }));
+        }
+        catchup.event(AgentEvent::ToolEnd {
+            id: "first".into(),
+            name: "bash".into(),
+            output: mu_base::tool::ToolOutput::ok("done"),
+        });
+        catchup.event(AgentEvent::Timing(Timing::Tool { id: "first".into(), started_ms: 110, duration_ms: Some(250) }));
+        for _ in 0..PAGE_BLOCKS {
+            catchup.event(AgentEvent::Notice("progress".into()));
+        }
+        let (pages, latest) = Pages::attach(&catchup, None, true);
+        let page: SnapshotPage = serde_json::from_value(latest).unwrap();
+        assert_eq!(catchup.turn_started_ms(), Some(100));
+        assert!(matches!(page.blocks.last().unwrap().as_slice(), [AgentEvent::Notice(_)]));
+        let earlier = pages.read(&serde_json::json!({"upto": page.earlier})).unwrap();
+        let older: SnapshotPage = serde_json::from_value(earlier).unwrap();
+        assert!(
+            matches!(older.blocks[0].last(), Some(AgentEvent::Timing(Timing::Tool { id, duration_ms: Some(250), .. })) if id == "first")
+        );
+        assert!(
+            matches!(older.blocks[1].last(), Some(AgentEvent::Timing(Timing::Tool { id, duration_ms: None, .. })) if id == "second")
+        );
+        let (legacy, latest) = Pages::attach(&catchup, None, false);
+        assert!(!latest.to_string().contains("Timing"));
+        assert!(legacy.0.values().all(|page| !page.to_string().contains("Timing")));
+        catchup.event(AgentEvent::TurnEnd { aborted: false });
+        assert_eq!(catchup.turn_started_ms(), None);
+        assert_eq!(Pages::attach(&catchup, None, true).1["blocks"], serde_json::json!([]));
+    }
 
     #[test]
     fn preview_crosses_pages_without_sending_the_gap_or_changing_the_cursor() {

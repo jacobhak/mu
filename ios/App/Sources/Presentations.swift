@@ -302,7 +302,7 @@ final class PresentationCell: UITableViewCell {
         stack.isUserInteractionEnabled = !editing
     }
 
-    func configure(_ items: [PresentedItem], notes: [String], page: Int, report: OpenPresentedReport?,
+    func configure(_ items: [PresentedItem], notes: [String], timing: WorkTiming?, page: Int, report: OpenPresentedReport?,
                    viewport: UIScrollView, access: PresentedImageAccess, moved: @escaping (Int) -> Void,
                    toggle: @escaping (PresentedReport) -> Void, read: @escaping () -> Void) {
         for child in stack.arrangedSubviews { child.removeFromSuperview() }
@@ -334,6 +334,11 @@ final class PresentationCell: UITableViewCell {
         }
         for note in notes {
             stack.addArrangedSubview(presentationLabel(note, style: .footnote, color: .secondaryLabel))
+        }
+        if let time = timing?.display(at: Date(), estimated: false) {
+            let elapsed = presentationLabel(time.short, style: .footnote, color: .secondaryLabel)
+            elapsed.accessibilityLabel = time.spoken
+            stack.addArrangedSubview(elapsed)
         }
     }
 

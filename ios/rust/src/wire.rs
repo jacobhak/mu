@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus};
+use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus, Timing};
 use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
@@ -578,6 +578,7 @@ struct Model {
     /// When this connection caught up.
     ready_since: Option<tokio::time::Instant>,
     running: bool,
+    turn_started_ms: Option<i64>,
     compacting: bool,
     bytes: usize,
     ended: Option<String>,
@@ -620,7 +621,6 @@ impl Model {
         let request = self.requests.iter().find(|(id, _)| !self.answering.contains(id)).map(|(_, o)| o.view.clone());
         let status = self.agent_status.as_ref();
         let mut rows = self.rows.clone();
-        let now = std::time::SystemTime::now();
         let active: BTreeMap<_, _> = self.jobs.iter().filter(|j| j.state.is_active()).map(|j| (&j.name, j)).collect();
         for run in rows.iter_mut().filter_map(|row| row.tool.as_mut()) {
             // A requested task name is not necessarily the job ID assigned by the host.
@@ -633,9 +633,10 @@ impl Model {
                 }
             }
             if let Some(job) = run.job.as_ref().and_then(|id| active.get(id)) {
-                use mu_front::block::parts::{job_secs, run_time};
                 let state = if job.state == mu_base::events::SubagentState::Queued { "Queued" } else { "Running" };
-                run.live_job = Some(format!("{state} · {}", run_time(job_secs(job, now))));
+                run.live_job = Some(state.into());
+                run.live_job_started_ms =
+                    job.started.duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| d.as_millis().try_into().ok());
             }
         }
         Snapshot {
@@ -647,6 +648,7 @@ impl Model {
             control: self.control,
             ready: self.ready,
             running: self.running,
+            turn_started_ms: self.turn_started_ms.filter(|_| self.running),
             compacting: self.compacting,
             sending: self.ready && (!self.inflight.is_empty() || !self.answering.is_empty()),
             queue: self.queue.clone(),
@@ -717,6 +719,7 @@ impl Model {
                 let preview =
                     bash && (j.last == j.task || j.last.strip_suffix('…').is_some_and(|s| j.task.starts_with(s)));
                 let output = tail.and_then(|t| t.last()).or_else(|| (!preview).then_some(&j.last));
+                let since_epoch = j.started.duration_since(std::time::UNIX_EPOCH).ok();
                 crate::JobDetail {
                     tail: tail.cloned().unwrap_or_default(),
                     result: j.result_line.as_deref().map(|r| plain(r, 240)).unwrap_or_default(),
@@ -735,11 +738,12 @@ impl Model {
                     model: j.model.as_deref().map(|m| plain(m, 80)).unwrap_or_default(),
                     ports: j.ports.clone(),
                     tools: j.tools,
-                    started: j
-                        .started
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or_default(),
+                    started: since_epoch.map_or(0, |d| d.as_secs() as i64),
+                    started_ms: since_epoch.and_then(|d| d.as_millis().try_into().ok()),
+                    duration_ms: j
+                        .ended
+                        .and_then(|end| end.duration_since(j.started).ok())
+                        .and_then(|d| d.as_millis().try_into().ok()),
                 }
             })
             .collect()
@@ -796,6 +800,7 @@ impl Model {
         self.ready_since = None;
         self.control = false;
         self.running = false;
+        self.turn_started_ms = None;
         self.compacting = false;
         self.open = false;
         self.calls.clear();
@@ -834,6 +839,7 @@ impl Model {
         self.ready = false;
         self.control = false;
         self.running = false;
+        self.turn_started_ms = None;
         self.compacting = false;
         self.open = false;
         self.calls.clear();
@@ -952,17 +958,23 @@ impl Model {
 
     fn tool_row(&mut self, run: ToolRun) {
         self.open = false;
-        let row = Row { role: "tool".into(), text: run.line(), tool: Some(run), images: Vec::new() };
+        let mut row = Row::text("tool", run.line());
+        row.tool = Some(run);
         self.bytes += row.weight();
         self.rows.push(row);
         self.trim();
     }
 
+    fn tool_index(&self, id: &str) -> Option<usize> {
+        self.rows.iter().rposition(|r| r.tool.as_ref().is_some_and(|t| t.id == id))
+    }
+
     /// Changes the row of the call `id`, if the transcript still has it; the newest rows are the likely ones.
     fn tool_update(&mut self, id: &str, change: impl FnOnce(&mut ToolRun)) -> bool {
-        let Some(row) = self.rows.iter_mut().rev().find(|r| r.tool.as_ref().is_some_and(|t| t.id == id)) else {
+        let Some(i) = self.tool_index(id) else {
             return false;
         };
+        let row = &mut self.rows[i];
         self.bytes -= row.weight();
         if let Some(run) = row.tool.as_mut() {
             change(run);
@@ -971,6 +983,39 @@ impl Model {
         self.bytes += row.weight();
         self.trim();
         true
+    }
+
+    fn timing_row(&mut self, text: &str, started_ms: i64, duration_ms: u64) {
+        self.row("timing", text);
+        if let Some(row) = self.rows.last_mut() {
+            row.started_ms = Some(started_ms);
+            row.duration_ms = Some(duration_ms);
+        }
+    }
+
+    fn timing(&mut self, timing: Timing) {
+        match timing {
+            Timing::Turn { started_ms, duration_ms } => {
+                if let Some(duration_ms) = duration_ms {
+                    self.turn_started_ms = None;
+                    self.timing_row("Turn", started_ms, duration_ms);
+                } else {
+                    self.turn_started_ms = Some(started_ms);
+                }
+            }
+            Timing::Tool { ref id, started_ms, duration_ms } => {
+                let index = self.tool_index(id);
+                if let Some(i) = index {
+                    self.rows[i].started_ms = Some(started_ms);
+                    self.rows[i].duration_ms = duration_ms;
+                }
+                // An older page can replace the fallback ToolEnd row, so replay its timing too.
+                if index.is_none() || self.missed.contains_key(id) {
+                    self.miss(id.clone(), AgentEvent::Timing(timing));
+                }
+            }
+            Timing::Job { name, started_ms, duration_ms } => self.timing_row(&name, started_ms, duration_ms),
+        }
     }
 
     fn trim(&mut self) {
@@ -1604,6 +1649,7 @@ impl Model {
             AgentEvent::Retry { attempt, max_attempts, reason, .. } => {
                 self.row("notice", format!("retrying ({attempt}/{max_attempts}): {}", clip(&reason, 200)));
             }
+            AgentEvent::Timing(timing) => self.timing(timing),
             AgentEvent::TurnStart => {
                 self.running = true;
                 self.failed = false;
@@ -1614,6 +1660,7 @@ impl Model {
             }
             AgentEvent::TurnEnd { aborted } => {
                 self.running = false;
+                self.turn_started_ms = None;
                 self.open = false;
                 if aborted {
                     self.failed = true;
@@ -1975,6 +2022,10 @@ mod tests {
         rig.wire(WireEvent::CaughtUp).await;
         let s = rig.until(|s| s.ready).await;
         assert_eq!(roles(&s), [("user", "last screen")]);
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.agent.event(AgentEvent::Timing(Timing::Turn { started_ms: 1000, duration_ms: None })).await;
+        let s = rig.until(|s| s.turn_started_ms == Some(1000)).await;
+        assert!(s.running);
 
         rig.drop_link().await;
         let hello = rig.reconnect().await;
@@ -1993,20 +2044,30 @@ mod tests {
                 Some("snapshot:older"),
             )
             .await;
+        rig.agent.event(AgentEvent::Timing(Timing::Turn { started_ms: 4000, duration_ms: None })).await;
         let s = rig.check_before_caught_up().await;
         assert!(s.reconnecting && !s.ready && s.earlier.is_none());
+        assert_eq!(s.turn_started_ms, Some(1000), "keep the last known start for offline estimates");
         assert_eq!(roles(&s), [("user", "last screen")]);
 
         rig.agent.event(AgentEvent::TurnStart).await;
         rig.wire(WireEvent::CaughtUp).await;
         let s = rig.until(|s| s.ready).await;
         assert!(s.running && !s.reconnecting);
+        assert_eq!(s.turn_started_ms, Some(4000), "the synthesized start must not lose the host timing");
         assert_eq!(s.earlier.as_deref(), Some("snapshot:older"));
         assert_eq!(roles(&s), [("assistant", "earlier block"), ("assistant", "in progress")]);
 
         rig.agent.event(AgentEvent::Text(" still".into())).await;
         let s = rig.until(|s| s.rows.last().is_some_and(|r| r.text == "in progress still")).await;
         assert_eq!(s.rows.len(), 2);
+
+        rig.agent.event(AgentEvent::Timing(Timing::Turn { started_ms: 4000, duration_ms: Some(550) })).await;
+        rig.agent.event(AgentEvent::TurnEnd { aborted: false }).await;
+        let s = rig.until(|s| !s.running).await;
+        assert_eq!(s.turn_started_ms, None);
+        assert_eq!(roles(&s)[2], ("timing", "Turn"));
+        assert_eq!((s.rows[2].started_ms, s.rows[2].duration_ms), (Some(4000), Some(550)));
     }
 
     #[tokio::test]
@@ -2081,6 +2142,10 @@ mod tests {
         AgentEvent::ToolEnd { id: id.into(), name: "bash".into(), output: mu_base::tool::ToolOutput::ok(text) }
     }
 
+    fn command_timing(id: &str, started_ms: i64, duration_ms: Option<u64>) -> AgentEvent {
+        AgentEvent::Timing(Timing::Tool { id: id.into(), started_ms, duration_ms })
+    }
+
     /// Attached with the newest page only; the call `a` is on the older one.
     async fn attached_before_a_call() -> Rig {
         let mut rig = Rig::start(false).await;
@@ -2129,15 +2194,21 @@ mod tests {
         let mut rig = attached_before_a_call().await;
         rig.agent.event(command_output("a", "two\n")).await;
         rig.agent.event(command_end("a", "")).await;
-        let s = rig.until(|s| s.rows.len() == 2).await;
+        rig.agent.event(command_timing("a", 1000, Some(500))).await;
+        let s = rig.until(|s| s.rows.last().is_some_and(|r| r.duration_ms == Some(500))).await;
         assert_eq!((only_tool(&s).status, only_tool(&s).output.as_str()), (ToolStatus::Done, "two\n"));
 
-        page_back(&mut rig, vec![command_start("a", "make all"), command_output("a", "one\n")]).await;
+        page_back(
+            &mut rig,
+            vec![command_start("a", "make all"), command_timing("a", 1000, None), command_output("a", "one\n")],
+        )
+        .await;
         let s = rig.state.borrow().clone();
         let run = only_tool(&s);
         assert_eq!((run.status, run.title.as_str()), (ToolStatus::Done, "make all"));
         assert_eq!(run.output, "one\ntwo\n");
         assert_eq!(s.rows.len(), 2);
+        assert_eq!((s.rows[0].started_ms, s.rows[0].duration_ms), (Some(1000), Some(500)));
     }
 
     #[tokio::test]
@@ -2156,14 +2227,17 @@ mod tests {
     async fn a_call_that_starts_after_attaching_replaces_its_preparing_row_on_the_older_page() {
         let mut rig = attached_before_a_call().await;
         rig.agent.event(command_start("a", "make all")).await;
-        rig.until(|s| s.rows.len() == 2).await;
+        rig.agent.event(command_timing("a", 1000, None)).await;
+        rig.until(|s| s.rows.last().is_some_and(|r| r.started_ms == Some(1000))).await;
         let preparing = AgentEvent::ToolCallStart { id: "a".into(), name: "bash".into(), builtin: true };
         page_back(&mut rig, vec![preparing]).await;
         let s = rig.state.borrow().clone();
         assert_eq!(only_tool(&s).title, "make all");
+        assert_eq!((s.rows[1].started_ms, s.rows[1].duration_ms), (Some(1000), None));
         rig.agent.event(command_end("a", "made")).await;
         let s = rig.until(|s| s.rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.output == "made"))).await;
         assert_eq!(only_tool(&s).status, ToolStatus::Done);
+        assert_eq!(s.rows[1].duration_ms, None, "a result without timing does not get an estimated duration");
     }
 
     #[test]
@@ -2978,24 +3052,46 @@ mod tests {
                 output: mu_base::tool::ToolOutput::ok("Timed out"),
             })
             .await;
-        let jobs = vec![job("j2", SubagentState::Done), job("j1", SubagentState::Running)];
+        let mut build = job("j1", SubagentState::Running);
+        build.started += Duration::from_millis(1234);
+        let mut worker = job("j2", SubagentState::Running);
+        worker.kind = JobKind::Subagent;
+        worker.started += Duration::from_millis(1375);
+        let jobs = vec![job("older", SubagentState::Done), build.clone(), worker.clone()];
         rig.agent.event(AgentEvent::Jobs(jobs)).await;
         let s = rig.until(|s| !s.jobs.is_empty()).await;
-        assert_eq!(s.jobs, ["bash j1: starting"]);
+        assert_eq!(s.jobs, ["bash j1: starting", "worker j2: starting"]);
         let poll = s.rows.last().unwrap().tool.as_ref().unwrap();
         assert_eq!(poll.status, crate::tools::ToolStatus::Done);
-        assert!(poll.live_job.as_deref().unwrap().starts_with("Running · "));
+        assert_eq!(poll.live_job.as_deref(), Some("Running"));
+        assert_eq!(poll.live_job_started_ms, Some(1234));
         let details: Vec<_> =
             s.job_details.iter().map(|j| (j.name.as_str(), j.kind.as_str(), j.state.as_str())).collect();
-        assert_eq!(details, [("j1", "bash", "running"), ("j2", "bash", "done")]);
+        assert_eq!(details, [("j1", "bash", "running"), ("j2", "worker", "running"), ("older", "bash", "done")]);
         assert_eq!(s.job_details[0].task, "cargo test");
+        assert_eq!(s.job_details[0].started, 1);
+        assert_eq!((s.job_details[0].started_ms, s.job_details[0].duration_ms), (Some(1234), None));
+        assert_eq!((s.job_details[1].started_ms, s.job_details[1].duration_ms), (Some(1375), None));
+        assert_eq!(s.job_details[2].duration_ms, None);
         rig.agent.event(AgentEvent::JobOutput { id: "j1".into(), tail: "a\n\u{1b}[2Jlast line\n\n".into() }).await;
         let s = rig.until(|s| s.jobs.first().is_some_and(|j| j.contains("last line"))).await;
-        assert_eq!(s.jobs, ["bash j1: [2Jlast line"]);
-        rig.agent.event(AgentEvent::Jobs(vec![job("j1", SubagentState::Done)])).await;
-        let s = rig.until(|s| s.jobs.is_empty()).await;
+        assert_eq!(s.jobs, ["bash j1: [2Jlast line", "worker j2: starting"]);
+        build.state = SubagentState::Done;
+        build.ended = Some(build.started + Duration::from_millis(451));
+        worker.state = SubagentState::Failed;
+        worker.ended = Some(worker.started + Duration::from_millis(1690));
+        rig.agent.event(AgentEvent::Jobs(vec![build, worker])).await;
+        rig.agent
+            .event(AgentEvent::Timing(Timing::Job { name: "j2".into(), started_ms: 1375, duration_ms: 1690 }))
+            .await;
+        let s = rig.until(|s| s.rows.last().is_some_and(|r| r.role == "timing")).await;
+        assert!(s.jobs.is_empty());
         assert_eq!(s.job_details[0].tail, ["a", "[2Jlast line"]);
-        assert!(s.rows.last().unwrap().tool.as_ref().unwrap().live_job.is_none());
+        assert_eq!(s.job_details[0].duration_ms, Some(451));
+        assert_eq!(s.job_details[1].duration_ms, Some(1690));
+        assert!(only_tool(&s).live_job.is_none());
+        assert_eq!(roles(&s)[1], ("timing", "j2"));
+        assert_eq!((s.rows[1].started_ms, s.rows[1].duration_ms), (Some(1375), Some(1690)));
         let mut next = job("j1", SubagentState::Running);
         next.started += std::time::Duration::from_secs(1);
         next.task = format!("cargo test {}", "very_long_test_name".repeat(10));

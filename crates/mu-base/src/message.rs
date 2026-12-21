@@ -1,5 +1,5 @@
 use crate::ask_nudge;
-use crate::events::AgentEvent;
+use crate::events::{AgentEvent, Timing};
 use crate::models::{Api, ModelSpec, same_origin};
 use crate::tool::ToolOutput;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -495,18 +495,23 @@ pub fn history_page(
     let from = page_back(messages, end, budget, size);
     let earlier = entry_before(ids, from);
     let ids = &ids[from.min(ids.len())..end.min(ids.len())];
-    (events_of(&messages[from..end], Some((ids, earlier.as_deref()))), earlier)
+    (events_of(&messages[from..end], Some((ids, earlier.as_deref())), Vec::new()), earlier)
 }
 
 /// The UI events that show a stored conversation: what a resumed session replays and what the jobs
 /// panel renders for a subagent's session.
 pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
-    events_of(messages, None)
+    events_of(messages, None, Vec::new())
 }
 
-/// `history_events`, with a `TurnMark` before each turn's first message when `marks` gives the entry ids of
-/// `messages` and the entry before the first.
-fn events_of(messages: &[Message], marks: Option<(&[String], Option<&str>)>) -> Vec<AgentEvent> {
+/// Project a page, with turn marks when entry IDs are available. Timings are ordered by the number of
+/// messages before them, not by event index: one message can produce zero or many events.
+pub fn events_of(
+    messages: &[Message],
+    marks: Option<(&[String], Option<&str>)>,
+    timings: Vec<(usize, Timing)>,
+) -> Vec<AgentEvent> {
+    let mut timings = timings.into_iter().peekable();
     let mut out = Vec::new();
     let mut after_reminder = false;
     // A call is a built-in's unless its stored result says otherwise (older sessions say nothing).
@@ -522,6 +527,9 @@ fn events_of(messages: &[Message], marks: Option<(&[String], Option<&str>)>) -> 
         })
         .collect();
     for (i, m) in messages.iter().enumerate() {
+        while let Some((_, timing)) = timings.next_if(|(after, _)| *after == i) {
+            out.push(AgentEvent::Timing(timing));
+        }
         let reminded = std::mem::replace(
             &mut after_reminder,
             matches!(m, Message::User { content, .. } if ask_nudge::is_reminder(&text_of(content))),
@@ -583,6 +591,7 @@ fn events_of(messages: &[Message], marks: Option<(&[String], Option<&str>)>) -> 
             }
         }
     }
+    out.extend(timings.map(|(_, timing)| AgentEvent::Timing(timing)));
     out
 }
 

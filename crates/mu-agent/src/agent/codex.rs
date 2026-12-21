@@ -736,7 +736,7 @@ impl Agent {
                                         "webSearch" => "web_search",
                                         _ => kind,
                                     };
-                                    self.emit(AgentEvent::ToolCallStart { id, name: name.into(), builtin: true });
+                                    self.emit_tool_start(&id, name, json!({}), true);
                                 }
                             }
                             Notification::ItemCompleted { item, .. } => {
@@ -758,11 +758,12 @@ impl Agent {
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_string();
-                                    self.emit(AgentEvent::ToolEnd {
-                                        id,
-                                        name: name.into(),
-                                        output: if is_error { ToolOutput::err(summary) } else { ToolOutput::ok(summary) },
-                                    });
+                                    self.emit_tool_end(
+                                        &id,
+                                        name,
+                                        if is_error { ToolOutput::err(summary) } else { ToolOutput::ok(summary) },
+                                        Instant::now(),
+                                    );
                                 }
                             }
                             Notification::TurnCompleted(done) => {

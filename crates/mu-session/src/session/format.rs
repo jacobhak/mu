@@ -1,7 +1,7 @@
 //! The session file format: entry kinds, the fixed title slot, `load`, which reads a session back along its active
 //! chain, and `history_page`, which reads one page of it without loading the rest.
 use anyhow::{Context, Result, bail};
-use mu_base::events::AgentEvent;
+use mu_base::events::{AgentEvent, Timing};
 use mu_base::message::Message;
 use mu_common::time::iso_ms;
 use serde_json::{Value, json};
@@ -150,6 +150,13 @@ struct Index {
     cwd_change: bool,
     model_chain: bool,
     tool_arm: bool,
+    timing: bool,
+}
+
+impl Index {
+    fn is_message(&self) -> bool {
+        matches!(self.kind.as_str(), "message" | "custom_message")
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -282,6 +289,7 @@ impl Scan {
                 (custom("claude_runtime_v1"), custom("antigravity_runtime_v1"), custom("codex_runtime_v1"));
             let (cwd_change, model_chain) = (custom(super::file::CWD_CHANGE), custom("model_chain"));
             let tool_arm = custom(super::file::TOOL_ARM);
+            let timing = custom("muTiming");
             self.by_id.insert(id.clone(), self.index.len());
             self.last = Some(self.index.len());
             self.index.push(Index {
@@ -298,6 +306,7 @@ impl Scan {
                 cwd_change,
                 model_chain,
                 tool_arm,
+                timing,
             });
         }
         self.end = offset;
@@ -434,18 +443,44 @@ pub fn history_page(
     budget: usize,
     size: impl Fn(&[AgentEvent]) -> usize,
 ) -> Result<(Vec<AgentEvent>, Option<String>)> {
+    read_page(path, upto, budget, size, false)
+}
+
+/// The same page as `history_page`, with completed timings from the stored active chain.
+pub fn timed_history_page(
+    path: &Path,
+    upto: Option<&str>,
+    budget: usize,
+    size: impl Fn(&[AgentEvent]) -> usize,
+) -> Result<(Vec<AgentEvent>, Option<String>)> {
+    read_page(path, upto, budget, size, true)
+}
+
+fn page_end(index: &[Index], chain: &[usize], id: &str, timings: bool) -> usize {
+    let Some(p) = chain.iter().position(|&i| index[i].id == id) else { return 0 };
+    if timings && index[chain[p]].is_message() {
+        // A message cursor also includes timings before the next message.
+        chain[p + 1..].iter().position(|&i| index[i].is_message()).map_or(chain.len(), |n| p + 1 + n)
+    } else {
+        p + 1
+    }
+}
+
+fn read_page(
+    path: &Path,
+    upto: Option<&str>,
+    budget: usize,
+    size: impl Fn(&[AgentEvent]) -> usize,
+    timings: bool,
+) -> Result<(Vec<AgentEvent>, Option<String>)> {
     with_index(path, |scan| {
         let chain = scan.chain();
         let mut rd = std::io::BufReader::new(File::open(path)?);
         let (start, _) = compaction_window(&scan.index, &chain, &mut rd);
-        let kinds = |i: usize| matches!(scan.index[i].kind.as_str(), "message" | "custom_message");
         // The active turn can start just after a non-message entry, such as a model change.
         let chain = &chain[start..];
-        let through = match upto {
-            None => chain.len(),
-            Some(id) => chain.iter().position(|&i| scan.index[i].id == id).map_or(0, |p| p + 1),
-        };
-        let held: Vec<usize> = chain[..through].iter().copied().filter(|&i| kinds(i)).collect();
+        let through = upto.map_or(chain.len(), |id| page_end(&scan.index, chain, id, timings));
+        let held: Vec<usize> = chain[..through].iter().copied().filter(|&i| scan.index[i].is_message()).collect();
         let end = held.len();
         // Bytes of the file stand in for the page's size until the messages are read; a chunk that does not reach
         // back to the start of a turn is read again, longer.
@@ -458,13 +493,66 @@ pub fn history_page(
             }
             let (mut messages, mut ids) = read_messages(&mut rd, &scan.index, &held[lo..end]);
             mu_base::message::repair_tool_pairs_with_ids(&mut messages, Some(&mut ids));
+            let from = mu_base::message::page_back(&messages, messages.len(), budget, &size);
             // The page starts inside the chunk, so it starts at a turn the chunk holds whole.
-            if lo == 0 || mu_base::message::page_back(&messages, messages.len(), budget, &size) > 0 {
-                return Ok(mu_base::message::history_page(&messages, &ids, None, budget, &size));
+            if lo == 0 || from > 0 {
+                let earlier = mu_base::message::entry_before(&ids, from);
+                let (messages, ids) = (&messages[from..], &ids[from..]);
+                let timings = if timings {
+                    let begin = earlier.as_deref().map_or(0, |id| page_end(&scan.index, chain, id, true));
+                    read_timings(&mut rd, &scan.index, &chain[begin..through], messages, ids)
+                } else {
+                    Vec::new()
+                };
+                let events = mu_base::message::events_of(messages, Some((ids, earlier.as_deref())), timings);
+                return Ok((events, earlier));
             }
             want = want.saturating_mul(2);
         }
     })
+}
+
+fn read_timings(
+    rd: &mut std::io::BufReader<File>,
+    index: &[Index],
+    chain: &[usize],
+    messages: &[Message],
+    ids: &[String],
+) -> Vec<(usize, Timing)> {
+    let mut anchors = ids.iter().enumerate().filter(|(_, id)| !id.is_empty()).peekable();
+    let (mut after, mut result, mut timings) = (0, None, Vec::new());
+    for &i in chain {
+        let e = &index[i];
+        if e.is_message() {
+            result = None;
+            if let Some((at, id)) = anchors.peek()
+                && *id == &e.id
+            {
+                after = *at + 1;
+                if let Message::ToolResult { tool_call_id, .. } = &messages[*at] {
+                    result = Some(tool_call_id);
+                }
+                anchors.next();
+            }
+        }
+        if e.timing
+            && let Some(v) = read_at(rd, e.offset)
+            && let Ok(timing) = serde_json::from_value::<Timing>(v["data"].clone())
+        {
+            // Tool IDs can repeat; the preceding result identifies the call.
+            let completed = match &timing {
+                Timing::Tool { id, duration_ms, .. } => duration_ms.is_some() && result == Some(id),
+                Timing::Turn { duration_ms, .. } => duration_ms.is_some(),
+                Timing::Job { .. } => true,
+            };
+            if completed {
+                timings.push((after, timing));
+            }
+        }
+    }
+    // Keep tool timing adjacent to its ToolEnd, even if a standalone timing was recorded in the same gap.
+    timings.sort_by_key(|(after, timing)| (*after, !matches!(timing, Timing::Tool { .. })));
+    timings
 }
 
 /// The messages of the entries `at`, as `parse` loads them: a `system` message and one that does not parse are
@@ -756,6 +844,14 @@ mod tests {
 
         /// A turn: a prompt, a call, its result of `filler` bytes, and a reply.
         fn turn(&mut self, i: usize, filler: usize) {
+            self.turn_with_tool(i, filler, &format!("c{i}"), |_| {});
+        }
+
+        fn timing(&mut self, timing: Timing) {
+            self.entry(json!({"type":"custom","customType":"muTiming","data":timing}));
+        }
+
+        fn turn_with_tool(&mut self, i: usize, filler: usize, id: &str, after_result: impl FnOnce(&mut Self)) {
             let usage = json!({"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}});
             let assistant = |blocks: Value, stop: &str| {
                 json!({"role":"assistant","content":blocks,"api":"a","provider":"p","model":"m","usage":usage,
@@ -763,11 +859,12 @@ mod tests {
             };
             let user = self.message(json!({"role":"user","content":format!("q{i}"),"timestamp":1}));
             self.users.push(user);
-            let call = json!([{"type":"toolCall","id":format!("c{i}"),"name":"bash","arguments":{"command":"ls"}}]);
+            let call = json!([{"type":"toolCall","id":id,"name":"bash","arguments":{"command":"ls"}}]);
             self.message(assistant(call, "toolUse"));
-            let result = self.message(json!({"role":"toolResult","toolCallId":format!("c{i}"),"toolName":"bash",
+            let result = self.message(json!({"role":"toolResult","toolCallId":id,"toolName":"bash",
                 "content":[{"type":"text","text":"x".repeat(filler)}],"isError":false,"timestamp":3}));
             self.results.push(result);
+            after_result(self);
             self.message(assistant(json!([{"type":"text","text":format!("a{i} {}", "y".repeat(filler / 2))}]), "stop"));
         }
 
@@ -831,6 +928,118 @@ mod tests {
         let text = serde_json::to_string(&page).unwrap();
         assert!(text.contains("a1 "));
         assert!(!text.contains("q2"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn timings_in(page: &[AgentEvent]) -> Vec<Timing> {
+        page.iter().filter_map(|e| if let AgentEvent::Timing(t) = e { Some(t.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn timed_pages_include_the_gap_after_a_message_cursor_but_stop_at_a_non_message_cursor() {
+        let d = tmp("timed-pages");
+        let p = d.join("s.jsonl");
+        let mut w = Written::new();
+        w.turn(1, 200);
+        let reply = w.parent.as_str().unwrap().to_owned();
+        let turn = Timing::Turn { started_ms: 10, duration_ms: Some(50) };
+        let job = |name: &str| Timing::Job { name: name.into(), started_ms: 70, duration_ms: 20 };
+        w.timing(turn.clone());
+        let mark = w.entry(json!({"type":"model_change","model":"p/m"}));
+        w.timing(job("before malformed"));
+        w.message(json!({"role":"invalid"}));
+        w.timing(job("after malformed"));
+        w.turn(2, 200);
+        w.timing(Timing::Turn { started_ms: 100, duration_ms: None });
+        w.write(&p);
+
+        let read =
+            |upto: Option<&str>, budget| timed_history_page(&p, upto, budget, mu_base::wire::events_size).unwrap();
+        let (full, _) = read(None, 10_000);
+        assert_eq!(timings_in(&full), [turn.clone(), job("before malformed"), job("after malformed")]);
+        let end = full.iter().position(|event| matches!(event, AgentEvent::BlockEnd)).unwrap();
+        assert_eq!(timings_in(&full[end + 1..end + 4]), timings_in(&full));
+        assert!(matches!(full[end + 4], AgentEvent::TurnMark { .. }));
+
+        let (latest, earlier) = read(None, 1);
+        assert_eq!(earlier.as_deref(), Some(reply.as_str()));
+        assert_eq!(timings_in(&latest), [job("after malformed")]);
+        let (mut previous, beginning) = read(earlier.as_deref(), 1);
+        assert_eq!(beginning, None);
+        assert_eq!(timings_in(&previous), [turn.clone(), job("before malformed")]);
+        previous.extend(latest);
+        assert_eq!(serde_json::to_value(previous).unwrap(), serde_json::to_value(full).unwrap());
+        let (at_mark, _) = read(Some(mark.as_str()), 10_000);
+        assert_eq!(timings_in(&at_mark), [turn]);
+        let (legacy, _) = history_page(&p, None, 10_000, mu_base::wire::events_size).unwrap();
+        assert!(timings_in(&legacy).is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn completed_tool_timings_follow_the_matching_result_even_when_turns_reuse_the_id() {
+        let d = tmp("timed-tools");
+        let p = d.join("s.jsonl");
+        let mut w = Written::new();
+        let tool = |duration_ms| Timing::Tool { id: "same".into(), started_ms: 100, duration_ms };
+        let completed = tool(Some(42));
+        w.turn_with_tool(1, 10, "same", |_| {});
+        w.turn_with_tool(2, 20, "same", |w| {
+            w.timing(tool(None));
+            w.timing(Timing::Job { name: "job".into(), started_ms: 80, duration_ms: 30 });
+            w.timing(completed.clone());
+        });
+        w.turn_with_tool(3, 30, "same", |_| {});
+        w.write(&p);
+
+        let (page, _) = timed_history_page(&p, None, 10_000, mu_base::wire::events_size).unwrap();
+        let durations: Vec<_> = page
+            .windows(2)
+            .filter_map(|pair| match pair {
+                [AgentEvent::ToolEnd { id, output, .. }, next] if id == "same" => {
+                    let timing = if let AgentEvent::Timing(Timing::Tool { duration_ms, .. }) = next {
+                        *duration_ms
+                    } else {
+                        None
+                    };
+                    Some((output.text.len(), timing))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(durations, [(10, None), (20, Some(42)), (30, None)]);
+        let (result_page, _) = timed_history_page(&p, Some(&w.results[1]), 1, mu_base::wire::events_size).unwrap();
+        assert!(matches!(
+            result_page.as_slice(),
+            [.., AgentEvent::ToolEnd { .. }, AgentEvent::Timing(t), AgentEvent::Timing(Timing::Job { .. })]
+                if t == &completed
+        ));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn timed_pages_use_the_active_compaction_window_and_ignore_orphan_tool_timings() {
+        let d = tmp("timed-compaction");
+        let p = d.join("s.jsonl");
+        let mut w = Written::new();
+        w.turn(1, 10);
+        w.timing(Timing::Turn { started_ms: 10, duration_ms: Some(5) });
+        w.turn_with_tool(2, 10, "orphan", |w| {
+            w.timing(Timing::Tool { id: "orphan".into(), started_ms: 20, duration_ms: Some(25) });
+        });
+        let fork = w.parent.clone();
+        w.timing(Timing::Turn { started_ms: 20, duration_ms: Some(50) });
+        w.parent = fork;
+        let kept = w.results[1].clone();
+        w.entry(json!({"type":"compaction","summary":"s","firstKeptEntryId":kept,"tokensBefore":1}));
+        w.turn(3, 10);
+        let active = Timing::Turn { started_ms: 50, duration_ms: Some(70) };
+        w.timing(active.clone());
+        w.write(&p);
+
+        let (page, _) = timed_history_page(&p, None, 10_000, mu_base::wire::events_size).unwrap();
+        assert_eq!(timings_in(&page), [active]);
+        assert!(!page.iter().any(|e| matches!(e, AgentEvent::ToolEnd { id, .. } if id == "orphan")));
         std::fs::remove_dir_all(d).unwrap();
     }
 

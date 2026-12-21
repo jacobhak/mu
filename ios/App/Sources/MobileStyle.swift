@@ -34,3 +34,137 @@ enum MobileStyle {
         return UIFontMetrics(forTextStyle: .body).scaledFont(for: base)
     }
 }
+
+struct WorkTiming: Equatable {
+    enum State: Equatable {
+        case running(Int64)
+        case finished(UInt64)
+    }
+
+    let state: State
+
+    init?(started: Int64?, duration: UInt64?) {
+        if let duration { state = .finished(duration) }
+        else if let started { state = .running(started) }
+        else { return nil }
+    }
+
+    var isRunning: Bool {
+        if case .running = state { return true }
+        return false
+    }
+
+    func display(at now: Date, estimated: Bool) -> (short: String, spoken: String) {
+        let seconds: UInt64
+        let tenth: UInt64
+        switch state {
+        case .running(let started):
+            seconds = UInt64(max(0, now.timeIntervalSince1970 - Double(started) / 1000))
+            tenth = 0
+        case .finished(let milliseconds):
+            seconds = milliseconds / 1000
+            tenth = milliseconds / 100 % 10
+            if milliseconds > 0, milliseconds < 100 { return ("<0.1s", "Less than 0.1 seconds") }
+        }
+        var units: [(String, String)] = []
+        let hours = seconds / 3600
+        let minutes = seconds / 60 % 60
+        let remainder = seconds % 60
+        if hours > 0 { units.append(("\(hours)h", "\(hours) hour\(hours == 1 ? "" : "s")")) }
+        if minutes > 0 { units.append(("\(minutes)m", "\(minutes) minute\(minutes == 1 ? "" : "s")")) }
+        if tenth > 0 {
+            units.append(("\(remainder).\(tenth)s", "\(remainder).\(tenth) seconds"))
+        } else if remainder > 0 || units.isEmpty {
+            units.append(("\(remainder)s", "\(remainder) second\(remainder == 1 ? "" : "s")"))
+        }
+        let offline = isRunning && estimated
+        return ((offline ? "~" : "") + units.map { $0.0 }.joined(separator: " "),
+                (offline ? "Estimated: " : "") + units.map { $0.1 }.joined(separator: ", "))
+    }
+}
+
+/// One ticker per session, including its inspectors. Only attached, running labels tick.
+@MainActor final class ElapsedClock {
+    private let labels = NSHashTable<ElapsedLabel>.weakObjects()
+    private var timer: Timer?
+    var estimated = true {
+        didSet { if estimated != oldValue { tick() } }
+    }
+
+    func setActive(_ label: ElapsedLabel, _ active: Bool) {
+        if active { labels.add(label) } else { labels.remove(label) }
+        if labels.count == 0 {
+            stop()
+        } else if timer == nil {
+            let next = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tick() }
+            }
+            timer = next
+            RunLoop.main.add(next, forMode: .common)
+        }
+    }
+
+    private func tick() {
+        let active = labels.allObjects
+        if active.isEmpty { stop(); return }
+        let now = Date()
+        for label in active { label.render(at: now) }
+    }
+
+    private func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    deinit { timer?.invalidate() }
+}
+
+final class ElapsedLabel: UILabel {
+    private var timing: WorkTiming?
+    private weak var clock: ElapsedClock?
+    private var title: String?
+    var onValue: ((String?) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedDigitSystemFont(ofSize: 15, weight: .regular))
+        adjustsFontForContentSizeCategory = true
+        textColor = .secondaryLabel
+        numberOfLines = 0
+        isAccessibilityElement = true
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(_ timing: WorkTiming?, clock: ElapsedClock, label: String, title: String? = nil) {
+        if self.clock !== clock { self.clock?.setActive(self, false) }
+        self.clock = clock
+        self.timing = timing
+        self.title = title
+        accessibilityLabel = label
+        isHidden = timing == nil
+        updateRegistration()
+        render(at: Date())
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateRegistration()
+        if window != nil { render(at: Date()) }
+    }
+
+    private func updateRegistration() {
+        clock?.setActive(self, window != nil && timing?.isRunning == true)
+    }
+
+    fileprivate func render(at now: Date) {
+        let display = timing?.display(at: now, estimated: clock?.estimated ?? true)
+        let text = display.map { value in title.map { "\($0) · \(value.short)" } ?? value.short }
+        if self.text != text { self.text = text }
+        if accessibilityValue != display?.spoken {
+            accessibilityValue = display?.spoken
+            onValue?(display?.spoken)
+        }
+    }
+}

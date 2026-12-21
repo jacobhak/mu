@@ -13,13 +13,13 @@
 use super::hosted::Terminal;
 use mu_base::catchup::{Catchup, Wait, Waiting};
 use mu_base::config::{MuAgent, MuNotify, NotifyKind, parse_duration};
-use mu_base::events::{AgentEvent, Command};
+use mu_base::events::{AgentEvent, Command, Timing};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
 use mu_base::wire::{
     AgentLine, ClientLine, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History, MIN_WIRE, RECEIPT_WIRE, Role,
-    SNAPSHOT_PAGE, SNAPSHOT_WIRE, WIRE, WireCommand, WireEvent, decode_line, event_line, hello_range, negotiate_wire,
-    to_line,
+    SNAPSHOT_PAGE, SNAPSHOT_WIRE, TIMING_WIRE, WIRE, WireCommand, WireEvent, decode_line, event_line, hello_range,
+    negotiate_wire, to_line,
 };
 use mu_common::paths;
 use mu_common::rpc::{Framed, Line};
@@ -535,6 +535,7 @@ impl Server {
                 | AgentEvent::WebSetup { .. }
         );
         let follows = mu_base::wire::follows(&ev);
+        let timing = matches!(ev, AgentEvent::Timing(_));
         let line = self.catchup.event(ev);
         if request {
             self.deliver_local(&line);
@@ -543,6 +544,9 @@ impl Server {
             self.to_controller(&line);
         } else {
             for c in self.conns.iter().filter(|c| follows || c.history != History::None || c.snapshot.is_some()) {
+                if timing && c.wire < TIMING_WIRE {
+                    continue;
+                }
                 let _ = c.writer.send(line.clone());
             }
         }
@@ -704,9 +708,16 @@ impl Server {
         let _ = conn.writer.send(event_line(WireEvent::Event(AgentEvent::Role { control, controller })));
         let skip_terminal = !control || self.first_interactive().is_some();
         let lines = if hello.snapshot {
-            let (pages, data) = snapshot::Pages::attach(&self.catchup, self.session.as_deref());
+            let (pages, data) =
+                snapshot::Pages::attach(&self.catchup, self.session.as_deref(), conn.wire >= TIMING_WIRE);
             conn.snapshot = Some(pages);
             let _ = conn.writer.send(to_line(&AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data }));
+            if conn.wire >= TIMING_WIRE
+                && let Some(started_ms) = self.catchup.turn_started_ms()
+            {
+                let timing = Timing::Turn { started_ms, duration_ms: None };
+                let _ = conn.writer.send(event_line(WireEvent::Event(AgentEvent::Timing(timing))));
+            }
             self.catchup.snapshot_state(skip_terminal)
         } else if let Some((budget, revision, retained)) = recent {
             // A match needs only the stat, not a read or a parsed copy of the session.

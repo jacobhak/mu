@@ -9,7 +9,7 @@ use mu_base::models::Thinking;
 use mu_front::commands::{COMMANDS, is_builtin};
 use mu_front::host::complete::score;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
-use mu_front::host::history::{HISTORY_PAGE, Page, PageArgs};
+use mu_front::host::history::{HISTORY_PAGE, Page};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
 use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRows};
 use mu_front::limits::PAGE_BYTES;
@@ -188,12 +188,7 @@ impl MobileClient {
         if session_path.is_empty() {
             return Err(failed("The agent has not said where its session is stored"));
         }
-        let args = serde_json::to_value(PageArgs {
-            session: session_path.into(),
-            upto: Some(upto.clone()),
-            budget: PAGE_BYTES,
-        })
-        .map_err(failed)?;
+        let args = json!({"session": session_path, "upto": upto, "budget": PAGE_BYTES, "timings": true});
         let page: Page = self.host_answer(HISTORY_PAGE, args)?;
         input
             .try_send(Action::Prepend { upto, events: page.events, earlier: page.earlier })
@@ -375,7 +370,9 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use mu_base::events::{AgentEvent, Artifact, ArtifactKind, AskOption, AskQuestion, Command, StatusSnapshot};
+    use mu_base::events::{
+        AgentEvent, Artifact, ArtifactKind, AskOption, AskQuestion, Command, StatusSnapshot, Timing,
+    };
     use mu_base::wire::{AgentLine, ClientLine, MIN_WIRE, Role, WIRE, WireCommand, WireEvent, event_line};
     use mu_base::wire::{from_line, to_line};
     use mu_testutil::wait_until;
@@ -573,10 +570,18 @@ mod tests {
     }
 
     fn answer(call: &str, args: &Value) -> Value {
-        let page = |text: &str, earlier: Value| json!({"events": [user("an older question"), AgentEvent::Text(text.into())], "earlier": earlier});
         match call {
-            "history_page" if args["upto"] == "e9" => page("an older answer", json!("e4")),
-            "history_page" => page("the oldest answer", Value::Null),
+            "history_page" if args["upto"] == "e9" => {
+                let mut events = vec![user("an older question"), AgentEvent::Text("an older answer".into())];
+                if args["timings"] == true {
+                    events.push(AgentEvent::Timing(Timing::Turn { started_ms: 1234, duration_ms: Some(50) }));
+                }
+                json!({"events": events, "earlier": "e4"})
+            }
+            "history_page" => json!({
+                "events": [user("an older question"), AgentEvent::Text("the oldest answer".into())],
+                "earlier": null,
+            }),
             "completions" => json!({"entries": [
                 {"name": "retry", "desc": "Resend", "needs_arg": false, "args": [], "arg_descs": []},
                 {"name": "theme", "desc": "Pick a theme", "needs_arg": false, "args": [], "arg_descs": []},
@@ -734,17 +739,21 @@ mod tests {
 
         // The page is read from the host that stores it, for the token the transcript waits on, then shown above.
         client.load_earlier().unwrap();
-        wait("the first older page", &mut || client.snapshot().rows.len() == 4);
+        wait("the first older page", &mut || client.snapshot().earlier.as_deref() == Some("e4"));
         let rows = |c: &MobileClient| c.snapshot().rows.into_iter().map(|r| r.text).collect::<Vec<_>>();
-        assert_eq!(rows(&client), ["an older question", "an older answer", "recent question", "recent answer"]);
-        assert_eq!(client.snapshot().earlier.as_deref(), Some("e4"));
+        assert_eq!(rows(&client), ["an older question", "an older answer", "Turn", "recent question", "recent answer"]);
+        let timed = client.snapshot();
+        let turn = &timed.rows[2];
+        assert_eq!((turn.role.as_str(), turn.started_ms, turn.duration_ms), ("timing", Some(1234), Some(50)));
+        assert_eq!(timed.turn_started_ms, None);
         let asked = calls("history_page");
         assert_eq!(asked[0]["upto"], "e9");
         assert_eq!(asked[0]["session"], "/home/tester/.mu/sessions/s.jsonl");
+        assert_eq!(asked[0]["timings"], true);
         client.load_earlier().unwrap();
-        wait("the last older page", &mut || client.snapshot().rows.len() == 6);
+        wait("the last older page", &mut || client.snapshot().earlier.is_none());
         assert_eq!(rows(&client)[..2], ["an older question", "the oldest answer"].map(String::from)[..]);
-        assert_eq!(client.snapshot().earlier, None);
+        assert!(client.snapshot().rows[..2].iter().all(|r| r.duration_ms.is_none()));
         assert!(client.load_earlier().unwrap_err().to_string().contains("no earlier"));
 
         // Model and thinking go to the agent as its own commands.

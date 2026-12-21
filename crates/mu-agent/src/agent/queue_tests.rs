@@ -633,6 +633,29 @@ fn interruptible_wait_case(cmd: fn() -> Command) {
             .collect();
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("<system-notice>"));
+        let timings: Vec<_> = crate::testing::drain(&mut ev)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::Timing(timing @ mu_base::events::Timing::Job { .. }) => Some(timing),
+                _ => None,
+            })
+            .collect();
+        let [mu_base::events::Timing::Job { name, started_ms, .. }] = timings.as_slice() else {
+            panic!("expected one background job timing, got {timings:?}");
+        };
+        let snapshot = jobs.snapshot();
+        assert_eq!(name, &snapshot[0].name);
+        let since_epoch = snapshot[0].started.duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(*started_ms as u128, since_epoch.as_millis());
+        let file = std::fs::read_to_string(&a.session.as_ref().unwrap().path).unwrap();
+        let entries: Vec<serde_json::Value> = file.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let saved: Vec<_> = entries
+            .windows(2)
+            .filter(|pair| pair[1]["customType"] == "muTiming" && pair[1]["data"].get("Job").is_some())
+            .collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0][1]["data"], serde_json::to_value(&timings[0]).unwrap());
+        assert!(saved[0][0]["message"].to_string().contains("<system-notice>"));
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

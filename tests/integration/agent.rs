@@ -981,7 +981,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":41,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":42,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -2641,6 +2641,44 @@ fn snapshot_texts(page: &Value) -> impl Iterator<Item = &str> {
         .iter()
         .flat_map(|block| block.as_array().unwrap())
         .filter_map(|e| e["Text"].as_str())
+}
+
+#[test]
+fn mobile_reconnect_restores_running_clocks_then_replays_the_same_final_durations() {
+    fn timings(page: &Value) -> Vec<&Value> {
+        page["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b.as_array().unwrap())
+            .filter_map(|e| e.get("Timing"))
+            .collect()
+    }
+    let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
+    let cwd = mu_testutil::tmp();
+    let agent = ask_mode_agent(&home, &cwd, "");
+    let mut desk = control(&agent, "desk", false);
+    desk.command(AgentCommand::Prompt("go".into()));
+    let start = desk.until(|v| v["event"].get("Approve").is_some());
+    let clocks: Vec<_> = start.iter().filter_map(|v| v["event"]["Event"].get("Timing")).collect();
+    assert_eq!(clocks.len(), 2);
+    assert!(clocks[0]["Turn"]["started_ms"].is_number());
+    assert_eq!(clocks[1]["Tool"]["id"], "t1");
+    let mut phone = Client::connect(&agent.socket);
+    let active = join_snapshot(&mut phone, "phone");
+    assert_eq!(timings(&active), [clocks[1]]);
+    let state = phone.until(caught_up);
+    assert!(state.iter().any(|v| v["event"]["Event"].get("Timing") == Some(clocks[0])));
+    desk.send(&ClientLine::Command(allow()));
+    let end = phone.until(|v| event_is(v, "TurnEnd"));
+    let finished: Vec<_> = end.iter().filter_map(|v| v["event"]["Event"].get("Timing")).collect();
+    assert_eq!(finished.len(), 2);
+    for (i, kind) in ["Tool", "Turn"].iter().enumerate() {
+        assert_eq!(finished[i][kind]["started_ms"], clocks[1 - i][kind]["started_ms"]);
+        assert!(finished[i][kind]["duration_ms"].is_u64());
+    }
+    let stored = join_snapshot(&mut Client::connect(&agent.socket), "again");
+    assert_eq!(timings(&stored), finished);
 }
 
 #[test]

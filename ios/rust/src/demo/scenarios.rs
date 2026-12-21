@@ -9,9 +9,9 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mu_base::events::{
     ActionInput, ActionSpec, AgentEvent, Answer, AskOption, AskQuestion, Command, GitInfo, JobKind, QueueState,
-    ReviewRequest, StatusSnapshot, SubagentState, SubagentStatus, decision_line,
+    ReviewRequest, StatusSnapshot, SubagentState, SubagentStatus, Timing, decision_line,
 };
-use mu_base::message::UserInput;
+use mu_base::message::{UserInput, now_ms};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, Grant};
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
 use mu_base::wire::{
@@ -315,6 +315,7 @@ struct Session {
     pending: Vec<Pending>,
     queue: VecDeque<Work>,
     running: bool,
+    turn_started_ms: Option<i64>,
     runner: bool,
     abort: bool,
     next_request: u64,
@@ -371,6 +372,7 @@ impl Session {
             pending: Vec::new(),
             queue: VecDeque::new(),
             running: false,
+            turn_started_ms: None,
             runner: false,
             abort: false,
             next_request: 100,
@@ -668,6 +670,9 @@ fn apply(s: &mut Session, files: &mut Files, step: Step) {
         Step::Start => {
             s.running = true;
             s.push_event(AgentEvent::TurnStart);
+            let started_ms = now_ms() - 90_000;
+            s.turn_started_ms = Some(started_ms);
+            s.push_event(AgentEvent::Timing(Timing::Turn { started_ms, duration_ms: None }));
         }
         Step::Text(text) => {
             for chunk in chunks(&text) {
@@ -709,7 +714,8 @@ fn apply(s: &mut Session, files: &mut Files, step: Step) {
             });
             let mut output = ToolOutput::ok("Three items shown to the user");
             output.details = Some(super::presentations::record().details());
-            s.push_event(AgentEvent::ToolEnd { id, name: "present".into(), output });
+            s.push_event(AgentEvent::ToolEnd { id: id.clone(), name: "present".into(), output });
+            s.push_event(AgentEvent::Timing(Timing::Tool { id, started_ms: now_ms() - 1500, duration_ms: Some(1500) }));
         }
         Step::Ask { next, summary, question } => {
             let id = s.take_id();
@@ -756,6 +762,10 @@ fn apply(s: &mut Session, files: &mut Files, step: Step) {
         Step::Tested(ok) => s.facts.tests = Some(ok),
         Step::End { aborted } => {
             s.running = false;
+            if let Some(started_ms) = s.turn_started_ms.take() {
+                let duration_ms = Some((now_ms() - started_ms).max(0) as u64);
+                s.push_event(AgentEvent::Timing(Timing::Turn { started_ms, duration_ms }));
+            }
             s.push_event(AgentEvent::TurnEnd { aborted });
         }
     }
@@ -776,7 +786,8 @@ fn run_tool(s: &mut Session, name: &str, args: Value, text: String, is_error: bo
     };
     s.push_event(AgentEvent::ToolStart { id: id.clone(), name: name.into(), args, builtin: true });
     let output = ToolOutput { is_error, meta, ..ToolOutput::ok(text) };
-    s.push_event(AgentEvent::ToolEnd { id, name: name.into(), output });
+    s.push_event(AgentEvent::ToolEnd { id: id.clone(), name: name.into(), output });
+    s.push_event(AgentEvent::Timing(Timing::Tool { id, started_ms: now_ms() - 4200, duration_ms: Some(4200) }));
 }
 
 /// Text in pieces of a few words, as a model streams it.
@@ -1648,6 +1659,11 @@ fn history_session() -> Seed {
         "blocks": [[
             AgentEvent::ToolStart { id: "audit".into(), name: "bash".into(), args: json!({"command":"wc -l archive.csv export.csv"}), builtin: true },
             AgentEvent::ToolEnd { id: "audit".into(), name: "bash".into(), output: ToolOutput::ok("317 archive.csv\n317 export.csv") },
+            AgentEvent::Timing(Timing::Tool { id: "audit".into(), started_ms: now_ms() - 3200, duration_ms: Some(3200) }),
+        ], [
+            AgentEvent::Timing(Timing::Job { name: "ExportCheck".into(), started_ms: now_ms() - 45_000, duration_ms: 42_500 }),
+        ], [
+            AgentEvent::Timing(Timing::Turn { started_ms: now_ms() - 65_200, duration_ms: Some(65_200) }),
         ]],
         "earlier": HISTORY_TOKEN,
         "preview": format!("You: {AUDIT_PROMPT}"),

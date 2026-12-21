@@ -57,9 +57,9 @@ impl Agent {
         }
         let cancel = CancellationToken::new();
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
-        self.emit_turn_start();
+        let clock = self.emit_turn_start();
         let sent = self.review_run(focus, &cancel).await;
-        self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
+        self.emit_turn_end(clock, cancel.is_cancelled());
         // Input typed while the reviewer ran goes back to the composer, not into the fix turn.
         report_dropped(&self.ports.inbox, &self.ports.events);
         if let Some(msg) = sent {
@@ -70,7 +70,7 @@ impl Agent {
     /// Runs the review and the selection dialog. Returns the message to send to the implementer.
     async fn review_run(&mut self, focus: Option<String>, cancel: &CancellationToken) -> Option<String> {
         let scope = self.review_scope(focus).await?;
-        let out = self.run_review(&scope, cancel).await?;
+        let (out, finished_at) = self.run_review(&scope, cancel).await?;
         let report = review::report::report_of(&out);
         let md = match &report {
             Some(r) => review::report::render_markdown(
@@ -94,7 +94,7 @@ impl Agent {
         output.meta = Some(mu_base::tool::ToolMeta::Review(mu_base::tool::ReviewMeta {
             needs_fixes: md.starts_with("## Review: NEEDS FIXES"),
         }));
-        self.emit(AgentEvent::ToolEnd { id: "review".into(), name: "review".into(), output });
+        self.emit_tool_end("review", "review", output, finished_at);
         let plan_uri = scope.plan_uri.as_deref();
         let Some(report) = report else {
             return self.ask_unstructured(&out.text, plan_uri, &report_uri, cancel).await;
@@ -181,7 +181,7 @@ impl Agent {
         &mut self,
         scope: &ReviewScope,
         cancel: &CancellationToken,
-    ) -> Option<mu_tools::tools::subagent::Outcome> {
+    ) -> Option<(mu_tools::tools::subagent::Outcome, Instant)> {
         #[cfg(test)]
         let exe = self.review_child.clone().map_or_else(mu_common::paths::self_exe, Ok);
         #[cfg(not(test))]
@@ -205,11 +205,10 @@ impl Agent {
         // cancels it with `x`.
         let job = self.tools.jobs.as_ref().map(|j| j.unique_id("review"));
         let hint = job.as_deref().map(|id| format!(" · job {id} (Alt+J)")).unwrap_or_default();
-        self.emit(AgentEvent::ToolStart {
-            id: "review".into(),
-            builtin: true,
-            name: "review".into(),
-            args: json!({"scope": format!(
+        self.emit_tool_start(
+            "review",
+            "review",
+            json!({"scope": format!(
                 "{} files +{}/−{} vs {} · {}{hint}",
                 scope.files,
                 scope.added,
@@ -217,7 +216,8 @@ impl Agent {
                 short_sha(&scope.base),
                 scope.model
             )}),
-        });
+            true,
+        );
         let progress = {
             let (events, id) = (self.ports.events.clone(), "review".to_string());
             move |name: &str, summary: &str| {
@@ -240,23 +240,16 @@ impl Agent {
             }
             _ => mu_tools::tools::subagent::run_child(&exe, &scope.root, &payload, cancel, progress).await,
         };
+        let finished_at = Instant::now();
         if cancel.is_cancelled() {
-            self.emit(AgentEvent::ToolEnd {
-                id: "review".into(),
-                name: "review".into(),
-                output: ToolOutput::err("review cancelled"),
-            });
+            self.emit_tool_end("review", "review", ToolOutput::err("review cancelled"), finished_at);
             return None;
         }
         if !out.ok {
-            self.emit(AgentEvent::ToolEnd {
-                id: "review".into(),
-                name: "review".into(),
-                output: ToolOutput::err(out.text),
-            });
+            self.emit_tool_end("review", "review", ToolOutput::err(out.text), finished_at);
             return None;
         }
-        Some(out)
+        Some((out, finished_at))
     }
 
     /// The reviewer's report did not parse: asks whether its raw text goes to the implementer.
