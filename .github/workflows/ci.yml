@@ -23,12 +23,12 @@ jobs:
       # arc-mu prefers 6-core build-1 (falling back to 4-core NUCs) with no CPU limit.
       CARGO_BUILD_JOBS: 4
     steps:
-      # actions/checkout@v4 wipes the workspace when no .git/ exists yet (even with clean: false).
-      # Stash the offload-base pre-built target/ outside the workspace so incremental builds work.
-      # On pushes to main, reset periodically once target/ grows past 6 GiB to bound stale hashes.
+      # offload-base stores target/ at $HOME/.mu-prebuilt-target (outside $GITHUB_WORKSPACE) so
+      # actions/checkout@v4 only deletes the symlink instead of forcing an overlayfs copy-up.
+      # Fallback stash handles pre-v2 images whose target/ is still a real directory in the checkout.
       - name: stash prebuilt target
         run: |
-          if [ -d target ]; then
+          if [ ! -d "$HOME/.mu-prebuilt-target" ] && [ -d target ] && [ ! -L target ]; then
             if [ "${{ github.event_name }}" != "push" ] || [ "$(du -sk target | cut -f1)" -lt 6291456 ]; then
               mv target "$RUNNER_TEMP/prebuilt-target"
             fi
@@ -37,7 +37,14 @@ jobs:
         with:
           fetch-depth: 2
       - name: restore prebuilt target
-        run: '[ -d "$RUNNER_TEMP/prebuilt-target" ] && mv "$RUNNER_TEMP/prebuilt-target" target || true'
+        run: |
+          if [ -d "$HOME/.mu-prebuilt-target" ]; then
+            if [ "${{ github.event_name }}" != "push" ] || [ "$(du -sk "$HOME/.mu-prebuilt-target" | cut -f1)" -lt 6291456 ]; then
+              ln -sfn "$HOME/.mu-prebuilt-target" target
+            fi
+          elif [ -d "$RUNNER_TEMP/prebuilt-target" ]; then
+            mv "$RUNNER_TEMP/prebuilt-target" target
+          fi
       - name: check changed paths
         if: github.event_name == 'pull_request'
         id: paths
@@ -65,7 +72,7 @@ jobs:
       - if: always() && (github.event_name == 'push' || steps.paths.outputs.core == 'true')
         run: sccache --show-stats || true
       - if: always() && (github.event_name == 'push' || steps.paths.outputs.core == 'true')
-        run: df -h / && ([ -d target ] && du -sh target || true)
+        run: df -h / && ([ -e target ] && du -shL target || true)
   check-arm64:
     # The same checks on arm64, and the arm64 half of offload's base image. Main only.
     # The registry address is a secret so Actions masks it in the (public) logs; the OFFLOAD_PUBLISH
@@ -78,12 +85,19 @@ jobs:
     steps:
       - name: stash prebuilt target
         run: |
-          if [ -d target ] && [ "$(du -sk target | cut -f1)" -lt 6291456 ]; then
+          if [ ! -d "$HOME/.mu-prebuilt-target" ] && [ -d target ] && [ ! -L target ] && [ "$(du -sk target | cut -f1)" -lt 6291456 ]; then
             mv target "$RUNNER_TEMP/prebuilt-target"
           fi
       - uses: actions/checkout@v4
       - name: restore prebuilt target
-        run: '[ -d "$RUNNER_TEMP/prebuilt-target" ] && mv "$RUNNER_TEMP/prebuilt-target" target || true'
+        run: |
+          if [ -d "$HOME/.mu-prebuilt-target" ]; then
+            if [ "$(du -sk "$HOME/.mu-prebuilt-target" | cut -f1)" -lt 6291456 ]; then
+              ln -sfn "$HOME/.mu-prebuilt-target" target
+            fi
+          elif [ -d "$RUNNER_TEMP/prebuilt-target" ]; then
+            mv "$RUNNER_TEMP/prebuilt-target" target
+          fi
       - run: rustup toolchain install && rustup component add rustfmt clippy
       - run: scripts/ci-checks.sh
       - name: publish offload base
@@ -130,12 +144,20 @@ jobs:
       MU_GUI_SKIP_PERF_BUDGET: "1"
     steps:
       - name: stash prebuilt target
-        run: '[ -d target ] && mv target "$RUNNER_TEMP/prebuilt-target" || true'
+        run: |
+          if [ ! -d "$HOME/.mu-prebuilt-target" ] && [ -d target ] && [ ! -L target ]; then
+            mv target "$RUNNER_TEMP/prebuilt-target"
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
       - name: restore prebuilt target
-        run: '[ -d "$RUNNER_TEMP/prebuilt-target" ] && mv "$RUNNER_TEMP/prebuilt-target" target || true'
+        run: |
+          if [ -d "$HOME/.mu-prebuilt-target" ]; then
+            ln -sfn "$HOME/.mu-prebuilt-target" target
+          elif [ -d "$RUNNER_TEMP/prebuilt-target" ]; then
+            mv "$RUNNER_TEMP/prebuilt-target" target
+          fi
       - name: check changed paths
         id: paths
         run: |
@@ -144,6 +166,8 @@ jobs:
       - if: steps.paths.outputs.gui == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
       - if: steps.paths.outputs.gui == 'true'
+        env:
+          MU_SHOTS_DIR: ${{ runner.temp }}/shots
         run: |
           # On a GUI-only PR, reuse main's pre-built mu when the runner image matches main (HEAD^1).
           base_sha=$(git rev-parse --short=12 HEAD^1 2>/dev/null || true)
@@ -160,11 +184,10 @@ jobs:
         if: always() && steps.paths.outputs.gui == 'true'
         with:
           name: gui-scenes
-          path: target/shots
+          path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
   macos:
-    # Combined macOS core + desktop app checks on the self-hosted Mac. Running both in one job avoids
-    # contending for CPU across two checkouts on mu-ci and lets gui-checks.sh reuse target/ when both run.
+    # macOS core + desktop app checks on the self-hosted Mac (iOS parity runs in parallel in macos-ios).
     # Same-repo PRs only: avoids re-running on main right after merge (release.yml checks macOS before shipping).
     # A JIT-provisioned runner carries only the labels it was created with, so there is no implicit self-hosted
     # or macOS label to match on.
@@ -180,7 +203,7 @@ jobs:
         run: |
           out=$(scripts/ci-paths.sh)
           printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
-      - if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true' || steps.paths.outputs.scripts == 'true' || steps.paths.outputs.iphone_rust == 'true'
+      - if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true' || steps.paths.outputs.scripts == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy
       - name: test Mac target snapshots
         if: steps.paths.outputs.scripts == 'true'
@@ -217,6 +240,24 @@ jobs:
       - name: save Mac target snapshot
         if: success() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
         run: scripts/ci-mac-target.sh save
+      - if: always() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
+        run: sccache --show-stats || true
+  macos-ios:
+    # iOS Rust target check and simulator parity tests, running in parallel with macos on a second Mac slot.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: mu-ci
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: check changed paths
+        id: paths
+        run: |
+          out=$(scripts/ci-paths.sh)
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.paths.outputs.iphone == 'true' || steps.paths.outputs.iphone_rust == 'true'
+        run: rustup toolchain install
       - name: restore iOS Rust target snapshot
         if: steps.paths.outputs.iphone == 'true' || steps.paths.outputs.iphone_rust == 'true'
         run: scripts/ci-mac-target.sh restore ios
@@ -240,5 +281,3 @@ jobs:
       - name: save iOS Rust target snapshot
         if: success() && (steps.paths.outputs.iphone == 'true' || steps.paths.outputs.iphone_rust == 'true')
         run: scripts/ci-mac-target.sh save ios
-      - if: always() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
-        run: sccache --show-stats || true

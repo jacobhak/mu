@@ -97,7 +97,7 @@ base=$REGISTRY/arc-mu-runner$suffix@$("$crane" digest "$REGISTRY/arc-mu-runner$s
 
 deps_key=$(
   {
-    printf 'v1\ngui=%s\n%s\n%s\n' "$prewarm_gui" "$base" "$GITHUB_WORKSPACE"
+    printf 'v2\ngui=%s\n%s\n%s\n%s\n' "$prewarm_gui" "$base" "$GITHUB_WORKSPACE" "$HOME/.mu-prebuilt-target"
     git -C "$GITHUB_WORKSPACE" ls-files '*Cargo.toml' '*Cargo.lock' rust-toolchain.toml .cargo/config.toml | LC_ALL=C sort | while IFS= read -r f; do
       [ -f "$GITHUB_WORKSPACE/$f" ] || continue
       printf '%s %s\n' "$f" "$(sha256_file "$GITHUB_WORKSPACE/$f")"
@@ -139,14 +139,26 @@ is_ws_crate() {
   printf '%s\n' "$ws_crates" | grep -Fqx "$name"
 }
 
+# Store target/ outside $GITHUB_WORKSPACE and symlink $GITHUB_WORKSPACE/target to it so
+# actions/checkout@v4 only removes the symlink (0 s) instead of forcing an overlayfs copy-up
+# when stashing target/. offload jobs keep using $GITHUB_WORKSPACE/target through the symlink.
+prebuilt_target=$HOME/.mu-prebuilt-target
+ws_target=$GITHUB_WORKSPACE/target
+if [ -d "$ws_target" ] && [ ! -L "$ws_target" ]; then
+  rm -rf "$prebuilt_target"
+  mv "$ws_target" "$prebuilt_target"
+  ln -s "$prebuilt_target" "$ws_target"
+fi
+
 # Partition target/, registry/ and git/ into two disjoint layers: deps vs workspace.
 deps_paths=()
 ws_paths=()
 for p in "$cargo_home/registry" "$cargo_home/git"; do
   [ -d "$p" ] && deps_paths+=("${p#/}")
 done
-target_dir=$GITHUB_WORKSPACE/target
+target_dir=$prebuilt_target
 if [ -d "$target_dir" ]; then
+  [ -L "$ws_target" ] && ws_paths+=("${ws_target#/}")
   [ -e "$target_dir/CACHEDIR.TAG" ] && deps_paths+=("${target_dir#/}/CACHEDIR.TAG")
   while IFS= read -r -d '' entry; do
     base_name=$(basename "$entry")
