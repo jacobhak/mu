@@ -145,14 +145,7 @@ impl SessionView {
         let executor = cx.background_executor().clone();
         let home = self.home.clone();
         cx.spawn(async move |this, cx| {
-            let hash = blob.clone();
-            let looked = home.clone();
-            let have = guard::spawn(&executor, move || mu_base::image::blob_path_in(&looked, &hash)).await;
-            let got = match (have, host) {
-                (Some(file), _) => Ok(file),
-                (None, None) => Err("Not connected, so the file cannot be fetched".to_string()),
-                (None, Some(host)) => fetch_from(&home, &host, &blob, &executor).await,
-            };
+            let got = load_blob(&home, host.as_ref(), &blob, &executor).await;
             ux::gone::update(&this, cx, |this, cx| {
                 if matches!(this.artifacts.held.get(&blob), Some(Held::Fetching)) {
                     this.artifacts.held.insert(blob, got.map_or_else(Held::Failed, Held::File));
@@ -542,6 +535,21 @@ thread_local! {
 #[cfg(test)]
 fn hand_to_system(file: &Path, _cx: &mut App) {
     HANDED.with(|h| h.borrow_mut().push(file.to_path_buf()));
+}
+
+/// Find a snapshot on this machine, or fetch it from the agent's host into the local store.
+pub(super) async fn load_blob(
+    home: &Home,
+    host: Option<&HostProxy>,
+    blob: &str,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<PathBuf, String> {
+    let (here, hash) = (home.clone(), blob.to_string());
+    if let Some(file) = guard::spawn(executor, move || mu_base::image::blob_path_in(&here, &hash)).await {
+        return Ok(file);
+    }
+    let host = host.ok_or_else(|| "Not connected, so the file cannot be fetched".to_string())?;
+    fetch_from(home, host, blob, executor).await
 }
 
 /// The bytes of blob `blob` from the agent's host into this machine's store: its file.

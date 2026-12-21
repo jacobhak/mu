@@ -1,4 +1,5 @@
 //! The simulator's sample host speaks SSH over a private memory stream. No listener, shell or network fallback.
+mod presentations;
 mod scenarios;
 
 use std::collections::HashMap;
@@ -205,6 +206,68 @@ mod tests {
         dashboard.respond(plan.id, vec![ReplyChoice { indices: vec![0], text: String::new() }]).unwrap();
         until(&dashboard, |s| s.ready && s.request.is_none() && !s.running);
         assert!(!root.review("/home/demo/code/dash-web".into()).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn presentations_and_charts_survive_reattach_and_load_their_blob_references() {
+        use crate::presentations::{NativeChartKind, PresentedItem, ReportPart, RichResult};
+
+        let root = MobileClient::sample_workspace().unwrap();
+        let client = root.session_client().unwrap();
+        let attach = || client.attach("release-docs".into(), false).unwrap();
+        attach();
+        until(&client, |s| s.ready);
+        client.submit_message("render latency artifacts".into(), Vec::new(), false).unwrap();
+        let rich = |s: &Snapshot| -> Vec<RichResult> {
+            s.rows.iter().filter_map(|row| row.tool.as_ref()?.rich.clone()).collect()
+        };
+        let finished = until(&client, |s| {
+            !s.running
+                && s.rows.iter().any(|row| {
+                    row.tool
+                        .as_ref()
+                        .is_some_and(|run| run.name == "present" && run.status != crate::tools::ToolStatus::Running)
+                })
+        });
+        let live = rich(&finished);
+        assert_eq!(live.len(), 6, "{:?}", finished.rows.iter().map(|r| &r.text).collect::<Vec<_>>());
+        let kinds: Vec<_> = live
+            .iter()
+            .filter_map(|result| match result {
+                RichResult::Chart { value } => Some(value.kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                NativeChartKind::Line,
+                NativeChartKind::Scatter,
+                NativeChartKind::Time,
+                NativeChartKind::Bar,
+                NativeChartKind::Spark
+            ]
+        );
+
+        client.detach();
+        attach();
+        assert_eq!(rich(&until(&client, |s| s.ready)), live);
+        let RichResult::Presentation { items, .. } = &live[5] else { panic!("missing presentation") };
+        let PresentedItem::Image { picture, .. } = &items[0] else { panic!("missing picture") };
+        let PresentedItem::Report { report } = &items[2] else { panic!("missing report") };
+        let thumb = picture.thumbnail.as_ref().unwrap().blob.clone();
+        assert_ne!(thumb, picture.blob);
+        assert!(!client.presented_thumbnail(thumb).unwrap().is_empty());
+        assert!(!client.presented_original(picture.blob.clone()).unwrap().is_empty());
+        assert!(client.presented_original("../../latency.png".into()).is_err());
+        assert!(client.presented_original(report.blob.clone()).is_err());
+        let parts = client.presented_report(report.clone()).unwrap();
+        assert!(
+            parts.iter().any(|part| matches!(part,
+            ReportPart::Figure { alt, image: Some(image) } if alt == "Six latency runs" && image.blob == picture.blob))
+        );
+        assert!(parts.iter().any(|part| matches!(part,
+            ReportPart::Figure { alt, image: None } if alt == "Outside illustration")));
     }
 
     #[test]

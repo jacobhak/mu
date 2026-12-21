@@ -13,6 +13,7 @@ mod job_wait;
 mod pathnote;
 mod plan;
 mod pr_link;
+pub(crate) mod present;
 pub(crate) mod read;
 mod set_cwd;
 pub(crate) mod shell;
@@ -461,7 +462,13 @@ pub static BUILTINS: &[Builtin] = &[
         name: "chart",
         access: Access::Read,
         def: Some(|| tool_def("chart", chart::description(), chart::schema())),
-        call: dispatch!("chart", |_t, a: chart::Args| chart::run(a)),
+        call: |_, args, _| Box::pin(async move { chart::run(args) }),
+    },
+    Builtin {
+        name: "present",
+        access: Access::ByArgs,
+        def: Some(|| tool_def("present", present::description(), present::schema())),
+        call: dispatch!("present", async |t, a: present::Args, c| t.present(a, &c.cancel)),
     },
     Builtin {
         name: "name_session",
@@ -655,6 +662,7 @@ mod table_tests {
                 "pr_link",
                 "ask",
                 "chart",
+                "present",
                 "name_session"
             ]
         );
@@ -684,7 +692,7 @@ mod table_tests {
     #[test]
     fn only_the_file_and_shell_tools_are_judged_by_their_arguments() {
         let by_args: Vec<&str> = BUILTINS.iter().filter(|b| b.access == Access::ByArgs).map(|b| b.name).collect();
-        assert_eq!(by_args, ["read", "write", "edit", "bash", "grep", "glob", "set_cwd"]);
+        assert_eq!(by_args, ["read", "write", "edit", "bash", "grep", "glob", "set_cwd", "present"]);
         assert!(
             BUILTINS.iter().all(|b| b.access != Access::Exec),
             "a built-in that may act is judged by its arguments"

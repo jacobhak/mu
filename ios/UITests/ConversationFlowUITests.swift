@@ -52,6 +52,90 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertFalse(app.buttons["removeFromPreview"].exists)
     }
 
+    func testPresentedArtifactsAndNativeChartsStayVisibleOnReplay() {
+        app.launchArguments = ["-MuSampleAgent", "release-docs"]
+        app.launch()
+        let table = app.tables["transcript"]
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.appears(timeout: 20))
+        input.tap()
+        input.typeText("render latency artifacts")
+        app.buttons["send"].tap()
+        table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.08)).tap()
+
+        let landscape = table.buttons.matching(NSPredicate(format: "identifier == 'presentedImage' AND label == 'Latency after caching'")).firstMatch
+        XCTAssertTrue(landscape.appears(timeout: 15))
+        reveal(landscape, in: table)
+        XCTAssertTrue(landscape.hasValue("Thumbnail loaded", timeout: 10))
+        shot("present-1-inline-gallery")
+        landscape.tap()
+        let original = app.images["artifactImageView"]
+        XCTAssertTrue(original.appears(timeout: 10))
+        XCTAssertTrue(app.buttons["sharePresentedOriginal"].exists)
+        original.doubleTap()
+        XCTAssertTrue(original.hasValue("Zoom 300%", timeout: 5))
+        shot("present-2-original-zoomed")
+        app.buttons["closeArtifact"].tap()
+
+        landscape.swipeLeft()
+        let portrait = table.buttons.matching(NSPredicate(format: "identifier == 'presentedImage' AND label == 'Status panel'")).firstMatch
+        XCTAssertTrue(portrait.hasValue("Thumbnail loaded", timeout: 10))
+        XCTAssertTrue(portrait.isHittable)
+        shot("present-3-portrait-page")
+        portrait.swipeLeft()
+        let toggle = table.buttons["togglePresentedReport"]
+        XCTAssertTrue(toggle.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        toggle.tap()
+        let figure = table.buttons.matching(NSPredicate(format: "identifier == 'presentedImage' AND label == 'Six latency runs'")).firstMatch
+        let read = table.buttons["openPresentedReport"]
+        reveal(figure, in: table, olderFirst: false)
+        XCTAssertTrue(figure.hasValue("Thumbnail loaded", timeout: 10))
+        XCTAssertGreaterThan(figure.frame.minX, table.frame.minX)
+        XCTAssertLessThan(figure.frame.maxX, table.frame.maxX)
+        shot("present-4-inline-report")
+        reveal(read, in: table, olderFirst: false)
+        read.tap()
+        let report = app.scrollViews["presentedReportReader"]
+        XCTAssertTrue(report.appears(timeout: 10))
+        let paragraph = report.textViews.matching(NSPredicate(format: "value CONTAINS 'The warm cache cut p95 latency'")).firstMatch
+        XCTAssertTrue(paragraph.exists)
+        XCTAssertGreaterThan(paragraph.frame.minX, report.frame.minX)
+        XCTAssertLessThan(paragraph.frame.maxX, report.frame.maxX)
+        XCTAssertTrue(report.buttons["presentedImage"].hasValue("Thumbnail loaded", timeout: 10))
+        XCTAssertFalse(report.links.firstMatch.exists, "Report links must stay inert")
+        shot("present-5-full-report")
+        app.buttons["closePresentedReport"].tap()
+        let collapse = table.buttons["collapsePresentedReport"]
+        reveal(collapse, in: table, olderFirst: false)
+        collapse.tap()
+        XCTAssertTrue(read.disappears(timeout: 5))
+
+        for kind in ["spark", "bar", "time", "scatter", "line"] {
+            let plot = table.staticTexts["presentedChart-\(kind)"]
+            reveal(plot, in: table)
+            XCTAssertTrue(plot.isHittable)
+            shot("present-chart-\(kind)")
+        }
+        let work = group(containing: "2 tool calls")
+        reveal(work, in: table)
+        XCTAssertEqual(work.value as? String, "collapsed")
+        XCTAssertFalse(header(containing: "wc -l bench.log").exists)
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(app.buttons["attach"].wait(for: \.isEnabled, toEqual: true, timeout: 15))
+        let line = table.staticTexts["presentedChart-line"]
+        reveal(line, in: table, olderFirst: false)
+        XCTAssertTrue(line.isHittable)
+        reveal(work, in: table)
+        XCTAssertEqual(work.value as? String, "collapsed")
+        menu("Latest")
+        reveal(toggle, in: table, olderFirst: false)
+        XCTAssertEqual(toggle.value as? String, "collapsed")
+        XCTAssertTrue(table.buttons["presentedReportCover"].hasValue("Thumbnail loaded", timeout: 10))
+        shot("present-6-replayed")
+    }
+
     func testNotesConversation() throws {
         app.launch()
         let sample = app.buttons["sampleWorkspace"]
@@ -483,6 +567,11 @@ private extension XCUIElement {
     func appears(timeout: TimeInterval) -> Bool { exists || waitForExistence(timeout: timeout) }
 
     func disappears(timeout: TimeInterval) -> Bool { !exists || waitForNonExistence(timeout: timeout) }
+
+    func hasValue(_ value: String, timeout: TimeInterval) -> Bool {
+        let match = NSPredicate { _, _ in self.exists && self.value as? String == value }
+        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: match, object: nil)], timeout: timeout) == .completed
+    }
 
     func clearAndType(_ text: String) {
         typeKey("a", modifierFlags: .command)

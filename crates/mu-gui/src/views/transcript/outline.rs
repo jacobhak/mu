@@ -155,13 +155,15 @@ impl Node {
                 Block::Tool(ToolBlock::Pty { .. }) => true,
                 _ => false,
             };
+        let inline = e.block.inline_tool();
         let barrier = required
+            || inline.is_some()
             || match &e.block {
                 Block::Result { blocks, .. } => blocks.iter().any(|b| matches!(b, ToolBlock::Ask { .. })),
                 Block::Tool(ToolBlock::Ask { .. }) => true,
                 _ => false,
             };
-        let p = if terminal { None } else { present(&e.block) };
+        let p = if terminal || matches!(inline, Some(ToolBlock::Chart(_))) { None } else { present(&e.block) };
         // The retry notice can wrap differently as the clock advances.
         let left = v.retry_countdown().filter(|(block, _)| *block == id).map(|(_, left)| left);
         let mut node = Self::new(What::Entry(id, e.generation, left));
@@ -199,11 +201,16 @@ impl Node {
                 _ => false,
             };
             node.running |= matches!(&e.block, Block::Tool(_)) && p.running;
-            let open = st.folds.get(&row).copied().unwrap_or(e.fold.expanded());
+            let open = if matches!(inline, Some(ToolBlock::Presented(_))) {
+                st.presented.readers_open.contains(&id)
+            } else {
+                st.folds.get(&row).copied().unwrap_or(e.fold.expanded())
+            };
             node.has_open_detail = p.detail && open;
             node.detail = p.detail.then_some(open || required);
-            node.compact =
-                node.detail != Some(true) && !matches!(&e.block, Block::Result { images, .. } if !images.is_empty());
+            node.compact = inline.is_none()
+                && node.detail != Some(true)
+                && !matches!(&e.block, Block::Result { images, .. } if !images.is_empty());
             node.what = What::Tool(id, e.generation, Rc::new(p));
         } else {
             let foldable = folds(&e.block);
@@ -627,6 +634,7 @@ fn flatten(
     let row = node.row;
     out.push(UnitKey {
         refs: st.refs_epoch,
+        presented_revision: node.row.map_or(0, |row| st.presented.revision(row.anchor)),
         what: node.what,
         top,
         row,
@@ -702,6 +710,56 @@ mod tests {
         assert_eq!(visible[1].row(), Some(RowId::block(reply)));
         assert_eq!(visible[2].row(), Some(RowId::block(after)));
         assert_eq!(all_keys(&v, &st)[1].parent(), visible[0].row());
+    }
+
+    #[test]
+    fn chart_and_presentation_stand_outside_work_at_every_folding_depth() {
+        use mu_base::present::{Item, ItemKind, Presented};
+        let mut v = AgentView::new(false, false);
+        let mut read = |name| call(&mut v, name, "read", json!({"path":name}), ToolOutput::ok("x\ntext"));
+        let a = read("a");
+        let b = read("b");
+        let chart = call(&mut v, "chart", "chart", json!({"kind":"spark","values":[3,1,2]}), ToolOutput::ok("ok"));
+        let mut result = ToolOutput::ok("Shown: Findings");
+        result.details = Some(
+            Presented {
+                items: vec![Item {
+                    kind: ItemKind::Report,
+                    title: "Findings".into(),
+                    caption: "Results".into(),
+                    path: "out.md".into(),
+                    blob: "a".repeat(64),
+                    bytes: 42,
+                    mime: "text/markdown".into(),
+                    width: 0,
+                    height: 0,
+                    thumb: None,
+                    images: Vec::new(),
+                }],
+                notes: Vec::new(),
+            }
+            .details(),
+        );
+        let presentation = call(&mut v, "present", "present", json!({}), result);
+        let failed =
+            call(&mut v, "failed", "chart", json!({"kind":"spark","values":[3,1,2]}), ToolOutput::err("failed"));
+        assert!(v.entry(failed).unwrap().block.inline_tool().is_none());
+        let mut st = TranscriptState::default();
+        for depth in [FoldDepth::Compact, FoldDepth::Outline, FoldDepth::Expanded] {
+            st.depth = depth;
+            let visible = keys(&v, &st);
+            for id in [chart, presentation] {
+                let rows: Vec<_> = visible.iter().filter(|row| row.sources().contains(&id)).collect();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].row(), Some(RowId::block(id)));
+                assert_eq!(rows[0].parent(), None);
+            }
+            let work = visible.iter().find(|row| row.row().is_some_and(|row| row.kind == RowKind::Explore)).unwrap();
+            assert_eq!(work.sources(), [a, b]);
+        }
+        set_open(&mut v, &mut st, RowId::block(presentation), true);
+        let visible = keys(&v, &st);
+        assert_eq!(visible[unit_index(&visible, presentation).unwrap()].expanded(), Some(true));
     }
 
     #[test]

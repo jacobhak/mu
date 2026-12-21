@@ -85,6 +85,7 @@ pub fn present(block: &Block) -> Option<Presentation> {
                 ToolBlock::Review { .. } => Row::new(Activity::Other, "Review", ""),
                 ToolBlock::Ask { .. } => Row::new(Activity::Other, "Ask", ""),
                 ToolBlock::Chart(_) => Row::new(Activity::Other, "Chart", ""),
+                ToolBlock::Presented(_) => Row::new(Activity::Other, "Present", ""),
                 ToolBlock::Todo { .. } => Row::new(Activity::Other, "Todo", ""),
                 _ => Row::new(Activity::Other, "Tool", ""),
             };
@@ -166,6 +167,7 @@ impl Row {
             ToolKind::Todo { .. } => Self::new(Other, "Todo", ""),
             ToolKind::Ask { .. } => Self::new(Other, "Ask", ""),
             ToolKind::Chart(chart) => Self::new(Other, "Chart", chart.title.as_deref().unwrap_or("")),
+            ToolKind::Present => Self::new(Other, "Present", ""),
             ToolKind::Review { .. } => Self::new(Other, "Review", arg(args, "scope")),
             ToolKind::Other { name, target, .. } => match name.as_str() {
                 // These operations have no dedicated result kind. A retained Other result does
@@ -352,10 +354,12 @@ impl Row {
                 self.detail |= !questions.is_empty() || answers.iter().flatten().any(|a| has_text(a));
             }
             ToolBlock::Chart(chart) => {
-                self.detail = true;
                 if let Some(title) = &chart.title {
                     self.subject = one_line(title);
                 }
+            }
+            ToolBlock::Presented(record) => {
+                self.detail = record.items.iter().any(|item| item.kind == mu_base::present::ItemKind::Report);
             }
             ToolBlock::Todo { phases } => self.detail |= phases.iter().any(|phase| !phase.tasks.is_empty()),
             ToolBlock::Text { text, .. } => self.detail |= has_text(text),

@@ -66,6 +66,7 @@ pub enum ToolKind {
         answers: Vec<Option<String>>,
     },
     Chart(Chart),
+    Present,
     Review {
         body: String,
         needs_fixes: bool,
@@ -123,6 +124,7 @@ impl ToolKind {
                 Ok(c) => ToolKind::Chart(c),
                 Err(_) => other(),
             },
+            "present" => ToolKind::Present,
             "review" => ToolKind::Review { body: String::new(), needs_fixes: false },
             "task" => ToolKind::Task { text: String::new() },
             _ => other(),
@@ -224,7 +226,7 @@ impl ToolKind {
             },
             ToolKind::Task { .. } => ToolKind::Task { text: display_text(out, true) },
             ToolKind::Other { name, target, .. } => ToolKind::Other { name, text: display_text(out, false), target },
-            chart @ ToolKind::Chart(_) => chart,
+            inline @ (ToolKind::Chart(_) | ToolKind::Present) => inline,
         }
     }
 
@@ -283,6 +285,10 @@ impl ToolKind {
                 ToolBlock::Ask { questions: questions.clone(), answers: answers.clone() }
             }
             ToolKind::Chart(c) => ToolBlock::Chart(c.clone()),
+            ToolKind::Present if let Some(record) = out.presented() => {
+                blocks.clear();
+                ToolBlock::Presented(record)
+            }
             ToolKind::Task { text } => {
                 if !text.is_empty() {
                     blocks.push(ToolBlock::Text { text: text.clone(), heading: true });

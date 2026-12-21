@@ -63,6 +63,22 @@ impl Frame {
 impl Viewer {
     pub fn new(img: ImageRef, n: usize, cx: &mut Context<Self>) -> Self {
         let file = picture_file(&img);
+        let error = (img.held() && file.is_none()).then(|| "The image file is missing".into());
+        Self::with_file(file, format!("Image {n}"), &img.mime, img.bytes, error, cx)
+    }
+
+    pub fn from_file(file: PathBuf, title: String, mime: &str, bytes: u64, cx: &mut Context<Self>) -> Self {
+        Self::with_file(Some(file), title, mime, bytes, None, cx)
+    }
+
+    fn with_file(
+        file: Option<PathBuf>,
+        title: String,
+        mime: &str,
+        bytes: u64,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         if let Some(path) = file.clone() {
             // Blob paths have no extension. Read only the header, off the UI thread.
             let read = crate::guard::spawn(cx.background_executor(), move || {
@@ -81,11 +97,11 @@ impl Viewer {
             })
             .detach();
         }
-        let format = img.mime.trim_start_matches("image/").to_uppercase();
+        let format = mime.trim_start_matches("image/").to_uppercase();
         Self {
-            title: format!("Image {n}"),
-            label: format!("{format} · {}", mu_front::units::format_bytes(img.bytes)),
-            error: (img.held() && file.is_none()).then(|| "The image file is missing".into()),
+            title,
+            label: format!("{format} · {}", mu_front::units::format_bytes(bytes)),
+            error,
             file,
             dimensions: None,
             scale: None,

@@ -188,6 +188,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.ReloadConfig | excluded | No command reloads desktop configuration on the device. |
 | session.OpenBlock | excluded | A transcript block cannot occupy an independent pane. |
 | session.QuickLook | ConversationFlowUITests.testPromptImageOpensFromTranscript | Preview images attached to prompts, not tool output. |
+| session.QuickLookFile | ConversationFlowUITests.testPresentedArtifactsAndNativeChartsStayVisibleOnReplay | Open a presented image at full size. |
 | session.HostFileWritten | excluded | The file viewer is read-only and has no write-back event. |
 | session.Remote | AgentsViewController.updateDestinationMenu | List host destinations when the menu opens, separately from the desktop remote command. |
 | session.Move | excluded | The workspace cannot transfer sessions between hosts. |

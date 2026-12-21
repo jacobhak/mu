@@ -26,7 +26,7 @@ const MAX_NAME: usize = 200;
 const SNAPSHOT_PAGE_WAIT: Duration = Duration::from_secs(30);
 
 impl MobileClient {
-    fn stored_bytes(&self, blob: String) -> Result<Vec<u8>, MobileError> {
+    pub(crate) fn stored_bytes(&self, blob: String) -> Result<Vec<u8>, MobileError> {
         let args = serde_json::to_value(ImageBytes { blob }).map_err(failed)?;
         let reply: ImageReply = self.host_answer(IMAGE_BYTES, args)?;
         STANDARD.decode(reply.data_b64).map_err(|e| failed(format!("bad artifact data: {e}")))

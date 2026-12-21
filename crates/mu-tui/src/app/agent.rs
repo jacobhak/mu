@@ -387,6 +387,59 @@ mod tests {
         a.tr.pending.iter().map(line_text).collect::<Vec<_>>().join("\n")
     }
 
+    #[test]
+    fn folded_and_replayed_presentations_show_titles_paths_captions_and_charts_once() {
+        use mu_base::present::{Item, ItemKind, Presented};
+        use mu_base::tool::ToolOutput;
+        let part = |kind, title: &str, path: &str, caption: &str| Item {
+            kind,
+            title: title.into(),
+            path: path.into(),
+            caption: caption.into(),
+            blob: "a".repeat(64),
+            mime: String::new(),
+            bytes: 42,
+            width: 0,
+            height: 0,
+            thumb: None,
+            images: Vec::new(),
+        };
+        let record = Presented {
+            items: vec![
+                part(ItemKind::Image, "Build screenshot", "out/screen.png", "Clean build"),
+                part(ItemKind::Report, "Build report", "out/report.md", "Full timings"),
+            ],
+            notes: vec!["One illustration was unavailable".into()],
+        };
+        let mut a = agent();
+        for replay in [false, true] {
+            let mut out = ToolOutput::ok("Internal summary");
+            out.details = Some(record.details());
+            if replay {
+                a.on_event(AgentEvent::Replay(true), W);
+            }
+            let chart = json!({"kind": "spark", "title": "Build trend", "values": [1,3,2]});
+            for (name, args, output) in [("present", json!({}), out), ("chart", chart, ToolOutput::ok("Chart"))] {
+                a.on_event(AgentEvent::ToolStart { id: name.into(), name: name.into(), args, builtin: true }, W);
+                a.on_event(AgentEvent::ToolEnd { id: name.into(), name: name.into(), output }, W);
+            }
+            let text = pending(&a);
+            for label in [
+                "Build screenshot",
+                "out/screen.png",
+                "Clean build",
+                "Build report",
+                "out/report.md",
+                "Full timings",
+                "One illustration was unavailable",
+                "Build trend",
+            ] {
+                assert_eq!(text.matches(label).count(), 1, "{text}");
+            }
+            assert!(!text.contains("Internal summary"), "{text}");
+        }
+    }
+
     fn job(name: &str, state: SubagentState, kind: JobKind) -> SubagentStatus {
         SubagentStatus {
             name: name.into(),

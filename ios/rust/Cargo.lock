@@ -1628,6 +1628,7 @@ dependencies = [
  "libc",
  "mu-common",
  "notify",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "serde_yaml_ng",

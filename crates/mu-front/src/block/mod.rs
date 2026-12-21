@@ -292,6 +292,18 @@ pub enum Block {
     },
 }
 
+impl Block {
+    /// A successful result the model means the user to see, not folded work.
+    pub fn inline_tool(&self) -> Option<&ToolBlock> {
+        let blocks = match self {
+            Self::Result { blocks, .. } => blocks.as_slice(),
+            Self::Tool(block) => std::slice::from_ref(block),
+            _ => return None,
+        };
+        blocks.iter().find(|block| matches!(block, ToolBlock::Chart(_) | ToolBlock::Presented(_)))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffKind {
     Edit,
@@ -381,6 +393,7 @@ pub enum ToolBlock {
         answers: Vec<Option<String>>,
     },
     Chart(Chart),
+    Presented(mu_base::present::Presented),
     /// The checklist; only phases with tasks.
     Todo {
         phases: Vec<Phase>,

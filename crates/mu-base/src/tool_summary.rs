@@ -24,6 +24,15 @@ pub fn summary(name: &str, args: &Value) -> String {
         }
         "web_search" => first("query"),
         "chart" => first("title"),
+        "present" => {
+            let items: Vec<&str> = args["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i["title"].as_str().and_then(|t| t.lines().next()))
+                .collect();
+            return trunc(&items.join(", "), 120);
+        }
         "fetch" => first("url"),
         "review" => first("scope"),
         "task" => {

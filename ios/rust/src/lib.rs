@@ -4,6 +4,7 @@ mod demo;
 mod gateway;
 mod inspect;
 mod lifecycle;
+mod presentations;
 mod ssh;
 mod supervision;
 mod tools;
@@ -37,7 +38,7 @@ pub struct Agent {
     pub cwd: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct Row {
     pub role: String,
     pub text: String,
@@ -85,7 +86,7 @@ pub struct SecretPrompt {
     pub host: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
 pub struct Snapshot {
     pub rows: Vec<Row>,
     pub approval: Option<Approval>,

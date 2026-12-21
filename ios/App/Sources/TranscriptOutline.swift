@@ -128,7 +128,7 @@ private struct Node {
     var current: [String] = []
     var required = false
 
-    var isWork: Bool { kind == .row && tool != nil && tool?.barrier == false }
+    var isWork: Bool { kind == .row && tool?.barrier == false && tool?.rich == nil }
     var isExplore: Bool { isWork && ["read", "search"].contains(tool?.activity ?? "") }
     var job: String? { tool?.job }
     var foldsIntoRun: Bool { kind == .thought && folds }

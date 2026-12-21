@@ -350,6 +350,12 @@ pub enum SessionEvent {
         number: usize,
         block: Option<BlockId>,
     },
+    QuickLookFile {
+        file: PathBuf,
+        title: String,
+        mime: String,
+        bytes: u64,
+    },
     /// A file of the agent's host was written back after an external edit: views of it read it again.
     HostFileWritten(PathBuf),
     /// `/remote` and its arguments: the window lists, starts, opens and acts on agents of the remotes.
@@ -2901,6 +2907,7 @@ pub(crate) use images::is_picture;
 mod input;
 pub(crate) mod open;
 mod pointer;
+mod presentations;
 mod render;
 mod reply;
 mod schedule;

@@ -1709,7 +1709,7 @@ async fn open_session(
         model_selector: crate::cli::select::selector_provenance(&cfgs, model.as_deref()),
         pin_thinking: thinking.is_some() && resume.is_some(),
         permission_mode: permissions,
-        excluded: if elicit { vec!["chart"] } else { vec!["ask", "chart"] },
+        excluded: if elicit { vec!["chart", "present"] } else { vec!["ask", "chart", "present"] },
         system_prompt,
         ..Default::default()
     };

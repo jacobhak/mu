@@ -22,10 +22,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 40 | - |
+| - | wire | 41 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":40,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":41,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -33,6 +33,8 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
+
+Wire 41 adds `details.muPresent` to `present` results in live events, history and catch-up snapshots. The record is `{items: [{kind, title, caption?, path, blob, bytes, mime, width, height, thumb?, images?}], notes?}` (7 KiB maximum). `kind` is `image` or `report`. `path` is for display only. `blob` identifies the original image or Markdown snapshot. Dimensions are display pixels, zero for reports. `thumb` is `{blob, width, height, mime}` (JPEG or PNG, up to 640 px and 160 KiB). Report `images` are `{src, blob, bytes, mime, width, height, thumb}`, keyed by the Markdown image destination before percent decoding. `notes` describes omitted pictures. Fetch snapshots by hash with `image_bytes`, requesting original images only on open. Older clients can display the result text.
 
 Wire 40 omits the optional job `changes` and `progress` fields. Clients ignore those fields from older hosts. The worker-only `ChildEntry` event and `result_diff` and `result_apply` calls are retired.
 

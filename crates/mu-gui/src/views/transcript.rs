@@ -4,6 +4,7 @@ mod density;
 pub use density::{JobLayout, job_count};
 mod outline;
 pub mod presentation;
+pub(crate) mod presentations;
 
 use super::markdown::{self, Style};
 use super::{Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, small, ui};
@@ -84,6 +85,7 @@ pub enum Touch {
     Menu(Vec<BlockId>, Point<Pixels>),
     /// A thumbnail was clicked: the entry's image by index.
     Image(BlockId, usize),
+    PresentImage(BlockId, presentations::Picture),
     OpenImagePath(std::path::PathBuf),
     /// The pointer hit an outline row (including synthetic headings).
     Row(RowId),
@@ -118,6 +120,7 @@ pub struct TranscriptState {
     pub pointer: Option<Pointer>,
     /// The pictures drawn whose bytes the view does not hold yet: the caller asks for them.
     pub wanted: RefCell<Vec<(BlockId, usize)>>,
+    pub(crate) presented: presentations::State,
     /// Output arrived while the view was not at its end: the "new output" pill.
     pub new_output: bool,
     /// Where long blocks are cut off (`[display]`).
@@ -166,6 +169,10 @@ pub fn set_open(v: &mut AgentView, st: &mut TranscriptState, row: RowId, open: b
         return;
     }
     if row.kind == RowKind::Block {
+        if matches!(v.entry(row.anchor).and_then(|e| e.block.inline_tool()), Some(ToolBlock::Presented(_))) {
+            st.presented.fold_reader(row.anchor, open);
+            return;
+        }
         v.set_fold(row.anchor, Fold::from(open));
         if matches!(&key.what, What::Tool(..)) {
             st.folds.insert(row, open);
@@ -221,6 +228,7 @@ pub struct UnitKey {
     what: What,
     top: f32,
     refs: u64,
+    presented_revision: u64,
     row: Option<RowId>,
     prompt: bool,
     own: Rc<[BlockId]>,
@@ -416,6 +424,7 @@ fn disclosure(cx: &Cx<'_>, here: &Here, key: &UnitKey) -> AnyElement {
         return slot.into_any_element();
     };
     let toggle = cx.toggle.clone();
+    let report = cx.v.entry(id.anchor).is_some_and(|e| matches!(e.block.inline_tool(), Some(ToolBlock::Presented(_))));
     let glyph = if open { Icon::ChevronDown } else { Icon::ChevronRight };
     let control = press::pressable_fill(
         here.id("disclosure"),
@@ -424,8 +433,23 @@ fn disclosure(cx: &Cx<'_>, here: &Here, key: &UnitKey) -> AnyElement {
         press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
         move |_, window, cx| toggle(id, window, cx),
     )
-    .debug_selector(move || if open { "outline-collapse".to_string() } else { "outline-expand".to_string() });
-    press::tip(control, if open { "Collapse row" } else { "Expand row" }).into_any_element()
+    .debug_selector(move || {
+        if report {
+            "present-report-toggle"
+        } else if open {
+            "outline-collapse"
+        } else {
+            "outline-expand"
+        }
+        .into()
+    });
+    let tip = match (report, open) {
+        (true, true) => "Collapse report reader",
+        (true, false) => "Read full report",
+        (false, true) => "Collapse row",
+        (false, false) => "Expand row",
+    };
+    press::tip(control, tip).into_any_element()
 }
 
 fn outline_head(
@@ -539,15 +563,36 @@ fn tool_row(cx: &Cx<'_>, here: &Here, key: &UnitKey, e: &Entry, p: &Presentation
         },
     );
     let command_in_well = key.expanded == Some(true) && p.activity == Activity::Command && has_command_well(&e.block);
+    let presented = match e.block.inline_tool() {
+        Some(ToolBlock::Presented(record)) => Some(record),
+        _ => None,
+    };
+    let subject = match (presented, key.expanded) {
+        (Some(_), Some(true)) => "Collapse report reader".into(),
+        (Some(_), Some(false)) => "Read full report".into(),
+        _ if command_in_well => String::new(),
+        _ => p.subject.clone(),
+    };
     let heading = Heading {
         label: p.label.clone(),
-        subject: if command_in_well { String::new() } else { p.subject.clone() },
+        subject,
         facts,
         severity: p.severity,
         running: p.running || active.is_some(),
     };
     let head = outline_head(cx, here, Some(key), &heading, glyph, cursor, false);
     let head = if p.activity == Activity::Command { head.debug_selector(|| "bash-title".to_string()) } else { head };
+    if let Some(record) = presented {
+        return div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .w_full()
+            .gap(pt(metrics::GRID))
+            .child(head.debug_selector(|| "present-title".into()))
+            .child(presentations::view(cx, e.id, record, key.expanded == Some(true)))
+            .into_any_element();
+    }
     let mut col = div().flex().flex_col().min_w_0().w_full().child(head);
     if let Block::Result { images, .. } = &e.block
         && !images.is_empty()
@@ -675,7 +720,7 @@ fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<
         ToolBlock::Diff { path, lang, diff: text, .. } => diff::view(t, here.id("diff"), path, lang, text, true),
         ToolBlock::Review { md, .. } => md_div_selectable(t, md, false, true, text_select(cx, id)).into_any_element(),
         ToolBlock::Ask { questions, answers } => ask(cx, questions, answers, 0.0),
-        ToolBlock::Chart(chart) => super::chart::view(t, chart),
+        ToolBlock::Chart(_) | ToolBlock::Presented(_) => return None,
         ToolBlock::Todo { phases } => todo_rows(t, phases).into_any_element(),
         ToolBlock::Text { heading: true, text } => {
             md_div_selectable(t, text, false, false, text_select(cx, id)).into_any_element()
@@ -848,6 +893,14 @@ fn one_line(e: &Entry) -> bool {
 
 /// One entry, drawn as its kind shows.
 fn entry(cx: &Cx<'_>, e: &Entry, here: &Here, retry_left: Option<Duration>) -> AnyElement {
+    if let Some(ToolBlock::Chart(chart)) = e.block.inline_tool() {
+        return div()
+            .min_w_0()
+            .w_full()
+            .debug_selector(|| "present-chart".into())
+            .child(super::chart::view(cx.t, chart))
+            .into_any_element();
+    }
     match &e.block {
         Block::UserPrompt { text, images, .. } => user(cx, e.id, text, images).into_any_element(),
         Block::Prose { md, linked } => prose(cx, Some(e.id), md, *linked),

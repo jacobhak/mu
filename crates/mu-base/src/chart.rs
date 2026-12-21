@@ -2,9 +2,12 @@
 //! Drawing needs the terminal's width, so it happens where the result is shown, from the same
 //! arguments (`parse`).
 
+use crate::message::json_len;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The full serialized argument envelope must fit in catch-up snapshots.
+pub(crate) const MAX_ARGUMENT_BYTES: usize = 512 << 10;
 pub const MAX_SERIES: usize = 12;
 pub const MAX_POINTS: usize = 5000;
 pub const MAX_BARS: usize = 60;
@@ -181,8 +184,13 @@ pub fn resolve(a: Args) -> Result<Chart, String> {
 
 /// The chart a call's arguments describe.
 pub fn parse(args: &Value) -> Result<Chart, String> {
+    if json_len(args) > MAX_ARGUMENT_BYTES {
+        return Err(format!(
+            "Invalid arguments for chart: input exceeds {MAX_ARGUMENT_BYTES} JSON bytes; shorten labels or reduce data"
+        ));
+    }
     let a: Args = serde_json::from_value(args.clone()).map_err(|e| format!("Invalid arguments for chart: {e}"))?;
-    resolve(a)
+    resolve(a).map_err(|e| format!("Invalid arguments for chart: {e}"))
 }
 
 fn num(v: f64) -> String {
@@ -266,6 +274,25 @@ mod tests {
         assert!(err(json!({"kind":"pie"})).contains("Invalid arguments"));
         let many: Vec<[i32; 2]> = (0..5001).map(|i| [i, i]).collect();
         assert!(err(json!({"kind":"line","series":[{"points":many}]})).contains("at most 5000"));
+    }
+
+    #[test]
+    fn the_input_limit_counts_json_escapes_in_bar_labels() {
+        let mut args = json!({"kind":"bar","bars":[{"label":"","value":1}]});
+        let available = MAX_ARGUMENT_BYTES - json_len(&args);
+        let mut label = "\0".repeat(available / 6) + &"x".repeat(available % 6);
+        args["bars"][0]["label"] = json!(label);
+        assert_eq!(parse(&args).unwrap().bars[0].0, label);
+
+        label.push('x');
+        args["bars"][0]["label"] = json!(label);
+        assert!(parse(&args).unwrap_err().contains("JSON bytes"));
+    }
+
+    #[test]
+    fn even_ignored_fields_count_toward_the_input_limit() {
+        let args = json!({"kind":"spark","values":[1],"unused":"x".repeat(MAX_ARGUMENT_BYTES)});
+        assert!(parse(&args).unwrap_err().contains("JSON bytes"));
     }
 
     #[test]
