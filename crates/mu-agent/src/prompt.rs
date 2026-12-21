@@ -378,6 +378,11 @@ pub fn system_prompt_antigravity(i: &PromptInput<'_>) -> String {
         "# mu Runtime\n\
 You are running inside `mu`. Use only the `mu` MCP server's tools (such as {examples}). With `call_mcp_tool`, use ServerName `mu` and the unprefixed ToolName (e.g. `read` for `mcp_mu_read`). Built-in tools such as `read_file` are denied.\n",
     );
+    if i.bash {
+        s.push_str(
+            "For passwords, tokens, or API keys, pass `secret: {\"label\": \"...\", \"env\": \"VAR\"}` to `bash` (native masked prompt, redacted from output; prefer it over `pty: true`, e.g. with `sudo -S`).\n",
+        );
+    }
     if i.ask {
         s.push_str(
             "\n# Decisions\n\
@@ -731,5 +736,11 @@ mod tests {
         let shell = system_prompt_antigravity(&input(true));
         assert!(!shell.contains("`mcp_mu_grep`") && !shell.contains("`mcp_mu_write`"), "{shell}");
         assert!(shell.contains("`mcp_mu_bash`"), "{shell}");
+        assert!(shell.contains("`secret: {\"label\": \"...\", \"env\": \"VAR\"}`"), "{shell}");
+
+        let mut no_bash = input(true);
+        no_bash.bash = false;
+        let without_bash = system_prompt_antigravity(&no_bash);
+        assert!(!without_bash.contains("`secret:"), "{without_bash}");
     }
 }

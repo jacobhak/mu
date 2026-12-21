@@ -2077,6 +2077,7 @@ fn esc_away_from_the_end_jumps_to_it_instead_of_stopping_the_turn(cx: &mut TestA
 /// Up, and what a tile submits is in the store, for the others.
 #[gpui::test]
 fn the_composer_reads_and_adds_to_the_apps_prompt_history(cx: &mut TestAppContext) {
+    mu_testutil::home();
     let store = crate::history::Store::new(None);
     store.fill(vec!["an earlier prompt".into()]);
     cx.update(|cx| crate::history::Store::set(cx, &mu_common::paths::Home::from_env(), store.clone()));

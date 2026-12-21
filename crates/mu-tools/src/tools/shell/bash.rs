@@ -461,7 +461,9 @@ impl Tools {
             out
         };
         if fallback {
-            out.text.push_str("\n\n[pty unavailable without the terminal UI; ran without a terminal]");
+            out.text.push_str(
+                "\n\n[pty unavailable without the terminal UI; ran without a terminal — for a password, token, or API key, re-run bash with secret: {\"label\": \"...\", \"env\": \"VAR\"} instead of pty]",
+            );
         }
         out
     }
@@ -1276,7 +1278,8 @@ mod tests {
         };
         let out = tools.call("bash", &json!({"command":"echo hi","pty":true}), &ctx).await;
         assert!(out.text.contains("hi"), "{}", out.text);
-        assert!(out.text.contains("[pty unavailable without the terminal UI; ran without a terminal]"));
+        assert!(out.text.contains("[pty unavailable without the terminal UI; ran without a terminal"));
+        assert!(out.text.contains("re-run bash with secret:"));
     }
 
     /// Runs a pty command and returns every `PtyWaiting` flag the front end saw. Once the first one
