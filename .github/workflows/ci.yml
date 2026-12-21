@@ -23,12 +23,17 @@ jobs:
       # arc-mu prefers 6-core build-1 (falling back to 4-core NUCs) with no CPU limit.
       CARGO_BUILD_JOBS: 4
     steps:
+      # actions/checkout@v4 wipes the workspace when no .git/ exists yet (even with clean: false).
+      # Stash the offload-base pre-built target/ outside the workspace for PRs so incremental builds work.
+      - name: stash prebuilt target
+        if: github.event_name == 'pull_request'
+        run: '[ -d target ] && mv target "$RUNNER_TEMP/prebuilt-target" || true'
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          # PRs keep the runner image's pre-built target/ (from offload-base/mu:main); pushes to main clean
-          # target/ so publish-offload-base.sh never accumulates stale hashes.
-          clean: ${{ github.event_name != 'pull_request' }}
+      - name: restore prebuilt target
+        if: github.event_name == 'pull_request'
+        run: '[ -d "$RUNNER_TEMP/prebuilt-target" ] && mv "$RUNNER_TEMP/prebuilt-target" target || true'
       - name: check changed paths
         if: github.event_name == 'pull_request'
         id: paths
@@ -41,6 +46,8 @@ jobs:
         run: cargo test --locked --manifest-path ios/rust/Cargo.toml --lib
       - name: run ci checks
         if: github.event_name == 'push' || steps.paths.outputs.core == 'true'
+        env:
+          MU_CI_PR_SCOPE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: scripts/ci-checks.sh
       - name: run fast checks (no non-GUI Rust changes)
         if: github.event_name == 'pull_request' && steps.paths.outputs.core != 'true'
@@ -110,10 +117,13 @@ jobs:
       # hardware by the macos job; skipping the separate --release build here avoids ~17 min of cold compilation.
       MU_GUI_SKIP_PERF_BUDGET: "1"
     steps:
+      - name: stash prebuilt target
+        run: '[ -d target ] && mv target "$RUNNER_TEMP/prebuilt-target" || true'
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          clean: false
+      - name: restore prebuilt target
+        run: '[ -d "$RUNNER_TEMP/prebuilt-target" ] && mv "$RUNNER_TEMP/prebuilt-target" target || true'
       - name: check changed paths
         id: paths
         run: |

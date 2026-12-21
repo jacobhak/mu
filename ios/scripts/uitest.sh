@@ -14,9 +14,17 @@ if [[ ${MU_UITEST_PHASE:-} != run ]]; then
     scripts/build.sh iphonesimulator --no-app
     xcodebuild -quiet build-for-testing -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
         -destination "generic/platform=iOS Simulator" -derivedDataPath build/uitest-derived \
-        ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
+        ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO
     if [[ -f /usr/local/var/mac-heavy-slots/simulator && ${MAC_SIMULATOR_SLOT:-} != 1 ]]; then
-        MU_UITEST_PHASE=run exec /usr/local/bin/mac-heavy-slot simulator -- "$script" "$@"
+        rc=0
+        MU_UITEST_PHASE=run /usr/local/bin/mac-heavy-slot simulator -- "$script" "$@" || rc=$?
+        if [[ $rc -eq 75 ]]; then
+            while IFS= read -r stale; do
+                [[ -n $stale ]] && xcrun simctl shutdown "$stale" >/dev/null 2>&1 || true
+            done < <(xcrun simctl list devices booted -j 2>/dev/null                 | jq -r '.devices[][] | select(.name | startswith("mu-ios-uitest-")) | .udid' || true)
+            MU_UITEST_PHASE=run exec /usr/local/bin/mac-heavy-slot simulator -- "$script" "$@"
+        fi
+        exit "$rc"
     fi
 fi
 
@@ -39,6 +47,7 @@ if [[ ${MU_UITEST_REUSE_SIM:-0} == 1 ]]; then
     if [[ -z $udid ]]; then
         udid=$(xcrun simctl create "$sim_name" "$device")
     fi
+    trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true' EXIT
 else
     udid=$(xcrun simctl create "mu-ios-uitest-$$" "$device")
     trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid"' EXIT

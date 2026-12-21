@@ -450,7 +450,7 @@ final class ConversationFlowUITests: XCTestCase {
             // Drag in the visible gutter above the floating composer, outside text, menus and the jump button.
             let from = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.15 : 0.65))
             let to = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.65 : 0.15))
-            from.press(forDuration: 0.1, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2)
+            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.05)
         }
         for older in [olderFirst, !olderFirst] {
             for _ in 0..<5 {

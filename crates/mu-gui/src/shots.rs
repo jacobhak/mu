@@ -310,10 +310,20 @@ fn render<V: Render + 'static>(
     h: f32,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> Result<RgbaImage> {
+    // Icons and pictures load asynchronously: draw until they are in.
+    render_frames(cx, w, h, 3, build)
+}
+
+fn render_frames<V: Render + 'static>(
+    cx: &mut HeadlessAppContext,
+    w: f32,
+    h: f32,
+    frames: usize,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> Result<RgbaImage> {
     let win: AnyWindowHandle = cx.open_window(size(px(w), px(h)), build)?.into();
     cx.simulate_window_scale_factor_change(win, 1.0);
-    // Icons and pictures load asynchronously: draw until they are in.
-    for _ in 0..3 {
+    for _ in 0..frames {
         cx.run_until_parked();
         cx.update_window(win, |_, window, cx| window.draw(cx).clear(cx))?;
     }
@@ -326,7 +336,7 @@ fn render<V: Render + 'static>(
 /// An item's caption, in the sheet's grey.
 fn label(cx: &mut HeadlessAppContext, text: &str) -> Result<RgbaImage> {
     let text: SharedString = text.to_string().into();
-    render(cx, SHEET_W as f32, ty::HEADLINE.line + 2.0 * metrics::GRID, |_, cx| cx.new(|_| Label(text)))
+    render_frames(cx, SHEET_W as f32, ty::HEADLINE.line + 2.0 * metrics::GRID, 1, |_, cx| cx.new(|_| Label(text)))
 }
 
 struct Label(SharedString);

@@ -45,7 +45,11 @@ if [ "$need_bg_build" = "1" ]; then
   build_job=$!
 fi
 tests=0
-cargo test -p mu-gui --features shots --locked || tests=$?
+if [ "${MU_CI_NO_NEXTEST:-0}" != "1" ] && command -v cargo-nextest >/dev/null 2>&1; then
+  cargo nextest run --no-fail-fast -p mu-gui --features shots --locked || tests=$?
+else
+  cargo test -p mu-gui --features shots --locked || tests=$?
+fi
 built=0
 if [ "$need_bg_build" = "1" ]; then
   wait "$build_job" || built=$?
