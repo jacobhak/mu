@@ -482,9 +482,6 @@ impl Agent {
                 return (Err(error), false);
             }
             if result.0.is_ok() && switched {
-                if self.model.model.provider != candidate.provider {
-                    self.costs.quota.borrow_mut().provider_changed();
-                }
                 self.model.model = candidate;
                 if let Some(c) = self.model.chain.as_mut() {
                     c.index = index;

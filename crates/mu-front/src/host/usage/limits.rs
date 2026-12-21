@@ -14,7 +14,9 @@ pub struct LimitsSnapshot {
 pub enum LimitsSource {
     Gateway,
     Antigravity,
-    Codex,
+    // Wire 32 readers reject unknown source tags. The provider distinguishes CLI accounts.
+    #[serde(rename = "codex")]
+    Cli,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

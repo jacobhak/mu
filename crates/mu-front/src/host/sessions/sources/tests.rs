@@ -59,8 +59,11 @@ printf '%s\n' '{"watch":1,"refresh":true}'
 IFS= read -r request
 [ "$request" = refresh ]
 printf '%s\n' '{"watch":1,"remote":"a","reset":false,"upsert":[],"removed":[],"refresh":true,"target":{"remote":"a","list_complete":true,"new":["new-a"]}}'
-printf '%s\n' '{"watch":1,"refresh":true}'
-if ! IFS= read -r request; then : > "$0.eof"; fi
+# Hold the last in-flight write until shutdown so it cannot win the race with the reader closing.
+if ! IFS= read -r request; then
+    printf '%131072s%s\n' '' '{"watch":1,"refresh":true}'
+    : > "$0.eof"
+fi
 "#,
     );
     let (refresh, mut out, task) = follow(vec![argv]);

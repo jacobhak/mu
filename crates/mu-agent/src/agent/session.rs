@@ -272,6 +272,7 @@ impl Agent {
                 }
             }
         }
+        self.sync_model_state();
         if let Some(t) = loaded.thinking.as_deref().and_then(Thinking::parse).filter(|_| !self.run.pin_thinking) {
             self.model.thinking = t;
             self.model.live_thinking.set(t);
