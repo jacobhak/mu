@@ -6,6 +6,13 @@ import UniformTypeIdentifiers
 // A workspace banner or find bar can resize the table after the controller's layout pass.
 private final class TranscriptTable: UITableView {
     var resized: ((CGFloat) -> Void)?
+    #if DEBUG
+    var reconfigured = 0
+    override func reconfigureRows(at paths: [IndexPath]) {
+        reconfigured += paths.count
+        super.reconfigureRows(at: paths)
+    }
+    #endif
     private var lastHeight: CGFloat = 0
 
     override func layoutSubviews() {
@@ -53,7 +60,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
     }
 
-    private var rows: [Row] = []
+    private var rows: [Row] = [] {
+        didSet { rowRevision += 1 }
+    }
+    private var rowRevision = 0
     private var liveJobs: [JobDetail] = []
     private var snap: Snapshot?
     private var detached = false
@@ -890,11 +900,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard timer != nil, !polling || linkChanged else { return }
         polling = true
         let generation = pollGeneration
-        model.changedSnapshot { [weak self] s in
+        let revision = rowRevision
+        model.changedSnapshot(from: rows) { [weak self] s, change in
             guard let self, self.pollGeneration == generation else { return }
             self.polling = false
             guard !self.detached, let s else { return }
-            self.apply(s)
+            // A link change can start a second poll before the first result is applied.
+            self.apply(s, change: revision == self.rowRevision ? change : .other)
         }
     }
 
@@ -904,7 +916,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         onState?(state)
     }
 
-    private func apply(_ s: Snapshot) {
+    private func apply(_ s: Snapshot, change: TranscriptChange = .other) {
         let connecting = s.ready && (snap?.ready != true || resumed)
         // Opening starts at the latest; a reconnect keeps the reader's place.
         let follow = (connecting && !opened) || rows.isEmpty || distanceFromLatest <= 40
@@ -921,7 +933,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         snap = s
         model.publish(s)
         if s.ready || !s.rows.isEmpty {
-            updateRows(s.rows, jobs: s.jobDetails.filter { $0.state == "running" || $0.state == "queued" }, following: follow)
+            let jobs = s.jobDetails.filter { $0.state == "running" || $0.state == "queued" }
+            updateRows(s.rows, change: change, jobs: jobs, following: follow)
         }
         if s.status.lowercased().hasPrefix("disconnected") || s.status.hasPrefix("Detached") {
             #if DEBUG
@@ -1148,8 +1161,26 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if selecting { selectionBar.update(count: selected.count) }
     }
 
-    private func updateRows(_ new: [Row], jobs: [JobDetail], following: Bool) {
-        guard new != rows || jobs != liveJobs else { return }
+    private func updateRows(_ new: [Row], change: TranscriptChange, jobs: [JobDetail], following: Bool) {
+        if jobs == liveJobs {
+            if change == .unchanged { return }
+            if case .assistantTail(let key) = change, let last = new.last, let at = outline.owner[new.count - 1] {
+                rows = new
+                if let key {
+                    outline.index.removeValue(forKey: items[at].key)
+                    outline.items[at].key = key
+                    outline.index[key] = at
+                }
+                outline.items[at].rows = [last]
+                let path = IndexPath(row: at, section: 0)
+                // UIKit can keep prepared cells just outside the viewport. Other rows read the new text on dequeue.
+                if table.cellForRow(at: path) != nil {
+                    UIView.performWithoutAnimation { table.reconfigureRows(at: [path]) }
+                }
+                refreshMatches()
+                return
+            }
+        }
         let old = items
         let port = following ? nil : viewport()
         let historyCount = old.count - liveJobs.count
@@ -2804,8 +2835,50 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         return table.findButton("transcriptImage") === image && image.configuration?.showsActivityIndicator == false
     }
 
+    private func smokeStream(_ original: Snapshot) -> String? {
+        var next = original
+        next.jobDetails = []
+        next.rows = (0..<100).map { i in
+            Row(role: "assistant", text: "**Step \(i)**: checking the build logs for the current release.", tool: nil, images: [])
+        }
+        let last = next.rows.count - 1
+        next.rows[last].text = "Checking"
+        apply(next)
+        table.scrollToRow(at: IndexPath(row: 30, section: 0), at: .top, animated: false)
+        table.layoutIfNeeded()
+        let offset = table.contentOffset
+        let before = table.reconfigured
+        for chunk in [" the **release** build logs.", " More output."] {
+            next.rows[last].text += chunk
+            apply(next, change: .between(rows, next.rows))
+        }
+        guard table.reconfigured == before else { return "reconfigured offscreen reply" }
+        guard table.contentOffset == offset else { return "stream moved reader from \(offset) to \(table.contentOffset)" }
+        let path = IndexPath(row: items.count - 1, section: 0)
+        table.scrollToRow(at: path, at: .bottom, animated: false)
+        table.layoutIfNeeded()
+        func shows(_ view: UIView, _ suffix: String) -> Bool {
+            if let text = view as? UITextView { return text.text.hasSuffix(suffix) }
+            return view.subviews.contains { shows($0, suffix) }
+        }
+        guard let cell = table.cellForRow(at: path), shows(cell, " More output.") else { return "stale stream" }
+        next.rows[last].text += " Done."
+        apply(next, change: .between(rows, next.rows))
+        table.layoutIfNeeded()
+        guard shows(cell, " Done.") else { return "visible stream stopped updating" }
+        table.scrollToRow(at: IndexPath(row: 30, section: 0), at: .top, animated: false)
+        table.layoutIfNeeded()
+        guard let previous = table.cellForRow(at: IndexPath(row: 30, section: 0)),
+              shows(previous, "Step 30: checking the build logs for the current release.") else { return "stale Markdown on return" }
+        table.scrollToRow(at: path, at: .bottom, animated: false)
+        table.layoutIfNeeded()
+        apply(original)
+        return nil
+    }
+
     func smokeRefresh() -> String? {
         guard var next = snap, let call = next.rows.firstIndex(where: { $0.tool != nil }) else { return "no tool call" }
+        if let issue = smokeStream(next) { return issue }
         next.rows[call].tool?.job = "bg_1"
         next.rows[call].tool?.liveJob = "Running · 1s"
         next.jobDetails = (1...3).map { n in

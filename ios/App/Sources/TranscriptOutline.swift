@@ -237,13 +237,17 @@ struct OutlineBuilder {
                     out.append("th:" + (i > 0 ? out[i - 1] : "start"))
                 }
             } else {
-                let base = "\(row.role):\(row.text.prefix(24))"
+                let base = messageKeyBase(row)
                 let n = seen[base, default: 0]
                 seen[base] = n + 1
                 out.append("\(base)#\(n)")
             }
         }
         return out
+    }
+
+    static func messageKeyBase(_ row: Row) -> String {
+        "\(row.role):\(row.text.prefix(24))"
     }
 
     private mutating func run() -> Outline {

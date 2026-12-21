@@ -8,6 +8,25 @@ enum Markdown {
         case table([[NSAttributedString]])
     }
 
+    private final class CachedParts {
+        let traits: UITraitCollection
+        let appContentSize: UIContentSizeCategory
+        let parts: [Part]
+
+        init(traits: UITraitCollection, appContentSize: UIContentSizeCategory, parts: [Part]) {
+            self.traits = traits
+            self.appContentSize = appContentSize
+            self.parts = parts
+        }
+    }
+
+    private static let partsCache: NSCache<NSData, CachedParts> = {
+        let cache = NSCache<NSData, CachedParts>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 256 << 10
+        return cache
+    }()
+
     /// The displayed strings in order, one per text part and one per table cell, for Find.
     static func segments(_ text: String) -> [String] {
         parts(text).flatMap { part -> [String] in
@@ -19,6 +38,23 @@ enum Markdown {
     }
 
     static func parts(_ text: String, color: UIColor = .label) -> [Part] {
+        guard Thread.isMainThread, color == .label, text.utf8.count <= 32 << 10 else {
+            return renderParts(text, color: color)
+        }
+        // String equality folds canonically equivalent spellings; rendered text preserves them.
+        let key = Data(text.utf8) as NSData
+        let traits = UITraitCollection.current
+        // Font metrics can fall back to the app setting outside a view's trait environment.
+        let appContentSize = MainActor.assumeIsolated { UIApplication.shared.preferredContentSizeCategory }
+        if let cached = partsCache.object(forKey: key), cached.traits == traits, cached.appContentSize == appContentSize {
+            return cached.parts
+        }
+        let parts = renderParts(text, color: color)
+        partsCache.setObject(CachedParts(traits: traits, appContentSize: appContentSize, parts: parts), forKey: key, cost: key.length)
+        return parts
+    }
+
+    private static func renderParts(_ text: String, color: UIColor) -> [Part] {
         var parts: [Part] = []
         var out = NSMutableAttributedString()
         var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
@@ -36,7 +72,7 @@ enum Markdown {
         func flushText() {
             flushParagraph()
             if out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
-            if out.length > 0 { parts.append(.text(out)) }
+            if out.length > 0 { parts.append(.text(NSAttributedString(attributedString: out))) }
             out = NSMutableAttributedString()
         }
         var i = 0
@@ -100,7 +136,8 @@ enum Markdown {
                 let style = NSMutableParagraphStyle()
                 style.alignment = alignments[column]
                 style.lineSpacing = 3
-                return inline(column < values.count ? values[column] : "", base: font, color: color, style: style)
+                let value = inline(column < values.count ? values[column] : "", base: font, color: color, style: style)
+                return NSAttributedString(attributedString: value)
             }
         }
         var rows = [row(header, font: bold(body))]
