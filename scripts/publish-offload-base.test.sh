@@ -158,17 +158,20 @@ ws_tar="$state/layers/$(printf '%s' "$main_digest_1" | tr ':' '_').tar.gz"
 deps_list=$(tar -tzf "$deps_tar")
 ws_list=$(tar -tzf "$ws_tar")
 
+prebuilt=$home/.mu-prebuilt-target
 printf '%s\n' "$deps_list" | grep -Fq "${cargo_home#/}/registry/src/serde/lib.rs" || fail "deps layer missing registry"
 printf '%s\n' "$deps_list" | grep -Fq "${cargo_home#/}/git/db/omp/HEAD" || fail "deps layer missing git"
-printf '%s\n' "$deps_list" | grep -Fq "${ws#/}/target/debug/build/serde/h2/out/libserde.rlib" || fail "deps layer missing third-party crate"
-printf '%s\n' "$deps_list" | grep -Fq "${ws#/}/target/debug/build/mu" && fail "deps layer must not contain workspace crate"
-printf '%s\n' "$deps_list" | grep -Fq "${ws#/}/target/debug/mu" && fail "deps layer must not contain workspace binary"
+printf '%s\n' "$deps_list" | grep -Fq "${prebuilt#/}/debug/build/serde/h2/out/libserde.rlib" || fail "deps layer missing third-party crate"
+printf '%s\n' "$deps_list" | grep -Fq "${prebuilt#/}/debug/build/mu" && fail "deps layer must not contain workspace crate"
+printf '%s\n' "$deps_list" | grep -Fq "${prebuilt#/}/debug/mu" && fail "deps layer must not contain workspace binary"
 
-printf '%s\n' "$ws_list" | grep -Fq "${ws#/}/target/debug/build/mu/h1/out/libmu.rlib" || fail "workspace layer missing workspace crate"
-printf '%s\n' "$ws_list" | grep -Fq "${ws#/}/target/debug/mu" || fail "workspace layer missing workspace binary"
-printf '%s\n' "$ws_list" | grep -Fq "${ws#/}/target/debug/.cargo-lock" || fail "workspace layer missing dotfile"
-printf '%s\n' "$ws_list" | grep -Fq "${ws#/}/target/debug/build/serde" && fail "workspace layer must not contain third-party crate"
+printf '%s\n' "$ws_list" | grep -Fq "${ws#/}/target" || fail "workspace layer missing target symlink"
+printf '%s\n' "$ws_list" | grep -Fq "${prebuilt#/}/debug/build/mu/h1/out/libmu.rlib" || fail "workspace layer missing workspace crate"
+printf '%s\n' "$ws_list" | grep -Fq "${prebuilt#/}/debug/mu" || fail "workspace layer missing workspace binary"
+printf '%s\n' "$ws_list" | grep -Fq "${prebuilt#/}/debug/.cargo-lock" || fail "workspace layer missing dotfile"
+printf '%s\n' "$ws_list" | grep -Fq "${prebuilt#/}/debug/build/serde" && fail "workspace layer must not contain third-party crate"
 printf '%s\n' "$ws_list" | grep -Fq "${cargo_home#/}/registry" && fail "workspace layer must not contain registry"
+[ -L "$ws/target" ] || fail "expected $ws/target to become a symlink to $prebuilt"
 
 ws_base_1=$(cat "$state/layers/$(printf '%s' "$main_digest_1" | tr ':' '_').base")
 [ "$ws_base_1" = "reg.test/offload-base/mu@$deps_digest_1" ] || fail "main-$arch base ($ws_base_1) != deps-$arch ($deps_digest_1)"
@@ -217,8 +220,8 @@ if [ "$arch" = amd64 ]; then
   deps_tar_4="$state/layers/sha256_$(printf '%064x' "$deps_seq_4").tar.gz"
   ws_tar_4="$state/layers/$(printf '%s' "$main_digest_4" | tr ':' '_').tar.gz"
 
-  tar -tzf "$deps_tar_4" | grep -Fq "${ws#/}/target/debug/build/gpui-dep/h3/out/libgpui.rlib" || fail "deps layer missing prewarmed gpui-dep"
-  tar -tzf "$ws_tar_4" | grep -Fq "${ws#/}/target/debug/build/mu-gui" && fail "workspace layer should exclude mu-gui when prewarming GUI deps"
+  tar -tzf "$deps_tar_4" | grep -Fq "${prebuilt#/}/debug/build/gpui-dep/h3/out/libgpui.rlib" || fail "deps layer missing prewarmed gpui-dep"
+  tar -tzf "$ws_tar_4" | grep -Fq "${prebuilt#/}/debug/build/mu-gui" && fail "workspace layer should exclude mu-gui when prewarming GUI deps"
 
   # Warm publish with same deps_key: prewarm hook must NOT run again.
   MU_OFFLOAD_WORKSPACE_CRATES=$'mu\nmu-gui' \
