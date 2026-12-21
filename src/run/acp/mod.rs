@@ -1,43 +1,36 @@
-//! `--acp`: Agent Client Protocol server over stdio (newline-delimited JSON-RPC).
+//! `--acp`: Agent Client Protocol server over stdio (v1 and v2 side by side via
+//! `agent-client-protocol`'s `AgentProtocolRouter`).
 //! One mu `Agent` per ACP session, so each session keeps its own working directory.
 
-mod client;
 mod commands;
-mod updates;
+mod router;
+mod shared;
+mod v1;
+mod v2;
 
 use crate::cli::select::pick_model;
 use crate::run::setup::{self, Setup};
+use agent_client_protocol::{Error, ErrorCode, v1 as acp_v1, v2 as acp_v2};
 use anyhow::{Result, anyhow};
-use client::Rpc;
 use commands::Parsed;
-use mu_agent::agent;
+use mu_agent::agent::{self, SystemPromptOverride};
 use mu_agent::handle::{AgentHandle, AgentSetup, Mode, build_agent};
 use mu_base::events::{AgentEvent, Command};
-use mu_base::message::{Image, UserInput};
+use mu_base::message::UserInput;
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
-use mu_base::roles;
-use mu_provider::model::pricing;
 use mu_session::session::list;
 use mu_session::session::owner::{self, Owner};
 use mu_tools::context::Context;
+use mu_tools::mcp::config::McpServer;
 use mu_tools::plugin::host::PluginHost;
-use serde_json::{Value, json};
+use router::{Inbound, Wire};
+use shared::{ListedSession, PAGE, mode_id, model_target, modes, page};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use updates::{Jobs, Stream, translate_with};
-
-const PARSE_ERROR: i64 = -32700;
-const INVALID_REQUEST: i64 = -32600;
-const METHOD_NOT_FOUND: i64 = -32601;
-const INVALID_PARAMS: i64 = -32602;
-const INTERNAL: i64 = -32603;
-/// Sessions per `session/list` page.
-const PAGE: usize = 100;
 
 pub fn run(model: Option<String>, thinking: Option<Thinking>, permissions: Option<PermissionMode>) -> Result<i32> {
     mu_session::session::owner::set_run_info(mu_session::session::owner::RunKind::Acp, None);
@@ -50,79 +43,6 @@ pub fn run(model: Option<String>, thinking: Option<Thinking>, permissions: Optio
     Ok(0)
 }
 
-fn send(v: &Value) {
-    let mut out = std::io::stdout().lock();
-    let _ = serde_json::to_writer(&mut out, v);
-    let _ = out.write_all(b"\n");
-    let _ = out.flush();
-}
-
-fn respond(id: &Value, result: Value) {
-    send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
-}
-
-fn fail(id: &Value, code: i64, msg: impl Into<String>) {
-    send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg.into()}}));
-}
-
-fn update(sid: &str, u: Value) {
-    send(&json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}}));
-}
-
-fn spawn_stdin() -> UnboundedReceiver<Value> {
-    use mu_common::rpc::{Framed, Line};
-    let (tx, rx) = unbounded_channel();
-    tokio::task::spawn_local(async move {
-        let mut input = Framed::new(tokio::io::BufReader::new(tokio::io::stdin()));
-        while let Some(line) = input.next_line().await {
-            match line {
-                Line::Value(v) => {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
-                }
-                Line::Bad(e) => fail(&Value::Null, PARSE_ERROR, format!("parse error: {e}")),
-            }
-        }
-    });
-    rx
-}
-
-/// The model id a `model` request waits for: an advertised id as is, or a role selector
-/// (`@slow`, `@slow:high`) resolved the way `--model` is. Fails at once for anything else.
-fn model_target(
-    value: &str,
-    models: &[String],
-    resolve: impl Fn(&str) -> Result<String, String>,
-) -> Result<String, String> {
-    if models.iter().any(|m| m == value) {
-        Ok(value.into())
-    } else if value.starts_with('@') {
-        resolve(value)
-    } else {
-        Err(format!("unknown model {value}"))
-    }
-}
-
-/// A `session/set_config_option` or `session/set_mode` waiting for the agent to confirm.
-struct Pending {
-    id: Value,
-    /// `model`, `thinking`, `mode` (answers with the options) or `set_mode` (answers with `{}`).
-    config: String,
-    value: String,
-}
-
-/// The modes a session offers: id, name, description. `default` is no mode; the rest are the `command` modes.
-fn modes(ctx: &Context) -> Vec<(String, String, String)> {
-    let mut out = vec![("default".to_string(), "Default".to_string(), "Read, edit and run commands".to_string())];
-    out.extend(ctx.modes.iter().filter(|m| m.command).map(|m| (m.name.clone(), m.title(), m.description.clone())));
-    out
-}
-
-fn mode_id(mode: Option<&str>) -> &str {
-    mode.unwrap_or("default")
-}
-
 /// What the client was last told about the session.
 #[derive(Clone, PartialEq)]
 struct Advertised {
@@ -131,27 +51,58 @@ struct Advertised {
     mode: Option<String>,
 }
 
+enum PendingReply {
+    V1Config(acp_v1::Responder<acp_v1::schema::SetSessionConfigOptionResponse>),
+    V1Mode(acp_v1::Responder<acp_v1::schema::SetSessionModeResponse>),
+    V2Config(acp_v2::Responder<acp_v2::schema::SetSessionConfigOptionResponse>),
+}
+
+impl PendingReply {
+    fn fail(self, err: Error) {
+        match self {
+            Self::V1Config(r) => {
+                let _ = r.respond_with_error(err);
+            }
+            Self::V1Mode(r) => {
+                let _ = r.respond_with_error(err);
+            }
+            Self::V2Config(r) => {
+                let _ = r.respond_with_error(err);
+            }
+        }
+    }
+}
+
+/// A `session/set_config_option` or v1 `session/set_mode` waiting for the agent to confirm.
+struct PendingCfg {
+    reply: PendingReply,
+    config: String,
+    value: String,
+}
+
 struct Session {
     cmd: UnboundedSender<Command>,
     cwd: PathBuf,
     ctx: Rc<Context>,
     host: Rc<PluginHost>,
     task: tokio::task::JoinHandle<()>,
-    /// Request id of the `session/prompt` in flight.
-    prompt: Option<Value>,
+    /// v1 `session/prompt` in flight.
+    v1_prompt: Option<acp_v1::Responder<acp_v1::schema::PromptResponse>>,
     /// The turn ended on a fatal error, and the message of the last error.
     failed: bool,
     last_error: Option<String>,
-    /// Reply text has streamed since the last block or turn ended: a retry then starts a visibly new reply.
+    /// Reply text has streamed since the last block or turn ended: a retry starts a visibly new reply.
     streamed: bool,
-    pending_cfg: Option<Pending>,
+    pending_cfg: Option<PendingCfg>,
     models: Vec<String>,
     advertised: Advertised,
     used: Option<u64>,
     title: Option<String>,
-    /// Output of running tools and jobs, and the jobs the client has been told about.
-    stream: Stream,
-    jobs: Jobs,
+    /// v1 throttled tool output and background job state.
+    v1_stream: v1::Stream,
+    v1_jobs: v1::Jobs,
+    /// v2 prompt queue, message ids, display terminals, background work and client request tracking.
+    v2: v2::SessionV2,
     /// The modes' exit tools.
     mode_tools: Vec<String>,
     /// The exit tool call in flight, which the review request refers to.
@@ -162,79 +113,87 @@ struct Session {
 }
 
 impl Session {
-    fn config_options(&self) -> Value {
-        // The configured roles come first, each saying what it is for; choosing one switches to
-        // the model it names, as `--model @role` does.
-        let agents: Vec<(&str, &[String])> =
-            self.ctx.agents.iter().map(|a| (a.name.as_str(), a.model.as_slice())).collect();
-        let mut models: Vec<Value> = roles::views(&self.providers.cfg(), &agents)
-            .into_iter()
-            .filter_map(|r| {
-                let v = r.value.as_ref()?;
-                let name = format!("@{}", r.name);
-                Some(json!({"value": name, "name": name, "description": format!("{} · {v}", r.purpose)}))
-            })
-            .collect();
-        models.extend(self.models.iter().map(|m| json!({"value": m, "name": pricing::display_name(m)})));
-        let levels: Vec<Value> = Thinking::NAMES.iter().map(|n| json!({"value": n, "name": n})).collect();
-        let modes: Vec<Value> =
-            modes(&self.ctx).iter().map(|(id, name, d)| json!({"value": id, "name": name, "description": d})).collect();
-        let current = mode_id(self.advertised.mode.as_deref());
-        json!([
-            {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": current, "options": modes},
-            {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": self.advertised.model, "options": models},
-            {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select", "currentValue": self.advertised.thinking, "options": levels},
-        ])
+    fn is_busy(&self) -> bool {
+        self.v1_prompt.is_some() || self.v2.active_turn || self.pending_cfg.is_some()
     }
 
-    fn modes(&self) -> Value {
-        let available: Vec<Value> =
-            modes(&self.ctx).iter().map(|(id, name, d)| json!({"id": id, "name": name, "description": d})).collect();
-        json!({"currentModeId": mode_id(self.advertised.mode.as_deref()), "availableModes": available})
+    fn v1_config_options(&self) -> Vec<acp_v1::schema::SessionConfigOption> {
+        v1::config_options(
+            &self.ctx,
+            &self.providers,
+            &self.models,
+            &self.advertised.model,
+            &self.advertised.thinking,
+            self.advertised.mode.as_deref(),
+        )
     }
 
-    fn command_list(&self) -> Value {
-        json!({"sessionUpdate": "available_commands_update", "availableCommands": commands::available(&self.ctx)})
+    fn v2_config_options(&self) -> Vec<acp_v2::schema::SessionConfigOption> {
+        v2::config_options(
+            &self.ctx,
+            &self.providers,
+            &self.models,
+            &self.advertised.model,
+            &self.advertised.thinking,
+            self.advertised.mode.as_deref(),
+        )
     }
 }
 
-struct Server {
-    model: Option<String>,
-    thinking: Option<Thinking>,
-    /// `--permissions`, applied to every session this server opens.
-    permissions: Option<PermissionMode>,
-    /// The client advertised `session.notices`.
-    notices: bool,
-    /// The client can show an `elicitation/create` form, so the model may use `ask`.
-    elicit: bool,
-    sessions: HashMap<String, Session>,
-    ev_tx: UnboundedSender<(String, u64, AgentEvent)>,
-    next_epoch: u64,
-    /// Results of work that runs in its own task instead of inline in the request loop (opening sessions,
-    /// listing, model lists).
-    done_tx: UnboundedSender<Done>,
-    /// Requests the agent makes of the client.
-    rpc: Rpc,
+enum OpenReply {
+    V1New(acp_v1::Responder<acp_v1::schema::NewSessionResponse>),
+    V1Load(acp_v1::Responder<acp_v1::schema::LoadSessionResponse>),
+    V1Resume(acp_v1::Responder<acp_v1::schema::ResumeSessionResponse>),
+    V2New(acp_v2::Responder<acp_v2::schema::NewSessionResponse>),
+    V2Resume(acp_v2::Responder<acp_v2::schema::ResumeSessionResponse>),
 }
 
-/// What a background task hands back to the request loop.
+impl OpenReply {
+    fn fail(self, err: Error) {
+        match self {
+            Self::V1New(r) => {
+                let _ = r.respond_with_error(err);
+            }
+            Self::V1Load(r) => {
+                let _ = r.respond_with_error(err);
+            }
+            Self::V1Resume(r) => {
+                let _ = r.respond_with_error(err);
+            }
+            Self::V2New(r) => {
+                let _ = r.respond_with_error(err);
+            }
+            Self::V2Resume(r) => {
+                let _ = r.respond_with_error(err);
+            }
+        }
+    }
+}
+
+enum ListReply {
+    V1(acp_v1::Responder<acp_v1::schema::ListSessionsResponse>),
+    V2(acp_v2::Responder<acp_v2::schema::ListSessionsResponse>),
+}
+
+impl ListReply {
+    fn fail(self, err: Error) {
+        match self {
+            Self::V1(r) => {
+                let _ = r.respond_with_error(err);
+            }
+            Self::V2(r) => {
+                let _ = r.respond_with_error(err);
+            }
+        }
+    }
+}
+
 enum Done {
-    Opened {
-        id: Value,
-        /// `session/new` (answers with the id) as opposed to load/resume.
-        new: bool,
-        result: Result<Box<Opened>>,
-    },
-    Models {
-        sid: String,
-        epoch: u64,
-        models: Vec<String>,
-    },
-    Listed {
-        id: Value,
-        sessions: Vec<Value>,
-        next: Option<String>,
-    },
+    Opened { reply: OpenReply, result: Result<Box<Opened>> },
+    Models { sid: String, epoch: u64, models: Vec<String> },
+    Listed { reply: ListReply, rows: Vec<ListedSession>, next: Option<String> },
+    V2ClientReqFinished { sid: String, epoch: u64, req_id: acp_v2::schema::RequestId },
+    V2Closed { responder: acp_v2::Responder<acp_v2::schema::CloseSessionResponse> },
 }
 
 struct Opened {
@@ -245,27 +204,43 @@ struct Opened {
     providers: Rc<mu_provider::provider::client::Providers>,
 }
 
+struct Server {
+    model: Option<String>,
+    thinking: Option<Thinking>,
+    permissions: Option<PermissionMode>,
+    wire: Option<Wire>,
+    /// v1 client advertised `session.notices`.
+    notices: bool,
+    /// Client advertised `elicitation.form`, so the model may use `ask`.
+    elicit: bool,
+    sessions: HashMap<String, Session>,
+    ev_tx: UnboundedSender<(String, u64, AgentEvent)>,
+    next_epoch: u64,
+    done_tx: UnboundedSender<Done>,
+}
+
 async fn serve(model: Option<String>, thinking: Option<Thinking>, permissions: Option<PermissionMode>) {
-    let mut input = spawn_stdin();
+    let (in_tx, mut in_rx) = unbounded_channel();
     let (ev_tx, mut ev_rx) = unbounded_channel();
     let (done_tx, mut done_rx) = unbounded_channel();
+    let transport = tokio::task::spawn_local(router::serve_stdio(in_tx));
     let mut srv = Server {
         model,
         thinking,
         permissions,
+        wire: None,
         notices: false,
         elicit: false,
         sessions: HashMap::new(),
         ev_tx,
         next_epoch: 0,
         done_tx,
-        rpc: Rpc::new(Rc::new(send)),
     };
     loop {
         let due = srv.next_flush();
         tokio::select! {
-            m = input.recv() => match m {
-                Some(v) => srv.handle(v).await,
+            m = in_rx.recv() => match m {
+                Some(msg) => srv.handle(msg),
                 None => break,
             },
             Some((sid, epoch, e)) = ev_rx.recv() => srv.on_event(&sid, epoch, e),
@@ -279,241 +254,547 @@ async fn serve(model: Option<String>, thinking: Option<Thinking>, permissions: O
         }
     }
     srv.shutdown().await;
+    let _ = transport.await;
 }
 
-/// A notice to the user. A client that takes `notice` updates gets one; any other gets the text
-/// as an italic line of the reply while a prompt runs (a notice must not be lost, and outside a
-/// prompt there is no reply to put it in), and stderr always.
-fn notice(enabled: bool, in_turn: bool, sid: &str, severity: &str, msg: String) {
-    if enabled {
-        update(sid, json!({"sessionUpdate": "notice", "severity": severity, "title": msg}));
-        return;
+fn check_cwd(cwd: &Path) -> Result<PathBuf, Error> {
+    if cwd.is_absolute() && cwd.is_dir() {
+        Ok(cwd.to_path_buf())
+    } else {
+        Err(err_msg(ErrorCode::INVALID_PARAMS, "cwd must be an absolute path to an existing directory"))
     }
-    eprintln!("{msg}");
-    if in_turn {
-        update(
-            sid,
-            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("\n\n*{msg}*\n\n")}}),
-        );
+}
+
+fn parse_cursor(cursor: Option<&str>) -> Result<usize, Error> {
+    match cursor {
+        None => Ok(0),
+        Some(c) => c.parse::<usize>().map_err(|_| err_msg(ErrorCode::INVALID_PARAMS, "invalid cursor")),
     }
+}
+
+fn err_msg(code: ErrorCode, msg: impl Into<String>) -> Error {
+    Error::new(code, msg)
 }
 
 impl Server {
-    async fn handle(&mut self, msg: Value) {
-        let id = msg.get("id").filter(|v| !v.is_null()).cloned();
-        let Some(method) = msg["method"].as_str() else {
-            // A response to a request of ours (plan approval, a question) has an id and no method.
-            // Anything else with an id is a malformed request and gets an answer.
-            if let Some(id) = id {
-                if msg.get("result").is_some() || msg.get("error").is_some() {
-                    let reply = match msg.get("result") {
-                        Some(r) => Ok(r.clone()),
-                        None => Err(msg["error"].clone()),
-                    };
-                    self.rpc.resolve(&id, reply);
-                } else {
-                    fail(&id, INVALID_REQUEST, "request has no method");
-                }
+    fn handle(&mut self, msg: Inbound) {
+        match msg {
+            // ==================== ACP v1 ====================
+            Inbound::V1Initialize(req, responder, cx) => {
+                self.notices = req
+                    .client_capabilities
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("session"))
+                    .and_then(|s| s.get("notices"))
+                    .is_some_and(|v| v.is_object())
+                    || serde_json::to_value(&req.client_capabilities)
+                        .ok()
+                        .and_then(|v| v.get("session")?.get("notices").map(|n| n.is_object()))
+                        .unwrap_or(false);
+                self.elicit = req.client_capabilities.elicitation.as_ref().is_some_and(|e| e.form.is_some());
+                self.wire = Some(Wire::V1(cx));
+                let _ = responder.respond(v1::initialize_response());
             }
-            return;
-        };
-        let p = &msg["params"];
-        let sid = p["sessionId"].as_str().unwrap_or("");
-        match (method, id) {
-            ("initialize", Some(id)) => {
-                // Only v1 is spoken, and the answer names it whatever version was asked for, 0 included.
-                if p["protocolVersion"].as_u64().is_none() {
-                    return fail(&id, INVALID_PARAMS, "protocolVersion must be a non-negative integer");
-                }
-                self.notices = p["clientCapabilities"]["session"]["notices"].is_object();
-                self.elicit = p["clientCapabilities"]["elicitation"]["form"].is_object();
-                respond(
-                    &id,
-                    json!({
-                        "protocolVersion": 1,
-                        "agentCapabilities": {
-                            "loadSession": true,
-                            "promptCapabilities": {"image": true, "embeddedContext": true},
-                            "sessionCapabilities": {"list": {}, "resume": {}, "close": {}, "delete": {}},
-                        },
-                        "agentInfo": {"name": "mu", "title": "mu", "version": env!("CARGO_PKG_VERSION")},
-                        "authMethods": [],
-                    }),
-                );
-            }
-            ("session/new", Some(id)) => {
-                let Some(cwd) = self.cwd_param(&id, p) else { return };
-                self.spawn_open(id, cwd, None, false, true);
-            }
-            ("session/list", Some(id)) => {
-                let want = match p.get("cwd").filter(|c| !c.is_null()) {
-                    None => None,
-                    Some(c) => match c.as_str().map(PathBuf::from).filter(|c| c.is_absolute()) {
-                        Some(c) => Some(c),
-                        None => return fail(&id, INVALID_PARAMS, "cwd must be an absolute path"),
-                    },
-                };
-                let offset = match p.get("cursor").filter(|c| !c.is_null()) {
-                    None => 0,
-                    Some(c) => match c.as_str().and_then(|s| s.parse::<usize>().ok()) {
-                        Some(o) => o,
-                        None => return fail(&id, INVALID_PARAMS, "invalid cursor"),
-                    },
-                };
-                let home = std::env::current_dir().unwrap_or_default();
-                let done = self.done_tx.clone();
-                // Newest first by file name; only as many files as the page needs are read. Off the request loop.
-                let work = tokio::task::spawn_blocking(move || {
-                    let total: Vec<Value> = list::list_recent(&home, want.as_deref(), offset.saturating_add(PAGE + 1))
-                        .into_iter()
-                        .filter_map(|s| {
-                            let cwd = s.cwd.clone().filter(|c| c.is_absolute())?;
-                            let updated =
-                                jiff::Timestamp::try_from(s.modified).ok()?.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-                            let title = s.title.or_else(|| Some(s.first_prompt.clone()).filter(|t| !t.is_empty()));
-                            Some(json!({"sessionId": list::id_of(&s.path), "cwd": cwd, "title": title, "updatedAt": updated}))
-                        })
-                        .collect();
-                    page(total, offset)
-                });
-                tokio::task::spawn_local(async move {
-                    match work.await {
-                        Ok((sessions, next)) => {
-                            let _ = done.send(Done::Listed { id, sessions, next });
-                        }
-                        Err(e) => fail(&id, INTERNAL, format!("listing failed: {e}")),
+            Inbound::V1NewSession(req, responder) => {
+                let cwd = match check_cwd(&req.cwd) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
                     }
-                });
+                };
+                let mcp = match v1::parse_mcp_servers(req.mcp_servers) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let sp = match v1::parse_system_prompt(req.system_prompt) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                self.spawn_open(OpenReply::V1New(responder), cwd, None, false, mcp, sp);
             }
-            ("session/load" | "session/resume", Some(id)) => {
-                let Some(cwd) = self.cwd_param(&id, p) else { return };
-                let path = match list::find_id(&cwd, sid) {
+            Inbound::V1ListSessions(req, responder) => {
+                let want = match req.cwd {
+                    None => None,
+                    Some(c) if c.is_absolute() => Some(c),
+                    Some(_) => {
+                        let _ = responder
+                            .respond_with_error(err_msg(ErrorCode::INVALID_PARAMS, "cwd must be an absolute path"));
+                        return;
+                    }
+                };
+                let offset = match parse_cursor(req.cursor.as_deref()) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                self.spawn_list(ListReply::V1(responder), want, offset);
+            }
+            Inbound::V1LoadSession(req, responder) => {
+                let cwd = match check_cwd(&req.cwd) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let mcp = match v1::parse_mcp_servers(req.mcp_servers) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let sp = match v1::parse_system_prompt(req.system_prompt) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let path = match list::find_id(&cwd, req.session_id.0.as_ref()) {
                     Ok(p) => p,
-                    Err(e) => return fail(&id, INVALID_PARAMS, e.to_string()),
+                    Err(e) => {
+                        let _ = responder.respond_with_error(err_msg(ErrorCode::INVALID_PARAMS, e.to_string()));
+                        return;
+                    }
                 };
                 if self.sessions.contains_key(&list::id_of(&path)) {
-                    return fail(&id, INVALID_REQUEST, "session is already open");
+                    let _ =
+                        responder.respond_with_error(err_msg(ErrorCode::INVALID_REQUEST, "session is already open"));
+                    return;
                 }
-                self.spawn_open(id, cwd, Some(path), method == "session/load", false);
+                self.spawn_open(OpenReply::V1Load(responder), cwd, Some(path), true, mcp, sp);
             }
-            ("session/prompt", Some(id)) => self.prompt(id, sid, &p["prompt"]),
-            ("session/cancel", _) => {
-                if let Some(s) = self.sessions.get(sid) {
-                    let _ = s.cmd.send(Command::Cancel);
-                }
-            }
-            // The prompt answers with `cancelled`, which a cancelled request may do.
-            ("$/cancel_request", _) => {
-                if let Some(s) = self.sessions.values().find(|s| s.prompt.as_ref() == p.get("requestId")) {
-                    let _ = s.cmd.send(Command::Cancel);
-                }
-            }
-            ("session/set_config_option", Some(id)) => {
-                let (config, value) = (p["configId"].as_str().unwrap_or(""), p["value"].as_str().unwrap_or(""));
-                self.set_config(id, sid, config, value, config);
-            }
-            ("session/set_mode", Some(id)) => {
-                self.set_config(id, sid, "mode", p["modeId"].as_str().unwrap_or(""), "set_mode");
-            }
-            ("session/close", Some(id)) => {
-                if self.close(sid) {
-                    respond(&id, json!({}));
-                } else {
-                    fail(&id, INVALID_PARAMS, "unknown session");
-                }
-            }
-            // Gone from `session/list`: the file is removed. A session that is not there is deleted already.
-            ("session/delete", Some(id)) => {
-                self.close(sid);
-                let cwd = std::env::current_dir().unwrap_or_default();
-                match list::find_id(&cwd, sid) {
-                    Ok(path) => {
-                        // This server's own session is closed above; anything else open is someone else's.
-                        match owner::owner(&path) {
-                            Owner::Free => {}
-                            Owner::Live { pid, .. } if pid == std::process::id() => {}
-                            Owner::Live { pid, .. } => {
-                                return fail(&id, INVALID_REQUEST, format!("session is open in process {pid}"));
-                            }
-                            Owner::Unknown => return fail(&id, INVALID_REQUEST, "session is in use"),
-                        }
-                        match std::fs::remove_file(&path) {
-                            Ok(()) => respond(&id, json!({})),
-                            Err(e) => fail(&id, INTERNAL, format!("cannot delete the session: {e}")),
-                        }
+            Inbound::V1ResumeSession(req, responder) => {
+                let cwd = match check_cwd(&req.cwd) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
                     }
-                    Err(_) => respond(&id, json!({})),
+                };
+                let mcp = match v1::parse_mcp_servers(req.mcp_servers) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let sp = match v1::parse_system_prompt(req.system_prompt) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let path = match list::find_id(&cwd, req.session_id.0.as_ref()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(err_msg(ErrorCode::INVALID_PARAMS, e.to_string()));
+                        return;
+                    }
+                };
+                if self.sessions.contains_key(&list::id_of(&path)) {
+                    let _ =
+                        responder.respond_with_error(err_msg(ErrorCode::INVALID_REQUEST, "session is already open"));
+                    return;
+                }
+                self.spawn_open(OpenReply::V1Resume(responder), cwd, Some(path), false, mcp, sp);
+            }
+            Inbound::V1Prompt(req, responder) => {
+                self.v1_prompt(req.session_id.0.as_ref(), &req.prompt, responder);
+            }
+            Inbound::V1SetConfigOption(req, responder) => {
+                let value = match req.value {
+                    acp_v1::schema::SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
+                    acp_v1::schema::SessionConfigOptionValue::Boolean { value } => value.to_string(),
+                    _ => {
+                        let _ = responder
+                            .respond_with_error(err_msg(ErrorCode::INVALID_PARAMS, "unsupported config value"));
+                        return;
+                    }
+                };
+                self.set_config(
+                    req.session_id.0.as_ref(),
+                    req.config_id.0.as_ref(),
+                    &value,
+                    PendingReply::V1Config(responder),
+                    false,
+                );
+            }
+            Inbound::V1SetMode(req, responder) => {
+                self.set_config(
+                    req.session_id.0.as_ref(),
+                    "mode",
+                    req.mode_id.0.as_ref(),
+                    PendingReply::V1Mode(responder),
+                    false,
+                );
+            }
+            Inbound::V1CloseSession(req, responder) => {
+                if self.close_v1(req.session_id.0.as_ref()) {
+                    let _ = responder.respond(acp_v1::schema::CloseSessionResponse::new());
+                } else {
+                    let _ = responder.respond_with_error(err_msg(ErrorCode::INVALID_PARAMS, "unknown session"));
                 }
             }
-            (m, Some(id)) => fail(&id, METHOD_NOT_FOUND, format!("method not found: {m}")),
-            _ => {}
+            Inbound::V1DeleteSession(req, responder) => {
+                let sid = req.session_id.0.as_ref();
+                self.close_v1(sid);
+                match delete_session_file(sid) {
+                    Ok(()) => {
+                        let _ = responder.respond(acp_v1::schema::DeleteSessionResponse::new());
+                    }
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                    }
+                }
+            }
+            Inbound::V1Cancel(notif) => {
+                if let Some(s) = self.sessions.get(notif.session_id.0.as_ref()) {
+                    let _ = s.cmd.send(Command::Cancel);
+                }
+            }
+            Inbound::V1CancelRequest(notif) => {
+                if let Some(s) =
+                    self.sessions.values().find(|s| s.v1_prompt.as_ref().is_some_and(|p| *p.id() == notif.request_id))
+                {
+                    let _ = s.cmd.send(Command::Cancel);
+                }
+            }
+
+            // ==================== ACP v2 ====================
+            Inbound::V2Initialize(req, responder, cx) => {
+                self.elicit = req.capabilities.elicitation.as_ref().is_some_and(|e| e.form.is_some());
+                self.wire = Some(Wire::V2(cx));
+                let _ = responder.respond(v2::initialize_response());
+            }
+            Inbound::V2NewSession(req, responder) => {
+                let cwd = match check_cwd(req.cwd.0.as_path()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let mcp = match v2::parse_mcp_servers(req.mcp_servers) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let sp = match v2::parse_system_prompt(req.system_prompt) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                self.spawn_open(OpenReply::V2New(responder), cwd, None, false, mcp, sp);
+            }
+            Inbound::V2ListSessions(req, responder) => {
+                let want = req.cwd.map(|p| p.0);
+                let offset = match parse_cursor(req.cursor.as_ref().map(|c| c.0.as_ref())) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                self.spawn_list(ListReply::V2(responder), want, offset);
+            }
+            Inbound::V2ResumeSession(req, responder) => {
+                let sid = req.session_id.0.as_ref();
+                let cwd = match check_cwd(req.cwd.0.as_path()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let mcp = match v2::parse_mcp_servers(req.mcp_servers) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let sp = match v2::parse_system_prompt(req.system_prompt) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let replay = matches!(req.replay_from, Some(acp_v2::schema::ReplayFrom::Start(_)));
+                let path = match list::find_id(&cwd, sid) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = responder.respond_with_error(v2::session_not_found(sid));
+                        return;
+                    }
+                };
+                if self.sessions.contains_key(&list::id_of(&path)) {
+                    let _ =
+                        responder.respond_with_error(err_msg(ErrorCode::INVALID_REQUEST, "session is already open"));
+                    return;
+                }
+                self.spawn_open(OpenReply::V2Resume(responder), cwd, Some(path), replay, mcp, sp);
+            }
+            Inbound::V2Prompt(req, responder) => {
+                self.v2_prompt(req.session_id.0.as_ref(), req.prompt, responder);
+            }
+            Inbound::V2SetConfigOption(req, responder) => {
+                let value = match req.value {
+                    acp_v2::schema::SessionConfigOptionValue::Id { value } => value.0.to_string(),
+                    acp_v2::schema::SessionConfigOptionValue::Boolean { value } => value.to_string(),
+                    _ => {
+                        let _ = responder
+                            .respond_with_error(err_msg(ErrorCode::INVALID_PARAMS, "unsupported config value"));
+                        return;
+                    }
+                };
+                self.set_config(
+                    req.session_id.0.as_ref(),
+                    req.config_id.0.as_ref(),
+                    &value,
+                    PendingReply::V2Config(responder),
+                    true,
+                );
+            }
+            Inbound::V2CloseSession(req, responder) => {
+                let sid = req.session_id.0.as_ref();
+                let Some(mut s) = self.sessions.remove(sid) else {
+                    let _ = responder.respond_with_error(v2::session_not_found(sid));
+                    return;
+                };
+                if let Some(Wire::V2(cx)) = &self.wire {
+                    s.v2.cancel_pending_client_reqs(cx);
+                }
+                s.v2.cancel_held_prompts();
+                if let Some(p) = s.pending_cfg.take() {
+                    p.reply.fail(err_msg(ErrorCode::INTERNAL_ERROR, "session closed"));
+                }
+                let _ = s.cmd.send(Command::KillJobs(None));
+                let _ = s.cmd.send(Command::Cancel);
+                let _ = s.cmd.send(Command::Exit);
+                let done = self.done_tx.clone();
+                tokio::task::spawn_local(async move {
+                    let _ = s.task.await;
+                    s.host.shutdown_all().await;
+                    let _ = done.send(Done::V2Closed { responder });
+                });
+            }
+            Inbound::V2DeleteSession(req, responder) => {
+                let sid = req.session_id.0.as_ref();
+                if let Some(mut s) = self.sessions.remove(sid) {
+                    if let Some(Wire::V2(cx)) = &self.wire {
+                        s.v2.cancel_pending_client_reqs(cx);
+                    }
+                    s.v2.cancel_held_prompts();
+                    let _ = s.cmd.send(Command::KillJobs(None));
+                    let _ = s.cmd.send(Command::Cancel);
+                    let _ = s.cmd.send(Command::Exit);
+                    tokio::task::spawn_local(async move {
+                        let _ = s.task.await;
+                        s.host.shutdown_all().await;
+                    });
+                }
+                match delete_session_file(sid) {
+                    Ok(()) => {
+                        let _ = responder.respond(acp_v2::schema::DeleteSessionResponse::new());
+                    }
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                    }
+                }
+            }
+            Inbound::V2CancelToolCall(req, responder) => {
+                let sid = req.session_id.0.as_ref();
+                let Some(s) = self.sessions.get(sid) else {
+                    let _ = responder.respond_with_error(v2::session_not_found(sid));
+                    return;
+                };
+                match s.v2.cancellable_tool_call(req.tool_call_id.0.as_ref()) {
+                    Some(job_name) => {
+                        let _ = s.cmd.send(Command::KillJobs(Some(job_name)));
+                        let _ = responder.respond(acp_v2::schema::CancelToolCallResponse::new());
+                    }
+                    None => {
+                        let _ = responder.respond_with_error(err_msg(
+                            ErrorCode::INVALID_PARAMS,
+                            "tool call is unknown, finished, or not cancellable",
+                        ));
+                    }
+                }
+            }
+            Inbound::V2CancelTerminal(req, responder) => {
+                let sid = req.session_id.0.as_ref();
+                let Some(s) = self.sessions.get(sid) else {
+                    let _ = responder.respond_with_error(v2::session_not_found(sid));
+                    return;
+                };
+                match s.v2.cancellable_terminal(req.terminal_id.0.as_ref()) {
+                    Some(job_name) => {
+                        let _ = s.cmd.send(Command::KillJobs(Some(job_name)));
+                        let _ = responder.respond(acp_v2::schema::CancelTerminalResponse::new());
+                    }
+                    None => {
+                        let _ = responder.respond_with_error(err_msg(
+                            ErrorCode::INVALID_PARAMS,
+                            "terminal is unknown, finished, or not cancellable",
+                        ));
+                    }
+                }
+            }
+            Inbound::V2Cancel(notif) => {
+                if let Some(s) = self.sessions.get_mut(notif.session_id.0.as_ref()) {
+                    if let Some(Wire::V2(cx)) = &self.wire {
+                        s.v2.cancel_pending_client_reqs(cx);
+                    }
+                    s.v2.cancel_held_prompts();
+                    let _ = s.cmd.send(Command::Cancel);
+                }
+            }
+            Inbound::V2CancelRequest(notif) => {
+                for s in self.sessions.values_mut() {
+                    if s.v2.cancel_held_by_id(&notif.request_id) {
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    fn cwd_param(&self, id: &Value, p: &Value) -> Option<PathBuf> {
-        let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or(""));
-        if cwd.is_absolute() && cwd.is_dir() {
-            Some(cwd)
-        } else {
-            fail(id, INVALID_PARAMS, "cwd must be an absolute path to an existing directory");
-            None
-        }
+    fn spawn_list(&self, reply: ListReply, want: Option<PathBuf>, offset: usize) {
+        let home = std::env::current_dir().unwrap_or_default();
+        let done = self.done_tx.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let total: Vec<ListedSession> = list::list_recent(&home, want.as_deref(), offset.saturating_add(PAGE + 1))
+                .into_iter()
+                .filter_map(|s| {
+                    let cwd = s.cwd.clone().filter(|c| c.is_absolute())?;
+                    let updated_at =
+                        jiff::Timestamp::try_from(s.modified).ok()?.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+                    let title = s.title.or_else(|| Some(s.first_prompt.clone()).filter(|t| !t.is_empty()));
+                    Some(ListedSession { id: list::id_of(&s.path), cwd, title, updated_at })
+                })
+                .collect();
+            page(total, offset)
+        });
+        tokio::task::spawn_local(async move {
+            match work.await {
+                Ok((rows, next)) => {
+                    let _ = done.send(Done::Listed { reply, rows, next });
+                }
+                Err(e) => reply.fail(err_msg(ErrorCode::INTERNAL_ERROR, format!("listing failed: {e}"))),
+            }
+        });
     }
 
-    /// `session/prompt`: a command at the start of the text runs as one, anything else goes to the model.
-    fn prompt(&mut self, id: Value, sid: &str, blocks: &Value) {
-        let Some(s) = self.sessions.get_mut(sid) else { return fail(&id, INVALID_PARAMS, "unknown session") };
-        if s.prompt.is_some() {
-            return fail(&id, INVALID_REQUEST, "a prompt is already running");
+    fn v1_prompt(
+        &mut self,
+        sid: &str,
+        blocks: &[acp_v1::schema::ContentBlock],
+        responder: acp_v1::Responder<acp_v1::schema::PromptResponse>,
+    ) {
+        let Some(s) = self.sessions.get_mut(sid) else {
+            let _ = responder.respond_with_error(err_msg(ErrorCode::INVALID_PARAMS, "unknown session"));
+            return;
+        };
+        if s.v1_prompt.is_some() {
+            let _ = responder.respond_with_error(err_msg(ErrorCode::INVALID_REQUEST, "a prompt is already running"));
+            return;
         }
-        let input = user_input(blocks);
-        let end_turn = |id: &Value| respond(id, json!({"stopReason": "end_turn"}));
+        let input = v1::flatten_blocks(blocks);
+        let end_turn = |r: acp_v1::Responder<acp_v1::schema::PromptResponse>| {
+            let _ = r.respond(acp_v1::schema::PromptResponse::new(acp_v1::schema::StopReason::EndTurn));
+        };
         match commands::parse(&s.ctx, &input.text) {
             Parsed::Plain => {
-                s.prompt = Some(id);
+                s.v1_prompt = Some(responder);
                 let _ = s.cmd.send(Command::Prompt(input));
             }
             Parsed::Prompt(text) => {
-                s.prompt = Some(id);
+                s.v1_prompt = Some(responder);
                 let command = Some(input.text.trim().to_string());
                 let _ = s.cmd.send(Command::Prompt(UserInput { text, images: input.images, command }));
             }
             Parsed::Compact(focus) => {
-                s.prompt = Some(id);
+                s.v1_prompt = Some(responder);
                 let _ = s.cmd.send(Command::Compact(focus));
             }
             Parsed::Review(focus) => {
-                s.prompt = Some(id);
+                s.v1_prompt = Some(responder);
                 let _ = s.cmd.send(Command::Review(focus));
             }
             Parsed::Mode { name, prompt: Some(text) } => {
-                s.prompt = Some(id);
+                s.v1_prompt = Some(responder);
                 let _ = s.cmd.send(Command::Mode { name, prompt: Some(text) });
             }
             Parsed::Mode { name, prompt: None } => {
                 let _ = s.cmd.send(Command::Mode { name, prompt: None });
-                end_turn(&id);
+                end_turn(responder);
             }
             Parsed::Rename(title) => {
                 let _ = s.cmd.send(Command::Rename(title));
-                end_turn(&id);
+                end_turn(responder);
             }
             Parsed::Reply(text) => {
-                update(
-                    sid,
-                    json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("{text}\n")}}),
-                );
-                end_turn(&id);
+                if let Some(Wire::V1(cx)) = &self.wire {
+                    v1::send_update(
+                        cx,
+                        sid,
+                        acp_v1::schema::SessionUpdate::AgentMessageChunk(acp_v1::schema::ContentChunk::new(
+                            acp_v1::schema::ContentBlock::from(format!("{text}\n")),
+                        )),
+                    );
+                }
+                end_turn(responder);
             }
         }
     }
 
-    /// `session/set_config_option` (and `session/set_mode`, as `mode`): applies the option, and answers
-    /// once the agent reports it. `reply` is the pending request kind.
-    fn set_config(&mut self, id: Value, sid: &str, config: &str, value: &str, reply: &str) {
-        let Some(s) = self.sessions.get_mut(sid) else { return fail(&id, INVALID_PARAMS, "unknown session") };
-        if s.prompt.is_some() || s.pending_cfg.is_some() {
-            return fail(&id, INVALID_REQUEST, "session is busy");
+    fn v2_prompt(
+        &mut self,
+        sid: &str,
+        raw_blocks: Vec<acp_v2::schema::ContentBlock>,
+        responder: acp_v2::Responder<acp_v2::schema::PromptResponse>,
+    ) {
+        let Some(s) = self.sessions.get_mut(sid) else {
+            let _ = responder.respond_with_error(v2::session_not_found(sid));
+            return;
+        };
+        let input = v2::flatten_blocks(&raw_blocks);
+        if s.v2.active_turn {
+            s.v2.held.push_back(v2::HeldPrompt { responder, raw_blocks, input });
+            return;
+        }
+        let Some(Wire::V2(cx)) = self.wire.clone() else { return };
+        insert_v2_prompt(&cx, sid, s, responder, raw_blocks, input);
+    }
+
+    fn set_config(&mut self, sid: &str, config: &str, value: &str, reply: PendingReply, is_v2: bool) {
+        let Some(s) = self.sessions.get_mut(sid) else {
+            let err =
+                if is_v2 { v2::session_not_found(sid) } else { err_msg(ErrorCode::INVALID_PARAMS, "unknown session") };
+            reply.fail(err);
+            return;
+        };
+        if s.is_busy() {
+            reply.fail(err_msg(ErrorCode::INVALID_REQUEST, "session is busy"));
+            return;
         }
         let cmd = match config {
             "model" => {
@@ -522,45 +803,64 @@ impl Server {
                     providers.resolve(v).map(|(m, _)| m.id).map_err(|e| e.to_string())
                 }) {
                     Ok(target) => {
-                        s.pending_cfg = Some(Pending { id, config: reply.into(), value: target });
+                        s.pending_cfg = Some(PendingCfg { reply, config: "model".into(), value: target });
                         let _ = s.cmd.send(Command::SetModel(value.into()));
                         return;
                     }
-                    Err(e) => return fail(&id, INVALID_PARAMS, e),
+                    Err(e) => {
+                        reply.fail(err_msg(ErrorCode::INVALID_PARAMS, e));
+                        return;
+                    }
                 }
             }
             "thinking" => match Thinking::parse(value) {
                 Some(t) => Command::SetThinking(t),
-                None => return fail(&id, INVALID_PARAMS, format!("unknown thinking level {value}")),
+                None => {
+                    reply.fail(err_msg(ErrorCode::INVALID_PARAMS, format!("unknown thinking level {value}")));
+                    return;
+                }
             },
             "mode" => {
                 if !modes(&s.ctx).iter().any(|m| m.0 == value) {
-                    return fail(&id, INVALID_PARAMS, format!("unknown mode {value}"));
+                    reply.fail(err_msg(ErrorCode::INVALID_PARAMS, format!("unknown mode {value}")));
+                    return;
                 }
                 if value == mode_id(s.advertised.mode.as_deref()) {
-                    return respond(
-                        &id,
-                        if reply == "set_mode" { json!({}) } else { json!({"configOptions": s.config_options()}) },
-                    );
+                    match reply {
+                        PendingReply::V1Mode(r) => {
+                            let _ = r.respond(acp_v1::schema::SetSessionModeResponse::new());
+                        }
+                        PendingReply::V1Config(r) => {
+                            let _ =
+                                r.respond(acp_v1::schema::SetSessionConfigOptionResponse::new(s.v1_config_options()));
+                        }
+                        PendingReply::V2Config(r) => {
+                            let _ =
+                                r.respond(acp_v2::schema::SetSessionConfigOptionResponse::new(s.v2_config_options()));
+                        }
+                    }
+                    return;
                 }
                 if value == "default" { Command::ExitMode } else { Command::Mode { name: value.into(), prompt: None } }
             }
-            _ => return fail(&id, INVALID_PARAMS, format!("unknown config option {config}")),
+            _ => {
+                reply.fail(err_msg(ErrorCode::INVALID_PARAMS, format!("unknown config option {config}")));
+                return;
+            }
         };
-        s.pending_cfg = Some(Pending { id, config: reply.into(), value: value.into() });
+        s.pending_cfg = Some(PendingCfg { reply, config: config.into(), value: value.into() });
         let _ = s.cmd.send(cmd);
     }
 
-    /// Ends a session this server has open. `false` when there is none by that id.
-    fn close(&mut self, sid: &str) -> bool {
+    fn close_v1(&mut self, sid: &str) -> bool {
         let Some(mut s) = self.sessions.remove(sid) else { return false };
         let _ = s.cmd.send(Command::Cancel);
         let _ = s.cmd.send(Command::Exit);
-        if let Some(pid) = s.prompt.take() {
-            respond(&pid, json!({"stopReason": "cancelled"}));
+        if let Some(p) = s.v1_prompt.take() {
+            let _ = p.respond(acp_v1::schema::PromptResponse::new(acp_v1::schema::StopReason::Cancelled));
         }
         if let Some(p) = s.pending_cfg.take() {
-            fail(&p.id, INTERNAL, "session closed");
+            p.reply.fail(err_msg(ErrorCode::INTERNAL_ERROR, "session closed"));
         }
         tokio::task::spawn_local(async move {
             let _ = s.task.await;
@@ -569,23 +869,48 @@ impl Server {
         true
     }
 
-    /// Starts opening a session in the background; the reply goes out from `on_done`.
-    fn spawn_open(&mut self, id: Value, cwd: PathBuf, resume: Option<PathBuf>, replay: bool, new: bool) {
+    fn spawn_open(
+        &mut self,
+        reply: OpenReply,
+        cwd: PathBuf,
+        resume: Option<PathBuf>,
+        replay: bool,
+        mcp_servers: Vec<McpServer>,
+        system_prompt: Option<SystemPromptOverride>,
+    ) {
         self.next_epoch += 1;
         let epoch = self.next_epoch;
         let (model, thinking, done, elicit) = (self.model.clone(), self.thinking, self.done_tx.clone(), self.elicit);
         let permissions = self.permissions;
+        let wire = self.wire.clone();
         tokio::task::spawn_local(async move {
-            let result = open_session(model, thinking, permissions, epoch, cwd, resume, replay, elicit).await;
-            let _ = done.send(Done::Opened { id, new, result });
+            let result = open_session(
+                model,
+                thinking,
+                permissions,
+                epoch,
+                cwd,
+                resume,
+                replay,
+                elicit,
+                mcp_servers,
+                system_prompt,
+                wire,
+            )
+            .await;
+            let _ = done.send(Done::Opened { reply, result });
         });
     }
 
     fn on_done(&mut self, d: Done) {
         match d {
-            Done::Listed { id, sessions, next } => match next {
-                Some(c) => respond(&id, json!({"sessions": sessions, "nextCursor": c})),
-                None => respond(&id, json!({"sessions": sessions})),
+            Done::Listed { reply, rows, next } => match reply {
+                ListReply::V1(r) => {
+                    let _ = r.respond(v1::list_response(rows, next));
+                }
+                ListReply::V2(r) => {
+                    let _ = r.respond(v2::list_response(rows, next));
+                }
             },
             Done::Models { sid, epoch, models } => {
                 let Some(s) = self.sessions.get_mut(&sid).filter(|s| s.epoch == epoch) else { return };
@@ -596,23 +921,52 @@ impl Server {
                     }
                 }
                 if s.models.len() != before {
-                    update(&sid, json!({"sessionUpdate": "config_option_update", "configOptions": s.config_options()}));
+                    match &self.wire {
+                        Some(Wire::V1(cx)) => v1::send_update(
+                            cx,
+                            &sid,
+                            acp_v1::schema::SessionUpdate::ConfigOptionUpdate(acp_v1::schema::ConfigOptionUpdate::new(
+                                s.v1_config_options(),
+                            )),
+                        ),
+                        Some(Wire::V2(cx)) => v2::send_update(
+                            cx,
+                            &sid,
+                            acp_v2::schema::SessionUpdate::ConfigOptionUpdate(acp_v2::schema::ConfigOptionUpdate::new(
+                                s.v2_config_options(),
+                            )),
+                        ),
+                        None => {}
+                    }
                 }
             }
-            Done::Opened { id, new, result } => {
+            Done::V2ClientReqFinished { sid, epoch, req_id } => {
+                if let (Some(Wire::V2(cx)), Some(s)) =
+                    (&self.wire, self.sessions.get_mut(&sid).filter(|s| s.epoch == epoch))
+                {
+                    s.v2.finish_client_req(cx, &sid, &req_id);
+                }
+            }
+            Done::V2Closed { responder } => {
+                let _ = responder.respond(acp_v2::schema::CloseSessionResponse::new());
+            }
+            Done::Opened { reply, result } => {
                 let o = match result {
                     Ok(o) => o,
-                    Err(e) => return fail(&id, INTERNAL, e.to_string()),
+                    Err(e) => {
+                        reply.fail(err_msg(ErrorCode::INTERNAL_ERROR, e.to_string()));
+                        return;
+                    }
                 };
                 let Opened { sid, session, ev_rx, notice_rx, providers } = *o;
                 if self.sessions.contains_key(&sid) {
-                    // Another request opened it first.
                     let _ = session.cmd.send(Command::Exit);
                     tokio::task::spawn_local(async move {
                         let _ = session.task.await;
                         session.host.shutdown_all().await;
                     });
-                    return fail(&id, INVALID_REQUEST, "session is already open");
+                    reply.fail(err_msg(ErrorCode::INVALID_REQUEST, "session is already open"));
+                    return;
                 }
                 let epoch = session.epoch;
                 tokio::task::spawn_local(forward_events(sid.clone(), epoch, ev_rx, self.ev_tx.clone()));
@@ -625,18 +979,69 @@ impl Server {
                 ));
                 self.sessions.insert(sid.clone(), session);
                 let s = &self.sessions[&sid];
-                let (opts, modes) = (s.config_options(), s.modes());
-                respond(
-                    &id,
-                    if new {
-                        json!({"sessionId": sid, "configOptions": opts, "modes": modes})
-                    } else {
-                        json!({"configOptions": opts, "modes": modes})
-                    },
-                );
-                update(&sid, s.command_list());
-                // The full model list comes from the gateway, which can be slow: fetch it now that
-                // the session is usable, and add to the cached list the session started with.
+                match reply {
+                    OpenReply::V1New(r) => {
+                        let resp = acp_v1::schema::NewSessionResponse::new(sid.clone())
+                            .config_options(s.v1_config_options())
+                            .modes(v1::session_modes(&s.ctx, s.advertised.mode.as_deref()));
+                        let _ = r.respond(resp);
+                        if let Some(Wire::V1(cx)) = &self.wire {
+                            v1::send_update(
+                                cx,
+                                &sid,
+                                acp_v1::schema::SessionUpdate::AvailableCommandsUpdate(
+                                    acp_v1::schema::AvailableCommandsUpdate::new(v1::available_commands(&s.ctx)),
+                                ),
+                            );
+                        }
+                    }
+                    OpenReply::V1Load(r) => {
+                        let resp = acp_v1::schema::LoadSessionResponse::new()
+                            .config_options(s.v1_config_options())
+                            .modes(v1::session_modes(&s.ctx, s.advertised.mode.as_deref()));
+                        let _ = r.respond(resp);
+                        if let Some(Wire::V1(cx)) = &self.wire {
+                            v1::send_update(
+                                cx,
+                                &sid,
+                                acp_v1::schema::SessionUpdate::AvailableCommandsUpdate(
+                                    acp_v1::schema::AvailableCommandsUpdate::new(v1::available_commands(&s.ctx)),
+                                ),
+                            );
+                        }
+                    }
+                    OpenReply::V1Resume(r) => {
+                        let resp = acp_v1::schema::ResumeSessionResponse::new()
+                            .config_options(s.v1_config_options())
+                            .modes(v1::session_modes(&s.ctx, s.advertised.mode.as_deref()));
+                        let _ = r.respond(resp);
+                        if let Some(Wire::V1(cx)) = &self.wire {
+                            v1::send_update(
+                                cx,
+                                &sid,
+                                acp_v1::schema::SessionUpdate::AvailableCommandsUpdate(
+                                    acp_v1::schema::AvailableCommandsUpdate::new(v1::available_commands(&s.ctx)),
+                                ),
+                            );
+                        }
+                    }
+                    OpenReply::V2New(r) => {
+                        let resp = acp_v2::schema::NewSessionResponse::new(sid.clone())
+                            .config_options(s.v2_config_options())
+                            .available_commands(v2::available_commands(&s.ctx));
+                        let _ = r.respond(resp);
+                    }
+                    OpenReply::V2Resume(r) => {
+                        // v2 requires a current state_update before every session/resume response.
+                        if let Some(Wire::V2(cx)) = &self.wire {
+                            v2::send_update(cx, &sid, s.v2.current_state_update());
+                        }
+                        let resp = acp_v2::schema::ResumeSessionResponse::new()
+                            .config_options(s.v2_config_options())
+                            .available_commands(v2::available_commands(&s.ctx));
+                        let _ = r.respond(resp);
+                    }
+                }
                 let done = self.done_tx.clone();
                 tokio::task::spawn_local(async move {
                     if let Ok(Ok(rows)) =
@@ -655,17 +1060,42 @@ impl Server {
             return;
         }
         if matches!(e, AgentEvent::Exit) {
-            if let Some(s) = self.sessions.remove(sid) {
-                if let Some(id) = s.prompt {
-                    fail(&id, INTERNAL, "agent exited");
+            if let Some(mut s) = self.sessions.remove(sid) {
+                if let Some(p) = s.v1_prompt.take() {
+                    let _ = p.respond_with_error(err_msg(ErrorCode::INTERNAL_ERROR, "agent exited"));
                 }
-                if let Some(p) = s.pending_cfg {
-                    fail(&p.id, INTERNAL, "agent exited");
+                if let Some(Wire::V2(cx)) = &self.wire {
+                    s.v2.cancel_pending_client_reqs(cx);
+                    if s.v2.active_turn {
+                        s.v2.active_turn = false;
+                        v2::send_update(
+                            cx,
+                            sid,
+                            s.v2.state_idle(Some(acp_v2::schema::StopReason::Error(
+                                acp_v2::schema::ErrorStopReason::new().error(acp_v2::schema::Error::new(
+                                    ErrorCode::INTERNAL_ERROR.value(),
+                                    "agent exited",
+                                )),
+                            ))),
+                        );
+                    }
+                }
+                s.v2.cancel_held_prompts();
+                if let Some(p) = s.pending_cfg.take() {
+                    p.reply.fail(err_msg(ErrorCode::INTERNAL_ERROR, "agent exited"));
                 }
             }
             return;
         }
-        let (notices, rpc, elicit) = (self.notices, self.rpc.clone(), self.elicit);
+        let Some(wire) = self.wire.clone() else { return };
+        match wire {
+            Wire::V1(cx) => self.on_event_v1(&cx, sid, e),
+            Wire::V2(cx) => self.on_event_v2(&cx, sid, epoch, e),
+        }
+    }
+
+    fn on_event_v1(&mut self, cx: &acp_v1::ConnectionTo<agent_client_protocol::Client>, sid: &str, e: AgentEvent) {
+        let (notices, elicit) = (self.notices, self.elicit);
         let Some(s) = self.sessions.get_mut(sid) else { return };
         match &e {
             AgentEvent::Text(_) => s.streamed = true,
@@ -682,8 +1112,6 @@ impl Server {
                 let changed = s.advertised != cur;
                 let mode_changed = s.advertised.mode != cur.mode;
                 let satisfied = s.pending_cfg.as_ref().is_some_and(|p| match p.config.as_str() {
-                    // A model request may resolve to a different id than the one asked for (an alias),
-                    // so a model change also answers it; otherwise the request would never be answered.
                     "model" => cur.model == p.value || s.advertised.model != cur.model,
                     "thinking" => cur.thinking == p.value,
                     _ => mode_id(cur.mode.as_deref()) == p.value,
@@ -691,90 +1119,138 @@ impl Server {
                 s.advertised = cur;
                 if satisfied {
                     let p = s.pending_cfg.take().expect("checked above");
-                    respond(
-                        &p.id,
-                        if p.config == "set_mode" { json!({}) } else { json!({"configOptions": s.config_options()}) },
-                    );
+                    match p.reply {
+                        PendingReply::V1Mode(r) => {
+                            let _ = r.respond(acp_v1::schema::SetSessionModeResponse::new());
+                        }
+                        PendingReply::V1Config(r) => {
+                            let _ =
+                                r.respond(acp_v1::schema::SetSessionConfigOptionResponse::new(s.v1_config_options()));
+                        }
+                        PendingReply::V2Config(_) => {}
+                    }
                 } else if changed {
-                    update(sid, json!({"sessionUpdate": "config_option_update", "configOptions": s.config_options()}));
+                    v1::send_update(
+                        cx,
+                        sid,
+                        acp_v1::schema::SessionUpdate::ConfigOptionUpdate(acp_v1::schema::ConfigOptionUpdate::new(
+                            s.v1_config_options(),
+                        )),
+                    );
                 }
                 if mode_changed {
-                    update(
+                    v1::send_update(
+                        cx,
                         sid,
-                        json!({
-                            "sessionUpdate": "current_mode_update",
-                            "currentModeId": mode_id(s.advertised.mode.as_deref()),
-                        }),
+                        acp_v1::schema::SessionUpdate::CurrentModeUpdate(acp_v1::schema::CurrentModeUpdate::new(
+                            mode_id(s.advertised.mode.as_deref()).to_string(),
+                        )),
                     );
                 }
                 if let Some(used) = st.context_tokens.filter(|_| st.context_window > 0)
                     && s.used != Some(used)
                 {
-                    update(sid, json!({"sessionUpdate": "usage_update", "used": used, "size": st.context_window}));
+                    v1::send_update(
+                        cx,
+                        sid,
+                        acp_v1::schema::SessionUpdate::UsageUpdate(acp_v1::schema::UsageUpdate::new(
+                            used,
+                            u64::from(st.context_window),
+                        )),
+                    );
                 }
                 s.used = st.context_tokens;
                 if st.title != s.title {
                     if let Some(t) = &st.title {
-                        update(sid, json!({"sessionUpdate": "session_info_update", "title": t}));
+                        v1::send_update(
+                            cx,
+                            sid,
+                            acp_v1::schema::SessionUpdate::SessionInfoUpdate(
+                                acp_v1::schema::SessionInfoUpdate::new().title(t.clone()),
+                            ),
+                        );
                     }
                     s.title = st.title;
                 }
             }
             AgentEvent::TurnFailed => s.failed = true,
             AgentEvent::TurnEnd { aborted } => {
-                s.stream.clear();
+                s.v1_stream.clear();
                 s.plan_call = None;
                 let failed = std::mem::take(&mut s.failed);
                 let reason = s.last_error.take();
-                if let Some(id) = s.prompt.take() {
+                if let Some(p) = s.v1_prompt.take() {
                     if failed {
-                        fail(&id, INTERNAL, reason.unwrap_or_else(|| "the turn failed".into()));
+                        let _ = p.respond_with_error(err_msg(
+                            ErrorCode::INTERNAL_ERROR,
+                            reason.unwrap_or_else(|| "the turn failed".into()),
+                        ));
                     } else {
-                        respond(&id, json!({"stopReason": if aborted { "cancelled" } else { "end_turn" }}));
+                        let stop = if aborted {
+                            acp_v1::schema::StopReason::Cancelled
+                        } else {
+                            acp_v1::schema::StopReason::EndTurn
+                        };
+                        let _ = p.respond(acp_v1::schema::PromptResponse::new(stop));
                     }
                 }
             }
             AgentEvent::Error(m) => {
                 s.last_error = Some(m.clone());
                 if let Some(p) = s.pending_cfg.take() {
-                    fail(&p.id, INVALID_PARAMS, m);
+                    p.reply.fail(err_msg(ErrorCode::INVALID_PARAMS, m));
                 } else {
                     eprintln!("{m}");
-                    update(
+                    v1::send_update(
+                        cx,
                         sid,
-                        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("**Error:** {m}\n\n")}}),
+                        acp_v1::schema::SessionUpdate::AgentMessageChunk(acp_v1::schema::ContentChunk::new(
+                            acp_v1::schema::ContentBlock::from(format!("**Error:** {m}\n\n")),
+                        )),
                     );
                 }
             }
-            AgentEvent::Notice(m) => notice(notices, s.prompt.is_some(), sid, "info", m),
+            AgentEvent::Notice(m) => {
+                v1::notice(cx, notices, s.v1_prompt.is_some(), sid, acp_v1::schema::NoticeSeverity::Info, m)
+            }
             AgentEvent::Retry { attempt, max_attempts, delay, reason } => {
                 if std::mem::take(&mut s.streamed) {
-                    update(
+                    v1::send_update(
+                        cx,
                         sid,
-                        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n\n— retrying; the reply starts over below —\n\n"}}),
+                        acp_v1::schema::SessionUpdate::AgentMessageChunk(acp_v1::schema::ContentChunk::new(
+                            acp_v1::schema::ContentBlock::from("\n\n— retrying; the reply starts over below —\n\n"),
+                        )),
                     );
                 }
-                notice(
+                v1::notice(
+                    cx,
                     notices,
-                    s.prompt.is_some(),
+                    s.v1_prompt.is_some(),
                     sid,
-                    "warning",
+                    acp_v1::schema::NoticeSeverity::Warning,
                     mu_base::events::retry_notice(attempt, max_attempts, delay, &reason),
-                )
+                );
             }
             AgentEvent::Failover { from, to, attempt, total } => {
                 if std::mem::take(&mut s.streamed) {
-                    update(
+                    v1::send_update(
+                        cx,
                         sid,
-                        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n\n— rate-limited attempt abandoned; the reply starts over below —\n\n"}}),
+                        acp_v1::schema::SessionUpdate::AgentMessageChunk(acp_v1::schema::ContentChunk::new(
+                            acp_v1::schema::ContentBlock::from(
+                                "\n\n— rate-limited attempt abandoned; the reply starts over below —\n\n",
+                            ),
+                        )),
                     );
                 }
-                s.stream.clear();
-                notice(
+                s.v1_stream.clear();
+                v1::notice(
+                    cx,
                     notices,
-                    s.prompt.is_some(),
+                    s.v1_prompt.is_some(),
                     sid,
-                    "warning",
+                    acp_v1::schema::NoticeSeverity::Warning,
                     format!("Rate limit: {from}. Trying failover {attempt}/{total}: {to}"),
                 );
             }
@@ -784,94 +1260,424 @@ impl Server {
                 } else {
                     format!("Failover stopped; session model remains {model}")
                 };
-                notice(notices, s.prompt.is_some(), sid, "info", msg);
+                v1::notice(cx, notices, s.v1_prompt.is_some(), sid, acp_v1::schema::NoticeSeverity::Info, msg);
             }
-            AgentEvent::Compacted { before, after } => {
-                notice(notices, s.prompt.is_some(), sid, "info", format!("compacted {before}→{after} tokens"))
-            }
+            AgentEvent::Compacted { before, after } => v1::notice(
+                cx,
+                notices,
+                s.v1_prompt.is_some(),
+                sid,
+                acp_v1::schema::NoticeSeverity::Info,
+                format!("compacted {before}→{after} tokens"),
+            ),
             AgentEvent::ToolOutput { id, chunk } => {
-                if let Some(u) = s.stream.append(&id, &chunk, &s.cwd) {
-                    update(sid, u);
+                if let Some(u) = s.v1_stream.append(&id, &chunk, &s.cwd) {
+                    v1::send_update(cx, sid, u);
                 }
             }
             AgentEvent::ToolStart { id, name, args, builtin } => {
                 if s.mode_tools.contains(&name) {
                     s.plan_call = Some(id.clone());
                 }
-                let start = AgentEvent::ToolStart { id, name, args, builtin };
-                for u in translate_with(&s.cwd, start, true, &s.mode_tools) {
-                    update(sid, u);
+                for u in
+                    v1::translate_with(&s.cwd, AgentEvent::ToolStart { id, name, args, builtin }, true, &s.mode_tools)
+                {
+                    v1::send_update(cx, sid, u);
                 }
             }
             AgentEvent::ToolEnd { id, name, output } => {
-                s.stream.end(&id);
-                for u in translate_with(&s.cwd, AgentEvent::ToolEnd { id, name, output }, true, &s.mode_tools) {
-                    update(sid, u);
+                s.v1_stream.end(&id);
+                for u in v1::translate_with(&s.cwd, AgentEvent::ToolEnd { id, name, output }, true, &s.mode_tools) {
+                    v1::send_update(cx, sid, u);
                 }
             }
             AgentEvent::Jobs(list) => {
-                for u in s.jobs.update(&list, &mut s.stream, &s.cwd) {
-                    update(sid, u);
+                for u in s.v1_jobs.update(&list, &mut s.v1_stream, &s.cwd) {
+                    v1::send_update(cx, sid, u);
                 }
             }
             AgentEvent::JobOutput { id, tail } => {
-                if let Some(u) = s.jobs.output(&id, tail, &mut s.stream, &s.cwd) {
-                    update(sid, u);
+                if let Some(u) = s.v1_jobs.output(&id, tail, &mut s.v1_stream, &s.cwd) {
+                    v1::send_update(cx, sid, u);
                 }
             }
             AgentEvent::Approve { request, reply } => {
-                tokio::task::spawn_local(client::approve_tool(rpc, sid.to_string(), request, reply));
+                tokio::task::spawn_local(v1::approve_tool(cx.clone(), sid.to_string(), request, reply));
             }
             AgentEvent::Ask { questions, reply } => {
-                // `ask` is only offered when the client takes forms, so this is the form case; a
-                // dropped reply is a cancelled question.
                 if elicit {
-                    tokio::task::spawn_local(client::ask_user(rpc, sid.to_string(), questions, reply));
+                    tokio::task::spawn_local(v1::ask_user(cx.clone(), sid.to_string(), questions, reply));
                 }
             }
             AgentEvent::Review { request, reply } => {
                 let call = s.plan_call.take().unwrap_or_else(|| "plan-review".to_string());
-                tokio::task::spawn_local(client::review(rpc, sid.to_string(), call, request, reply));
+                tokio::task::spawn_local(v1::review(cx.clone(), sid.to_string(), call, request, reply));
             }
             e => {
-                for u in translate_with(&s.cwd, e, true, &s.mode_tools) {
-                    update(sid, u);
+                for u in v1::translate_with(&s.cwd, e, true, &s.mode_tools) {
+                    v1::send_update(cx, sid, u);
                 }
             }
         }
     }
 
-    /// When the next held-back tool output falls due.
+    fn on_event_v2(
+        &mut self,
+        cx: &acp_v2::ConnectionTo<agent_client_protocol::Client>,
+        sid: &str,
+        epoch: u64,
+        e: AgentEvent,
+    ) {
+        let elicit = self.elicit;
+        let done_tx = self.done_tx.clone();
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        match &e {
+            AgentEvent::Text(_) => s.streamed = true,
+            AgentEvent::BlockEnd => {
+                s.streamed = false;
+                s.v2.reset_block();
+            }
+            AgentEvent::TurnEnd { .. } => {
+                s.streamed = false;
+                s.v2.reset_block();
+            }
+            _ => {}
+        }
+        match e {
+            AgentEvent::Status(st) => {
+                if !s.models.contains(&st.model_id) {
+                    s.models.push(st.model_id.clone());
+                }
+                let cur =
+                    Advertised { model: st.model_id.clone(), thinking: st.thinking.clone(), mode: st.mode.clone() };
+                let changed = s.advertised != cur;
+                let satisfied = s.pending_cfg.as_ref().is_some_and(|p| match p.config.as_str() {
+                    "model" => cur.model == p.value || s.advertised.model != cur.model,
+                    "thinking" => cur.thinking == p.value,
+                    _ => mode_id(cur.mode.as_deref()) == p.value,
+                });
+                s.advertised = cur;
+                if satisfied {
+                    let p = s.pending_cfg.take().expect("checked above");
+                    if let PendingReply::V2Config(r) = p.reply {
+                        let _ = r.respond(acp_v2::schema::SetSessionConfigOptionResponse::new(s.v2_config_options()));
+                    }
+                } else if changed {
+                    v2::send_update(
+                        cx,
+                        sid,
+                        acp_v2::schema::SessionUpdate::ConfigOptionUpdate(acp_v2::schema::ConfigOptionUpdate::new(
+                            s.v2_config_options(),
+                        )),
+                    );
+                }
+                if let Some(used) = st.context_tokens.filter(|_| st.context_window > 0)
+                    && s.used != Some(used)
+                {
+                    v2::send_update(
+                        cx,
+                        sid,
+                        acp_v2::schema::SessionUpdate::UsageUpdate(
+                            acp_v2::schema::UsageUpdate::new().used(used).size(u64::from(st.context_window)),
+                        ),
+                    );
+                }
+                s.used = st.context_tokens;
+                if st.title != s.title {
+                    if let Some(t) = &st.title {
+                        v2::send_update(
+                            cx,
+                            sid,
+                            acp_v2::schema::SessionUpdate::SessionInfoUpdate(
+                                acp_v2::schema::SessionInfoUpdate::new().title(t.clone()),
+                            ),
+                        );
+                    }
+                    s.title = st.title;
+                }
+            }
+            AgentEvent::TurnFailed => s.failed = true,
+            AgentEvent::TurnEnd { aborted } => {
+                s.plan_call = None;
+                let failed = std::mem::take(&mut s.failed);
+                let reason = s.last_error.take();
+                if s.v2.active_turn {
+                    s.v2.active_turn = false;
+                    let stop = if failed {
+                        acp_v2::schema::StopReason::Error(acp_v2::schema::ErrorStopReason::new().error(
+                            acp_v2::schema::Error::new(
+                                ErrorCode::INTERNAL_ERROR.value(),
+                                reason.unwrap_or_else(|| "the turn failed".into()),
+                            ),
+                        ))
+                    } else if aborted {
+                        acp_v2::schema::StopReason::Cancelled
+                    } else {
+                        acp_v2::schema::StopReason::EndTurn
+                    };
+                    v2::send_update(cx, sid, s.v2.state_idle(Some(stop)));
+                    if !aborted
+                        && !failed
+                        && let Some(held) = s.v2.held.pop_front()
+                    {
+                        insert_v2_prompt(cx, sid, s, held.responder, held.raw_blocks, held.input);
+                    }
+                }
+            }
+            AgentEvent::Error(m) => {
+                s.last_error = Some(m.clone());
+                if let Some(p) = s.pending_cfg.take() {
+                    p.reply.fail(err_msg(ErrorCode::INVALID_PARAMS, m));
+                } else {
+                    eprintln!("{m}");
+                    let msg_id = s.v2.agent_message_id();
+                    v2::send_update(
+                        cx,
+                        sid,
+                        acp_v2::schema::SessionUpdate::AgentMessageChunk(acp_v2::schema::ContentChunk::new(
+                            acp_v2::schema::ContentBlock::from(format!("**Error:** {m}\n\n")),
+                            msg_id,
+                        )),
+                    );
+                }
+            }
+            AgentEvent::Notice(m) => v2::notice(cx, sid, acp_v2::schema::NoticeSeverity::Info, m),
+            AgentEvent::Retry { attempt, max_attempts, delay, reason } => {
+                if std::mem::take(&mut s.streamed) {
+                    s.v2.reset_block();
+                    let msg_id = s.v2.agent_message_id();
+                    v2::send_update(
+                        cx,
+                        sid,
+                        acp_v2::schema::SessionUpdate::AgentMessageChunk(acp_v2::schema::ContentChunk::new(
+                            acp_v2::schema::ContentBlock::from("\n\n— retrying; the reply starts over below —\n\n"),
+                            msg_id,
+                        )),
+                    );
+                    s.v2.reset_block();
+                }
+                v2::notice(
+                    cx,
+                    sid,
+                    acp_v2::schema::NoticeSeverity::Warning,
+                    mu_base::events::retry_notice(attempt, max_attempts, delay, &reason),
+                );
+            }
+            AgentEvent::Failover { from, to, attempt, total } => {
+                if std::mem::take(&mut s.streamed) {
+                    s.v2.reset_block();
+                    let msg_id = s.v2.agent_message_id();
+                    v2::send_update(
+                        cx,
+                        sid,
+                        acp_v2::schema::SessionUpdate::AgentMessageChunk(acp_v2::schema::ContentChunk::new(
+                            acp_v2::schema::ContentBlock::from(
+                                "\n\n— rate-limited attempt abandoned; the reply starts over below —\n\n",
+                            ),
+                            msg_id,
+                        )),
+                    );
+                    s.v2.reset_block();
+                }
+                v2::notice(
+                    cx,
+                    sid,
+                    acp_v2::schema::NoticeSeverity::Warning,
+                    format!("Rate limit: {from}. Trying failover {attempt}/{total}: {to}"),
+                );
+            }
+            AgentEvent::FailoverEnd { model, success } => {
+                let msg = if success {
+                    format!("Switched session model to {model}")
+                } else {
+                    format!("Failover stopped; session model remains {model}")
+                };
+                v2::notice(cx, sid, acp_v2::schema::NoticeSeverity::Info, msg);
+            }
+            AgentEvent::Compacted { before, after } => {
+                v2::notice(cx, sid, acp_v2::schema::NoticeSeverity::Info, format!("compacted {before}→{after} tokens"))
+            }
+            AgentEvent::ToolOutput { id, chunk } => {
+                if let Some(u) = s.v2.on_tool_output(&id, &chunk, &s.cwd) {
+                    v2::send_update(cx, sid, u);
+                }
+            }
+            AgentEvent::ToolStart { id, name, args, builtin } => {
+                if s.mode_tools.contains(&name) {
+                    s.plan_call = Some(id.clone());
+                }
+                for u in s.v2.translate(&s.cwd, AgentEvent::ToolStart { id, name, args, builtin }, true, &s.mode_tools)
+                {
+                    v2::send_update(cx, sid, u);
+                }
+            }
+            AgentEvent::ToolEnd { id, name, output } => {
+                for u in s.v2.translate(&s.cwd, AgentEvent::ToolEnd { id, name, output }, true, &s.mode_tools) {
+                    v2::send_update(cx, sid, u);
+                }
+            }
+            AgentEvent::Jobs(list) => {
+                for u in s.v2.on_jobs(&list, &s.cwd) {
+                    v2::send_update(cx, sid, u);
+                }
+            }
+            AgentEvent::JobOutput { id, tail } => {
+                if let Some(u) = s.v2.on_job_output(&id, tail, &s.cwd) {
+                    v2::send_update(cx, sid, u);
+                }
+            }
+            AgentEvent::Approve { request, reply } => {
+                let sid_owned = sid.to_string();
+                let done = done_tx.clone();
+                if let Some(req_id) = v2::start_approve_tool(cx.clone(), sid_owned.clone(), request, reply, move |id| {
+                    let _ = done.send(Done::V2ClientReqFinished { sid: sid_owned, epoch, req_id: id });
+                }) {
+                    s.v2.track_client_req(cx, sid, req_id);
+                }
+            }
+            AgentEvent::Ask { questions, reply } => {
+                if elicit {
+                    let sid_owned = sid.to_string();
+                    let done = done_tx.clone();
+                    let req_id = v2::start_ask_user(cx.clone(), sid_owned.clone(), questions, reply, move |id| {
+                        let _ = done.send(Done::V2ClientReqFinished { sid: sid_owned, epoch, req_id: id });
+                    });
+                    s.v2.track_client_req(cx, sid, req_id);
+                }
+            }
+            AgentEvent::Review { request, reply } => {
+                let call = s.plan_call.take().unwrap_or_else(|| "plan-review".to_string());
+                let sid_owned = sid.to_string();
+                let done = done_tx.clone();
+                let req_id = v2::start_review(cx.clone(), sid_owned.clone(), call, request, reply, move |id| {
+                    let _ = done.send(Done::V2ClientReqFinished { sid: sid_owned, epoch, req_id: id });
+                });
+                s.v2.track_client_req(cx, sid, req_id);
+            }
+            e => {
+                for u in s.v2.translate(&s.cwd, e, true, &s.mode_tools) {
+                    v2::send_update(cx, sid, u);
+                }
+            }
+        }
+    }
+
     fn next_flush(&self) -> Option<Instant> {
-        self.sessions.values().filter_map(|s| s.stream.next_due()).min()
+        self.sessions.values().filter_map(|s| s.v1_stream.next_due()).min()
     }
 
     fn flush_due(&mut self) {
+        let Some(Wire::V1(cx)) = &self.wire else { return };
         let now = Instant::now();
         for (sid, s) in &mut self.sessions {
-            for u in s.stream.due(now, &s.cwd) {
-                update(sid, u);
+            for u in s.v1_stream.due(now, &s.cwd) {
+                v1::send_update(cx, sid, u);
             }
         }
     }
 
     async fn shutdown(&mut self) {
         let sessions: Vec<Session> = self.sessions.drain().map(|(_, s)| s).collect();
-        for s in &sessions {
+        for mut s in sessions {
+            if let Some(Wire::V2(cx)) = &self.wire {
+                s.v2.cancel_pending_client_reqs(cx);
+            }
+            s.v2.cancel_held_prompts();
+            let _ = s.cmd.send(Command::KillJobs(None));
             let _ = s.cmd.send(Command::Cancel);
             let _ = s.cmd.send(Command::Exit);
-        }
-        for s in sessions {
             let _ = s.task.await;
             s.host.shutdown_all().await;
         }
     }
 }
 
-/// Starts an agent for `cwd` and waits until its session file exists. Replayed history, if
-/// requested, is streamed before this returns. Runs as its own local task, so the request loop keeps
-/// turning while it waits; the disk reads of `setup` run on a blocking thread, and only building
-/// its `Rc` state is done here. `elicit`: the client can ask the user a form, so the model may use `ask`.
+/// Inserts a v2 prompt: acknowledges with `{messageId}`, emits `user_message` with that id,
+/// transitions to `running`, and dispatches the command.
+fn insert_v2_prompt(
+    cx: &acp_v2::ConnectionTo<agent_client_protocol::Client>,
+    sid: &str,
+    s: &mut Session,
+    responder: acp_v2::Responder<acp_v2::schema::PromptResponse>,
+    raw_blocks: Vec<acp_v2::schema::ContentBlock>,
+    input: UserInput,
+) {
+    let msg_id = s.v2.next_message_id();
+    let _ = responder.respond(acp_v2::schema::PromptResponse::new(msg_id.clone()));
+    v2::send_update(
+        cx,
+        sid,
+        acp_v2::schema::SessionUpdate::UserMessage(acp_v2::schema::UserMessage::new(msg_id).content(raw_blocks)),
+    );
+    s.v2.active_turn = true;
+    v2::send_update(cx, sid, s.v2.state_running());
+
+    let finish_sync = |s: &mut Session| {
+        s.v2.active_turn = false;
+        v2::send_update(cx, sid, s.v2.state_idle(Some(acp_v2::schema::StopReason::EndTurn)));
+    };
+
+    match commands::parse(&s.ctx, &input.text) {
+        Parsed::Plain => {
+            let _ = s.cmd.send(Command::Prompt(input));
+        }
+        Parsed::Prompt(text) => {
+            let command = Some(input.text.trim().to_string());
+            let _ = s.cmd.send(Command::Prompt(UserInput { text, images: input.images, command }));
+        }
+        Parsed::Compact(focus) => {
+            let _ = s.cmd.send(Command::Compact(focus));
+        }
+        Parsed::Review(focus) => {
+            let _ = s.cmd.send(Command::Review(focus));
+        }
+        Parsed::Mode { name, prompt: Some(text) } => {
+            let _ = s.cmd.send(Command::Mode { name, prompt: Some(text) });
+        }
+        Parsed::Mode { name, prompt: None } => {
+            let _ = s.cmd.send(Command::Mode { name, prompt: None });
+            finish_sync(s);
+        }
+        Parsed::Rename(title) => {
+            let _ = s.cmd.send(Command::Rename(title));
+            finish_sync(s);
+        }
+        Parsed::Reply(text) => {
+            let reply_id = s.v2.next_message_id();
+            v2::send_update(
+                cx,
+                sid,
+                acp_v2::schema::SessionUpdate::AgentMessageChunk(acp_v2::schema::ContentChunk::new(
+                    acp_v2::schema::ContentBlock::from(format!("{text}\n")),
+                    reply_id,
+                )),
+            );
+            finish_sync(s);
+        }
+    }
+}
+
+fn delete_session_file(sid: &str) -> Result<(), Error> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    match list::find_id(&cwd, sid) {
+        Ok(path) => {
+            match owner::owner(&path) {
+                Owner::Free => {}
+                Owner::Live { pid, .. } if pid == std::process::id() => {}
+                Owner::Live { pid, .. } => {
+                    return Err(err_msg(ErrorCode::INVALID_REQUEST, format!("session is open in process {pid}")));
+                }
+                Owner::Unknown => {
+                    return Err(err_msg(ErrorCode::INVALID_REQUEST, "session is in use"));
+                }
+            }
+            std::fs::remove_file(&path)
+                .map_err(|e| err_msg(ErrorCode::INTERNAL_ERROR, format!("cannot delete the session: {e}")))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_session(
     model: Option<String>,
@@ -882,13 +1688,19 @@ async fn open_session(
     resume: Option<PathBuf>,
     replay: bool,
     elicit: bool,
+    mcp_servers: Vec<McpServer>,
+    system_prompt: Option<SystemPromptOverride>,
+    wire: Option<Wire>,
 ) -> Result<Box<Opened>> {
-    let loaded = {
+    let mut loaded = {
         let cwd = cwd.clone();
         tokio::task::spawn_blocking(move || setup::load(&cwd))
             .await
             .map_err(|e| anyhow!("loading the config failed: {e}"))?
     };
+    if !mcp_servers.is_empty() {
+        loaded.merge_mcp_servers(mcp_servers);
+    }
     let Setup { cfgs, ctx, host, providers, notice_tx, notice_rx } = setup::build(&cwd, loaded);
     let (spec, level) = pick_model(&cfgs, &providers, model.clone(), thinking)?;
     let task_launch = crate::run::task_launch(None, &cfgs);
@@ -904,9 +1716,8 @@ async fn open_session(
         pin_thinking: thinking.is_some() && resume.is_some(),
         permission_mode: permissions,
         task_launch,
-        // Plans are approved through `session/request_permission`, which every client has.
-        // An ACP client draws no terminal charts.
         excluded: if elicit { vec!["chart"] } else { vec!["ask", "chart"] },
+        system_prompt,
         ..Default::default()
     };
     let AgentHandle { cmd: cmd_tx, ev: mut ev_rx, task, .. } = build_agent(
@@ -930,6 +1741,7 @@ async fn open_session(
         None => Command::EnsureSession,
     });
 
+    let mut v2_state = v2::SessionV2::default();
     let ready = loop {
         match ev_rx.recv().await {
             Some(AgentEvent::Status(s)) if s.session_path.is_some() => break Ok(s),
@@ -937,13 +1749,28 @@ async fn open_session(
             Some(AgentEvent::Exit) | None => break Err(anyhow!("agent exited during startup")),
             Some(e) => {
                 if let (true, Some(sid)) = (replay, &known) {
-                    for u in translate_with(&cwd, e, false, &mode_tools) {
-                        update(sid, u);
+                    match &wire {
+                        Some(Wire::V1(cx)) => {
+                            for u in v1::translate_with(&cwd, e, false, &mode_tools) {
+                                v1::send_update(cx, sid, u);
+                            }
+                        }
+                        Some(Wire::V2(cx)) => {
+                            for u in v2_state.translate(&cwd, e, false, &mode_tools) {
+                                v2::send_update(cx, sid, u);
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
         }
     };
+    if let (true, Some(sid), Some(Wire::V2(cx))) = (replay, &known, &wire)
+        && ready.is_ok()
+    {
+        v2::send_update(cx, sid, acp_v2::schema::SessionUpdate::ReplayComplete(acp_v2::schema::ReplayComplete::new()));
+    }
     let st = match ready {
         Ok(st) => st,
         Err(e) => {
@@ -954,7 +1781,6 @@ async fn open_session(
         }
     };
     let sid = known.unwrap_or_else(|| list::id_of(Path::new(st.session_path.as_deref().unwrap_or(""))));
-    // Start from the cached list: no network wait before the session is usable.
     let mut models: Vec<String> = providers.cached_models().into_iter().map(|m| m.id).collect();
     if !models.contains(&st.model_id) {
         models.push(st.model_id.clone());
@@ -965,7 +1791,7 @@ async fn open_session(
         ctx,
         host,
         task,
-        prompt: None,
+        v1_prompt: None,
         failed: false,
         last_error: None,
         streamed: false,
@@ -975,8 +1801,9 @@ async fn open_session(
         providers: providers.clone(),
         used: st.context_tokens,
         title: st.title,
-        stream: Stream::default(),
-        jobs: Jobs::default(),
+        v1_stream: v1::Stream::default(),
+        v1_jobs: v1::Jobs::default(),
+        v2: v2_state,
         mode_tools,
         plan_call: None,
         epoch,
@@ -984,8 +1811,6 @@ async fn open_session(
     Ok(Box::new(Opened { sid, session, ev_rx, notice_rx, providers }))
 }
 
-/// Forwards a session's events. A closed channel without a prior `Exit` means the agent task died
-/// (a panic drops its sender), so it ends the session as an exit would and answers the pending request.
 async fn forward_events(
     sid: String,
     epoch: u64,
@@ -1010,43 +1835,6 @@ async fn forward<T: 'static>(
     }
 }
 
-/// One `session/list` page out of `total` (already newest first and cut at `offset + PAGE + 1`), and the
-/// cursor of the next page when more remain.
-fn page(total: Vec<Value>, offset: usize) -> (Vec<Value>, Option<String>) {
-    let more = total.len() > offset.saturating_add(PAGE);
-    let items = total.into_iter().skip(offset).take(PAGE).collect();
-    (items, more.then(|| offset.saturating_add(PAGE).to_string()))
-}
-
-fn user_input(blocks: &Value) -> UserInput {
-    let mut parts: Vec<String> = Vec::new();
-    let mut images = Vec::new();
-    for b in blocks.as_array().into_iter().flatten() {
-        match b["type"].as_str() {
-            Some("text") => parts.push(b["text"].as_str().unwrap_or("").into()),
-            Some("image") => images.push(mu_base::image::externalize(Image {
-                data: b["data"].as_str().unwrap_or("").into(),
-                mime_type: b["mimeType"].as_str().unwrap_or("").into(),
-                ..Default::default()
-            })),
-            Some("resource") => {
-                let r = &b["resource"];
-                let uri = r["uri"].as_str().unwrap_or("");
-                parts.push(match r["text"].as_str() {
-                    Some(t) => format!("<resource uri=\"{uri}\">\n{t}\n</resource>"),
-                    None => format!("[binary resource {uri}]"),
-                });
-            }
-            Some("resource_link") => {
-                let uri = b["uri"].as_str().unwrap_or("");
-                parts.push(format!("[{}]({uri})", b["name"].as_str().unwrap_or(uri)));
-            }
-            _ => {}
-        }
-    }
-    UserInput { text: parts.join("\n\n"), images, command: None }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1067,56 +1855,9 @@ mod tests {
     }
 
     #[test]
-    fn prompt_blocks_flatten_to_text_and_images() {
-        let i = user_input(&json!([
-            {"type": "text", "text": "look"},
-            {"type": "resource", "resource": {"uri": "file:///a", "text": "body"}},
-            {"type": "resource_link", "uri": "file:///b", "name": "b"},
-            {"type": "image", "data": "AAA", "mimeType": "image/png"},
-        ]));
-        assert_eq!(i.text, "look\n\n<resource uri=\"file:///a\">\nbody\n</resource>\n\n[b](file:///b)");
-        assert_eq!((i.images.len(), i.images[0].mime_type.as_str()), (1, "image/png"));
-    }
-
-    #[test]
     fn session_ids_cannot_escape_the_session_dir() {
         assert!(list::valid_id("0198abcd"));
         assert!(!list::valid_id(""));
         assert!(!list::valid_id("../x"));
-    }
-
-    #[test]
-    fn model_target_resolves_roles_up_front_and_rejects_unknown_values() {
-        let models = vec!["a/m".to_string()];
-        let resolve = |s: &str| match s {
-            "@slow" | "@slow:high" => Ok("b/n".to_string()),
-            _ => Err(format!("model role {s} is not configured")),
-        };
-        assert_eq!(model_target("a/m", &models, resolve), Ok("a/m".into()));
-        assert_eq!(model_target("@slow", &models, resolve), Ok("b/n".into()));
-        assert_eq!(model_target("@slow:high", &models, resolve), Ok("b/n".into()));
-        assert!(model_target("@nope", &models, resolve).unwrap_err().contains("not configured"));
-        assert_eq!(model_target("x/y", &models, resolve), Err("unknown model x/y".into()));
-    }
-
-    #[test]
-    fn a_listing_pages_by_offset_and_names_the_next_page() {
-        let all = |n: usize| (0..n).map(|i| json!({"sessionId": i})).collect::<Vec<_>>();
-        assert_eq!(page(all(3), 0), (all(3), None));
-        assert_eq!(page(all(100), 0), (all(100), None));
-        let (items, next) = page(all(101), 0);
-        assert_eq!((items.len(), next.as_deref()), (100, Some("100")));
-        assert_eq!(page(all(101), 100), (vec![json!({"sessionId": 100})], None));
-        assert_eq!(page(all(201), 100).1.as_deref(), Some("200"));
-        assert!(page(all(3), 10).0.is_empty());
-    }
-
-    #[test]
-    fn modes_are_default_and_the_command_modes() {
-        assert_eq!((mode_id(None), mode_id(Some("plan"))), ("default", "plan"));
-        let ctx = Context { modes: mu_tools::context::builtin_modes(), ..Default::default() };
-        let ids: Vec<String> = modes(&ctx).into_iter().map(|m| m.0).collect();
-        assert_eq!(ids, ["default", "plan"]);
-        assert_eq!(modes(&ctx)[1].1, "Plan");
     }
 }

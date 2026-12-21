@@ -8,29 +8,33 @@
 
 Each session runs its own agent in the `cwd` it was opened with.
 
-`initialize` answers `protocolVersion: 1`, the only version spoken, whatever number the client asked for (0 and 2 included); a missing or non-numeric version is an invalid-params error.
+`mu --acp` speaks **ACP v1 and ACP v2** side by side. `initialize` negotiates the protocol version per connection (selecting v1 for v1 clients and v2 for v2 or newer clients) and routes subsequent traffic to that version's handlers.
 
 ## Sessions
 
-`session/new`, `load` (replays history), `resume`, `list`, `close`, `delete` (removes the session file; deleting one that is gone succeeds), `prompt` (text, images, embedded resources), `cancel` and `$/cancel_request` (a cancelled prompt answers `cancelled`). `set_config_option` and `set_mode` are rejected while a prompt runs.
+- **v1**: `session/new`, `load` (replays history), `resume`, `list`, `close`, `delete` (removes the session file; deleting one that is gone succeeds), `prompt` (text, images, embedded resources), `cancel` and `$/cancel_request`. A prompt responds when the turn finishes (`end_turn`, `cancelled`, or `-32603` on failure); overlapping prompts are rejected.
+- **v2**: `session/new`, `list`, `resume` (with optional `replayFrom: {"type": "start"}`, ending with `replay_complete`, and a `state_update` before every resume response), `close` (waits for cancelled work to finish before responding), `delete`, `prompt`, `cancel`, `$/cancel_request`, `tool_call/cancel`, and `terminal/cancel`. `session/prompt` responds with `{messageId}` once inserted and emits `user_message` with that id, followed by `state_update` (`running`, `requires_action`, `idle` with `stopReason`). Prompts arriving during a turn are held in order and inserted when the turn ends, or answered `-32800` on `session/cancel` / `session/close`. Unknown sessions return `-32002` with `data.sessionId`.
 
-A prompt that fails (a provider error, a rejected key) answers with a JSON-RPC error (`-32603`, the error text as message), after an `**Error:**` message chunk; clients show it as a failed turn. A cancelled turn answers `cancelled`, anything else `end_turn`.
+Both versions accept per-session `mcpServers` (`stdio` and `http`; unsupported transports fail with `-32602`) and `systemPrompt` (`append` or `override`) on `session/new` and `session/resume` (and v1 `session/load`).
 
 ## Options and modes
 
-Config options: `model` (the roles you have set, each with what it is for ([Model roles](model-roles.md)), then the advertised `provider/model` ids; a role selector such as `@slow:high` is also accepted, resolved as `--model` is; an unconfigured role fails with an invalid-params error that names what the role is for and its fallback), `thinking`, and `mode`. The modes are `default` plus every [mode](modes.md) with `command: true` (`plan` is read-only exploration that ends with a proposed plan). `session/set_mode` and the `mode` option are the same switch, and `current_mode_update` reports changes the agent makes itself (a plan being approved or parked).
+Config options: `model` (the roles you have set, each with what it is for ([Model roles](model-roles.md)), then the advertised `provider/model` ids; a role selector such as `@slow:high` is also accepted, resolved as `--model` is; an unconfigured role fails with an invalid-params error that names what the role is for and its fallback), `thinking`, and `mode`. The modes are `default` plus every [mode](modes.md) with `command: true` (`plan` is read-only exploration that ends with a proposed plan).
+
+In v1, `session/set_mode` and the `mode` option are the same switch, and `current_mode_update` reports changes the agent makes itself. In v2, modes are controlled exclusively through the `mode` config option (`configId: "mode"`, `category: "mode"`), and `session/new` / `session/resume` return both `configOptions` and `availableCommands`.
 
 ## Slash commands
 
-The session advertises its commands with `available_commands_update`, and a prompt that starts with one runs it: `/compact [focus]`, `/review [focus]`, a `/<name> [prompt]` per mode, such as `/plan` (toggles the mode; with a prompt, runs it in the mode) and `/rename <title>`, plus the prompt templates from `.omp/commands` and friends and `/skill:<name> [args]`. Anything else that starts with `/` goes to the model as typed. The commands that need an interactive UI (`/roles`, `/model`, `/login`, `/resume`, `/mcp`, ...) are not offered; use the options and the client's own pickers.
+The session advertises its commands (`available_commands_update` in v1; `availableCommands` in `session/new` / `session/resume` in v2), and a prompt that starts with one runs it: `/compact [focus]`, `/review [focus]`, a `/<name> [prompt]` per mode, such as `/plan` (toggles the mode; with a prompt, runs it in the mode) and `/rename <title>`, plus the prompt templates from `.omp/commands` and friends and `/skill:<name> [args]`. Anything else that starts with `/` goes to the model as typed. The commands that need an interactive UI (`/roles`, `/model`, `/login`, `/resume`, `/mcp`, ...) are not offered; use the options and the client's own pickers.
 
 ## Tool calls
 
-`tool_call` carries the tool's `name`, a `kind` (`read`, `edit`, `search`, `execute`, `fetch`, `switch_mode`, else `other`), the raw input, and `locations`: the file of a `read` or `write`, every file an `edit` names. A finished `write` or `edit` carries `diff` content (path, old and new text; files over 512 KiB are left out) next to the result text. `rawOutput` is `{text}`, or `{output, exitCode}` for `bash`.
+Tool calls carry `name`, `kind` (`read`, `edit`, `search`, `execute`, `fetch`, `switch_mode`, else `other`), `rawInput`, and `locations` (the file of a `read` or `write`, every file an `edit` names). `rawOutput` is `{text}`, or `{output, exitCode}` for `bash`.
 
-While a command runs its newest output (up to 16 KiB, secrets redacted) is sent as `in_progress` updates, at most four a second per call, so a long build shows progress. mu runs commands itself and does not use the client's `terminal/*` methods.
+- **v1**: `tool_call` creates a call; finished `write`/`edit` calls carry `diff` content (`path`, `oldText`, `newText`; files over 512 KiB are left out); running `bash` output is streamed as throttled `in_progress` text updates (up to 16 KiB, secrets redacted).
+- **v2**: `tool_call_update` upserts create and update calls (no `tool_call`). Finished `write`/`edit` calls carry structured v2 `diff` (`changes` + `git_patch` `patch`). `bash` calls use agent-owned display terminals (`terminal_update` with `command`, `cwd`, `exitStatus`, and base64 `terminal_output_chunk`s, linked via `{"type": "terminal", "terminalId": ...}`).
 
-Background jobs (`task`, `bash` with `async`, and a command that kept running after a prompt released its call's wait) show as tool calls of their own, `job:<id>`: `in_progress` with the subagent's tool count and latest activity, or the command's output, then `completed` or `failed`; a queued job (one waiting for a slot or for the jobs it follows) is `pending`. Their results still reach the model as a notice, as in the TUI.
+Background jobs (`task`, `bash` with `async`, and a command that kept running after a prompt released its call's wait) show as `job:<id>` tool calls (and display terminals for `bash` jobs in v2). In v2, active background jobs are listed in `state_update.background` and advertise `capabilities.cancel` for `tool_call/cancel` and `terminal/cancel`. Their results still reach the model as a notice, as in the TUI.
 
 ## Asking the client
 
@@ -46,4 +50,4 @@ Retry waits, compaction and other notices go out as `notice` updates when the cl
 
 ## Not supported
 
-`mcpServers` in `session/new` (ignored; mu uses its own plugins), `terminal/*` and `fs/*` (mu reads, writes and runs commands itself), per-turn token usage and cost (context size is reported with `usage_update`), authentication methods, and session fork.
+Client `terminal/*` and `fs/*` execution APIs (mu reads, writes and runs commands itself), per-turn token usage and cost (context size is reported with `usage_update`), authentication methods, and session fork.

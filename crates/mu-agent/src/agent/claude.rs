@@ -277,6 +277,7 @@ impl Agent {
             bash: self.policy().permits("bash"),
             shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
         });
+        let prompt = super::apply_system_prompt(prompt, self.run.system_prompt.as_ref());
         secrets::redact(&prompt, &self.cwd).text
     }
 

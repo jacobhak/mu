@@ -421,6 +421,7 @@ impl Agent {
             subagent: self.run.subagent,
             roles: &roles,
         });
+        let prompt = super::apply_system_prompt(prompt, self.run.system_prompt.as_ref());
         secrets::redact(&prompt, &self.cwd).text
     }
 

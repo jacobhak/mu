@@ -326,6 +326,7 @@ impl Agent {
             // A subagent restricted to named tools that include no MCP tool never needs the listing.
             if self.run.allow.as_ref().is_none_or(|a| a.iter().any(|n| n.starts_with("mcp__"))) {
                 self.ports.plugins.list_missing_until(cancel).await;
+                self.refresh_tool_defs();
             }
             if cancel.is_cancelled() {
                 return Flow::Aborted;

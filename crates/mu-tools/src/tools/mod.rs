@@ -1,7 +1,7 @@
 mod ask;
 pub mod changes;
 pub mod chart;
-mod diff;
+pub mod diff;
 pub mod docs;
 pub mod edit;
 mod enter_mode;
