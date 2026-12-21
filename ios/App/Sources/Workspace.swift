@@ -1,6 +1,6 @@
 import UIKit
 
-/// The sessions of one destination in one window: one pane, or two side by side on a wide iPad. Each pane has its own
+/// The sessions of one host in one window: one pane, or two side by side on a wide iPad. Each pane has its own
 /// client, attachment, draft, composer and inspector, so nothing typed or answered in one reaches the other, and a
 /// supervisor follows the other agents' states.
 final class WorkspaceViewController: UIViewController {
@@ -30,7 +30,6 @@ final class WorkspaceViewController: UIViewController {
     var canCompare: Bool { tablet?.wide ?? sideBySide }
 
     private let scope: String
-    private let destination: String
     private let drafts: DraftStore
     private let first: Agent
     private let smoke: Bool
@@ -51,11 +50,10 @@ final class WorkspaceViewController: UIViewController {
     private var started = false
 
     init(
-        scope: String, destination: String, agent: Agent, smoke: Bool, drafts: DraftStore,
+        scope: String, agent: Agent, smoke: Bool, drafts: DraftStore,
         initialAgents: [AgentStatus]? = nil
     ) {
         self.scope = scope
-        self.destination = destination
         self.first = agent
         self.smoke = smoke
         self.drafts = drafts
@@ -195,7 +193,7 @@ final class WorkspaceViewController: UIViewController {
     // MARK: panes
 
     private func makePane(_ agent: Agent) throws -> Pane {
-        let key = SessionKey(scope: scope, destination: destination, id: agent.id)
+        let key = SessionKey(scope: scope, id: agent.id)
         let model = try AppModel.shared.openSession(key)
         let drafts = drafts
         let session = SessionViewController(
@@ -433,7 +431,7 @@ final class WorkspaceViewController: UIViewController {
             return
         }
         do {
-            let model = try AppModel.shared.openSession(SessionKey(scope: scope, destination: destination, id: "supervisor"))
+            let model = try AppModel.shared.openSession(SessionKey(scope: scope, id: "supervisor"))
             let supervisor = Supervisor(model: model, initialAgents: initialAgents)
             supervisor.onChange = { [weak self] agents, began in self?.agentsChanged(agents, began: began) }
             self.supervisor = supervisor
@@ -459,7 +457,7 @@ final class WorkspaceViewController: UIViewController {
 
     private func available(for pane: Pane?) -> [AgentStatus] {
         (supervisor?.agents ?? []).filter { status in
-            status.note.isEmpty && !panes.contains { $0 !== pane && $0.agent.id == status.id }
+            !panes.contains { $0 !== pane && $0.agent.id == status.id }
         }
     }
 
@@ -473,7 +471,6 @@ final class WorkspaceViewController: UIViewController {
             let action = UIAction(
                 title: status?.listTitle ?? open.flatMap { panes[$0].session.title } ?? agent.displayTitle,
                 subtitle: detail.joined(separator: " · "), image: icon,
-                attributes: status?.note.isEmpty != false || open != nil ? [] : .disabled,
                 state: agent.id == pane.agent.id ? .on : .off
             ) { [weak self, weak pane] _ in
                 guard let self, let pane, let index = self.panes.firstIndex(where: { $0 === pane }) else { return }

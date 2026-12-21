@@ -1,6 +1,29 @@
 import XCTest
 
 final class AgentLifecycleUITests: XCTestCase {
+    func testInstallHostUpdate() {
+        let app = sample()
+        let updates = app.buttons["hostUpdates"]
+        XCTAssertTrue(updates.waitForExistence(timeout: 10))
+        let badge = expectation(for: NSPredicate(format: "value == 'Update available'"), evaluatedWith: updates)
+        wait(for: [badge], timeout: 10)
+        updates.tap()
+        let install = app.buttons["Install Update"]
+        XCTAssertTrue(install.waitForExistence(timeout: 5))
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "45-host-update"
+        shot.lifetime = .keepAlways
+        add(shot)
+        install.tap()
+        XCTAssertTrue(app.staticTexts["Update complete"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS 'Restarted 2' AND label CONTAINS '3 waiting'"
+        )).firstMatch.exists)
+        app.buttons["Check Again"].tap()
+        XCTAssertTrue(app.staticTexts["mu is up to date"].waitForExistence(timeout: 10))
+        XCTAssertFalse(install.exists)
+    }
+
     func testCompactAgentGroups() {
         let app = sample()
         let idle = app.cells["agent-release-docs"]

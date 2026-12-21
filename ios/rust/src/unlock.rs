@@ -4,7 +4,7 @@
 use anyhow::{Result, anyhow, bail};
 use russh::keys::ssh_key::LineEnding;
 
-use crate::{Host, MobileClient, MobileError, Route, failed};
+use crate::{Host, MobileClient, MobileError, failed};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mu_common::sealed::{self, Kind, SealedError, Wrapped};
@@ -67,13 +67,9 @@ impl Calls for Observer<'_> {
 
 #[uniffi::export]
 impl MobileClient {
-    /// Unlocks the sealed state of the live agent `id` with this device's SSH key. Only a direct host: a gateway
-    /// destination's agent is unlocked where its source runs.
+    /// Unlocks the sealed state of the live agent `id` with this device's SSH key.
     pub fn unlock_agent(&self, id: String) -> Result<String, MobileError> {
         let host = self.host()?;
-        if let Route::Remote(name) = &host.route {
-            return Err(crate::gateway::unsupported(name, "Unlocking an agent"));
-        }
         let key = self.identity.key().to_openssh(LineEnding::LF).map_err(|_| failed("Could not read the SSH key"))?;
         let command = crate::ssh::attach_command(&host.profile, &id).map_err(failed)?;
         let outcome = self.block(async { unlock(&mut Observer { host: &host, command }, &key).await })?;

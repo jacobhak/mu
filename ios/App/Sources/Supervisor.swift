@@ -1,6 +1,6 @@
 import UIKit
 
-/// Follows the live agents of one destination while the app is in the foreground, with a client of its own. It lists
+/// Follows the live agents of one host while the app is in the foreground, with a client of its own. It lists
 /// states only; a session is observed through its own attachment.
 final class Supervisor {
     private let model: SessionModel

@@ -556,7 +556,7 @@ fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
 
     assert_eq!(
         parsed(&["agent", "list", "--json", "--mobile"]),
-        json!({"sources":true, "agents":[
+        json!({"sources":false, "agents":[
             row("idle", "agent", Value::Null, 0, "laptop", "idle"),
             row("running", "tui", json!("A title"), 1, "", "running"),
             row("waiting", "tui", json!("first words"), 2, "", "waiting"),

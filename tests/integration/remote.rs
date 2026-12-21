@@ -275,7 +275,7 @@ esac
 }
 
 #[tokio::test]
-async fn a_broken_profile_override_prevents_connecting_and_advertising_remote_sources() {
+async fn a_broken_profile_override_prevents_connecting() {
     let world = World::new();
     fs::write(world.root.join("config.toml"), "[remote.box]\nhost='shared'\n").unwrap();
     world.configure("[remote.box]\nhost='profile\n");
@@ -285,7 +285,12 @@ async fn a_broken_profile_override_prevents_connecting_and_advertising_remote_so
     assert!(!world.root.join("called").exists(), "SSH was invoked: {output:?}");
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown remote `box`"), "{output:?}");
+}
 
+#[tokio::test]
+async fn mobile_discovery_does_not_advertise_configured_remotes() {
+    let world = World::new();
+    world.configure("[remote.box]\nhost='shared'\n");
     let output = world.mu().args(["agent", "list", "--json", "--mobile"]).output().await.unwrap();
     assert!(output.status.success(), "{output:?}");
     let listing: Value = serde_json::from_slice(&output.stdout).unwrap();

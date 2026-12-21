@@ -249,15 +249,8 @@ impl Connection {
         self.stream(host_command(profile, cwd)?, None).await
     }
 
-    /// The protocol stream of `mu host --stdio --sources`: a host process that also runs the SSH host's session
-    /// sources, which is what makes the host a gateway.
-    pub async fn gateway_stream(&self, profile: &str) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
-        self.stream(gateway_command(profile)?, None).await
-    }
-
     /// The protocol stream of a command: its stdout is read, what is written goes to its stdin, and stderr is
-    /// dropped. Reads end when the command closes its stdout. Used for `mu attach --stdio` and for the attach
-    /// command a gateway source printed.
+    /// dropped. Reads end when the command closes its stdout.
     pub(crate) async fn command_stream(
         &self,
         command: &str,
@@ -287,6 +280,13 @@ impl Connection {
 
     /// Runs `command`, returning its stdout; a non-zero exit is an error carrying the start of stderr.
     pub(crate) async fn run(&self, command: &str) -> Result<Vec<u8>> {
+        let out = self.run_status(command).await?;
+        out.exit_result()?;
+        Ok(out.stdout)
+    }
+
+    /// Keeps stdout even on a failed exit, for commands that report partial results there.
+    pub(crate) async fn run_status(&self, command: &str) -> Result<CommandOutput> {
         let (mut session, _handle) = self.open().await?;
         let channel = session.0.as_mut().context("open channel")?;
         channel.exec(true, command).await.context("start command")?;
@@ -311,9 +311,24 @@ impl Connection {
                 _ => {}
             }
         }
-        match status {
-            Some(0) => Ok(out),
-            Some(n) => bail!("mu exited with status {n}: {}", String::from_utf8_lossy(&err).trim()),
+        Ok(CommandOutput { stdout: out, status, stderr: err })
+    }
+}
+
+pub(crate) struct CommandOutput {
+    pub stdout: Vec<u8>,
+    pub status: Option<u32>,
+    stderr: Vec<u8>,
+}
+
+impl CommandOutput {
+    pub fn exit_result(&self) -> Result<()> {
+        match self.status {
+            Some(0) => Ok(()),
+            Some(n) => match String::from_utf8_lossy(&self.stderr).trim() {
+                "" => bail!("mu exited with status {n}"),
+                err => bail!("mu exited with status {n}: {err}"),
+            },
             None => bail!("the command ended without an exit status"),
         }
     }
@@ -365,7 +380,7 @@ pub(crate) fn check_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn mu(profile: &str) -> Result<String> {
+pub(crate) fn mu(profile: &str) -> Result<String> {
     check_profile(profile)?;
     Ok(if profile.is_empty() { "mu".to_owned() } else { format!("mu --profile {}", quote(profile)) })
 }
@@ -412,10 +427,6 @@ pub(crate) fn host_command(profile: &str, cwd: Option<&str>) -> Result<String> {
     in_dir(cwd, format!("{} host --stdio", mu(profile)?))
 }
 
-pub(crate) fn gateway_command(profile: &str) -> Result<String> {
-    Ok(format!("{} host --stdio --sources", mu(profile)?))
-}
-
 /// Start or resume in `cwd`; the host returns the id and resolved directory.
 pub(crate) fn start_command(profile: &str, cwd: &str, resume: Option<&str>) -> Result<String> {
     let mut command = format!("{} agent --detach --mobile --owner ios", mu(profile)?);
@@ -441,7 +452,10 @@ pub(crate) fn restart_command(profile: &str, id: &str, wait: u32) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+    use crate::MobileClient;
     use russh::server::{self, Auth, Server as _, Session, VerifiedPublicKey};
     use russh::{Channel, ChannelId};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -460,9 +474,6 @@ mod tests {
         assert_eq!(host_command("", None).unwrap(), "mu host --stdio");
         assert_eq!(host_command("w", Some("~/a b")).unwrap(), "cd ~/'a b' && mu --profile 'w' host --stdio");
         assert_eq!(host_command("", Some("~")).unwrap(), "cd ~ && mu host --stdio");
-        assert_eq!(gateway_command("").unwrap(), "mu host --stdio --sources");
-        assert_eq!(gateway_command("w").unwrap(), "mu --profile 'w' host --stdio --sources");
-        assert!(gateway_command("-x").is_err());
         assert_eq!(
             start_command("", "/w x; rm -rf /", None).unwrap(),
             "cd -- '/w x; rm -rf /' && mu agent --detach --mobile --owner ios"
@@ -501,6 +512,7 @@ mod tests {
     #[derive(Default)]
     struct Seen {
         commands: Vec<String>,
+        replies: HashMap<String, (Vec<u8>, u32)>,
         logins: usize,
         closed: usize,
         /// Channels each connection accepts at a time; 0 for no limit.
@@ -564,7 +576,11 @@ mod tests {
             session: &mut Session,
         ) -> Result<(), Self::Error> {
             let command = String::from_utf8_lossy(data).into_owned();
-            self.seen.lock().unwrap().commands.push(command.clone());
+            let reply = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.commands.push(command.clone());
+                seen.replies.get(&command).cloned()
+            };
             if command == "ack-after-hello" {
                 return Ok(());
             }
@@ -574,7 +590,9 @@ mod tests {
             }
             let handle = session.handle();
             tokio::spawn(async move {
-                let (body, status): (Vec<u8>, u32) = if command.contains("'big'") {
+                let (body, status) = if let Some(reply) = reply {
+                    reply
+                } else if command.contains("'big'") {
                     (vec![b'x'; LIST_MAX_BYTES + 1], 0)
                 } else if command.contains("'fail'") {
                     (Vec::new(), 3)
@@ -636,6 +654,139 @@ mod tests {
     fn connection(port: u16, user: &str, pin: &str) -> Connection {
         let identity = Arc::new(Identity::generate().unwrap());
         Connection::new(identity, "127.0.0.1".into(), port, user.into(), pin.into())
+    }
+
+    const AVAILABLE: &str = r#"{"version":"old","update":{"status":"available","tag":"mu-new"}}"#;
+    const CHECK_UPDATE: &str = "mu update --check --json";
+    const RESTART_STALE: &str = "mu agent restart --stale --wait 600 --json";
+
+    fn connect_client(client: &MobileClient, profile: &str) -> Arc<Mutex<Seen>> {
+        let (port, pin, seen) = client.runtime.block_on(start());
+        client.connect("127.0.0.1".into(), port, "smoke".into(), pin, profile.into()).unwrap();
+        seen
+    }
+
+    fn reply(seen: &Mutex<Seen>, command: &str, body: &str, status: u32) {
+        seen.lock().unwrap().replies.insert(command.into(), (body.as_bytes().to_vec(), status));
+    }
+
+    #[test]
+    fn discovery_ignores_the_hosts_session_sources() {
+        let client = MobileClient::new().unwrap();
+        let (port, pin, seen) = client.runtime.block_on(start());
+        let list = "mu agent list --json --mobile";
+        reply(&seen, list, r#"{"sources":true,"agents":[{"id":"local","kind":"agent","cwd":"/w","state":"idle"}]}"#, 0);
+        let overview = client.connect("127.0.0.1".into(), port, "smoke".into(), pin, String::new()).unwrap();
+        assert_eq!(overview.agents.len(), 1);
+        assert_eq!(overview.agents[0].id, "local");
+        assert_eq!(client.agent_overview().unwrap(), overview);
+        assert_eq!(seen.lock().unwrap().commands, [list, list]);
+    }
+
+    #[test]
+    fn host_update_runs_only_the_fixed_profile_commands_and_leaves_waiting_agents_paused() {
+        let client = MobileClient::new().unwrap();
+        let seen = connect_client(&client, "it's");
+        let prefix = r"mu --profile 'it'\''s'";
+        let check = format!("{prefix} update --check --json");
+        let update = format!("{prefix} update");
+        let restart = format!("{prefix} agent restart --stale --wait 600 --json");
+        reply(&seen, &check, AVAILABLE, 0);
+        reply(&seen, &update, "installer finished", 0);
+        reply(
+            &seen,
+            &restart,
+            concat!(
+                "{\"id\":\"a\",\"status\":\"restarted\",\"reason\":null}\n",
+                "{\"id\":\"b\",\"status\":\"skipped_waiting\",\"reason\":\"waiting\"}\n"
+            ),
+            0,
+        );
+        let offer = client.check_host_update().unwrap();
+        assert_eq!(offer.version(), "old");
+        assert_eq!(offer.tag().as_deref(), Some("mu-new"));
+        assert_eq!(offer.message(), "Update available");
+        let result = client.install_host_update(offer.clone()).unwrap();
+        assert_eq!(result, "mu update completed. Restarted 1 stale agent, 1 waiting for an answer (left paused).");
+        assert!(client.install_host_update(offer).is_err());
+        assert_eq!(
+            seen.lock().unwrap().commands,
+            [format!("{prefix} agent list --json --mobile"), check, update, restart]
+        );
+    }
+
+    #[test]
+    fn host_update_confirmation_cannot_install_after_reconnect_even_after_checking_the_new_host() {
+        let client = MobileClient::new().unwrap();
+        let old = connect_client(&client, "");
+        reply(&old, CHECK_UPDATE, AVAILABLE, 0);
+        let old_offer = client.check_host_update().unwrap();
+        let new = connect_client(&client, "");
+        reply(&new, CHECK_UPDATE, AVAILABLE, 0);
+        assert!(client.check_host_update().unwrap().tag().is_some());
+        let err = client.install_host_update(old_offer).unwrap_err().to_string();
+        assert!(err.contains("host connection changed"), "{err}");
+        for seen in [old, new] {
+            assert_eq!(seen.lock().unwrap().commands, ["mu agent list --json --mobile", CHECK_UPDATE]);
+        }
+    }
+
+    #[test]
+    fn host_update_ignores_tags_without_an_available_update() {
+        let client = MobileClient::new().unwrap();
+        let seen = connect_client(&client, "");
+        for (body, status, message) in [
+            (r#"{"status":"up_to_date","tag":"mu-new"}"#, 0, "mu is up to date"),
+            (r#"{"status":"dev"}"#, 0, "This development build cannot be compared with releases"),
+            (r#"{"status":"no_releases"}"#, 0, "No releases have been published yet"),
+            (r#"{"status":"unknown","reason":"offline"}"#, 1, "Could not check for updates: offline"),
+        ] {
+            reply(&seen, CHECK_UPDATE, &format!(r#"{{"version":"old","update":{body}}}"#), status);
+            let offer = client.check_host_update().unwrap();
+            assert_eq!(offer.tag(), None);
+            assert_eq!(offer.message(), message);
+            assert!(client.install_host_update(offer).is_err());
+        }
+        assert_eq!(
+            seen.lock().unwrap().commands,
+            ["mu agent list --json --mobile", CHECK_UPDATE, CHECK_UPDATE, CHECK_UPDATE, CHECK_UPDATE]
+        );
+    }
+
+    #[test]
+    fn host_update_does_not_report_success_for_unreadable_restart_output() {
+        let client = MobileClient::new().unwrap();
+        let seen = connect_client(&client, "");
+        reply(&seen, CHECK_UPDATE, AVAILABLE, 0);
+        reply(&seen, "mu update", "", 0);
+        reply(&seen, RESTART_STALE, "not JSON", 0);
+        let err = client.install_host_update(client.check_host_update().unwrap()).unwrap_err().to_string();
+        assert!(err.contains("mu update completed") && err.contains("Unreadable agent restart result"), "{err}");
+    }
+
+    #[test]
+    fn host_update_distinguishes_install_failure_and_partial_restart_failure() {
+        let client = MobileClient::new().unwrap();
+        let seen = connect_client(&client, "");
+        reply(&seen, CHECK_UPDATE, AVAILABLE, 0);
+        reply(&seen, "mu update", "", 4);
+        let err = client.install_host_update(client.check_host_update().unwrap()).unwrap_err().to_string();
+        assert!(err.contains("agent restart was not run") && err.contains("status 4"), "{err}");
+        assert_eq!(seen.lock().unwrap().commands, ["mu agent list --json --mobile", CHECK_UPDATE, "mu update"]);
+
+        reply(&seen, "mu update", "", 0);
+        reply(
+            &seen,
+            RESTART_STALE,
+            concat!("{\"id\":\"a\",\"status\":\"restarted\"}\n", "{\"id\":\"b\",\"status\":\"failed\"}\n"),
+            1,
+        );
+        let err = client.install_host_update(client.check_host_update().unwrap()).unwrap_err().to_string();
+        assert!(err.contains("mu update completed") && err.contains("Restarted 1 stale agent, 1 failed"), "{err}");
+        assert_eq!(
+            seen.lock().unwrap().commands,
+            ["mu agent list --json --mobile", CHECK_UPDATE, "mu update", CHECK_UPDATE, "mu update", RESTART_STALE]
+        );
     }
 
     /// Forwards to `port`. After `stall`, the connections made so far stay open but carry nothing more.

@@ -143,6 +143,86 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
     }
 }
 
+private final class HostUpdates: UIViewController {
+    private let host: String
+    private let refresh: () -> Void
+    private weak var item: UIBarButtonItem?
+
+    init(host: String, refresh: @escaping () -> Void) {
+        self.host = host
+        self.refresh = refresh
+        super.init(nibName: nil, bundle: nil)
+        title = "Software Update"
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
+            self?.dismiss(animated: true)
+        })
+    }
+
+    func check(item: UIBarButtonItem) {
+        self.item = item
+        check()
+    }
+
+    private func check() {
+        progress("Checking for updates")
+        AppModel.shared.call({ try $0.checkHostUpdate() }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let update):
+                self.show(update.message(), detail: "Installed: \(update.version())", update: update)
+            case .failure(let error):
+                self.show("Couldn’t check for updates", detail: inspectionMessage(error))
+            }
+        }
+    }
+
+    private func install(_ update: HostUpdate) {
+        progress("Installing mu and restarting older agents")
+        AppModel.shared.call({ try $0.installHostUpdate(update: update) }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let summary): self.show("Update complete", detail: summary)
+            case .failure(let error): self.show("Update incomplete", detail: inspectionMessage(error))
+            }
+            self.refresh()
+        }
+    }
+
+    private func progress(_ text: String) {
+        item?.badge = nil
+        item?.accessibilityValue = text
+        var content = UIContentUnavailableConfiguration.loading()
+        content.text = text
+        content.secondaryText = host
+        contentUnavailableConfiguration = content
+    }
+
+    private func show(_ title: String, detail: String, update: HostUpdate? = nil) {
+        var content = UIContentUnavailableConfiguration.empty()
+        content.text = title
+        content.secondaryText = "\(host)\n\(detail)"
+        item?.accessibilityValue = title
+        if let update, let tag = update.tag() {
+            content.secondaryText?.append("\nLatest: \(tag.prefix(24))")
+            item?.badge = .indicator()
+            content.secondaryText?.append("\n\nOlder agents restart when idle. Busy agents get up to 10 minutes to finish. Agents waiting for answers stay paused.")
+            content.button = .filled()
+            content.button.title = "Install Update"
+            content.buttonProperties.primaryAction = UIAction { [weak self] _ in self?.install(update) }
+        }
+        content.secondaryButton.title = "Check Again"
+        content.secondaryButtonProperties.primaryAction = UIAction { [weak self] _ in self?.check() }
+        contentUnavailableConfiguration = content
+    }
+}
+
 final class AgentsViewController: UITableViewController, UISearchResultsUpdating {
     private var firstAppearance = true
     weak var tablet: TabletWorkspace? {
@@ -152,7 +232,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                 self?.tablet?.navigationController?.popViewController(animated: true)
             })
             exit.accessibilityLabel = "Back to Connections"
-            navigationItem.leftBarButtonItems = [exit, destinationItem].compactMap { $0 }
+            navigationItem.leftBarButtonItem = exit
         }
     }
     private var selection: String?
@@ -175,7 +255,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     func restoreSelection() {
         guard let id = UserDefaults.standard.string(forKey: selectionKey),
-              let row = full.agents.first(where: { $0.id == id }), row.state != "locked", row.note.isEmpty else { return }
+              let row = full.agents.first(where: { $0.id == id }), row.state != "locked" else { return }
         open(row.agent, smoke: false)
     }
 
@@ -183,7 +263,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     private func startWatch() {
         guard let tablet, watch == nil else { return }
-        let key = SessionKey(scope: scope, destination: destination, id: "supervisor")
+        let key = SessionKey(scope: scope, id: "supervisor")
         do {
             let watch = Supervisor(model: try AppModel.shared.openSession(key), initialAgents: full.agents)
             watch.onChange = { [weak self, weak tablet, weak watch] agents, began in
@@ -210,18 +290,16 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     private func refreshIfChanged(_ live: [AgentStatus]) {
         // Watch rows omit actions, start times and controllers. Fetch full rows only on change.
-        guard !loading, !switching, !tableView.isEditing else { return }
+        guard !loading, !tableView.isEditing else { return }
         let known = Dictionary(full.agents.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if known.count != live.count || live.contains(where: { row in
             guard let old = known[row.id] else { return true }
-            return old.state != row.state || old.title != row.title || old.note != row.note || old.cwd != row.cwd
+            return old.state != row.state || old.title != row.title || old.cwd != row.cwd
         }) { reload() }
     }
     private let scope: String
-    private var recents: RecentDirectories
+    private let recents: RecentDirectories
     private var stoppedDirs: [String] = []
-    /// Empty: the SSH host's own agents. Otherwise a remote its gateway sources reach.
-    private var destination: String
     private let drafts = DraftStore()
     private var full: Overview
     private var shown: Overview
@@ -246,7 +324,13 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     private var settlingRows: Set<String> = []
     private var resuming = false
     private var openWhenResumed = false
-    private var addButton: UIBarButtonItem?
+    private lazy var updates = HostUpdates(host: demo ? "Sample workspace" : scope) { [weak self] in
+        self?.reload()
+    }
+    private lazy var updateItem = UIBarButtonItem(image: UIImage(systemName: "arrow.down.circle"), primaryAction: UIAction { [weak self] _ in
+        guard let self, let presenter = self.actionPresenter else { return }
+        presentSheet(self.updates, from: presenter, medium: true)
+    })
     private let listSpinner = UIActivityIndicatorView(style: .medium)
     private lazy var progressItem = UIBarButtonItem(customView: listSpinner)
     private var smokeRun = false
@@ -254,11 +338,10 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     private var demo: Bool { AppModel.shared.isDemo }
 
     /// `scope` keeps remembered directories apart per host and profile, e.g. "host:port:profile".
-    init(agents: [AgentStatus]? = nil, scope: String = "", destination: String = "") {
+    init(agents: [AgentStatus]? = nil, scope: String = "") {
         self.scope = scope
-        self.destination = destination
-        self.recents = RecentDirectories(scope: Self.recentScope(scope, destination))
-        full = Overview(agents: agents ?? [], sources: false, ended: [], warnings: [])
+        self.recents = RecentDirectories(scope: scope)
+        full = Overview(agents: agents ?? [], ended: [], warnings: [])
         shown = full
         hasOverview = agents != nil
         super.init(style: .insetGrouped)
@@ -275,13 +358,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     func discovered(_ discovery: Overview) {
         full = discovery
         hasOverview = true
-        updateDestinationMenu()
         applyFilter()
-    }
-
-    /// Directories are remembered per destination, so a path on one machine never fills in for another.
-    private static func recentScope(_ scope: String, _ destination: String) -> String {
-        destination.isEmpty ? scope : "\(scope)>\(destination)"
     }
 
     override func viewDidLoad() {
@@ -294,9 +371,10 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         relative.unitsStyle = .abbreviated
         let add = UIBarButtonItem(systemItem: .add, primaryAction: UIAction { [weak self] _ in self?.newAgent() })
         add.accessibilityIdentifier = "newAgent"
-        addButton = add
         listSpinner.accessibilityIdentifier = "agentsLoading"
-        navigationItem.rightBarButtonItems = [add, progressItem]
+        updateItem.accessibilityIdentifier = "hostUpdates"
+        updateItem.accessibilityLabel = "Software Update"
+        navigationItem.rightBarButtonItems = [add, updateItem, progressItem]
         updateListProgress()
         navigationItem.backButtonDisplayMode = .minimal
         let search = UISearchController(searchResultsController: nil)
@@ -330,7 +408,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         super.viewWillAppear(animated)
         guard !smokeRun else { return }
         startWatch()
-        if !firstAppearance { reload() }
+        if firstAppearance { updates.check(item: updateItem) } else { reload() }
         firstAppearance = false
     }
 
@@ -348,96 +426,12 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             ? presentedViewController : nil
     }
 
-    private func updateDestinationMenu() {
-        guard full.sources else {
-            navigationItem.subtitle = nil
-            setDestinationItem(nil)
-            return
-        }
-        let current = destination.isEmpty ? "This host" : destination
-        navigationItem.subtitle = current
-        let choices = UIDeferredMenuElement.uncached { [weak self] complete in
-            Lifecycle.destinations { [weak self] result in
-                guard let self else { complete([]); return }
-                switch result {
-                case .success(let found):
-                    complete(found.map { d in
-                        UIAction(title: d.label, subtitle: d.canStart ? nil : "Cannot start agents",
-                                 state: d.name == self.destination ? .on : .off) { [weak self] _ in self?.choose(d) }
-                    })
-                case .failure(let error):
-                    complete([UIAction(title: "Cannot list destinations", subtitle: inspectionMessage(error),
-                                       attributes: .disabled) { _ in }])
-                }
-            }
-        }
-        let item = UIBarButtonItem(
-            title: "Destination", image: UIImage(systemName: "server.rack"), primaryAction: nil,
-            menu: UIMenu(title: "Destination", children: [choices]))
-        item.accessibilityLabel = "Destination, \(current)"
-        item.accessibilityIdentifier = "destination"
-        item.isEnabled = !switching && pendingRows.isEmpty
-        setDestinationItem(item)
-    }
-
-    private var destinationItem: UIBarButtonItem?
-
-    private func setDestinationItem(_ item: UIBarButtonItem?) {
-        destinationItem = item
-        if tablet != nil {
-            navigationItem.leftBarButtonItems = [navigationItem.leftBarButtonItems?.first, item].compactMap { $0 }
-        } else {
-            navigationItem.leftBarButtonItem = item
-        }
-    }
-
-    private var switching = false
-
     private func updateListProgress() {
         let readingHistory = showRecent && history == .loading
-        let busy = loading || switching || readingHistory
-        listSpinner.accessibilityLabel = switching ? "Switching destination" : readingHistory ? "Loading recent sessions" : "Loading agents"
+        let busy = loading || readingHistory
+        listSpinner.accessibilityLabel = readingHistory ? "Loading recent sessions" : "Loading agents"
         progressItem.isHidden = !busy
         if busy { listSpinner.startAnimating() } else { listSpinner.stopAnimating() }
-        addButton?.isEnabled = !switching
-        destinationItem?.isEnabled = !switching && pendingRows.isEmpty
-    }
-
-    private func choose(_ d: Destination) {
-        guard !switching, pendingRows.isEmpty, d.name != destination else { return }
-        switching = true
-        tablet?.detail?.view.isUserInteractionEnabled = false
-        generation += 1
-        history = .unloaded
-        loading = false
-        refreshControl?.endRefreshing()
-        updateListProgress()
-        Lifecycle.select(d.name) { [weak self] result in
-            guard let self else { return }
-            self.switching = false
-            self.tablet?.detail?.view.isUserInteractionEnabled = true
-            switch result {
-            case .success(let overview):
-                self.tablet?.clearDetail()
-                self.stopWatch()
-                self.destination = d.name
-                self.recents = RecentDirectories(scope: Self.recentScope(self.scope, d.name))
-                self.recentExpanded = false
-                self.stoppedDirs = []
-                self.full = overview
-                self.message = d.note.isEmpty ? overview.warnings.first : d.note
-                self.listFailed = false
-                self.actionFailure = nil
-                self.updateDestinationMenu()
-                self.loadHistoryIfNeeded()
-                self.applyFilter()
-                self.startWatch()
-                self.tablet?.restoreIfWide()
-            case .failure(let error):
-                self.recordFailure(error, title: "Cannot switch destination")
-            }
-            self.updateListProgress()
-        }
     }
 
     override var keyCommands: [UIKeyCommand]? {
@@ -453,7 +447,6 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     // MARK: data
 
     private func reload() {
-        if switching { refreshControl?.endRefreshing(); return }
         guard !loading else { return }
         loading = true
         history = .unloaded
@@ -469,9 +462,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             for id in settling { self.pendingRows[id] = nil }
             switch result {
             case .success(let overview):
-                let sourcesChanged = self.full.sources != overview.sources
                 self.adopt(overview)
-                if sourcesChanged { self.updateDestinationMenu() }
                 if self.settlingRows.isEmpty { self.loadHistoryIfNeeded() }
                 self.hasOverview = true
                 self.listFailed = false
@@ -479,8 +470,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             case .failure(let error):
                 // Keep the last list: an unreachable host is not an empty one.
                 self.listFailed = true
-                let target = self.destination.isEmpty ? "the host" : self.destination
-                self.message = "Cannot refresh \(target): \(inspectionMessage(error))"
+                self.message = "Cannot refresh the host: \(inspectionMessage(error))"
             }
             self.applyFilter()
             #if DEBUG
@@ -504,15 +494,15 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             return
         }
         let ids = Set(live.agents.map(\.id))
-        full = Overview(agents: live.agents, sources: live.sources,
+        full = Overview(agents: live.agents,
                         ended: full.ended.filter { !ids.contains($0.id) }, warnings: live.warnings)
     }
 
     private func loadHistoryIfNeeded() {
-        guard destination.isEmpty, showRecent, history == .unloaded, !loading, !switching else { return }
+        guard showRecent, history == .unloaded, !loading else { return }
         history = .loading
         updateListProgress()
-        let live = Overview(agents: full.agents, sources: full.sources, ended: [], warnings: full.warnings)
+        let live = Overview(agents: full.agents, ended: [], warnings: full.warnings)
         let mine = generation
         let dirs = stoppedDirs + recents.all + live.agents.map(\.cwd) + ["~"]
         Lifecycle.recent(live, dirs: dirs) { [weak self] result in
@@ -535,7 +525,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                     SmokeConfig.fail(self.message ?? "missing requested history")
                     return
                 }
-                self.adopt(Overview(agents: self.full.agents, sources: self.full.sources, ended: [], warnings: []))
+                self.adopt(Overview(agents: self.full.agents, ended: [], warnings: []))
                 self.applyFilter()
                 self.tableView.layoutIfNeeded()
                 guard self.tableView.smokeFind("ended-old") != nil else {
@@ -553,7 +543,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         super.viewDidAppear(animated)
         if ProcessInfo.processInfo.arguments.contains("-MuSmokeLifecycle") {
             tableView.layoutIfNeeded()
-            guard let row = shown.agents.first, row.actions.isEmpty, row.note.isEmpty,
+            guard let row = shown.agents.first, row.actions.isEmpty,
                   row.state == "waiting", tableView.smokeFind("agent-test1") != nil else {
                 SmokeConfig.fail("missing terminal row: \(shown)")
                 return
@@ -572,10 +562,10 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         // kept within a group.
         func rank(_ a: AgentStatus) -> Int { a.group.rawValue * 2 + (a.state == "locked" ? 1 : 0) }
         let ordered = found.agents.sorted { rank($0) < rank($1) }
-        found = Overview(agents: ordered, sources: found.sources, ended: found.ended, warnings: found.warnings)
+        found = Overview(agents: ordered, ended: found.ended, warnings: found.warnings)
         shown = found
         blocks = AgentGroup.allCases.filter { group in shown.agents.contains { $0.group == group } }.map(Block.agents)
-        if destination.isEmpty, hasOverview, query.isEmpty || !shown.ended.isEmpty { blocks.append(.ended) }
+        if hasOverview, query.isEmpty || !shown.ended.isEmpty { blocks.append(.ended) }
         updateBackground()
         tableView.reloadData()
     }
@@ -624,7 +614,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             detail = detail ?? "Pull down to refresh."
         } else {
             headline = "No agents running"
-            detail = detail ?? "Start one in a directory on \(destination.isEmpty ? "the host" : destination)."
+            detail = detail ?? "Start one in a directory on the host."
             offersStart = true
         }
         guard headline != nil || detail != nil else {
@@ -749,16 +739,11 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard !switching else { return }
         navigationItem.searchController?.searchBar.resignFirstResponder()
         if let a = agent(at: indexPath) {
             guard pendingRows[a.listRowID] == nil else { return }
-            if a.state == "locked", a.note.isEmpty {
+            if a.state == "locked" {
                 confirmUnlock(a)
-                return
-            }
-            guard a.note.isEmpty else {
-                presentError(MobileError.Failed(message: a.note), from: self, title: "Cannot open “\(a.listTitle)”")
                 return
             }
             open(a.agent, smoke: false)
@@ -772,7 +757,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     }
 
     override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard !switching, let a = agent(at: indexPath), pendingRows[a.listRowID] == nil else { return nil }
+        guard let a = agent(at: indexPath), pendingRows[a.listRowID] == nil else { return nil }
         let swipes = actions(for: a).reversed().map { action in
             // Actions run asynchronously and show row progress; the table must not animate a deletion.
             let item = UIContextualAction(style: .normal, title: action.rawValue) { [weak self] _, _, done in
@@ -793,7 +778,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             let s = shown.ended[indexPath.row]
             return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
                 guard let self else { return nil }
-                let blocked = self.switching || self.resuming || self.pendingRows[s.listRowID] != nil
+                let blocked = self.resuming || self.pendingRows[s.listRowID] != nil
                 return UIMenu(children: [
                     UIAction(title: "Resume", image: UIImage(systemName: "play"), attributes: blocked ? .disabled : []) { _ in
                         self.resume(s)
@@ -805,9 +790,9 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         guard let a = agent(at: indexPath) else { return nil }
         return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
             guard let self else { return nil }
-            let blocked = self.switching || self.pendingRows[a.listRowID] != nil
+            let blocked = self.pendingRows[a.listRowID] != nil
             var children: [UIMenuElement] = []
-            if a.state != "locked", a.note.isEmpty {
+            if a.state != "locked" {
                 children.append(UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right.square"), attributes: blocked ? .disabled : []) { _ in
                     self.open(a.agent, smoke: false)
                 })
@@ -844,7 +829,6 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         pendingRows[id] = progress
         let cell = tableView.visibleCells.first { $0.accessibilityIdentifier == id } as? AgentListCell
         cell?.updateProgress(progress)
-        destinationItem?.isEnabled = !switching && pendingRows.isEmpty
     }
 
     private func settle(_ id: String) {
@@ -866,7 +850,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             return
         }
         let id = a.listRowID
-        guard !switching, pendingRows[id] == nil, let actionPresenter else { return }
+        guard pendingRows[id] == nil, let actionPresenter else { return }
         let name = a.listTitle
         let alert = UIAlertController(title: "\(action.rawValue) “\(name)”?", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Not Now", style: .cancel))
@@ -878,7 +862,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     private func perform(_ action: Lifecycle.Action, _ a: AgentStatus) {
         let id = a.listRowID
-        guard !switching, pendingRows[id] == nil else { return }
+        guard pendingRows[id] == nil else { return }
         actionFailure = nil
         setProgress(action.accessibilityProgress, row: id)
         Lifecycle.perform(action, id: a.id) { [weak self] error in
@@ -888,7 +872,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                 self.recordFailure(error, title: "\(action.rawValue) failed")
             } else {
                 // The last live row in this directory may just have disappeared.
-                if action == .stop, self.destination.isEmpty {
+                if action == .stop {
                     self.stoppedDirs = [a.cwd] + self.stoppedDirs.filter { $0 != a.cwd }.prefix(4)
                 }
                 self.settle(id)
@@ -925,8 +909,8 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     }
 
     private func newAgent() {
-        guard !switching, let actionPresenter else { return }
-        let draft = DraftAgentViewController(recents: recents, destination: destination) { [weak self, weak actionPresenter] agent in
+        guard let actionPresenter else { return }
+        let draft = DraftAgentViewController(recents: recents) { [weak self, weak actionPresenter] agent in
             actionPresenter?.dismiss(animated: true) { self?.open(agent, smoke: false) }
         }
         let nav = UINavigationController(rootViewController: draft)
@@ -935,7 +919,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     private func resume(_ session: EndedSession) {
         let id = session.listRowID
-        guard isCurrent, !switching, !resuming, pendingRows[id] == nil else { return }
+        guard isCurrent, !resuming, pendingRows[id] == nil else { return }
         resuming = true
         openWhenResumed = true
         actionFailure = nil
@@ -962,13 +946,13 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     }
 
     private func open(_ agent: Agent, smoke: Bool) {
-        guard isCurrent, !switching, pendingRows[agent.listRowID] == nil else { return }
+        guard isCurrent, pendingRows[agent.listRowID] == nil else { return }
         if let detail = tablet?.detail {
             detail.open(agent, beside: false)
             return
         }
         let workspace = WorkspaceViewController(
-            scope: scope, destination: destination, agent: agent, smoke: smoke, drafts: drafts,
+            scope: scope, agent: agent, smoke: smoke, drafts: drafts,
             initialAgents: !loading && !listFailed && full.agents.contains(where: { $0.id == agent.id }) ? full.agents : nil)
         if let tablet {
             tablet.showDetail(workspace)
@@ -1001,7 +985,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     func smokeSplit() {
         guard let first = agents.first else { return }
         let workspace = WorkspaceViewController(
-            scope: scope, destination: destination, agent: first, smoke: false, drafts: drafts, initialAgents: full.agents)
+            scope: scope, agent: first, smoke: false, drafts: drafts, initialAgents: full.agents)
         navigationController?.pushViewController(workspace, animated: false)
         SplitSmoke.run(workspace)
     }
@@ -1017,7 +1001,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             return
         }
         let workspace = WorkspaceViewController(
-            scope: scope, destination: destination, agent: agent, smoke: false, drafts: drafts, initialAgents: full.agents)
+            scope: scope, agent: agent, smoke: false, drafts: drafts, initialAgents: full.agents)
         SmokeConfig.beginTiming()
         navigationController?.pushViewController(workspace, animated: false)
         ResumeSmoke.run(workspace, agent: agent.id, secret: secret, legacy: legacy)

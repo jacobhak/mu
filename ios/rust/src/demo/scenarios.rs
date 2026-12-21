@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 const HOME: &str = "/home/demo";
+const INITIAL_SHA: &str = "b31c9de42b7a";
+const LATEST_SHA: &str = "d94fc08a12e5";
+const LATEST_TAG: &str = "mu-20261221-d94fc08a12e59b7c6413d282e56a9e9132b04f6c";
 const MAX_LINE: usize = 1 << 20;
 const MODELS: [(&str, &str); 2] = [("Sample", "demo/standard"), ("Sample Mini", "demo/mini")];
 /// Further models the host lists, so a picker meets a catalogue longer than a screen.
@@ -108,6 +111,9 @@ enum Cmd {
     Start(Option<String>),
     Act(&'static str, String),
     Restart(String),
+    RestartStale,
+    CheckUpdate,
+    InstallUpdate,
 }
 
 enum Tok {
@@ -200,6 +206,9 @@ fn parse(command: &str) -> Result<(Option<String>, Cmd)> {
         ["agent", "stop", id] => Cmd::Act("stop", (*id).into()),
         ["agent", "cancel", id] => Cmd::Act("cancel", (*id).into()),
         ["agent", "restart", id, "--json", "--wait", n] if n.parse::<u32>().is_ok() => Cmd::Restart((*id).into()),
+        ["agent", "restart", "--stale", "--wait", "600", "--json"] => Cmd::RestartStale,
+        ["update", "--check", "--json"] => Cmd::CheckUpdate,
+        ["update"] => Cmd::InstallUpdate,
         _ => bail!("unsupported command"),
     };
     Ok((cwd, cmd))
@@ -220,6 +229,7 @@ struct State {
     ended: Vec<Ended>,
     files: Files,
     started: u32,
+    build_sha: &'static str,
 }
 
 struct Ended {
@@ -295,6 +305,7 @@ struct Session {
     path: String,
     started: i64,
     process: u32,
+    build_sha: &'static str,
     topic: Topic,
     facts: Facts,
     model: usize,
@@ -350,6 +361,7 @@ impl Session {
             path: format!("{HOME}/.mu/sessions/2026-12-16T09-00-00_{id}.jsonl"),
             started: now() - minutes * 60,
             process: 1,
+            build_sha: INITIAL_SHA,
             topic,
             facts: Facts::default(),
             model: 0,
@@ -539,7 +551,9 @@ impl State {
             let name = cwd.rsplit('/').next().unwrap_or("project");
             self.put(cwd, "README.md", &format!("# {name}\n"));
         }
-        self.sessions.push(Session::new(&id, "", cwd, "main", 0, Topic::Open));
+        let mut s = Session::new(&id, "", cwd, "main", 0, Topic::Open);
+        s.build_sha = self.build_sha;
+        self.sessions.push(s);
         id
     }
 
@@ -553,6 +567,7 @@ impl State {
         let e = self.ended.remove(at);
         let mut s = Session::new(&id, &e.title, &e.cwd, "main", 0, Topic::Open);
         s.path = e.path;
+        s.build_sha = self.build_sha;
         let steps = vec![
             Step::Prompt(e.first_prompt.into()),
             Step::Start,
@@ -570,7 +585,8 @@ impl State {
     }
 
     fn seeded() -> Self {
-        let mut st = Self { sessions: Vec::new(), ended: Vec::new(), files: Files::new(), started: 0 };
+        let mut st =
+            Self { sessions: Vec::new(), ended: Vec::new(), files: Files::new(), started: 0, build_sha: INITIAL_SHA };
         for (cwd, rel, text) in project_files() {
             st.put(cwd, rel, text);
         }
@@ -1675,6 +1691,18 @@ impl Workspace {
             Cmd::Start(resume) => self.start(cwd, resume, &out).await,
             Cmd::Act(verb, id) => self.act(verb, &id),
             Cmd::Restart(id) => self.restart(&id, &out).await,
+            Cmd::RestartStale => {
+                let ids: Vec<_> = {
+                    let st = self.state();
+                    st.sessions.iter().filter(|s| s.build_sha != st.build_sha).map(|s| s.id.clone()).collect()
+                };
+                for id in ids {
+                    self.restart(&id, &out).await?;
+                }
+                Ok(())
+            }
+            Cmd::CheckUpdate => self.check_update(&out).await,
+            Cmd::InstallUpdate => self.install_update(&out).await,
         };
         match done {
             Err(e) if e.downcast_ref::<Gone>().is_some() => Ok(()),
@@ -1742,18 +1770,43 @@ impl Workspace {
     async fn restart(&self, id: &str, out: &Out) -> Result<()> {
         let status = {
             let mut st = self.state();
+            let build_sha = st.build_sha;
             match st.session_mut(id) {
                 None => ("missing", "no such agent"),
                 Some(s) if !s.pending.is_empty() => ("skipped_waiting", "the agent waits for an answer"),
                 Some(s) if s.runner => ("busy", "a turn is running"),
                 Some(s) => {
                     s.process += 1;
+                    s.build_sha = build_sha;
                     ("restarted", "")
                 }
             }
         };
         self.changed();
         out.line(json!({"id": id, "status": status.0, "reason": status.1}).to_string()).await
+    }
+
+    async fn check_update(&self, out: &Out) -> Result<()> {
+        let sha = self.state().build_sha;
+        let update = if sha == LATEST_SHA {
+            json!({"status": "up_to_date", "tag": LATEST_TAG})
+        } else {
+            json!({"status": "available", "tag": LATEST_TAG, "ahead": 3})
+        };
+        let status = json!({
+            "version": format!("0.1.0 ({sha}) oh-my-pi crates 19.8.1"),
+            "update": update,
+        });
+        out.line(status.to_string()).await
+    }
+
+    async fn install_update(&self, out: &Out) -> Result<()> {
+        let before = std::mem::replace(&mut self.state().build_sha, LATEST_SHA);
+        if before == LATEST_SHA {
+            out.line(format!("mu is up to date (latest release {LATEST_TAG})")).await
+        } else {
+            out.line(format!("Installed mu {LATEST_TAG}")).await
+        }
     }
 
     fn agent_hello(&self, cwd: &str, token: &str) -> String {

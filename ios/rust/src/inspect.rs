@@ -9,8 +9,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::time::timeout;
 
-use crate::lifecycle::{host_call, host_calls, observer_call};
-use crate::{MobileClient, MobileError, Route, failed};
+use crate::lifecycle::host_call_in;
+use crate::{MobileClient, MobileError, failed};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest file shown; the host refuses a larger one.
@@ -160,8 +160,7 @@ impl MobileClient {
         self.host_answer_in(None, call, args)
     }
 
-    /// `host_answer` with the direct host's process started in `cwd`, so what it lists (skills, commands) is that
-    /// directory's. A destination's agent answers from its own.
+    /// Starts the host process in `cwd` so project-local skills and commands are visible.
     pub(crate) fn host_answer_in<T: DeserializeOwned>(
         &self,
         cwd: Option<&str>,
@@ -169,26 +168,9 @@ impl MobileClient {
         args: Value,
     ) -> Result<T, MobileError> {
         let host = self.host()?;
-        let command = match &host.route {
-            Route::Direct => None,
-            Route::Remote(name) => Some(self.attached_command(name)?),
-        };
         let answer = self
             .runtime
-            .block_on(async {
-                match &command {
-                    None => match cwd {
-                        None => timeout(CALL_TIMEOUT, host_call(&host, call, args)).await,
-                        Some(cwd) => {
-                            timeout(CALL_TIMEOUT, async {
-                                Ok(host_calls(&host, Some(cwd), vec![(call.to_owned(), args)]).await?.remove(0))
-                            })
-                            .await
-                        }
-                    },
-                    Some(command) => timeout(CALL_TIMEOUT, observer_call(&host, command, call, args)).await,
-                }
-            })
+            .block_on(async { timeout(CALL_TIMEOUT, host_call_in(&host, cwd, call, args)).await })
             .map_err(|_| failed(format!("{call} timed out")))?
             .map_err(|e| failed(format!("{e:#}")))?;
         serde_json::from_value(answer).map_err(|e| failed(format!("unexpected {call} answer: {e}")))

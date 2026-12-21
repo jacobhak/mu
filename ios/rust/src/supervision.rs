@@ -101,8 +101,7 @@ pub fn format_usage_reset(resets_at: Option<i64>, now_ms: i64) -> Option<String>
 
 #[uniffi::export]
 impl MobileClient {
-    /// Shares the runtime and SSH transport, not the attachment, input or snapshot. The route stays fixed even
-    /// when the parent switches destinations.
+    /// Shares the runtime and chosen SSH host, not the attachment, input or snapshot.
     pub fn session_client(&self) -> Result<Arc<MobileClient>, MobileError> {
         let host = self.host()?;
         let client =
@@ -111,7 +110,7 @@ impl MobileClient {
         Ok(Arc::new(client))
     }
 
-    /// Usage over the last seven days, where the host or the attached agent supports the call.
+    /// Usage over the last seven days, as reported by the host.
     pub fn usage(&self) -> Result<UsageSummary, MobileError> {
         let args =
             serde_json::to_value(UsageArgs { range: UsageRange::Days7, refresh_limits: true }).map_err(failed)?;
@@ -136,7 +135,6 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::Route;
 
     /// Which agent's attach stream received which prompts, and which streams ever opened.
     #[derive(Default)]
@@ -353,11 +351,11 @@ mod tests {
         assert_eq!(log.lock().unwrap().attached.len(), 3);
         assert_eq!(log.lock().unwrap().logins, 1, "discovery, both panes and resume share one SSH login");
 
-        // A session keeps the destination it was created for when the parent chooses another.
-        let before = parent.host().unwrap();
-        parent.state.lock().unwrap().host = Some(Arc::new(before.at(Route::Remote("elsewhere".into()))));
-        assert_eq!(b.host().unwrap().route, Route::Direct);
-        assert_eq!(parent.session_client().unwrap().host().unwrap().route, Route::Remote("elsewhere".into()));
+        parent.disconnect();
+        assert!(parent.session_client().is_err());
+        b.prompt("after parent disconnect".into()).unwrap();
+        wait("beta still receives prompts", &mut || prompts("beta").len() == 3);
+        assert_eq!(prompts("beta")[2], "after parent disconnect");
     }
 
     #[test]

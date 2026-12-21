@@ -11,7 +11,7 @@ Target iOS and iPadOS 26 or later. The device is a remote client, not an agent h
 - Keep the evolving wire protocol in Rust. Reuse the desktop's interaction rules and presentation where they fit both clients. Do not make extraction of the whole desktop a prerequisite for getting a working app.
 - The GPUI web spike showed that most of `mu-front` and many desktop views could compile for WebAssembly after isolating OS services. It did not prove iOS portability. Safari would also need a host bridge and custom canvas selection, keyboard and touch behaviour.
 - Use UIKit for scrolling, text layout, selection, gestures and focus. A collection view can recycle variable-height transcript cells; selectable TextKit 2 views provide native editing menus; a text view anchored to `keyboardLayoutGuide` supports interactive dismissal and hardware input. Verify the result under streaming load rather than assuming a frame rate.
-- A session is identified by its connection, profile and session ID. Include the source/destination in the connection identity when a gateway exposes multiple remotes. Keep this identity separate from the running process token and the client message sequence. Scope drafts, history, artifacts, provider settings, usage and reconnection state accordingly. A window or pane references a session; it does not own its agent.
+- A session is identified by its connection, profile and session ID. Keep this identity separate from the running process token and the client message sequence. Scope drafts, history, artifacts, provider settings, usage and reconnection state accordingly. A window or pane references a session; it does not own its agent.
 
 ## Boundaries
 
@@ -29,15 +29,7 @@ Pass immutable snapshots and batched insert/update/remove operations across UniF
 
 ## Remote operations
 
-An SSH endpoint can both run agents and act as a gateway to its configured `[sessions] sources`, including `mu remote rows`. Configure the gateway once. Run source commands, helpers and state-key operations where those programs and files live, not on the phone. Do not assume a source ID is a local socket ID. Validate the following against the [remote contracts](../remote-contracts.md) before freezing the transport interface.
-
-| Operation | Direct host | Through a gateway |
-| --- | --- | --- |
-| Discover | Profile-scoped `mu agent list --json`, ended-session history and host capabilities | Include source rows, destinations and partial failures; distinguish unavailable from empty |
-| Browse and inspect | `mu host --stdio` host calls for directory completion, history pages, files, diffs, usage and blobs where supported | Use the destination's host channel or attached agent, not the gateway's filesystem by accident |
-| Start or resume | `mu agent --detach` in the requested directory, optionally `--resume`; attach to an existing holder instead of duplicating it | Source `new` with directory and resume arguments where supported |
-| Observe or interact | `mu attach --stdio ID`, shared interactive sessions and observers | Source `attach`, `helper` and `state_key` on the gateway |
-| Manage | Session commands, detach, cancel, stop and restart | Advertised actions and capabilities; explain unavailable actions |
+Connect directly to each trusted SSH host. Use its [remote contracts](../remote-contracts.md) for discovery, history, file access, session management and shared attachment. Do not follow its session sources. Software updates and stale-agent restarts target only the connected host.
 
 Support streaming and one-shot operations, separate stderr and exit status, cancellation, timeouts and clean channel shutdown. Pass profile, executable path and working directory explicitly; handle noninteractive SSH environments and quote arguments safely. Test spaces and shell metacharacters. Inventory missing operations before proposing a narrowly scoped host change; do not assume two stdio commands cover everything. Negotiate supported wire versions and give an actionable upgrade error for incompatible peers.
 
@@ -67,11 +59,11 @@ Move one surface at a time with both consumers: theme and Lucide assets, markdow
 
 ### 3 — Independent session lifecycle
 
-- Add manual SSH entries, configurable port and remote executable, jump-host support, multiple profiles per host, and destination selection through configured gateways.
+- Add manual SSH entries, configurable port and remote executable, and multiple profiles per host.
 - Support generating a key and copying its public key, importing passphrase-protected keys, verifying fingerprints at first use and blocking changed keys until explicitly resolved. Keep imported keys in Keychain; distinguish those from hardware-backed P-256 signing. Handle agent state unlocking independently of SSH login.
 - Browse and complete directories remotely, create drafts, search live and ended sessions, resume, rename, observe, join, detach, cancel, stop and restart. Distinguish stopping a turn, detaching a client and stopping an agent. Preserve unsent text across switches.
 
-**Exit:** complete the cold-start journey on a direct host and through a configured remote source. Switch between two profiles on one host without crossing state. Verify unavailable destinations and expired credentials have recoverable errors.
+**Exit:** complete the cold-start journey on a direct host. Switch between two profiles on one host without crossing state. Verify unreachable hosts and expired credentials have recoverable errors.
 
 ### 4 — Daily conversation
 
@@ -110,4 +102,4 @@ Test long real transcripts, concurrent streams, history paging, bounded caches, 
 
 Independent iPad windows and a share extension can follow v1. Keep session state independent of scene lifetime. Decide full GitHub PR inspection, CI, comments and merge/stack actions separately from mandatory local change review. Before promising background alerts, decide who operates an APNs sender, what leaves the host and how devices are enrolled and revoked. Do not introduce a mandatory service for ordinary use.
 
-Before the relevant live tests, settle the test host/profile and gateway, key onboarding and trust, signing team and device access. Before persistence, settle offline retention and backup policy. Manual connection setup must work without importing SSH config. Track every desktop workflow against [the desktop guide](../desktop-app.md) as supported, adapted or explicitly deferred before declaring v1 complete.
+Before the relevant live tests, settle the test host/profile, key onboarding and trust, signing team and device access. Before persistence, settle offline retention and backup policy. Manual connection setup must work without importing SSH config. Track every desktop workflow against [the desktop guide](../desktop-app.md) as supported, adapted or explicitly deferred before declaring v1 complete.

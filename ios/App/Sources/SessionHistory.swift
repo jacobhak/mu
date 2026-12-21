@@ -16,14 +16,6 @@ enum Lifecycle {
         inspectionLoad({ try $0.withRecent(overview: overview, dirs: dirs) }, done: done)
     }
 
-    static func destinations(_ done: @escaping (Result<[Destination], Error>) -> Void) {
-        inspectionLoad({ try $0.destinations() }, done: done)
-    }
-
-    static func select(_ name: String, _ done: @escaping (Result<Overview, Error>) -> Void) {
-        call({ try $0.selectDestination(name: name) }, done)
-    }
-
     static func start(cwd: String, _ done: @escaping (Result<Agent, Error>) -> Void) {
         call({ try $0.startAgent(cwd: cwd) }, done)
     }
@@ -101,7 +93,6 @@ extension AgentStatus {
     }
 
     var badge: (text: String, color: UIColor, symbol: String) {
-        if !note.isEmpty { return ("Unavailable", .secondaryLabel, "exclamationmark.circle") }
         switch state {
         case "waiting": return ("Needs you", .systemOrange, "flag.fill")
         case "running": return ("Working", .tintColor, "circle.dotted")
@@ -113,7 +104,7 @@ extension AgentStatus {
     init(_ agent: Agent) {
         self.init(
             id: agent.id, title: agent.title, cwd: agent.cwd, started: 0, state: "idle", controller: "",
-            actions: [], note: "")
+            actions: [])
     }
 }
 

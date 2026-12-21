@@ -1,10 +1,8 @@
 import UIKit
 
-/// A session is the connection scope, the destination and the agent: the same id on another host, profile or remote
-/// is another session.
+/// The same agent ID on another host or profile identifies a different session.
 struct SessionKey: Hashable {
     let scope: String
-    let destination: String
     let id: String
 }
 
@@ -182,12 +180,9 @@ extension AgentStatus {
 }
 
 extension AppModel {
-    /// A client for one session, fixed to the host and destination chosen now.
+    /// A client for one session on the currently connected host.
     func openSession(_ key: SessionKey) throws -> SessionModel {
         let client = try makeClient().sessionClient()
-        guard client.destination() == key.destination else {
-            throw MobileError.Failed(message: "Destination changed. Refresh the agent list before opening this session.")
-        }
         return SessionModel(key: key, client: client)
     }
 }

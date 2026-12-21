@@ -623,11 +623,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                         return
                     }
                     guard agents.isEmpty else { SmokeConfig.fail("expected an empty host"); return }
-                    if ProcessInfo.processInfo.arguments.contains("-MuGateway") {
-                        self.startGatewaySmoke()
-                    } else {
-                        self.startSmokeSession()
-                    }
+                    self.startSmokeSession()
                     return
                 }
                 #endif
@@ -661,36 +657,6 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                 self?.navigationController?.pushViewController(list, animated: false)
                 list.smokeOpen(id: "test1")
             } catch { SmokeConfig.fail("new session: \(error)") }
-        }
-    }
-
-    /// The gateway journey: choose a destination, prove the SSH host's own operations are refused for it, start an
-    /// agent there and open it through the source's attach command.
-    private func startGatewaySmoke() {
-        func refused(_ what: String, _ work: () throws -> Void) throws {
-            do { try work() } catch { return }
-            throw MobileError.Failed(message: "\(what) was not refused for a gateway destination")
-        }
-        inspectionLoad({ client -> Agent in
-            let all = try client.destinations()
-            guard all.map(\.name) == ["", "devbox", "island"], all[1].canStart, !all[2].canStart else {
-                throw MobileError.Failed(message: "unexpected destinations \(all.map(\.name))")
-            }
-            let overview = try client.selectDestination(name: "devbox")
-            guard overview.agents.map(\.id) == ["gw0", "gw1"], overview.agents[0].actions == ["stop", "cancel"],
-                  overview.agents[0].note.isEmpty else {
-                throw MobileError.Failed(message: "unexpected agents \(overview.agents.map(\.id))")
-            }
-            try refused("directory completion") { _ = try client.completeDirectories(partial: "/srv") }
-            try refused("restart") { try client.restartAgent(id: "gw0") }
-            try refused("review before attach") { _ = try client.review(cwd: "/srv/app") }
-            return try client.startAgent(cwd: "/srv/app")
-        }) { [weak self] result in
-            do {
-                let list = AgentsViewController(agents: [AgentStatus(try result.get())], destination: "devbox")
-                self?.navigationController?.pushViewController(list, animated: false)
-                list.smokeOpen(id: "gw1")
-            } catch { SmokeConfig.fail("gateway: \(error)") }
         }
     }
 

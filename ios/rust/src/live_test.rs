@@ -61,13 +61,11 @@ impl Env {
             vec!["agent", "stop", &self.agent]
         } else if command == "mu agent list --json --mobile --watch-states" {
             vec!["agent", "list", "--json", "--mobile", "--watch-states"]
-        } else if command == "mu host --stdio --sources" {
-            vec!["host", "--stdio", "--sources"]
         } else if command == "mu host --stdio"
             || command == format!("cd -- '{}' && mu host --stdio", self.home.display())
         {
             vec!["host", "--stdio"]
-        } else if command == attach || command == format!("gw-attach {}", self.agent) {
+        } else if command == attach {
             vec!["attach", "--stdio", &self.agent]
         } else {
             let path = self.resume.lock().unwrap().clone()?;
@@ -218,38 +216,6 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
     });
     let id = env.agent.clone();
 
-    // A session source on the SSH host reaches a remote "devbox": it lists a row whose own command opens the agent
-    // (the row's id is not the agent's), starts agents with `new`, and stops and cancels by writing marker files.
-    let source = home.join("source.sh");
-    let script = source.display();
-    let (stopped, cancelled) = (home.join("stopped"), home.join("cancelled"));
-    std::fs::write(
-        &source,
-        format!(
-            r#"case "$1" in
-rows)
-  printf '%s\n' '{{"remote":"devbox","new":["/bin/sh","{script}","new"],"list_complete":true}}'
-  printf '%s\n' '{{"id":"gw-row","host":"devbox","cwd":"{cwd}","attach":"gw-attach {id}","stop":["/bin/sh","{script}","stop"],"cancel":["/bin/sh","{script}","cancel"]}}'
-  ;;
-new) shift; printf '%s\n' "$*" > '{new}'
-  printf '%s\n' '{{"id":"gw-row","host":"devbox","cwd":"/srv/new","attach":"gw-attach {id}"}}' ;;
-stop) echo stop > '{stopped}' ;;
-cancel) echo cancel > '{cancelled}' ;;
-esac
-"#,
-            cwd = home.path().display(),
-            new = home.join("new-args").display(),
-            stopped = stopped.display(),
-            cancelled = cancelled.display(),
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        home.join("config.toml"),
-        format!("[sessions]\nsources = [[\"/bin/sh\", \"{script}\", \"rows\"]]\n"),
-    )
-    .unwrap();
-
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let pin = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
     let config = Arc::new(server::Config {
@@ -271,9 +237,7 @@ esac
     assert!(refused.is_err(), "a key the server was not given must be refused");
 
     let start = std::time::Instant::now();
-    let discovery = client.connect("127.0.0.1".into(), port, USER.into(), pin, String::new()).unwrap();
-    assert!(discovery.sources);
-    let agents = discovery.agents;
+    let agents = client.connect("127.0.0.1".into(), port, USER.into(), pin, String::new()).unwrap().agents;
     eprintln!("login and initial list: {:?}", start.elapsed());
     assert!(agents.iter().any(|a| a.id == id), "{agents:?}");
     let start = std::time::Instant::now();
@@ -289,30 +253,6 @@ esac
         client.read_file(document.display().to_string()).unwrap().text.as_deref(),
         Some("text from the remote host")
     );
-
-    // Through the gateway: the real host process lists the source's rows, and the agent is reached by the row's command.
-    let names: Vec<_> = client.destinations().unwrap().into_iter().map(|d| d.name).collect();
-    assert_eq!(names, ["", "devbox"]);
-    let remote = client.select_destination("devbox".into()).unwrap();
-    assert_eq!(remote.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["gw-row"]);
-    assert!(client.complete_directories("/".into()).is_err() && client.review(home.display().to_string()).is_err());
-    client.attach("gw-row".into(), false).unwrap();
-    wait("control through the gateway", &mut || {
-        let s = client.snapshot();
-        s.ready && s.control
-    });
-    let files = client.outline(home.display().to_string()).unwrap();
-    assert!(files.iter().any(|f| f.name == "example.txt"), "inspection runs through the attached agent");
-    client.detach();
-    client.cancel_agent("gw-row".into()).unwrap();
-    client.stop_agent("gw-row".into()).unwrap();
-    assert_eq!(std::fs::read_to_string(&cancelled).unwrap().trim(), "cancel");
-    assert_eq!(std::fs::read_to_string(&stopped).unwrap().trim(), "stop");
-    let started = client.start_agent("/srv/new".into()).unwrap();
-    assert_eq!((started.id.as_str(), started.cwd.as_str()), ("gw-row", "/srv/new"));
-    assert_eq!(std::fs::read_to_string(home.join("new-args")).unwrap().trim(), "--dir /srv/new");
-    client.select_destination(String::new()).unwrap();
-    assert!(client.agent_overview().unwrap().agents.iter().all(|a| a.id != "gw-row"));
 
     let said = |s: &Snapshot| s.rows.iter().any(|r| r.role == "assistant" && r.text == "from the agent");
     client.attach(id.clone(), false).unwrap();

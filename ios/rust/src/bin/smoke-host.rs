@@ -27,8 +27,6 @@ const AGENT: &str = "test1";
 const PROMPT: &str = "hello from smoke test";
 const APPROVAL_ID: u64 = 42;
 const ARTIFACT_ASK_ID: u64 = 44;
-/// What the gateway's source printed as the way to open the agent it started.
-const GATEWAY_ATTACH: &str = "gw-open devbox gw1";
 const MAX_LINE: usize = 1 << 20;
 /// Two agents of the `split` profile that answer every prompt with their own name, for the side-by-side journey.
 const SPLIT_LIST: &str = "mu --profile 'split' agent list --json --mobile";
@@ -170,13 +168,22 @@ impl server::Handler for Conn {
     ) -> Result<(), Self::Error> {
         let handle = session.handle();
         let command = unscoped(std::str::from_utf8(data).unwrap_or(""));
+        // The background check can race the refresh; it isn't a step in the list/history trace.
+        if command == "mu --profile 'terminals' update --check --json" {
+            session.channel_success(channel)?;
+            tokio::spawn(async move {
+                let status = serde_json::json!({"version":"test", "update":{"status":"up_to_date"}});
+                let _ = send(&handle, channel, status.to_string()).await;
+                finish(&handle, channel, 0).await;
+            });
+            return Ok(());
+        }
         trace(match command {
             "mu --profile 'terminals' agent list --json --mobile" | RESUME_LIST => "list",
             "mu --profile 'terminals' host --stdio" => "host",
             cmd if RESUME_AGENTS.iter().any(|(_, attach)| *attach == cmd) => "attach",
             cmd if cmd.ends_with(" --watch-states") => "workspace poll",
             RESUME_HOST => "host",
-            cmd if cmd.ends_with(" --sources") => "gateway",
             _ => "unexpected command",
         })?;
         let watch = command.ends_with(" --watch-states");
@@ -214,6 +221,7 @@ impl server::Handler for Conn {
                 tokio::spawn(async move {
                     let mut reply = serde_json::json!({"agents":agents});
                     if !watch {
+                        // The app must ignore source discovery even when the SSH host advertises it.
                         reply["sources"] = true.into();
                     }
                     let _ = send(&handle, channel, reply.to_string()).await;
@@ -262,19 +270,11 @@ impl server::Handler for Conn {
                 });
             }
             cmd @ ("mu host --stdio"
-            | "mu host --stdio --sources"
             | "mu --profile 'terminals' host --stdio"
-            | "mu --profile 'terminals' host --stdio --sources"
             | SPLIT_HOST
             | RESUME_HOST
-            | "mu attach --stdio 'test1'"
-            | GATEWAY_ATTACH) => {
-                // The gateway's attach command opens the agent for a controller or, for inspection, an observer.
-                let host_only = match cmd {
-                    GATEWAY_ATTACH => None,
-                    "mu attach --stdio 'test1'" => Some(false),
-                    _ => Some(true),
-                };
+            | "mu attach --stdio 'test1'") => {
+                let host_only = cmd != "mu attach --stdio 'test1'";
                 session.channel_success(channel)?;
                 let (tx, rx) = mpsc::channel(64);
                 self.stdin.insert(channel, tx);
@@ -360,17 +360,15 @@ async fn script(
     rx: mpsc::Receiver<Vec<u8>>,
     handle: &server::Handle,
     channel: ChannelId,
-    expected: Option<bool>,
+    host_only: bool,
 ) -> Result<()> {
     let mut lines = Lines { rx, buf: Vec::new() };
 
     let first = lines.next().await?.context("client closed before its hello")?;
-    let ClientLine::Hello { host_only: requested, role, take: false, .. } = from_line(&first)? else {
+    let ClientLine::Hello { host_only: requested, take: false, .. } = from_line(&first)? else {
         bail!("expected a hello without forced takeover");
     };
-    anyhow::ensure!(expected.unwrap_or(false) == requested, "wrong hello role");
-    // An observer of an attach stream asks the agent for host calls; it never gets the conversation script.
-    let host_only = requested || role == Role::Observe;
+    anyhow::ensure!(host_only == requested, "wrong hello role");
     let host = serde_json::json!({
         "home": "/home/smoke", "profile_home": "/home/smoke/.mu", "tmp": "/tmp", "cwd": "/home/smoke/work",
         "profile": null,
@@ -769,95 +767,75 @@ fn trace(tag: &str) -> std::io::Result<()> {
 fn host_call(call: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
     trace(call)?;
     Ok(match call {
-        "mobile_gateway" => match args["op"].as_str() {
-            Some("destinations") => serde_json::json!([
-                {"name":"devbox","can_start":true}, {"name":"island","can_start":false}
-            ]),
-            Some("watch") if args["remote"] == "devbox" => serde_json::json!({"agents":[
-                {"id":"gw0","title":"Gateway job","cwd":"/srv/app","state":"idle","note":""},
-                {"id":"gw1","title":"","cwd":"/srv/app","state":"idle","note":""}
-            ]}),
-            Some("overview") if args["remote"] == "devbox" => serde_json::json!({"agents":[
-                {"id":"gw0","title":"Gateway job","cwd":"/srv/app","state":"idle","controller":"","actions":["stop","cancel"],"note":""},
-                {"id":"gw1","title":"","cwd":"/srv/app","state":"idle","controller":"","actions":[],"note":""}
-            ]}),
-            Some("attach") if args["remote"] == "devbox" && args["id"] == "gw1" => serde_json::json!(GATEWAY_ATTACH),
-            Some("start") if args["remote"] == "devbox" && args["args"] == serde_json::json!(["--dir", "/srv/app"]) => {
-                serde_json::json!({"id":"gw1","title":"","cwd":"/srv/app"})
-            }
-            _ => bail!("unexpected gateway request"),
-        },
-        _ => match call {
-            "complete_dirs" => serde_json::json!(["/home/smoke/work/"]),
-            "review_diff" => serde_json::json!({"scope":"Uncommitted changes", "files":[{
-                "path":"README.md", "plus":1, "minus":1, "diff":"@@ -1 +1 @@\n-old\n+hello\n"
-            }]}),
-            "files_outline" => serde_json::json!([{"name":"README.md", "depth":0, "dir":false}]),
-            "read_bytes" => serde_json::json!({"size":5,"data_b64":"aGVsbG8="}),
-            "mobile_recent" => {
-                anyhow::ensure!(args["live"] == serde_json::json!(["test1"]), "missing live session exclusion");
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-                serde_json::json!({"ended":[{"path":"/s/t_old.jsonl","title":"Previous work","cwd":"/home/smoke/work","modified":now-3600}],"warnings":[]})
-            }
-            "usage" => {
-                let totals = |replies: u64, cost: f64| {
-                    serde_json::json!({
-                        "replies": replies, "input": 1200 * replies, "output": 300 * replies, "cache_read": 0,
-                        "cache_write": 0, "cost": cost,
-                    })
-                };
+        "complete_dirs" => serde_json::json!(["/home/smoke/work/"]),
+        "review_diff" => serde_json::json!({"scope":"Uncommitted changes", "files":[{
+            "path":"README.md", "plus":1, "minus":1, "diff":"@@ -1 +1 @@\n-old\n+hello\n"
+        }]}),
+        "files_outline" => serde_json::json!([{"name":"README.md", "depth":0, "dir":false}]),
+        "read_bytes" => serde_json::json!({"size":5,"data_b64":"aGVsbG8="}),
+        "mobile_recent" => {
+            anyhow::ensure!(args["live"] == serde_json::json!(["test1"]), "missing live session exclusion");
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            serde_json::json!({"ended":[{"path":"/s/t_old.jsonl","title":"Previous work","cwd":"/home/smoke/work","modified":now-3600}],"warnings":[]})
+        }
+        "usage" => {
+            let totals = |replies: u64, cost: f64| {
                 serde_json::json!({
-                    "stats": {
-                        "totals": totals(3, 0.42),
-                        "providers": {"anthropic": totals(3, 0.42)},
-                        "models": [{"provider": "anthropic", "model": "anthropic/claude-sonnet-5-5", "totals": totals(3, 0.42)}],
-                        "buckets": [],
-                    },
-                    "limits": null, "limits_error": null, "host": "smoke",
+                    "replies": replies, "input": 1200 * replies, "output": 300 * replies, "cache_read": 0,
+                    "cache_write": 0, "cost": cost,
                 })
-            }
-            "history_page" => {
-                anyhow::ensure!(args["session"] == "/home/smoke/.mu/sessions/smoke.jsonl", "unexpected session {args}");
-                let (word, earlier) = match args["upto"].as_str() {
-                    Some("e9") => ("Earlier", serde_json::json!("e4")),
-                    Some("e4") => ("Oldest", serde_json::Value::Null),
-                    other => bail!("unexpected history token {other:?}"),
-                };
+            };
+            serde_json::json!({
+                "stats": {
+                    "totals": totals(3, 0.42),
+                    "providers": {"anthropic": totals(3, 0.42)},
+                    "models": [{"provider": "anthropic", "model": "anthropic/claude-sonnet-5-5", "totals": totals(3, 0.42)}],
+                    "buckets": [],
+                },
+                "limits": null, "limits_error": null, "host": "smoke",
+            })
+        }
+        "history_page" => {
+            anyhow::ensure!(args["session"] == "/home/smoke/.mu/sessions/smoke.jsonl", "unexpected session {args}");
+            let (word, earlier) = match args["upto"].as_str() {
+                Some("e9") => ("Earlier", serde_json::json!("e4")),
+                Some("e4") => ("Oldest", serde_json::Value::Null),
+                other => bail!("unexpected history token {other:?}"),
+            };
+            serde_json::json!({
+                "events": [
+                    AgentEvent::user_prompt(format!("{word} smoke question")),
+                    AgentEvent::Text(format!("{word} smoke answer")),
+                ],
+                "earlier": earlier,
+            })
+        }
+        "completions" => {
+            let entry = |name: &str, desc: &str, needs_arg: bool| {
                 serde_json::json!({
-                    "events": [
-                        AgentEvent::user_prompt(format!("{word} smoke question")),
-                        AgentEvent::Text(format!("{word} smoke answer")),
-                    ],
-                    "earlier": earlier,
+                    "name": name, "desc": desc, "needs_arg": needs_arg, "args": [], "arg_descs": [],
                 })
-            }
-            "completions" => {
-                let entry = |name: &str, desc: &str, needs_arg: bool| {
-                    serde_json::json!({
-                        "name": name, "desc": desc, "needs_arg": needs_arg, "args": [], "arg_descs": [],
-                    })
-                };
-                serde_json::json!({"error": null, "entries": [
-                    entry("retry", "Resend the last request after a failed or aborted turn", false),
-                    entry("model", "Switch this session's model", false),
-                    entry("thinking", "Set the thinking level", false),
-                    entry("rename", "Rename this session", true),
-                    entry("theme", "Pick a colour theme", false),
-                    entry("mcp", "Manage MCP servers", false),
-                ]})
-            }
-            "model_rows" => serde_json::json!({"roles": [], "error": null, "rows": [
-                {"id": "anthropic/claude-sonnet-5-5", "kind": {"Direct": {"provider": "anthropic", "key": null}}},
-                {"id": "local/tiny", "kind": "Listed"},
-            ]}),
-            "image_bytes" => match args["blob"].as_str() {
-                Some("smokeimg") => serde_json::json!({"data_b64": STANDARD.encode(png())}),
-                Some("smokedoc") => serde_json::json!({"data_b64": STANDARD.encode(NOTES)}),
-                other => bail!("unexpected blob {other:?}"),
-            },
-            "expand" => serde_json::json!("UnknownCommand"),
-            _ => bail!("unsupported host call {call}"),
+            };
+            serde_json::json!({"error": null, "entries": [
+                entry("retry", "Resend the last request after a failed or aborted turn", false),
+                entry("model", "Switch this session's model", false),
+                entry("thinking", "Set the thinking level", false),
+                entry("rename", "Rename this session", true),
+                entry("theme", "Pick a colour theme", false),
+                entry("mcp", "Manage MCP servers", false),
+            ]})
+        }
+        "model_rows" => serde_json::json!({"roles": [], "error": null, "rows": [
+            {"id": "anthropic/claude-sonnet-5-5", "kind": {"Direct": {"provider": "anthropic", "key": null}}},
+            {"id": "local/tiny", "kind": "Listed"},
+        ]}),
+        "image_bytes" => match args["blob"].as_str() {
+            Some("smokeimg") => serde_json::json!({"data_b64": STANDARD.encode(png())}),
+            Some("smokedoc") => serde_json::json!({"data_b64": STANDARD.encode(NOTES)}),
+            other => bail!("unexpected blob {other:?}"),
         },
+        "expand" => serde_json::json!("UnknownCommand"),
+        _ => bail!("unsupported host call {call}"),
     })
 }
 

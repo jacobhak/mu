@@ -34,8 +34,7 @@ impl MobileClient {
         });
         let connection =
             crate::ssh::Connection::new(client.identity.clone(), "sample.invalid".into(), 0, "demo".into(), pin);
-        client.state.lock().unwrap().host =
-            Some(Arc::new(crate::Host { connection, profile: "demo".into(), route: crate::Route::Direct }));
+        client.state.lock().unwrap().host = Some(Arc::new(crate::Host { connection, profile: "demo".into() }));
         Ok(client)
     }
 }

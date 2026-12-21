@@ -65,8 +65,7 @@ fn agents() -> Vec<Value> {
 }
 
 /// What `mu agent list --json --mobile` prints: the agents and the terminal sessions with a socket to attach to,
-/// oldest first, and whether `mu host --stdio --sources` here would have any source to run. With `watch_states`, only
-/// what polling the states needs: the same agents, each with its id, title, cwd and state.
+/// oldest first. With `watch_states`, each row has only the id, title, cwd and state.
 fn mobile_listing(watch_states: bool) -> Value {
     use std::os::unix::fs::FileTypeExt;
     let mut found: Vec<(i64, Value)> = owner::live_sessions_without_header_parents()
@@ -103,7 +102,8 @@ fn mobile_listing(watch_states: bool) -> Value {
     if watch_states {
         return json!({ "agents": agents });
     }
-    json!({ "sources": mu_base::config::has_session_sources(), "agents": agents })
+    // Older mobile clients require this field even when there are no destinations.
+    json!({ "sources": false, "agents": agents })
 }
 
 const STOP_WAIT: Duration = Duration::from_secs(15);
