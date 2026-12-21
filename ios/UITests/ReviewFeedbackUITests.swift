@@ -23,6 +23,8 @@ final class ReviewFeedbackUITests: XCTestCase {
         let usage = app.tables["inspectionUsage"]
         XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 10))
         XCTAssertFalse(usage.descendants(matching: .any)["inspectionLoading"].exists)
+        let reset = usage.cells.containing(NSPredicate(format: "value CONTAINS 'Resets in '")).firstMatch
+        XCTAssertTrue(reset.waitForExistence(timeout: 5), "usage limit should show relative reset time")
         shot("52-usage")
         segments.buttons["Files"].tap()
         let files = app.tables["inspectionFiles"]

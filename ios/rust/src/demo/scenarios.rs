@@ -2166,6 +2166,7 @@ fn usage(sessions: &[Session]) -> Value {
         let (r, i, o, c) = sum(model);
         totals(r, i, o, c)
     };
+    let now_ms = now() * 1_000;
     json!({
         "stats": {
             "totals": t(None),
@@ -2173,6 +2174,34 @@ fn usage(sessions: &[Session]) -> Value {
             "models": MODELS.iter().enumerate().map(|(i, (_, id))| json!({"provider": "demo", "model": id, "totals": t(Some(i))})).collect::<Vec<_>>(),
             "buckets": [],
         },
-        "limits": null, "limits_error": null, "host": "demo",
+        "limits": {
+            "fetched_at": now_ms,
+            "accounts": [{
+                "identity": null,
+                "source": "gateway",
+                "fetched_at": now_ms,
+                "provider": "demo",
+                "account_label": "demo@example.com",
+                "plan": null,
+                "limits": [
+                    {
+                        "id": "5h",
+                        "label": "Demo 5 Hour",
+                        "window_id": "5h",
+                        "window_label": null,
+                        "duration_ms": 18_000_000,
+                        "resets_at": now_ms + 4 * 3_600_000 + 30 * 60_000,
+                        "tier": null,
+                        "model_id": null,
+                        "shared": null,
+                        "shared_group": null,
+                        "used_fraction": 0.42,
+                        "status": null,
+                    },
+                ],
+            }],
+        },
+        "limits_error": null,
+        "host": "demo",
     })
 }

@@ -146,9 +146,11 @@ private final class UsageLimitCell: UITableViewCell {
     func update(_ limit: LimitLine) {
         let used: Double? = limit.usedPercent.flatMap { $0.isFinite ? $0 / 100 : nil }
         var metadata = [used.map { $0.formatted(.percent.precision(.fractionLength(0))) + " used" } ?? "Not reported"]
-        if let reset = limit.resetsAt {
-            let date = Date(timeIntervalSince1970: Double(reset) / 1000)
-            metadata.append("Resets \(date.formatted(date: .abbreviated, time: .shortened))")
+        if let reset = formatUsageReset(
+            resetsAt: limit.resetsAt,
+            nowMs: Int64((Date().timeIntervalSince1970 * 1000).rounded())
+        ) {
+            metadata.append(reset)
         }
         name.text = limit.label
         status.text = metadata.joined(separator: " · ")
