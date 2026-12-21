@@ -2,7 +2,7 @@
 //! arguments and keeps its "installed version" in a file.
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use super::common;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};

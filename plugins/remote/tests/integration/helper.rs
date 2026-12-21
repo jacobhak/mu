@@ -2,7 +2,7 @@
 //! directory on this machine. No mu is needed.
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use super::common;
 
 use common::{TempDir, tmp};
 use std::process::{Command, Output, Stdio};

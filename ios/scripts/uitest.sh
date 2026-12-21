@@ -31,10 +31,24 @@ for test in "$@"; do filters+=("-only-testing:MuSpikeUITests/$test"); done
 
 rm -rf "$out"
 mkdir -p "$out/screenshots"
-udid=$(xcrun simctl create "mu-ios-uitest-$$" "$device")
-trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid"' EXIT
-xcrun simctl boot "$udid"
+if [[ ${MU_UITEST_REUSE_SIM:-0} == 1 ]]; then
+    sim_name="mu-ios-uitest-${device// /-}"
+    udid=$(xcrun simctl list devices available -j | jq -r --arg name "$sim_name" '
+        [.devices[] | .[] | select(.name == $name and .isAvailable == true) | .udid] | first // empty
+    ')
+    if [[ -z $udid ]]; then
+        udid=$(xcrun simctl create "$sim_name" "$device")
+    fi
+else
+    udid=$(xcrun simctl create "mu-ios-uitest-$$" "$device")
+    trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid"' EXIT
+fi
+xcrun simctl boot "$udid" >/dev/null 2>&1 || true
 xcrun simctl bootstatus "$udid" -b >/dev/null
+
+if [[ ${MU_UITEST_SKIP_SHOTS:-0} == 1 ]]; then
+    export TEST_RUNNER_MU_SKIP_SHOTS=1
+fi
 
 rc=0
 xcodebuild test-without-building -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
@@ -46,13 +60,15 @@ xcodebuild test-without-building -project MuSpike.xcodeproj -scheme MuSpikeUITes
         esac
     done || rc=$?
 
-xcrun xcresulttool export attachments --path "$out/MuSpikeUITests.xcresult" --output-path "$out/attachments" >/dev/null || true
-if [[ -f $out/attachments/manifest.json ]]; then
-    jq -r '.. | objects | select((.exportedFileName // "") | endswith(".png")) | "\(.exportedFileName)\t\(.suggestedHumanReadableName)"' \
-        "$out/attachments/manifest.json" |
-        while IFS=$'\t' read -r file name; do
-            cp "$out/attachments/$file" "$out/screenshots/${name%_0_*}.png"
-        done
+if [[ ${MU_UITEST_SKIP_SHOTS:-0} != 1 ]]; then
+    xcrun xcresulttool export attachments --path "$out/MuSpikeUITests.xcresult" --output-path "$out/attachments" >/dev/null || true
+    if [[ -f $out/attachments/manifest.json ]]; then
+        jq -r '.. | objects | select((.exportedFileName // "") | endswith(".png")) | "\(.exportedFileName)\t\(.suggestedHumanReadableName)"' \
+            "$out/attachments/manifest.json" |
+            while IFS=$'\t' read -r file name; do
+                cp "$out/attachments/$file" "$out/screenshots/${name%_0_*}.png"
+            done
+    fi
 fi
 {
     echo "exit $rc"

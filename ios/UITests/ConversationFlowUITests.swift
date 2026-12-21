@@ -470,6 +470,7 @@ final class ConversationFlowUITests: XCTestCase {
     }
 
     private func shot(_ name: String) {
+        if ProcessInfo.processInfo.environment["MU_SKIP_SHOTS"] == "1", name != "99-not-found" { return }
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways

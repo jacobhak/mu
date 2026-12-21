@@ -2,7 +2,7 @@
 //! on this machine, connected to over the encrypted channel, fetched, stopped and gone.
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use super::common;
 
 use std::path::Path;
 use std::process::Command;

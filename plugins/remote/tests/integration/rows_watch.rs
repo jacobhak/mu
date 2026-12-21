@@ -1,7 +1,7 @@
 //! Drives the real streaming `mu-remote rows` command with controllable adapter subprocesses.
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use super::common;
 
 use serde_json::{Value, json};
 use std::fs;
