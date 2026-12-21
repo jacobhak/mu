@@ -17,6 +17,7 @@ mod membership;
 mod onboarding;
 mod plans;
 mod presentations;
+mod push;
 mod schedule;
 mod session_move;
 mod settings;
@@ -322,7 +323,12 @@ impl Drop for Session {
 struct ClientState {
     host: Option<Arc<Host>>,
     session: Option<Session>,
+    /// When the last active presence pulse went out on the current attachment.
+    pulsed: Option<std::time::Instant>,
 }
+
+/// Active pulses closer together than this are dropped.
+const PRESENCE_THROTTLE: Duration = Duration::from_secs(1);
 
 #[derive(uniffi::Object)]
 pub struct MobileClient {
@@ -427,6 +433,7 @@ impl MobileClient {
         let mut state = self.state.lock().unwrap();
         let host = state.host.clone().ok_or_else(|| failed("Choose a host first"))?;
         state.session = None;
+        state.pulsed = None;
         // Every attachment owns a fresh channel pair. A late event from the previous
         // connection cannot update the new transcript or consume its actions.
         let (input, actions) = mpsc::channel(16);
@@ -538,6 +545,27 @@ impl MobileClient {
         self.control_session(wire::Action::Resume).map(drop)
     }
 
+    /// The person is at this session (`true`: focus or a real interaction) or left it (`false`: blur). Sent only
+    /// from a connection in control; an observer, a closed link or an agent below wire 61 sends nothing. Active
+    /// pulses are throttled to one a second.
+    pub fn presence(&self, active: bool) {
+        let mut state = self.state.lock().unwrap();
+        let now = std::time::Instant::now();
+        if active && state.pulsed.is_some_and(|at| now.duration_since(at) < PRESENCE_THROTTLE) {
+            return;
+        }
+        let Some(session) = state.session.as_ref() else { return };
+        let view = session.view.borrow();
+        if !view.ready || !view.control {
+            return;
+        }
+        let sent = session.input.try_send(wire::Action::Presence(active)).is_ok();
+        drop(view);
+        if sent {
+            state.pulsed = active.then_some(now);
+        }
+    }
+
     pub fn detach(&self) {
         self.state.lock().unwrap().session = None;
     }
@@ -578,6 +606,38 @@ mod tests {
         });
         client.state.lock().unwrap().session = Some(Session { task, input, view });
         assert!(client.prompt("keep this draft".into()).is_err());
+    }
+
+    #[test]
+    fn presence_pulses_only_from_a_controlling_ready_session_and_active_ones_are_throttled() {
+        let client = MobileClient::new().unwrap();
+        let (output, view) = watch::channel(Snapshot::default());
+        let (input, mut actions) = mpsc::channel(8);
+        let task = client.runtime.spawn(std::future::pending());
+        client.state.lock().unwrap().session = Some(Session { task, input, view });
+        let sent = |actions: &mut mpsc::Receiver<wire::Action>| match actions.try_recv() {
+            Ok(wire::Action::Presence(active)) => Some(active),
+            Ok(_) => panic!("only presence is expected"),
+            Err(_) => None,
+        };
+
+        client.presence(true);
+        assert_eq!(sent(&mut actions), None, "not ready");
+        output.send_modify(|s| s.ready = true);
+        client.presence(true);
+        assert_eq!(sent(&mut actions), None, "an observer sends no pulse");
+        output.send_modify(|s| s.control = true);
+        client.presence(true);
+        assert_eq!(sent(&mut actions), Some(true));
+        client.presence(true);
+        assert_eq!(sent(&mut actions), None, "throttled");
+        client.presence(false);
+        assert_eq!(sent(&mut actions), Some(false), "blur is never throttled");
+        client.presence(true);
+        assert_eq!(sent(&mut actions), Some(true), "a new focus pulses at once");
+        client.state.lock().unwrap().pulsed = Some(std::time::Instant::now() - PRESENCE_THROTTLE);
+        client.presence(true);
+        assert_eq!(sent(&mut actions), Some(true), "after the interval");
     }
 
     #[test]

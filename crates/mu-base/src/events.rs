@@ -126,6 +126,9 @@ pub enum Command {
     Withdraw,
     /// Finish at the next tool/turn boundary, leaving the session resumable (headless first Ctrl-C).
     Stop,
+    /// The user is at this front end (`true`: focus or a real interaction) or left it (`false`: blur). The
+    /// serving process consumes it for push notifications; the agent itself ignores it.
+    Presence(bool),
     /// In-process only: `command` as sent by connection `origin`. What it hands back to a composer or
     /// picker is emitted as `AgentEvent::To` that origin. No `origin` is the in-process front end.
     #[serde(skip)]

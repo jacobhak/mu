@@ -146,6 +146,15 @@ final class SessionModel {
         queue.async { client.detach() }
     }
 
+    private let presenceQueue = DispatchQueue(label: "mu.session.presence", qos: .utility)
+
+    /// The person is here (`true`) or left (`false`). Sent in order on its own queue, so it never waits behind
+    /// polling; the core drops it where it cannot apply and throttles repeated active pulses.
+    func presence(_ active: Bool) {
+        let client = client
+        presenceQueue.async { client.presence(active: active) }
+    }
+
     /// Inspection reads: they neither wait behind polling nor hold it up.
     func load<T>(_ work: @escaping (MobileClient) throws -> T, done: @escaping (Result<T, Error>) -> Void) {
         let client = client

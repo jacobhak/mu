@@ -869,6 +869,7 @@ pub(super) mod tests {
             startup_pick: false,
             pick_context_limit: None,
             ctrl_c_armed: false,
+            presence: Default::default(),
             opened: Default::default(),
             forwards: Default::default(),
             github: super::github::Github::off(),

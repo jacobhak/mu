@@ -331,6 +331,7 @@ final class WorkspaceViewController: UIViewController {
         if fromTouch, focused == index { return }
         if focused != index { panes[safe: focused]?.container.endEditing(true) }
         focused = index
+        for (position, pane) in panes.enumerated() { pane.session.presenceFocused = position == index }
         tablet?.agents.select(panes[index].agent.id)
         applyLayout()
         // Touch focus belongs to the actual control, including text fields inside a request.

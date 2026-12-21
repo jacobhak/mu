@@ -24,8 +24,9 @@ use mu_base::wire::codec::is_coalesceable_json;
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
     AgentLine, CODEC_V1, ClientLine, DEFERRED_TOOLS_WIRE, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE,
-    History, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, STORED_TOOLS_WIRE, TIMING_WIRE, USAGE_WIRE,
-    WIRE, WireCommand, WireEvent, decode_line, event_line, hello_range, negotiate_codec, negotiate_wire, to_line,
+    History, MIN_WIRE, PRESENCE_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, STORED_TOOLS_WIRE, TIMING_WIRE,
+    USAGE_WIRE, WIRE, WireCommand, WireEvent, decode_line, event_line, hello_range, negotiate_codec, negotiate_wire,
+    to_line,
 };
 use mu_common::paths;
 use mu_common::rpc::MAX_LINE;
@@ -50,6 +51,9 @@ mod agent_message;
 mod schedule;
 mod snapshot;
 mod work_inspection;
+
+/// The hosting terminal's presence, which no connection id can be (ids count up from 1).
+const LOCAL_PRESENCE: u64 = u64::MAX;
 
 /// Set for an agent started by `mu agent --detach`.
 pub static DETACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -86,6 +90,29 @@ pub struct Hosted {
     pub cmd: UnboundedSender<Command>,
     pub events: UnboundedReceiver<AgentEvent>,
     pub ui: UnboundedSender<AgentEvent>,
+    /// The terminal's `Command::Presence` pulses, which `split_presence` took out of its command stream.
+    pub presence: UnboundedReceiver<bool>,
+}
+
+/// Sits between the hosting terminal and the agent: the terminal's presence pulses go to `presence` (for the
+/// server to count as its own), everything else on to the agent in order.
+pub async fn split_presence(
+    mut from_terminal: UnboundedReceiver<Command>,
+    to_agent: UnboundedSender<Command>,
+    presence: UnboundedSender<bool>,
+) {
+    while let Some(command) = from_terminal.recv().await {
+        match command {
+            Command::Presence(active) => {
+                let _ = presence.send(active);
+            }
+            other => {
+                if to_agent.send(other).is_err() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Who said hello (see `ClientLine::Hello`).
@@ -211,6 +238,9 @@ struct Server {
     declined: HashMap<u64, HashSet<u64>>,
     /// The request the agent was last told waits for the user.
     asking: Option<String>,
+    turn: bool,
+    push: crate::push::Push,
+    waiting_ptys: HashSet<String>,
 }
 
 /// What became of the messages clients sent with an id, so that a resent one is not run twice.
@@ -323,6 +353,23 @@ impl Server {
             deferred_context_limit: None,
             declined: HashMap::new(),
             asking: None,
+            turn: false,
+            push: crate::push::Push::default(),
+            waiting_ptys: HashSet::new(),
+        }
+    }
+
+    fn push_state(&self) -> (bool, bool) {
+        let waiting = !self.waiting_ptys.is_empty() || !self.catchup.waiting().is_empty();
+        (self.turn || self.jobs_active || self.catchup.parked() > 0, waiting)
+    }
+
+    fn sync_push(&mut self) {
+        if self.push.enabled()
+            && let Some(path) = self.session.as_deref()
+        {
+            let (busy, waiting) = self.push_state();
+            self.push.update(&mu_base::live::id_of(path), busy, waiting);
         }
     }
 
@@ -736,11 +783,23 @@ impl Server {
     /// Records turn and job activity, and notifies when a turn or job ends while nobody attends.
     fn note(&mut self, ev: &AgentEvent) {
         match ev {
-            AgentEvent::TurnStart => owner::set_attention(|a| a.running = true),
-            AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed => owner::set_attention(|a| a.running = false),
+            AgentEvent::TurnStart => {
+                self.turn = true;
+                owner::set_attention(|a| a.running = true);
+            }
+            AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed => {
+                self.turn = false;
+                owner::set_attention(|a| a.running = false);
+            }
             AgentEvent::Jobs(jobs) => {
                 self.jobs_active = jobs.iter().any(|j| j.state.is_active());
                 owner::set_attention(|a| a.jobs_active = self.jobs_active);
+            }
+            AgentEvent::PtyWaiting { id, waiting: true } => {
+                self.waiting_ptys.insert(id.clone());
+            }
+            AgentEvent::PtyWaiting { id, waiting: false } | AgentEvent::ToolEnd { id, .. } => {
+                self.waiting_ptys.remove(id);
             }
             _ => {}
         }
@@ -987,6 +1046,7 @@ impl Server {
         let held: Vec<_> =
             self.catchup.terminals().filter(|(id, _)| self.recipient(*id).is_some_and(|c| c.id == conn_id)).collect();
         self.conns[index].role = Role::Observe;
+        self.push.presence(conn_id, false);
         for (id, line) in held {
             if let Some(next) = self.recipient(id) {
                 let _ = next.writer.send(line.to_owned());
@@ -1016,6 +1076,7 @@ impl Server {
             }
             self.conns.remove(i);
         }
+        self.push.presence(id, false);
         self.tunnels.retain(|(owner, _), _| *owner != id);
         self.publish();
     }
@@ -1059,6 +1120,12 @@ impl Server {
                             .is_some_and(|(pending, result)| pending == id && result.is_some())
                         {
                             self.queue_drafts.remove(&conn.origin);
+                        }
+                        return;
+                    }
+                    WireCommand::Presence(active) | WireCommand::Command(Command::Presence(active)) => {
+                        if conn.wire >= PRESENCE_WIRE {
+                            self.push.presence(conn_id, *active);
                         }
                         return;
                     }
@@ -1310,10 +1377,20 @@ pub async fn observe(h: Hosted) {
         observer: false,
     });
     let mut events = h.events;
+    let mut presence = h.presence;
     let (inbox_tx, mut inbox) = unbounded_channel::<Inbox>();
     let mut next_id = 0u64;
     loop {
+        server.sync_push();
+        let push_at = server.push.deadline();
         tokio::select! {
+            Some(active) = presence.recv() => server.push.presence(LOCAL_PRESENCE, active),
+            () = async {
+                match push_at {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => server.push.expire(),
             e = events.recv() => match e {
                 None => break,
                 Some(e) => {
@@ -1592,9 +1669,17 @@ pub async fn run(init: Init) -> i32 {
         if !asked_to_stop {
             server.schedule_deliver();
         }
+        server.sync_push();
         let expiry = server.next_expiry();
         let idle_at = server.idle_deadline();
+        let push_at = server.push.deadline();
         tokio::select! {
+            () = async {
+                match push_at {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => server.push.expire(),
             e = ev.recv() => match e {
                 Some(AgentEvent::Exit) | None => break,
                 Some(e) => {
@@ -1941,6 +2026,102 @@ mod tests {
         ));
         assert!(observer.try_recv().is_err());
         assert!(older.try_recv().is_err());
+    }
+
+    fn server() -> (Server, UnboundedReceiver<Command>) {
+        let (cmd, commands) = unbounded_channel();
+        (Server::new(RemoteHost::new(HostInfo::default()), cmd, MuAgent::default(), MuNotify::default()), commands)
+    }
+
+    /// Joins a connection that has said hello on `wire`; the receivers keep its writer open.
+    fn join(server: &mut Server, id: u64, wire: u32, role: Role) -> (UnboundedReceiver<String>, oneshot::Sender<()>) {
+        let (writer, lines) = unbounded_channel();
+        let (done, written) = oneshot::channel();
+        let hello = Hello {
+            wire,
+            client: format!("client-{id}"),
+            host: "phone".into(),
+            role,
+            attend: true,
+            history: History::None,
+            snapshot: false,
+            history_checkpoint: None,
+            deferred_tools: false,
+            codec: None,
+        };
+        server.join(id, hello, writer, written);
+        (lines, done)
+    }
+
+    fn presence(server: &mut Server, id: u64, active: bool) {
+        server.on_line(id, ClientLine::Command(WireCommand::Presence(active)));
+    }
+
+    #[tokio::test]
+    async fn presence_never_reaches_the_agent() {
+        let (mut server, mut commands) = server();
+        let _controller = join(&mut server, 1, WIRE, Role::Control);
+        presence(&mut server, 1, true);
+        server.on_line(1, ClientLine::Command(WireCommand::Command(Command::Presence(false))));
+        let _observer = join(&mut server, 2, WIRE, Role::Observe);
+        presence(&mut server, 2, true);
+        let _old = join(&mut server, 3, PRESENCE_WIRE - 1, Role::Control);
+        presence(&mut server, 3, true);
+        server.on_line(1, ClientLine::Command(WireCommand::Command(Command::Retry)));
+        assert!(matches!(commands.try_recv(), Ok(Command::Retry)), "only the real command went on");
+        assert!(commands.try_recv().is_err(), "presence is consumed by the server");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_closes_or_loses_control_clears_its_presence_without_error() {
+        let (mut server, _commands) = server();
+        let _one = join(&mut server, 1, WIRE, Role::Control);
+        presence(&mut server, 1, true);
+        server.drop_conn(1);
+        assert!(server.conns.is_empty());
+        presence(&mut server, 1, true);
+        let _two = join(&mut server, 2, WIRE, Role::Control);
+        let _three = join(&mut server, 3, WIRE, Role::Control);
+        server.release_requests(0);
+        presence(&mut server, 2, true);
+        server.drop_conn(2);
+        server.drop_conn(3);
+        assert!(server.conns.is_empty());
+    }
+
+    #[test]
+    fn push_waits_for_terminal_input_not_just_an_open_pty_and_jobs_prevent_idle() {
+        let (mut server, _commands) = server();
+        let (input, _keys) = unbounded_channel();
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        server.on_event(AgentEvent::PtyOpen { id: "call".into(), input, reply });
+        assert_eq!(server.push_state(), (true, false));
+        server.note(&AgentEvent::PtyWaiting { id: "call".into(), waiting: true });
+        assert_eq!(server.push_state(), (true, true));
+        server.note(&AgentEvent::PtyWaiting { id: "call".into(), waiting: false });
+        assert_eq!(server.push_state(), (true, false));
+        let (mut server, _commands) = self::server();
+        server.jobs_active = true;
+        assert_eq!(server.push_state(), (true, false));
+        server.jobs_active = false;
+        assert_eq!(server.push_state(), (false, false));
+    }
+
+    #[tokio::test]
+    async fn the_hosting_terminals_presence_is_split_from_its_commands_in_order() {
+        let (terminal, from_terminal) = unbounded_channel();
+        let (agent, mut to_agent) = unbounded_channel();
+        let (pulses, mut seen) = unbounded_channel();
+        terminal.send(Command::Retry).unwrap();
+        terminal.send(Command::Presence(true)).unwrap();
+        terminal.send(Command::Presence(false)).unwrap();
+        terminal.send(Command::Cancel).unwrap();
+        drop(terminal);
+        split_presence(from_terminal, agent, pulses).await;
+        assert!(matches!(to_agent.recv().await, Some(Command::Retry)));
+        assert!(matches!(to_agent.recv().await, Some(Command::Cancel)));
+        assert!(to_agent.recv().await.is_none(), "presence was not forwarded to the agent");
+        assert_eq!((seen.recv().await, seen.recv().await), (Some(true), Some(false)));
     }
 
     #[test]

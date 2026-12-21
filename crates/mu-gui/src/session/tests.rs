@@ -1227,6 +1227,78 @@ fn scheduled_prompt_waits_for_turn_end_then_is_sent_once(cx: &mut TestAppContext
     assert!(rx.try_recv().is_err());
 }
 
+fn presence_told(rx: &mut UnboundedReceiver<crate::bridge::SessionIn>) -> Vec<bool> {
+    let mut told = Vec::new();
+    while let Ok(crate::bridge::SessionIn::Command(Command::Presence(on))) = rx.try_recv() {
+        told.push(on);
+    }
+    told
+}
+
+#[test]
+fn presence_is_sent_on_change_and_pulses_are_throttled() {
+    use super::presence::{PULSE_EVERY, Presence};
+    let t0 = Instant::now();
+    let mut p = Presence::default();
+    assert_eq!(p.due(false, t0), None, "nothing to retract before the agent was told anything");
+    assert_eq!(p.due(true, t0), Some(true));
+    p.told(true, t0);
+    assert_eq!(p.due(true, t0 + PULSE_EVERY / 2), None, "a pulse inside the throttle is dropped");
+    assert_eq!(p.due(true, t0 + PULSE_EVERY), Some(true));
+    assert_eq!(p.due(false, t0), Some(false), "blur is never throttled");
+    p.told(false, t0);
+    assert_eq!(p.due(false, t0 + PULSE_EVERY), None, "blur is sent once");
+    assert_eq!(p.due(true, t0), Some(true), "a return is never throttled");
+    p.told(true, t0);
+    p.forget();
+    assert_eq!(p.due(true, t0), Some(true), "a new connection is told again");
+}
+
+#[gpui::test]
+fn the_agent_is_told_when_the_user_arrives_and_leaves_the_tile(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (session, mut rx) = Session::channel();
+    // `setup` leaves the tile focused; an attach tells the agent so.
+    view.update_in(vcx, |v, window, cx| v.attach(session, window, cx));
+    assert_eq!(presence_told(&mut rx), [true], "attaching to a focused tile says the user is there");
+
+    view.update_in(vcx, |v, window, cx| v.set_window_active(false, window, cx));
+    assert_eq!(presence_told(&mut rx), [false], "a deactivated window");
+    view.update_in(vcx, |v, window, cx| v.set_window_active(true, window, cx));
+    assert_eq!(presence_told(&mut rx), [true]);
+
+    view.update_in(vcx, |v, window, cx| v.set_tile(false, true, window, cx));
+    assert_eq!(presence_told(&mut rx), [false], "another tile has the focus");
+    // Dimming alone is not the user coming back.
+    view.update_in(vcx, |v, window, cx| v.set_tile(false, false, window, cx));
+    view.update(vcx, |v, _| v.pulse_presence());
+    assert!(presence_told(&mut rx).is_empty(), "an unfocused tile neither pulses nor repeats a blur");
+
+    view.update_in(vcx, |v, window, cx| v.set_tile(true, false, window, cx));
+    assert_eq!(presence_told(&mut rx), [true]);
+    view.update_in(vcx, |v, window, cx| v.set_visible(false, window, cx));
+    assert_eq!(presence_told(&mut rx), [false], "a tile of another tab");
+}
+
+#[gpui::test]
+fn an_inactive_window_does_not_pulse_and_a_draft_is_not_told(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    let (session, mut rx) = Session::channel();
+    view.update_in(vcx, |v, window, cx| {
+        v.attach(session, window, cx);
+        v.set_window_active(false, window, cx);
+    });
+    presence_told(&mut rx);
+    view.update(vcx, |v, _| v.pulse_presence());
+    assert!(presence_told(&mut rx).is_empty(), "no action reaches a window that is not active");
+
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        v.set_window_active(true, window, cx);
+    });
+    assert!(presence_told(&mut rx).is_empty(), "a tile with no agent yet has no one to tell");
+}
+
 #[gpui::test]
 fn a_stalled_request_shows_no_phase_and_restarts_only_while_it_is_live(cx: &mut TestAppContext) {
     use crate::bridge::SessionIn;

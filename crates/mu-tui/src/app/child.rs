@@ -26,6 +26,7 @@ impl App {
         let _ = self.screen.renderer.draw(&committed, &images, &[], (0, 0));
         let _ = self.screen.renderer.finish();
         let _ = term::suspend();
+        self.clear_presence();
         self.screen.child_busy = true;
         let tx = self.ui_tx.clone();
         let (job, then) = run_job(run);

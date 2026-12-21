@@ -22,10 +22,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 60 | - |
+| - | wire | 61 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":60,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":61,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -33,6 +33,8 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
+
+Wire 61 adds the client-to-agent command `{"command":{"Presence":true|false}}` (`WireCommand::Presence`): `true` when the user focuses the client or interacts with it (at most about once a second, never from passive refreshes), `false` when the client loses focus. Only a connection with `control` counts; the agent ignores it from an observer and clears a connection's presence when it disconnects or loses control. A client sends it only on a negotiated wire of 61 or more. The terminal hosting a session reports the same through `Command::Presence`. Agents use presence only for push notifications; it never reaches the model or the session.
 
 Wire 60 adds optional `limits_only` to `usage`. When true, the host skips session statistics and returns empty `stats` alongside the limits. Older hosts ignore the flag and return both.
 

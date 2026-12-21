@@ -25,6 +25,7 @@ Start with [your first session](usage.md#your-first-session), then [open the sam
 - [Secrets](secrets.md): what mu redacts before storing or sending text, and what it does not protect against
 - [Tool permissions](permissions.md): modes (`ask`, `edits`, `yolo`), rules, and the approval prompt
 - [Desktop app](desktop-app.md): installing and using `mu-gui`: how it starts and quits agents, tiles and the palette, notifications, setup panels, the Settings window
+- [Self-hosted iOS notifications](ios-push.md): development builds, broker setup, presence and device management
 - [Config](config.md): `~/.mu/config.toml`
 - [Tool experiment](tool-experiment.md): the `[experiment] tools` A/B test of a smaller tool set in real sessions
 - [mu documents itself](self-documentation.md): `mu://`, these pages and generated references for the agent to read and search

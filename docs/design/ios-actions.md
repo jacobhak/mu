@@ -190,7 +190,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.Picker | SessionViewController.chooseCommand | Search supported commands in a sheet; individual desktop pickers are listed separately. |
 | session.Attach | SessionViewController.attach | Attach over the selected SSH connection. |
 | session.LocalSessionMoved | SessionViewController.apply | Follow the agent's new session ID and move the draft to that session. |
-| session.Notify | Workspace.refreshBanner | Show foreground attention banners, without OS background notifications. |
+| session.Notify | Workspace.refreshBanner | Foreground attention banners and optional [self-hosted push](../ios-push.md). |
 | session.Setup session.SetupCommand | excluded | No host configuration flow for bare or argument-bearing setup commands. |
 | session.WebSetup | excluded | An agent cannot launch a web backend picker on the device. |
 | session.Pushed | excluded | No host sign-in flow to receive login links or completion. |
@@ -255,7 +255,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | settings.Appearance | DeviceAppearance.AppearanceSettingsViewController | Choose system, light, dark, Tokyo Night or a custom transcript palette, and a text size that follows Dynamic Type. |
 | /memory | SessionViewController.openAlias | Open Memory directly in host Settings. |
 | settings.Transcript | DevicePreferences.makeTranscriptSettings | Save work detail and thinking defaults on the device. |
-| settings.Notifications | DeviceNotifications.makeNotificationSettings | Configure foreground banners and haptics for waiting and finished turns. No background delivery. |
+| settings.Notifications | DeviceNotifications.makeNotificationSettings | Configure foreground banners and haptics for waiting and finished turns, and optional [self-hosted push](../ios-push.md). |
 | settings.Keys | DeviceShortcuts.makeShortcutSettings | Rebind hardware shortcuts without changing native text editing. |
 | settings.Status | DevicePreferences.makeTranscriptSettings | Choose which status fields to display without hiding conversation controls. |
 | /resume picker.Resume | SessionArchiveViewController.SessionArchiveViewController | Search the profile-wide archive and resume a session outside the recent list. |

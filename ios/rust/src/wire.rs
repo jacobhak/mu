@@ -17,9 +17,9 @@ use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, Per
 use mu_base::request::RequestUpdate;
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
-    AgentLine, CODEC_V1, CONTEXT_LIMIT_WIRE, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, REQUEST_WIRE,
-    Role as WireRole, SNAPSHOT_PAGE, SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand, WireEvent, decode_line,
-    hello_range, negotiate_codec, negotiate_wire, to_line,
+    AgentLine, CODEC_V1, CONTEXT_LIMIT_WIRE, ClientLine, Decoded, History, MIN_WIRE, PRESENCE_WIRE, RECEIPT_WIRE,
+    REQUEST_WIRE, Role as WireRole, SNAPSHOT_PAGE, SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand, WireEvent,
+    decode_line, hello_range, negotiate_codec, negotiate_wire, to_line,
 };
 use mu_front::agent_view::{ABORT_NOTICE, AgentView, Effect, Retention, TimingRowKind};
 use mu_front::block::parts::skill_call;
@@ -81,6 +81,8 @@ pub enum Action {
     Retry,
     RestartRequest(BranchReply<()>),
     DebugRequest(BranchReply<()>),
+    /// The person is at the session (`true`) or left it (`false`); sent only on wire 61 or later, in control.
+    Presence(bool),
     /// Stops the running job called so.
     StopJob(String),
     Schedule {
@@ -1353,6 +1355,7 @@ impl Model {
                 let _ = reply.send(result);
                 None
             }
+            Action::Presence(active) => self.presence(active),
             Action::StopJob(name) => self.stop_job(name),
             Action::Schedule { request, reply } => self.request_schedule(request, reply),
             Action::ChildTranscript { name, started_ms, reply } => self.request_child(name, started_ms, reply),
@@ -1448,6 +1451,12 @@ impl Model {
             return None;
         }
         self.control_command(Command::KillJobs(Some(name)))
+    }
+
+    /// Silent where it cannot apply: an observer, a link not ready, or an agent that does not know the command.
+    fn presence(&self, active: bool) -> Option<ClientLine> {
+        (self.wire >= PRESENCE_WIRE && self.ready && self.control)
+            .then(|| ClientLine::Command(WireCommand::Presence(active)))
     }
 
     fn retry(&mut self) -> Option<ClientLine> {
@@ -4346,6 +4355,49 @@ mod tests {
         rig.until(|s| s.permissions == "edits").await;
         rig.act(Action::ShowPermissions).await;
         rig.until(|s| s.status.contains("permissions: edits (ask | edits | yolo)")).await;
+    }
+
+    #[tokio::test]
+    async fn presence_is_sent_only_in_control_on_wire_61_and_never_noted() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(PRESENCE_WIRE, None).await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready && s.control).await;
+        rig.act(Action::Presence(true)).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Presence(true))));
+        rig.act(Action::Presence(false)).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Presence(false))));
+
+        let mut old = Rig::start(false).await;
+        old.agent.hello_as(PRESENCE_WIRE - 1, None).await;
+        old.agent.control().await;
+        old.until(|s| s.ready && s.control).await;
+        old.act(Action::Presence(true)).await;
+        old.act(Action::Prompt("after".into())).await;
+        assert!(
+            matches!(old.agent.recv().await, ClientLine::Message { .. }),
+            "an older agent gets no presence command"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_observer_sends_no_presence() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(PRESENCE_WIRE, None).await;
+        rig.agent.event(AgentEvent::Role { control: false, controller: None }).await;
+        rig.agent.wire(WireEvent::Pending { ids: vec![] }).await;
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        rig.until(|s| s.ready && !s.control).await;
+        rig.act(Action::Presence(true)).await;
+        rig.act(Action::Rename("probe".into())).await;
+        rig.until(|s| s.status.contains("not sent")).await;
+        rig.agent.event(AgentEvent::Role { control: true, controller: None }).await;
+        rig.until(|s| s.control).await;
+        rig.act(Action::Rename("probe".into())).await;
+        assert!(
+            matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::Rename(_)))),
+            "the observer's presence was not queued"
+        );
     }
 
     #[tokio::test]

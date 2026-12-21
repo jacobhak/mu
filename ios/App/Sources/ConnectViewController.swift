@@ -13,8 +13,14 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
     private let progress = UIActivityIndicatorView(style: .medium)
     private var hasPublicKey = false
     private var working: Bool { busyButton != nil }
+    /// A tapped notification arrived while a connection was being made; it opens when the work ends.
+    private var pushDeferred = false
     private var busyButton: UIButton? {
         didSet {
+            if busyButton == nil, pushDeferred {
+                pushDeferred = false
+                DispatchQueue.main.async { PushCoordinator.shared.deliverPending() }
+            }
             progress.stopAnimating()
             progress.removeFromSuperview()
             if let busyButton {
@@ -247,6 +253,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             var config = UIButton.Configuration.plain()
             config.title = connection.host
             config.subtitle = "\(connection.user) · port \(connection.port)" + (connection.profile.isEmpty ? "" : " · \(connection.profile)")
+                + notificationNote(connection)
             config.image = UIImage(systemName: "server.rack")
             config.imagePadding = 10
             config.titleAlignment = .leading
@@ -281,6 +288,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                     self.status.text = "Loaded \(connection.name). Verify the pin before connecting."
                     self.host.becomeFirstResponder()
                 },
+                notificationAction(connection),
                 UIAction(title: "Forget Connection", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
                     self?.confirmForget(connection)
                 },
@@ -292,13 +300,116 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         }
     }
 
-    private func confirmForget(_ connection: SavedConnection) {
-        let alert = UIAlertController(title: "Forget \(connection.name)?",
-            message: "This removes the saved connection, not your device key or access on the server.", preferredStyle: .alert)
+    private func notificationNote(_ connection: SavedConnection) -> String {
+        guard let entry = PushCoordinator.shared.registration(for: connection) else { return "" }
+        return entry.attention == nil ? " · Notifications on" : " · Notifications need attention"
+    }
+
+    private func notificationAction(_ connection: SavedConnection) -> UIMenuElement {
+        let coordinator = PushCoordinator.shared
+        guard let entry = coordinator.registration(for: connection) else {
+            if PushCapability.isAvailable {
+                return UIAction(title: "Enable Notifications", image: UIImage(systemName: "bell.badge")) { [weak self] _ in
+                    self?.changeNotifications(connection, enable: true)
+                }
+            }
+            return UIAction(title: "Enable Web Push…", subtitle: "Pair with Home Screen PWA",
+                            image: UIImage(systemName: "bell.badge")) { [weak self] _ in
+                self?.pairWebPush(connection)
+            }
+        }
+        if entry.destination != connection.pushDestination {
+            return UIAction(title: "Remove Notification Registration…", subtitle: "This connection changed",
+                            image: UIImage(systemName: "bell.slash")) { [weak self] _ in
+                self?.confirmRemoveMoved(connection)
+            }
+        }
+        let disable = UIAction(title: "Disable Notifications", subtitle: entry.attention,
+                               image: UIImage(systemName: "bell.slash")) { [weak self] _ in
+            self?.changeNotifications(connection, enable: false)
+        }
+        if entry.effectiveKind == .web {
+            let pairAgain = UIAction(title: "New Web Push Pairing Code…",
+                                     image: UIImage(systemName: "qrcode")) { [weak self] _ in
+                self?.pairWebPush(connection)
+            }
+            return UIMenu(title: "Web Push", image: UIImage(systemName: "bell.badge"), children: [pairAgain, disable])
+        }
+        return disable
+    }
+
+    private func pairWebPush(_ connection: SavedConnection) {
+        guard !working else { return }
+        beginProgress(on: connectButton, announcement: "Creating pairing code")
+        PushCoordinator.shared.pairWebPush(connection) { [weak self] result in
+            guard let self else { return }
+            self.busyButton = nil
+            self.refreshSaved()
+            switch result {
+            case .success(let pairing):
+                self.status.text = "Pairing code ready for \(connection.name)"
+                self.presentWebPushPairing(pairing, connection: connection)
+            case .failure(let error):
+                presentError(error, from: self, title: "Cannot start Web Push pairing")
+            }
+        }
+    }
+
+    private func presentWebPushPairing(_ pairing: PushPairing, connection: SavedConnection) {
+        let minutes = max(1, pairing.expiresIn / 60)
+        let message = """
+        Pairing code: \(pairing.code)
+
+        1. Open \(pairing.url) in Safari and tap Share → Add to Home Screen (first time only).
+        2. Open mu Push from your Home Screen.
+        3. Paste this code and tap Enable Notifications.
+
+        Code expires in \(minutes) min.
+        """
+        let alert = UIAlertController(title: "Pair Web Push", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Copy Code & Open Safari", style: .default) { _ in
+            UIPasteboard.general.string = pairing.code
+            if let url = URL(string: pairing.url) {
+                UIApplication.shared.open(url)
+            }
+        })
+        alert.addAction(UIAlertAction(title: "Copy Code", style: .default) { _ in
+            UIPasteboard.general.string = pairing.code
+        })
+        alert.addAction(UIAlertAction(title: "Done", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func changeNotifications(_ connection: SavedConnection, enable: Bool, then: (() -> Void)? = nil) {
+        guard !working else { return }
+        beginProgress(on: connectButton, announcement: enable ? "Enabling notifications" : "Disabling notifications")
+        let done: (Result<Void, Error>) -> Void = { [weak self] result in
+            guard let self else { return }
+            self.busyButton = nil
+            self.refreshSaved()
+            switch result {
+            case .success:
+                self.status.text = enable ? "Notifications on for \(connection.name)" : "Notifications off for \(connection.name)"
+                then?()
+            case .failure(let error):
+                presentError(error, from: self, title: enable ? "Cannot enable notifications" : "Cannot disable notifications")
+            }
+        }
+        if enable {
+            PushCoordinator.shared.enable(connection, completion: done)
+        } else {
+            PushCoordinator.shared.disable(connection, completion: done)
+        }
+    }
+
+    private func confirmRemoveMoved(_ connection: SavedConnection) {
+        let alert = UIAlertController(
+            title: "Remove registration?",
+            message: "\(connection.name) now has a different address, account, profile or host key than when notifications were enabled. Nothing is sent to it. The earlier host keeps this device's registration, which only its administrator can revoke.",
+            preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Forget", style: .destructive) { [weak self] _ in
-            ConnectionStore.delete(name: connection.name)
-            self?.refreshSaved()
+        alert.addAction(UIAlertAction(title: "Remove Here", style: .destructive) { [weak self] _ in
+            self?.changeNotifications(connection, enable: false)
         })
         present(alert, animated: true)
     }
@@ -318,6 +429,30 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         let alert = UIAlertController(title: "Cannot connect to \(host)", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Setup Guide", style: .default) { [weak self] _ in self?.showSetupGuide() })
         alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func confirmForget(_ connection: SavedConnection) {
+        let registered = PushCoordinator.shared.registration(for: connection) != nil
+        let alert = UIAlertController(title: "Forget \(connection.name)?",
+            message: registered
+                ? "This device is still registered for notifications with that host. Forgetting the connection now leaves the registration there, and this device cannot revoke it later. Your device key and access on the server stay."
+                : "This removes the saved connection, not your device key or access on the server.",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        let forget = { [weak self] in
+            ConnectionStore.delete(name: connection.name)
+            PushStore.standard.remove(for: connection.name)
+            self?.refreshSaved()
+        }
+        if registered {
+            alert.addAction(UIAlertAction(title: "Disable Notifications and Forget", style: .destructive) { [weak self] _ in
+                self?.changeNotifications(connection, enable: false, then: forget)
+            })
+            alert.addAction(UIAlertAction(title: "Forget Only", style: .destructive) { _ in forget() })
+        } else {
+            alert.addAction(UIAlertAction(title: "Forget", style: .destructive) { _ in forget() })
+        }
         present(alert, animated: true)
     }
 
@@ -401,6 +536,30 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         present(ask, animated: true)
     }
 
+    #if DEBUG
+    /// Opens the sample workspace, enrolls it with the sample broker and "taps" the notification named by `-MuPushTap`.
+    private func startPushFixture() {
+        beginProgress(on: sample, announcement: "Opening sample workspace")
+        AppModel.shared.startSample { [weak self] result in
+            guard let self else { return }
+            self.busyButton = nil
+            switch result {
+            case .success(let overview):
+                let list = AgentsViewController(agents: overview.agents, scope: "sample")
+                list.restoresSelection = false
+                list.show(in: self.navigationController, animated: false)
+                // The sample broker starts empty on every launch, so the stored registration must too.
+                PushStore.standard.remove(for: PushFixture.connection.name)
+                PushCoordinator.shared.enable(PushFixture.connection) { _ in
+                    if let tap = PushFixture.launchTap { PushCoordinator.shared.handle(tap) }
+                }
+            case .failure(let error):
+                presentError(error, from: self, title: "Could not open sample workspace")
+            }
+        }
+    }
+    #endif
+
     private func explore(opening agent: String? = nil) {
         guard !working else { return }
         view.endEditing(true)
@@ -425,6 +584,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         super.viewDidAppear(animated)
         AppModel.shared.leaveSample()
         AppModel.shared.client?.disconnect()
+        if PushCoordinator.shared.router == nil { PushCoordinator.shared.router = self }
         #if DEBUG && targetEnvironment(simulator)
         if let endpoint = ProcessInfo.processInfo.environment["MU_REAL_HOST"] {
             let fields = endpoint.split(separator: " ")
@@ -444,6 +604,11 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         if !smokeStarted, let agent = UserDefaults.standard.string(forKey: "MuSampleAgent") {
             smokeStarted = true
             explore(opening: agent)
+            return
+        }
+        if !smokeStarted, PushFixture.active {
+            smokeStarted = true
+            startPushFixture()
             return
         }
         #endif
@@ -624,6 +789,9 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                 if !smoke {
                     let name = "\(params.user)@\(params.host):\(params.port)" + (params.profile.isEmpty ? "" : " [\(params.profile)]")
                     AppModel.shared.saveConnection(params, name: name)
+                    PushCoordinator.shared.connected(to: SavedConnection(
+                        name: name, host: params.host, port: params.port, user: params.user,
+                        pin: params.pin, profile: params.profile))
                     self.refreshSaved()
                 }
                 #if DEBUG
@@ -705,4 +873,102 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
               from: connectButton, smoke: true)
     }
     #endif
+}
+
+// MARK: notification taps
+
+extension ConnectViewController: PushRouting {
+    /// Opens what a tapped notification names: connect to the connection that registered it, ask its broker which
+    /// session the event is, and show that session live. The tap stays pending until it opens or is dismissed, so
+    /// an unreachable host offers Retry rather than losing the target.
+    func openPush(_ tap: PushTap) {
+        guard !working else {
+            pushDeferred = true
+            return
+        }
+        let coordinator = PushCoordinator.shared
+        guard let connection = coordinator.connection(forRegistration: tap.registration),
+              let entry = coordinator.registration(for: connection) else {
+            pushStopped(tap, PushError.unknownRegistration, retry: false)
+            return
+        }
+        guard entry.destination == connection.pushDestination else {
+            pushStopped(tap, PushError.moved, retry: false)
+            return
+        }
+        let demo: Bool
+        #if DEBUG
+        demo = PushFixture.active && connection == PushFixture.connection
+        #else
+        demo = false
+        #endif
+        if !demo {
+            presentedViewController?.dismiss(animated: false)
+            navigationController?.popToRootViewController(animated: false)
+        }
+        beginProgress(on: connectButton, announcement: "Opening notification")
+        status.text = "Opening notification from \(connection.name)"
+        let scope = "\(connection.user)@\(connection.host):\(connection.port)/\(connection.profile)"
+        let opened: (Result<Overview, Error>) -> Void = { [weak self] result in
+            guard let self else { return }
+            guard case .success(let overview) = result else {
+                self.busyButton = nil
+                if case .failure(let error) = result { self.pushStopped(tap, error, retry: true) }
+                return
+            }
+            if !demo { coordinator.connected(to: connection) }
+            AppModel.shared.call({ try $0.pushResolve(registration: entry.registration, event: tap.event) }) { [weak self] answer in
+                guard let self else { return }
+                self.busyButton = nil
+                switch answer {
+                case .failure(let error):
+                    self.pushStopped(tap, error, retry: true)
+                case .success(let target):
+                    let list = AgentsViewController(agents: demo ? overview.agents : nil, scope: demo ? "sample" : scope)
+                    list.restoresSelection = false
+                    if !demo {
+                        list.loadViewIfNeeded()
+                        list.discovered(overview)
+                    }
+                    list.show(in: self.navigationController, animated: false)
+                    list.followPush(source: target.source, session: target.session) { [weak self] reason in
+                        coordinator.finish(tap)
+                        guard let self, let reason else { return }
+                        self.status.text = reason
+                        let alert = UIAlertController(title: "Cannot open session", message: reason, preferredStyle: .alert)
+                        alert.addAction(UIAlertAction(title: "OK", style: .default))
+                        (self.navigationController?.topViewController ?? self).present(alert, animated: true)
+                    }
+                }
+            }
+        }
+        #if DEBUG
+        if demo {
+            AppModel.shared.call({ try $0.agentOverview() }, completion: opened)
+            return
+        }
+        #endif
+        AppModel.shared.connect(
+            ConnectionParams(host: connection.host, port: connection.port, user: connection.user,
+                             pin: connection.pin, profile: connection.profile),
+            started: {}, completion: opened)
+    }
+
+    private func pushStopped(_ tap: PushTap, _ error: Error, retry: Bool) {
+        let message: String
+        if retry, let connection = PushCoordinator.shared.connection(forRegistration: tap.registration) {
+            message = "Couldn’t load this notification from \(connection.name). Check your network and try again."
+        } else {
+            message = String(describing: error)
+        }
+        status.text = message
+        let alert = UIAlertController(title: "Cannot open notification", message: message, preferredStyle: .alert)
+        if retry {
+            alert.addAction(UIAlertAction(title: "Retry", style: .default) { _ in PushCoordinator.shared.deliverPending() })
+            alert.addAction(UIAlertAction(title: "Dismiss", style: .cancel) { _ in PushCoordinator.shared.finish(tap) })
+        } else {
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in PushCoordinator.shared.finish(tap) })
+        }
+        (presentedViewController ?? navigationController?.topViewController ?? self).present(alert, animated: true)
+    }
 }

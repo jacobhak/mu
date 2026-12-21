@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod models;
 pub mod predict;
 pub mod providers;
+pub mod push;
 mod secret;
 pub mod select;
 pub mod session;
@@ -257,6 +258,9 @@ pub enum Sub {
         #[arg(long, conflicts_with = "session")]
         socket: Option<PathBuf>,
     },
+    /// One-shot push broker call for an SSH client: reads one JSON line on stdin (`{"op":"enroll"|"refresh"|"remove"|"resolve",...}`)
+    /// and prints the broker's one-line JSON response. Exit codes: 0 success, 1 error.
+    Push,
     /// Print the version of each contract that programs reaching other machines use (docs/remote-contracts.md), as one JSON line.
     Contracts,
     /// Transfer a closed session and its Git workspace to a trusted named remote or local.

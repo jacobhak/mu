@@ -146,6 +146,8 @@ fn on() -> io::Result<()> {
     APPLIED.store(true, SeqCst);
     let mut out = io::stdout();
     execute!(out, EnableBracketedPaste)?;
+    // Focus reporting (DECSET 1004): terminals that lack it ignore the sequence.
+    out.write_all(b"\x1b[?1004h")?;
     if KBD.load(SeqCst) {
         execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
     } else {
@@ -182,6 +184,7 @@ fn off() {
     } else {
         let _ = out.write_all(b"\x1b[>4;0m");
     }
+    let _ = out.write_all(b"\x1b[?1004l");
     let _ = execute!(out, DisableBracketedPaste, ResetColor, cursor::Show);
     let _ = terminal::disable_raw_mode();
     write_terminal_seq("\x1b[?5522l");

@@ -5315,6 +5315,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -7416,6 +7417,7 @@ dependencies = [
  "mu-tui",
  "notify",
  "rand_core 0.6.4",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -7724,6 +7726,30 @@ dependencies = [
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.17+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
+name = "mu-push"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mu-testutil",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "uuid",
 ]
 
@@ -10257,6 +10283,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -10270,6 +10297,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

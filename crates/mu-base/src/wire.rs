@@ -92,10 +92,14 @@ use tokio::sync::{mpsc, oneshot};
 /// 59: `ToolStored` events name the session entry of each tool result, and a hello may set `deferred_tools` so the
 /// stored part of its catch-up carries ordinary tool results as deferred stubs.
 /// 60: `usage` accepts `limits_only` to skip session statistics.
+/// 61: `WireCommand::Presence`, a controlling client's focus pulse (`true`) or blur (`false`).
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 60;
+pub const WIRE: u32 = 61;
+
+/// The first wire that carries `WireCommand::Presence`; a client sends none below it.
+pub const PRESENCE_WIRE: u32 = 61;
 
 pub const CONTEXT_LIMIT_WIRE: u32 = 58;
 /// First wire that sends `AgentEvent::ToolStored` and honours `ClientLine::Hello.deferred_tools`.
@@ -272,6 +276,8 @@ pub enum WireCommand {
     Dropped {
         id: u64,
     },
+    /// The user is at the client (`true`) or left it (`false`). Only a controlling connection's counts.
+    Presence(bool),
 }
 
 impl WireCommand {
@@ -862,6 +868,7 @@ impl AgentAdapter {
                     self.parked.remove(&id);
                 }
             }
+            WireCommand::Presence(active) => return Some(Command::Presence(active)),
         }
         None
     }
@@ -907,6 +914,9 @@ impl ClientAdapter {
     }
 
     pub fn command(&self, mut c: Command) -> WireCommand {
+        if let Command::Presence(active) = c {
+            return WireCommand::Presence(active);
+        }
         command_inputs(&mut c, &Carry::inline(&self.home));
         WireCommand::Command(c)
     }
@@ -1273,8 +1283,19 @@ mod tests {
             WireCommand::Command(Command::Prompt("x".into())),
             WireCommand::PtySize { id: 1, cols: 80, rows: 24 },
             WireCommand::Dropped { id: 1 },
+            WireCommand::Presence(true),
         ];
         assert!(others.iter().all(|c| !c.answers_a_request()));
+    }
+
+    #[test]
+    fn presence_is_its_own_wire_command_not_a_wrapped_command() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = ClientAdapter::new(tx);
+        assert_eq!(json_of(&client.command(Command::Presence(true))), json!({"Presence": true}));
+        assert_eq!(json_of(&client.command(Command::Presence(false))), json!({"Presence": false}));
+        let on = from_line::<WireCommand>(r#"{"Presence":true}"#).unwrap();
+        assert!(matches!(AgentAdapter::new().command(on), Some(Command::Presence(true))));
     }
 
     #[test]
@@ -1319,6 +1340,8 @@ mod tests {
             Command::Withdraw,
             Command::RestartRequest,
             Command::Stop,
+            Command::Presence(true),
+            Command::Presence(false),
         ];
         for c in cmds {
             let before = json_of(&c);

@@ -492,9 +492,11 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         if active { cell.accessibilityTraits.insert(.selected) } else { cell.accessibilityTraits.remove(.selected) }
     }
 
+    var restoresSelection = true
+
     /// The selection names a conversation, so it comes back whether or not an agent still runs it.
     func restoreSelection() {
-        guard let id = UserDefaults.standard.string(forKey: selectionKey) else { return }
+        guard restoresSelection, let id = UserDefaults.standard.string(forKey: selectionKey) else { return }
         if let row = full.agents.first(where: { $0.id == id }) {
             if row.state != "locked" { open(row.agent, smoke: false) }
             return
@@ -888,6 +890,29 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         listSpinner.accessibilityLabel = readingHistory ? shownHistory : "Loading agents"
         progressItem.isHidden = !busy
         if busy { listSpinner.startAnimating() } else { listSpinner.stopAnimating() }
+    }
+
+    /// Opens the session a notification named, only if it is live on the connected host. The answer is `nil`
+    /// when the conversation opened, otherwise why not.
+    func followPush(source: String, session: String, completion: @escaping (String?) -> Void) {
+        // The list is on screen only after the current run loop turn.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { completion("The agent list closed."); return }
+            guard source.isEmpty else {
+                completion("This notification is for a session on \(source). This connection only opens sessions on its own host.")
+                return
+            }
+            guard let row = self.full.agents.first(where: { $0.id == session }) else {
+                completion("That session is no longer running.")
+                return
+            }
+            guard row.state != "locked" else {
+                completion("That session is locked. Unlock it from another client.")
+                return
+            }
+            self.open(row.agent, smoke: false)
+            completion(nil)
+        }
     }
 
     override var keyCommands: [UIKeyCommand]? {
