@@ -14,7 +14,7 @@ if [[ ${MU_UITEST_PHASE:-} != run ]]; then
     scripts/build.sh iphonesimulator --no-app
     xcodebuild -quiet build-for-testing -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
         -destination "generic/platform=iOS Simulator" -derivedDataPath build/uitest-derived \
-        ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO
+        ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf
     if [[ -f /usr/local/var/mac-heavy-slots/simulator && ${MAC_SIMULATOR_SLOT:-} != 1 ]]; then
         rc=0
         MU_UITEST_PHASE=run /usr/local/bin/mac-heavy-slot simulator -- "$script" "$@" || rc=$?

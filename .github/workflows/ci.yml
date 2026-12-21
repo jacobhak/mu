@@ -193,6 +193,7 @@ jobs:
         if: steps.paths.outputs.core == 'true'
         env:
           MU_CI_PLATFORM_ONLY: "1"
+          MU_CI_PR_SCOPE: "1"
         run: scripts/ci-checks.sh
       - name: run fast script checks
         if: steps.paths.outputs.core != 'true' && steps.paths.outputs.scripts == 'true'

@@ -18,8 +18,29 @@ run_cargo_test() {
 # Set MU_CI_PLATFORM_ONLY=1 on macOS PRs to run only platform-sensitive checks (Linux `check` runs the full suite).
 if [ "${MU_CI_PLATFORM_ONLY:-0}" = "1" ]; then
   cargo check --workspace --exclude mu-gui --all-targets --locked
-  run_cargo_test -p mu-base -p mu-common -p mu-tools -p mu-tui --lib --locked
-  run_cargo_test -p mu --bin mu --locked
+  scope="ALL"
+  if [ "${MU_CI_PR_SCOPE:-0}" = "1" ]; then
+    scope=$(scripts/ci-test-crates.sh)
+  fi
+  if [ "$scope" = "ALL" ]; then
+    run_cargo_test -p mu-base -p mu-common -p mu-tools -p mu-tui --lib --locked
+    run_cargo_test -p mu --bin mu --locked
+  else
+    lib_args=()
+    run_mu_bin=0
+    while IFS= read -r c; do
+      case "$c" in
+        mu-base|mu-common|mu-tools|mu-tui) lib_args+=(-p "$c") ;;
+        mu) run_mu_bin=1 ;;
+      esac
+    done <<< "$scope"
+    if [ "${#lib_args[@]}" -gt 0 ]; then
+      run_cargo_test "${lib_args[@]}" --lib --locked
+    fi
+    if [ "$run_mu_bin" -eq 1 ]; then
+      run_cargo_test -p mu --bin mu --locked
+    fi
+  fi
   scripts/install.test.sh
   exit 0
 fi

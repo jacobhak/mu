@@ -48,5 +48,5 @@ fi
 if [ "${MU_GUI_SKIP_SHOTS:-0}" != "1" ]; then
   shots="${MU_SHOTS_DIR:-$PWD/target/shots}"
   rm -rf "$shots"
-  MU_SHOTS_TIMEOUT=20 cargo run -p mu-gui --features shots --locked -- --shots "$shots" >/dev/null
+  MU_SHOTS_TIMEOUT=20 "$PWD/target/debug/mu-gui" --shots "$shots" >/dev/null
 fi
