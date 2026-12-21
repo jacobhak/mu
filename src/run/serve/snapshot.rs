@@ -11,6 +11,7 @@ const PAGE_BLOCKS: usize = 48;
 const BLOCK_BYTES: usize = 1024 * 1024;
 const WINDOW_BYTES: usize = 16 * 1024 * 1024;
 const WINDOW_BLOCKS: usize = 20_000;
+const PREVIEW_CHARS: usize = 300;
 
 /// The immutable pages between the latest page and the cursor for the rest of the session file.
 pub(super) struct Pages(HashMap<String, Value>);
@@ -51,13 +52,33 @@ impl Pages {
         }
         pages.push(page);
 
+        // Pages and blocks are newest first here. Reuse the turn already read for attach.
+        let mut preview = pages
+            .iter()
+            .enumerate()
+            .find_map(|(i, blocks)| {
+                blocks.iter().find_map(|block| block.iter().rev().find_map(message_text)).map(|text| (i, text))
+            })
+            .and_then(|(i, (who, text))| {
+                if i == 0 {
+                    return None;
+                }
+                let mut chars = text.trim().chars();
+                let mut shown: String = chars.by_ref().take(PREVIEW_CHARS).collect();
+                if chars.next().is_some() {
+                    shown.push('…');
+                }
+                Some(format!("{who}: {shown}"))
+            });
         let mut older = HashMap::new();
         let mut pages = pages.into_iter().rev().peekable();
         let nonce = uuid::Uuid::new_v4().simple();
         while let Some(mut page) = pages.next() {
             page.reverse();
-            let data = serde_json::to_value(SnapshotPage { blocks: page, earlier }).unwrap_or_default();
-            if pages.peek().is_none() {
+            let latest = pages.peek().is_none();
+            let page = SnapshotPage { blocks: page, earlier, preview: if latest { preview.take() } else { None } };
+            let data = serde_json::to_value(page).unwrap_or_default();
+            if latest {
                 return (Self(older), data);
             }
             let token = format!("snapshot:{nonce}:{}", older.len());
@@ -76,6 +97,15 @@ impl Pages {
     }
 }
 
+fn message_text(event: &AgentEvent) -> Option<(&'static str, &str)> {
+    let (who, text) = match event {
+        AgentEvent::UserPrompt { text, command, .. } => ("You", command.as_ref().unwrap_or(text)),
+        AgentEvent::Text(text) => ("Assistant", text),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some((who, text.as_str()))
+}
+
 fn sized(blocks: Vec<Vec<AgentEvent>>) -> Vec<(Vec<AgentEvent>, usize)> {
     blocks
         .into_iter()
@@ -92,4 +122,31 @@ fn sized(blocks: Vec<Vec<AgentEvent>>) -> Vec<(Vec<AgentEvent>, usize)> {
 
 fn block_bytes(block: &[AgentEvent]) -> usize {
     serde_json::to_vec(block).map_or(0, |bytes| bytes.len() + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_crosses_pages_without_sending_the_gap_or_changing_the_cursor() {
+        let mut blocks = vec![vec![AgentEvent::user_prompt("old")], vec![AgentEvent::Text("界".repeat(500))]];
+        blocks.extend((0..PAGE_BLOCKS * 2).map(|_| vec![AgentEvent::Thinking("work".into())]));
+        let (pages, latest) = Pages::paginate(sized(blocks), None);
+        assert_eq!(latest["preview"], format!("Assistant: {}…", "界".repeat(PREVIEW_CHARS)));
+        assert_eq!(latest["blocks"].as_array().unwrap().len(), PAGE_BLOCKS);
+        let previous = pages.read(&serde_json::json!({"upto": latest["earlier"]})).unwrap();
+        assert!(previous.get("preview").is_none());
+        let first = pages.read(&serde_json::json!({"upto": previous["earlier"]})).unwrap();
+        assert_eq!(first["blocks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn preview_is_only_needed_when_conversation_is_off_page() {
+        let history = || vec![vec![AgentEvent::user_prompt("hi")], vec![AgentEvent::Thinking("x".repeat(PAGE_BYTES))]];
+        assert_eq!(Pages::paginate(sized(history()), None).1["preview"], "You: hi");
+        let mut blocks = history();
+        blocks.push(vec![AgentEvent::Text("answer".into())]);
+        assert!(Pages::paginate(sized(blocks), None).1.get("preview").is_none());
+    }
 }

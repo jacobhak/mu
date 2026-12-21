@@ -120,7 +120,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let detailsButton = UIButton(type: .system)
     private var questionSheet: QuestionSheetViewController?
     private let retryButton = UIButton(type: .system)
-    private let earlierButton = UIButton(type: .system)
+    private let historyHeader = UIStackView()
+    private let historyPreview = UILabel()
+    private let historyStatus = UILabel()
+    private let historySpinner = UIActivityIndicatorView(style: .medium)
+    private var pagingStart: CGFloat?
     private let suggestionList = SuggestionList()
     private let findBar = FindBar()
     private let selectionBar = SelectionBar()
@@ -159,6 +163,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var suggestionIndex = 0
     private var suggestionsDismissedFor: String?
     private var loadingEarlier = false
+    private var requestedCursor: String?
     private var afterEarlier: (() -> Void)?
     private var inspecting = false
 
@@ -315,6 +320,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.rowHeight = UITableView.automaticDimension
         table.estimatedRowHeight = 64
         table.keyboardDismissMode = .interactive
+        table.alwaysBounceVertical = true
         let dismiss = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
         dismiss.cancelsTouchesInView = false
         table.addGestureRecognizer(dismiss)
@@ -474,13 +480,23 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         retryButton.accessibilityHint = "Resends the last request after a failed or stopped turn"
         retryButton.addAction(UIAction { [weak self] _ in self?.retry() }, for: .touchUpInside)
 
-        earlierButton.configuration = .plain()
-        earlierButton.configuration?.titleTextAttributesTransformer = summaryText
-        earlierButton.setTitle("Load earlier history", for: .normal)
-        earlierButton.setImage(UIImage(systemName: "clock.arrow.circlepath"), for: .normal)
-        earlierButton.accessibilityIdentifier = "earlier"
-        earlierButton.addAction(UIAction { [weak self] _ in self?.loadEarlier() }, for: .touchUpInside)
-        earlierButton.frame.size.height = 48
+        historyHeader.axis = .vertical
+        historyHeader.spacing = 6
+        historyHeader.isLayoutMarginsRelativeArrangement = true
+        historyHeader.layoutMargins = UIEdgeInsets(top: 6, left: TranscriptLayout.margin, bottom: 6, right: TranscriptLayout.margin)
+        historyPreview.numberOfLines = 3
+        historyPreview.accessibilityIdentifier = "historyPreview"
+        historyStatus.textAlignment = .center
+        historyStatus.text = "⋯"
+        historyStatus.accessibilityLabel = "Scroll up for earlier history"
+        historySpinner.accessibilityLabel = "Loading earlier history"
+        for label in [historyPreview, historyStatus] {
+            label.font = MobileStyle.summary
+            label.adjustsFontForContentSizeCategory = true
+            label.textColor = .secondaryLabel
+            historyHeader.addArrangedSubview(label)
+        }
+        historyHeader.addArrangedSubview(historySpinner)
 
         suggestionList.onPick = { [weak self] i in self?.acceptSuggestion(i) }
         input.suggestionsVisible = { [weak self] in self?.suggestionList.isHidden == false }
@@ -740,6 +756,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateTranscriptInsets()
+        if !detached, snap?.ready == true, snap?.earlier != nil { sizeHistoryHeader() }
     }
 
     deinit {
@@ -891,7 +908,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let connecting = s.ready && (snap?.ready != true || resumed)
         // Opening starts at the latest; a reconnect keeps the reader's place.
         let follow = (connecting && !opened) || rows.isEmpty || distanceFromLatest <= 40
-        let places = connecting && !follow ? readingPlaces() : []
+        let pageChanged = snap?.earlier != s.earlier
+        if pageChanged { requestedCursor = nil }
+        let prepending = !connecting && s.ready && pageChanged && snap?.earlier != nil
+        let places = (connecting && !follow) || prepending ? readingPlaces() : []
         let before = rows
         if s.ready {
             opened = true
@@ -1208,12 +1228,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func updateConversationControls() {
         let ready = !detached && (snap?.ready ?? false)
-        let hasEarlier = ready && snap?.earlier != nil
-        if hasEarlier != (table.tableHeaderView != nil) {
-            table.tableHeaderView = hasEarlier ? earlierButton : nil
+        historyStatus.isHidden = loadingEarlier
+        if loadingEarlier { historySpinner.startAnimating() } else { historySpinner.stopAnimating() }
+        historyPreview.text = snap?.historyPreview
+        historyPreview.isHidden = historyPreview.text == nil
+        if ready && snap?.earlier != nil {
+            sizeHistoryHeader()
+        } else if table.tableHeaderView != nil {
+            table.tableHeaderView = nil
         }
-        earlierButton.isEnabled = !loadingEarlier
-        earlierButton.configuration?.showsActivityIndicator = loadingEarlier
         retryButton.isEnabled = controlling && (snap?.canRetry ?? false)
         retryButton.isHidden = !retryButton.isEnabled
 
@@ -1546,15 +1569,30 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     // MARK: older history and transcript navigation
 
+    private func sizeHistoryHeader() {
+        let width = table.bounds.width
+        guard width > 0 else { return }
+        let size = historyHeader.systemLayoutSizeFitting(
+            CGSize(width: width, height: 0), withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
+        guard table.tableHeaderView == nil || historyHeader.frame.size != size else { return }
+        historyHeader.frame.size = size
+        table.tableHeaderView = historyHeader
+    }
+
     private func loadEarlier() {
-        guard !loadingEarlier, !detached, snap?.earlier != nil else { return }
+        // The request can finish before the next snapshot publishes its new cursor.
+        guard !loadingEarlier, !detached, let cursor = snap?.earlier, requestedCursor != cursor else { return }
+        requestedCursor = cursor
         loadingEarlier = true
         updateConversationControls()
         model.call({ try $0.loadEarlier() }) { [weak self] result in
             guard let self else { return }
             self.loadingEarlier = false
             self.updateConversationControls()
-            if case .failure(let error) = result { presentError(error, from: self, title: "Earlier history unavailable") }
+            if case .failure(let error) = result {
+                self.requestedCursor = nil
+                presentError(error, from: self, title: "Earlier history unavailable")
+            }
             let next = self.afterEarlier
             self.afterEarlier = nil
             next?()
@@ -1633,12 +1671,19 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        if scrollView === table { followOnKeyboard = false }
+        guard scrollView === table else { return }
+        followOnKeyboard = false
+        pagingStart = !loadingEarlier && snap?.earlier != nil ? table.contentOffset.y : nil
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
         latest.isHidden = visibleTranscriptHeight < 100 || distanceFromLatest < 80
+        // One page per drag, including its momentum. Layout and row insertion must not trigger more.
+        guard let start = pagingStart, table.isDragging || table.isDecelerating,
+              table.contentOffset.y < start, table.contentOffset.y + table.adjustedContentInset.top <= 64 else { return }
+        pagingStart = nil
+        loadEarlier()
     }
 
     private func scrollBottom() {

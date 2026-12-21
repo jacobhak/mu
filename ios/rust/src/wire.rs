@@ -601,6 +601,7 @@ struct Model {
     agent_status: Option<StatusSnapshot>,
     /// The stored conversation goes on before the first row, up to this session entry.
     earlier: Option<String>,
+    history_preview: Option<String>,
     /// The last turn failed or was aborted and nothing has run since.
     failed: bool,
 }
@@ -659,6 +660,13 @@ impl Model {
             can_retry: self.failed && !self.running && self.ready && self.control,
             session_path: status.and_then(|s| s.session_path.clone()).unwrap_or_default(),
             earlier: self.earlier.clone(),
+            history_preview: self.history_preview.clone().filter(|_| {
+                self.earlier.is_some()
+                    && !self
+                        .rows
+                        .iter()
+                        .any(|r| matches!(r.role.as_str(), "user" | "assistant") && !r.text.trim().is_empty())
+            }),
             job_details: self.job_details(),
             todo: self.todo_view(),
         }
@@ -777,6 +785,7 @@ impl Model {
             s.request = None;
             s.can_retry = false;
             s.earlier = None;
+            s.history_preview = None;
             true
         });
     }
@@ -794,6 +803,7 @@ impl Model {
         self.missed.clear();
         self.received_snapshot = false;
         self.earlier = None;
+        self.history_preview = None;
         self.rows.clear();
         self.bytes = 0;
         self.queue.clear();
@@ -1358,6 +1368,7 @@ impl Model {
                 if self.wire >= SNAPSHOT_WIRE && !self.ready && !self.received_snapshot && name == SNAPSHOT_PAGE =>
             {
                 let page: SnapshotPage = serde_json::from_value(data).context("reading the transcript snapshot")?;
+                self.history_preview = page.preview.map(|s| plain(&s, 320));
                 self.snapshot_blocks(page.blocks);
                 self.earlier = page.earlier;
                 self.received_snapshot = true;
@@ -1760,7 +1771,7 @@ mod tests {
         }
 
         async fn snapshot(&mut self, blocks: Vec<Vec<AgentEvent>>, earlier: Option<&str>) {
-            let page = SnapshotPage { blocks, earlier: earlier.map(str::to_owned) };
+            let page = SnapshotPage { blocks, earlier: earlier.map(str::to_owned), preview: None };
             let data = serde_json::to_value(page).unwrap();
             self.send(AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data }).await;
         }
@@ -2000,6 +2011,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_preview_is_not_a_row_and_disappears_when_the_message_arrives() {
+        let mut rig = Rig::retrying().await;
+        rig.agent.hello_as(SNAPSHOT_WIRE, None).await;
+        let data =
+            json!({"blocks": [[AgentEvent::Notice("working".into())]], "earlier": "e2", "preview": "You: prior"});
+        rig.agent.send(AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data }).await;
+        rig.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        assert_eq!(roles(&s), [("notice", "working")]);
+        assert_eq!(s.history_preview.as_deref(), Some("You: prior"));
+        rig.act(Action::Prepend {
+            upto: "e2".into(),
+            events: vec![AgentEvent::user_prompt("prior")],
+            earlier: Some("e1".into()),
+        })
+        .await;
+        let s = rig.until(|s| s.earlier.as_deref() == Some("e1")).await;
+        assert_eq!(roles(&s), [("user", "prior"), ("notice", "working")]);
+        assert!(s.history_preview.is_none());
+    }
+
+    #[tokio::test]
     async fn snapshot_history_pages_on_the_attachment_without_control_or_replacing_live_rows() {
         let mut rig = Rig::retrying().await;
         rig.agent.hello_as(SNAPSHOT_WIRE, None).await;
@@ -2014,8 +2047,11 @@ mod tests {
         assert_eq!(call, SNAPSHOT_PAGE);
         assert_eq!(args, json!({ "upto": "snapshot:e2" }));
         rig.agent.event(AgentEvent::Text("live answer".into())).await;
-        let page =
-            SnapshotPage { blocks: vec![vec![AgentEvent::user_prompt("prior")]], earlier: Some("snapshot:e1".into()) };
+        let page = SnapshotPage {
+            blocks: vec![vec![AgentEvent::user_prompt("prior")]],
+            earlier: Some("snapshot:e1".into()),
+            preview: None,
+        };
         let data = serde_json::to_value(page).unwrap();
         rig.agent.send(AgentLine::HostReply { id, result: Ok(data) }).await;
         within(result).await.unwrap().unwrap();
@@ -2060,7 +2096,7 @@ mod tests {
         let (reply, result) = oneshot::channel();
         rig.act(Action::LoadSnapshotPage { upto: "snapshot:e1".into(), reply }).await;
         let ClientLine::Host { id, .. } = rig.agent.recv().await else { panic!("expected a page request") };
-        let page = SnapshotPage { blocks: vec![block], earlier: None };
+        let page = SnapshotPage { blocks: vec![block], earlier: None, preview: None };
         rig.agent.send(AgentLine::HostReply { id, result: Ok(serde_json::to_value(page).unwrap()) }).await;
         within(result).await.unwrap().unwrap();
     }

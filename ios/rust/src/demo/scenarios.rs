@@ -15,7 +15,8 @@ use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, Grant};
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
 use mu_base::wire::{
-    AgentLine, ClientLine, MIN_WIRE, Role, WIRE, WireCommand, WireEvent, event_line, from_line, to_line,
+    AgentLine, ClientLine, MIN_WIRE, Role, SNAPSHOT_PAGE, SnapshotPage, WIRE, WireCommand, WireEvent, event_line,
+    from_line, to_line,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -573,7 +574,7 @@ impl State {
         for (cwd, rel, text) in project_files() {
             st.put(cwd, rel, text);
         }
-        let mut seeds = vec![sync_session(), orders_session(), dash_session(), docs_session()];
+        let mut seeds = vec![sync_session(), orders_session(), dash_session(), docs_session(), history_session()];
         for (mut s, steps) in seeds.drain(..) {
             for step in steps {
                 apply(&mut s, &mut st.files, step);
@@ -1588,6 +1589,37 @@ fn docs_session() -> Seed {
     (s, steps)
 }
 
+const HISTORY_TOKEN: &str = "snapshot:history-audit:1";
+const AUDIT_PROMPT: &str = "Check whether the latest export contains every archived note.";
+
+fn history_page() -> SnapshotPage {
+    let mut blocks: Vec<_> = (1..=14)
+        .map(|n| {
+            vec![
+                AgentEvent::user_prompt(format!("Archived audit question {n}")),
+                AgentEvent::Text(format!("Archived audit answer {n}: the export kept every archived note.")),
+                AgentEvent::BlockEnd,
+            ]
+        })
+        .collect();
+    blocks.push(vec![AgentEvent::user_prompt(AUDIT_PROMPT)]);
+    SnapshotPage { blocks, earlier: None, preview: None }
+}
+
+fn history_session() -> Seed {
+    let mut s = Session::new("history-audit", "Audit the archived exports", TOOLBOX, "audit/exports", 240, Topic::Open);
+    let data = json!({
+        "blocks": [[
+            AgentEvent::ToolStart { id: "audit".into(), name: "bash".into(), args: json!({"command":"wc -l archive.csv export.csv"}), builtin: true },
+            AgentEvent::ToolEnd { id: "audit".into(), name: "bash".into(), output: ToolOutput::ok("317 archive.csv\n317 export.csv") },
+        ]],
+        "earlier": HISTORY_TOKEN,
+        "preview": format!("You: {AUDIT_PROMPT}"),
+    });
+    s.log.push(Entry { line: to_line(&AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data }), request: None });
+    (s, Vec::new())
+}
+
 // ---------------------------------------------------------------- the host
 
 enum Frame {
@@ -2050,6 +2082,12 @@ impl Workspace {
                 json!({"size": file.text.len(), "data_b64": STANDARD.encode(&file.text)})
             }
             "usage" => usage(&st.sessions),
+            SNAPSHOT_PAGE => {
+                if args["upto"].as_str() != Some(HISTORY_TOKEN) {
+                    return Err(format!("{call}: unknown page"));
+                }
+                json!(history_page())
+            }
             "completions" => {
                 let entry = |name: &str, desc: &str, needs_arg: bool| json!({"name": name, "desc": desc, "needs_arg": needs_arg, "args": [], "arg_descs": []});
                 json!({"error": null, "entries": [

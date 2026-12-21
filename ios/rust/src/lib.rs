@@ -116,6 +116,7 @@ pub struct Snapshot {
     pub session_path: String,
     /// Stored conversation exists before the first row; the token for `load_earlier`.
     pub earlier: Option<String>,
+    pub history_preview: Option<String>,
     /// Every job the agent reports, running ones first; `jobs` is the one-line form of the running ones.
     pub job_details: Vec<JobDetail>,
     /// The agent's todo list as it last reported it; empty when it keeps none.
