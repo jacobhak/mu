@@ -91,14 +91,19 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
     // Fan out across areas in worker subprocesses so each gets its own HeadlessAppContext/Vulkan instance.
     if std::env::var_os("MU_SHOTS_WORKER").is_none() {
         let mut area_names: Vec<&'static str> = vec![];
+        let mut area_weights: Vec<usize> = vec![];
         for s in &matching {
-            if area_names.last() != Some(&s.area) {
+            let cost = 1 + usize::from(s.light);
+            if area_names.last() == Some(&s.area) {
+                *area_weights.last_mut().expect("weight") += cost;
+            } else {
                 area_names.push(s.area);
+                area_weights.push(cost);
             }
         }
         let jobs = worker_jobs(area_names.len());
         if area_names.len() > 1 && jobs > 1 {
-            return run_parallel(out, only, &area_names, jobs);
+            return run_parallel(out, only, &area_names, &area_weights, jobs);
         }
     }
 
@@ -116,6 +121,7 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
     cx.allow_parking();
     cx.update(|cx| cx.set_global(crate::views::StillGlyphs));
 
+    let mut label_win = LabelWindow::new(&mut cx)?;
     let mut areas: Vec<Area> = vec![];
     for scene in &matching {
         if areas.last().is_none_or(|a| a.name != scene.area) {
@@ -125,21 +131,23 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
         if let Ok(mut c) = CURRENT.lock() {
             c.clone_from(&caption);
         }
+        let head = label_win.render(&mut cx, &caption)?;
+        let _ = capture.take();
         let area = areas.last_mut().expect("an area");
         for (palette, sheet) in [(DARK, true), (LIGHT, false)] {
             if !sheet && !scene.light {
                 continue;
             }
-            let head = label(&mut cx, &caption)?;
             let img = shot(&mut cx, scene, palette)?;
             let theme = Theme::build(palette);
             let f = check::check(scene.name, &theme, scene.width, scene.height, &capture.take(), &mut chars);
             found.failing.extend(f.failing);
             found.advisory.extend(f.advisory);
-            let item = stack(&[head, img]);
+            let item = stack(&[head.clone(), img]);
             if sheet { area.dark.push(item) } else { area.light.push(item) }
         }
     }
+    label_win.close(&mut cx)?;
 
     // Packing and writing the sheets is not a scene: the watchdog's clock is for scenes.
     if let Ok(mut c) = CURRENT.lock() {
@@ -172,9 +180,18 @@ pub fn run(out: &Path, only: &str) -> Result<()> {
     finish_findings(found.advisory, found.failing)
 }
 
-fn run_parallel(out: &Path, only: &str, area_names: &[&'static str], jobs: usize) -> Result<()> {
+fn run_parallel(
+    out: &Path,
+    only: &str,
+    area_names: &[&'static str],
+    area_weights: &[usize],
+    jobs: usize,
+) -> Result<()> {
     let exe = std::env::current_exe().context("resolve current executable")?;
-    let queue = Mutex::new((0..area_names.len()).peekable());
+    // Schedule largest areas first (LPT) so heavy areas don't straggle at the end; results stay in original order.
+    let mut order: Vec<usize> = (0..area_names.len()).collect();
+    order.sort_by(|&a, &b| area_weights[b].cmp(&area_weights[a]).then_with(|| a.cmp(&b)));
+    let queue = Mutex::new(order.into_iter());
     let results: Mutex<Vec<Option<Result<WorkerReport>>>> = Mutex::new((0..area_names.len()).map(|_| None).collect());
 
     std::thread::scope(|scope| {
@@ -333,10 +350,42 @@ fn render_frames<V: Render + 'static>(
     Ok(img)
 }
 
-/// An item's caption, in the sheet's grey.
-fn label(cx: &mut HeadlessAppContext, text: &str) -> Result<RgbaImage> {
-    let text: SharedString = text.to_string().into();
-    render_frames(cx, SHEET_W as f32, ty::HEADLINE.line + 2.0 * metrics::GRID, 1, |_, cx| cx.new(|_| Label(text)))
+/// One reused offscreen window for caption bars, avoiding a new Vulkan surface per scene.
+struct LabelWindow {
+    win: AnyWindowHandle,
+    entity: Entity<Label>,
+}
+
+impl LabelWindow {
+    fn new(cx: &mut HeadlessAppContext) -> Result<Self> {
+        let mut entity_slot = None;
+        let win: AnyWindowHandle = cx
+            .open_window(size(px(SHEET_W as f32), px(ty::HEADLINE.line + 2.0 * metrics::GRID)), |_, cx| {
+                let e = cx.new(|_| Label(SharedString::default()));
+                entity_slot = Some(e.clone());
+                e
+            })?
+            .into();
+        cx.simulate_window_scale_factor_change(win, 1.0);
+        Ok(Self { win, entity: entity_slot.expect("label entity") })
+    }
+
+    fn render(&mut self, cx: &mut HeadlessAppContext, text: &str) -> Result<RgbaImage> {
+        let text: SharedString = text.to_string().into();
+        self.entity.update(cx, |label, cx| {
+            label.0 = text;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(self.win, |_, window, cx| window.draw(cx).clear(cx))?;
+        cx.capture_screenshot(self.win).context("render a caption")
+    }
+
+    fn close(self, cx: &mut HeadlessAppContext) -> Result<()> {
+        cx.update_window(self.win, |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        Ok(())
+    }
 }
 
 struct Label(SharedString);

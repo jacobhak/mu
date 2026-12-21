@@ -41,13 +41,17 @@ fi
 
 export IPHONEOS_DEPLOYMENT_TARGET=26.0
 cargo build --quiet --locked --lib --target "$target" "${cargo_args[@]}"
-rm -rf "${out:?}/lib" "$out/generated"
 mkdir -p "$out/lib" "$out/generated"
 cp "target/$target/$profile/libmu_ios_spike.a" "$out/lib/"
-
-cargo run --quiet --locked --features bindgen --bin uniffi-bindgen -- \
-    generate --library "$out/lib/libmu_ios_spike.a" --language swift --out-dir "$out/generated"
-cp "$out/generated/mu_ios_spikeFFI.modulemap" "$out/generated/module.modulemap"
+lib_sha=$(shasum -a 256 "$out/lib/libmu_ios_spike.a" | awk '{print $1}')
+if [[ ! -f "$out/generated/module.modulemap" ]] || [[ "$(cat "$out/generated/.lib.sha256" 2>/dev/null || true)" != "$lib_sha" ]]; then
+    rm -rf "${out:?}/generated"
+    mkdir -p "$out/generated"
+    cargo run --quiet --locked --features bindgen --bin uniffi-bindgen -- \
+        generate --library "$out/lib/libmu_ios_spike.a" --language swift --out-dir "$out/generated"
+    cp "$out/generated/mu_ios_spikeFFI.modulemap" "$out/generated/module.modulemap"
+    printf '%s\n' "$lib_sha" > "$out/generated/.lib.sha256"
+fi
 if [[ $no_app -eq 1 ]]; then exit 0; fi
 
 cd "$root"

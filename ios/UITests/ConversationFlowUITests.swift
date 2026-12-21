@@ -434,23 +434,23 @@ final class ConversationFlowUITests: XCTestCase {
 
     private func reveal(_ element: XCUIElement, in table: XCUIElement, olderFirst: Bool = true,
                         file: StaticString = #filePath, line: UInt = #line) {
+        var visible = table.frame
+        let composer = app.textViews["input"]
+        if composer.exists && !composer.frame.isEmpty {
+            visible = CGRect(
+                x: visible.minX, y: visible.minY,
+                width: visible.width, height: max(0, composer.frame.minY - visible.minY))
+        }
         func shown() -> Bool {
             guard element.exists else { return false }
             let frame = element.frame
-            var visible = table.frame
-            let composer = app.textViews["input"]
-            if composer.exists && !composer.frame.isEmpty {
-                visible = CGRect(
-                    x: visible.minX, y: visible.minY,
-                    width: visible.width, height: max(0, composer.frame.minY - visible.minY))
-            }
             return !frame.isEmpty && visible.contains(CGPoint(x: frame.midX, y: frame.midY)) && element.isHittable
         }
         func step(older: Bool) {
             // Drag in the visible gutter above the floating composer, outside text, menus and the jump button.
             let from = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.15 : 0.65))
             let to = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: older ? 0.65 : 0.15))
-            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.05)
+            from.press(forDuration: 0.01, thenDragTo: to, withVelocity: .fast, thenHoldForDuration: 0.0)
         }
         for older in [olderFirst, !olderFirst] {
             for _ in 0..<5 {
