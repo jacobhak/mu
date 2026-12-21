@@ -4922,7 +4922,7 @@ dependencies = [
 [[package]]
 name = "grep-searcher"
 version = "0.1.18"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "bstr",
  "encoding_rs",
@@ -5922,7 +5922,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jaq-core"
 version = "3.1.2"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "typed-arena",
 ]
@@ -5930,7 +5930,7 @@ dependencies = [
 [[package]]
 name = "jaq-json"
 version = "2.0.3"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "bstr",
  "bytes",
@@ -5948,7 +5948,7 @@ dependencies = [
 [[package]]
 name = "jaq-std"
 version = "3.0.4"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "bstr",
  "jaq-core",
@@ -8037,8 +8037,8 @@ dependencies = [
 
 [[package]]
 name = "omp-ast"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -8073,8 +8073,8 @@ dependencies = [
 
 [[package]]
 name = "omp-builtins"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "ast-grep-config",
  "ast-grep-core",
@@ -8167,16 +8167,16 @@ dependencies = [
 
 [[package]]
 name = "omp-diff"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "xutf",
 ]
 
 [[package]]
 name = "omp-edit"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "async-trait",
  "omp-ast",
@@ -8192,8 +8192,8 @@ dependencies = [
 
 [[package]]
 name = "omp-iso"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "async-trait",
  "libc",
@@ -8206,8 +8206,8 @@ dependencies = [
 
 [[package]]
 name = "omp-predict"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -8225,8 +8225,8 @@ dependencies = [
 
 [[package]]
 name = "omp-shell"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8263,8 +8263,8 @@ dependencies = [
 
 [[package]]
 name = "omp-vcs"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "futures",
  "gix",
@@ -8281,8 +8281,8 @@ dependencies = [
 
 [[package]]
 name = "omp-vfs"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "async-trait",
  "libc",
@@ -8296,8 +8296,8 @@ dependencies = [
 
 [[package]]
 name = "omp-xfs"
-version = "19.8.1"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+version = "19.8.6"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "flume",
  "futures",
@@ -11676,7 +11676,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-go"
 version = "0.25.0"
-source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.1#9c981a2d0d023a6fc9abff7429312e840db3f43c"
+source = "git+https://github.com/can1357/oh-my-pi?tag=v19.8.6#d2bc257862d32a378efb5d776714949235aa3153"
 dependencies = [
  "cc",
  "tree-sitter-language",
