@@ -164,21 +164,6 @@ jobs:
         if: steps.paths.outputs.scripts == 'true'
         run: scripts/ci-mac-target.test.sh
       # PR-only APFS snapshots; release.yml never restores or saves them.
-      - name: restore iOS Rust target snapshot
-        if: steps.paths.outputs.iphone == 'true'
-        run: scripts/ci-mac-target.sh restore ios
-      - name: exercise mobile transcript parity
-        if: steps.paths.outputs.iphone == 'true'
-        run: |
-          rustup target add aarch64-apple-ios-sim
-          ios/scripts/uitest.sh iphone ConversationFlowUITests
-          tests=$(grep -oE 'ConversationFlowUITests\.test[[:alnum:]_]+' docs/design/ios-actions.md | sort -u)
-          for test in $tests; do
-            grep -F "ConversationFlowUITests ${test#*.}]' passed" ios/build/uitest/result.txt
-          done
-      - name: save iOS Rust target snapshot
-        if: success() && steps.paths.outputs.iphone == 'true'
-        run: scripts/ci-mac-target.sh save ios
       - name: restore Mac target snapshot
         if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true'
         run: scripts/ci-mac-target.sh restore
@@ -211,5 +196,20 @@ jobs:
       - name: save Mac target snapshot
         if: success() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
         run: scripts/ci-mac-target.sh save
+      - name: restore iOS Rust target snapshot
+        if: steps.paths.outputs.iphone == 'true'
+        run: scripts/ci-mac-target.sh restore ios
+      - name: exercise mobile transcript parity
+        if: steps.paths.outputs.iphone == 'true'
+        run: |
+          rustup target add aarch64-apple-ios-sim
+          ios/scripts/uitest.sh iphone ConversationFlowUITests
+          tests=$(grep -oE 'ConversationFlowUITests\.test[[:alnum:]_]+' docs/design/ios-actions.md | sort -u)
+          for test in $tests; do
+            grep -F "ConversationFlowUITests ${test#*.}]' passed" ios/build/uitest/result.txt
+          done
+      - name: save iOS Rust target snapshot
+        if: success() && steps.paths.outputs.iphone == 'true'
+        run: scripts/ci-mac-target.sh save ios
       - if: always() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
         run: sccache --show-stats || true

@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -f /usr/local/var/mac-heavy-slots/simulator && ${MAC_SIMULATOR_SLOT:-} != 1 ]]; then
-    exec /usr/local/bin/mac-heavy-slot simulator -- "$0" "$@"
-fi
-
 root=$(cd "$(dirname "$0")/.." && pwd)
+script=$root/scripts/$(basename "$0")
 cd "$root"
 case ${1:-iphone} in
     iphone) device='iPhone 17'; out=build/uitest ;;
     ipad) device='iPad Pro 11-inch (M5)'; out=build/uitest-ipad ;;
     *) echo "usage: $0 [iphone|ipad] [test-class[/test-method] ...]" >&2; exit 2 ;;
 esac
+
+if [[ ${MU_UITEST_PHASE:-} != run ]]; then
+    scripts/build.sh iphonesimulator --no-app
+    xcodebuild -quiet build-for-testing -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
+        -destination "generic/platform=iOS Simulator" -derivedDataPath build/uitest-derived \
+        ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
+    if [[ -f /usr/local/var/mac-heavy-slots/simulator && ${MAC_SIMULATOR_SLOT:-} != 1 ]]; then
+        MU_UITEST_PHASE=run exec /usr/local/bin/mac-heavy-slot simulator -- "$script" "$@"
+    fi
+fi
+
 if [[ $# -gt 0 ]]; then shift; fi
 if [[ $out = build/uitest-ipad && $# = 0 ]]; then
     set -- TabletWorkspaceUITests ReviewFeedbackUITests SupervisionUITests \
@@ -26,11 +34,10 @@ mkdir -p "$out/screenshots"
 udid=$(xcrun simctl create "mu-ios-uitest-$$" "$device")
 trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid"' EXIT
 xcrun simctl boot "$udid"
-scripts/build.sh iphonesimulator --no-app
 xcrun simctl bootstatus "$udid" -b >/dev/null
 
 rc=0
-xcodebuild test -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
+xcodebuild test-without-building -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
     -destination "platform=iOS Simulator,id=$udid" -derivedDataPath build/uitest-derived \
     -resultBundlePath "$out/MuSpikeUITests.xcresult" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES "${filters[@]}" \
     2>&1 | tee "$out/xcodebuild.log" | while IFS= read -r line; do

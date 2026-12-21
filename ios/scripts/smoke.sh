@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -f /usr/local/var/mac-heavy-slots/simulator && ${MAC_SIMULATOR_SLOT:-} != 1 ]]; then
-    exec /usr/local/bin/mac-heavy-slot simulator -- "$0" "$@"
+root=$(cd "$(dirname "$0")/.." && pwd)
+script=$root/scripts/$(basename "$0")
+cd "$root"
+if [[ ${MU_SMOKE_PHASE:-} != run ]]; then
+    scripts/package-simulator.sh
+    cargo build --quiet --locked --manifest-path rust/Cargo.toml --bin smoke-host
+    if [[ -f /usr/local/var/mac-heavy-slots/simulator && ${MAC_SIMULATOR_SLOT:-} != 1 ]]; then
+        MU_SMOKE_PHASE=run exec /usr/local/bin/mac-heavy-slot simulator -- "$script" "$@"
+    fi
 fi
 
-root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$root"
 bundle=dev.mu.spike
 udid=
 server=
@@ -24,9 +29,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-scripts/package-simulator.sh
 ditto -x -k build/mu-simulator.zip "$work"
-cargo build --quiet --locked --manifest-path rust/Cargo.toml --bin smoke-host
 mkfifo "$work/endpoint"
 MU_SMOKE_TRACE="$work/trace" rust/target/debug/smoke-host > "$work/endpoint" &
 server=$!
