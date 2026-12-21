@@ -78,6 +78,8 @@ pub const SNAPSHOT_PAGE: &str = "session_snapshot";
 pub struct SnapshotPage {
     pub blocks: Vec<Vec<AgentEvent>>,
     pub earlier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// The first wire that supports `ClientLine::Message` and `AgentLine::Receipt` on agent connections.

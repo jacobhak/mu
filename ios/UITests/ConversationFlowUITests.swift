@@ -10,6 +10,25 @@ final class ConversationFlowUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    func testScrollingUpLoadsEarlierHistoryWithoutTapping() {
+        app.launchArguments = ["-MuSampleAgent", "history-audit"]
+        app.launch()
+        let table = app.tables["transcript"]
+        let preview = table.staticTexts["historyPreview"]
+        XCTAssertTrue(preview.appears(timeout: 20))
+        XCTAssertEqual(preview.label, "You: Check whether the latest export contains every archived note.")
+        let older = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Archived audit answer'"))
+        XCTAssertEqual(older.count, 0, "older history was loaded before scrolling")
+        shot("history-1-initial-preview")
+
+        table.swipeDown()
+        let newest = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Archived audit answer 14'")).firstMatch
+        XCTAssertTrue(newest.appears(timeout: 10))
+        XCTAssertTrue(newest.isHittable, "loading earlier history skipped past the nearest reply")
+        XCTAssertFalse(preview.exists)
+        shot("history-2-loaded-by-scrolling")
+    }
+
     func testPromptImageOpensFromTranscript() {
         app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSeedAttachment"]
         app.launch()

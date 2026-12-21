@@ -502,7 +502,7 @@ async fn resume_script(
     send(handle, channel, to_line(&hello)).await?;
     send(handle, channel, event_line(WireEvent::Event(AgentEvent::Role { control: true, controller: None }))).await?;
     let blocks = history.into_iter().map(|text| vec![AgentEvent::user_prompt(text)]).collect();
-    let data = serde_json::to_value(SnapshotPage { blocks, earlier: None })?;
+    let data = serde_json::to_value(SnapshotPage { blocks, earlier: None, preview: None })?;
     send(handle, channel, to_line(&AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data })).await?;
     send(handle, channel, status("Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     send(handle, channel, event_line(WireEvent::CaughtUp)).await?;
