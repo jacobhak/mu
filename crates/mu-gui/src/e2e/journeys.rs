@@ -576,6 +576,69 @@ fn browse_transcript_explores_and_copies_folded_work(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn presented_snapshots_open_inline_and_quick_look_uses_the_original(cx: &mut TestAppContext) {
+    const REPLY: &str = "The build results are ready.";
+    const WIDTH: u32 = mu_base::present::THUMB_EDGE + 160;
+    const HEIGHT: u32 = 480;
+    let say: Say = Arc::new(|body| {
+        if is_title_request(body) {
+            return text_reply("Build results");
+        }
+        match body.matches("\"type\":\"tool_result\"").count() {
+            0 => tool_reply("trend", "chart", &json!({"title":"Build trend", "kind":"spark", "values":[3,1,2]})),
+            1 => tool_reply(
+                "show",
+                "present",
+                &json!({"items":[
+                    {"title":"Build screen", "path":"screen.png", "caption":"No errors"},
+                    {"title":"Results", "path":"report.md", "caption":"Nightly timings"}
+                ]}),
+            ),
+            _ => text_reply(REPLY),
+        }
+    });
+    let env = Env::new("[permissions]\nmode = \"yolo\"\n", say);
+    std::fs::write(env.work.join("screen.png"), png_of(WIDTH, HEIGHT)).unwrap();
+    std::fs::write(env.work.join("trend.png"), png_of(480, 360)).unwrap();
+    std::fs::write(
+        env.work.join("report.md"),
+        "# Nightly report\n\n![Build time](trend.png)\n\nThe full report ends here.\n",
+    )
+    .unwrap();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "Show the build results.");
+    app.wait_for("the completed reply and both kinds of presentation", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.agent().busy() && v.transcript_text().contains(REPLY))
+            && app.bounds("present-chart").is_some()
+            && app.bounds("present-image").is_some()
+            && app.bounds("present-report-opening").is_some()
+            && app.bounds("present-illustration").is_some()
+    });
+    assert!(app.bounds("present-report-reader").is_none());
+
+    std::fs::remove_file(env.work.join("screen.png")).unwrap();
+    app.click("present-image");
+    app.wait_for("original in Quick Look after deleting the source", |app| app.bounds("quicklook-image").is_some());
+    app.press("1");
+    let scale = app.vcx.update(|w, _| w.scale_factor());
+    let actual = gpui::size(px(WIDTH as f32 / scale), px(HEIGHT as f32 / scale));
+    app.wait_for("actual size is the original, not the thumbnail", |app| {
+        app.bounds("quicklook-image").is_some_and(|b| b.size == actual)
+    });
+    app.press("escape");
+    app.wait_for("closing Quick Look", |app| app.bounds("quicklook").is_none());
+    app.click("present-report-toggle");
+    app.wait_for("text after the opening illustration in the whole report reader", |app| {
+        app.bounds("present-report-reader").is_some() && app.bounds("present-report-part-2").is_some()
+    });
+    app.click("present-report-toggle");
+    app.wait_for("the opening excerpt again", |app| {
+        app.bounds("present-report-opening").is_some() && app.bounds("present-report-reader").is_none()
+    });
+}
+
+#[gpui::test]
 fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &mut TestAppContext) {
     let _env = env();
     let mut app = App::launch(cx);
@@ -1864,8 +1927,8 @@ fn an_ask_with_artifacts_shows_them_and_its_answer_reaches_the_agent(cx: &mut Te
     app.press("right");
     app.wait_for("the next picture", |app| state(app) == "Green: image");
     app.press("3");
-    app.wait_for("the answer to reach the model", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("the user picked Blue"))
+    app.wait_for("the first turn to finish with the chosen answer", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.agent().busy() && v.transcript_text().contains("the user picked Blue"))
     });
     assert_eq!(state(&mut app), "none", "the ask is over and the artifacts are gone");
 

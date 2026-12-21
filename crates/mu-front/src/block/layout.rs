@@ -511,6 +511,33 @@ pub fn tool(blocks: &[ToolBlock], cx: &LayoutCx) -> Vec<Line> {
                 };
                 lines.extend(frame(&card, w, bg));
             }
+            ToolBlock::Presented(record) => {
+                use mu_base::present::ItemKind;
+                let inner = width.saturating_sub(4).max(1);
+                let sections = record.items.iter().map(|item| {
+                    let kind = match item.kind {
+                        ItemKind::Image => "Image",
+                        ItemKind::Report => "Report",
+                    };
+                    let mut rows = wrap(&[name_span(format!("{} · {kind}", item.title))], inner);
+                    rows.extend(wrap(&[fg(&item.path, Role::Faint)], inner));
+                    if !item.caption.is_empty() {
+                        rows.extend(wrap(&[Span::new(&item.caption)], inner));
+                    }
+                    Section { label: None, rows }
+                });
+                let notes = (!record.notes.is_empty()).then(|| Section {
+                    label: None,
+                    rows: record.notes.iter().flat_map(|note| wrap(&[fg(note, Role::Muted)], inner)).collect(),
+                });
+                let card = Card {
+                    tone: Tone::Success,
+                    title: Some(vec![name_span("Presented")]),
+                    sections: sections.chain(notes).collect(),
+                    footer: None,
+                };
+                lines.extend(frame(&card, width, bg));
+            }
             ToolBlock::Todo { phases } => {
                 let (rows, count) = todo_rows(phases, width);
                 if let Some(h) = lines.last_mut() {

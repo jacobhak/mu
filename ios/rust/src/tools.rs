@@ -8,6 +8,7 @@ use mu_front::block::{Block, Call as LiveCall, CallState, LiveOutput, ToolKind};
 use serde_json::Value;
 use std::time::Instant;
 
+use crate::presentations::{NativeChart, RichResult};
 use crate::wire::hides;
 
 /// What one tool run keeps, in bytes. Output beyond it keeps its start and its end.
@@ -27,7 +28,7 @@ pub enum ToolStatus {
     Skipped,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ToolRun {
     pub id: String,
     pub name: String,
@@ -52,6 +53,7 @@ pub struct ToolRun {
     pub warning: bool,
     /// The call waits on the person (`ask`, a terminal), so it ends a group of calls.
     pub barrier: bool,
+    pub rich: Option<RichResult>,
 }
 
 /// A call as it started, kept until its result arrives.
@@ -60,16 +62,25 @@ pub(crate) struct Call {
     pub name: String,
     pub builtin: bool,
     pub args: Value,
+    chart: Option<NativeChart>,
 }
 
 impl Call {
-    /// A result without a start: nothing is known about its arguments.
-    pub(crate) fn unseen(name: &str) -> Self {
-        Self { name: name.to_owned(), builtin: true, args: Value::Null }
+    pub(crate) fn new(name: String, builtin: bool, args: Value) -> Self {
+        Self { name, builtin, args, chart: None }
     }
 
-    /// A frame can be larger than the entire retained transcript. Keep only the subject of oversized calls.
+    /// A result without a start: nothing is known about its arguments.
+    pub(crate) fn unseen(name: &str) -> Self {
+        Self::new(name.to_owned(), true, Value::Null)
+    }
+
+    /// A frame can be larger than the entire retained transcript. Keep only the subject of oversized calls;
+    /// for charts, keep their validated, bounded data rather than the argument envelope.
     pub(crate) fn retained(mut self, run: &ToolRun) -> Self {
+        if self.builtin && self.name == "chart" {
+            self.chart = mu_base::chart::parse(&self.args).ok().map(NativeChart::from);
+        }
         if self.args.to_string().len() > INPUT_MAX {
             self.args = match self.name.as_str() {
                 "bash" => serde_json::json!({"command": run.title, "async": self.args["async"] == true}),
@@ -121,6 +132,7 @@ impl ToolRun {
             live_job: None,
             warning: false,
             barrier: call.barrier(),
+            rich: None,
         };
         run.present(&block);
         run
@@ -155,6 +167,7 @@ impl ToolRun {
             + self.facts.len()
             + self.activity.len()
             + self.job.as_ref().map_or(0, String::len)
+            + self.rich.as_ref().map_or(0, RichResult::weight)
     }
 
     pub(crate) fn skipped(&mut self) {
@@ -206,6 +219,15 @@ impl ToolRun {
         }
         self.output = out;
         self.status = if result.is_error || severity != Severity::Ok { ToolStatus::Failed } else { ToolStatus::Done };
+        self.rich = match (self.status, call.builtin, call.name.as_str()) {
+            (ToolStatus::Done, true, "present") => result.presented().and_then(RichResult::presentation),
+            (ToolStatus::Done, true, "chart") => call
+                .chart
+                .clone()
+                .or_else(|| mu_base::chart::parse(args).ok().map(NativeChart::from))
+                .map(|value| RichResult::Chart { value }),
+            _ => None,
+        };
     }
 }
 
@@ -252,6 +274,7 @@ fn body(kind: &ToolKind, out: &ToolOutput) -> String {
         | ToolKind::Todo { .. }
         | ToolKind::Ask { .. }
         | ToolKind::Chart(_)
+        | ToolKind::Present
         | ToolKind::Review { .. } => out.display.clone().unwrap_or_else(|| strip_model_notes(&out.text).to_owned()),
     }
 }
@@ -430,7 +453,7 @@ mod tests {
         "When it finishes, mu automatically starts your next turn with its result; use `wait` when you need it now.";
 
     fn call(name: &str, args: Value) -> Call {
-        Call { name: name.into(), builtin: true, args }
+        Call::new(name.into(), true, args)
     }
 
     fn run(name: &str, args: Value, out: ToolOutput) -> ToolRun {
@@ -442,6 +465,21 @@ mod tests {
 
     fn bash_meta(output_end: usize) -> BashMeta {
         BashMeta { output_end, ..Default::default() }
+    }
+
+    #[test]
+    fn full_chart_data_waits_for_a_successful_result() {
+        let points: Vec<_> = (0..2000).map(|i| (i, f64::from(i) * 0.25)).collect();
+        let chart = call("chart", json!({"kind":"line", "series":[{"points":points}]}));
+        assert!(chart.args.to_string().len() > INPUT_MAX);
+        let mut run = ToolRun::start("large".into(), &chart);
+        assert!(run.rich.is_none());
+        let chart = chart.retained(&run);
+        run.finish(&chart, &ToolOutput::err("failed"));
+        assert!(run.rich.is_none());
+        run.finish(&chart, &ToolOutput::ok("shown"));
+        let Some(RichResult::Chart { value }) = run.rich else { panic!("chart was lost") };
+        assert_eq!(value.series[0].points.len(), points.len());
     }
 
     #[test]

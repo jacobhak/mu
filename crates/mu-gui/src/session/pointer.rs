@@ -185,6 +185,10 @@ impl SessionView {
                 self.preview_transcript_image(id, index, window, cx);
                 return;
             }
+            Touch::PresentImage(block, address) => {
+                self.preview_presented(block, address, cx);
+                return;
+            }
             Touch::OpenImagePath(path) => {
                 self.open_image_path(&path, cx);
                 return;
@@ -288,7 +292,12 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(image) = self.transcript_image(block, index).cloned() else { return };
+        let Some(image) = self.transcript_image(block, index).cloned() else {
+            if let Some(address) = self.first_presented_picture(block) {
+                self.preview_presented(block, address, cx);
+            }
+            return;
+        };
         if let Some(effect) = self.agent.want_image(block, index) {
             self.apply(effect, window, cx);
         }

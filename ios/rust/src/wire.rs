@@ -1534,7 +1534,7 @@ impl Model {
             AgentEvent::BlockEnd => self.open = false,
             AgentEvent::ToolCallStart { id, name, builtin } => {
                 if self.calls.len() < MAX_OPEN_CALLS && id.len() + name.len() <= 1024 {
-                    let call = Call { name, builtin, args: serde_json::Value::Null };
+                    let call = Call::new(name, builtin, serde_json::Value::Null);
                     self.tool_row(ToolRun::preparing(id.clone(), &call));
                     let pending = OpenCall::Preparing { call, json: Default::default(), room: crate::tools::INPUT_MAX };
                     self.calls.insert(id, pending);
@@ -1557,7 +1557,7 @@ impl Model {
             }
             AgentEvent::ToolStart { id, name, args, builtin } => {
                 self.failed = false;
-                let call = Call { name, builtin, args };
+                let call = Call::new(name, builtin, args);
                 let run = ToolRun::start(id.clone(), &call);
                 let streamed = self.calls.remove(&id).is_some();
                 self.missed.remove(&id);

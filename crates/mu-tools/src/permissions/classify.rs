@@ -68,7 +68,7 @@ impl Tools {
             return Write;
         }
         match name {
-            "read" | "grep" | "glob" => Read,
+            "read" | "grep" | "glob" | "present" => Read,
             "bash" if read_only_bash(args) => Read,
             // Only foreground jobs run in independent shells.
             "bash" if self.jobs.is_some() && args["pty"] != true && args["async"] != true => Exec,
@@ -172,6 +172,18 @@ fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Optio
             Ok(r) => gate.read_subject(name, &physical(&r.path)),
             Err(_) => Subject::new(name, raw, Capability::ReadOutside),
         });
+        return Ok(Some(call));
+    }
+    if name == "present" {
+        // Each item is a read of its file; the pictures a report embeds are judged when the tool runs.
+        let a: crate::tools::present::Args = serde_json::from_value(args.clone()).map_err(|_| ())?;
+        for raw in a.paths() {
+            call.subjects.push(match tools.resolve_read(&raw) {
+                Ok(r) if r.scheme.is_some() => Subject::new("read", raw, Capability::ReadProject),
+                Ok(r) => gate.read_subject("read", &physical(&r.path)),
+                Err(_) => Subject::new("read", raw, Capability::ReadOutside),
+            });
+        }
         return Ok(Some(call));
     }
     if name == "set_cwd" {

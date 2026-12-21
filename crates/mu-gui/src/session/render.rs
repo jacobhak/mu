@@ -50,6 +50,7 @@ impl SessionView {
             cursor.reconcile(&self.agent, &self.transcript, old, &keys);
         }
         self.transcript.folds.retain(|row, _| self.agent.entry(row.anchor).is_some());
+        self.transcript.presented.retain(|id| self.agent.entry(id).is_some());
         self.transcript
             .job_folds
             .retain(|name, _| self.agent.jobs.iter().any(|j| j.state.is_active() && j.name == *name));
@@ -67,6 +68,7 @@ impl SessionView {
         self.transcript.scroll_anchor = None;
         *self.transcript.live.borrow_mut() = None;
         self.transcript.wanted.borrow_mut().clear();
+        self.transcript.presented.reset();
         self.unit_keys.clear();
         self.list.reset(0);
         self.sync_cursor_style();
@@ -196,6 +198,14 @@ impl SessionView {
                     if let Some(f) = this.agent.want_image(id, index) {
                         this.apply(f, window, cx);
                     }
+                }
+            });
+        }
+        let presented = self.transcript.presented.wanted.take();
+        if !presented.is_empty() {
+            cx.defer_in(window, move |this, _, cx| {
+                for request in presented {
+                    this.load_presentation(request, cx);
                 }
             });
         }

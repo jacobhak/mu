@@ -13,7 +13,7 @@ struct Disclosure: Equatable {
     var identifier: String
 }
 
-private func messageTextView() -> UITextView {
+func messageTextView() -> UITextView {
     let view = UITextView()
     view.isEditable = false
     view.isSelectable = true
@@ -27,7 +27,7 @@ private func messageTextView() -> UITextView {
     return view
 }
 
-private final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
+final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     private var cells: [UITextView] = []
     var restoredOffset: CGFloat?
     var onScroll: ((CGFloat) -> Void)?
@@ -1238,10 +1238,12 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
     private let scroll = UIScrollView()
     /// An image still to be sent can be taken out from here.
     private let onRemove: (() -> Void)?
+    private let shareable: Bool
 
-    init(content: ArtifactContent, onRemove: (() -> Void)? = nil) {
+    init(content: ArtifactContent, onRemove: (() -> Void)? = nil, shareable: Bool = false) {
         self.content = content
         self.onRemove = onRemove
+        self.shareable = shareable
         super.init(nibName: nil, bundle: nil)
         title = content.name
     }
@@ -1266,6 +1268,14 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
             navigationItem.leftBarButtonItem = remove
         }
         if let data = content.image, let image = UIImage(data: data) {
+            if shareable {
+                let share = UIBarButtonItem(image: UIImage(systemName: "square.and.arrow.up"), primaryAction: UIAction { [weak self] _ in
+                    self?.shareOriginal()
+                })
+                share.accessibilityLabel = "Share or save original"
+                share.accessibilityIdentifier = "sharePresentedOriginal"
+                navigationItem.leftBarButtonItem = share
+            }
             zoomView.image = image
             zoomView.contentMode = .scaleAspectFit
             zoomView.isAccessibilityElement = true
@@ -1351,6 +1361,30 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
         let point = tap.location(in: zoomView)
         let size = CGSize(width: scroll.bounds.width / scale, height: scroll.bounds.height / scale)
         scroll.zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), animated: true)
+    }
+
+    private func shareOriginal() {
+        guard let data = content.image else { return }
+        let ext: String = switch content.mimeType {
+        case "image/jpeg": "jpg"
+        case "image/gif": "gif"
+        case "image/webp": "webp"
+        default: "png"
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let file = directory.appendingPathComponent("Image.\(ext)")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try data.write(to: file, options: [.atomic, .completeFileProtection])
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            presentError(error, from: self, title: "Cannot share image")
+            return
+        }
+        let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceItem = navigationItem.leftBarButtonItem
+        sheet.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: directory) }
+        present(sheet, animated: true)
     }
 
     @objc private func close() { dismiss(animated: true) }

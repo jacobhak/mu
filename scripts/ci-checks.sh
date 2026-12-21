@@ -74,6 +74,7 @@ scripts/ci-paths.test.sh
 # The release tests are skipped with a note when jq is missing; MU_REQUIRE_JQ=1 makes that a failure.
 if command -v jq > /dev/null 2>&1; then
   scripts/ci-test-crates.test.sh
+  bash ios/scripts/uitest.test.sh
   scripts/release-nightly.test.sh
   scripts/publish-offload-base.test.sh
 else

@@ -1,4 +1,5 @@
 use super::{MAX_BYTES, MAX_EVENTS, event_line};
+use crate::chart::MAX_ARGUMENT_BYTES;
 use crate::events::{AgentEvent, SubagentStatus};
 use crate::message::json_len;
 use crate::tool::{ToolMeta, ToolOutput};
@@ -71,7 +72,7 @@ impl Transcript {
             }
             AgentEvent::ToolStart { id, name, args, builtin } if id.len() <= 768 => {
                 let name = head(name, 1024 - id.len());
-                let (args, bytes) = arguments(args);
+                let (args, bytes) = arguments(args, builtin && name == "chart");
                 self.start_tool(id.clone(), AgentEvent::ToolStart { id, name, args, builtin }, bytes + 1024);
             }
             AgentEvent::ToolCallDelta { id, json } => {
@@ -290,9 +291,9 @@ fn append_tail(text: &mut String, s: &str, n: usize) {
     }
 }
 
-fn arguments(mut args: Value) -> (Value, usize) {
+fn arguments(mut args: Value, chart: bool) -> (Value, usize) {
     let bytes = json_len(&args);
-    if bytes <= INPUT {
+    if bytes <= INPUT || (chart && bytes <= MAX_ARGUMENT_BYTES) {
         return (args, bytes);
     }
     // Keep ordinary fields (command, path, flags) when another argument contains bulk text.
@@ -343,6 +344,11 @@ fn tool_result(name: &str, mut out: ToolOutput) -> (ToolOutput, usize) {
         out.details.and_then(|mut d| {
             let phases = d.as_object_mut()?.remove("phases")?;
             (json_len(&phases) <= INPUT).then(|| serde_json::json!({"phases": phases}))
+        })
+    } else if name == "present" {
+        out.details.and_then(|d| {
+            let record = d.get(crate::present::KEY)?.clone();
+            (json_len(&record) <= INPUT).then(|| serde_json::json!({ crate::present::KEY: record }))
         })
     } else {
         None

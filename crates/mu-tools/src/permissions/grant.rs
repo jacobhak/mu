@@ -89,14 +89,15 @@ pub(super) fn grant(gate: &Gate, call: &Call, name: &str, args: &Value, hits: &[
                 patterns: writes.iter().map(|s| s.text.clone()).collect(),
             })
         }
-        "write" | "edit" | "read" | "grep" | "glob" => {
+        "write" | "edit" | "read" | "grep" | "glob" | "present" => {
             // The subjects are the paths, so the grant remembers exactly what was reached.
             let taken: Vec<&Subject> = call.subjects.iter().filter(|s| taken(s)).collect();
             if taken.is_empty() {
                 return None;
             }
             Some(Grant {
-                tool: name.to_string(),
+                // `present` reads: its grant is a read grant.
+                tool: if name == "present" { "read" } else { name }.to_string(),
                 wider: path_widths(&taken),
                 patterns: taken.iter().map(|s| s.text.clone()).collect(),
             })

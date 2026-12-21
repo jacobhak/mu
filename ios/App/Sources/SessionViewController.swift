@@ -326,6 +326,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.addGestureRecognizer(dismiss)
         table.register(TranscriptCell.self, forCellReuseIdentifier: TranscriptCell.reuse)
         table.register(ToolCell.self, forCellReuseIdentifier: ToolCell.reuse)
+        table.register(PresentationCell.self, forCellReuseIdentifier: PresentationCell.reuse)
+        table.register(PresentedChartCell.self, forCellReuseIdentifier: PresentedChartCell.reuse)
         table.register(GroupCell.self, forCellReuseIdentifier: GroupCell.reuse)
         table.accessibilityIdentifier = "transcript"
         table.contentInset = UIEdgeInsets(top: 8, left: 0, bottom: 12, right: 0)
@@ -1132,7 +1134,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                     }
                 }
                 if historyCount != nil {
-                    table.reconfigureRows(at: changed)
+                    // A completed presentation replaces the running tool cell with a different cell class.
+                    let oldRich = Set(old.filter { $0.rows.first?.tool?.rich != nil }.map(\.key))
+                    let resized = changed.filter { path in
+                        let item = new[path.row]
+                        return oldRich.contains(item.key) != (item.rows.first?.tool?.rich != nil)
+                    }
+                    let rest = Set(resized)
+                    if !resized.isEmpty { table.reloadRows(at: resized, with: .none) }
+                    table.reconfigureRows(at: changed.filter { !rest.contains($0) })
                 } else {
                     // A disclosure can change the cell from a single line to a full output panel.
                     table.reloadRows(at: changed, with: .none)
@@ -1679,6 +1689,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
         latest.isHidden = visibleTranscriptHeight < 100 || distanceFromLatest < 80
+        for case let presentation as PresentationCell in table.visibleCells { presentation.loadVisible() }
         // One page per drag, including its momentum. Layout and row insertion must not trigger more.
         guard let start = pagingStart, table.isDragging || table.isDecelerating,
               table.contentOffset.y < start, table.contentOffset.y + table.adjustedContentInset.top <= 64 else { return }
@@ -2051,6 +2062,83 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
     }
 
+    // MARK: presentations
+
+    private var presentationPages: [String: Int] = [:]
+    private var openReport: OpenPresentedReport?
+    private let presentedThumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 12 << 20
+        return cache
+    }()
+
+    private var presentedImages: PresentedImageAccess {
+        PresentedImageAccess(thumbnail: { [weak self] blob, done in self?.loadPresentedThumbnail(blob, done: done) },
+                             open: { [weak self] picture, owner in self?.openPresentedImage(picture, from: owner) })
+    }
+
+    private func loadPresentedThumbnail(_ blob: String, done: @escaping (UIImage?) -> Void) {
+        let cache = presentedThumbnails
+        let key = blob as NSString
+        if let image = cache.object(forKey: key) { done(image); return }
+        model.call({ client -> UIImage in
+            let data = try client.presentedThumbnail(blob: blob)
+            guard let image = UIImage(data: data), let decoded = image.preparingForDisplay() else {
+                throw MobileError.Failed(message: "Image unavailable")
+            }
+            cache.setObject(decoded, forKey: key, cost: Int(decoded.size.width * decoded.size.height * 4))
+            return decoded
+        }) { result in done(try? result.get()) }
+    }
+
+    private func openPresentedImage(_ picture: PresentedPicture, from owner: UIViewController?) {
+        guard !inspecting, !detached else { return }
+        let presenter = owner ?? self
+        inspecting = true
+        updateActivity()
+        model.call({ try $0.presentedOriginal(blob: picture.blob) }) { [weak self, weak presenter] result in
+            guard let self else { return }
+            inspecting = false
+            updateActivity()
+            guard let presenter, presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil,
+                  !detached else { return }
+            switch result {
+            case .failure(let error): presentError(error, from: presenter, title: "Image unavailable")
+            case .success(let data):
+                let content = ArtifactContent(kind: .image, name: picture.title, mimeType: picture.mime, text: nil, image: data)
+                let viewer = UINavigationController(rootViewController: ArtifactViewController(content: content, shareable: true))
+                viewer.modalPresentationStyle = .fullScreen
+                presenter.present(viewer, animated: true)
+            }
+        }
+    }
+
+    private func togglePresentedReport(_ report: PresentedReport, key: String) {
+        let previous = openReport
+        if previous?.key == key, previous?.report.blob == report.blob {
+            openReport = nil
+            reloadItem(key)
+            return
+        }
+        let token = UUID()
+        openReport = OpenPresentedReport(key: key, token: token, report: report)
+        if let previous, previous.key != key { reloadItem(previous.key) }
+        reloadItem(key)
+        model.call({ try $0.presentedReport(report: report) }) { [weak self] result in
+            guard let self, openReport?.token == token else { return }
+            openReport?.result = result
+            reloadItem(key)
+        }
+    }
+
+    private func readPresentedReport(_ key: String) {
+        guard let report = openReport, report.key == key, case .success(let parts) = report.result else { return }
+        let reader = PresentedReportViewController(title: report.report.title, parts: parts, access: presentedImages)
+        let navigation = UINavigationController(rootViewController: reader)
+        navigation.modalPresentationStyle = .fullScreen
+        present(navigation, animated: true)
+    }
+
     // MARK: attachments
 
     private static let maxAttachments = 4
@@ -2324,19 +2412,34 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             cell = group
         case .row where item.rows.first?.tool != nil:
             let run = item.rows[0].tool!
-            let tool = tableView.dequeueReusableCell(withIdentifier: ToolCell.reuse, for: indexPath) as! ToolCell
-            let current = mark?.current != nil
-            tool.configure(run, expanded: run.detail && (current || item.open == true), all: current || fullTools.contains(run.id),
-                           find: mark, indent: item.indent)
-            tool.onToggle = { [weak self] in self?.toggleFold(key) }
-            tool.onShowAll = { [weak self] in
-                self?.fullTools.insert(run.id)
-                self?.reloadItem(key)
+            switch run.rich {
+            case .presentation(let items, let notes):
+                let presentation = tableView.dequeueReusableCell(withIdentifier: PresentationCell.reuse, for: indexPath) as! PresentationCell
+                presentation.configure(items, notes: notes, page: presentationPages[key] ?? 0,
+                    report: openReport?.key == key ? openReport : nil, viewport: table, access: presentedImages,
+                    moved: { [weak self] page in self?.presentationPages[key] = page },
+                    toggle: { [weak self] report in self?.togglePresentedReport(report, key: key) },
+                    read: { [weak self] in self?.readPresentedReport(key) })
+                cell = presentation
+            case .chart(let chart):
+                let plot = tableView.dequeueReusableCell(withIdentifier: PresentedChartCell.reuse, for: indexPath) as! PresentedChartCell
+                plot.configure(chart)
+                cell = plot
+            case nil:
+                let tool = tableView.dequeueReusableCell(withIdentifier: ToolCell.reuse, for: indexPath) as! ToolCell
+                let current = mark?.current != nil
+                tool.configure(run, expanded: run.detail && (current || item.open == true), all: current || fullTools.contains(run.id),
+                               find: mark, indent: item.indent)
+                tool.onToggle = { [weak self] in self?.toggleFold(key) }
+                tool.onShowAll = { [weak self] in
+                    self?.fullTools.insert(run.id)
+                    self?.reloadItem(key)
+                }
+                tool.onQuote = { [weak self] text in self?.quote(text) }
+                tool.onCopy = { [weak self] text in self?.copy(text, note: "Copied") }
+                tool.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
+                cell = tool
             }
-            tool.onQuote = { [weak self] text in self?.quote(text) }
-            tool.onCopy = { [weak self] text in self?.copy(text, note: "Copied") }
-            tool.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
-            cell = tool
         default:
             let plain = tableView.dequeueReusableCell(withIdentifier: TranscriptCell.reuse, for: indexPath) as! TranscriptCell
             var row = item.rows.first ?? Row(role: "notice", text: "", tool: nil, images: [])
@@ -2371,6 +2474,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+        (cell as? PresentationCell)?.loadVisible()
         if selecting, selected.contains(items[indexPath.row].key), !cell.isSelected {
             tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
         }

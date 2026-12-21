@@ -139,6 +139,25 @@ impl Gate {
         Subject { abs: Some(p.to_string_lossy().into_owned()), ..Subject::new(tool, self.shown(p), needs) }
     }
 
+    pub(crate) fn check_embedded_read(
+        &self,
+        p: &Path,
+        local_uri: Option<String>,
+        resolved_uri: Option<String>,
+    ) -> Result<(), &'static str> {
+        let mut subject = self.read_subject("read", p);
+        if resolved_uri.is_some() {
+            subject.needs = Capability::ReadProject;
+        }
+        // Like `read` of a local URL, the default allow still yields to explicit deny and ask rules.
+        subject.also.extend(local_uri.into_iter().chain(resolved_uri));
+        match self.decide(&[subject]).0 {
+            Outcome::Allow => Ok(()),
+            Outcome::Deny(_) => Err("reading it is blocked by a read rule"),
+            Outcome::Ask { .. } => Err("reading it needs approval: present it as its own item"),
+        }
+    }
+
     /// Whether a write of the physical path `p` by `tool` runs without asking.
     pub fn allows_write(&self, tool: &str, p: &Path) -> bool {
         matches!(self.decide(&[self.write_subject(tool, p)]).0, Outcome::Allow)

@@ -29,6 +29,10 @@ pub const OBSERVER_LINGER: Duration = Duration::from_secs(60);
 /// as the reader pages (`artifact::read_page`).
 pub const ARTIFACT_PAGE_BYTES: usize = 64 * 1024;
 
+/// How much report Markdown is shown before opening its inline reader, and processed per reader row.
+pub const PRESENT_PREVIEW_BYTES: usize = 640;
+pub const PRESENT_READER_ROW_BYTES: usize = 8 * 1024;
+
 /// The largest document an ask artifact may be, in bytes (checked by the tool, as it stores the file in the blob
 /// store). A remote front end is sent it once; it never holds more than a page.
 pub use mu_base::artifact::DOC_MAX_BYTES as ARTIFACT_DOC_MAX_BYTES;

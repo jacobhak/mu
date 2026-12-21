@@ -29,10 +29,10 @@ pub fn schema() -> Value {
         "required":["kind"]})
 }
 
-pub fn run(a: Args) -> ToolOutput {
-    match resolve(a) {
+pub fn run(args: &Value) -> ToolOutput {
+    match parse(args) {
         Ok(c) => ToolOutput::ok(c.summary()),
-        Err(e) => ToolOutput::err(format!("Invalid arguments for chart: {e}")),
+        Err(e) => ToolOutput::err(e),
     }
 }
 
@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn the_summary_is_what_the_model_sees() {
-        let o = run(serde_json::from_value(json!({"kind":"spark","values":[1,2,3]})).unwrap());
+        let o = run(&json!({"kind":"spark","values":[1,2,3]}));
         assert!(!o.is_error && o.text.contains("3 values, 1..3"), "{}", o.text);
     }
 

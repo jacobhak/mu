@@ -212,8 +212,8 @@ const SKIP_TRUNCATED: &str = "Tool call not executed: output was truncated (max_
 const SKIP_BUDGET: &str = "Skipped: the run is past its request budget, deliver the final result";
 
 /// Tools a headless front end never offers: nobody is there to answer `ask`, let the model switch mode
-/// or see a `chart`.
-pub const HEADLESS_EXCLUDED: [&str; 3] = ["ask", "enter_mode", "chart"];
+/// or see charts and artifacts.
+pub const HEADLESS_EXCLUDED: [&str; 4] = ["ask", "enter_mode", "chart", "present"];
 
 /// How a loop pass ended.
 enum Flow {

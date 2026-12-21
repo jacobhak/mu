@@ -619,6 +619,7 @@ enum Step {
     Text(String),
     Thinking(String),
     Tool { name: &'static str, args: Value, out: String, error: bool },
+    Present,
     Read(&'static str),
     Write { path: &'static str, text: String },
     Replace { path: &'static str, from: &'static str, to: String },
@@ -681,6 +682,18 @@ fn apply(s: &mut Session, files: &mut Files, step: Step) {
                 f.text = f.text.replacen(from, &to, 1);
             }
             run_tool(s, "edit", json!({"path": path}), format!("{path}: edited"), false);
+        }
+        Step::Present => {
+            let id = format!("call-{}", s.log.len());
+            s.push_event(AgentEvent::ToolStart {
+                id: id.clone(),
+                name: "present".into(),
+                args: json!({}),
+                builtin: true,
+            });
+            let mut output = ToolOutput::ok("Three items shown to the user");
+            output.details = Some(super::presentations::record().details());
+            s.push_event(AgentEvent::ToolEnd { id, name: "present".into(), output });
         }
         Step::Ask { next, summary, question } => {
             let id = s.take_id();
@@ -826,6 +839,15 @@ fn has(text: &str, words: &[&str]) -> bool {
 /// A reply from what the session knows; the prompt picks the subject, not the order of the conversation.
 fn answer(s: &Session, files: &Files, prompt: &str, waiting: bool) -> Vec<Step> {
     let t = prompt.to_lowercase();
+    if s.topic == Topic::Docs && t.trim() == "render latency artifacts" {
+        let mut steps = vec![
+            tool("grep", json!({"pattern":"p95"}), "bench.log:51"),
+            tool("bash", json!({"command":"wc -l bench.log"}), "6 bench.log"),
+        ];
+        steps.extend(super::presentations::chart_calls().into_iter().map(|args| tool("chart", args, "Chart shown")));
+        steps.push(Step::Present);
+        return steps;
+    }
     let changed = changes(files, &s.cwd);
     let say = |text: String| vec![Step::Text(text)];
     if has(&t, &["usage", "cost", "token", "spend", "spent"]) {
@@ -2080,6 +2102,11 @@ impl Workspace {
                 json!({"size": file.text.len(), "data_b64": STANDARD.encode(&file.text)})
             }
             "usage" => usage(&st.sessions),
+            "image_bytes" => {
+                let blob = args["blob"].as_str().unwrap_or_default();
+                let data = super::presentations::image_bytes(blob).ok_or("No stored copy of this image or report")?;
+                json!({"data_b64": data})
+            }
             SNAPSHOT_PAGE => {
                 if args["upto"].as_str() != Some(HISTORY_TOKEN) {
                     return Err(format!("{call}: unknown page"));

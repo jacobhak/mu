@@ -558,6 +558,59 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_preserves_chart_data_beyond_the_tool_preview_limit() {
+        let mut c = Catchup::new();
+        start(&mut c, "entry");
+        let points: Vec<_> = (0..crate::chart::MAX_POINTS).map(|x| [x, x * 2]).collect();
+        let args = serde_json::json!({"kind":"line", "series":[{"points":points}]});
+        c.event(AgentEvent::ToolStart { id: "c".into(), name: "chart".into(), args, builtin: true });
+        c.event(AgentEvent::ToolEnd { id: "c".into(), name: "chart".into(), output: ToolOutput::ok("shown") });
+        let blocks = c.snapshot_blocks(Vec::new());
+        let AgentEvent::ToolStart { args, .. } = &blocks[0][0] else { panic!("expected a chart") };
+        assert_eq!(crate::chart::parse(args).unwrap().series[0].points.len(), points.len());
+    }
+    #[test]
+    fn a_snapshot_keeps_the_presented_record_and_nothing_else_of_the_details() {
+        use crate::present::{Item, ItemKind, Presented};
+        let item = |blob: String| Item {
+            kind: ItemKind::Report,
+            title: "r".into(),
+            caption: String::new(),
+            path: "r.md".into(),
+            blob,
+            bytes: 1,
+            mime: "text/markdown".into(),
+            width: 0,
+            height: 0,
+            thumb: None,
+            images: Vec::new(),
+        };
+        let record = Presented { items: vec![item("a".repeat(64))], notes: Vec::new() };
+        let mut c = Catchup::new();
+        start(&mut c, "entry");
+        let end = |c: &mut Catchup, id: &str, name: &str, details: serde_json::Value| {
+            let args = serde_json::json!({});
+            c.event(AgentEvent::ToolStart { id: id.into(), name: name.into(), args, builtin: true });
+            let mut output = ToolOutput::ok("shown");
+            output.details = Some(details);
+            c.event(AgentEvent::ToolEnd { id: id.into(), name: name.into(), output });
+        };
+        let mut huge = record.details();
+        huge[crate::present::KEY]["notes"] = serde_json::json!(["x".repeat(9000)]);
+        end(&mut c, "p", "present", record.details());
+        end(&mut c, "q", "present", huge);
+        end(&mut c, "o", "bash", record.details());
+        let blocks = c.snapshot_blocks(Vec::new());
+        let details = |i: usize| match &blocks[i][1] {
+            AgentEvent::ToolEnd { output, .. } => output.details.clone(),
+            _ => panic!("a tool end"),
+        };
+        assert_eq!(Presented::from_details(details(0).as_ref()), Some(record));
+        assert_eq!(details(1), None, "a record over the snapshot's limit is dropped whole");
+        assert_eq!(details(2), None, "another tool's details are not kept");
+    }
+
+    #[test]
     fn a_long_active_block_survives_the_raw_turn_log_limit() {
         let mut c = Catchup::new();
         start(&mut c, "entry");

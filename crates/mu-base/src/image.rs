@@ -180,6 +180,8 @@ pub fn blob_file_in(home: &Home, data: &str) -> Option<PathBuf> {
     blob_dirs(home).into_iter().map(|d| d.join(hash)).find(|p| p.is_file())
 }
 
+/// How a bare blob hash follows its key in compact JSON.
+const BARE_BLOB_KEY: &str = "\"blob\":\"";
 const BLOB_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 const BLOB_GC_EVERY: u64 = 86_400;
 /// Where blob references live: session files and their run, inbox and delivery records.
@@ -201,10 +203,13 @@ fn collect_refs(dir: &Path, out: &mut std::collections::HashSet<String>) -> bool
         } else if ty.is_file() {
             let Ok(text) = std::fs::read(&path) else { return false };
             let text = String::from_utf8_lossy(&text);
-            for (i, _) in text.match_indices(BLOB_PREFIX) {
-                let hash = text[i + BLOB_PREFIX.len()..].chars().take(64).collect::<String>();
-                if is_ref(&format!("{BLOB_PREFIX}{hash}")) {
-                    out.insert(hash);
+            // A reference as an image's `data`, or a bare hash under `"blob"` (`present` records, ask artifacts).
+            for marker in [BLOB_PREFIX, BARE_BLOB_KEY] {
+                for (i, _) in text.match_indices(marker) {
+                    let hash = text[i + marker.len()..].chars().take(64).collect::<String>();
+                    if is_ref(&format!("{BLOB_PREFIX}{hash}")) {
+                        out.insert(hash);
+                    }
                 }
             }
         }
@@ -325,7 +330,8 @@ pub fn load_in(home: &Home, path: &Path) -> Result<Image, String> {
     from_bytes_in(home, bytes)
 }
 
-fn percent_decode(s: &str) -> String {
+/// `s` with its `%XX` escapes undone.
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -499,6 +505,19 @@ mod tests {
         assert!(kept.exists());
         assert_eq!(prune_blobs(&p, now + std::time::Duration::from_secs(2 * 86_400)), 1);
         assert!(!kept.exists() && fresh.exists());
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn prune_keeps_a_blob_a_record_names_by_its_bare_hash() {
+        let (p, [kept, orphan, fresh]) = profile_with_blobs();
+        std::fs::write(
+            p.join("sessions/x/s.jsonl"),
+            format!("{{\"details\":{{\"muPresent\":{{\"items\":[{{\"blob\":\"{}\"}}]}}}}}}\n", "b".repeat(64)),
+        )
+        .unwrap();
+        assert_eq!(prune_blobs(&p, std::time::SystemTime::now()), 1);
+        assert!(orphan.exists() && fresh.exists() && !kept.exists());
         let _ = std::fs::remove_dir_all(&p);
     }
 

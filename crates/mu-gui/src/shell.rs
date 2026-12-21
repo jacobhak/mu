@@ -1369,8 +1369,7 @@ impl Shell {
 
     fn open_quick_look(
         &mut self,
-        image: ImageRef,
-        number: usize,
+        viewer: Entity<quicklook::Viewer>,
         loading: Option<(SessionKey, BlockId, usize)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1395,7 +1394,7 @@ impl Shell {
                 }
             });
         });
-        let (viewer, viewer_sub) = Self::quick_viewer(image, number, cx);
+        let viewer_sub = cx.observe(&viewer, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         self.quick_look = Some(QuickLook { viewer, focus, loading, _viewer_sub: viewer_sub, _keys: keys });
         self.drag = None;
@@ -1463,8 +1462,18 @@ impl Shell {
             }
             SessionEvent::QuickLook { image, number, block } => {
                 let loading = block.filter(|_| !image.held()).map(|block| (key, block, *number - 1));
-                self.open_quick_look(image.clone(), *number, loading, window, cx);
-                self.refresh_quick_look(key, cx);
+                if self.quick_look.is_none() {
+                    let viewer = cx.new(|cx| quicklook::Viewer::new(image.clone(), *number, cx));
+                    self.open_quick_look(viewer, loading, window, cx);
+                    self.refresh_quick_look(key, cx);
+                }
+            }
+            SessionEvent::QuickLookFile { file, title, mime, bytes } => {
+                if self.quick_look.is_none() {
+                    let viewer =
+                        cx.new(|cx| quicklook::Viewer::from_file(file.clone(), title.clone(), mime, *bytes, cx));
+                    self.open_quick_look(viewer, None, window, cx);
+                }
             }
             SessionEvent::Attach(command) => self.attach_command(command.clone(), window, cx),
             SessionEvent::Notify { kind, detail } => self.on_notify(key, *kind, detail, window, cx),
