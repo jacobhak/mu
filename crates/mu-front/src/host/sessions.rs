@@ -103,9 +103,6 @@ pub struct Live {
     pub rows: Vec<LiveRow>,
     /// Each of `LiveArgs::canon` with its canonical form.
     pub canon: Vec<(PathBuf, PathBuf)>,
-    /// A line the tab shows under the list: worker results kept because nobody applied them.
-    #[serde(default)]
-    pub notice: Option<String>,
     /// The remotes the sources say can start an agent, sorted.
     #[serde(default)]
     pub targets: Vec<String>,
@@ -221,7 +218,7 @@ pub const SOURCE_WAIT: Duration = Duration::from_secs(20);
 /// How long one row action (stop, cancel, notify) may take.
 pub const ACTION_WAIT: Duration = Duration::from_secs(60);
 
-/// How long starting an agent may take (a pod may have to pull an image first).
+/// How long starting an agent may take (a first ssh connection and a cold start can be slow).
 pub const NEW_WAIT: Duration = Duration::from_secs(300);
 
 /// How long updating a remote and restarting its agents may take.
@@ -648,7 +645,7 @@ async fn run_command(
     }
 }
 
-/// The line a `mu-remote update --json` or `status --json` printed, as one line of text; anything else as is.
+/// The line a `mu remote update --json` or `status --json` printed, as one line of text; anything else as is.
 pub fn describe_maintain(verb: &str, line: &str) -> String {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return line.to_string() };
     let remote = v["remote"].as_str().unwrap_or("this machine");

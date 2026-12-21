@@ -15,7 +15,6 @@ use mu_session::session::owner::{self, Owner};
 use mu_session::session::runs::{RunDir, SessionSource};
 use mu_session::session::tail::Tail;
 use mu_session::session::tree_cost::{self, TreeCost};
-use mu_tools::tools::changes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -269,12 +268,7 @@ fn live_rows(source: &dyn SessionSource, me: u32, a: LiveArgs) -> Live {
             live: l,
         })
         .collect();
-    Live {
-        rows,
-        canon: a.canon.into_iter().map(|p| (p.clone(), canon(&p))).collect(),
-        notice: None,
-        targets: Vec::new(),
-    }
+    Live { rows, canon: a.canon.into_iter().map(|p| (p.clone(), canon(&p))).collect(), targets: Vec::new() }
 }
 
 fn live_sessions(l: &Rc<Local>, args: serde_json::Value) -> Answer {
@@ -284,9 +278,7 @@ fn live_sessions(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         if let Some(s) = TEST_SOURCE.with(|s| s.borrow().clone()) {
             return live_rows(s.as_ref(), me, a);
         }
-        let mut live = live_rows(&RunDir::profile(), me, a);
-        live.notice = changes::unapplied_notice(&l.cwd(), changes::KEPT_AFTER);
-        live
+        live_rows(&RunDir::profile(), me, a)
     };
     if l.sessions.sources.is_empty() {
         return ready(args, |a: LiveArgs| Ok::<_, String>(local(a)));
@@ -465,14 +457,13 @@ mod tests {
                 modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(5)),
                 title: Some("t".into()),
                 host: Some("cluster".into()),
-                hint: Some("mu-remote cluster".into()),
-                attach: Some("mu-remote connect cluster a".into()),
-                helper: Some("mu-remote helper cluster a".into()),
+                hint: Some("mu remote open cluster".into()),
+                attach: Some("mu remote connect cluster a".into()),
+                helper: Some("mu remote helper cluster a".into()),
                 state_key: Some("/k".into()),
                 actions: vec!["stop".into()],
             }],
             canon: vec![("/a".into(), "/b".into())],
-            notice: Some("n".into()),
             targets: vec!["cluster".into()],
         });
         round(TailDelta {

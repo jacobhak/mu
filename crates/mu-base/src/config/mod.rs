@@ -16,8 +16,8 @@ pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
     NotifyKind,
 };
-pub use mu::{MuAgent, MuAutocompact, MuExperiment, StateKey, ToolArm, ToolsExperiment};
-use mu::{MuPredict, check_autocompact, check_predict, check_status, load_permissions};
+pub use mu::{MuAgent, MuAutocompact, MuExperiment, MuRemote, StateKey, ToolArm, ToolsExperiment};
+use mu::{MuPredict, check_autocompact, check_predict, check_status, load_permissions, parse_remotes};
 use retry::check_retry;
 #[cfg(test)]
 use retry::{DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_WAIT, RetryPolicy};
@@ -310,16 +310,32 @@ fn notify_switches(table: &toml::Table, bell: MuBell, warn: &mut Vec<String>) ->
     })
 }
 
+fn load_config_with_remotes(home: &paths::Home, warn: &mut Vec<String>) -> (toml::Table, BTreeMap<String, MuRemote>) {
+    let (table, mut problems) = mu_common::config::load(&home.config_files());
+    // Skipping a broken overlay can expose a shared alias for a different SSH destination.
+    let remotes = if problems.is_empty() { parse_remotes(table.get("remote"), &mut problems) } else { BTreeMap::new() };
+    warn.extend(problems);
+    (table, remotes)
+}
+
+pub fn load_remotes() -> BTreeMap<String, MuRemote> {
+    let mut warnings = Vec::new();
+    let (_, remotes) = load_config_with_remotes(&paths::Home::from_env(), &mut warnings);
+    for warning in warnings {
+        eprintln!("mu remote: {warning}");
+    }
+    remotes
+}
+
 /// Check for session sources without loading model and provider configuration.
 pub fn has_session_sources() -> bool {
-    let (mut table, _) = mu_common::config::load(&paths::Home::from_env().config_files());
+    let (mut table, remotes) = load_config_with_remotes(&paths::Home::from_env(), &mut Vec::new());
     let sessions: mu::MuSessions = table.remove("sessions").and_then(|v| v.try_into().ok()).unwrap_or_default();
-    sessions.effective_sources().iter().any(|source| !source.is_empty())
+    sessions.sources_for(!remotes.is_empty()).iter().any(|source| !source.is_empty())
 }
 
 fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
-    let (table, problems) = mu_common::config::load(&home.config_files());
-    warn.extend(problems);
+    let (table, remote) = load_config_with_remotes(home, warn);
     let section =
         |key: &str| -> toml::Value { table.get(key).cloned().unwrap_or(toml::Value::Table(Default::default())) };
     fn parse<T: Default + for<'de> Deserialize<'de>>(v: toml::Value, key: &str, warn: &mut Vec<String>) -> T {
@@ -380,6 +396,7 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
         bell,
         notify,
         sessions: parse(section("sessions"), "sessions", warn),
+        remote,
         keys: parse(section("keys"), "keys", warn),
         cwd: parse(section("cwd"), "cwd", warn),
         github: parse(section("github"), "github", warn),
@@ -1028,17 +1045,6 @@ mod tests {
     fn task_budget_defaults_and_overrides() {
         let d = toml::from_str::<MuConfig>("").unwrap().task;
         assert_eq!((d.soft_request_budget, d.budget_notice), (200, true));
-        assert!(d.launch.is_empty() && d.launcher.is_empty());
-        assert_eq!(d.max_cost, 5.0);
-        assert_eq!(toml::from_str::<MuConfig>("[task]\nmax_cost = 0").unwrap().task.max_cost, 0.0);
-        let t =
-            toml::from_str::<MuConfig>("[task]\nlaunch = [\"task\"]\nlauncher = [\"mu-remote\", \"launch\", \"c\"]")
-                .unwrap()
-                .task;
-        assert_eq!(
-            (t.launch.as_slice(), t.launcher.as_slice()),
-            (&["task".to_string()][..], &["mu-remote".to_string(), "launch".to_string(), "c".to_string()][..])
-        );
         let t = toml::from_str::<MuConfig>("[task]\nsoft_request_budget = 50\nbudget_notice = false").unwrap().task;
         assert_eq!((t.soft_request_budget, t.budget_notice), (50, false));
     }
@@ -1050,9 +1056,13 @@ mod tests {
         let d = MuAgent::default();
         assert!(d.state_key == StateKey::Off && d.state_key_file.is_none() && d.state_key_command.is_none());
         assert!(MuConfig::default().sessions.sources.is_none());
-        let s =
-            toml::from_str::<MuConfig>("[sessions]\nsources = [[\"mu-remote\", \"rows\"], [\"x\"]]").unwrap().sessions;
-        assert_eq!(s.sources, Some(vec![vec!["mu-remote".to_string(), "rows".to_string()], vec!["x".to_string()]]));
+        let s = toml::from_str::<MuConfig>("[sessions]\nsources = [[\"mu\", \"remote\", \"rows\"], [\"x\"]]")
+            .unwrap()
+            .sessions;
+        assert_eq!(
+            s.sources,
+            Some(vec![vec!["mu".to_string(), "remote".to_string(), "rows".to_string()], vec!["x".to_string()]])
+        );
     }
 
     #[test]

@@ -96,7 +96,6 @@ The list, on both of its tabs (Jobs and Sessions), is context `jobs`:
 | `switch_tab` | `tab`, `shift+tab` | TUI: between Jobs and Sessions. Desktop sidebar: cycle the filter (`Tab`, `Live`, `Project`, `All`). |
 | `kill` | `x` | Jobs: cancel the selected running job. |
 | `kill_all` | `X` | Jobs: cancel every running job (asks first). |
-| `diff`, `apply` | `d` / `a` | Jobs: show or apply a finished job's result. |
 | `message` | `n` | Sessions: type a message to the selected session, or on another machine's agent through its session source. |
 | `stop` | `s` | Sessions: stop the selected session's turn, or on another machine's agent through its session source. |
 | `terminate` | `S` | Sessions: terminate the session (asks first), or on another machine's agent through its session source. |

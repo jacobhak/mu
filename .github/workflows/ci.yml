@@ -133,13 +133,12 @@ jobs:
         run: rustup toolchain install && rustup component add rustfmt clippy
       - if: steps.paths.outputs.gui == 'true'
         run: |
-          # On a GUI-only PR, reuse main's pre-built mu and mu-remote when the runner image matches main (HEAD^1).
+          # On a GUI-only PR, reuse main's pre-built mu when the runner image matches main (HEAD^1).
           base_sha=$(git rev-parse --short=12 HEAD^1 2>/dev/null || true)
           if [ "${{ steps.paths.outputs.core }}" != "true" ] && [ -n "$base_sha" ] \
-            && [ -x "$PWD/target/debug/mu" ] && [ -x "$PWD/target/debug/mu-remote" ] \
+            && [ -x "$PWD/target/debug/mu" ] \
             && "$PWD/target/debug/mu" --version | grep -Fq "($base_sha)"; then
             export MU_BIN="$PWD/target/debug/mu"
-            export MU_REMOTE_BIN="$PWD/target/debug/mu-remote"
           fi
           scripts/gui-checks.sh
       - if: always() && steps.paths.outputs.gui == 'true'
@@ -192,13 +191,7 @@ jobs:
           MU_GUI_SKIP_CLIPPY: "1"
           MU_GUI_SKIP_SHOTS: "1"
           MU_GUI_CHECK_ONLY: ${{ steps.paths.outputs.gui_ui != 'true' && '1' || '0' }}
-        run: |
-          # When an earlier step already built mu and mu-remote for this commit, reuse them.
-          if [ "${{ steps.paths.outputs.core }}" = "true" ] && [ -x "$PWD/target/debug/mu" ] && [ -x "$PWD/target/debug/mu-remote" ]; then
-            export MU_BIN="$PWD/target/debug/mu"
-            export MU_REMOTE_BIN="$PWD/target/debug/mu-remote"
-          fi
-          scripts/gui-checks.sh
+        run: scripts/gui-checks.sh
       # Verify the app bundle builds and its signature holds when packaging/bundle inputs change
       # (a debug build: the release one is the release job's).
       - name: check app bundle

@@ -681,7 +681,7 @@ copy_gate! {
 }
 
 /// The calls and names a destructive step bottoms out in: stopping or killing an agent, a turn, a job or a process,
-/// deleting or moving files, removing a key, a sign-in, a server or a role, reverting memory, applying a result,
+/// deleting or moving files, removing a key, a sign-in, a server or a role, reverting memory,
 /// clearing a key binding. Matched in code, as whole words.
 const DESTRUCTIVE_PRIMITIVES: &[&str] = &[
     "Command::Cancel",
@@ -705,7 +705,6 @@ const DESTRUCTIVE_PRIMITIVES: &[&str] = &[
     "fs::rename(",
     "Started::remove(",
     "chatgpt::sign_out(",
-    "jobs::apply(",
     "pr_act::merge(",
     "pr_act::merge_stack(",
     "pr_act::discard_review(",
@@ -727,7 +726,6 @@ const DESTRUCTIVE_PRIMITIVES: &[&str] = &[
     "STATE_REMOVE_RECIPIENT",
     "STOP_SESSION",
     "TERMINATE_SESSION",
-    "RESULT_APPLY",
     "EDIT_CUSTOM_ROLE",
     "chords: None",
 ];

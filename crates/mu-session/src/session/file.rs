@@ -340,49 +340,6 @@ pub fn rewrite_title_slot(path: &Path, title: &str, source: &str) -> std::io::Re
     if is_slot { f.write_all_at(slot.as_bytes(), 0) } else { Ok(()) }
 }
 
-/// A copy of a remote child's session file, written line by line as the child sends them. It holds
-/// the session lock for its life but claims no owner record: nothing lists it as a live session,
-/// and `--resume` and `mu take` refuse it until the run ends.
-pub struct MirrorFile {
-    pub path: PathBuf,
-    file: File,
-}
-
-impl MirrorFile {
-    /// Creates `name` (a plain `*.jsonl` file name) in the session directory of `cwd`; an existing
-    /// file is an error.
-    pub fn create(cwd: &Path, name: &str) -> Result<Self> {
-        if !super::list::valid_file_name(name) {
-            bail!("not a session file name: {name:?}");
-        }
-        let dir = paths::session_dir(cwd);
-        mu_common::fs::create_private_dir(&paths::profile_home())
-            .and_then(|()| mu_common::fs::create_private_dir(&dir))
-            .with_context(|| format!("create {}", dir.display()))?;
-        let path = dir.join(name);
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            OpenOptions::new().create_new(true).append(true).mode(0o600).open(&path)?
-        };
-        lock(&file, &path)?;
-        Ok(Self { path, file })
-    }
-
-    /// Appends `line` and a newline. A `title_change` entry also rewrites the title slot, as
-    /// `set_title` did in the child.
-    pub fn append_line(&mut self, line: &str) -> Result<()> {
-        self.file.write_all(format!("{line}\n").as_bytes())?;
-        if line.contains("\"title_change\"")
-            && let Ok(v) = serde_json::from_str::<Value>(line)
-            && v["type"] == "title_change"
-            && let (Some(title), Some(source)) = (v["title"].as_str(), v["source"].as_str())
-        {
-            rewrite_title_slot(&self.path, title, source)?;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

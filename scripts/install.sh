@@ -89,7 +89,7 @@ build_offloaded() {
   esac
   sha="$(git -C "$src" rev-parse --short=12 HEAD 2>/dev/null)" || return 1
   [ "$dirty" = 0 ] || sha="$sha-dirty"
-  for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory mu-remote; do fetch+=(--fetch "target/release/$b"); done
+  for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory; do fetch+=(--fetch "target/release/$b"); done
   [ "$want_gui" = 0 ] || fetch+=(--fetch target/release/mu-gui)
   echo "install: building on an offload node ($arch)"
   # The job's checkout is a snapshot commit, so build.rs gets the sha from MU_BUILD_SHA. Two jobs, as
@@ -203,7 +203,7 @@ fi
 
 # 3. Install
 mkdir -p "$home/bin" "$home/plugins"
-for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory mu-remote; do
+for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory; do
   [ -e "$stage/bin/$b" ] || { echo "install: this release has no $b"; continue; }
   cp "$stage/bin/$b" "$home/bin/.$b.new"
   mv -f "$home/bin/.$b.new" "$home/bin/$b"
@@ -221,6 +221,10 @@ for p in gateway gateway-pi web predict memory; do
   mv "$dest.new" "$dest"
   rm -rf "$dest.old"
 done
+if [ "$(readlink "$HOME/.local/bin/mu-remote" 2>/dev/null || true)" = "$home/bin/mu-remote" ]; then
+  rm -f "$HOME/.local/bin/mu-remote"
+fi
+[ -L "$home/bin/mu-remote" ] || rm -f "$home/bin/mu-remote"
 # The gateway backends (omp, pi) are downloaded only when asked for (--with-omp, --with-pi) or already installed by
 # mu under $MU_HOME/bin, which keeps them current. A link there is someone else's program and is left alone. A failed
 # fetch never undoes the core install: a refresh of an installed backend only warns; an explicit request is reported
@@ -258,9 +262,7 @@ fi
 if [ "$link" = 1 ]; then
   mkdir -p "$HOME/.local/bin"
   ln -sfn "$home/bin/mu" "$HOME/.local/bin/mu"
-  for b in mu-remote mu-gateway; do
-    [ ! -e "$home/bin/$b" ] || ln -sfn "$home/bin/$b" "$HOME/.local/bin/$b"
-  done
+  [ ! -e "$home/bin/mu-gateway" ] || ln -sfn "$home/bin/mu-gateway" "$HOME/.local/bin/mu-gateway"
   other="$(command -v mu || true)"
   if [ -n "$other" ] && [ "$(resolved_path "$other")" != "$(resolved_path "$HOME/.local/bin/mu")" ]; then
     echo "another mu shadows ~/.local/bin/mu: $other" >&2

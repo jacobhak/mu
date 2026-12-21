@@ -79,7 +79,6 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | job.Close | Inspection.close | Dismiss the jobs inspection panel. |
 | job.Kill | SupervisionUITests.testProgressJobOutputAndStopOnAPhone | Stop one running job after confirmation. |
 | job.KillAll | excluded | No bulk job cancellation. |
-| job.Diff job.Apply | excluded | No child worktree diff or merge. |
 | job.OpenPorts | excluded | No forwarding of job ports. |
 | jobs.open_replace | Workspace.replace | Replace the focused session. |
 | jobs.open_split window.split_right | Workspace.keyBeside | Open a second session beside the first on wide iPad. |
@@ -89,8 +88,6 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | jobs.top jobs.bottom | excluded | Job list has no dedicated endpoint commands. |
 | jobs.switch_tab | excluded | Agent list and jobs are separate screens, not adjacent tabs. |
 | jobs.kill_all | excluded | Only single-job cancellation is offered. |
-| jobs.diff | excluded | Review covers the session rather than a child worktree. |
-| jobs.apply | excluded | The jobs inspector cannot apply child worktree changes. |
 | jobs.message | excluded | No agent-list notification composer. |
 | jobs.stop jobs.terminate window.stop_agent | SessionHistory.perform | Cancel the turn or stop the agent from its lifecycle actions. |
 | jobs.take | excluded | Shared sessions have no forced takeover action. |

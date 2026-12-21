@@ -357,8 +357,6 @@ fn sub(name: &str, state: SubagentState, call: Option<&str>, result: Option<&str
         note: None,
         session: done.then(|| PathBuf::from("/tmp/session.jsonl")),
         model: Some("claude-sonnet-5".into()),
-        changes: None,
-        progress: None,
         ports: Vec::new(),
         call: call.map(str::to_string),
         result_line: result.map(str::to_string),
@@ -814,7 +812,7 @@ fn background_commands(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         name: "bg-1".into(),
         agent: "bash".into(),
         kind: JobKind::Bash,
-        task: "cargo fmt --all && git diff --check && offload run -- sh -c 'cargo build -q -p mu -p mu-remote --locked && export MU_BIN=$PWD/target/debug/mu && cargo test -q -p mu-gui --features shots --locked'".into(),
+        task: "cargo fmt --all && git diff --check && offload run -- sh -c 'cargo build -q -p mu --locked && export MU_BIN=$PWD/target/debug/mu && cargo test -q -p mu-gui --features shots --locked'".into(),
         state: SubagentState::Running,
         started: SystemTime::now() - Duration::from_secs(160),
         ended: None,
@@ -823,12 +821,10 @@ fn background_commands(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         note: None,
         cwd: PathBuf::from("/Users/me/code/private/mu-gui-update-shortcuts"),
         session: None,
-        changes: None,
         ports: Vec::new(),
         call: None,
         model: None,
         delivered: false,
-        progress: None,
         result_line: None,
     };
     let short = SubagentStatus {
@@ -844,12 +840,10 @@ fn background_commands(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         note: None,
         cwd: PathBuf::from("/Users/me/code/private/mu-gui-update-shortcuts"),
         session: None,
-        changes: None,
         ports: Vec::new(),
         call: None,
         model: None,
         delivered: false,
-        progress: None,
         result_line: None,
     };
     let mut v = build(false, vec![AgentEvent::Jobs(vec![long, short])]);

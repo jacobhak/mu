@@ -46,7 +46,7 @@ printf '%s\n' "$changed" | jq -n -R -r --argjson meta "$metadata" '
   (
     reduce $files[] as $f ({seeds: [], unknown: false};
       if ($f | test("^(crates|plugins)/")) then
-        if ($f | test("(^|/)(README|AGENTS)\\.md$|^crates/mu-gui/|^plugins/gateway-pi/|^plugins/remote/scripts/|^plugins/mcp-http/")) then
+        if ($f | test("(^|/)(README|AGENTS)\\.md$|^crates/mu-gui/|^plugins/gateway-pi/|^plugins/mcp-http/")) then
           .
         else
           ([$pkgs[] | .dir as $d | select($f == $d or ($f | startswith($d + "/"))) | .name]) as $hit |

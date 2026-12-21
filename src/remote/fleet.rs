@@ -1,9 +1,9 @@
 //! `status`, `update` and `restart`: which `mu` each remote runs, bringing it to the latest release and replacing
-//! the agents that still run the old build, all through the adapters' optional verbs of the same names.
+//! the agents that still run the old build, through `mu update`, `mu update --check` and `mu agent restart` there.
 
-use crate::adapter::{Adapter, AgentInfo, RestartOpts, Unsupported, UpdateOpts, Which};
-use crate::config::{Config, Remote};
-use crate::manage::on_adapter;
+use super::config;
+use super::host::{AgentInfo, Remote, RestartOpts, UpdateOpts, Which};
+use super::manage::{ANSWER_TIMEOUT, on_remote};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
@@ -19,16 +19,6 @@ const RESTART_SLACK: Duration = Duration::from_secs(120);
 
 fn first_line(e: &anyhow::Error) -> String {
     format!("{e:#}").lines().next().unwrap_or_default().to_string()
-}
-
-fn chosen<'a>(cfg: &'a Config, name: Option<&str>) -> Result<Vec<(&'a String, &'a Remote)>> {
-    Ok(match name {
-        Some(n) => match cfg.remote.get_key_value(n) {
-            Some(kv) => vec![kv],
-            None => bail!("unknown remote `{n}`; `mu-remote list` shows the configured ones"),
-        },
-        None => cfg.remote.iter().collect(),
-    })
 }
 
 fn restart_timeout(wait: Option<u64>) -> Duration {
@@ -80,9 +70,9 @@ impl Restarted {
     }
 }
 
-/// `mu-remote restart NAME`: the verb's lines, with `remote` added, or as text.
+/// `mu remote restart NAME`: the verb's lines, with `remote` added, or as text.
 pub fn restart(name: &str, which: Which, wait: Option<u64>, json: bool) -> Result<i32> {
-    on_adapter(name, "restart", |a| {
+    on_remote(name, |a| {
         let (out, result) = a.restart(&RestartOpts { which, wait }, Some(restart_timeout(wait)));
         let r = Restarted::parse(&out);
         for v in &r.agents {
@@ -112,7 +102,7 @@ pub fn restart(name: &str, which: Which, wait: Option<u64>, json: bool) -> Resul
 /// How `update` ended on one remote.
 struct Outcome {
     remote: String,
-    /// `updated`, `up_to_date`, `upstream` (only omp/pi), `unsupported`, `skipped` or `failed`.
+    /// `updated`, `up_to_date`, `upstream` (only omp/pi) or `failed`.
     status: &'static str,
     from: Option<String>,
     to: Option<String>,
@@ -172,20 +162,11 @@ fn build_of(v: &Value) -> Option<String> {
     })
 }
 
-fn update_one(name: &str, r: &Remote, opts: &UpdateOpts, restart: Option<u64>, named: bool) -> Outcome {
-    let a = match Adapter::from_config(name, r) {
-        Ok(a) => a,
-        Err(e) => return Outcome::new(name, "failed", Some(first_line(&e))),
-    };
-    if !a.trusted() {
-        let why = Some("not trusted to update mu (set trusted = true on a remote you control)".to_string());
-        return Outcome::new(name, if named { "failed" } else { "skipped" }, why);
-    }
+fn update_one(a: &Remote, opts: &UpdateOpts, restart: Option<u64>) -> Outcome {
+    let name = a.name();
     let before = opts.runtime.is_none().then(|| a.status(Some(STATUS_WAIT)).ok()).flatten();
-    let mut progress = |p: &str| eprintln!("{name}: {p}");
-    if let Err(e) = a.update(opts, Some(UPDATE_WAIT), &mut progress) {
-        let status = if e.downcast_ref::<Unsupported>().is_some() { "unsupported" } else { "failed" };
-        return Outcome::new(name, status, Some(first_line(&e)));
+    if let Err(e) = a.update(opts, Some(UPDATE_WAIT)) {
+        return Outcome::new(name, "failed", Some(first_line(&e)));
     }
     if opts.runtime.is_some() {
         return Outcome::new(name, "updated", None);
@@ -207,9 +188,6 @@ fn update_one(name: &str, r: &Remote, opts: &UpdateOpts, restart: Option<u64>, n
         let parsed = Restarted::parse(&lines);
         match result {
             Ok(()) => {}
-            Err(e) if e.downcast_ref::<Unsupported>().is_some() => {
-                out.reason = Some(format!("agents were not restarted: {}", first_line(&e)));
-            }
             Err(e) if parsed.agents.is_empty() => out.reason = Some(format!("restart failed: {}", first_line(&e))),
             Err(_) => {}
         }
@@ -218,24 +196,22 @@ fn update_one(name: &str, r: &Remote, opts: &UpdateOpts, restart: Option<u64>, n
     out
 }
 
-/// `mu-remote update`: every trusted remote (or `name`) in parallel. Without `--no-restart`, the agents that
-/// still run the old build are then restarted when they are idle or finish their turn.
+/// `mu remote update`: every remote (or `name`) in parallel. Without `--no-restart`, the agents that still run
+/// the old build are then restarted when they are idle or finish their turn.
 pub fn update(name: Option<&str>, opts: &UpdateOpts, restart: bool, wait: Option<u64>, json: bool) -> Result<i32> {
-    let cfg = Config::load()?;
-    let targets = chosen(&cfg, name)?;
+    let remotes = config::load();
+    let targets = config::chosen(&remotes, name)?;
     if targets.is_empty() {
-        bail!("no remotes configured; `mu-remote list` shows the configured ones");
+        bail!("no remotes configured; `mu remote list` shows the configured ones");
     }
     let restart = restart.then(|| wait.unwrap_or(RESTART_WAIT));
-    let named = name.is_some();
     let outcomes: Vec<Outcome> = std::thread::scope(|s| {
-        let handles: Vec<_> =
-            targets.iter().map(|(n, r)| s.spawn(move || update_one(n, r, opts, restart, named))).collect();
+        let handles: Vec<_> = targets.iter().map(|r| s.spawn(move || update_one(r, opts, restart))).collect();
         targets
             .iter()
             .zip(handles)
-            .map(|((n, _), h)| {
-                h.join().unwrap_or_else(|_| Outcome::new(n, "failed", Some("update panicked".to_string())))
+            .map(|(r, h)| {
+                h.join().unwrap_or_else(|_| Outcome::new(r.name(), "failed", Some("update panicked".to_string())))
             })
             .collect()
     });
@@ -251,7 +227,8 @@ pub fn update(name: Option<&str>, opts: &UpdateOpts, restart: bool, wait: Option
 
 /// The local `mu`'s `update --check --json`.
 fn local_status() -> Result<Value, String> {
-    let out = Command::new(crate::paths::mu_program())
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let out = Command::new(exe)
         .args(["update", "--check", "--json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -263,13 +240,9 @@ fn local_status() -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
-fn ask(name: &str, r: &Remote) -> (Result<Value, String>, Option<Vec<AgentInfo>>) {
-    let a = match Adapter::from_config(name, r) {
-        Ok(a) => a,
-        Err(e) => return (Err(first_line(&e)), None),
-    };
+fn ask(a: &Remote) -> (Result<Value, String>, Option<Vec<AgentInfo>>) {
     let status = a.status(Some(STATUS_WAIT)).map_err(|e| first_line(&e));
-    let agents = a.list(Some(crate::rows::ANSWER_TIMEOUT)).ok();
+    let agents = a.list(Some(ANSWER_TIMEOUT)).ok();
     (status, agents)
 }
 
@@ -376,13 +349,13 @@ fn status_table(lines: &[Value]) -> String {
     out
 }
 
-/// `mu-remote status`: this machine's `mu` and each remote's (or `name`'s), as a table or JSON lines. A remote
+/// `mu remote status`: this machine's `mu` and each remote's (or `name`'s), as a table or JSON lines. A remote
 /// that does not answer is on its line with the `error`; the exit status is 1 then.
 pub fn status(name: Option<&str>, json: bool) -> Result<i32> {
-    let cfg = Config::load()?;
-    let targets = chosen(&cfg, name)?;
+    let configured = config::load();
+    let targets = config::chosen(&configured, name)?;
     let (local, remotes) = std::thread::scope(|s| {
-        let handles: Vec<_> = targets.iter().map(|(n, r)| s.spawn(|| ask(n, r))).collect();
+        let handles: Vec<_> = targets.iter().map(|r| s.spawn(|| ask(r))).collect();
         let local = name.is_none().then(local_status);
         let remotes: Vec<_> = handles
             .into_iter()
@@ -394,8 +367,8 @@ pub fn status(name: Option<&str>, json: bool) -> Result<i32> {
     if let Some(l) = &local {
         lines.push(status_json(None, l, None));
     }
-    for ((n, _), (st, agents)) in targets.iter().zip(&remotes) {
-        lines.push(status_json(Some(n), st, agents.as_deref()));
+    for (r, (st, agents)) in targets.iter().zip(&remotes) {
+        lines.push(status_json(Some(r.name()), st, agents.as_deref()));
     }
     if json {
         for l in &lines {

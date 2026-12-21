@@ -117,9 +117,6 @@ lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"
 [task]                # a subagent's soft request budget: cross it and it is told to wrap up, at 1.5x it is stopped and asked for what it has, and five requests later the run ends; 0 turns the guard off
 soft_request_budget = 200  # a scout is capped at 100 however high this is
 budget_notice = true       # the wrap-up notice at the budget
-max_cost = 5.0             # most a launched worker may spend (USD) on the model calls it makes through this session; 0 turns the cap off
-# launcher = ["mu-remote", "launch", "cluster"]  # a command that runs the kinds in `launch` in place of `mu --headless` (see below)
-# launch = ["task"]          # agent kinds that go through the launcher; any other kind runs here
 
 # [agent]                # `mu agent` with no client attached (see remote.md#when-nobody-is-attached)
 # notify_command = "notify-send \"mu $1\" \"$2\""  # run under sh -c when a question or approval starts waiting; $1 is the session id, $2 a one-line summary
@@ -132,7 +129,11 @@ max_cost = 5.0             # most a launched worker may spend (USD) on the model
 # tools = "off"          # "random": each new session gets the control or the shell arm; "control" or "shell": every new session gets that arm
 
 # [sessions]             # the Sessions tab, beside this machine's (see remote-contracts.md#d-session-sources-contract-2)
-# sources = [["mu-remote", "rows"]]  # commands that print other machines' agents as JSON lines: id, cwd, started, title, client, waiting, host, hint, attach, helper, state_key. Unset, it is `mu-remote rows` when a mu-remote sits beside mu or on the PATH; any list, `[]` included, replaces that
+# sources = [["mu", "remote", "rows"]]  # commands that print other machines' agents as JSON lines: id, cwd, started, title, client, waiting, host, hint, attach, helper, state_key. Unset, it is `mu remote rows` (the `[remote.NAME]` tables below); any list, `[]` included, replaces that
+
+# [remote.devbox]        # a machine reached over ssh (see remote.md#named-remotes); listing it trusts it
+# host = "devbox"        # required: an ssh alias (ssh's own config does the rest)
+# state_key = "~/.ssh/id_ed25519"  # the SSH ed25519 private key that unlocks a sealed agent there; this is the default
 
 [cwd]
 restore = true        # /new goes back to the directory mu started in after /cd or the model's set_cwd, and quitting records it as the session's last directory (so `--resume` from there starts where the run began); false leaves both where they were
@@ -154,7 +155,3 @@ project_cap = 4000    # characters in a repository's memory.md
 ```
 
 `/theme` opens a picker of the bundled palettes, your `~/.mu/themes/*.toml` (and the profile's own `themes/*.toml`, which shadow them), `terminal`, and `omarchy` when its colours file exists, each tagged dark or light. The screen takes the highlighted theme as you move (the picker, composer and status line recolour; output already printed keeps its colours), Esc puts the old one back, and Enter keeps it and writes `[theme] source` to `config.toml`, leaving its comments and other keys alone. `/theme <name>` does the same without the picker. `terminal` reads the terminal's colours once, at start-up, so it can be previewed only when it was the theme then; chosen from another theme it is saved and takes effect on the next start. `--theme` still overrides the saved source for a run. `mu models import --from pi` also writes `[theme] source` from pi's `theme` (`dark` is `tokyo-night`, `light` is `catppuccin-latte`, `system` is `terminal`) unless one is set.
-
-With `[task] launcher` and `[task] launch` set, a `task` subagent of a listed kind (`task`, `scout`, a custom agent's name) runs through the launcher, a command that stands in for `mu --headless` (usually it runs the subagent on another machine). Kinds not listed and `/review` run here, and so do a launched subagent's own subagents. Before each launch mu commits the working tree, untracked files included, as `refs/mu/task/<id>` (deleted when the run ends) and hands the launcher that commit with its full history as a git bundle. What the launcher's worker changed comes back as a bundle that mu imports as `refs/mu/result/<id>`; the task's result then ends with a line saying whether it was applied. The launcher's environment and the files involved are the launcher contract, in [remote-contracts.md](remote-contracts.md#a-launcher-contract-2). `refs/mu/result/*` older than 14 days are deleted before each launch.
-
-A launched worker has no credentials: its model calls and web searches go through this session. It may call only its task's model, that model's fallback roles and `@smol` (for titles); any other model is refused, and a worker's own subagents get no more than that. Calls the worker makes after it has sent its `result` are refused and any still running are cancelled, and at most eight run at once. The cost of its calls counts in this session's `--max-cost` and, past `[task] max_cost` (which a task's own `maxCost` can only lower, for that task), further calls fail with `task spend cap reached` and the task's result says so; one-off calls such as a title are not priced, so they do not count. A worker's web search goes through the same permission check as yours, as a network call: in `ask` mode it asks first, and the hosts it returns are noted for the worker only, so a `fetch` of one of them from this session still asks. The task carries mu's version: a worker of another version refuses the task with one line, which the task shows as its error. A line from the worker longer than 64 MiB and an image over 20 MB are dropped; a worker's session lines must be session entries, the first of them a header naming this session as its parent, and `cost` lines are dropped.

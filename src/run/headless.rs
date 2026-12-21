@@ -44,19 +44,6 @@ impl Accum {
     }
 }
 
-/// `print_mode_with` that counts no relayed workers' spend.
-#[cfg(test)]
-pub async fn print_mode(
-    first: Command,
-    expect_park: bool,
-    cmd: UnboundedSender<Command>,
-    ev: UnboundedReceiver<AgentEvent>,
-    max_cost: Option<f64>,
-    stop: UnboundedReceiver<()>,
-) -> i32 {
-    print_mode_with(first, expect_park, cmd, ev, max_cost, stop, None).await
-}
-
 /// Stops the run once `cost` passes `max`: it cancels the turn and fails the run, once.
 fn stop_over_cap(cmd: &UnboundedSender<Command>, max: Option<f64>, cost: f64, capped: &mut bool, code: &mut i32) {
     if let Some(max) = max.filter(|m| cost > *m)
@@ -72,18 +59,16 @@ fn stop_over_cap(cmd: &UnboundedSender<Command>, max: Option<f64>, cost: f64, ca
 /// `-p`: runs one prompt to completion. Final assistant text goes to stdout, progress to stderr.
 /// Each message on `stop` is a request to hand the session over: the first ends the turn at the
 /// next boundary (after the running tool, if any), the second cancels the current step. A stopped run
-/// exits 3 and prints how to resume. `max_cost` is checked against the run's own cost plus what the
-/// workers it relays model calls for have spent (`spend`). Returns the process exit code.
-pub async fn print_mode_with(
+/// exits 3 and prints how to resume. `max_cost` is checked against the run's own cost. Returns the
+/// process exit code.
+pub async fn print_mode(
     first: Command,
     expect_park: bool,
     cmd: UnboundedSender<Command>,
     mut ev: UnboundedReceiver<AgentEvent>,
     max_cost: Option<f64>,
     stop: UnboundedReceiver<()>,
-    spend: Option<std::rc::Rc<mu_tools::tools::relay::RelaySpend>>,
 ) -> i32 {
-    let relayed = || spend.as_ref().map_or(0.0, |s| s.total());
     let mut stop = Some(stop);
     // A stored plan opens its session once it starts, so a refusal leaves none behind.
     if !matches!(first, Command::StartPlan { .. } | Command::RefinePlan { .. }) {
@@ -101,15 +86,6 @@ pub async fn print_mode_with(
                 Some(e) => e,
                 None => break,
             },
-            () = async {
-                match &spend {
-                    Some(s) => s.changed.notified().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                stop_over_cap(&cmd, max_cost, acc.cost + relayed(), &mut capped, &mut code);
-                continue;
-            }
             s = async {
                 match &mut stop {
                     Some(r) => r.recv().await,
@@ -137,7 +113,7 @@ pub async fn print_mode_with(
                 if let Some(p) = session_line(&mut session, s.session_path) {
                     eprintln!("{p}");
                 }
-                stop_over_cap(&cmd, max_cost, acc.cost + relayed(), &mut capped, &mut code);
+                stop_over_cap(&cmd, max_cost, acc.cost, &mut capped, &mut code);
             }
             AgentEvent::ToolSkipped { id } => skipped = Some((id, String::new())),
             AgentEvent::ToolStart { id, name, args, .. } => match &mut skipped {
@@ -189,7 +165,7 @@ pub async fn print_mode_with(
             _ => {}
         }
     }
-    let (cost, exited) = (acc.cost + relayed(), acc.exited);
+    let (cost, exited) = (acc.cost, acc.exited);
     let last = acc.text();
     if !exited {
         eprintln!("mu: agent stopped unexpectedly");
@@ -237,59 +213,20 @@ const NUDGE: &str = "You have not submitted a result. Call the `yield` tool now 
 pub async fn subagent_mode(
     prompt: String,
     output_schema: Option<serde_json::Value>,
-    mirror: bool,
     cmd: UnboundedSender<Command>,
     ev: UnboundedReceiver<AgentEvent>,
     lines: UnboundedReceiver<String>,
 ) -> i32 {
-    // `lines` are the parent's approval answers, one JSON line each (see `relay::spawn_reader`); a
-    // closed stdin means nobody can answer.
-    let (result, code) =
-        run_subagent(prompt, output_schema.is_some(), mirror, cmd, ev, lines, |l| println!("{l}")).await;
+    // `lines` are the parent's steering and approval answers, one JSON line each (see `spawn_reader`
+    // in `run`); a closed stdin means nobody can answer.
+    let (result, code) = run_subagent(prompt, output_schema.is_some(), cmd, ev, lines, |l| println!("{l}")).await;
     println!("{result}");
     code
 }
 
-/// How often a mirrored run sends the lines its session file gained.
-const MIRROR_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// A session file whose lines go to the parent as `entry` lines, in order and each once.
-struct Mirrored {
-    path: std::path::PathBuf,
-    name: String,
-    offset: u64,
-}
-
-impl Mirrored {
-    /// Sends every complete line the file gained since the last call; a partial last line waits.
-    fn flush(&mut self, out: &dyn Fn(serde_json::Value)) {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut buf = Vec::new();
-        let read = std::fs::File::open(&self.path)
-            .and_then(|mut f| f.seek(SeekFrom::Start(self.offset)).and_then(|_| f.read_to_end(&mut buf)));
-        let Some(end) = read.ok().and_then(|_| buf.iter().rposition(|&b| b == b'\n')) else { return };
-        self.offset += end as u64 + 1;
-        for line in buf[..end].split(|&b| b == b'\n') {
-            out(serde_json::json!({"type": "entry", "file": self.name, "line": String::from_utf8_lossy(line)}));
-        }
-    }
-}
-
-async fn next_tick(tick: &mut Option<tokio::time::Interval>) {
-    match tick {
-        Some(t) => {
-            t.tick().await;
-        }
-        None => std::future::pending().await,
-    }
-}
-
-/// `mirror`: the parent asked for the session file over the stream, as `entry` lines instead of a
-/// `session` line.
 pub(crate) async fn run_subagent(
     prompt: String,
     structured: bool,
-    mirror: bool,
     cmd: UnboundedSender<Command>,
     mut ev: UnboundedReceiver<AgentEvent>,
     mut lines: UnboundedReceiver<String>,
@@ -311,20 +248,8 @@ pub(crate) async fn run_subagent(
     let mut stdin_open = true;
     // False once the final turn has ended: a later `steer` line has nobody to read it.
     let mut turn_live = true;
-    let mut mirrored: Option<Mirrored> = None;
-    let mut tick = mirror.then(|| {
-        let mut t = tokio::time::interval(MIRROR_EVERY);
-        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        t
-    });
     loop {
         let e = tokio::select! {
-            _ = next_tick(&mut tick), if mirrored.is_some() => {
-                if let Some(m) = &mut mirrored {
-                    m.flush(&out);
-                }
-                continue;
-            }
             e = ev.recv() => match e {
                 Some(e) => e,
                 None => break,
@@ -387,22 +312,9 @@ pub(crate) async fn run_subagent(
             }
             AgentEvent::Status(s) => {
                 if let (Some(p), None) = (&s.session_path, &session) {
-                    if mirror {
-                        let path = std::path::PathBuf::from(p);
-                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        mirrored = Some(Mirrored { path, name, offset: 0 });
-                    } else {
-                        out(json!({"type": "session", "path": p}));
-                    }
+                    out(json!({"type": "session", "path": p}));
                 }
                 session = s.session_path.or(session);
-            }
-            AgentEvent::ChildEntry { file, line } => {
-                // The child's own lines go first, so its mirror is the first file the parent sees.
-                if let Some(m) = &mut mirrored {
-                    m.flush(&out);
-                }
-                out(json!({"type": "entry", "file": file, "line": line}));
             }
             AgentEvent::Retry { attempt, max_attempts, delay, reason } => {
                 eprintln!("{}", retry_notice(attempt, max_attempts, delay, &reason))
@@ -445,9 +357,6 @@ pub(crate) async fn run_subagent(
             AgentEvent::Exit => break,
             _ => {}
         }
-    }
-    if let Some(m) = &mut mirrored {
-        m.flush(&out);
     }
     if !acc.exited {
         is_error = true;
@@ -503,7 +412,7 @@ mod tests {
         let (etx, erx) = unbounded_channel();
         drop(etx); // the agent task died before sending Exit
         let (_ltx, lrx) = unbounded_channel();
-        assert_eq!(rt.block_on(subagent_mode("x".into(), None, false, ctx, erx, lrx)), 1);
+        assert_eq!(rt.block_on(subagent_mode("x".into(), None, ctx, erx, lrx)), 1);
         let (ctx, _crx) = unbounded_channel();
         let (etx, erx) = unbounded_channel();
         drop(etx);
@@ -568,27 +477,6 @@ mod tests {
     fn the_cost_cap_wins_over_a_stop() {
         let ev = vec![status(5.0, Some("/s/a_b.jsonl")), AgentEvent::Exit];
         assert_eq!(drive(ev, 1, Some(1.0)).0, 1);
-    }
-
-    #[test]
-    fn spend_relayed_to_workers_counts_against_the_cost_cap() {
-        use mu_tools::tools::relay::RelaySpend;
-        let run = |spent: f64, own: f64| {
-            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            let (ctx, mut crx) = unbounded_channel();
-            let (etx, erx) = unbounded_channel();
-            let (_stx, srx) = unbounded_channel();
-            let spend = std::rc::Rc::new(RelaySpend::default());
-            spend.add("job", spent);
-            etx.send(status(own, None)).unwrap();
-            etx.send(AgentEvent::Exit).unwrap();
-            let code =
-                rt.block_on(print_mode_with(Command::Prompt("x".into()), false, ctx, erx, Some(1.0), srx, Some(spend)));
-            (code, std::iter::from_fn(|| crx.try_recv().ok()).any(|c| matches!(c, Command::Cancel)))
-        };
-        assert_eq!(run(0.0, 0.5), (0, false));
-        assert_eq!(run(1.5, 0.0), (1, true), "the workers' spend alone is over the cap");
-        assert_eq!(run(0.75, 0.5), (1, true), "and so is theirs with the run's own");
     }
 
     #[test]
@@ -699,7 +587,7 @@ mod tests {
             etx.send(e).unwrap();
         }
         let (_line_tx, line_rx) = unbounded_channel();
-        let (r, code) = rt.block_on(run_subagent("x".into(), structured, false, ctx, erx, line_rx, |_| {}));
+        let (r, code) = rt.block_on(run_subagent("x".into(), structured, ctx, erx, line_rx, |_| {}));
         let mut cmds = Vec::new();
         while let Ok(c) = crx.try_recv() {
             cmds.push(c);
@@ -717,7 +605,7 @@ mod tests {
             let (ctx, mut crx) = unbounded_channel();
             let (etx, erx) = unbounded_channel();
             let (ltx, lrx) = unbounded_channel();
-            let sub = run_subagent("x".into(), false, false, ctx, erx, lrx, |l| lines.borrow_mut().push(l));
+            let sub = run_subagent("x".into(), false, ctx, erx, lrx, |l| lines.borrow_mut().push(l));
             let feed = async {
                 ltx.send(json!({"type": "steer", "text": "a", "urgent": false}).to_string()).unwrap();
                 ltx.send(json!({"type": "steer", "text": "b", "urgent": true}).to_string()).unwrap();
@@ -771,148 +659,11 @@ mod tests {
         }
         let lines = std::cell::RefCell::new(Vec::new());
         let (_line_tx, line_rx) = unbounded_channel();
-        rt.block_on(run_subagent("x".into(), false, false, ctx, erx, line_rx, |l| lines.borrow_mut().push(l)));
+        rt.block_on(run_subagent("x".into(), false, ctx, erx, line_rx, |l| lines.borrow_mut().push(l)));
         let lines = lines.into_inner();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(lines[0], serde_json::json!({"type": "session", "path": "/s/a.jsonl"}));
         assert_eq!(lines[1]["type"], "tool");
-    }
-
-    /// A session file as a child writes it, in the session directory of a fresh cwd.
-    fn child_session(parent: Option<&Path>, text: &str) -> mu_session::session::file::SessionFile {
-        let mut s = mu_session::session::file::SessionFile::create(&mu_testutil::tmp(), parent).unwrap();
-        s.message(&mu_base::message::Message::user(text));
-        s
-    }
-
-    fn file_lines(p: &Path) -> Vec<String> {
-        std::fs::read_to_string(p).unwrap().lines().map(String::from).collect()
-    }
-
-    fn entry_lines(lines: &[serde_json::Value]) -> Vec<String> {
-        lines.iter().filter(|l| l["type"] == "entry").map(|l| l["line"].as_str().unwrap().to_string()).collect()
-    }
-
-    #[test]
-    fn a_mirrored_run_sends_its_session_file_as_entries_and_no_session_line() {
-        mu_testutil::home();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let mut s = child_session(None, "first");
-        let (path, name) = (s.path.clone(), s.path.file_name().unwrap().to_string_lossy().into_owned());
-        let (ctx, _crx) = unbounded_channel();
-        let (etx, erx) = unbounded_channel();
-        let (_line_tx, line_rx) = unbounded_channel();
-        let lines = std::cell::RefCell::new(Vec::new());
-        let driver = async {
-            etx.send(status(0.0, path.to_str())).unwrap();
-            mu_testutil::wait_until("the interval flush", || lines.borrow().len() >= 3).await;
-            let before = lines.borrow().len();
-            assert_eq!(before, 3, "title slot, header and the first message went out on the interval");
-            s.message(&mu_base::message::Message::user("second"));
-            etx.send(AgentEvent::Exit).unwrap();
-            before
-        };
-        let run = run_subagent("x".into(), false, true, ctx, erx, line_rx, |l| lines.borrow_mut().push(l));
-        let (before, _) = rt.block_on(async { tokio::join!(driver, run) });
-        let lines = lines.into_inner();
-        assert_eq!(lines.len(), before + 1, "the line written just before exit is not lost: {lines:?}");
-        assert!(lines.iter().all(|l| l["type"] == "entry" && l["file"] == name.as_str()), "{lines:?}");
-        assert_eq!(entry_lines(&lines), file_lines(&path));
-        assert_eq!(entry_lines(&lines)[0].len(), 255, "the title slot is the first line");
-    }
-
-    #[test]
-    fn forwarded_child_entries_are_written_out_after_this_runs_own_lines() {
-        mu_testutil::home();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let s = child_session(None, "mine");
-        let path = s.path.clone();
-        let (ctx, _crx) = unbounded_channel();
-        let (etx, erx) = unbounded_channel();
-        let (_line_tx, line_rx) = unbounded_channel();
-        for e in [
-            status(0.0, path.to_str()),
-            AgentEvent::ChildEntry { file: "g.jsonl".into(), line: "{\"a\":1}".into() },
-            AgentEvent::Exit,
-        ] {
-            etx.send(e).unwrap();
-        }
-        let lines = std::cell::RefCell::new(Vec::new());
-        rt.block_on(run_subagent("x".into(), false, true, ctx, erx, line_rx, |l| lines.borrow_mut().push(l)));
-        let lines = lines.into_inner();
-        let own = file_lines(&path).len();
-        assert_eq!(lines.len(), own + 1, "{lines:?}");
-        assert!(lines[..own].iter().all(|l| l["file"] != "g.jsonl"));
-        assert_eq!(lines[own], json!({"type": "entry", "file": "g.jsonl", "line": "{\"a\":1}"}));
-        // Unmirrored, a forwarded line still goes out unchanged.
-        let (ctx, _crx) = unbounded_channel();
-        let (etx, erx) = unbounded_channel();
-        let (_line_tx, line_rx) = unbounded_channel();
-        for e in [AgentEvent::ChildEntry { file: "g.jsonl".into(), line: "x".into() }, AgentEvent::Exit] {
-            etx.send(e).unwrap();
-        }
-        let lines = std::cell::RefCell::new(Vec::new());
-        rt.block_on(run_subagent("x".into(), false, false, ctx, erx, line_rx, |l| lines.borrow_mut().push(l)));
-        assert_eq!(lines.into_inner(), [json!({"type": "entry", "file": "g.jsonl", "line": "x"})]);
-    }
-
-    #[test]
-    fn two_levels_of_mirroring_reach_the_top_parent_and_the_cost_scan() {
-        use mu_session::session::tree_cost::TreeCost;
-        use mu_tools::tools::subagent::{ChildCmd, Mirror, run_child_observed};
-        mu_testutil::home();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let root = child_session(None, "root");
-        let kid = child_session(Some(&root.path), "kid");
-        // The grandchild ran in a directory of its own.
-        let grand = child_session(Some(&kid.path), "grand");
-        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
-        let (ctx, _crx) = unbounded_channel();
-        let (etx, erx) = unbounded_channel();
-        let (_line_tx, line_rx) = unbounded_channel();
-        etx.send(status(0.0, kid.path.to_str())).unwrap();
-        for l in file_lines(&grand.path) {
-            etx.send(AgentEvent::ChildEntry { file: name(&grand.path), line: l }).unwrap();
-        }
-        etx.send(AgentEvent::Exit).unwrap();
-        let sent = std::cell::RefCell::new(Vec::new());
-        rt.block_on(run_subagent("x".into(), false, true, ctx, erx, line_rx, |l| sent.borrow_mut().push(l)));
-        let stream: String = sent.into_inner().iter().map(|l| format!("{l}\n")).collect();
-
-        let dir = mu_testutil::tmp();
-        std::fs::write(dir.join("stream.ndjson"), stream).unwrap();
-        let exe = dir.join("fake-mu");
-        let body = format!(
-            "#!/bin/sh\ncat '{}'\necho '{{\"type\":\"result\",\"text\":\"ok\"}}'\n",
-            dir.join("stream.ndjson").display()
-        );
-        mu_testutil::write_executable(&exe, body);
-        let top_cwd = mu_testutil::tmp();
-        let started = std::cell::RefCell::new(Vec::new());
-        let out = tokio::task::LocalSet::new().block_on(
-            &rt,
-            run_child_observed(
-                ChildCmd::Local(exe),
-                &top_cwd,
-                &json!({"parentSession": root.path.to_string_lossy()}),
-                &tokio_util::sync::CancellationToken::new(),
-                |_, _| {},
-                |p| started.borrow_mut().push(p.to_string()),
-                |_| {},
-                None,
-                Mirror::Write,
-                None,
-            ),
-        );
-        assert!(out.ok && out.text == "ok", "{}", out.text);
-        let beside = mu_common::paths::session_dir(&top_cwd);
-        let (kid_mirror, grand_mirror) = (beside.join(name(&kid.path)), beside.join(name(&grand.path)));
-        assert_eq!(*started.borrow(), [kid_mirror.to_string_lossy()]);
-        assert_eq!(file_lines(&kid_mirror), file_lines(&kid.path));
-        assert_eq!(file_lines(&grand_mirror), file_lines(&grand.path));
-        let mut t = TreeCost::default();
-        t.poll(Some(&root.path), &[(kid_mirror.clone(), false)]);
-        assert!(t.costs().contains_key(&grand_mirror) && t.costs().contains_key(&kid_mirror), "{:?}", t.costs());
     }
 
     #[test]
@@ -960,7 +711,7 @@ mod tests {
             }
         };
         let (_line_tx, line_rx) = unbounded_channel();
-        let (_, r) = tokio::join!(agent_side, run_subagent("go".into(), structured, false, ctx, rx, line_rx, |_| {}));
+        let (_, r) = tokio::join!(agent_side, run_subagent("go".into(), structured, ctx, rx, line_rx, |_| {}));
         r
     }
 

@@ -35,7 +35,7 @@ worker=(-- env CARGO_BUILD_JOBS="${MU_MAINT_OFFLOAD_JOBS:-2}" MU_BUILD_SHA="$sha
 
 cmd_build() {
   local b fetch=()
-  for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory mu-remote; do
+  for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory; do
     fetch+=(--fetch "target/release/$b")
   done
   offload_run "${fetch[@]}" "${worker[@]}" bash -ec '

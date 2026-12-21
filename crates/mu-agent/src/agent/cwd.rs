@@ -35,7 +35,7 @@ impl Agent {
     }
 
     fn restores_cwd(&self) -> bool {
-        self.ports.providers.cfg().mu.cwd.restore && !self.tools.mirror && self.cwd != self.origin_cwd
+        self.ports.providers.cfg().mu.cwd.restore && self.cwd != self.origin_cwd
     }
 
     /// `/new`: back to the directory the agent started in, unless `[cwd] restore` is off.
@@ -87,10 +87,6 @@ impl Agent {
                 return false;
             }
         };
-        if self.tools.mirror {
-            self.error("the working directory cannot change in a session a parent mirrors");
-            return false;
-        }
         if new == self.cwd || std::fs::canonicalize(&self.cwd).is_ok_and(|c| c == new) {
             if why != Why::Resume {
                 self.notice(format!("already in {}", new.display()));

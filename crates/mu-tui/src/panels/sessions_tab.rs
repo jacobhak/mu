@@ -424,8 +424,6 @@ mod tests {
             note: None,
             session: Some(PathBuf::from("/s/sub.jsonl")),
             model: None,
-            changes: None,
-            progress: None,
             ports: Vec::new(),
             call: None,
             result_line: None,

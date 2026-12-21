@@ -26,7 +26,7 @@ pub struct CostLedger {
 
 impl CostLedger {
     /// Records one assistant response, pricing it now if the table knows the model. `usage.cost`
-    /// is filled in when priced; a cost already set (a relayed reply the parent priced) is kept.
+    /// is filled in when priced; a cost already set is kept.
     pub fn record(&mut self, provider: &str, model: &str, usage: &mut Usage) {
         if usage.cost.total == 0.0 {
             let id = priced_id(provider, model);
@@ -41,7 +41,7 @@ impl CostLedger {
         self.tokens_out += usage.output;
     }
 
-    /// Fills `usage.cost` from the price table, for a relayed reply the child cannot price itself.
+    /// Fills `usage.cost` from the price table, for a reply whose usage carries no price.
     pub fn price(provider: &str, model: &str, usage: &mut Usage) {
         if let Some(c) = pricing::cost(&priced_id(provider, model), usage) {
             usage.cost = c;

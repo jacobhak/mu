@@ -694,6 +694,75 @@ fn a_terminal_call_is_sized_and_fed_by_the_client() {
     assert!(seen.iter().any(|v| v["event"]["Event"].get("ToolEnd").is_some()));
 }
 
+fn ssh_client(here: &Path, far: &Path, cwd: &Path) -> impl Fn() -> Command {
+    let ssh = here.join("ssh");
+    std::fs::write(here.join("config.toml"), "[remote.far]\nhost = 'box'\n").unwrap();
+    mu_testutil::write_executable(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 2 ]; do shift; done
+[ "$1" = box ] || exit 255
+export HOME='{far}' MU_HOME='{far}' MU_TEST_HOME='{far}' PATH='{bin}':"$PATH"
+cd "$HOME"
+exec /bin/sh -c "$2"
+"#,
+            far = far.display(),
+            bin = Path::new(env!("CARGO_BIN_EXE_mu")).parent().unwrap().display()
+        ),
+    );
+    move || {
+        let mut cmd = mu(here, cwd);
+        cmd.env("PATH", std::env::var_os("PATH").unwrap()).env("MU_SSH_PROGRAM", &ssh).env_remove("PI_PROFILE");
+        cmd
+    }
+}
+
+#[test]
+fn a_named_remote_starts_and_rejoins_an_agent_in_its_existing_directory() {
+    let (far, repo) = fixture();
+    let (here, cwd) = fixture();
+    let dir = repo.join("agent's folder");
+    std::fs::create_dir(&dir).unwrap();
+    let client = ssh_client(&here, &far, &cwd);
+    let run = |args: &[&str]| {
+        let output = client().arg("remote").args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let row: Value =
+        serde_json::from_str(&run(&["new", "far", "--model", MODEL, "--dir", dir.to_str().unwrap()])).unwrap();
+    let id = row["id"].as_str().unwrap();
+    let listing = run(&["rows", "far"]);
+    let rows: Vec<Value> = listing.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows[0]["list_complete"], true);
+    assert_eq!(rows[1]["cwd"], dir.to_str().unwrap());
+    assert_eq!(rows[1]["attach"], row["attach"]);
+    assert_eq!(
+        row["attach"],
+        json!([std::fs::canonicalize(env!("CARGO_BIN_EXE_mu")).unwrap(), "remote", "connect", "far", id])
+    );
+    assert!(agent_list(&here, &cwd).is_empty());
+    for _ in 0..2 {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut pipe = client()
+            .args(["remote", "connect", "far", id])
+            .stdin(Stdio::from(OwnedFd::from(theirs.try_clone().unwrap())))
+            .stdout(Stdio::from(OwnedFd::from(theirs)))
+            .spawn()
+            .unwrap();
+        let mut c = Client::over(Box::new(BufReader::new(ours.try_clone().unwrap())), Box::new(ours));
+        c.hello();
+        c.until(caught_up);
+        c.send(&ClientLine::Detach);
+        drop(c);
+        assert!(pipe.wait().unwrap().success());
+    }
+    run(&["stop", "far", id]);
+}
+
 #[test]
 fn move_resumes_a_closed_remote_session_in_a_fresh_local_checkout() {
     let (far, repo) = fixture();
@@ -726,14 +795,7 @@ fn move_resumes_a_closed_remote_session_in_a_fresh_local_checkout() {
     let reason = String::from_utf8_lossy(&failed.stderr);
     assert!(reason.contains("destination copy archived"), "{reason}");
     assert!(original.exists());
-    let host = json!({"remote":"far","host":["env",format!("MU_TEST_HOME={}",far.display()),format!("MU_HOME={}",far.display()),format!("HOME={}",far.display()),env!("CARGO_BIN_EXE_mu"),"host","--stdio"]});
-    std::fs::write(here.join("config.toml"), format!("[sessions]\nsources = [[\"printf\", '%s', '{host}']]\n"))
-        .unwrap();
-    let out = mu(&here, &cwd)
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .args(["move", id, "local", "--from", "far", "--json"])
-        .output()
-        .unwrap();
+    let out = ssh_client(&here, &far, &cwd)().args(["move", id, "local", "--from", "far", "--json"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let mut dest = Client::connect(&here.join(format!("run/{id}.sock")));
     dest.hello();
@@ -919,7 +981,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":39,\"min_wire\":26,\"launcher\":2,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":40,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -1806,6 +1868,36 @@ fn an_agent_with_a_state_key_file_starts_unlocked_and_a_wrong_key_stops_it() {
 fn locked_rows_at(home: &Path, cwd: &Path) -> (Value, Value) {
     let rows = agent_list(home, cwd);
     (rows[0]["locked"].clone(), rows[0]["waiting"].clone())
+}
+
+#[test]
+fn an_unlocked_agent_can_delegate_with_sealed_credentials() {
+    let (base, seen) = super::modes::task_model("sealed child reply");
+    let key = identity(5, None);
+    let far = ssh_far(&key);
+    let auth = far.remote.join("auth.json");
+    std::fs::write(far.remote.join("models.toml"), format!("[sets.main]\ndefault = '{MODEL}'\n")).unwrap();
+    std::fs::copy(home_with_key(&base).join("auth.json"), &auth).unwrap();
+    let old = first_attach(&far, &key);
+    assert!(mu_common::sealed::is_sealed(&std::fs::read(&auth).unwrap()));
+    let agent = restart_locked(&far, old);
+    let client = ssh_client(&far.client, &far.remote, &far.cwd);
+    let mut cmd = client();
+    cmd.arg("--state-key").arg(&key.private).arg("--attach").arg(format!(
+        "'{}' remote connect far {}",
+        env!("CARGO_BIN_EXE_mu"),
+        agent.session
+    ));
+    let mut term = Term::spawn(cmd);
+    term.wait_for("is unlocked");
+    term.wait_for("type here");
+    term.command("delegate it");
+    wait_until("the parent to receive the child reply", || {
+        seen.lock().unwrap().iter().any(|r| r.contains("sealed child reply") && r.contains("delegate it"))
+    });
+    assert!(!super::modes::child_requests(&seen.lock().unwrap()).is_empty());
+    term.command("/detach");
+    assert!(term.wait_exit().success());
 }
 
 #[test]

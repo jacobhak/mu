@@ -1432,8 +1432,6 @@ fn job(
         note: note.map(Into::into),
         session: None,
         model: None,
-        changes: None,
-        progress: None,
         ports,
         call: Some(format!("call-{name}")),
         result_line: None,

@@ -303,7 +303,7 @@ impl Agent {
             quota.set_paused(self.quota_idle());
             quota.set_provider(&self.quota_key());
         }
-        if !self.gateway_idle() && !self.model.pricing_checked && !self.ports.providers.is_relayed() {
+        if !self.gateway_idle() && !self.model.pricing_checked {
             self.model.pricing_checked = true;
             tokio::task::spawn_local(pricing::refresh(self.ports.providers.gateway_prices()));
         }

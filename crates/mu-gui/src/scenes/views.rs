@@ -1,5 +1,5 @@
-//! Scenes of the views area (`mu-gui --shots`): the review, the document and plan, the files, the jobs (wide, with a
-//! result's diff, and in a bar), a subagent's transcript, a tool's full output and the memory editor. Each draws the
+//! Scenes of the views area (`mu-gui --shots`): the review, the document and plan, the files, the jobs (wide and
+//! in a bar), a subagent's transcript, a tool's full output and the memory editor. Each draws the
 //! view code over the state its own type holds, built from the events and records the agent sends.
 use super::{Build, Scene, fixtures};
 use crate::theme::Theme;
@@ -19,7 +19,7 @@ use crate::views::{dim, meta, separator};
 use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Window, div};
-use mu_base::events::{AgentEvent, JobChanges, JobKind, SubagentState, SubagentStatus};
+use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::message::Message;
 use mu_front::block::parts::Fact;
 use mu_front::block::{Block, BlockId, Tone, ToolBlock};
@@ -61,7 +61,6 @@ pub fn scenes() -> Vec<Scene> {
         scene("plan, pinned without one", W, false, plan_none),
         scene("files: recent and outline", W, false, files),
         scene("jobs, wide", W, false, jobs_wide),
-        scene("jobs, a result's diff", W, false, jobs_diff),
         scene("jobs, in a bar", NARROW, false, jobs_narrow),
         scene("subagent transcript", W, false, subagent_tile),
         scene("tool's full output", W, false, output_tile),
@@ -181,8 +180,6 @@ fn status(name: &str, agent: &str, kind: JobKind, state: SubagentState, secs: u6
         session: ((kind == JobKind::Subagent && done) || name == "CheckMacOS")
             .then(|| PathBuf::from(format!("/s/{name}.jsonl"))),
         model: Some("claude-sonnet-5".into()),
-        changes: None,
-        progress: None,
         ports: Vec::new(),
         call: None,
         result_line: None,
@@ -190,20 +187,17 @@ fn status(name: &str, agent: &str, kind: JobKind, state: SubagentState, secs: u6
 }
 
 /// The jobs of a session: two running (a subagent, and a bash job listening on a port), a finished subagent with its
-/// cost, a failed one, and a finished worker whose result is not applied yet.
+/// cost and a failed one.
 fn job_list() -> Vec<SubagentStatus> {
     let mut dev = status("vite dev", "bash", JobKind::Bash, SubagentState::Running, 160);
     dev.ports = vec![5173];
     dev.last = "VITE v7.0.0 ready in 412 ms".into();
     dev.task = "npm run dev".into();
-    let mut worker = status("FixAttach", "task", JobKind::Subagent, SubagentState::Done, 220);
-    worker.changes = Some(JobChanges { r#ref: "r1".into(), base: "b0".into(), applied: false });
     vec![
         status("CheckMacOS", "task", JobKind::Subagent, SubagentState::Running, 220),
         dev,
         status("ReviewDiff", "scout", JobKind::Subagent, SubagentState::Done, 72),
         status("FindCallers", "scout", JobKind::Subagent, SubagentState::Failed, 12),
-        worker,
     ]
 }
 
@@ -221,18 +215,8 @@ fn jobs_wide(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     jobs::view(&ctx(t), true, &job_rows(), &st)
 }
 
-fn jobs_diff(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    let mut st = State { at: 4, ..State::default() };
-    st.show_diff(
-        "diff --git a/src/run/attach.rs b/src/run/attach.rs\n@@ -370,3 +370,4 @@\n-        if old.who == hello.client {\n+        let same = !hello.client.is_empty() && old.who == hello.client;\n+        if same {"
-            .into(),
-    );
-    st.mode = Mode::Diff;
-    jobs::view(&ctx(t), true, &job_rows(), &st)
-}
-
 fn jobs_narrow(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
-    let st = State { at: 1, mode: Mode::Forwarded, diff: None };
+    let st = State { at: 1, mode: Mode::Forwarded };
     jobs::view(&ctx(t), false, &job_rows(), &st)
 }
 
@@ -269,7 +253,7 @@ fn subagent_tile(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
 fn output_tile(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let mut v = fixtures::view(Vec::<AgentEvent>::new());
     let id: BlockId = v.local(Block::Tool(ToolBlock::Bash {
-        command: "cargo test -p mu-front host::results".into(),
+        command: "cargo test -p mu-front host::sessions".into(),
         output: (1..=24).map(|i| format!("test case_{i:02} ... ok")).collect(),
         tone: Tone::Success,
         facts: vec![Fact::Exit(0), Fact::Wall(12.4)],

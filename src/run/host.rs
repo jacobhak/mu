@@ -33,7 +33,7 @@ pub fn run(sources: bool) -> Result<i32> {
         plugins.set_interactive();
         let mut host = LocalHost::new(providers, ctx, plugins.clone(), cwd);
         if sources {
-            host = host.with_session_sources(cfgs.mu.sessions.effective_sources());
+            host = host.with_session_sources(cfgs.mu.session_sources());
         }
         let host = Rc::new(host);
         let code = serve(host, tokio::io::stdin(), tokio::io::stdout()).await;

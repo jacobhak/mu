@@ -104,20 +104,6 @@ pub async fn snapshot_tree(cwd: &Path) -> Result<String, String> {
     res.map(|s| s.trim().to_string())
 }
 
-/// Deletes every ref under `prefix` whose commit is older than `max_age`.
-pub async fn prune_refs(root: &Path, prefix: &str, max_age: Duration) -> Result<(), GitError> {
-    let listing = git(root, &["for-each-ref", "--format=%(committerdate:unix) %(refname)", prefix], None).await?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    for line in listing.lines() {
-        let Some((when, name)) = line.split_once(' ') else { continue };
-        let Ok(when) = when.parse::<u64>() else { continue };
-        if now.saturating_sub(when) > max_age.as_secs() {
-            git(root, &["update-ref", "-d", name], None).await?;
-        }
-    }
-    Ok(())
-}
-
 /// The top level of the working tree `cwd` is in.
 pub async fn repo_root(cwd: &Path) -> Result<PathBuf, GitError> {
     git(cwd, &["rev-parse", "--show-toplevel"], None).await.map(|s| PathBuf::from(s.trim()))
@@ -215,25 +201,6 @@ mod tests {
             assert_eq!(main_checkout(&outside).await, outside.path());
             assert!(repo_root(&outside).await.is_err());
         });
-    }
-
-    #[test]
-    fn prune_refs_deletes_old_refs_and_keeps_recent_ones() {
-        use mu_testutil::{block_on, repo, sh};
-        let dir = repo();
-        let tree = sh(&dir, &["rev-parse", "HEAD^{tree}"]);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        for (name, days) in [("refs/mu/result/old", 15), ("refs/mu/result/new", 1)] {
-            let out = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree.trim(), "-m", "x"])
-                .env("GIT_COMMITTER_DATE", format!("{} +0000", now - days * 86400))
-                .current_dir(&dir)
-                .output()
-                .unwrap();
-            sh(&dir, &["update-ref", name, String::from_utf8_lossy(&out.stdout).trim()]);
-        }
-        block_on(prune_refs(&dir, "refs/mu/result/", Duration::from_secs(14 * 86400))).unwrap();
-        assert_eq!(sh(&dir, &["for-each-ref", "--format=%(refname)", "refs/mu/result/"]).trim(), "refs/mu/result/new");
     }
 
     #[test]

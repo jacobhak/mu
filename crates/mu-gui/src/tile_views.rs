@@ -37,7 +37,6 @@ use mu_base::events::Command;
 use mu_front::block::Block;
 use mu_front::child::ChildThen;
 use mu_front::composer::Field;
-use mu_front::host::results::{Applied, ResultArgs};
 use mu_front::host::review::{Changes, DiffArgs, FILES_OUTLINE, OutlineArgs, OutlineLine, REVIEW_DIFF};
 use mu_front::keymap::{self, Keymap};
 use mu_front::keys::Mods;
@@ -773,8 +772,6 @@ impl TileView {
             }
             JobOutcome::Kill(name) => self.confirm_kill(name, window, cx),
             JobOutcome::KillAll { running } => self.confirm_kill_all(running, window, cx),
-            JobOutcome::Diff { result, .. } => self.load_diff(result, cx),
-            JobOutcome::Apply { job, result } => self.confirm_apply(job, result, window, cx),
             JobOutcome::OpenPorts { ports, .. } => {
                 let Some(lowest) = ports.iter().copied().min() else {
                     return self.tell(Note::info("This job listens on no port."), cx);
@@ -804,59 +801,6 @@ impl TileView {
         )
         .cancel("Keep Running");
         crate::ux::confirm(window, cx, alert, move |this, yes, _, cx| this.kill_jobs(Some(name), yes, cx));
-    }
-
-    /// `a`: applies the result once a native alert says so.
-    fn confirm_apply(&mut self, job: String, result: ResultArgs, window: &mut Window, cx: &mut Context<Self>) {
-        let alert = crate::ux::Alert::new(
-            format!("Apply the result of {job}?"),
-            "Its changes are merged into the branch on the host with a three-way merge.",
-            "Apply",
-        );
-        crate::ux::confirm(window, cx, alert, move |this, yes, _, cx| this.apply(result, yes, cx));
-    }
-
-    /// `d`: the finished job's diff, read from the host, is what the jobs view shows below its table.
-    fn load_diff(&mut self, result: ResultArgs, cx: &mut Context<Self>) {
-        let Some(host) = self.host(cx) else {
-            return self.tell(Note::error("This view has no host to read the diff from."), cx);
-        };
-        let task = cx.spawn(async move |this, cx| {
-            let diff = jobs::load_diff(&host, &result).await;
-            ux::gone::update(&this, cx, |this, cx| {
-                match diff {
-                    Ok(d) => this.jobs.show_diff(d),
-                    Err(e) => this.tell(Note::error(format!("The diff cannot be read: {e}")), cx),
-                }
-                cx.notify();
-            });
-        });
-        self.tasks.push(task);
-    }
-
-    /// `a`: the finished job's result is applied to the branch on the host, with a three-way merge.
-    fn apply(&mut self, result: ResultArgs, yes: Confirmed, cx: &mut Context<Self>) {
-        let Some(host) = self.host(cx) else {
-            return self.tell(Note::error("This view has no host to apply the result on."), cx);
-        };
-        let task = cx.spawn(async move |this, cx| {
-            let applied: Result<Applied, String> = jobs::apply(&host, &result, yes).await;
-            ux::gone::update(&this, cx, |this, cx| {
-                let note = match applied {
-                    Ok(a) if a.conflicts.is_empty() => {
-                        Note::info(format!("Applied {}.", crate::ux::copy::count(a.files, "file", "files")))
-                    }
-                    Ok(a) => Note::error(format!(
-                        "Applied {}; conflicts in {}.",
-                        crate::ux::copy::count(a.files, "file", "files"),
-                        a.conflicts.join(", ")
-                    )),
-                    Err(e) => Note::error(format!("The result cannot be applied: {e}")),
-                };
-                this.tell(note, cx);
-            });
-        });
-        self.tasks.push(task);
     }
 
     /// The memory editor's buttons: Save writes the text to the host; Open in External Editor runs the editor.

@@ -18,13 +18,11 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
 use crate::permissions::Permissions;
-use crate::tools::relay::RelayServer;
 use crate::tools::subagent::{
-    BackgroundResult, ChildCmd, ChildControl, Mirror, Outcome, RESULT_PREVIEW_CHARS, WorkerLaunch, prepare_launch,
-    preview_result, run_child_controlled,
+    BackgroundResult, ChildControl, Outcome, RESULT_PREVIEW_CHARS, preview_result, run_child_controlled,
 };
 use crate::tools::task::MAX_TASKS;
-use mu_base::events::{AgentEvent, EventTx, JobChanges, JobKind, SubagentState, SubagentStatus};
+use mu_base::events::{AgentEvent, EventTx, JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text;
 use mu_base::tool::BashMeta;
 
@@ -302,10 +300,6 @@ enum Work {
         /// The child's session file, once it has opened it.
         session: Option<PathBuf>,
         model: Option<String>,
-        /// What a launched worker left, once it has finished.
-        changes: Option<JobChanges>,
-        /// The remote's latest start step, until the worker is connected.
-        progress: Option<String>,
         /// The last `RECENT_TOOLS` tool calls, as "name summary".
         recent: VecDeque<String>,
         /// Lines for the child's stdin (steering); `None` for a job that takes none.
@@ -314,8 +308,6 @@ enum Work {
         sent: u32,
         /// The task payload, kept while the job waits to start.
         payload: Option<Value>,
-        /// Runs on a remote worker.
-        launched: bool,
         /// The session this job continues (`task` with `resume`).
         resumes: Option<PathBuf>,
     },
@@ -338,13 +330,10 @@ impl Work {
             tools: 0,
             session: None,
             model: None,
-            changes: None,
-            progress: None,
             recent: VecDeque::new(),
             steer: None,
             sent: 0,
             payload: None,
-            launched: false,
             resumes: None,
         }
     }
@@ -414,8 +403,6 @@ pub struct SpawnOpts {
     pub after: Vec<String>,
     /// Time limit: the subagent is told to wrap up, and cancelled two minutes later.
     pub timeout: Option<Duration>,
-    /// Run on a worker through this launcher instead of here.
-    pub launch: Option<WorkerLaunch>,
     /// The tool call that started this job.
     pub call: Option<String>,
 }
@@ -770,11 +757,9 @@ impl JobsHandle {
             .iter()
             .filter(|j| j.listed)
             .map(|j| {
-                let (tools, note, session, model, changes, progress) = match &j.work {
-                    Work::Subagent { tools, session, model, changes, progress, .. } => {
-                        (*tools, None, session.clone(), model.clone(), changes.clone(), progress.clone())
-                    }
-                    Work::Bash { note, .. } => (0, note.clone(), None, None, None, None),
+                let (tools, note, session, model) = match &j.work {
+                    Work::Subagent { tools, session, model, .. } => (*tools, None, session.clone(), model.clone()),
+                    Work::Bash { note, .. } => (0, note.clone(), None, None),
                 };
                 SubagentStatus {
                     name: j.spec.id.clone(),
@@ -791,8 +776,6 @@ impl JobsHandle {
                     note,
                     session,
                     model,
-                    changes,
-                    progress,
                     ports: j.ports.clone(),
                     call: j.spec.call.clone(),
                     result_line: j.result_line.clone(),
@@ -1046,8 +1029,7 @@ impl JobsHandle {
     }
 
     /// Queues a subagent job; it starts as soon as the jobs in `opts.after` have succeeded and fewer
-    /// than `MAX_TASKS` run. `exe` is this executable, which runs the child unless `opts.launch`
-    /// sends it to a worker (prepared when the job starts).
+    /// than `MAX_TASKS` run. `exe` is this executable, which runs the child.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         self: &Rc<Self>,
@@ -1058,71 +1040,30 @@ impl JobsHandle {
         payload: Value,
         perms: Rc<Permissions>,
         artifacts: PathBuf,
-        mirror: Mirror,
-        relay: Option<RelayServer>,
         opts: SpawnOpts,
     ) {
         let cancel = CancellationToken::new();
         let child_cancel = cancel.clone();
         let label = format!("{id} ({agent})");
-        let SpawnOpts { after, timeout, launch, call } = opts;
+        let SpawnOpts { after, timeout, call } = opts;
         let (stx, srx) = unbounded_channel::<String>();
-        let job_id = id.clone();
         let spec =
             Spec { id, agent, cwd: cwd.clone(), task: command_line(payload["task"].as_str().unwrap_or("")), call };
         let mut work = Work::subagent();
-        if let Work::Subagent { steer, payload: kept, launched, resumes, .. } = &mut work {
+        if let Work::Subagent { steer, payload: kept, resumes, .. } = &mut work {
             *steer = Some(stx);
             *kept = Some(payload.clone());
-            *launched = launch.is_some();
             *resumes = payload["resume"].as_str().map(PathBuf::from);
         }
         let me = self.clone();
         let start: StartFn = Box::new(move |seq, payload| {
             Box::pin(async move {
-                let mut child = match &launch {
-                    None => ChildCmd::Local(exe),
-                    Some(on) => match prepare_launch(on, &cwd, &job_id).await {
-                        Ok(l) => ChildCmd::Launched(l),
-                        Err(text) => return Finished { ok: false, text, note: None, meta: None },
-                    },
-                };
-                if let ChildCmd::Launched(l) = &mut child {
-                    let me = me.clone();
-                    l.on_progress(move |p| {
-                        if let Some(mut j) = me.job_mut(seq)
-                            && let Work::Subagent { progress, .. } = &mut j.work
-                        {
-                            *progress = p.map(str::to_string);
-                        }
-                        me.emit();
-                    });
-                }
                 let control = ChildControl { steer: Some(srx), timeout };
-                let out = me
-                    .run_subagent(
-                        seq,
-                        child,
-                        &cwd,
-                        &payload,
-                        &child_cancel,
-                        |_, _| {},
-                        &perms,
-                        &label,
-                        mirror,
-                        relay.as_ref(),
-                        control,
-                    )
-                    .await;
+                let out =
+                    me.run_subagent(seq, &exe, &cwd, &payload, &child_cancel, |_, _| {}, &perms, &label, control).await;
                 // `run_child` already says "cancelled" when a cancelled child produced no result; a child
                 // that finished before the kill landed keeps its real result.
                 let text = preview_result(&out.text, &cwd, || crate::tools::Tools::next_artifact_in(&artifacts));
-                if let Some(c) = out.changes
-                    && let Some(mut j) = me.job_mut(seq)
-                    && let Work::Subagent { changes, .. } = &mut j.work
-                {
-                    *changes = Some(c);
-                }
                 Finished { ok: out.ok, text, note: None, meta: None }
             })
         });
@@ -1150,7 +1091,6 @@ impl JobsHandle {
         cancel: &CancellationToken,
         on_tool: impl FnMut(&str, &str),
         perms: Rc<Permissions>,
-        mirror: Mirror,
     ) -> Outcome {
         let id = self.unique_id(id);
         let own = cancel.child_token();
@@ -1162,21 +1102,8 @@ impl JobsHandle {
             call: None,
         };
         let seq = self.start(spec, Work::subagent(), String::new(), own.clone(), false, true);
-        let out = self
-            .run_subagent(
-                seq,
-                ChildCmd::Local(exe.to_path_buf()),
-                cwd,
-                payload,
-                &own,
-                on_tool,
-                &perms,
-                "review",
-                mirror,
-                None,
-                ChildControl::default(),
-            )
-            .await;
+        let out =
+            self.run_subagent(seq, exe, cwd, payload, &own, on_tool, &perms, "review", ChildControl::default()).await;
         self.complete(seq, Finished { ok: out.ok, text: String::new(), note: None, meta: None }, true);
         out
     }
@@ -1187,19 +1114,17 @@ impl JobsHandle {
     async fn run_subagent(
         &self,
         seq: u64,
-        child: ChildCmd,
+        exe: &Path,
         cwd: &Path,
         payload: &Value,
         cancel: &CancellationToken,
         mut on_tool: impl FnMut(&str, &str),
         perms: &Rc<Permissions>,
         from: &str,
-        mirror: Mirror,
-        relay: Option<&RelayServer>,
         control: ChildControl,
     ) -> Outcome {
         run_child_controlled(
-            child,
+            exe,
             cwd,
             payload,
             cancel,
@@ -1235,8 +1160,6 @@ impl JobsHandle {
                 self.emit();
             },
             Some(&|r| perms.forward(&self.events, from, r)),
-            mirror,
-            relay,
             control,
         )
         .await
@@ -1486,12 +1409,9 @@ impl JobsHandle {
     pub fn resumable(&self, id: &str) -> Result<Resumable, String> {
         let jobs = self.inner.borrow();
         let Some(j) = jobs.iter().find(|j| j.spec.id == id) else { return Err(format!("no job `{id}`")) };
-        let Work::Subagent { session, launched, .. } = &j.work else { return Err(format!("`{id}` is a bash job")) };
+        let Work::Subagent { session, .. } = &j.work else { return Err(format!("`{id}` is a bash job")) };
         if j.state.is_active() {
             return Err(format!("`{id}` is still running; message it with job_send"));
-        }
-        if *launched {
-            return Err(format!("`{id}` ran on a remote worker; only local subagents can be resumed"));
         }
         let Some(session) = session.clone() else { return Err(format!("`{id}` has no session to continue")) };
         let other = jobs.iter().find(|o| {
@@ -2001,8 +1921,6 @@ pub(crate) mod tests {
                     serde_json::json!({"task": "find  x\nnow"}),
                     Rc::default(),
                     base.join("artifacts"),
-                    Mirror::Off,
-                    None,
                     SpawnOpts { call: Some("call-1".into()), ..SpawnOpts::default() },
                 );
                 assert_eq!(h.finished().await.len(), 1);
@@ -2044,7 +1962,6 @@ pub(crate) mod tests {
                 &CancellationToken::new(),
                 |n, s| seen.push(format!("{n} {s}")),
                 Rc::default(),
-                Mirror::Off,
             ))
             .await;
         assert_eq!((out.ok, out.text.as_str()), (true, "report"));
@@ -2072,17 +1989,7 @@ pub(crate) mod tests {
                     assert_eq!(h.kill(Some("review")), 1);
                 };
                 let (out, ()) = tokio::join!(
-                    h.run_owned(
-                        "review",
-                        "review-lead",
-                        &exe,
-                        &base,
-                        &payload,
-                        &owner,
-                        |_, _| {},
-                        Rc::default(),
-                        Mirror::Off
-                    ),
+                    h.run_owned("review", "review-lead", &exe, &base, &payload, &owner, |_, _| {}, Rc::default()),
                     killer
                 );
                 assert!(!out.ok && out.text == "cancelled", "{}", out.text);
@@ -2096,17 +2003,7 @@ pub(crate) mod tests {
                     owner.cancel();
                 };
                 let (out, ()) = tokio::join!(
-                    h.run_owned(
-                        "review",
-                        "review-lead",
-                        &exe,
-                        &base,
-                        &payload,
-                        &owner,
-                        |_, _| {},
-                        Rc::default(),
-                        Mirror::Off
-                    ),
+                    h.run_owned("review", "review-lead", &exe, &base, &payload, &owner, |_, _| {}, Rc::default()),
                     canceller
                 );
                 assert!(!out.ok);
@@ -2616,11 +2513,5 @@ pub(crate) mod tests {
             }
         });
         assert_eq!(h.resumable("A").unwrap_err(), "`A` is already being continued by `B`");
-        set("A", &|w| {
-            if let Work::Subagent { launched, .. } = w {
-                *launched = true;
-            }
-        });
-        assert!(h.resumable("A").unwrap_err().contains("remote worker"));
     }
 }

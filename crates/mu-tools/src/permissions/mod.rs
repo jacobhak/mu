@@ -42,26 +42,6 @@ pub enum Access {
     ByArgs,
 }
 
-impl Access {
-    /// The lowercase name a relayed tool's class travels under.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Exec => "exec",
-            Self::ByArgs => "byargs",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "read" => Some(Self::Read),
-            "exec" => Some(Self::Exec),
-            "byargs" => Some(Self::ByArgs),
-            _ => None,
-        }
-    }
-}
-
 /// What the gate decided for one call.
 pub enum Verdict {
     Allow,
@@ -328,19 +308,6 @@ impl Permissions {
             }));
         }
         self.verdict(&gate, &call, name, args)
-    }
-
-    /// What a worker's `web_search` needs from this session, as a network call: `ask` mode prompts
-    /// for it, and the rules for `web_search` apply.
-    pub fn check_relayed_search(&self, cwd: &Path, args: &Value) -> Verdict {
-        let gate = self.gate(cwd);
-        let query = args["query"].as_str().unwrap_or("");
-        let call = classify::Call {
-            subjects: vec![verdict::Subject::new("web_search", query, Capability::Network)],
-            bash: None,
-            bash_dir: cwd.to_path_buf(),
-        };
-        self.verdict(&gate, &call, "web_search", args)
     }
 
     fn verdict(&self, gate: &Gate, call: &classify::Call, name: &str, args: &Value) -> Verdict {

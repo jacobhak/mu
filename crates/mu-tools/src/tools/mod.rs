@@ -1,5 +1,4 @@
 mod ask;
-pub mod changes;
 pub mod chart;
 pub mod diff;
 pub mod docs;
@@ -15,7 +14,6 @@ mod pathnote;
 mod plan;
 mod pr_link;
 pub(crate) mod read;
-pub mod relay;
 mod set_cwd;
 pub(crate) mod shell;
 mod spill;
@@ -75,8 +73,6 @@ pub struct Tools {
     pub output_schema: std::cell::RefCell<Option<Value>>,
     /// The `@role`s the last advertised `task` def offered, which a task's `model` may name.
     pub delegated: std::cell::RefCell<Vec<String>>,
-    /// The model selectors of each custom agent, which a relayed task of that agent may use.
-    pub agent_models: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>>,
     /// Each mode's name, how the model may enter it, its description and whether it is read-only;
     /// filled from the session's modes with the tool definitions.
     pub mode_entry: std::cell::RefCell<Vec<(String, ModelEntry, String, bool)>>,
@@ -88,10 +84,6 @@ pub struct Tools {
     pub(crate) repeats: std::cell::RefCell<std::collections::HashMap<String, (u64, u32)>>,
     /// The session's tool permissions: the gate reads it, `task` hands it to subagents.
     pub permissions: Rc<crate::permissions::Permissions>,
-    /// `[task] launcher` and `[task] launch`: the agent kinds that go through the launcher instead of `mu --headless` here.
-    pub launch: Option<subagent::WorkerLaunch>,
-    /// This process's session file is mirrored by its parent, so its children's lines go there too.
-    pub mirror: bool,
     /// This session's arm of the `[experiment] tools` A/B test; `None` when it is not in it.
     pub tool_arm: std::cell::Cell<Option<mu_base::config::ToolArm>>,
     shell: shell::worker::ShellWorker,
@@ -128,14 +120,11 @@ impl Tools {
             session: Default::default(),
             output_schema: Default::default(),
             delegated: Default::default(),
-            agent_models: Default::default(),
             mode_entry: Default::default(),
             mode_tools: Default::default(),
             edit_store: omp_edit::EditStore::new(),
             repeats: Default::default(),
             permissions: Rc::default(),
-            launch: None,
-            mirror: false,
             tool_arm: Default::default(),
             shell: Default::default(),
             shell_cwd: Default::default(),
@@ -276,9 +265,7 @@ impl Tools {
         }
         match BUILTINS.iter().find(|b| b.name == name) {
             Some(b) => b.access,
-            None => {
-                self.plugins.tool_access(name).or_else(|| self.plugins.relay_tool_access(name)).unwrap_or(Access::Exec)
-            }
+            None => self.plugins.tool_access(name).unwrap_or(Access::Exec),
         }
     }
 
@@ -313,22 +300,7 @@ impl Tools {
             }
             return out;
         }
-        if self.plugins.relay_tool_access(name).is_some() {
-            return self.call_relayed(args, ctx).await;
-        }
         ToolOutput::err(format!("Unknown tool: {name}"))
-    }
-
-    /// A call to a tool whose plugin is on the parent: the parent runs it as a `search`.
-    async fn call_relayed(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
-        let Some(relay) = self.plugins.providers().and_then(|p| p.relay()) else {
-            return ToolOutput::err("this tool is served by the parent, and there is no relay to it");
-        };
-        match relay.search(args.clone(), &ctx.cancel).await {
-            Ok(r) if r.is_error => ToolOutput::err(r.text),
-            Ok(r) => ToolOutput::ok(r.text),
-            Err(e) => ToolOutput::err(e.msg),
-        }
     }
 }
 

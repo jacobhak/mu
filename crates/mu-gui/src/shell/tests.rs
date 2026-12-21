@@ -684,17 +684,26 @@ fn saved(id: &str) -> SavedSession {
     }
 }
 
-/// Focuses a tile for a listed remote agent whose stop command touches `mark`.
-fn remote_tile(shell: &Entity<Shell>, vcx: &mut VisualTestContext, mark: &std::path::Path, busy: bool) -> SessionKey {
-    let line = serde_json::json!({
+fn remote_row(mark: &std::path::Path, busy: bool) -> serde_json::Value {
+    serde_json::json!({
         "id": "r1", "host": "far", "attach": ["true"], "clients": [], "running": busy,
         "stop": ["/bin/sh", "-c", format!("touch '{}'", mark.display())],
-    });
-    let (row, actions) = serde_json::from_value::<SourceRow>(line).unwrap().row("far");
-    session_tab(shell, vcx);
-    shell.update_in(vcx, |s, window, cx| {
+    })
+}
+
+/// Focuses a tile for a listed remote agent whose stop command touches `mark`.
+fn remote_tile(shell: &Entity<Shell>, vcx: &mut VisualTestContext, mark: &std::path::Path, busy: bool) -> SessionKey {
+    let (row, actions) = serde_json::from_value::<SourceRow>(remote_row(mark, busy)).unwrap().row("far");
+    shell.update(vcx, |s, _| {
         s.roster.remote = vec![row];
         s.roster.actions.insert(("far".into(), "r1".into()), actions);
+    });
+    show_remote_tile(shell, vcx)
+}
+
+fn show_remote_tile(shell: &Entity<Shell>, vcx: &mut VisualTestContext) -> SessionKey {
+    session_tab(shell, vcx);
+    shell.update_in(vcx, |s, window, cx| {
         let k = s.new_session(window, cx);
         s.sessions[&k].update(cx, |v, _| v.bind(crate::binding::Target::remote("far/r1", saved("r1"))));
         s.tab_mut().split(Some(Axis::Row), ViewKind::Session(k));
@@ -807,16 +816,22 @@ fn close_agent_keep_and_stop_do_as_they_say_without_asking(cx: &mut TestAppConte
 
 #[gpui::test]
 fn closing_a_tile_keeps_an_agent_shown_in_another_window(cx: &mut TestAppContext) {
-    let _env = crate::e2e::Env::new("", std::sync::Arc::new(|_| crate::e2e::text_reply("hello")));
-    let mut first = crate::e2e::App::launch(cx);
-    let mut second = first.open_window(cx, None);
     let dir = mu_testutil::tmp();
     let mark = dir.path().join("stopped");
-    remote_tile(&second.shell, &mut second.vcx, &mark, false);
-    remote_tile(&first.shell, &mut first.vcx, &mark, false);
+    // Both windows replace their roster from the hub on every poll.
+    let sources = serde_json::json!([["/usr/bin/printf", "%s\\n", remote_row(&mark, false).to_string()]]);
+    let config = format!("[sessions]\nsources = {sources}\n");
+    let _env = crate::e2e::Env::new(&config, std::sync::Arc::new(|_| crate::e2e::text_reply("hello")));
+    let mut first = crate::e2e::App::launch(cx);
+    let mut second = first.open_window(cx, None);
+    for app in [&mut second, &mut first] {
+        app.wait_for("the remote agent", |app| app.shell.read_with(&app.vcx, |s, _| !s.roster.remote.is_empty()));
+        show_remote_tile(&app.shell, &mut app.vcx);
+    }
     first.shell.update(&mut first.vcx, |s, _| s.opts.gui.close_agent = mu_base::config::CloseAgent::Stop);
     close_tile(&first.shell, &mut first.vcx);
     assert!(!mark.exists(), "an agent shown in another window must keep running");
+    second.shell.update_in(&mut second.vcx, |s, window, cx| s.on_polled(None, None, window, cx));
     second.shell.update(&mut second.vcx, |s, _| s.opts.gui.close_agent = mu_base::config::CloseAgent::Stop);
     close_tile(&second.shell, &mut second.vcx);
     assert!(mark.exists(), "closing the last tile stops the idle agent");

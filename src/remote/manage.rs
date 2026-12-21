@@ -1,46 +1,36 @@
-//! `stop`, `cancel`, `notify` and `agents`: the lifecycle of agents (and workers) on a remote, through its
-//! adapter. These are also what the rows' `stop`, `cancel` and `notify` argument vectors run for mu.
+//! `stop`, `cancel`, `notify` and `agents`: the lifecycle of agents on a remote. These are also what the rows'
+//! `stop`, `cancel` and `notify` argument vectors run for mu.
 
-use crate::adapter::{Adapter, AgentInfo, Unsupported};
-use crate::config::{Config, Remote};
-use crate::rows::ANSWER_TIMEOUT;
+use super::config;
+use super::host::{AgentInfo, Remote};
 use anyhow::{Result, bail};
 use serde_json::json;
 use std::io::Read;
 use std::time::Duration;
 
+/// How long a remote may take to answer a list.
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT: Duration = Duration::from_secs(60);
 const MAX_MESSAGE: u64 = 64 * 1024;
-const NOT_SUPPORTED: i32 = 64;
 
-/// Runs `act` on the adapter of remote `name`. An adapter that cannot do `verb` exits 64.
-pub(crate) fn on_adapter(name: &str, verb: &str, act: impl FnOnce(&Adapter) -> Result<()>) -> Result<i32> {
-    let cfg = Config::load()?;
-    let (name, remote) = cfg.pick(Some(name))?;
-    let adapter = Adapter::from_config(name, remote)?;
-    match act(&adapter) {
-        Ok(()) => Ok(0),
-        Err(e) => match e.downcast_ref::<Unsupported>() {
-            Some(u) => {
-                eprintln!("mu-remote: remote {name} cannot {verb}: {u}");
-                Ok(NOT_SUPPORTED)
-            }
-            None => Err(e),
-        },
-    }
+/// Runs `act` on remote `name`.
+pub(crate) fn on_remote(name: &str, act: impl FnOnce(&Remote) -> Result<()>) -> Result<i32> {
+    let remotes = config::load();
+    act(config::pick(&remotes, name)?)?;
+    Ok(0)
 }
 
 pub fn stop(name: &str, id: &str) -> Result<i32> {
-    on_adapter(name, "stop", |a| {
-        a.stop(id, Some(WAIT))?;
+    on_remote(name, |r| {
+        r.stop(id, Some(WAIT))?;
         println!("stopped {id} on {name}");
         Ok(())
     })
 }
 
 pub fn cancel(name: &str, id: &str) -> Result<i32> {
-    on_adapter(name, "cancel", |a| {
-        a.cancel(id, Some(WAIT))?;
+    on_remote(name, |r| {
+        r.cancel(id, Some(WAIT))?;
         println!("asked agent {id} on {name} to cancel its turn");
         Ok(())
     })
@@ -64,8 +54,8 @@ fn message(text: &str, stdin: &mut dyn Read) -> Result<String> {
 
 pub fn notify(name: &str, id: &str, text: &str) -> Result<i32> {
     let text = message(text, &mut std::io::stdin())?;
-    on_adapter(name, "notify", |a| {
-        let line = a.notify(id, &text, Some(WAIT))?;
+    on_remote(name, |r| {
+        let line = r.notify(id, &text, Some(WAIT))?;
         println!("message to {id} on {name}: {line}");
         Ok(())
     })
@@ -144,33 +134,26 @@ fn table(found: &[(String, Vec<AgentInfo>)]) -> String {
     out
 }
 
-fn ask(name: &str, r: &Remote) -> Result<Vec<AgentInfo>, String> {
-    let a = Adapter::from_config(name, r).map_err(|e| first_line(&e))?;
-    a.list(Some(ANSWER_TIMEOUT)).map_err(|e| first_line(&e))
+fn ask(r: &Remote) -> Result<Vec<AgentInfo>, String> {
+    r.list(Some(ANSWER_TIMEOUT)).map_err(|e| first_line(&e))
 }
 
-/// The agents and workers of every remote (or `name`), as a table or JSON lines. A remote that fails is named on
-/// stderr and the others still print; the exit status is 1 then.
+/// The agents of every remote (or `name`), as a table or JSON lines. A remote that fails is named on stderr and
+/// the others still print; the exit status is 1 then.
 pub fn agents(name: Option<&str>, json: bool) -> Result<i32> {
-    let cfg = Config::load()?;
-    let chosen: Vec<(&String, &Remote)> = match name {
-        Some(n) => match cfg.remote.get_key_value(n) {
-            Some(kv) => vec![kv],
-            None => bail!("unknown remote `{n}`; `mu-remote list` shows the configured ones"),
-        },
-        None => cfg.remote.iter().collect(),
-    };
+    let remotes = config::load();
+    let chosen = config::chosen(&remotes, name)?;
     let answers: Vec<Result<Vec<AgentInfo>, String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = chosen.iter().map(|(n, r)| s.spawn(|| ask(n, r))).collect();
+        let handles: Vec<_> = chosen.iter().map(|r| s.spawn(|| ask(r))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("list panicked".to_string()))).collect()
     });
     let mut found = Vec::new();
     let mut failed = false;
-    for ((n, _), answer) in chosen.iter().zip(answers) {
+    for (r, answer) in chosen.iter().zip(answers) {
         match answer {
-            Ok(list) => found.push((n.to_string(), list)),
+            Ok(list) => found.push((r.name.clone(), list)),
             Err(e) => {
-                eprintln!("mu-remote: {n}: {e}");
+                eprintln!("mu remote: {}: {e}", r.name);
                 failed = true;
             }
         }
@@ -190,7 +173,7 @@ pub fn agents(name: Option<&str>, json: bool) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::ClientInfo;
+    use crate::remote::host::ClientInfo;
 
     fn agent(id: &str) -> AgentInfo {
         AgentInfo { id: id.into(), cwd: "/w".into(), ..Default::default() }
@@ -203,13 +186,13 @@ mod tests {
         a.locked = true;
         a.title = Some("fix it".into());
         let mut w = agent("w1");
-        w.kind = "worker".into();
+        w.kind = "tui".into();
         w.waiting = true;
         let text = table(&[("far".into(), vec![a, w])]);
         let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split_whitespace().collect()).collect();
         assert_eq!(rows[0], ["REMOTE", "ID", "KIND", "CLIENT", "STATE", "CWD", "TITLE"]);
         assert_eq!(rows[1], ["far", "abc", "agent", "laptop", "locked", "/w", "fix", "it"]);
-        assert_eq!(rows[2], ["far", "w1", "worker", "-", "waiting", "/w"]);
+        assert_eq!(rows[2], ["far", "w1", "tui", "-", "waiting", "/w"]);
         assert_eq!(table(&[("far".into(), Vec::new())]), "no agents\n");
     }
 

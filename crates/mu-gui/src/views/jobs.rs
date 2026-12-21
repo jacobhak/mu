@@ -1,22 +1,18 @@
 //! The jobs view: the agent's background jobs as a table, with the selected one's details below it; in a bar, a list
-//! with the same details. `d` shows a finished job's result and `o` a running job's forwarded port, in place of its
-//! output. The keys are the TUI's `jobs` context (`keymap/jobs.rs`); `on_action` turns them into an `Outcome` for the
-//! caller to carry out, since a kill, a result or a port belongs to the session, not to the view.
-use super::plan::call;
+//! with the same details. `o` shows a running job's forwarded port. The keys are the TUI's `jobs` context
+//! (`keymap/jobs.rs`); `on_action` turns them into an `Outcome` for the caller to carry out, since a kill or a port
+//! belongs to the session, not to the view.
 use super::{
     Icon, ViewCtx, card, dim, icon, meta, mono, row, row_fg, scroll_list, separator, shortcut, small, text, ui,
 };
-use crate::bridge::HostProxy;
 use crate::theme::{Theme, metrics, ty};
-use crate::ux::{self, Confirmed, Refusal, copy, press};
+use crate::ux::{self, Refusal, copy, press};
 use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, ElementId, Hsla, SharedString, Stateful, div};
-use mu_base::events::{JobChanges, JobKind, SubagentState, SubagentStatus};
+use mu_base::events::{JobKind, SubagentState, SubagentStatus};
 use mu_front::agent_view::AgentView;
-use mu_front::host::results::{self, Applied, ResultArgs};
 use mu_front::keymap::{self, Bind};
-use std::path::PathBuf;
 use std::time::SystemTime;
 
 /// The fixed-width columns; "Last activity" takes what is left, so the name keeps room.
@@ -40,10 +36,6 @@ pub struct Job {
     pub last: String,
     pub task: String,
     pub note: Option<String>,
-    /// The directory the job ran in, which its result is read from.
-    pub cwd: PathBuf,
-    /// The result a launched job left, once it finished.
-    pub changes: Option<JobChanges>,
     /// The job's output so far (a bash job), one entry per line.
     pub output: Vec<String>,
     /// A subagent with a session file has a transcript to open.
@@ -67,8 +59,6 @@ impl Job {
             last: status.last.clone(),
             task: status.task.clone(),
             note: status.note.clone().filter(|n| !n.is_empty()),
-            cwd: status.cwd.clone(),
-            changes: status.changes.clone(),
             // gate: allow(swallowed-error) a job without output shows none: an empty list
             output: output.map(|o| o.lines().map(str::to_string).collect()).unwrap_or_default(),
             has_session: status.session.is_some(),
@@ -77,15 +67,6 @@ impl Job {
 
     fn running(&self) -> bool {
         self.state.is_active()
-    }
-
-    /// The result's arguments for the host, when the job left one.
-    fn result(&self) -> Option<ResultArgs> {
-        self.changes.as_ref().map(|c| ResultArgs {
-            cwd: self.cwd.clone(),
-            r#ref: c.r#ref.clone(),
-            base: c.base.clone(),
-        })
     }
 }
 
@@ -106,18 +87,15 @@ pub enum Mode {
     /// The job's output.
     #[default]
     Plain,
-    /// The result's diff, once `show_diff` has its text.
-    Diff,
     /// The port the job listens on is forwarded to this machine.
     Forwarded,
 }
 
-/// What the view keeps between frames: the selection, the mode it shows the selected job in, and the diff text.
+/// What the view keeps between frames: the selection and the mode it shows the selected job in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub at: usize,
     pub mode: Mode,
-    pub diff: Option<String>,
 }
 
 impl State {
@@ -126,14 +104,7 @@ impl State {
         if to != self.at {
             self.at = to;
             self.mode = Mode::Plain;
-            self.diff = None;
         }
-    }
-
-    /// The host answered `d`: the result's diff is what the card shows.
-    pub fn show_diff(&mut self, diff: String) {
-        self.mode = Mode::Diff;
-        self.diff = Some(diff);
     }
 
     /// The port is forwarded (`o`): the card shows the forwarding line.
@@ -153,10 +124,6 @@ pub enum Outcome {
     Kill(String),
     /// `X`: cancel every running job, once the platform's alert says so. `running` is how many would stop.
     KillAll { running: usize },
-    /// `d`: read the result's diff from the host.
-    Diff { job: String, result: ResultArgs },
-    /// `a`: apply the result with a three-way merge, on the host.
-    Apply { job: String, result: ResultArgs },
     /// `o`: forward these ports of the running job to this machine.
     OpenPorts { job: String, ports: Vec<u16> },
 }
@@ -200,23 +167,6 @@ pub fn on_action(s: &mut State, jobs: &[Job], ctx: &str, name: &str) -> Reply {
             }
             return ask(Outcome::KillAll { running });
         }
-        "diff" => {
-            let j = pick()?;
-            let Some(result) = j.result() else {
-                return Err(Refusal::new(format!("{} left no result to show.", j.name)));
-            };
-            return ask(Outcome::Diff { job: j.name.clone(), result });
-        }
-        "apply" => {
-            let j = pick()?;
-            let Some(result) = j.result() else {
-                return Err(Refusal::new(format!("{} left no result to apply.", j.name)));
-            };
-            if j.changes.as_ref().is_none_or(|c| c.applied) {
-                return Err(Refusal::new(format!("The result of {} is applied already.", j.name)));
-            }
-            return ask(Outcome::Apply { job: j.name.clone(), result });
-        }
         "open_port" => {
             let j = pick()?;
             if !j.running() {
@@ -234,16 +184,6 @@ pub fn on_action(s: &mut State, jobs: &[Job], ctx: &str, name: &str) -> Reply {
 
 fn running_count(jobs: &[Job]) -> usize {
     jobs.iter().filter(|j| j.running()).count()
-}
-
-/// Reads a finished job's result as a diff from the host.
-pub async fn load_diff(host: &HostProxy, result: &ResultArgs) -> Result<String, String> {
-    call(host, results::RESULT_DIFF, result).await
-}
-
-/// Applies a finished job's result with a three-way merge, on the host.
-pub async fn apply(host: &HostProxy, result: &ResultArgs, _: Confirmed) -> Result<Applied, String> {
-    call(host, results::RESULT_APPLY, result).await
 }
 
 #[cfg(feature = "shots")]
@@ -420,8 +360,6 @@ fn footer(c: &ViewCtx, j: Option<&Job>, any_running: bool) -> Div {
         None => key_hint(t, fallback, what),
     };
     let running = j.is_some_and(Job::running);
-    let result = j.is_some_and(|j| j.changes.is_some());
-    let unapplied = j.is_some_and(|j| j.changes.as_ref().is_some_and(|c| !c.applied));
     div()
         .flex_none()
         .flex()
@@ -433,8 +371,6 @@ fn footer(c: &ViewCtx, j: Option<&Job>, any_running: bool) -> Div {
         .children(j.is_some().then(|| key(&keymap::JOBS_OPEN, "Enter", "Open")))
         .children(running.then(|| key(&keymap::JOBS_KILL, "x", "Cancel")))
         .children(any_running.then(|| key(&keymap::JOBS_KILL_ALL, "X", "Cancel all")))
-        .children(result.then(|| key(&keymap::JOBS_DIFF, "d", "Diff")))
-        .children(unapplied.then(|| key(&keymap::JOBS_APPLY, "a", "Apply")))
         .children(j.is_some_and(|j| running && !j.ports.is_empty()).then(|| key(&keymap::JOBS_OPEN_PORT, "o", "Ports")))
 }
 
@@ -488,8 +424,8 @@ fn job_row(c: &ViewCtx, j: &Job, w: Widths, at: usize, selected: bool) -> Div {
         .child(press::truncated(id("last"), small(t).flex_1().text_color(muted).child(j.last.clone()), j.last.clone()))
 }
 
-/// The selected job: its name with the state icon, label and value pairs, then its card: the result's diff, the
-/// forwarded port's line, or the output, which takes the rest of the height.
+/// The selected job: its name with the state icon, label and value pairs, then its card: the forwarded port's line
+/// and the output, which takes the rest of the height.
 fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>) -> Div {
     let t = c.t;
     let (i, color) = job_icon(t, &j.state);
@@ -502,9 +438,6 @@ fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>
         ("Cost", j.cost.clone()),
         ("Last activity", j.last.clone()),
     ];
-    if let Some(result) = &j.changes {
-        pairs.push(("Result", if result.applied { "applied" } else { "not applied" }.to_string()));
-    }
     if let Some(n) = &j.note {
         pairs.push(("Note", n.clone()));
     }
@@ -543,13 +476,7 @@ fn details(c: &ViewCtx, j: &Job, st: &State, scroll: Option<&gpui::ScrollHandle>
         _ => None,
     };
 
-    let body: AnyElement = match st.mode {
-        Mode::Diff => {
-            let lines = st.diff.as_deref().unwrap_or("loading the result…");
-            output_card(c, lines.lines().collect(), "jobs-diff", "", scroll)
-        }
-        _ => output_card(c, j.output.iter().map(String::as_str).collect(), "jobs-output", "(no output yet)", scroll),
-    };
+    let body = output_card(c, j.output.iter().map(String::as_str).collect(), "jobs-output", "(no output yet)", scroll);
 
     div()
         .flex()
@@ -594,6 +521,7 @@ fn output_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn job(name: &str, state: SubagentState) -> Job {
@@ -609,8 +537,6 @@ mod tests {
             last: String::new(),
             task: String::new(),
             note: None,
-            cwd: PathBuf::from("/repo"),
-            changes: None,
             output: vec![],
             has_session: false,
         }
@@ -631,9 +557,9 @@ mod tests {
     #[test]
     fn selection_moves_and_stops_at_the_ends_and_a_move_drops_the_mode() {
         let jobs = [job("a", SubagentState::Done), job("b", SubagentState::Running), job("c", SubagentState::Done)];
-        let mut s = State { mode: Mode::Diff, diff: Some("d".into()), ..State::default() };
+        let mut s = State { mode: Mode::Forwarded, ..State::default() };
         assert_eq!(act(&mut s, &jobs, "down"), Ok(None));
-        assert_eq!((s.at, s.mode, s.diff.clone()), (1, Mode::Plain, None));
+        assert_eq!((s.at, s.mode), (1, Mode::Plain));
         assert_eq!(act(&mut s, &jobs, "bottom"), Ok(None));
         assert_eq!(act(&mut s, &jobs, "down"), Ok(None));
         assert_eq!(s.at, 2);
@@ -648,16 +574,13 @@ mod tests {
     /// session for something or says why it cannot, wherever the selection is.
     #[test]
     fn a_job_key_that_cannot_apply_says_why() {
-        let mut applied = job("worker", SubagentState::Done);
-        applied.changes = Some(JobChanges { r#ref: "r".into(), base: "b".into(), applied: true });
-        let lists: [(&str, Vec<Job>); 4] = [
+        let lists: [(&str, Vec<Job>); 3] = [
             ("an empty list", vec![]),
-            ("a finished job with no result", vec![job("plain", SubagentState::Done)]),
-            ("an applied result", vec![applied]),
+            ("a finished job", vec![job("plain", SubagentState::Done)]),
             ("a running job with no port", vec![job("quiet", SubagentState::Running)]),
         ];
         for (what, jobs) in lists {
-            for name in ["open", "kill", "kill_all", "diff", "apply", "open_port"] {
+            for name in ["open", "kill", "kill_all", "open_port"] {
                 let mut s = State::default();
                 let before = s.clone();
                 let reply = act(&mut s, &jobs, name);
@@ -689,31 +612,6 @@ mod tests {
     }
 
     #[test]
-    fn the_result_keys_need_a_result_and_apply_only_an_unapplied_one() {
-        let changes = JobChanges { r#ref: "r1".into(), base: "b0".into(), applied: false };
-        let mut done = job("worker", SubagentState::Done);
-        done.changes = Some(changes.clone());
-        let jobs = [done.clone(), job("plain", SubagentState::Done)];
-        let mut s = State::default();
-        let want = ResultArgs { cwd: PathBuf::from("/repo"), r#ref: "r1".into(), base: "b0".into() };
-        assert_eq!(act(&mut s, &jobs, "diff"), Ok(Some(Outcome::Diff { job: "worker".into(), result: want.clone() })));
-        assert_eq!(act(&mut s, &jobs, "apply"), Ok(Some(Outcome::Apply { job: "worker".into(), result: want })));
-        s.at = 1;
-        assert_eq!(why(act(&mut s, &jobs, "diff")), "plain left no result to show.");
-        assert_eq!(why(act(&mut s, &jobs, "apply")), "plain left no result to apply.");
-        done.changes = Some(JobChanges { applied: true, ..changes });
-        assert_eq!(
-            why(act(&mut act_state(0), &[done], "apply")),
-            "The result of worker is applied already.",
-            "an applied result is not applied again"
-        );
-    }
-
-    fn act_state(at: usize) -> State {
-        State { at, ..State::default() }
-    }
-
-    #[test]
     fn ports_are_forwarded_for_a_running_job_that_listens() {
         let jobs = [job("sub", SubagentState::Running), ported("dev"), job("bash", SubagentState::Done)];
         let mut s = State { at: 1, ..State::default() };
@@ -728,10 +626,8 @@ mod tests {
     }
 
     #[test]
-    fn a_result_shows_as_its_diff_and_a_port_as_a_forward() {
+    fn a_port_shows_as_a_forward() {
         let mut s = State::default();
-        s.show_diff("+ a\n- b".into());
-        assert_eq!((s.mode, s.diff.as_deref()), (Mode::Diff, Some("+ a\n- b")));
         s.forwarded();
         assert_eq!(s.mode, Mode::Forwarded);
     }
@@ -754,8 +650,6 @@ mod tests {
             note: Some(String::new()),
             session: None,
             model: None,
-            changes: None,
-            progress: None,
             ports: vec![5173],
             call: None,
             result_line: None,

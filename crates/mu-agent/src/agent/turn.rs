@@ -530,16 +530,7 @@ impl Agent {
                 }
                 index += 1;
                 let next = &c.models[index];
-                let resolved = tokio::select! {
-                    _ = cancel.cancelled() => {
-                        if switched {
-                            self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
-                        }
-                        return (Err(ProviderError::Aborted), false);
-                    }
-                    r = self.ports.providers.resolve_relayed(next) => r,
-                };
-                let (spec, level) = match resolved {
+                let (spec, level) = match self.ports.providers.resolve(next) {
                     Ok(v) => v,
                     Err(e) => {
                         self.notice(format!("skipping failover {next}: {e}"));

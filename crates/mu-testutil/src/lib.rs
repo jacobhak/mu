@@ -118,7 +118,7 @@ pub async fn fake_server(replies: Vec<Reply>) -> (String, std::sync::Arc<std::sy
 
 /// A fresh, empty, canonical temp dir. It is under `/tmp` with a short name: an agent's socket lives below it
 /// (`run/<id>.sock`) and macOS's `$TMPDIR` alone leaves too little of the 100-byte socket path limit.
-/// When the guard drops, any `mu` or `mu-remote` processes recorded under it are killed and the directory is
+/// When the guard drops, any `mu` processes recorded under it are killed and the directory is
 /// removed, so keep the guard for as long as the path is used.
 pub fn tmp() -> TempDir {
     static SWEPT: std::sync::Once = std::sync::Once::new();
@@ -128,7 +128,7 @@ pub fn tmp() -> TempDir {
     TempDir(d.canonicalize().unwrap())
 }
 
-/// Guard for a directory made by `tmp()`: reaps any recorded `mu`/`mu-remote` processes and removes it on drop.
+/// Guard for a directory made by `tmp()`: reaps any recorded `mu` processes and removes it on drop.
 #[derive(Debug)]
 pub struct TempDir(PathBuf);
 
@@ -147,8 +147,7 @@ impl Drop for TempDir {
 
 const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// Kills any live `mu` or `mu-remote` processes whose pid is recorded under `dir` (`run/*.json` or
-/// `workers/*/state.json`) and waits briefly for them to exit. Never panics: safe to call from `Drop`.
+/// Kills live `mu` processes recorded under `dir` (`run/*.json`) and waits briefly for them to exit.
 pub fn reap_dir(dir: &Path) {
     let mut pids = Vec::new();
     collect_recorded_pids(dir, 0, &mut pids);
@@ -171,7 +170,7 @@ pub fn reap_dir(dir: &Path) {
         }
         let pgid = unsafe { libc::getpgid(pid) };
         if pgid == pid && pgid != self_pgid {
-            // Detached agents and workers call `setsid()`, so their pid is their process group leader.
+            // Detached agents call `setsid()`, so their pid is their process group leader.
             unsafe { libc::kill(-pgid, libc::SIGKILL) };
         } else {
             unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -205,14 +204,6 @@ fn collect_recorded_pids(dir: &Path, depth: usize, out: &mut Vec<i32>) {
         let path = entry.path();
         if name == "run" {
             collect_json_pids(&path, out);
-        } else if name == "workers" {
-            if let Ok(workers) = std::fs::read_dir(&path) {
-                for w in workers.flatten() {
-                    if let Some(pid) = read_pid_json(&w.path().join("state.json")) {
-                        out.push(pid);
-                    }
-                }
-            }
         } else if name != ".git" && name != "sessions" && name != "blobs" && name != "empty-bin" {
             collect_recorded_pids(&path, depth + 1, out);
         }
@@ -238,7 +229,7 @@ fn read_pid_json(path: &Path) -> Option<i32> {
     after[..end].parse::<i32>().ok()
 }
 
-/// Whether `pid` is a live (non-zombie) `mu` or `mu-remote` process. Portable across Linux and macOS.
+/// Whether `pid` is a live (non-zombie) `mu` process. Portable across Linux and macOS.
 fn is_mu_process(pid: i32) -> bool {
     let Ok(out) = std::process::Command::new("ps").args(["-o", "stat=,comm=", "-p", &pid.to_string()]).output() else {
         return false;
@@ -254,11 +245,11 @@ fn is_mu_process(pid: i32) -> bool {
     if stat.starts_with('Z') {
         return false;
     }
-    Path::new(comm.trim()).file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "mu" || n == "mu-remote")
+    Path::new(comm.trim()).file_name().is_some_and(|n| n == "mu")
 }
 
 /// Removes stale `mu-t-*` and `mrit-*` directories owned by the current user under `root`, reaping any
-/// recorded `mu`/`mu-remote` processes first. Best-effort and never panics.
+/// recorded `mu` processes first. Best-effort and never panics.
 fn sweep_stale_in(root: &Path, max_age: std::time::Duration) {
     use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::geteuid() };

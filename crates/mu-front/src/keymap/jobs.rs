@@ -20,8 +20,6 @@ binds! {
     JOBS_SWITCH_TAB = "jobs", "switch_tab", ["tab", "shift+tab"];
     JOBS_KILL = "jobs", "kill", ["x"];
     JOBS_KILL_ALL = "jobs", "kill_all", ["X"];
-    JOBS_DIFF = "jobs", "diff", ["d"];
-    JOBS_APPLY = "jobs", "apply", ["a"];
     JOBS_MESSAGE = "jobs", "message", ["n"];
     JOBS_STOP = "jobs", "stop", ["s"];
     JOBS_TERMINATE = "jobs", "terminate", ["S"];

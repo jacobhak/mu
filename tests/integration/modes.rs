@@ -3,7 +3,7 @@
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::json;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 
@@ -310,21 +310,13 @@ fn text_reply(text: &str) -> String {
 /// A fake model that routes on the request body, since mu also sends title requests whose timing
 /// is not fixed: a title, the parent's first call (answers with a `task` call), the parent's call
 /// after the task result, and otherwise the child's.
-fn relay_model(child_says: &str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    relay_model_spending(child_says, 10)
-}
-
-/// `relay_model` whose child's replies report `child_input_tokens` of input.
-fn relay_model_spending(
-    child_says: &str,
-    child_input_tokens: u64,
-) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+pub(super) fn task_model(child_says: &str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::Read;
     let child_says = child_says.to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let call =
-        json!({"tasks": [{"name": "Relayed", "task": "say the word", "agent": "task", "solutionSpace": "one word"}]});
+        json!({"tasks": [{"name": "Speak", "task": "say the word", "agent": "task", "solutionSpace": "one word"}]});
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let log = seen.clone();
     std::thread::spawn(move || {
@@ -362,7 +354,6 @@ fn relay_model_spending(
                     tool_use_body("t1", "task", &call)
                 } else {
                     text_reply(&child_says)
-                        .replace("\"input_tokens\":10", &format!("\"input_tokens\":{child_input_tokens}"))
                 };
                 seen.lock().unwrap().push(req);
                 let out = format!(
@@ -376,227 +367,26 @@ fn relay_model_spending(
     (base, seen)
 }
 
-/// A parent home pointed at `relay_model`, a git cwd and the requests the server saw.
-fn relay_fixture(
-    child_says: &str,
-) -> (mu_testutil::TempDir, mu_testutil::TempDir, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    relay_fixture_from(relay_model(child_says))
-}
-
-fn relay_fixture_from(
-    (base, seen): (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>),
-) -> (mu_testutil::TempDir, mu_testutil::TempDir, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    let home = home_with_key(&base);
-    std::fs::write(home.join("models.toml"), format!("[sets.main]\ndefault = \"{MODEL}\"\n")).unwrap();
-    (home, mu_testutil::repo(), seen)
-}
-
 /// What the server saw split by who sent it: the child's requests carry the task text and no
 /// parent prompt.
-fn child_requests(seen: &[String]) -> Vec<&String> {
+pub(super) fn child_requests(seen: &[String]) -> Vec<&String> {
     seen.iter()
         .filter(|r| r.contains("say the word") && !r.contains("delegate it") && !r.contains("3–7 word title"))
         .collect()
 }
 
-fn on_path(program: &str) -> PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|d| d.join(program))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| panic!("{program} on PATH"))
-}
-
-/// What a test launcher leaves as its result.
-#[derive(Clone, Copy)]
-enum Leaves {
-    /// Nothing changed: an empty result bundle.
-    Nothing,
-    /// `a.txt` changed, in the bundle contract A names.
-    Changed,
-    /// A bundle holding a ref the launch does not own.
-    Forged,
-}
-
-/// A launcher (launcher contract 2) that runs the subagent on this machine with a bare home (no key,
-/// no gateway), the way a remote's would. Its environment is logged in `log`.
-struct Launcher {
-    bare: mu_testutil::TempDir,
-    log: mu_testutil::TempDir,
-}
-
-impl Launcher {
-    fn log(&self, name: &str) -> String {
-        std::fs::read_to_string(self.log.join(name)).unwrap_or_default()
-    }
-}
-
-/// Sets `[task] launcher` and `launch = ["task"]` in the parent's `home` over a scripted launcher.
-fn launcher_for(home: &Path, result: Leaves) -> Launcher {
-    let bare = mu_testutil::tmp();
-    std::fs::create_dir_all(bare.join("empty-bin")).unwrap();
-    std::fs::copy(home.join("models.toml"), bare.join("models.toml")).unwrap();
-    let log = mu_testutil::tmp();
-    // The parent's PATH is empty, but launching a task commits the tree with git.
-    let _ = std::os::unix::fs::symlink(on_path("git"), home.join("empty-bin/git"));
-    let (ref_name, with_base) = match result {
-        Leaves::Forged => ("refs/heads/forged", ""),
-        _ => ("refs/mu/result/$MU_TASK_NAME", " \"^$MU_TASK_REF\""),
-    };
-    let after = match result {
-        Leaves::Nothing => String::new(),
-        Leaves::Changed | Leaves::Forged => format!(
-            r#"echo worked > a.txt
-git add -A && git -c user.name=t -c user.email=t@t commit -q -m work
-git update-ref "{ref_name}" HEAD
-git bundle create -q "$MU_TASK_RESULT_BUNDLE" "{ref_name}"{with_base}"#
-        ),
-    };
-    let script = format!(
-        r#"#!/bin/sh
-PATH='{path}'; export PATH
-unset MU_GATEWAY_URL ANTHROPIC_API_KEY
-env > '{log}'/env
-W='{bare}'
-d="$W/work/$MU_TASK_NAME"
-git init -q "$d" && git -C "$d" fetch -q "$MU_TASK_BUNDLE" "$MU_TASK_REF:$MU_TASK_REF" \
-  && git -C "$d" checkout -q --detach "$MU_TASK_REF" || exit 1
-cd "$d"
-MU_HOME="$W" HOME="$W" MU_TEST_HOME="$W" '{mu}' --headless | tee -a '{log}'/from-worker
-{after}
-"#,
-        path = std::env::var("PATH").unwrap(),
-        log = log.display(),
-        bare = bare.display(),
-        mu = env!("CARGO_BIN_EXE_mu"),
-    );
-    let launcher = home.join("launcher.sh");
-    mu_testutil::write_executable(&launcher, script);
-    std::fs::write(
-        home.join("config.toml"),
-        format!("[task]\nlauncher = [{:?}]\nlaunch = [\"task\"]\n", launcher.display().to_string()),
-    )
-    .unwrap();
-    Launcher { bare, log }
-}
-
-/// A launched child has no credentials and no gateway: its model calls reach the server only
-/// through the parent.
 #[test]
-fn a_launched_child_with_no_credentials_reaches_the_model_through_the_parent() {
-    let (home, cwd, seen) = relay_fixture("relayed child result");
-    let launcher = launcher_for(&home, Leaves::Nothing);
-    let o = mu(&home, &cwd).args(["-p", "delegate it", "--model", MODEL]).output().unwrap();
-    assert!(o.status.success(), "stderr: {}", stderr(&o));
-    let requests = seen.lock().unwrap();
-    assert!(!child_requests(&requests).is_empty(), "the server saw the child's request: {requests:?}");
-    assert!(
-        requests.iter().any(|r| r.contains("\"tool_result\"") && r.contains("relayed child result")),
-        "the child's result reaches the parent's next request"
-    );
-    assert!(stdout(&o).contains("parent finished"), "stdout: {}", stdout(&o));
-    assert!(!launcher.bare.join("auth.json").exists(), "the child never held a key store");
-    let env = launcher.log("env");
-    assert!(
-        env.contains("MU_TASK_CONTRACT=2") && env.contains("MU_TASK_BUNDLE=") && env.contains("MU_TASK_RESULT_BUNDLE=")
-    );
-    assert!(!env.contains("sk-test-key"), "the launcher is given no credential: {env}");
-    assert!(!launcher.log("from-worker").is_empty(), "the stream went through the launcher");
-}
-
-/// The result bundle the launcher leaves is imported and applied to the parent's tree.
-#[test]
-fn a_launched_childs_result_bundle_is_imported_and_applied() {
-    let (home, cwd, seen) = relay_fixture("relayed child result");
-    let _launcher = launcher_for(&home, Leaves::Changed);
-    let o = mu(&home, &cwd).args(["-p", "delegate it", "--model", MODEL]).output().unwrap();
-    assert!(o.status.success(), "stderr: {}", stderr(&o));
-    assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "worked\n");
-    let requests = seen.lock().unwrap();
-    assert!(
-        requests.iter().any(|r| r.contains("\"tool_result\"") && r.contains("[changes: applied: 1 files")),
-        "the parent is told: {requests:?}"
-    );
-    assert_eq!(mu_testutil::sh(&cwd, &["for-each-ref", "refs/mu/task/"]), "", "the task ref is gone");
-}
-
-/// A bundle that holds a ref the launch does not own is refused, and nothing reaches the tree.
-#[test]
-fn a_forged_result_bundle_is_refused() {
-    let (home, cwd, seen) = relay_fixture("relayed child result");
-    let _launcher = launcher_for(&home, Leaves::Forged);
-    let o = mu(&home, &cwd).args(["-p", "delegate it", "--model", MODEL]).output().unwrap();
-    assert!(o.status.success(), "stderr: {}", stderr(&o));
-    assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "one\n");
-    let requests = seen.lock().unwrap();
-    assert!(
-        requests.iter().any(|r| r.contains("\"tool_result\"") && r.contains("does not hold exactly")),
-        "{requests:?}"
-    );
-    assert_eq!(mu_testutil::sh(&cwd, &["for-each-ref", "refs/mu/result/", "refs/heads/forged"]), "");
-}
-
-/// The launched child's session is mirrored into the parent's session directory.
-#[test]
-fn a_launched_childs_session_is_mirrored_in_the_parent() {
-    fn find(dir: &Path) -> bool {
-        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            let p = e.path();
-            if p.is_dir() {
-                find(&p)
-            } else {
-                p.extension().is_some_and(|x| x == "jsonl")
-                    && std::fs::read_to_string(&p).is_ok_and(|t| t.contains("\"mirrored\":true"))
-            }
-        })
-    }
-    let (home, cwd, _) = relay_fixture("relayed child result");
-    let _launcher = launcher_for(&home, Leaves::Nothing);
-    let o = mu(&home, &cwd).args(["-p", "delegate it", "--model", MODEL]).output().unwrap();
-    assert!(o.status.success(), "stderr: {}", stderr(&o));
-    assert!(find(&home), "a mirrored session file is in the parent's home");
-}
-
-/// The worker itself refuses a payload of another version, whoever sent it.
-#[test]
-fn headless_refuses_a_task_of_another_version() {
-    let home = home_with_key(&serve(vec![]));
+fn a_local_task_runs_on_the_task_role_model() {
+    let (base, seen) = task_model("role model result");
+    let home = home_with_key(&base);
     let cwd = mu_testutil::tmp();
-    let payload = json!({"agent": "task", "task": "x", "muVersion": "0.0.0"}).to_string();
-    let mut c = mu(&home, &cwd);
-    let o = run_with_stdin(c.args(["--headless", "--model", MODEL]), &payload);
-    assert!(!o.status.success());
-    assert!(stderr(&o).contains("use the same version on both"), "stderr: {}", stderr(&o));
-    assert!(stdout(&o).is_empty(), "no result line: {}", stdout(&o));
-}
-
-/// What a relayed worker spends counts against `--max-cost`: the child's one reply costs more than
-/// the cap, and the run fails; the same run without relaying (the child pays itself) does not.
-#[test]
-fn max_cost_counts_what_a_relayed_worker_spent() {
-    let run = |relayed: bool| {
-        let (home, cwd, _) = relay_fixture_from(relay_model_spending("expensive child", 1_000_000));
-        let mut c = mu(&home, &cwd);
-        if relayed {
-            c.env("MU_TASK_RELAY", "1");
-        }
-        c.args(["-p", "delegate it", "--model", MODEL, "--max-cost", "1.0"]).output().unwrap()
-    };
-    let o = run(true);
-    assert!(!o.status.success(), "stdout: {} stderr: {}", stdout(&o), stderr(&o));
-    assert!(stderr(&o).contains("cost cap $1.00 exceeded"), "stderr: {}", stderr(&o));
-    let o = run(false);
-    assert!(o.status.success(), "stdout: {} stderr: {}", stdout(&o), stderr(&o));
-}
-
-#[test]
-fn a_local_relay_authorizes_the_task_role_model() {
-    let (home, cwd, seen) = relay_fixture("role model result");
+    std::fs::write(home.join("config.toml"), "[task]\nlauncher = ['false']\nlaunch = ['task']\n").unwrap();
     std::fs::write(
         home.join("models.toml"),
         format!("[sets.main]\ndefault = \"{MODEL}\"\ntask = \"anthropic/claude-haiku-5-5\"\n"),
     )
     .unwrap();
-    let o = mu(&home, &cwd).env("MU_TASK_RELAY", "1").args(["-p", "delegate it", "--model", MODEL]).output().unwrap();
+    let o = mu(&home, &cwd).args(["-p", "delegate it", "--model", MODEL]).output().unwrap();
     assert!(o.status.success(), "stderr: {}", stderr(&o));
     let requests = seen.lock().unwrap();
     let children = child_requests(&requests);

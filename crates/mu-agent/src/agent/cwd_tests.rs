@@ -89,18 +89,6 @@ fn the_cd_command_resolves_relative_paths_and_reports_failures() {
     });
 }
 
-#[test]
-fn a_mirrored_session_refuses_a_switch() {
-    run(async {
-        let (old, new) = (tmp_dir(), tmp_dir());
-        let (mut a, mut rx) = agent_in(vec![], Configs::default(), RunConfig::default(), &old);
-        a.tools.mirror = true;
-        a.user_set_cwd(new).await;
-        assert_eq!(a.cwd, old);
-        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Error(m) if m.contains("mirror"))));
-    });
-}
-
 fn cwd_entries(path: &Path) -> usize {
     std::fs::read_to_string(path).unwrap().lines().filter(|l| l.contains("\"cwd_change\"")).count()
 }

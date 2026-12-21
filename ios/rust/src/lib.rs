@@ -158,8 +158,6 @@ pub struct JobDetail {
     pub tail: Vec<String>,
     /// A finished subagent's result, first line.
     pub result: String,
-    /// A subagent still starting on a remote: its latest setup step.
-    pub progress: String,
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]

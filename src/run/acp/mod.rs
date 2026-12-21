@@ -1703,19 +1703,12 @@ async fn open_session(
     }
     let Setup { cfgs, ctx, host, providers, notice_tx, notice_rx } = setup::build(&cwd, loaded);
     let (spec, level) = pick_model(&cfgs, &providers, model.clone(), thinking)?;
-    let task_launch = crate::run::task_launch(None, &cfgs);
-    if let Some(launch) = &task_launch
-        && let Some(w) = crate::run::check_task_launch(launch, &cwd)
-    {
-        let _ = notice_tx.send(format!("warning: {w}"));
-    }
     drop(notice_tx);
     let run = agent::RunConfig {
         pin_model: model.is_some() && resume.is_some(),
         model_selector: crate::cli::select::selector_provenance(&cfgs, model.as_deref()),
         pin_thinking: thinking.is_some() && resume.is_some(),
         permission_mode: permissions,
-        task_launch,
         excluded: if elicit { vec!["chart"] } else { vec!["ask", "chart"] },
         system_prompt,
         ..Default::default()

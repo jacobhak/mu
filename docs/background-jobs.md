@@ -46,7 +46,7 @@ Waiting does not apply to `pty` commands, to `async` calls (which keep returning
 
 ## Continuing a subagent (`resume`)
 
-`task` with `resume: "<id>"` continues the conversation of a finished subagent of this session, with `task` as its next prompt. It runs in the same directory and as the same agent (leave `agent` and `cwd` out), keeps the model of its session unless `model` names one, and runs under the current permissions, not those of its first run. The continuation is a new job named after the old one (`<id>-2`), so the original's result and row stay. Only subagents that ran on this machine can be resumed (not those on a remote worker, not `bash` jobs), and not one that another job is already continuing.
+`task` with `resume: "<id>"` continues the conversation of a finished subagent of this session, with `task` as its next prompt. It runs in the same directory and as the same agent (leave `agent` and `cwd` out), keeps the model of its session unless `model` names one, and runs under the current permissions, not those of its first run. The continuation is a new job named after the old one (`<id>-2`), so the original's result and row stay. Only subagents that ran on this machine can be resumed (not `bash` jobs), and not one that another job is already continuing.
 
 ## Queue and dependencies
 
@@ -60,7 +60,7 @@ At most 8 jobs run at once. Further subagents wait in a queue of at most 16, sta
 
 - `timeout` (seconds, at most 7200): at the limit the subagent is told to stop and report what it has; if it is still running two minutes later it is cancelled. The result notes it either way.
 - `maxRequests`: lowers the soft request budget for this task (wrap-up notice at it, stop at 1.5x). It can only lower what `[task] soft_request_budget` and the agent's bundled cap allow, but sets a budget where none is configured.
-- `maxCost` (USD): a wrap-up notice at 80 %, tools refused at the limit and the result asked for. For a [relayed](remote.md) worker it also lowers the spend cap `[task] max_cost` sets, for this task.
+- `maxCost` (USD): a wrap-up notice at 80 %, tools refused at the limit and the result asked for.
 
 ## Cancelling a job
 
