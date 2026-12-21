@@ -1,15 +1,16 @@
 import XCTest
 
-/// The conversation on the sample workspace with real touches: work groups fold and unfold through three
-/// depths, calls open to their details, JSON is compressed, markdown reads as rich text and grids, find walks matches into
-/// folded groups, and blocks are selected and quoted together.
-final class ConversationFlowUITests: XCTestCase {
-    private lazy var app = XCUIApplication()
+class ConversationFlowTestCase: XCTestCase {
+    fileprivate lazy var app = XCUIApplication()
 
     override func setUp() {
         continueAfterFailure = false
     }
+}
 
+/// History loading, durations, prompt images and presented artifacts/charts; kept in a separate
+/// XCTestCase so xcodebuild can run it in parallel with ConversationFlowUITests.
+final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
     func testScrollingUpLoadsEarlierHistoryWithoutTapping() {
         app.launchArguments = ["-MuSampleAgent", "history-audit"]
         app.launch()
@@ -200,7 +201,12 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(table.buttons["presentedReportCover"].hasValue("Thumbnail loaded", timeout: 10))
         shot("present-6-replayed")
     }
+}
 
+/// The conversation on the sample workspace with real touches: work groups fold and unfold through three
+/// depths, calls open to their details, JSON is compressed, markdown reads as rich text and grids, find walks matches into
+/// folded groups, and blocks are selected and quoted together.
+final class ConversationFlowUITests: ConversationFlowTestCase {
     func testNotesConversation() throws {
         app.launch()
         let sample = app.buttons["sampleWorkspace"]
@@ -567,22 +573,24 @@ final class ConversationFlowUITests: XCTestCase {
         app.buttons["selectCopy"].tap()
         XCTAssertTrue(app.staticTexts["toast"].appears(timeout: 5), "copying gave no confirmation")
     }
+}
 
-    private func header(containing text: String) -> XCUIElement {
+private extension ConversationFlowTestCase {
+    func header(containing text: String) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "identifier == 'toolHeader' AND label CONTAINS %@", text)).firstMatch
     }
 
-    private func group(containing text: String) -> XCUIElement {
+    func group(containing text: String) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "identifier == 'groupHeader' AND label CONTAINS %@", text)).firstMatch
     }
 
     /// One step of compact, outline, expanded: Ctrl+O, or the same from the menu.
-    private func cycleDetail(keyboard: Bool) {
+    func cycleDetail(keyboard: Bool) {
         if keyboard { app.typeKey("o", modifierFlags: .control) } else { menu("Cycle Transcript Detail") }
     }
 
-    private func reveal(_ element: XCUIElement, in table: XCUIElement, olderFirst: Bool = true,
-                        file: StaticString = #filePath, line: UInt = #line) {
+    func reveal(_ element: XCUIElement, in table: XCUIElement, olderFirst: Bool = true,
+                file: StaticString = #filePath, line: UInt = #line) {
         // The dock can cover most of the table while an approval is pending.
         var visible = table.frame
         let dockTop = app.otherElements["sessionDock"].frame.minY
@@ -608,13 +616,13 @@ final class ConversationFlowUITests: XCTestCase {
         XCTFail("could not scroll to \(element)", file: file, line: line)
     }
 
-    private func menu(_ title: String) {
+    func menu(_ title: String) {
         app.buttons["more"].tap()
         let item = app.buttons[title]
         if item.appears(timeout: 5) { item.tap() } else { app.menuItems[title].tap() }
     }
 
-    private func shot(_ name: String) {
+    func shot(_ name: String) {
         if ProcessInfo.processInfo.environment["MU_SKIP_SHOTS"] == "1", name != "99-not-found" { return }
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name

@@ -34,7 +34,11 @@ if [[ $out = build/uitest-ipad && $# = 0 ]]; then
         ComposerDecisionsUITests/testModelSheetSearchesTheWholeCatalogueAndSwitches \
         ComposerDecisionsUITests/testPlanReviewOpensInFullAndApproves
 fi
-filters=(-parallel-testing-enabled NO)
+if [[ ${MU_UITEST_PARALLEL:-0} -gt 1 ]]; then
+    filters=(-parallel-testing-enabled YES -parallel-testing-worker-count "$MU_UITEST_PARALLEL")
+else
+    filters=(-parallel-testing-enabled NO)
+fi
 for test in "$@"; do filters+=("-only-testing:MuSpikeUITests/$test"); done
 
 rm -rf "$out"
@@ -52,8 +56,11 @@ else
     udid=$(xcrun simctl create "mu-ios-uitest-$$" "$device")
     trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid"' EXIT
 fi
-xcrun simctl boot "$udid" >/dev/null 2>&1 || true
-xcrun simctl bootstatus "$udid" -b >/dev/null
+# Parallel testing clones the destination simulator itself; booting the template is wasted work.
+if [[ ${MU_UITEST_PARALLEL:-0} -le 1 ]]; then
+    xcrun simctl boot "$udid" >/dev/null 2>&1 || true
+    xcrun simctl bootstatus "$udid" -b >/dev/null
+fi
 
 if [[ ${MU_UITEST_SKIP_SHOTS:-0} == 1 ]]; then
     export TEST_RUNNER_MU_SKIP_SHOTS=1
@@ -65,7 +72,7 @@ xcodebuild test-without-building -project MuSpike.xcodeproj -scheme MuSpikeUITes
     -resultBundlePath "$out/MuSpikeUITests.xcresult" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES "${filters[@]}" \
     2>&1 | tee "$out/xcodebuild.log" | while IFS= read -r line; do
         case $line in
-            *'Test Case '*|*'error:'*|*'** TEST'*) printf '%s\n' "$line" ;;
+            *'Test Case '*|*'Test case '*|*'error:'*|*'** TEST'*) printf '%s\n' "$line" ;;
         esac
     done || rc=$?
 
@@ -81,6 +88,6 @@ if [[ ${MU_UITEST_SKIP_SHOTS:-0} != 1 ]]; then
 fi
 {
     echo "exit $rc"
-    grep -E "error:|Test Case .*(passed|failed)|\*\* TEST" "$out/xcodebuild.log" || true
+    grep -E "error:|Test [Cc]ase .*(passed|failed)|\*\* TEST" "$out/xcodebuild.log" || true
 } >"$out/result.txt"
 exit "$rc"
