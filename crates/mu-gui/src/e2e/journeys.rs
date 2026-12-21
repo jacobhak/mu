@@ -165,8 +165,9 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
     assert!(app.vcx.read_entity(&view, |v, _| v.is_draft()));
     // a first message starts the agent; it shows at once, then the streamed reply comes
     send(&mut app, "hi");
-    app.wait_for("the reply", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    // Reply text can appear before TurnEnd; Enter still steers until then.
+    app.wait_for("the completed reply", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.running() && v.transcript_text().contains("hello from the fake"))
     });
     let started = env.agents();
     assert_eq!(started.len(), 1, "one agent runs");
@@ -183,8 +184,8 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
     app.wait_for("the approval", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "approve"));
     // `y` highlights Allow once, Enter chooses it
     app.press("y enter");
-    app.wait_for("the result", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("the terminal said it"))
+    app.wait_for("the completed result", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.running() && v.transcript_text().contains("the terminal said it"))
     });
     assert!(env.work.path().join("made-by-the-test").exists(), "the approved call ran in the tile's directory");
 
@@ -195,8 +196,9 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
     app.wait_for("the buttons to be laid out", |app| app.bounds("dock-primary").is_some());
     app.click("dock-row-0");
     app.click("dock-primary");
-    app.wait_for("the second result", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().matches("the terminal said it").count() == 2)
+    app.wait_for("the second completed result", |app| {
+        app.vcx
+            .read_entity(&view, |v, _| !v.running() && v.transcript_text().matches("the terminal said it").count() == 2)
     });
     assert!(env.work.path().join("made-by-the-test").exists(), "a click on Allow once ran the call");
 
@@ -2771,8 +2773,8 @@ fn the_pr_panel_sends_a_failing_check_to_the_agent_as_a_message(cx: &mut TestApp
     let mut app = App::launch(cx);
     let view = app.session();
     send(&mut app, "hi");
-    app.wait_for("the reply", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
+    app.wait_for("the completed reply", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.running() && v.transcript_text().contains("hello from the fake"))
     });
     let id = app.vcx.read_entity(&view, |v, _| v.agent_id().map(str::to_string)).expect("the attached agent's id");
 
