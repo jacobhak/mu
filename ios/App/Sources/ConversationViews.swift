@@ -106,6 +106,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     private let column = UIStackView()
     private let foldButton = UIButton(type: .system)
     private let roleLabel = UILabel()
+    private let elapsed = ElapsedLabel()
     private let bubble = UIView()
     private let body = messageTextView()
     private var extraBlocks: [UIView] = []
@@ -178,6 +179,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         foldButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         let stack = column
         stack.addArrangedSubview(roleLabel)
+        stack.addArrangedSubview(elapsed)
         stack.addArrangedSubview(body)
         stack.axis = .vertical
         stack.spacing = 8
@@ -215,7 +217,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         case "assistant": return "Assistant"
         case "tool": return "Tool"
         case "error": return "Error"
-        case "notice", "woken", "job": return nil
+        case "notice", "woken", "job", "timing": return nil
         default: return role.capitalized
         }
     }
@@ -226,9 +228,15 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         foldButton.isUserInteractionEnabled = !editing
     }
 
-    func configure(_ row: Row, find: FindHighlight? = nil, disclosure: Disclosure? = nil, indent: Int = 0,
-                   jobTitle: String? = nil, tableOffsets: [Int: CGFloat] = [:]) {
+    func configure(_ row: Row, clock: ElapsedClock, find: FindHighlight? = nil, disclosure: Disclosure? = nil,
+                   indent: Int = 0, jobTitle: String? = nil, tableOffsets: [Int: CGFloat] = [:]) {
         let name = disclosure == nil ? jobTitle ?? Self.label(for: row.role) : Self.label(for: row.role)
+        let timing = row.workTiming
+        let historyTiming = row.role == "timing" && timing != nil
+        let jobName = disclosure?.title ?? jobTitle ?? row.text
+        elapsed.accessibilityIdentifier = historyTiming ? "historyTiming" : "liveJobElapsed"
+        elapsed.configure(timing, clock: clock, label: historyTiming ? row.text : "Elapsed time for \(jobName)",
+                          title: historyTiming ? row.text : nil)
         let compactJob = row.role == "job" && disclosure?.open == false
         body.textContainer.maximumNumberOfLines = compactJob ? 4 : 0
         body.textContainer.lineBreakMode = compactJob ? .byTruncatingTail : .byWordWrapping
@@ -310,7 +318,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             case .text(let value):
                 if index == 0 {
                     _ = display(value, in: body)
-                    body.isHidden = (row.role == "thinking" && disclosure?.open == false) || (row.text.isEmpty && !row.images.isEmpty)
+                    body.isHidden = historyTiming || (row.role == "thinking" && disclosure?.open == false)
+                        || (row.text.isEmpty && !row.images.isEmpty)
                     continue
                 }
                 block = display(value, in: messageTextView())
@@ -427,6 +436,7 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
     private let icon = UIImageView()
     private let titleLabel = UILabel()
     private let metaLabel = UILabel()
+    private let elapsed = ElapsedLabel()
     private let chevron = UIImageView()
     private var leadingEdge: NSLayoutConstraint!
 
@@ -457,23 +467,25 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         row.isUserInteractionEnabled = false
         row.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(row)
-        header.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(header)
+        let stack = UIStackView(arrangedSubviews: [header, elapsed])
+        stack.axis = .vertical
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(stack)
         header.isAccessibilityElement = true
         header.accessibilityTraits = .button
         header.accessibilityIdentifier = "groupHeader"
         header.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
         header.addInteraction(UIContextMenuInteraction(delegate: self))
-        let fill = header.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -2 * TranscriptLayout.margin)
+        let fill = stack.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -2 * TranscriptLayout.margin)
         fill.priority = UILayoutPriority(750)
-        leadingEdge = header.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin)
+        leadingEdge = stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin)
         NSLayoutConstraint.activate([
             leadingEdge,
-            header.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
             fill,
-            header.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
-            header.topAnchor.constraint(equalTo: contentView.topAnchor),
-            header.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
+            stack.topAnchor.constraint(equalTo: contentView.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             header.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
             row.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             row.topAnchor.constraint(greaterThanOrEqualTo: header.topAnchor, constant: 6),
@@ -492,8 +504,9 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         header.isUserInteractionEnabled = !editing
     }
 
-    func configure(_ heading: Heading, open: Bool, indent: Int) {
+    func configure(_ heading: Heading, open: Bool, indent: Int, clock: ElapsedClock) {
         leadingEdge.constant = TranscriptLayout.margin + CGFloat(indent) * 14
+        elapsed.configure(open ? nil : heading.timing, clock: clock, label: "Current tool elapsed time")
         let symbol = switch heading.kind {
         case _ where heading.severity == .error: "exclamationmark.circle"
         case _ where heading.running: "circle.dotted"

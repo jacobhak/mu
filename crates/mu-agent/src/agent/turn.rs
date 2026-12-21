@@ -102,6 +102,7 @@ impl Agent {
 
     pub(super) async fn turn_from(&mut self, start: Start) {
         if self.model.model.is_unselected() {
+            self.flush_job_timings();
             self.error("no model chosen: sign in with /login if you have not, then pick one with /model");
             self.emit(AgentEvent::TurnEnd { aborted: true });
             return;
@@ -115,6 +116,7 @@ impl Agent {
             && !self.tools.jobs.as_ref().is_some_and(|j| j.has_undelivered() || j.has_matches())
             && !self.notify_pending(true)
         {
+            self.flush_job_timings();
             return;
         }
         // An approved stored plan opens its own session when it needs one.
@@ -125,7 +127,7 @@ impl Agent {
         }
         let cancel = CancellationToken::new();
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
-        self.emit_turn_start();
+        let clock = self.emit_turn_start();
         let mut aborted = false;
         let mut next = match start {
             Start::User(input) => Some(Step::Prompt { input, synthetic: false }),
@@ -194,14 +196,11 @@ impl Agent {
             self.turn_end_hook().await;
         }
         self.apply_pending_model();
-        if let Some(s) = &self.session {
-            s.sync();
-        }
         mem::trim();
         self.refresh_model_meta();
         self.refresh_external().await;
         self.emit_status();
-        self.emit(AgentEvent::TurnEnd { aborted });
+        self.emit_turn_end(clock, aborted);
     }
 
     /// Readies one pass: the session, the prompt or wake-up messages, and compaction. `false` ends the turn.
@@ -803,7 +802,7 @@ impl Agent {
         let guard = items.iter().find_map(|p| self.wait_guard(&p.name, &p.args));
         let wait = guard.as_ref().map(|g| g.token());
         let call = self.call_token(cancel);
-        let mut outs: Vec<Option<ToolOutput>> = (0..items.len()).map(|_| None).collect();
+        let mut outs: Vec<Option<(ToolOutput, Instant)>> = (0..items.len()).map(|_| None).collect();
         {
             use futures_util::{StreamExt, stream::FuturesUnordered};
             let mut reads = (0..items.len()).filter(|&i| items[i].effect == ToolEffect::Read).peekable();
@@ -821,18 +820,19 @@ impl Agent {
                     let Some(i) = reads.next_if(|&i| i < barrier).or_else(|| execs.next()) else { break };
                     let p = &items[i];
                     let fut = self.exec_tool(&p.id, &p.name, &p.args, &call, wait.clone(), None);
-                    running.push(async move { (i, fut.await) });
+                    running.push(async move { (i, fut.await, Instant::now()) });
                 }
-                let Some((i, out)) = running.next().await else { break };
-                outs[i] = Some(out);
+                let Some((i, out, finished_at)) = running.next().await else { break };
+                outs[i] = Some((out, finished_at));
             }
         }
         drop(guard);
         for (p, out) in items.into_iter().zip(outs) {
-            let mut out =
-                out.unwrap_or_else(|| ToolOutput::err(if cancel.is_cancelled() { SKIP_ABORTED } else { SKIP_STEER }));
+            let (mut out, finished_at) = out.unwrap_or_else(|| {
+                (ToolOutput::err(if cancel.is_cancelled() { SKIP_ABORTED } else { SKIP_STEER }), Instant::now())
+            });
             Self::mark_interrupted(&call, cancel, &mut out);
-            let out = self.end_tool(&p.id, &p.name, p.args, None, out).await;
+            let out = self.end_tool(&p.id, &p.name, p.args, None, out, finished_at).await;
             self.after_call(p.i, &p.id, &p.name, out, pass);
         }
     }

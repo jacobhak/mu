@@ -49,6 +49,7 @@ pub struct ToolRun {
     pub job: Option<String>,
     /// Live activity belongs to the job, not to the already finished launch or poll.
     pub live_job: Option<String>,
+    pub live_job_started_ms: Option<i64>,
     /// A command that ended with a non-zero exit.
     pub warning: bool,
     /// The call waits on the person (`ask`, a terminal), so it ends a group of calls.
@@ -130,6 +131,7 @@ impl ToolRun {
             activity: String::new(),
             job: None,
             live_job: None,
+            live_job_started_ms: None,
             warning: false,
             barrier: call.barrier(),
             rich: None,

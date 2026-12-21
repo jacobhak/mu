@@ -13,9 +13,9 @@ final class PresentedChartCell: UITableViewCell {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(_ chart: NativeChart) {
+    func configure(_ chart: NativeChart, timing: WorkTiming?) {
         contentConfiguration = UIHostingConfiguration {
-            PresentedChartView(chart: chart)
+            PresentedChartView(chart: chart, timing: timing)
                 .frame(maxWidth: TranscriptLayout.maxWidth)
                 .frame(maxWidth: .infinity)
         }.margins(.horizontal, TranscriptLayout.margin).margins(.vertical, 6)
@@ -24,6 +24,7 @@ final class PresentedChartCell: UITableViewCell {
 
 private struct PresentedChartView: View {
     let chart: NativeChart
+    let timing: WorkTiming?
     private let colors: [Color] = [.blue, .orange, .teal, .purple, .red, .green, .pink, .indigo, .brown, .cyan, .mint, .yellow]
 
     private var kind: String {
@@ -51,6 +52,9 @@ private struct PresentedChartView: View {
                 legend
             case .bar: bars
             case .spark: spark
+            }
+            if let time = timing?.display(at: Date(), estimated: false) {
+                Text(time.short).font(.footnote).foregroundStyle(.secondary).accessibilityLabel(time.spoken)
             }
         }
         .padding(12)

@@ -693,11 +693,11 @@ impl Agent {
     pub(super) async fn manual_compact(&mut self, focus: Option<String>) -> Vec<UserInput> {
         let cancel = CancellationToken::new();
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
-        self.emit_turn_start();
+        let clock = self.emit_turn_start();
         self.run_manual_compact_step(focus.as_deref(), &cancel).await;
         let queued =
             if cancel.is_cancelled() { Vec::new() } else { inbox::take_queued(&self.ports.inbox, &self.ports.events) };
-        self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
+        self.emit_turn_end(clock, cancel.is_cancelled());
         queued
     }
 
@@ -706,11 +706,11 @@ impl Agent {
     pub(super) async fn idle_compact(&mut self, anchor: i64) -> Vec<UserInput> {
         let cancel = CancellationToken::new();
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
-        self.emit_turn_start();
+        let clock = self.emit_turn_start();
         self.run_autocompact(anchor, &cancel).await;
         let queued =
             if cancel.is_cancelled() { Vec::new() } else { inbox::take_queued(&self.ports.inbox, &self.ports.events) };
-        self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
+        self.emit_turn_end(clock, cancel.is_cancelled());
         queued
     }
 }

@@ -892,6 +892,7 @@ impl AgentView {
                 | AgentEvent::Jobs(_)
                 | AgentEvent::Todo(_)
                 | AgentEvent::TurnStart
+                | AgentEvent::Timing(_)
                 | AgentEvent::Retry { .. }
         ) {
             self.stream.flush_reveal();
@@ -1223,7 +1224,7 @@ impl AgentView {
             AgentEvent::QueuedDropped(queued) => fx.push(Effect::Restore { queued }),
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
             AgentEvent::TurnFailed => self.bell.on_turn_failed(),
-            AgentEvent::Exit | AgentEvent::ToolSkipped { .. } | AgentEvent::To { .. } => {}
+            AgentEvent::Exit | AgentEvent::ToolSkipped { .. } | AgentEvent::To { .. } | AgentEvent::Timing(_) => {}
         }
         fx
     }

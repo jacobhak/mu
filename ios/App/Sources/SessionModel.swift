@@ -57,6 +57,7 @@ final class SessionModel {
 
     private(set) var latest: Snapshot?
     let jobStops = JobStops()
+    @MainActor private(set) lazy var elapsedClock = ElapsedClock()
     /// Told of each snapshot the session shows, for views that follow the session (jobs).
     var onSnapshot: ((Snapshot) -> Void)?
 

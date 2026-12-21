@@ -94,6 +94,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private let statusLabel = UILabel()
+    private let turnElapsed = ElapsedLabel()
     private let activitySpinner = UIActivityIndicatorView(style: .medium)
     private var interrupting = false
     private var submissions = 0
@@ -291,6 +292,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.numberOfLines = 0
         statusLabel.accessibilityIdentifier = "sessionStatus"
+        turnElapsed.accessibilityIdentifier = "turnElapsed"
+        let sessionStatus = UIStackView(arrangedSubviews: [statusLabel, turnElapsed])
+        sessionStatus.axis = .vertical
+        sessionStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         reconnectButton.setTitle("Reconnect", for: .normal)
         reconnectButton.accessibilityIdentifier = "reconnect"
@@ -313,7 +318,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let activitySpacer = UIView()
         activitySpacer.isUserInteractionEnabled = false
         let activity = UIStackView(arrangedSubviews: [
-            activitySpinner, statusLabel, interruptButton, reconnectButton, retryButton, activitySpacer, progressButton,
+            activitySpinner, sessionStatus, interruptButton, reconnectButton, retryButton, activitySpacer, progressButton,
         ])
         activity.spacing = 8
         activity.alignment = .center
@@ -652,6 +657,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             bottomStack.addArrangedSubview(subview)
         }
         bottomStack.axis = .vertical
+        bottomStack.accessibilityIdentifier = "sessionDock"
         bottomStack.translatesAutoresizingMaskIntoConstraints = false
         bottomStack.passThroughViews = [activity, dockArea]
         bottomStack.onLayout = { [weak self] in self?.updateTranscriptInsets() }
@@ -798,6 +804,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         detached = false
         suspended = false
         snap = nil
+        model.elapsedClock.estimated = true
         reportState(.connecting)
         updateControls()
         let id = agent.id
@@ -829,6 +836,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         stopPolling()
         suspended = true
         resumed = true
+        model.elapsedClock.estimated = true
         activitySpinner.stopAnimating()
         model.run({ try $0.suspend() }) { [weak self] error in
             guard let self, error != nil, self.suspended else { return }
@@ -862,6 +870,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         stopPolling()
         clearSecret()
         detached = true
+        model.elapsedClock.estimated = true
         statusLabel.text = message
         reportState(PaneState(kind: .detached, text: message))
         updateControls()
@@ -933,10 +942,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         if snap?.approval?.id != s.approval?.id { approvalScroll.contentOffset = .zero }
         snap = s
+        model.elapsedClock.estimated = !s.ready
+        if s.ready {
+            let timing = WorkTiming(started: s.running ? s.turnStartedMs : nil, duration: nil)
+            turnElapsed.configure(timing, clock: model.elapsedClock, label: "Turn elapsed time", title: "Turn")
+        }
         model.publish(s)
         if s.ready || !s.rows.isEmpty {
-            let jobs = s.jobDetails.filter { $0.state == "running" || $0.state == "queued" }
-            updateRows(s.rows, change: change, jobs: jobs, following: follow)
+            updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), following: follow)
         }
         if s.status.lowercased().hasPrefix("disconnected") || s.status.hasPrefix("Detached") {
             #if DEBUG
@@ -2437,16 +2450,17 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         switch item.kind {
         case .group(let heading):
             let group = tableView.dequeueReusableCell(withIdentifier: GroupCell.reuse, for: indexPath) as! GroupCell
-            group.configure(heading, open: item.open ?? false, indent: item.indent)
+            group.configure(heading, open: item.open ?? false, indent: item.indent, clock: model.elapsedClock)
             group.onToggle = { [weak self] in self?.toggleFold(key) }
             group.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
             cell = group
         case .row where item.rows.first?.tool != nil:
-            let run = item.rows[0].tool!
+            let row = item.rows[0]
+            let run = row.tool!
             switch run.rich {
             case .presentation(let items, let notes):
                 let presentation = tableView.dequeueReusableCell(withIdentifier: PresentationCell.reuse, for: indexPath) as! PresentationCell
-                presentation.configure(items, notes: notes, page: presentationPages[key] ?? 0,
+                presentation.configure(items, notes: notes, timing: row.workTiming, page: presentationPages[key] ?? 0,
                     report: openReport?.key == key ? openReport : nil, viewport: table, access: presentedImages,
                     moved: { [weak self] page in self?.presentationPages[key] = page },
                     toggle: { [weak self] report in self?.togglePresentedReport(report, key: key) },
@@ -2454,12 +2468,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 cell = presentation
             case .chart(let chart):
                 let plot = tableView.dequeueReusableCell(withIdentifier: PresentedChartCell.reuse, for: indexPath) as! PresentedChartCell
-                plot.configure(chart)
+                plot.configure(chart, timing: row.workTiming)
                 cell = plot
             case nil:
                 let tool = tableView.dequeueReusableCell(withIdentifier: ToolCell.reuse, for: indexPath) as! ToolCell
                 let current = mark?.current != nil
-                tool.configure(run, expanded: run.detail && (current || item.open == true), all: current || fullTools.contains(run.id),
+                tool.configure(run, timing: row.workTiming, clock: model.elapsedClock,
+                               expanded: run.detail && (current || item.open == true), all: current || fullTools.contains(run.id),
                                find: mark, indent: item.indent)
                 tool.onToggle = { [weak self] in self?.toggleFold(key) }
                 tool.onShowAll = { [weak self] in
@@ -2473,7 +2488,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
         default:
             let plain = tableView.dequeueReusableCell(withIdentifier: TranscriptCell.reuse, for: indexPath) as! TranscriptCell
-            var row = item.rows.first ?? Row(role: "notice", text: "", tool: nil, images: [])
+            var row = item.rows.first ?? Row(role: "notice", text: "", tool: nil, images: [], startedMs: nil, durationMs: nil)
             var disclosure: Disclosure?
             var jobTitle: String?
             switch item.kind {
@@ -2484,7 +2499,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                     jobTitle = title
                 }
             case .thought:
-                row = Row(role: "thinking", text: item.rows.map(\.text).joined(separator: "\n\n"), tool: nil, images: [])
+                row = Row(role: "thinking", text: item.rows.map(\.text).joined(separator: "\n\n"), tool: nil, images: [],
+                          startedMs: nil, durationMs: nil)
                 if let open = item.open {
                     disclosure = Disclosure(title: "Thinking", open: open, identifier: "thoughtToggle")
                 }
@@ -2492,7 +2508,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 break
             }
             plain.onTableScroll = { [weak self] index, x in self?.tableOffsets[key, default: [:]][index] = x }
-            plain.configure(row, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle,
+            plain.configure(row, clock: model.elapsedClock, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle,
                             tableOffsets: tableOffsets[key] ?? [:])
             plain.configureImages(row.images, load: loadImage)
             plain.onToggle = { [weak self] in self?.toggleFold(key) }
@@ -2917,8 +2933,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard var next = snap, let data = UIImage(systemName: "photo")?.pngData() else { return }
         next.jobDetails = []
         next.rows = [
-            Row(role: "user", text: "What’s in this image?", tool: nil, images: [TranscriptImage(blob: "", data: data)]),
-            Row(role: "assistant", text: "I’ll take a look.", tool: nil, images: [])
+            Row(role: "user", text: "What’s in this image?", tool: nil, images: [TranscriptImage(blob: "", data: data)],
+                startedMs: nil, durationMs: nil),
+            Row(role: "assistant", text: "I’ll take a look.", tool: nil, images: [], startedMs: nil, durationMs: nil)
         ]
         apply(next)
     }
@@ -2926,7 +2943,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func smokeImageRefresh() -> Bool? {
         guard var next = snap, let image = table.findButton("transcriptImage"),
               image.accessibilityLabel == "View attached image" else { return nil }
-        next.rows.append(Row(role: "assistant", text: "It shows a landscape.", tool: nil, images: []))
+        next.rows.append(Row(role: "assistant", text: "It shows a landscape.", tool: nil, images: [], startedMs: nil, durationMs: nil))
         next.running = true
         next.status = "working"
         next.compacting = true
@@ -2943,7 +2960,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         var next = original
         next.jobDetails = []
         next.rows = (0..<100).map { i in
-            Row(role: "assistant", text: "**Step \(i)**: checking the build logs for the current release.", tool: nil, images: [])
+            Row(role: "assistant", text: "**Step \(i)**: checking the build logs for the current release.", tool: nil, images: [],
+                startedMs: nil, durationMs: nil)
         }
         let last = next.rows.count - 1
         next.rows[last].text = "Checking"
@@ -2984,11 +3002,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard var next = snap, let call = next.rows.firstIndex(where: { $0.tool != nil }) else { return "no tool call" }
         if let issue = smokeStream(next) { return issue }
         next.rows[call].tool?.job = "bg_1"
-        next.rows[call].tool?.liveJob = "Running · 1s"
+        next.rows[call].tool?.liveJob = "Queued"
         next.jobDetails = (1...3).map { n in
             JobDetail(
                 name: "bg_\(n)", kind: "bash", state: "running", task: "make \(n)", output: "", note: "", model: "",
-                ports: [], tools: 0, started: Int64(n), tail: ["step 1"], result: "")
+                ports: [], tools: 0, started: Int64(n), startedMs: nil, durationMs: nil, tail: ["step 1"], result: "")
         }
         func cells() -> [String: UITableViewCell] {
             table.layoutIfNeeded()
@@ -3008,10 +3026,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         apply(next)
         return update("job output") {
-            next.rows[call].tool?.liveJob = "Running · 2s"
+            next.rows[call].tool?.liveJob = "Running"
             for i in next.jobDetails.indices { next.jobDetails[i].tail.append("step 2") }
         } ?? update("a new message") {
-            next.rows.append(Row(role: "assistant", text: "Still building.", tool: nil, images: []))
+            next.rows.append(Row(role: "assistant", text: "Still building.", tool: nil, images: [], startedMs: nil, durationMs: nil))
         }
     }
 

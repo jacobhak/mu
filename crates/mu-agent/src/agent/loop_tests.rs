@@ -438,6 +438,67 @@ fn job_cancel_is_offered_where_jobs_exist_and_stops_a_background_bash_job() {
 }
 
 #[test]
+fn turn_and_tool_timings_bracket_work_and_only_completions_are_saved() {
+    run(async {
+        let script = vec![
+            Ok(assistant(vec![call("read-1", "read")], StopReason::ToolUse)),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ];
+        let (mut a, mut rx) = agent(script);
+        a.turn(Some("go".into())).await;
+        let mut turn_start = None;
+        let mut tool_start = None;
+        let mut completed = Vec::new();
+        for pair in drain(&mut rx).windows(2) {
+            match pair {
+                [AgentEvent::TurnStart, AgentEvent::Timing(Timing::Turn { started_ms, duration_ms: None })] => {
+                    turn_start = Some(*started_ms);
+                }
+                [
+                    AgentEvent::ToolStart { id, .. },
+                    AgentEvent::Timing(Timing::Tool { id: timed, started_ms, duration_ms: None }),
+                ] => {
+                    assert_eq!(id, timed);
+                    tool_start = Some(*started_ms);
+                }
+                [
+                    AgentEvent::ToolEnd { id, .. },
+                    AgentEvent::Timing(timing @ Timing::Tool { id: timed, started_ms, duration_ms: Some(_) }),
+                ] => {
+                    assert_eq!(id, timed);
+                    assert_eq!(tool_start, Some(*started_ms));
+                    completed.push(timing.clone());
+                }
+                [
+                    AgentEvent::Timing(timing @ Timing::Turn { started_ms, duration_ms: Some(_) }),
+                    AgentEvent::TurnEnd { aborted: false },
+                ] => {
+                    assert_eq!(turn_start, Some(*started_ms));
+                    completed.push(timing.clone());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(completed.len(), 2);
+        assert!(turn_start.unwrap() > 0);
+        assert_eq!(a.messages.len(), 4, "timings are not in the model's messages");
+
+        let file = std::fs::read_to_string(&a.session.as_ref().unwrap().path).unwrap();
+        let entries: Vec<Value> = file.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let saved: Vec<_> = entries
+            .windows(2)
+            .filter(|pair| pair[1]["customType"] == "muTiming")
+            .map(|pair| {
+                let role = pair[0]["message"]["role"].as_str().unwrap();
+                let timing = serde_json::from_value::<Timing>(pair[1]["data"].clone()).unwrap();
+                (role, timing)
+            })
+            .collect();
+        assert_eq!(saved, [("toolResult", completed[0].clone()), ("assistant", completed[1].clone())]);
+    });
+}
+
+#[test]
 fn calls_after_a_successful_yield_are_skipped() {
     run(async {
         let script = vec![

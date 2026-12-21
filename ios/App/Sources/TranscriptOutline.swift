@@ -46,6 +46,7 @@ struct Heading: Equatable {
     var facts: String
     var severity: Severity
     var running: Bool
+    var timing: WorkTiming?
 
     var summary: String {
         let title = [label, subject].filter { !$0.isEmpty }.joined(separator: " ")
@@ -98,7 +99,8 @@ struct Outline {
             let summary = bash && !job.task.isEmpty ? "$ \(job.task)" : ""
             let output = tail.isEmpty ? job.output : tail.joined(separator: "\n")
             let text = [summary, output].filter { !$0.isEmpty }.joined(separator: "\n")
-            let row = Row(role: "job", text: text.isEmpty ? title : text, tool: nil, images: [])
+            let row = Row(role: "job", text: text.isEmpty ? title : text, tool: nil, images: [],
+                          startedMs: job.startedMs, durationMs: job.durationMs)
             index[key] = items.count
             items.append(OutlineItem(
                 key: key, kind: .liveJob(title), own: [], rows: [row], all: [], ancestors: [],
@@ -125,6 +127,7 @@ private struct Node {
     var failures = 0
     var severity = Severity.ok
     var running = false
+    var timing: WorkTiming?
     var current: [String] = []
     var required = false
 
@@ -142,9 +145,11 @@ private struct Node {
             node.severity = run.severity
             node.running = run.status == .running
             if node.running {
+                node.timing = row.workTiming
                 node.current = [[run.shownLabel, run.title].filter { !$0.isEmpty }.joined(separator: " ")]
             } else if let live = run.liveJob, let job = run.job, ["command", "delegate"].contains(run.activity) {
                 node.running = true
+                node.timing = WorkTiming(started: run.liveJobStartedMs, duration: nil)
                 node.current = ["\(job) \(live.lowercased())"]
             }
             node.required = run.barrier && run.status == .running
@@ -171,11 +176,13 @@ private struct Node {
         node.calls = children.reduce(0) { $0 + $1.calls }
         node.failures = children.reduce(0) { $0 + $1.failures }
         node.running = children.contains { $0.running }
+        node.timing = children.compactMap(\.timing).last
         node.required = children.contains { $0.required }
         node.current = children.flatMap(\.current)
         let live = kind == .job ? children.first?.tool?.liveJob : nil
         if let live {
             node.running = true
+            node.timing = WorkTiming(started: children.first?.tool?.liveJobStartedMs, duration: nil)
             node.current = ["\(subject) \(live.lowercased())"]
         }
         let anyError = children.contains { $0.severity == .error }
@@ -191,7 +198,7 @@ private struct Node {
         node.heading = Heading(
             kind: kind, label: label, subject: subject,
             facts: [failure, activity].compactMap { $0 }.joined(separator: " · "), severity: severity,
-            running: node.running)
+            running: node.running, timing: node.timing)
         return node
     }
 }
@@ -247,7 +254,8 @@ struct OutlineBuilder {
     }
 
     static func messageKeyBase(_ row: Row) -> String {
-        "\(row.role):\(row.text.prefix(24))"
+        if row.role == "timing", let start = row.startedMs { return "timing:\(start):\(row.text)" }
+        return "\(row.role):\(row.text.prefix(24))"
     }
 
     private mutating func run() -> Outline {

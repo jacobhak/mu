@@ -97,6 +97,7 @@ final class JobOutputViewController: UIViewController {
     private let header = UILabel()
     private let stateIcon = UIImageView()
     private let output = UITextView()
+    private let elapsed = ElapsedLabel()
     private let stopSpinner = UIActivityIndicatorView(style: .medium)
     private var stopItems: [UIBarButtonItem] = []
 
@@ -122,7 +123,11 @@ final class JobOutputViewController: UIViewController {
         stateIcon.contentMode = .center
         stateIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .body)
         stateIcon.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        let summary = UIStackView(arrangedSubviews: [stateIcon, header])
+        elapsed.accessibilityIdentifier = "jobDetailElapsed"
+        let facts = UIStackView(arrangedSubviews: [header, elapsed])
+        facts.axis = .vertical
+        facts.spacing = 4
+        let summary = UIStackView(arrangedSubviews: [stateIcon, facts])
         summary.alignment = .top
         summary.spacing = 10
         let outputLabel = UILabel()
@@ -174,6 +179,7 @@ final class JobOutputViewController: UIViewController {
     func update(_ s: Snapshot?) {
         guard isViewLoaded else { return }
         if let s, s.ready { lastJob = s.jobDetails.first { $0.name == name } }
+        elapsed.configure(lastJob?.workTiming, clock: model.elapsedClock, label: "Elapsed time for \(name)")
         guard let job = lastJob else {
             stateIcon.image = nil
             header.text = "This job is no longer listed."
@@ -209,6 +215,7 @@ final class JobOutputViewController: UIViewController {
 
 extension JobDetail {
     var isActive: Bool { state == "running" || state == "queued" }
+    var workTiming: WorkTiming? { WorkTiming(started: isActive ? startedMs : nil, duration: durationMs) }
 }
 
 func jobStatusSymbol(_ job: JobDetail) -> (name: String, color: UIColor) {
@@ -294,7 +301,7 @@ private let startedFormatter = RelativeDateTimeFormatter()
 func jobSummary(_ job: JobDetail) -> String {
     var parts = [job.kind, job.state]
     if !job.model.isEmpty { parts.append(job.model) }
-    if job.started > 0 {
+    if job.started > 0, job.workTiming == nil {
         parts.append("started " + startedFormatter.localizedString(for: Date(timeIntervalSince1970: TimeInterval(job.started)), relativeTo: Date()))
     }
     return parts.joined(separator: " · ")

@@ -3,9 +3,16 @@ import UIKit
 // MARK: what a row says as text
 
 extension Row {
+    var workTiming: WorkTiming? {
+        WorkTiming(started: tool?.status == .running || role == "job" ? startedMs : nil, duration: durationMs)
+    }
+
     /// What a row reads as when copied or quoted: the call and its output for a tool, the text for the rest.
     var plainText: String {
-        guard let run = tool else { return text }
+        guard let run = tool else {
+            if role == "timing", let time = workTiming?.display(at: Date(), estimated: false) { return "\(text) · \(time.short)" }
+            return text
+        }
         var parts = [run.name == "bash" && !run.input.isEmpty ? "$ \(run.input)" : text]
         if run.name != "bash", !run.input.isEmpty, run.input != run.title { parts.append(run.input) }
         if !run.output.isEmpty { parts.append(run.output) }
@@ -41,6 +48,8 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     private let statusIcon = UIImageView()
     private let titleLabel = UILabel()
     private let metaLabel = UILabel()
+    private let elapsed = ElapsedLabel()
+    private let timerRow = UIStackView()
     private let chevron = UIImageView()
     private let body = UIStackView()
     private let detail = UIStackView()
@@ -176,7 +185,12 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         detail.isLayoutMarginsRelativeArrangement = true
         detail.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 20, bottom: 6, trailing: 8)
         detail.addArrangedSubview(body)
-        let stack = UIStackView(arrangedSubviews: [header, detail])
+        elapsed.accessibilityIdentifier = "toolElapsed"
+        timerRow.addArrangedSubview(elapsed)
+        timerRow.isLayoutMarginsRelativeArrangement = true
+        timerRow.directionalLayoutMargins = .init(top: 0, leading: 58, bottom: 4, trailing: 8)
+        timerRow.isHidden = true
+        let stack = UIStackView(arrangedSubviews: [header, timerRow, detail])
         stack.axis = .vertical
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -227,8 +241,11 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         copyButton.isEnabled = !editing
     }
 
-    func configure(_ run: ToolRun, expanded: Bool, all: Bool, find: FindHighlight?, indent: Int = 0) {
+    func configure(_ run: ToolRun, timing: WorkTiming?, clock: ElapsedClock,
+                   expanded: Bool, all: Bool, find: FindHighlight?, indent: Int = 0) {
         self.run = run
+        elapsed.configure(timing, clock: clock, label: "Elapsed time for \(run.shownLabel) \(run.title)")
+        timerRow.isHidden = timing == nil
         leadingEdge.constant = TranscriptLayout.margin + CGFloat(indent) * 14
         let severity = run.severity
         let symbol = switch run.status {

@@ -46,6 +46,10 @@ pub struct Row {
     pub tool: Option<tools::ToolRun>,
     /// The images a `user` row's prompt carried.
     pub images: Vec<TranscriptImage>,
+    /// Unix milliseconds, when the agent reports timing.
+    pub started_ms: Option<i64>,
+    /// Final elapsed milliseconds, not a local estimate.
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
@@ -58,7 +62,14 @@ pub struct TranscriptImage {
 
 impl Row {
     pub(crate) fn text(role: &str, text: impl Into<String>) -> Self {
-        Self { role: role.into(), text: text.into(), tool: None, images: Vec::new() }
+        Self {
+            role: role.into(),
+            text: text.into(),
+            tool: None,
+            images: Vec::new(),
+            started_ms: None,
+            duration_ms: None,
+        }
     }
 
     /// Bytes this row holds, for the transcript's bound. Image bytes have their own (`INLINE_IMAGES_MAX`).
@@ -98,6 +109,8 @@ pub struct Snapshot {
     pub control: bool,
     pub ready: bool,
     pub running: bool,
+    /// Unix milliseconds for the last known running turn, including while reconnecting.
+    pub turn_started_ms: Option<i64>,
     pub compacting: bool,
     pub sending: bool,
     pub queue: Vec<String>,
@@ -155,6 +168,10 @@ pub struct JobDetail {
     pub tools: u32,
     /// Unix seconds.
     pub started: i64,
+    /// Unix milliseconds.
+    pub started_ms: Option<i64>,
+    /// Final elapsed milliseconds, when the host recorded the job's end.
+    pub duration_ms: Option<u64>,
     /// The newest lines of a bash job's output, oldest first; empty for a subagent and until the job prints.
     pub tail: Vec<String>,
     /// A finished subagent's result, first line.

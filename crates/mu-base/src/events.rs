@@ -645,6 +645,14 @@ pub enum PtyInput {
 /// waits for a session before it listens, and gives up on this error instead of waiting for ever.
 pub const SESSION_CREATE_FAILED: &str = "cannot create the session file";
 
+/// Host execution time. Starts are Unix milliseconds; a missing duration means still running.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Timing {
+    Turn { started_ms: i64, duration_ms: Option<u64> },
+    Tool { id: String, started_ms: i64, duration_ms: Option<u64> },
+    Job { name: String, started_ms: i64, duration_ms: u64 },
+}
+
 /// What the agent tells a front end. The five variants that carry an in-process reply handle are
 /// `serde(skip)`: they cross a wire as `wire::WireEvent` requests with an id.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -669,7 +677,8 @@ pub enum AgentEvent {
         leaf: Option<String>,
     },
     TurnStart,
-    /// Sent right after `TurnStart` when the turn began without user input (a background job
+    Timing(Timing),
+    /// Sent when the turn began without user input (a background job
     /// finished or a `mu notify` message arrived): what woke it.
     Woken {
         /// Finished jobs (or output a job was watched for) were handed to the model.

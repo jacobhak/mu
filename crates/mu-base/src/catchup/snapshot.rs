@@ -1,6 +1,6 @@
 use super::{MAX_BYTES, MAX_EVENTS, event_line};
 use crate::chart::MAX_ARGUMENT_BYTES;
-use crate::events::{AgentEvent, SubagentStatus};
+use crate::events::{AgentEvent, SubagentStatus, Timing};
 use crate::message::json_len;
 use crate::tool::{ToolMeta, ToolOutput};
 use crate::wire::WireEvent;
@@ -23,6 +23,7 @@ pub(super) struct Transcript {
     first: usize,
     bytes: usize,
     tools: BTreeMap<String, usize>,
+    ended_tool: Option<usize>,
     prose: bool,
     unbounded: bool,
     pub(super) cut: bool,
@@ -94,8 +95,23 @@ impl Transcript {
                     self.add(i, e, 768);
                 }
             }
+            AgentEvent::Timing(Timing::Tool { ref id, duration_ms, .. }) => {
+                let index = if duration_ms.is_some() {
+                    self.ended_tool.take().and_then(|pos| pos.checked_sub(self.first)).filter(|&i| {
+                        matches!(self.blocks[i].events.last(), Some(AgentEvent::ToolEnd { id: ended, .. }) if ended == id)
+                    })
+                } else {
+                    self.tool(id)
+                };
+                if let Some(i) = index {
+                    self.add(i, e, 768);
+                }
+            }
+            AgentEvent::Timing(Timing::Job { ref name, .. }) if name.len() <= 768 => self.push(e, 768),
+            AgentEvent::Timing(Timing::Turn { .. }) => self.push(e, 0),
             AgentEvent::ToolEnd { id, name, output } if id.len() <= 768 => {
-                let i = self.tools.remove(&id).map(|pos| pos - self.first);
+                self.ended_tool = self.tools.remove(&id);
+                let i = self.ended_tool.map(|pos| pos - self.first);
                 let name = head(name, 1024 - id.len());
                 let keep_stream = output.text.is_empty() && output.display.is_none() && output.meta.is_none();
                 let (output, bytes) = tool_result(&name, output);

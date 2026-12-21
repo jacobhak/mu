@@ -146,6 +146,28 @@ impl Agent {
             timestamp: now_ms(),
             details: out.stored_details_with_origin(builtin),
         });
+        if let Some((clock, duration_ms @ Some(_))) = self.tool_clocks.remove(id) {
+            self.persist_timing(&Timing::Tool { id: id.into(), started_ms: clock.started_ms, duration_ms });
+        }
+        self.flush_job_timings();
+    }
+
+    pub(super) fn emit_tool_start(&mut self, id: &str, name: &str, args: Value, builtin: bool) {
+        let clock = Clock::start();
+        let started_ms = clock.started_ms;
+        self.tool_clocks.insert(id.into(), (clock, None));
+        self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args, builtin });
+        self.emit(AgentEvent::Timing(Timing::Tool { id: id.into(), started_ms, duration_ms: None }));
+    }
+
+    pub(super) fn emit_tool_end(&mut self, id: &str, name: &str, output: ToolOutput, finished_at: Instant) {
+        self.emit(AgentEvent::ToolEnd { id: id.into(), name: name.into(), output });
+        if let Some((clock, completed)) = self.tool_clocks.get_mut(id) {
+            let duration_ms = Some(clock.duration_ms(finished_at));
+            *completed = duration_ms;
+            let timing = Timing::Tool { id: id.into(), started_ms: clock.started_ms, duration_ms };
+            self.emit(AgentEvent::Timing(timing));
+        }
     }
 
     /// Marks a call that will not run: it still gets a visible start, an end and a result.
@@ -287,10 +309,10 @@ impl Agent {
         }
         let cancel = CancellationToken::new();
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
-        self.emit_turn_start();
+        let clock = self.emit_turn_start();
         let args = json!({"command": cmd});
         let id = "user-bash".to_string();
-        self.emit(AgentEvent::ToolStart { id: id.clone(), name: "bash".into(), args: args.clone(), builtin: true });
+        self.emit_tool_start(&id, "bash", args.clone(), true);
         let ctx = ToolCtx {
             events: self.ports.events.clone(),
             cancel: cancel.clone(),
@@ -300,6 +322,7 @@ impl Agent {
             command_secret: None,
         };
         let mut out = self.tools.call("bash", &args, &ctx).await;
+        let finished_at = Instant::now();
         let hits = self.redact_output(&mut out, false);
         self.log_redaction("user-bash", &hits);
         if !out.is_error {
@@ -309,8 +332,8 @@ impl Agent {
             self.push(Message::user(&format!("I ran `{cmd}`:\n```\n{}\n```", out.text)));
             self.turn_msgs.clear(); // not a model turn: no `turn_end` hook for it
         }
-        self.emit(AgentEvent::ToolEnd { id, name: "bash".into(), output: out });
-        self.emit(AgentEvent::TurnEnd { aborted: cancel.is_cancelled() });
+        self.emit_tool_end(&id, "bash", out, finished_at);
+        self.emit_turn_end(clock, cancel.is_cancelled());
     }
 
     /// Puts one tool call to the user. A cancelled turn, or a front end that drops the dialog,
@@ -361,7 +384,7 @@ impl Agent {
                 }
             }
         }
-        self.emit(AgentEvent::ToolStart { id: id.into(), name: name.into(), args: args.clone(), builtin });
+        self.emit_tool_start(id, name, args.clone(), builtin);
         let denied = self.policy().check_call(name, &args).err().or_else(|| secrets::guard(name, &args).err());
         (args, blocked.or(denied).map(ToolOutput::err))
     }
@@ -570,7 +593,7 @@ impl Agent {
                 }
             }
         };
-        self.end_tool(id, name, args, user_note, out).await
+        self.end_tool(id, name, args, user_note, out, Instant::now()).await
     }
 
     /// Redaction, the `tool_result` hooks, plan and todo effects and the end event for a finished call.
@@ -581,6 +604,7 @@ impl Agent {
         args: Value,
         user_note: Option<String>,
         mut out: ToolOutput,
+        finished_at: Instant,
     ) -> ToolOutput {
         if let Some(n) = user_note {
             out.text.push_str(&format!("\n\nUser note: {n}"));
@@ -642,10 +666,10 @@ impl Agent {
         if name == "todo" && !out.is_error {
             self.emit(AgentEvent::Todo(self.tools.todo_json()));
         }
-        self.emit(AgentEvent::ToolEnd {
-            id: id.into(),
-            name: name.into(),
-            output: ToolOutput {
+        self.emit_tool_end(
+            id,
+            name,
+            ToolOutput {
                 text: out.text.clone(),
                 is_error: out.is_error,
                 display: out.display.clone(),
@@ -654,7 +678,8 @@ impl Agent {
                 images: out.images.clone(),
                 changes: std::mem::take(&mut out.changes),
             },
-        });
+            finished_at,
+        );
         out
     }
 
