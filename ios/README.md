@@ -18,7 +18,9 @@ The sample uses the normal screens and protocol with a scripted host in memory. 
 
 ## Run on a device
 
-Use `ios/scripts/build.sh iphoneos` to prepare the device library and Swift bindings. The script checks linking without signing. For a Mac without Rust, copy `ios/App`, `ios/MuSpike.xcodeproj`, `ios/Debug.xcconfig`, `ios/build/generated` and `ios/build/lib` together, preserving their relative paths. The library is specific to the device SDK, not interchangeable with the simulator build.
+Each GitHub release includes an unsigned `mu-ios-unsigned.ipa` built for `iphoneos` (arm64). Sideload it with a re-signing tool such as SideStore, AltStore or Sideloadly using your own Apple ID; keep the same bundle ID across updates so the SSH key stored in Keychain remains accessible.
+
+To build from source instead, use `ios/scripts/build.sh iphoneos` to prepare the device library and Swift bindings. The script checks linking without signing. For a Mac without Rust, copy `ios/App`, `ios/MuSpike.xcodeproj`, `ios/Debug.xcconfig`, `ios/build/generated` and `ios/build/lib` together, preserving their relative paths. The library is specific to the device SDK, not interchangeable with the simulator build.
 
 Create `ios/build/Signing.xcconfig` with your Apple development team ID instead of selecting a team in the project editor:
 

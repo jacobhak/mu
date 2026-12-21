@@ -67,7 +67,10 @@ case "$1" in
       gh release create "$tag" --verify-tag --draft --title "$tag" \
         --notes "oh-my-pi crates $(git show "$sha:upstream.toml" | sed -n 's/^omp = "\(.*\)"/\1/p')"
     fi
-    gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --clobber
+    shopt -s nullglob
+    assets=(dist/*.tar.gz dist/*.ipa dist/SHA256SUMS)
+    shopt -u nullglob
+    gh release upload "$tag" "${assets[@]}" --clobber
     gh release edit "$tag" --draft=false
     ;;
   *) echo "usage: $0 select SHA | tag SHA | publish SHA TAG" >&2; exit 2 ;;

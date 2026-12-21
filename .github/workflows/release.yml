@@ -79,17 +79,20 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-ios
       - run: scripts/ci-checks.sh
       - run: cargo build --release --workspace --locked
       - run: scripts/build-mcp-http.sh build
       - run: scripts/package.sh ${{ matrix.plat }}
       - run: scripts/package-gui.sh
+      - run: scripts/package-ios.sh
       - uses: actions/upload-artifact@v4
         with:
           name: mu-${{ matrix.plat }}
           path: |
             dist/mu-${{ matrix.plat }}.tar.gz
             dist/mu-gui-${{ matrix.plat }}.tar.gz
+            dist/mu-ios-unsigned.ipa
           retention-days: 1
   release:
     needs: [build, build-linux]
@@ -112,10 +115,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+      - run: (cd dist && sha256sum *.tar.gz *.ipa > SHA256SUMS)
       # install.sh verifies the attestation when the release has one.
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: dist/mu-*
       - name: Publish tag release
         run: scripts/release-nightly.sh publish "$GITHUB_SHA" "$GITHUB_REF_NAME"
