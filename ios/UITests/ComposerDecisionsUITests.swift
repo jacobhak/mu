@@ -171,8 +171,19 @@ final class ComposerDecisionsUITests: XCTestCase {
         XCTAssertTrue(input.waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["attach"].wait(for: \.isEnabled, toEqual: true, timeout: 10))
         XCTAssertTrue(app.buttons["interrupt"].waitForNonExistence(timeout: 10))
-        let gap = input.frame.minY - app.tables["transcript"].frame.maxY
-        XCTAssertLessThan(gap, 24, "something still takes a row between the transcript and the draft")
+        let transcript = app.tables["transcript"]
+        XCTAssertGreaterThanOrEqual(
+            transcript.frame.maxY, input.frame.maxY,
+            "transcript \(transcript.frame) does not extend behind composer \(input.frame)")
+        for id in ["retry", "reconnect"] {
+            XCTAssertFalse(app.buttons[id].exists, "\(id) still takes a row above the idle composer")
+        }
+        let cells = transcript.cells
+        XCTAssertGreaterThan(cells.count, 0)
+        let lastCell = cells.element(boundBy: cells.count - 1)
+        XCTAssertLessThanOrEqual(
+            lastCell.frame.maxY, input.frame.minY,
+            "last transcript row \(lastCell.frame) is covered by composer \(input.frame)")
         shot("26d-composer-idle")
         XCTAssertTrue(app.buttons["review"].isHittable)
     }

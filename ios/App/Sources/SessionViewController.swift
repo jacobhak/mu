@@ -3,7 +3,7 @@ import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
-// A workspace banner or a decision dock can resize the table after the controller's layout pass.
+// A workspace banner or find bar can resize the table after the controller's layout pass.
 private final class TranscriptTable: UITableView {
     var resized: ((CGFloat) -> Void)?
     private var lastHeight: CGFloat = 0
@@ -14,6 +14,22 @@ private final class TranscriptTable: UITableView {
         let old = lastHeight
         lastHeight = bounds.height
         resized?(old)
+    }
+}
+
+private final class FloatingDock: UIStackView {
+    var onLayout: (() -> Void)?
+    var passThroughViews: [UIView] = []
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if hit === self || passThroughViews.contains(where: { $0 === hit }) { return nil }
+        return hit
     }
 }
 
@@ -110,6 +126,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let selectionBar = SelectionBar()
     private let toast = UILabel()
     private let composerBar = UIStackView()
+    private let bottomStack = FloatingDock()
+    private var emptyCenterY: NSLayoutConstraint!
 
     /// What the table shows after folding work groups. Rows stay the retained messages.
     private var outline = Outline()
@@ -277,8 +295,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         progressButton.addAction(UIAction { [weak self] _ in self?.showProgress() }, for: .touchUpInside)
         activitySpinner.accessibilityIdentifier = "sessionActivity"
         activitySpinner.isAccessibilityElement = true
+        let activitySpacer = UIView()
+        activitySpacer.isUserInteractionEnabled = false
         let activity = UIStackView(arrangedSubviews: [
-            activitySpinner, statusLabel, interruptButton, reconnectButton, retryButton, UIView(), progressButton,
+            activitySpinner, statusLabel, interruptButton, reconnectButton, retryButton, activitySpacer, progressButton,
         ])
         activity.spacing = 8
         activity.alignment = .center
@@ -290,9 +310,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.delegate = self
         table.resized = { [weak self] previous in self?.transcriptResized(from: previous) }
         table.alwaysBounceVertical = true
-        let readingSpace = table.heightAnchor.constraint(greaterThanOrEqualToConstant: 100)
-        readingSpace.priority = UILayoutPriority(750)
-        readingSpace.isActive = true
         table.allowsSelection = false
         table.separatorStyle = .none
         table.rowHeight = UITableView.automaticDimension
@@ -318,9 +335,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         let emptyBackdrop = UIView()
         emptyBackdrop.addSubview(emptyLabel)
+        emptyCenterY = emptyLabel.centerYAnchor.constraint(equalTo: emptyBackdrop.centerYAnchor)
         NSLayoutConstraint.activate([
             emptyLabel.centerXAnchor.constraint(equalTo: emptyBackdrop.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: emptyBackdrop.centerYAnchor),
+            emptyCenterY,
             emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: emptyBackdrop.leadingAnchor, constant: 32),
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: emptyBackdrop.trailingAnchor, constant: -32),
         ])
@@ -585,18 +603,35 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         input.backgroundColor = .clear
         let composer = UIStackView(arrangedSubviews: [strip, composerBar])
         composer.axis = .vertical
-        composer.backgroundColor = .secondarySystemBackground
-        composer.layer.cornerRadius = 16
-        composer.layer.cornerCurve = .continuous
-        let dockArea = UIStackView(arrangedSubviews: [composer])
+        composer.translatesAutoresizingMaskIntoConstraints = false
+        let composerSurface = UIVisualEffectView(effect: UIGlassEffect())
+        composerSurface.cornerConfiguration = .corners(radius: .fixed(24))
+        composerSurface.contentView.addSubview(composer)
+        NSLayoutConstraint.activate([
+            composer.topAnchor.constraint(equalTo: composerSurface.contentView.topAnchor),
+            composer.leadingAnchor.constraint(equalTo: composerSurface.contentView.leadingAnchor),
+            composer.trailingAnchor.constraint(equalTo: composerSurface.contentView.trailingAnchor),
+            composer.bottomAnchor.constraint(equalTo: composerSurface.contentView.bottomAnchor),
+        ])
+        let dockArea = UIStackView(arrangedSubviews: [composerSurface])
         dockArea.isLayoutMarginsRelativeArrangement = true
         dockArea.layoutMargins = UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 16)
-        let stack = UIStackView(arrangedSubviews: [
-            findBar, table, activity, queueBox, pending, showPending, suggestionList, selectionBar, dockArea,
-        ])
-        stack.axis = .vertical
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+        let topStack = UIStackView(arrangedSubviews: [findBar, table])
+        topStack.axis = .vertical
+        topStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(topStack)
+        for subview in [activity, queueBox, pending, showPending, suggestionList, selectionBar, dockArea] {
+            bottomStack.addArrangedSubview(subview)
+        }
+        bottomStack.axis = .vertical
+        bottomStack.translatesAutoresizingMaskIntoConstraints = false
+        bottomStack.passThroughViews = [activity, dockArea]
+        bottomStack.onLayout = { [weak self] in self?.updateTranscriptInsets() }
+        let bottomEdge = UIScrollEdgeElementContainerInteraction()
+        bottomEdge.scrollView = table
+        bottomEdge.edge = .bottom
+        bottomStack.addInteraction(bottomEdge)
+        view.addSubview(bottomStack)
         latest.configuration = .glass()
         latest.configuration?.image = UIImage(systemName: "arrow.down")
         latest.accessibilityLabel = "Jump to latest message"
@@ -632,26 +667,33 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         ])
         NSLayoutConstraint.activate([
             latest.centerXAnchor.constraint(equalTo: table.centerXAnchor),
-            latest.bottomAnchor.constraint(equalTo: table.bottomAnchor, constant: -8),
+            latest.bottomAnchor.constraint(equalTo: bottomStack.topAnchor, constant: -8),
             latest.widthAnchor.constraint(equalToConstant: 48),
             latest.heightAnchor.constraint(equalToConstant: 48),
         ])
         let pane = UILayoutGuide()
         view.addLayoutGuide(pane)
         conversationEdge = pane.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor)
-        let fill = stack.widthAnchor.constraint(equalTo: pane.widthAnchor)
+        let fill = topStack.widthAnchor.constraint(equalTo: pane.widthAnchor)
         fill.priority = UILayoutPriority(999)
+        let readingSpace = bottomStack.topAnchor.constraint(greaterThanOrEqualTo: table.topAnchor, constant: 100)
+        readingSpace.priority = UILayoutPriority(750)
         NSLayoutConstraint.activate([
             pane.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             pane.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             pane.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
             conversationEdge,
-            stack.topAnchor.constraint(equalTo: pane.topAnchor),
-            stack.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth + 2 * TranscriptLayout.margin),
+            topStack.topAnchor.constraint(equalTo: pane.topAnchor),
+            topStack.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
+            topStack.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor),
+            topStack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth + 2 * TranscriptLayout.margin),
             fill,
-            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            topStack.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bottomStack.leadingAnchor.constraint(equalTo: topStack.leadingAnchor),
+            bottomStack.trailingAnchor.constraint(equalTo: topStack.trailingAnchor),
+            bottomStack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            bottomStack.topAnchor.constraint(greaterThanOrEqualTo: table.topAnchor),
+            readingSpace,
         ])
 
         let center = NotificationCenter.default
@@ -694,6 +736,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         refreshStrip()
     }
     #endif
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateTranscriptInsets()
+    }
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -1550,8 +1597,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
     }
 
-    private func transcriptResized(from previous: CGFloat) {
-        let lost = previous - table.bounds.height
+    private var visibleTranscriptHeight: CGFloat {
+        max(0, bottomStack.convert(bottomStack.bounds, to: view).minY - table.convert(table.bounds, to: view).minY)
+    }
+
+    private func keepLatestVisible(lost: CGFloat) {
         let gap = distanceFromLatest
         if lost > 0, gap > 0, gap <= lost + 40, !items.isEmpty, !table.isDragging, !table.isDecelerating,
            !selecting, findBar.isHidden {
@@ -1560,13 +1610,35 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         scrollViewDidScroll(table)
     }
 
+    private func updateTranscriptInsets() {
+        let tableFrame = table.convert(table.bounds, to: view)
+        let dockFrame = bottomStack.convert(bottomStack.bounds, to: view)
+        let overlap = max(0, tableFrame.maxY - dockFrame.minY)
+        let desiredBottom = overlap + 8
+        let insetBottom = max(8, desiredBottom - table.safeAreaInsets.bottom)
+        let oldAdjusted = table.adjustedContentInset.bottom
+        if abs(table.contentInset.bottom - insetBottom) > 0.5 {
+            table.contentInset.bottom = insetBottom
+            table.verticalScrollIndicatorInsets.bottom = insetBottom
+        }
+        let targetCenterY = -table.adjustedContentInset.bottom / 2
+        if abs(emptyCenterY.constant - targetCenterY) > 0.5 {
+            emptyCenterY.constant = targetCenterY
+        }
+        keepLatestVisible(lost: table.adjustedContentInset.bottom - oldAdjusted)
+    }
+
+    private func transcriptResized(from previous: CGFloat) {
+        keepLatestVisible(lost: previous - table.bounds.height)
+    }
+
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         if scrollView === table { followOnKeyboard = false }
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
-        latest.isHidden = table.bounds.height < 100 || distanceFromLatest < 80
+        latest.isHidden = visibleTranscriptHeight < 100 || distanceFromLatest < 80
     }
 
     private func scrollBottom() {
