@@ -6,15 +6,16 @@
 set -uo pipefail
 mu="$(readlink -f "${1:-target/release/mu}")"
 root="$(cd "$(dirname "$0")/.." && pwd)"
+live_home=${MU_HOME:-$HOME/.mu}
 MU_HOME="$(mktemp -d)"
 export MU_HOME
 profile="${MU_PROFILE:-${OMP_PROFILE:-${PI_PROFILE:-}}}"
 state="$MU_HOME${profile:+/profiles/$profile}" # mu's per-profile state (paths::profile_home)
 gateway_plugin="${MU_SMOKE_GATEWAY_PLUGIN:-$HOME/.mu/plugins/gateway}"
 if [ ! -d "$gateway_plugin" ]; then
-  echo "smoke: no gateway plugin (set MU_SMOKE_GATEWAY_PLUGIN); skipping"
+  echo "smoke: no gateway plugin (set MU_SMOKE_GATEWAY_PLUGIN)"
   rm -rf "$MU_HOME"
-  exit 0
+  exit 75
 fi
 mkdir -p "$MU_HOME/plugins" && ln -s "$gateway_plugin" "$MU_HOME/plugins/gateway"
 [ -n "${MU_GATEWAY_OMP:-}" ] || ! [ -x "$HOME/.mu/bin/omp" ] || export MU_GATEWAY_OMP="$HOME/.mu/bin/omp"
@@ -65,6 +66,16 @@ check() { # name command...
 cd "$work" || exit 1
 
 "$mu" models import --yes >/dev/null || bad "models import"
+# The imported roles come from omp's settings and may name models the gateway has no login for.
+model="$("$root/scripts/smoke-model.sh" "${MU_GATEWAY_OMP:-omp}")" || exit 75
+if [ -z "$model" ]; then
+  echo 'smoke: no configured gateway smoke model available; live @smol and native TUI instead'
+  out=$(MU_HOME="$live_home" "$mu" -p 'Run bash: seq 1 40000. Then read artifact://1:-3 and reply with only the numbers, comma separated.' --model @smol) || exit 75
+  check 'live @smol artifact spill + read selector' test "$(echo "$out" | tr -d ' \n')" = '39998,39999,40000'
+  "$root/scripts/smoke-native.sh" "$mu" || fail=1
+  exit "$fail"
+fi
+printf '[sets.main]\nsmol = "%s"\n' "$model" > "$state/models.toml"
 
 # headless: bash output over the cap spills to an artifact that `read` can slice
 out="$("$mu" -p 'Run bash: seq 1 40000. Then read artifact://1:-3 and reply with only the numbers, comma separated.' --model @smol 2>/dev/null)"
@@ -72,7 +83,7 @@ check "artifact spill + read selector" test "$(echo "$out" | tr -d ' \n')" = "39
 
 # headless: auto-compaction fires mid-turn under a low fixed threshold
 mv "$state/models.toml" "$work/models.toml.bak"
-printf '[sets.main]\nsmol = "anthropic/claude-haiku-5-5"\n[compaction.thresholds]\n"anthropic/claude-haiku-5-5" = "f24000"\n' > "$state/models.toml"
+printf '[sets.main]\nsmol = "%s"\n[compaction.thresholds]\n"%s" = "f24000"\n' "$model" "$model" > "$state/models.toml"
 files=$(ls -S "$root"/src/*.rs "$root"/crates/*/src/*.rs "$root"/crates/*/src/*/*.rs | head -8 | tr '\n' ' ')
 "$mu" -p "Read each of these files in separate read calls, then say DONE: $files" --model @smol >/dev/null 2>"$work/err"
 check "auto-compaction" grep -q "compacted" "$work/err"

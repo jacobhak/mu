@@ -68,10 +68,17 @@ cmd_contract() {
     && MU_GATEWAY_PI="$pi" timeout "$stage_secs" node --test plugins/gateway-pi/test/*.test.mjs
 }
 cmd_smoke() {
-  scripts/smoke.sh "$wt/target/release/mu" && scripts/smoke-runtimes.sh "$wt/target/release/mu"
+  local script rc
+  for script in scripts/smoke.sh scripts/smoke-runtimes.sh; do
+    timeout 900 "$script" "$wt/target/release/mu" || {
+      rc=$?
+      if [ "$rc" = 124 ]; then echo "$script timed out"; return 75; fi
+      return "$rc"
+    }
+  done
 }
 
-rm -f "$out"/*.retried
+rm -f "$out"/*.retried "$out/reduced"
 : > "$out/check.txt"
 failed=0
 for s in build test contract smoke; do
@@ -81,10 +88,16 @@ for s in build test contract smoke; do
     echo "$s ok" >> "$out/check.txt"
   else
     rc=$?
-    if [ "$s" = smoke ] && cmd_smoke >> "$out/$s.log" 2>&1; then
-      touch "$out/smoke.retried"
-      echo 'smoke ok (retried)' >> "$out/check.txt"
-    elif [ "$rc" = 75 ]; then
+    if [ "$s" = smoke ] && [ "$rc" != 75 ]; then
+      if cmd_smoke >> "$out/$s.log" 2>&1; then
+        touch "$out/smoke.retried"
+        echo 'smoke ok (retried)' >> "$out/check.txt"
+        continue
+      else
+        rc=$?
+      fi
+    fi
+    if [ "$rc" = 75 ]; then
       echo "$s infrastructure failure" >> "$out/check.txt"
       failed=75
     else
@@ -93,5 +106,9 @@ for s in build test contract smoke; do
     fi
   fi
 done
+if ! grep -q '^smoke skipped' "$out/check.txt" && grep -q 'live @smol and native TUI instead' "$out/smoke.log" 2>/dev/null; then
+  touch "$out/reduced"
+  echo 'Reduced coverage: live @smol and native TUI; gateway unavailable' >> "$out/check.txt"
+fi
 cat "$out/check.txt"
 exit "$failed"

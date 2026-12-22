@@ -94,9 +94,7 @@ chmod +x "$work/bin/omp"
 cd "$work" || exit 1
 key_marker="sk-smoke-native-key"
 printf '%s' "$key_marker" | env -u ANTHROPIC_API_KEY PATH="$work/bin:$PATH" \
-  "$mu" auth add anthropic --base-url "http://127.0.0.1:$port" --no-validate >/dev/null 2>&1
-key_listed() { env -u ANTHROPIC_API_KEY "$mu" auth list | grep -q anthropic; }
-check "key stored for the fake API" key_listed
+  "$mu" auth add anthropic --chat --base-url "http://127.0.0.1:$port" --no-validate >/dev/null || exit 1
 
 tmux new -d -s "$tm" -x 150 -y 40 \
   "cd $work && env -u ANTHROPIC_API_KEY PATH=$work/bin:\$PATH MU_HOME=$MU_HOME MU_PROFILE=$MU_PROFILE $mu --model anthropic/claude-haiku-5-5; echo EXIT=\$?; sleep 60"

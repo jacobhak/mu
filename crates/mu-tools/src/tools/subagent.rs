@@ -21,11 +21,13 @@ pub struct Outcome {
     pub text: String,
     /// Validated result of a task given an `outputSchema`.
     pub data: Option<Value>,
+    /// What the child and its own subagents spent, in USD; 0 when it never said.
+    pub cost: f64,
 }
 
 impl Outcome {
     pub(super) fn failed(text: impl Into<String>) -> Self {
-        Self { ok: false, text: text.into(), data: None }
+        Self { ok: false, text: text.into(), data: None, cost: 0.0 }
     }
 }
 
@@ -163,6 +165,7 @@ struct ChildResult {
     data: Option<Value>,
     #[serde(rename = "schemaOk")]
     schema_ok: Option<bool>,
+    cost: Option<f64>,
 }
 
 /// Runs one `mu --headless` subagent in `cwd`, reporting each tool call to `on_tool(name, summary)`.
@@ -416,16 +419,17 @@ fn outcome(
         Some(r) => {
             let ok = !r.is_error;
             let text = r.text;
+            let cost = r.cost.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(0.0);
             match r.data {
                 Some(d) if ok && r.schema_ok != Some(false) => {
                     let pretty = serde_json::to_string_pretty(&d).unwrap_or_else(|_| d.to_string());
-                    Outcome { ok: true, text: format!("```json\n{pretty}\n```"), data: Some(d) }
+                    Outcome { ok: true, text: format!("```json\n{pretty}\n```"), data: Some(d), cost }
                 }
                 // Asked for typed data and none came back: never pass the free text off as the result.
                 None if ok && payload.get("outputSchema").is_some_and(|s| !s.is_null()) => {
-                    Outcome::failed(format!("subagent returned no schema-validated data\n{text}"))
+                    Outcome { cost, ..Outcome::failed(format!("subagent returned no schema-validated data\n{text}")) }
                 }
-                _ => Outcome { ok, text, data: None },
+                _ => Outcome { ok, text, data: None, cost },
             }
         }
         None => Outcome::failed(if cancelled {
@@ -471,6 +475,14 @@ mod child_line_tests {
         assert!(!out.ok);
         assert!(out.text.contains("lost") && out.text.contains("not a valid"), "{}", out.text);
         assert!(!out.text.contains("without a result"), "{}", out.text);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_childs_cost_reaches_the_outcome() {
+        let out = run("#!/bin/sh\necho '{\"type\":\"result\",\"text\":\"fine\",\"cost\":0.25}'\n").await;
+        assert!(out.ok && (out.cost - 0.25).abs() < 1e-9, "{}", out.cost);
+        let out = run("#!/bin/sh\necho '{\"type\":\"result\",\"text\":\"fine\"}'\n").await;
+        assert_eq!(out.cost, 0.0, "an older child never says");
     }
 
     #[tokio::test(flavor = "current_thread")]

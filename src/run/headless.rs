@@ -11,6 +11,10 @@ struct Accum {
     /// The last finished text block.
     last: String,
     cost: f64,
+    /// What the `task` calls of this run reported their subagents spent.
+    sub_cost: f64,
+    /// The last error the run reported.
+    failure: Option<String>,
     usage: (u64, u64),
     exited: bool,
 }
@@ -33,9 +37,24 @@ impl Accum {
                 self.cost = s.cost;
                 self.usage = (s.tokens_in, s.tokens_out);
             }
+            AgentEvent::ToolEnd { name, output, .. } if name == "task" => {
+                let rows = output.details.as_ref().and_then(|d| d["subagents"].as_array());
+                self.sub_cost += rows
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r["cost"].as_f64())
+                    .filter(|c| c.is_finite() && *c > 0.0)
+                    .sum::<f64>();
+            }
+            AgentEvent::Error(s) => self.failure = Some(s.clone()),
             AgentEvent::Exit => self.exited = true,
             _ => {}
         }
+    }
+
+    /// This run's own cost plus what its subagents reported.
+    fn spent(&self) -> f64 {
+        self.cost + self.sub_cost
     }
 
     /// The final text: a block still open, else the last one that finished.
@@ -59,8 +78,7 @@ fn stop_over_cap(cmd: &UnboundedSender<Command>, max: Option<f64>, cost: f64, ca
 /// `-p`: runs one prompt to completion. Final assistant text goes to stdout, progress to stderr.
 /// Each message on `stop` is a request to hand the session over: the first ends the turn at the
 /// next boundary (after the running tool, if any), the second cancels the current step. A stopped run
-/// exits 3 and prints how to resume. `max_cost` is checked against the run's own cost. Returns the
-/// process exit code.
+/// exits 3 and prints how to resume. `max_cost` includes completed task calls. Returns the process exit code.
 pub async fn print_mode(
     first: Command,
     expect_park: bool,
@@ -108,12 +126,15 @@ pub async fn print_mode(
             }
         };
         acc.fold(&e);
+        if matches!(&e, AgentEvent::ToolEnd { name, .. } if name == "task") {
+            stop_over_cap(&cmd, max_cost, acc.spent(), &mut capped, &mut code);
+        }
         match e {
             AgentEvent::Status(s) => {
                 if let Some(p) = session_line(&mut session, s.session_path) {
                     eprintln!("{p}");
                 }
-                stop_over_cap(&cmd, max_cost, acc.cost, &mut capped, &mut code);
+                stop_over_cap(&cmd, max_cost, acc.spent(), &mut capped, &mut code);
             }
             AgentEvent::ToolSkipped { id } => skipped = Some((id, String::new())),
             AgentEvent::ToolStart { id, name, args, .. } => match &mut skipped {
@@ -165,7 +186,7 @@ pub async fn print_mode(
             _ => {}
         }
     }
-    let (cost, exited) = (acc.cost, acc.exited);
+    let (cost, exited) = (acc.spent(), acc.exited);
     let last = acc.text();
     if !exited {
         eprintln!("mu: agent stopped unexpectedly");
@@ -388,9 +409,13 @@ async fn run_subagent(
             acc.last = "agent stopped unexpectedly".into();
         }
     }
-    let usage = acc.usage;
-    let last = acc.text();
-    let mut result = json!({"type": "result", "text": last.trim_end(), "isError": is_error, "session": session, "usage": {"input": usage.0, "output": usage.1}});
+    let (usage, cost, failure) = (acc.usage, acc.spent(), acc.failure.clone());
+    let mut last = acc.text();
+    // An error after some output must not hide behind that output.
+    if is_error && let Some(f) = failure.filter(|f| !last.contains(f.as_str())) {
+        last = format!("{}\n{f}", last.trim_end()).trim_start().to_string();
+    }
+    let mut result = json!({"type": "result", "text": last.trim_end(), "isError": is_error, "session": session, "usage": {"input": usage.0, "output": usage.1}, "cost": cost});
     if structured {
         match (&data, &yield_error) {
             (Some(d), _) => {
@@ -614,6 +639,41 @@ mod tests {
         assert_eq!(session_line(&mut seen, Some("/s/a.jsonl".into())).as_deref(), Some("session: /s/a.jsonl"));
         assert_eq!(session_line(&mut seen, Some("/s/a.jsonl".into())), None);
         assert_eq!(session_line(&mut seen, Some("/s/b.jsonl".into())), None);
+    }
+
+    fn task_end(costs: &[f64]) -> AgentEvent {
+        let rows: Vec<_> = costs.iter().map(|c| json!({"name": "n", "cost": c})).collect();
+        let mut output = mu_base::tool::ToolOutput::ok("done");
+        output.details = Some(json!({"subagents": rows}));
+        AgentEvent::ToolEnd { id: "t".into(), name: "task".into(), output }
+    }
+
+    #[test]
+    fn what_task_subagents_spent_counts_toward_the_cap() {
+        let ev = || vec![status(0.1, Some("/s/a_b.jsonl")), task_end(&[0.6, 0.7]), AgentEvent::Exit];
+        assert_eq!(drive(ev(), 0, Some(1.0)).0, 1, "own 0.1 + children 1.3 is over");
+        assert_eq!(drive(ev(), 0, Some(2.0)).0, 0);
+    }
+
+    #[test]
+    fn a_subagent_reports_its_own_and_its_childrens_cost() {
+        let (r, _, _) = run(false, vec![status(0.25, None), task_end(&[0.5, 0.25]), AgentEvent::Exit]);
+        assert_eq!(r["cost"], json!(1.0));
+    }
+
+    #[test]
+    fn a_failure_after_some_output_is_in_the_result_text() {
+        let events = vec![
+            AgentEvent::Text("I will start by reading.".into()),
+            AgentEvent::BlockEnd,
+            AgentEvent::Error("HTTP 404: Unknown model: a/b".into()),
+            AgentEvent::TurnFailed,
+            AgentEvent::Exit,
+        ];
+        let (r, code, _) = run(false, events);
+        assert_eq!(code, 1);
+        let text = r["text"].as_str().unwrap();
+        assert!(text.contains("I will start") && text.contains("Unknown model: a/b"), "{text}");
     }
 
     #[test]

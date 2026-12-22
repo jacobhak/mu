@@ -51,9 +51,13 @@ pushw() {
 }
 
 # issue_upsert <label> <title> <bodyfile>
+# Callers serialise (run.sh holds its flock). A failed lookup returns 1 and files nothing (fail closed); gh stderr is never logged.
 issue_upsert() {
   local label="$1" title="$2" body="$3" n
-  n="$(gh issue list -R "$REPO" -l "$label" --state open --json number -q '.[0].number' 2>/dev/null || true)"
+  if ! n="$(timeout 60 gh issue list -R "$REPO" -l "$label" --state open --json number -q '.[0].number' 2> /dev/null)"; then
+    log "ERROR: issue_upsert $label: lookup failed; not filing"
+    return 1
+  fi
   if [ -n "$n" ]; then
     ghw issue comment "$n" -R "$REPO" --body-file "$body"
   else
@@ -80,26 +84,29 @@ run_agent() {
   err="$out.err"
   log "agent $agent (cap \$$cap) in $cwd"
   rc=0
-  (cd "$cwd" && timeout 45m "$MU" -p "$(cat "$prompt")" --agent "$agent" --max-cost "$cap" > "$out" 2> "$err" 9>&-) || rc=$?
+  # Keep the publisher's credentials out of ordinary agent commands. Not a sandbox.
+  (
+    cd "$cwd" || exit 1
+    unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK
+    export MAINT_GH_CONFIG="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}" GH_CONFIG_DIR="$RUN/no-gh"
+    export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=remote.origin.pushurl GIT_CONFIG_VALUE_0=/dev/null
+    export GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1=''
+    timeout -k 30s 110m "$MU" -p "$(cat "$prompt")" --agent "$agent" --max-cost "$cap" > "$out" 2> "$err" 9>&-
+  ) || rc=$?
   cost="$(sed -n 's/^mu: cost \$\([0-9.]*\).*/\1/p' "$err" | tail -1)"
   printf '%s\t%s\t%s\t%s\n' "$(date +%F)" "$MODE" "$agent" "${cost:-$cap}" >> "$MAINT/spend.tsv"
   log "agent $agent exit=$rc cost=\$${cost:-$cap}"
   return "$rc"
 }
 
-# worktree <name> <ref> [branch]
 worktree() {
-  local name="$1" ref="$2" branch="${3:-}" p
+  local name="$1" ref="$2" p
   p="$MAINT/wt/$name"
   if [ -e "$p" ]; then
     git -C "$CLONE" worktree remove --force "$p" 2>/dev/null || rm -rf "$p"
   fi
   git -C "$CLONE" worktree prune
-  if [ -n "$branch" ]; then
-    git -C "$CLONE" worktree add -q -B "$branch" "$p" "$ref"
-  else
-    git -C "$CLONE" worktree add -q --detach "$p" "$ref"
-  fi
+  git -C "$CLONE" worktree add -q --detach "$p" "$ref"
 }
 
 on_err() {
@@ -107,7 +114,8 @@ on_err() {
   trap - ERR
   log "ERROR: exit $rc at ${BASH_SOURCE[1]:-?}:$line"
   local b; b="$(mktemp)"
-  { echo "The maintenance bot failed in mode \`$MODE\` (exit $rc at line $line)."; echo; echo '```'; tail -n 100 "$LOGFILE"; echo '```'; } > "$b"
+  # No log excerpt: logs can hold secrets and paths. Point at the local log instead.
+  { echo "The maintenance bot failed in mode \`$MODE\` (exit $rc at ${BASH_SOURCE[1]##*/}:$line)."; echo; echo "Log on the bot host: \`$LOGFILE\`"; } > "$b"
   issue_upsert maint:bot-error "maint bot failed ($MODE)" "$b" || true
   rm -f "$b"
   exit "$rc"
@@ -118,9 +126,8 @@ on_term() {
   trap - ERR TERM
   log "ERROR: terminated (timeout or stop)"
   local b; b="$(mktemp)"
-  { echo "The maintenance bot was terminated in mode \`$MODE\` (hung or timed out)."; echo; echo '```'; tail -n 50 "$LOGFILE"; echo '```'; } > "$b"
-  timeout 60 gh issue comment "$(gh issue list -R "$REPO" -l maint:bot-error --state open --json number -q '.[0].number' 2>/dev/null)" -R "$REPO" --body-file "$b" 2>/dev/null \
-    || timeout 60 gh issue create -R "$REPO" --label maint:bot-error --title "maint bot failed ($MODE)" --body-file "$b" || true
+  { echo "The maintenance bot was terminated in mode \`$MODE\` (hung or timed out)."; echo; echo "Log on the bot host: \`$LOGFILE\`"; } > "$b"
+  issue_upsert maint:bot-error "maint bot failed ($MODE)" "$b" || true
   rm -f "$b"
   exit 143
 }

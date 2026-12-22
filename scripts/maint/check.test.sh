@@ -60,6 +60,14 @@ mkdir -p "$tmp/target/maint-contracts"
 ln -s /usr/bin/false "$tmp/target/maint-contracts/stale"
 ./check.sh "$tmp" "$tmp/out" || { cat "$tmp"/out/*.log >&2; exit 1; }
 for marker in fetched-mu fetched-mu-gateway fetched-maint-contracts contract-ran smoke-ran; do test -f "$tmp/$marker"; done
+printf '%s\n' '#!/bin/sh' 'echo "live @smol and native TUI instead"' > "$tmp/scripts/smoke.sh"
+./check.sh "$tmp" "$tmp/partial"
+test -f "$tmp/partial/reduced"
+printf '%s\n' '#!/bin/sh' 'echo timeout; exit 124' > "$tmp/scripts/smoke.sh"
+rc=0
+./check.sh "$tmp" "$tmp/timeout" || rc=$?
+test "$rc" = 75
+test "$(grep -c '^timeout$' "$tmp/timeout/smoke.log")" = 1
 rc=0
 DOWN=1 ./check.sh "$tmp" "$tmp/out" || rc=$?
 test "$rc" = 75
