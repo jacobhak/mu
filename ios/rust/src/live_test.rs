@@ -68,7 +68,7 @@ impl Env {
     }
 
     fn args(&self, command: &str) -> Option<Vec<String>> {
-        let list = "mu agent list --json --mobile";
+        let list = "env MU_MOBILE_ACTIVITY=1 mu agent list --json --mobile";
         let attach = format!("mu attach --stdio '{}'", self.agent);
         let args = if command == list {
             vec!["agent", "list", "--json", "--mobile"]
@@ -80,7 +80,7 @@ impl Env {
             return Some(vec!["agent".into(), "stop".into(), id.clone()]);
         } else if command == format!("mu agent stop '{}'", self.agent) {
             vec!["agent", "stop", &self.agent]
-        } else if command == "mu agent list --json --mobile --watch-states" {
+        } else if command == "env MU_MOBILE_ACTIVITY=1 mu agent list --json --mobile --watch-states" {
             vec!["agent", "list", "--json", "--mobile", "--watch-states"]
         } else if command == "mu host --stdio"
             || command == format!("cd -- '{}' && mu host --stdio", self.home.display())
@@ -152,9 +152,11 @@ impl server::Handler for Conn {
             return Ok(());
         };
         let started = std::time::Instant::now();
-        let mut child = self
-            .env
-            .process()
+        let mut process = self.env.process();
+        if command.starts_with("env MU_MOBILE_ACTIVITY=1 ") {
+            process.env("MU_MOBILE_ACTIVITY", "1");
+        }
+        let mut child = process
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -351,6 +353,11 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
         let mut agent = agent;
         timeout(Duration::from_secs(10), agent.wait()).await.unwrap().unwrap();
     });
+    let last_activity = 1_700_000_000;
+    std::fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(last_activity))
+        .unwrap();
     let overview = client.with_recent(client.agent_overview().unwrap(), vec![home.display().to_string()]).unwrap();
     assert!(overview.warnings.is_empty(), "{:?}", overview.warnings);
     let ended = overview.ended.into_iter().find(|s| s.id == id).expect("stopped session in history");
@@ -363,6 +370,8 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
     std::fs::write(home.join("config.toml"), "[agent]\nstate_key = 'ssh'\n").unwrap();
     let resumed = client.resume_session(ended.path, ended.cwd).unwrap();
     assert_eq!(resumed.id, id);
+    assert_eq!(ended.modified, last_activity as i64);
+    assert_eq!(client.workspace_agents().unwrap().iter().find(|a| a.id == id).unwrap().modified, ended.modified);
     let badge = || client.workspace_agents().unwrap().into_iter().find(|a| a.id == id).unwrap().state;
     assert_eq!(badge(), "locked");
     assert_eq!(client.unlock_agent(id.clone()).unwrap(), "The agent's state is unlocked.");
@@ -372,6 +381,8 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
     }
     client.attach(id.clone(), false).unwrap();
     wait("history after resuming an ended session", &mut || said(&client.snapshot()));
+    let rows = client.agent_overview().unwrap().agents;
+    assert_eq!(rows.iter().find(|a| a.id == id).unwrap().modified, ended.modified);
     client.detach();
     client.stop_agent(id).unwrap();
     let fresh = client.start_agent("~/".into()).unwrap();

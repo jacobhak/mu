@@ -592,6 +592,30 @@ fn listing_a_large_untitled_session() {
 }
 
 #[test]
+fn the_mobile_agent_list_reports_session_activity_only_when_asked() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let _record = live_record(&home, "idle", "agent", None, true, json!({"started":"2026-11-30T10:00:00Z"}));
+    let session = home.join("2026-11-30T10-00-00_idle.jsonl");
+    let modified = 1_796_100_000;
+    std::fs::File::open(session).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(modified)).unwrap();
+    for watch in [false, true] {
+        let mut cmd = mu(&home, &cwd);
+        cmd.env("MU_MOBILE_ACTIVITY", "1").args(["agent", "list", "--json", "--mobile"]);
+        if watch {
+            cmd.arg("--watch-states");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let listing: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = &listing["agents"][0];
+        assert_eq!(row["modified"], modified);
+        if !watch {
+            assert_eq!(row["started"], 1_796_032_800);
+        }
+    }
+}
+
+#[test]
 fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
     let (home, cwd) = (home(), mu_testutil::tmp());
     let at = |minute: u8| format!("2026-11-30T10:0{minute}:00Z");

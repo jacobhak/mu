@@ -13,6 +13,7 @@ private final class AgentListCell: UITableViewCell {
     private let title = UILabel()
     private let location = UILabel()
     private let status = UILabel()
+    var detail: String? { status.text }
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let metadata = UIStackView()
 
@@ -538,7 +539,17 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         if known.count != live.count || live.contains(where: { row in
             guard let old = known[row.id] else { return true }
             return old.state != row.state || old.title != row.title || old.cwd != row.cwd
-        }) { reload() }
+                || (row.state == "idle" && old.modified != row.modified)
+        }) {
+            reload()
+            return
+        }
+        let stale = (tableView.indexPathsForVisibleRows ?? []).filter { path in
+            guard let agent = agent(at: path), agent.state == "idle", let age = age(since: agent.modified),
+                  let cell = tableView.cellForRow(at: path) as? AgentListCell else { return false }
+            return cell.detail != age
+        }
+        if !stale.isEmpty { tableView.reconfigureRows(at: stale) }
     }
     private let scope: String
     private let recents: RecentDirectories
@@ -1007,9 +1018,11 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         let cell = tableView.dequeueReusableCell(withIdentifier: AgentListCell.reuse, for: indexPath) as! AgentListCell
         if let a = agent(at: indexPath) {
             let badge = a.badge
-            let started = age(since: a.started)
-            let detail = badge.text == "Idle" ? started ?? badge.text : badge.text
-            let spoken = [badge.text, started.map { "Started \($0)" }, a.controller.nilIfEmpty.map { "Attached: \($0)" }]
+            let idle = a.state == "idle"
+            let when = age(since: idle ? a.modified : a.started)
+            let detail = idle ? when ?? badge.text : badge.text
+            let timing = when.map { idle ? "Last active \($0)" : "Started \($0)" }
+            let spoken = [badge.text, timing, a.controller.nilIfEmpty.map { "Attached: \($0)" }]
                 .compactMap { $0 }.joined(separator: ", ")
             let project = a.agent.projectName
             let location = [project.nilIfEmpty, a.controller.nilIfEmpty].compactMap { $0 }.joined(separator: " · ")

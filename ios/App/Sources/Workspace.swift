@@ -391,7 +391,7 @@ final class WorkspaceViewController: UIViewController {
         }
         for other in panes where other !== pane && needsAnswer(other) && !listed.contains(where: { $0.id == other.agent.id }) {
             result.append(AgentStatus(id: other.agent.id, title: other.session.title ?? other.agent.title,
-                                      cwd: other.agent.cwd, started: 0, state: "waiting", controller: "", actions: []))
+                                      cwd: other.agent.cwd, started: 0, modified: 0, state: "waiting", controller: "", actions: []))
         }
         return result
     }
