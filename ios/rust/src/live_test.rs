@@ -200,6 +200,22 @@ impl server::Handler for Conn {
     }
 }
 
+fn install_claude_probe(home: &std::path::Path) {
+    mu_testutil::write_executable(
+        home.join("claude"),
+        r#"#!/bin/sh
+case "$1" in
+    --version) echo '2.1.353 (Claude Code)'; exit 0 ;;
+    auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0 ;;
+esac
+IFS= read -r line || exit 1
+id=${line#*'"request_id":"'}
+id=${id%%\"*}
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[{"value":"haiku","displayName":"Haiku"}]}}}\n' "$id"
+"#,
+    );
+}
+
 #[test]
 #[ignore = "requires MU_TEST_BINARY pointing to a built mu"]
 fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
@@ -299,7 +315,11 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
     let commands = client.slash_suggestions(home.display().to_string());
     assert!(commands.iter().any(|s| s.name == "retry" && s.available));
     assert!(commands.iter().any(|s| s.name == "theme" && !s.available));
-    client.model_choices().unwrap();
+    install_claude_probe(home.path());
+    let channel = client.open_host_channel(format!("{USER}@127.0.0.1:{port}/")).unwrap();
+    let has_haiku = |refresh| channel.model_choices(refresh).unwrap().iter().any(|m| m.id == "claude-code/haiku");
+    assert!(!has_haiku(false));
+    assert!(has_haiku(true));
     assert!(client.run_slash("/definitely-not-a-command".into(), home.display().to_string()).is_err());
 
     client.suspend().unwrap();
@@ -509,6 +529,7 @@ pub(crate) mod real_hosts {
             ANSWER.replace("from the agent", &format!("{turn} model: {id}"))
         }));
         point_at(home, &base);
+        install_claude_probe(home);
         // The agent can use the project, but the SSH login only allows host calls from home.
         let project = home.join("worktree");
         std::fs::create_dir(&project).unwrap();

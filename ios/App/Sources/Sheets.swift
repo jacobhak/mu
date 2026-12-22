@@ -89,10 +89,10 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
     }
 
     /// Replaces the list, for a sheet that opened before its host call answered.
-    func setItems(_ items: [PickerItem]) {
+    func setItems(_ items: [PickerItem], refreshing: Bool = false) {
         all = items
         message = nil
-        loading = false
+        loading = refreshing
         filter()
     }
 
@@ -127,7 +127,7 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
     }
 
     private func refreshBackdrop() {
-        if loading {
+        if loading && shown.isEmpty {
             let spinner = UIActivityIndicatorView(style: .medium)
             spinner.accessibilityLabel = "Loading \(noun)"
             spinner.startAnimating()
