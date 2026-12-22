@@ -1139,29 +1139,25 @@ final class RequestDock: UIView {
     }
 
     private func questionBody(_ text: String, document: Bool) -> UIView {
-        if !document && !text.contains("\n") {
-            let label = UILabel()
-            label.numberOfLines = 0
-            label.text = text
-            label.font = MobileStyle.emphasis
-            label.adjustsFontForContentSizeCategory = true
-            return label
+        if !document && !text.contains("\n") && !text.contains("](") {
+            let view = messageTextView()
+            view.font = MobileStyle.emphasis
+            view.text = text
+            return view
+        }
+        func richText(_ value: NSAttributedString) -> UITextView {
+            let view = messageTextView()
+            view.attributedText = value
+            return view
         }
         func populate(_ stack: UIStackView) {
             stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
             for part in Markdown.parts(text) {
                 switch part {
                 case .text(let value):
-                    let label = UILabel()
-                    label.numberOfLines = 0
-                    label.attributedText = value
-                    stack.addArrangedSubview(label)
+                    stack.addArrangedSubview(richText(value))
                 case .table(let rows):
-                    stack.addArrangedSubview(MarkdownGrid(rows) { value in
-                        let view = messageTextView()
-                        view.attributedText = value
-                        return view
-                    })
+                    stack.addArrangedSubview(MarkdownGrid(rows, makeCell: richText))
                 }
             }
         }

@@ -307,6 +307,13 @@ final class ComposerDecisionsUITests: XCTestCase {
         XCTAssertTrue(first.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertLessThanOrEqual(first.frame.maxY, app.buttons["submitRequest"].frame.minY)
         shot("29-inline-questions")
+        let notes = app.links["release notes"]
+        XCTAssertTrue(notes.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        notes.tap()
+        let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+        XCTAssertTrue(safari.wait(for: .runningForeground, timeout: 10))
+        app.activate()
+        XCTAssertTrue(expand.wait(for: \.isHittable, toEqual: true, timeout: 10))
         expand.tap()
         let sheet = app.otherElements["questionSheet"]
         XCTAssertTrue(sheet.waitForExistence(timeout: 10), "the question sheet did not open")

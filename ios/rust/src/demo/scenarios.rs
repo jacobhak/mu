@@ -1299,7 +1299,7 @@ fn checklist_ask() -> Step {
         questions: vec![
             question(
                 "Channel",
-                "Which channel does this release go to?",
+                "Review the [release notes](https://example.com/releases).\n\nWhich channel does this release go to?",
                 false,
                 &[("Stable", "Everyone gets it."), ("Beta", "Opt-in testers only.")],
             ),
