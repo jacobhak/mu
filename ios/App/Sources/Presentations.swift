@@ -26,6 +26,27 @@ private func presentationButton(_ title: String, icon: String, id: String, actio
     return button
 }
 
+/// Keeps prose and controls at the readable width, centred, inside a full-width stack.
+private final class ReadableColumn: UIView {
+    init(_ child: UIView) {
+        super.init(frame: .zero)
+        child.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(child)
+        let fill = child.widthAnchor.constraint(equalTo: widthAnchor)
+        fill.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([
+            child.topAnchor.constraint(equalTo: topAnchor),
+            child.bottomAnchor.constraint(equalTo: bottomAnchor),
+            child.centerXAnchor.constraint(equalTo: centerXAnchor),
+            child.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
+            child.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
+            fill,
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}
+
 private final class PresentedImageButton: UIButton {
     private let image = UIImageView()
     private let picture: PresentedPicture
@@ -107,14 +128,20 @@ private final class PresentationGallery: UIStackView, UIScrollViewDelegate {
         let tiles = UIStackView()
         tiles.translatesAutoresizingMaskIntoConstraints = false
         pages.addSubview(tiles)
+        let minimum = min(illustrated ? 300 : 180,
+            UIFontMetrics(forTextStyle: .body).scaledValue(for: illustrated ? 248 : 122))
+        let preferred = illustrated
+            ? pages.heightAnchor.constraint(equalTo: pages.widthAnchor, multiplier: 0.6, constant: 48)
+            : pages.heightAnchor.constraint(equalToConstant: minimum)
+        preferred.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             tiles.leadingAnchor.constraint(equalTo: pages.contentLayoutGuide.leadingAnchor),
             tiles.trailingAnchor.constraint(equalTo: pages.contentLayoutGuide.trailingAnchor),
             tiles.topAnchor.constraint(equalTo: pages.contentLayoutGuide.topAnchor),
             tiles.bottomAnchor.constraint(equalTo: pages.contentLayoutGuide.bottomAnchor),
             tiles.heightAnchor.constraint(equalTo: pages.frameLayoutGuide.heightAnchor),
-            pages.heightAnchor.constraint(equalToConstant: min(illustrated ? 300 : 180,
-                UIFontMetrics(forTextStyle: .body).scaledValue(for: illustrated ? 248 : 122))),
+            pages.heightAnchor.constraint(greaterThanOrEqualToConstant: minimum),
+            preferred,
         ])
         for item in items {
             let tile = UIStackView()
@@ -209,6 +236,7 @@ private final class PresentedReportBody: UIStackView {
 
     init(_ parts: [ReportPart], preview: Bool, access: PresentedImageAccess, owner: UIViewController? = nil) {
         super.init(frame: .zero)
+        func prose(_ view: UIView) -> UIView { preview ? ReadableColumn(view) : view }
         axis = .vertical
         spacing = 14
         func textView(_ value: NSAttributedString) -> UITextView {
@@ -225,7 +253,7 @@ private final class PresentedReportBody: UIStackView {
                 let markdown = preview && source.count > 1100 ? String(source.prefix(1100)) + "…" : source
                 for block in Markdown.parts(markdown) {
                     switch block {
-                    case .text(let value): addArrangedSubview(textView(value))
+                    case .text(let value): addArrangedSubview(prose(textView(value)))
                     case .table(let rows): addArrangedSubview(MarkdownGrid(rows, makeCell: textView))
                     }
                 }
@@ -239,15 +267,17 @@ private final class PresentedReportBody: UIStackView {
                         scaled.priority = .defaultHigh
                         scaled.isActive = true
                     }
-                    let maxHeight: CGFloat = preview ? 200 : 320
-                    image.heightAnchor.constraint(lessThanOrEqualToConstant: maxHeight).isActive = true
-                    // At very tall aspect ratios, the cap wins and the image fits inside it.
-                    let height = image.heightAnchor.constraint(equalToConstant: maxHeight)
+                    let cap = preview ? image.heightAnchor.constraint(lessThanOrEqualTo: image.widthAnchor, multiplier: 0.75)
+                        : image.heightAnchor.constraint(lessThanOrEqualToConstant: 320)
+                    cap.isActive = true
+                    let height = image.heightAnchor.constraint(equalToConstant: preview ? 200 : 320)
                     height.priority = .defaultLow
                     height.isActive = true
                     images.append(image)
                 }
-                if !alt.isEmpty { addArrangedSubview(presentationLabel(alt, style: .footnote, color: .secondaryLabel)) }
+                if !alt.isEmpty {
+                    addArrangedSubview(prose(presentationLabel(alt, style: .footnote, color: .secondaryLabel)))
+                }
             }
         }
     }
@@ -278,15 +308,11 @@ final class PresentationCell: UITableViewCell {
         stack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(stack)
-        let fill = stack.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -2 * TranscriptLayout.margin)
-        fill.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
             stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
-            stack.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            stack.widthAnchor.constraint(lessThanOrEqualTo: contentView.widthAnchor, constant: -2 * TranscriptLayout.margin),
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
-            fill,
+            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin),
+            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
         ])
     }
 
@@ -319,26 +345,27 @@ final class PresentationCell: UITableViewCell {
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.accessibilityLabel = "Report"
                 spinner.startAnimating()
-                stack.addArrangedSubview(spinner)
+                stack.addArrangedSubview(ReadableColumn(spinner))
             case .failure(let error):
-                stack.addArrangedSubview(presentationLabel(error.localizedDescription, style: .body, color: .secondaryLabel))
+                stack.addArrangedSubview(ReadableColumn(
+                    presentationLabel(error.localizedDescription, style: .body, color: .secondaryLabel)))
             case .success(let parts):
                 let reportBody = PresentedReportBody(parts, preview: true, access: access)
                 self.reportBody = reportBody
                 stack.addArrangedSubview(reportBody)
-                stack.addArrangedSubview(presentationButton("Open full report", icon: "arrow.up.left.and.arrow.down.right",
-                                                             id: "openPresentedReport", action: read))
-                stack.addArrangedSubview(presentationButton("Collapse report", icon: "chevron.up",
-                                                             id: "collapsePresentedReport") { toggle(report.report) })
+                stack.addArrangedSubview(ReadableColumn(presentationButton(
+                    "Open full report", icon: "arrow.up.left.and.arrow.down.right", id: "openPresentedReport", action: read)))
+                stack.addArrangedSubview(ReadableColumn(presentationButton(
+                    "Collapse report", icon: "chevron.up", id: "collapsePresentedReport") { toggle(report.report) }))
             }
         }
         for note in notes {
-            stack.addArrangedSubview(presentationLabel(note, style: .footnote, color: .secondaryLabel))
+            stack.addArrangedSubview(ReadableColumn(presentationLabel(note, style: .footnote, color: .secondaryLabel)))
         }
         if let time = timing?.display(at: Date(), estimated: false) {
             let elapsed = presentationLabel(time.short, style: .footnote, color: .secondaryLabel)
             elapsed.accessibilityLabel = time.spoken
-            stack.addArrangedSubview(elapsed)
+            stack.addArrangedSubview(ReadableColumn(elapsed))
         }
     }
 

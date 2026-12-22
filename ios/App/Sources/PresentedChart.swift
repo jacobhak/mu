@@ -16,7 +16,6 @@ final class PresentedChartCell: UITableViewCell {
     func configure(_ chart: NativeChart, timing: WorkTiming?) {
         contentConfiguration = UIHostingConfiguration {
             PresentedChartView(chart: chart, timing: timing)
-                .frame(maxWidth: TranscriptLayout.maxWidth)
                 .frame(maxWidth: .infinity)
         }.margins(.horizontal, TranscriptLayout.margin).margins(.vertical, 6)
     }

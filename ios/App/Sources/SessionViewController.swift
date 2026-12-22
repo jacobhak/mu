@@ -773,7 +773,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let pane = UILayoutGuide()
         view.addLayoutGuide(pane)
         conversationEdge = pane.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor)
-        let fill = topStack.widthAnchor.constraint(equalTo: pane.widthAnchor)
+        let fill = bottomStack.widthAnchor.constraint(equalTo: pane.widthAnchor)
         fill.priority = UILayoutPriority(999)
         let readingSpace = bottomStack.topAnchor.constraint(greaterThanOrEqualTo: table.topAnchor, constant: 100)
         readingSpace.priority = UILayoutPriority(750)
@@ -783,13 +783,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             pane.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
             conversationEdge,
             topStack.topAnchor.constraint(equalTo: pane.topAnchor),
-            topStack.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
-            topStack.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor),
-            topStack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth + 2 * TranscriptLayout.margin),
-            fill,
+            topStack.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            topStack.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
             topStack.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            bottomStack.leadingAnchor.constraint(equalTo: topStack.leadingAnchor),
-            bottomStack.trailingAnchor.constraint(equalTo: topStack.trailingAnchor),
+            bottomStack.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
+            bottomStack.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor),
+            bottomStack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth + 2 * TranscriptLayout.margin),
+            fill,
             bottomStack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
             bottomStack.topAnchor.constraint(greaterThanOrEqualTo: table.topAnchor),
             readingSpace,
@@ -2441,7 +2441,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 data = try client.transcriptImage(blob: image.blob)
                 cache.setObject(data as NSData, forKey: key, cost: data.count)
             }
-            guard let thumbnail = UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 720, height: 360)) else {
+            guard let thumbnail = UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 1600, height: 1200)) else {
                 throw MobileError.Failed(message: "Image unavailable")
             }
             return (data, thumbnail)

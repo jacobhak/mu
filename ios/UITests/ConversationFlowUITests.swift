@@ -100,22 +100,32 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertEqual((element.value as? String)?.hasPrefix("Estimated: "), estimated, file: file, line: line)
     }
 
+    private func hideSidebarIfVisible() {
+        let docs = app.cells["agent-release-docs"]
+        if docs.exists {
+            app.buttons["toggleAgents"].tap()
+            XCTAssertTrue(docs.waitForNonExistence(timeout: 5))
+        }
+    }
+
     func testPromptImageOpensFromTranscript() {
         app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSeedAttachment"]
         app.launch()
         let table = app.tables["transcript"]
         let send = app.buttons["send"]
         XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 15))
+        hideSidebarIfVisible()
         send.tap()
         let image = table.buttons["transcriptImage"].firstMatch
         XCTAssertTrue(image.waitForExistence(timeout: 10))
         reveal(image, in: table)
         XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 10))
-        if app.frame.width > 760 {
-            XCTAssertEqual(table.frame.midX, app.frame.midX, accuracy: 2)
-            XCTAssertLessThan(table.frame.width, app.frame.width)
-            XCTAssertEqual(app.buttons["attach"].frame.minX - table.frame.minX,
-                           table.frame.maxX - app.buttons["send"].frame.maxX, accuracy: 3)
+        if table.frame.width > 760 {
+            XCTAssertEqual(image.frame.width, table.frame.width - 64, accuracy: 2)
+            XCTAssertEqual(image.frame.midX, table.frame.midX, accuracy: 2)
+            let dock = app.otherElements["sessionDock"]
+            XCTAssertEqual(dock.frame.midX, table.frame.midX, accuracy: 1)
+            XCTAssertLessThan(dock.frame.width, image.frame.width)
         }
         shot("prompt-image")
         image.tap()
@@ -129,6 +139,7 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         let table = app.tables["transcript"]
         let input = app.textViews["input"]
         XCTAssertTrue(input.appears(timeout: 20))
+        hideSidebarIfVisible()
         input.tap()
         input.typeText("render latency artifacts")
         app.buttons["send"].tap()
@@ -138,6 +149,7 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertTrue(landscape.appears(timeout: 15))
         reveal(landscape, in: table)
         XCTAssertTrue(landscape.hasValue("Thumbnail loaded", timeout: 10))
+        XCTAssertGreaterThan(landscape.frame.width, table.frame.width - 64)
         shot("present-1-inline-gallery")
         landscape.tap()
         let original = app.images["artifactImageView"]
