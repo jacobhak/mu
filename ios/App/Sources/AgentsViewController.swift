@@ -315,6 +315,9 @@ private final class HostUpdates: UITableViewController {
             }
         }
 
+        // The automatic check starts before presentation. Setting the overlay can load
+        // the view and re-enter syncChrome from viewDidLoad, installing it twice.
+        guard isViewLoaded else { return }
         if rows.isEmpty && busy {
             var content = UIContentUnavailableConfiguration.loading()
             content.text = "Checking for updates"
@@ -331,7 +334,7 @@ private final class HostUpdates: UITableViewController {
         } else {
             contentUnavailableConfiguration = nil
         }
-        if isViewLoaded { tableView.reloadData() }
+        tableView.reloadData()
     }
 
     override func numberOfSections(in tableView: UITableView) -> Int {
