@@ -30,6 +30,7 @@ final class RealHostUITests: XCTestCase {
             app.buttons["send"].tap()
         }
         connect()
+        chooseDiscoveredModel(in: app)
         model.tap()
         let search = app.searchFields["pickerSearch"]
         XCTAssertTrue(search.waitForExistence(timeout: 10))

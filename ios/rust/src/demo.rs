@@ -209,7 +209,7 @@ mod tests {
         let readme = files.iter().find(|f| f.name == "README.md").unwrap();
         assert!(root.read_file(readme.path.clone()).unwrap().text.unwrap().contains("Notes"));
         assert!(root.usage().unwrap().replies > 0);
-        assert!(root.model_choices().unwrap().len() >= 2);
+        assert!(root.open_host_channel("sample".into()).unwrap().model_choices(false).unwrap().len() >= 2);
     }
 
     #[test]
@@ -278,7 +278,7 @@ mod tests {
         let session = root.session_client().unwrap();
         session.attach("release-docs".into(), false).unwrap();
         until(&session, |s| s.ready);
-        let models = session.model_choices().unwrap();
+        let models = session.open_host_channel("sample".into()).unwrap().model_choices(true).unwrap();
         assert!(models.len() > 40, "the whole catalogue is listed, not a prefix: {}", models.len());
         session.set_model("lab/model-57".into()).unwrap();
         assert_eq!(until(&session, |s| s.model_id == "lab/model-57").model, "Lab 57");

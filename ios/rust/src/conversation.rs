@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::settings::HostChannel;
 use crate::wire::{Action, ArtifactType, IMAGE_MAX, snapshot_token};
 use crate::{MobileClient, MobileError, failed};
 
@@ -263,6 +264,18 @@ fn detail(kind: &ModelKind) -> String {
 }
 
 #[uniffi::export]
+impl HostChannel {
+    /// Runtime model caches belong to the host process, so refresh and read on the same stream.
+    pub fn model_choices(&self, refresh: bool) -> Result<Vec<ModelChoice>, MobileError> {
+        if refresh {
+            self.models_refresh()?;
+        }
+        let rows: ModelRows = self.typed(MODEL_ROWS, &())?;
+        Ok(rows.rows.into_iter().map(|r| ModelChoice { detail: detail(&r.kind), id: r.id }).collect())
+    }
+}
+
+#[uniffi::export]
 impl MobileClient {
     /// Reads the page before the transcript's first row and puts it in front. An observer can page too.
     pub fn load_earlier(&self) -> Result<(), MobileError> {
@@ -367,12 +380,6 @@ impl MobileClient {
             return Err(failed("Nothing to retry: the last turn did not fail or stop"));
         }
         self.dispatch(Action::Retry, None)
-    }
-
-    /// Every model the host lists, to pick one for this session.
-    pub fn model_choices(&self) -> Result<Vec<ModelChoice>, MobileError> {
-        let rows: ModelRows = self.host_answer(MODEL_ROWS, Value::Null)?;
-        Ok(rows.rows.into_iter().map(|r| ModelChoice { detail: detail(&r.kind), id: r.id }).collect())
     }
 
     pub fn set_model(&self, id: String) -> Result<(), MobileError> {
@@ -781,6 +788,7 @@ mod tests {
         let send = |line: String| async move { handle.data(channel, format!("{line}\n").into_bytes()).await };
         let mut buf = Vec::new();
         let mut first = true;
+        let mut discovered = false;
         while let Some(chunk) = rx.recv().await {
             buf.extend(chunk);
             while let Some(i) = buf.iter().position(|b| *b == b'\n') {
@@ -818,7 +826,16 @@ mod tests {
                     }
                     ClientLine::Host { id, call, args } => {
                         log.lock().unwrap().calls.push((call.clone(), args.clone()));
-                        let result = answer(&call, &args);
+                        let mut result = answer(&call, &args);
+                        match call.as_str() {
+                            "refresh_sources" => result = json!(["gateway", "claude-code"]),
+                            "refresh_source" if args == "gateway" => result = json!("gateway unavailable"),
+                            "refresh_source" if args == "claude-code" => discovered = true,
+                            "model_rows" if discovered => result["rows"].as_array_mut().unwrap().push(json!({
+                                "id": "claude-code/opus", "kind": {"Runtime": {"runtime": "Claude Code", "detail": "Opus"}}
+                            })),
+                            _ => {}
+                        }
                         let _ = send(to_line(&AgentLine::HostReply { id, result: Ok(result) })).await;
                     }
                     ClientLine::Detach => return Ok(()),
@@ -902,10 +919,16 @@ mod tests {
         assert!(matches!(&commands[1], Command::SetModel(m) if m == "local/tiny"));
         assert!(client.set_thinking("loud".into()).is_err() && client.set_model("  ".into()).is_err());
         assert_eq!(client.thinking_levels().len(), 6);
-        let models = client.model_choices().unwrap();
+        let channel = client.open_host_channel(format!("tester@127.0.0.1:{port}/")).unwrap();
+        assert_eq!(channel.model_choices(false).unwrap().len(), 2);
+        let models = channel.model_choices(true).unwrap();
         assert_eq!(
             models.iter().map(|m| (m.id.as_str(), m.detail.as_str())).collect::<Vec<_>>(),
-            [("anthropic/claude-sonnet-5-5", "anthropic"), ("local/tiny", "listed")]
+            [
+                ("anthropic/claude-sonnet-5-5", "anthropic"),
+                ("local/tiny", "listed"),
+                ("claude-code/opus", "Claude Code"),
+            ]
         );
 
         // Suggestions come from the host; what this client cannot run is listed as such and refused with a reason.

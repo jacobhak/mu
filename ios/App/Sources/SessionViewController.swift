@@ -2208,15 +2208,28 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         picker.showLoading()
         presentSheet(picker, from: self)
-        model.call({ try $0.modelChoices() }) { [weak picker] result in
+        let scope = model.key.scope
+        func items(_ choices: [ModelChoice]) -> [PickerItem] {
+            choices.map { PickerItem(id: $0.id, title: $0.id, subtitle: $0.detail, selected: $0.id == current) }
+        }
+        model.call({ client in
+            let channel = try client.openHostChannel(expectedScope: scope)
+            return (channel, try channel.modelChoices(refresh: false))
+        }) { [weak picker, weak self] result in
+            guard let picker, let self else { return }
             switch result {
             case .failure(let error):
-                picker?.setMessage("Models unavailable: \(inspectionMessage(error))")
-
-            case .success(let choices):
-                picker?.setItems(choices.map {
-                    PickerItem(id: $0.id, title: $0.id, subtitle: $0.detail, selected: $0.id == current)
-                })
+                picker.setMessage("Models unavailable: \(inspectionMessage(error))")
+            case .success(let (channel, cached)):
+                picker.setItems(items(cached), refreshing: true)
+                self.model.call({ _ in try channel.modelChoices(refresh: true) }) { [weak picker] refreshed in
+                    switch refreshed {
+                    case .success(let choices): picker?.setItems(items(choices))
+                    case .failure(let error):
+                        if cached.isEmpty { picker?.setMessage("Models unavailable: \(inspectionMessage(error))") }
+                        else { picker?.setItems(items(cached)) }
+                    }
+                }
             }
         }
     }
