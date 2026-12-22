@@ -184,7 +184,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.Reattach | SessionViewController.attach | Reconnect to an existing agent. |
 | session.RestartAgent session.StopAgent | SessionHistory.perform | Restart or stop through the agent list. |
 | session.UpdateHost | excluded | No remote updater on a wire mismatch. |
-| session.NewAgent | ComposerFlowUITests.testDraftLaunchUsesTheSelectedModelThinkingAndPermissions | Start an agent with model, thinking and permissions overrides from the list or with `/new`. |
+| session.NewAgent | ComposerFlowUITests.testDraftLaunchStartsCleanlyWithoutRedundantControls | Start an agent in a chosen directory from the list or with `/new`; model, thinking and permissions are changed in the session. |
 | session.OpenView | Inspection.showInspection | Open the inspector for the selected session. |
 | session.TogglePr session.OpenPrRef | excluded | Neither a PR badge nor a linked reference opens a GitHub panel; open the pull request from Settings. |
 | session.ReloadConfig | excluded | No command reloads desktop configuration on the device. |

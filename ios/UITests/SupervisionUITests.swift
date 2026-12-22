@@ -167,9 +167,10 @@ final class SupervisionUITests: XCTestCase {
         XCTAssertEqual(job.frame.height, rowHeight, "Stopping resized the job row")
 
         let tabs = app.segmentedControls["inspectionSegments"]
-        tabs.buttons["Usage"].tap()
-        XCTAssertTrue(app.tables["inspectionUsage"].waitForExistence(timeout: 5), "The inspector was blocked by the pending request")
+        tabs.buttons["Files"].tap()
+        XCTAssertTrue(app.tables["inspectionFiles"].waitForExistence(timeout: 5), "The inspector was blocked by the pending request")
         tabs.buttons["Jobs"].tap()
+
         XCTAssertTrue(job.waitForExistence(timeout: 5))
         job.tap()
         XCTAssertTrue(spinner.waitForExistence(timeout: 5), "Switching tabs forgot the pending request")
@@ -207,8 +208,9 @@ final class SupervisionUITests: XCTestCase {
         send.tap()
         let usage = app.tables["inspectionUsage"]
         XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 15))
-        XCTAssertTrue(tabs.buttons["Usage"].isSelected)
+        XCTAssertFalse(tabs.exists)
         XCTAssertFalse(app.tables["inspectionReview"].exists)
+
     }
 
     func testReadsChildTranscriptWithLiveModelChangeAndLongRetainedJobOutput() {

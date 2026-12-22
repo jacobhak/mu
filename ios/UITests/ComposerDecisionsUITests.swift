@@ -186,7 +186,8 @@ final class ComposerDecisionsUITests: XCTestCase {
         let send = app.buttons["send"]
         let context = app.buttons["contextUsage"]
         XCTAssertTrue(context.waitForExistence(timeout: 20))
-        XCTAssertTrue(context.label.hasPrefix("Context:"))
+        XCTAssertTrue(context.label.contains("%"))
+
         func command(_ text: String) {
             input.tap()
             input.typeText(text)

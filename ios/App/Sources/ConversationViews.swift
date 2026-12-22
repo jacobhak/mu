@@ -120,6 +120,23 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     }
 }
 
+final class TranscriptImageButton: UIButton {
+    private var aspect: NSLayoutConstraint?
+    private var ratio: CGFloat = 0
+
+    @discardableResult
+    func setAspect(_ multiplier: CGFloat) -> Bool {
+        guard abs(multiplier - ratio) > 0.01 else { return false }
+        ratio = multiplier
+        aspect?.isActive = false
+        let next = heightAnchor.constraint(equalTo: widthAnchor, multiplier: multiplier)
+        next.priority = UILayoutPriority(999)
+        next.isActive = true
+        aspect = next
+        return true
+    }
+}
+
 final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     static let reuse = "TranscriptCell"
     var onQuote: ((String) -> Void)?
@@ -136,7 +153,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     private let body = messageTextView()
     private var extraBlocks: [UIView] = []
     private var images: [TranscriptImage] = []
-    private var imageButtons: [UIButton] = []
+    private var imageButtons: [TranscriptImageButton] = []
+
     var currentMatchRect: CGRect? {
         for block in [body] + extraBlocks {
             if let text = block as? UITextView, let rect = FindMark.rect(in: text, relativeTo: self) { return rect }
@@ -444,7 +462,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         setNeedsLayout()
     }
 
-    func configureImages(_ images: [TranscriptImage], load: (TranscriptImage, UIButton) -> Void) {
+    func configureImages(_ images: [TranscriptImage], load: (TranscriptImage, TranscriptImageButton) -> Void) {
         guard images != self.images else { return }
         self.images = images
         for button in imageButtons { button.removeFromSuperview() }
@@ -452,16 +470,17 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             var config = UIButton.Configuration.plain()
             config.showsActivityIndicator = true
             config.contentInsets = .zero
-            let button = UIButton(configuration: config)
+            let button = TranscriptImageButton(configuration: config)
             button.accessibilityIdentifier = "transcriptImage"
             button.accessibilityLabel = "Loading attached image"
             column.addArrangedSubview(button)
             button.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-            button.heightAnchor.constraint(equalTo: button.widthAnchor, multiplier: 2 / 3).isActive = true
+            button.setAspect(2 / 3)
             load(image, button)
             return button
         }
     }
+
 
     private static func italicize(_ text: NSMutableAttributedString) {
         text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { value, range, _ in
@@ -558,10 +577,15 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         row.isUserInteractionEnabled = false
         row.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(row)
+        elapsed.setContentHuggingPriority(.required, for: .horizontal)
+        elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
         let stack = UIStackView(arrangedSubviews: [header, elapsed])
-        stack.axis = .vertical
+        stack.axis = .horizontal
+        stack.spacing = 8
+        stack.alignment = .center
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(stack)
+
         header.isAccessibilityElement = true
         header.accessibilityTraits = .button
         header.accessibilityIdentifier = "groupHeader"

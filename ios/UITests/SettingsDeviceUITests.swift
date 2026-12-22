@@ -90,8 +90,7 @@ final class SettingsDeviceUITests: XCTestCase {
         showStartOfNotes()
         let composerModel = app.buttons["model"]
         let composerThinking = app.buttons["thinking"]
-        let turnTime = app.staticTexts["turnElapsed"]
-        for element in [composerModel, composerThinking, turnTime] {
+        for element in [composerModel, composerThinking] {
             XCTAssertTrue(element.waitForExistence(timeout: 10))
         }
         shot("device-status-default")
@@ -99,12 +98,11 @@ final class SettingsDeviceUITests: XCTestCase {
         openConversationSettings()
         openSetting("settingsTranscript")
         let table = transcriptSettings
-        for id in ["deviceShowProject", "deviceShowModel", "deviceShowThinkingLevel", "deviceShowMode", "deviceShowTurnTime"] {
+        for id in ["deviceShowProject", "deviceShowModel", "deviceShowThinkingLevel", "deviceShowMode"] {
             toggle(id, to: "0", in: table)
         }
         closeSettings(page: "Transcript & Status")
 
-        XCTAssertTrue(turnTime.waitForNonExistence(timeout: 10), "Turn time stayed visible after switching it off")
         XCTAssertTrue(composerModel.isHittable)
         XCTAssertTrue(composerThinking.isHittable)
         XCTAssertTrue(app.buttons["attach"].isHittable)

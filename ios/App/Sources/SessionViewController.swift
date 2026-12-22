@@ -98,8 +98,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let modeLabel = UILabel()
     private let contextButton = UIButton(type: .system)
     private let recoveredButton = UIButton(type: .system)
-    private let turnElapsed = ElapsedLabel()
     private let activitySpinner = UIActivityIndicatorView(style: .medium)
+    private let activity = UIStackView()
+
     private var interrupting = false
     private var submissions = 0
     private var commands = 0
@@ -136,8 +137,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let detailsButton = UIButton(type: .system)
     private var questionSheet: QuestionSheetViewController?
     private let retryButton = UIButton(type: .system)
-    private let historyHeader = UIStackView()
+    private let historyHeader = UIView()
+    private let historyStack = UIStackView()
     private let historyPreview = UILabel()
+
     private let historyStatus = UILabel()
     private let historySpinner = UIActivityIndicatorView(style: .medium)
     private var pagingStart: CGFloat?
@@ -337,22 +340,32 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         modeLabel.adjustsFontForContentSizeCategory = true
         modeLabel.textColor = .secondaryLabel
         modeLabel.numberOfLines = 0
+        statusLabel.isHidden = true
         modeLabel.isHidden = true
         modeLabel.accessibilityIdentifier = "modeStatus"
-        turnElapsed.accessibilityIdentifier = "turnElapsed"
-        contextButton.titleLabel?.font = MobileStyle.summary
-        contextButton.titleLabel?.adjustsFontForContentSizeCategory = true
-        contextButton.contentHorizontalAlignment = .leading
+        var contextConfig = UIButton.Configuration.plain()
+        contextConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6)
+        contextConfig.titleLineBreakMode = .byTruncatingTail
+        contextConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+            var attributes = $0
+            attributes.font = MobileStyle.secondary
+            return attributes
+        }
+        contextConfig.baseForegroundColor = .secondaryLabel
+        contextButton.configuration = contextConfig
         contextButton.accessibilityIdentifier = "contextUsage"
         contextButton.accessibilityHint = "Shows session details"
         contextButton.addAction(UIAction { [weak self] _ in self?.showSessionDetails() }, for: .touchUpInside)
+        contextButton.setContentHuggingPriority(.required, for: .horizontal)
+        contextButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        contextButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         contextButton.isHidden = true
         recoveredButton.titleLabel?.font = MobileStyle.summary
         recoveredButton.titleLabel?.adjustsFontForContentSizeCategory = true
         recoveredButton.accessibilityIdentifier = "restoredDrafts"
         recoveredButton.addAction(UIAction { [weak self] _ in self?.showRecoveredDrafts() }, for: .touchUpInside)
         recoveredButton.isHidden = true
-        let sessionStatus = UIStackView(arrangedSubviews: [statusLabel, modeLabel, turnElapsed, contextButton])
+        let sessionStatus = UIStackView(arrangedSubviews: [statusLabel, modeLabel])
         sessionStatus.axis = .vertical
         sessionStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -374,16 +387,19 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         progressButton.addAction(UIAction { [weak self] _ in self?.showProgress() }, for: .touchUpInside)
         activitySpinner.accessibilityIdentifier = "sessionActivity"
         activitySpinner.isAccessibilityElement = true
+        activitySpinner.hidesWhenStopped = true
         let activitySpacer = UIView()
         activitySpacer.isUserInteractionEnabled = false
-        let activity = UIStackView(arrangedSubviews: [
-            activitySpinner, sessionStatus, interruptButton, reconnectButton, retryButton, activitySpacer, progressButton,
-        ])
+        for subview in [sessionStatus, reconnectButton, retryButton, activitySpacer, progressButton] {
+            activity.addArrangedSubview(subview)
+        }
         activity.spacing = 8
         activity.alignment = .center
         activity.isLayoutMarginsRelativeArrangement = true
         activity.layoutMargins = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+        activity.isHidden = true
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
 
         table.dataSource = self
         table.delegate = self
@@ -559,11 +575,19 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         retryButton.accessibilityHint = "Resends the last request after a failed or stopped turn"
         retryButton.addAction(UIAction { [weak self] _ in self?.retry() }, for: .touchUpInside)
 
-        historyHeader.axis = .vertical
-        historyHeader.spacing = 6
-        historyHeader.isLayoutMarginsRelativeArrangement = true
-        historyHeader.layoutMargins = UIEdgeInsets(top: 6, left: TranscriptLayout.margin, bottom: 6, right: TranscriptLayout.margin)
+        historyStack.axis = .vertical
+        historyStack.spacing = 6
+        historyStack.translatesAutoresizingMaskIntoConstraints = false
+        historyHeader.addSubview(historyStack)
+        let historyColumn = TranscriptLayout.readingColumn(in: historyHeader)
+        NSLayoutConstraint.activate([
+            historyStack.topAnchor.constraint(equalTo: historyHeader.topAnchor, constant: 6),
+            historyStack.bottomAnchor.constraint(equalTo: historyHeader.bottomAnchor, constant: -6),
+            historyStack.leadingAnchor.constraint(equalTo: historyColumn.leadingAnchor, constant: TranscriptLayout.margin),
+            historyStack.trailingAnchor.constraint(equalTo: historyColumn.trailingAnchor, constant: -TranscriptLayout.margin),
+        ])
         historyPreview.numberOfLines = 3
+        historyPreview.lineBreakMode = .byTruncatingTail
         historyPreview.accessibilityIdentifier = "historyPreview"
         historyStatus.textAlignment = .center
         historyStatus.text = "⋯"
@@ -573,9 +597,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             label.font = MobileStyle.summary
             label.adjustsFontForContentSizeCategory = true
             label.textColor = .secondaryLabel
-            historyHeader.addArrangedSubview(label)
+            historyStack.addArrangedSubview(label)
         }
-        historyHeader.addArrangedSubview(historySpinner)
+        historyStack.addArrangedSubview(historySpinner)
+
 
         suggestionList.onPick = { [weak self] i in self?.acceptSuggestion(i) }
         input.suggestionsVisible = { [weak self] in self?.suggestionList.isHidden == false }
@@ -607,16 +632,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         sendButton.addAction(UIAction { [weak self] _ in self?.submit() }, for: .touchUpInside)
         var stopConfig = UIButton.Configuration.plain()
         stopConfig.image = UIImage(systemName: "stop.circle.fill")
-        stopConfig.title = "Stop"
-        stopConfig.imagePadding = 4
-        stopConfig.buttonSize = .small
+        stopConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .title3)
+        stopConfig.contentInsets = .zero
         stopConfig.baseForegroundColor = .systemRed
-        stopConfig.titleTextAttributesTransformer = summaryText
         interruptButton.configuration = stopConfig
         interruptButton.isHidden = true
         interruptButton.accessibilityLabel = "Interrupt"
         interruptButton.accessibilityIdentifier = "interrupt"
         interruptButton.addAction(UIAction { [weak self] _ in self?.interrupt() }, for: .touchUpInside)
+
         attachButton.setImage(UIImage(systemName: "paperclip"), for: .normal)
         attachButton.accessibilityLabel = "Attach or insert"
         attachButton.accessibilityIdentifier = "attach"
@@ -632,11 +656,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         attachButton.heightAnchor.constraint(equalTo: attachButton.widthAnchor).isActive = true
         interruptButton.setContentHuggingPriority(.required, for: .horizontal)
         interruptButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        for anchor in [interruptButton.widthAnchor, interruptButton.heightAnchor] {
-            let minimum = anchor.constraint(greaterThanOrEqualToConstant: 48)
-            minimum.priority = UILayoutPriority(999)
-            minimum.isActive = true
-        }
+        let stopWidth = interruptButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 36)
+        stopWidth.priority = UILayoutPriority(999)
+        stopWidth.isActive = true
+        interruptButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+
         let bar = UIStackView(arrangedSubviews: [attachButton, input, sendButton])
         bar.spacing = 6
         bar.setCustomSpacing(0, after: attachButton)
@@ -671,11 +695,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         thinkingButton.menu = UIMenu(children: [
             UIDeferredMenuElement.uncached { [weak self] completion in completion(self?.thinkingMenu() ?? []) },
         ])
-        let selectors = UIStackView(arrangedSubviews: [modelButton, thinkingButton, UIView()])
+        let selectors = UIStackView(arrangedSubviews: [
+            modelButton, thinkingButton, UIView(), contextButton, activitySpinner, interruptButton,
+        ])
         selectors.spacing = 4
+        selectors.alignment = .center
         selectors.isLayoutMarginsRelativeArrangement = true
-        // Starts where the draft's text does.
-        selectors.layoutMargins = UIEdgeInsets(top: 0, left: 52, bottom: 0, right: 8)
+        selectors.layoutMargins = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 8)
+
         composerBar.axis = .vertical
         composerBar.addArrangedSubview(bar)
         composerBar.addArrangedSubview(selectors)
@@ -937,7 +964,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         clearSecret()
         detached = true
         model.elapsedClock.estimated = true
-        statusLabel.text = message
+        setStatusText(message)
+
         reportState(PaneState(kind: .detached, text: message))
         updateControls()
     }
@@ -1022,7 +1050,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if !s.title.isEmpty, title != s.title { title = s.title }
         receiveRestoredDrafts(s.restoredDrafts)
         model.elapsedClock.estimated = !s.ready
-        if s.ready { updateTurnTiming(s) }
+
         model.publish(s)
         if s.ready || !s.rows.isEmpty {
             updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), following: follow)
@@ -1364,19 +1392,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             emptyLabel.font = MobileStyle.body
             statusLabel.font = MobileStyle.summary
             modeLabel.font = MobileStyle.summary
-            turnElapsed.refreshFont()
             input.refreshTypography()
             refreshTranscriptType()
         }
-        if let snap { updateTurnTiming(snap) }
         updateConversationControls()
     }
 
-    private func updateTurnTiming(_ snapshot: Snapshot) {
-        let start = snapshot.running && TranscriptSetting.showTurnTime.enabled ? snapshot.turnStartedMs : nil
-        turnElapsed.configure(WorkTiming(started: start, duration: nil), clock: model.elapsedClock,
-                              label: "Turn elapsed time", title: "Turn")
-    }
 
     private func cycleDepth() {
         depth = depth.next
@@ -1451,9 +1472,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         modeLabel.text = modeLabel.isHidden ? nil : "\(mode.capitalized) mode"
         let context = snap.flatMap { sessionContext($0, compact: true) }
         contextButton.isHidden = context == nil
-        contextButton.setTitle(context, for: .normal)
+        contextButton.configuration?.title = context
+        contextButton.accessibilityLabel = context.map { "Context \($0)" } ?? "Context"
         updateRecoveredButton()
+        updateActivityBarVisibility()
     }
+
 
     private func thinkingMenu() -> [UIMenuElement] {
         model.client.thinkingLevels().map { name in
@@ -1514,32 +1538,52 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         ]) : nil
     }
 
+    private func setStatusText(_ text: String?) {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = trimmed?.isEmpty == false ? trimmed : nil
+        statusLabel.text = shown
+        statusLabel.isHidden = shown == nil
+        updateActivityBarVisibility()
+    }
+
+    private func updateActivityBarVisibility() {
+        activity.isHidden = statusLabel.isHidden && modeLabel.isHidden && reconnectButton.isHidden
+            && retryButton.isHidden && progressButton.isHidden
+    }
+
     private func updateActivity() {
         guard !detached, !suspended else {
             activitySpinner.stopAnimating()
+            updateActivityBarVisibility()
             return
         }
         var operation: String?
         var status: String?
         if resumed {
             operation = "Reconnecting"
+            status = operation
         } else if let s = snap, s.ready {
             status = s.control && ["idle", "working"].contains(s.status) ? nil : s.status
             if interrupting { operation = "Interrupting" }
             else if inspecting { operation = "Opening artifact" }
             else if submissions > 0 || s.sending { operation = "Sending" }
             else if commands > 0 { operation = "Running command" }
-            else if s.compacting { operation = "Compacting context" }
-            else if s.running, s.approval == nil, s.request == nil { operation = "Working" }
+            else if s.compacting {
+                operation = "Compacting context"
+                status = status ?? operation
+            } else if s.running, s.approval == nil, s.request == nil { operation = "Working" }
         } else if let s = snap, !s.status.isEmpty {
             operation = s.status.prefix(1).uppercased() + s.status.dropFirst()
+            status = operation
         } else {
             operation = "Connecting"
+            status = operation
         }
-        statusLabel.text = status ?? operation
+        setStatusText(status)
         activitySpinner.accessibilityLabel = operation
         if operation != nil { activitySpinner.startAnimating() } else { activitySpinner.stopAnimating() }
     }
+
 
     private func updateControls() {
         let can = controlling
@@ -1742,6 +1786,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func showSupervision(_ s: Snapshot) {
         let counts = s.todoCounts
         progressButton.isHidden = counts.total == 0
+        updateActivityBarVisibility()
+
         if counts.total > 0 {
             var config = UIButton.Configuration.plain()
             config.image = UIImage(systemName: "checklist")
@@ -1780,13 +1826,32 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             scope: model.key.scope, client: model.client, session: model, agent: liveAgent), destination: destination)
     }
 
+    private func sessionCost(_ snapshot: Snapshot) -> String? {
+        guard snapshot.cost > 0 else { return nil }
+        return String(format: "$%.2f", snapshot.cost)
+    }
+
     private func sessionContext(_ snapshot: Snapshot, compact: Bool) -> String? {
+        if compact {
+            var parts: [String] = []
+            if let used = snapshot.contextTokens {
+                if snapshot.contextWindow > 0 {
+                    let fraction = Double(used) / Double(snapshot.contextWindow)
+                    parts.append(fraction.formatted(.percent.precision(.fractionLength(0))))
+                } else {
+                    parts.append("\(used.formatted()) tok")
+                }
+            }
+            if let cost = sessionCost(snapshot) {
+                parts.append(cost)
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
         guard let used = snapshot.contextTokens else { return nil }
         let tokens = used.formatted()
-        guard snapshot.contextWindow > 0 else { return "Context: \(tokens) tokens" }
+        guard snapshot.contextWindow > 0 else { return "\(tokens) tokens" }
         let fraction = Double(used) / Double(snapshot.contextWindow)
         let percent = fraction.formatted(.percent.precision(.fractionLength(0)))
-        if compact { return "Context: \(percent)" }
         return "\(tokens) / \(snapshot.contextWindow.formatted()) tokens (\(percent))"
     }
 
@@ -1794,7 +1859,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard presentedViewController == nil else { return }
         let snapshot = snap
         let path = snapshot?.sessionPath ?? ""
-        let fields = [
+        var fields = [
             PickerItem(id: "session-title", title: "Title", subtitle: title ?? "Untitled"),
             PickerItem(id: "session-directory", title: "Working Directory", subtitle: cwd),
             PickerItem(id: "session-file", title: "Session File", subtitle: path.isEmpty ? "Not saved yet" : path),
@@ -1802,6 +1867,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             PickerItem(id: "session-permissions", title: "Permissions", subtitle: snapshot?.permissions ?? ""),
             PickerItem(id: "session-context", title: "Estimated Context Usage", subtitle: snapshot.flatMap { sessionContext($0, compact: false) } ?? "Not reported by the host"),
         ]
+        if let cost = snapshot.flatMap({ sessionCost($0) }) {
+            fields.append(PickerItem(id: "session-cost", title: "Session Cost", subtitle: cost))
+        }
+
         let picker = PickerViewController(title: "Session Details", noun: "details", items: fields,
                                           searchable: false, selectable: false) { _ in }
         presentSheet(picker, from: self)
@@ -1812,10 +1881,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func sizeHistoryHeader() {
         let width = table.bounds.width
         guard width > 0 else { return }
+        let contentWidth = max(0, min(width, TranscriptLayout.maxWidth + 2 * TranscriptLayout.margin) - 2 * TranscriptLayout.margin)
+        historyPreview.preferredMaxLayoutWidth = contentWidth
         let size = historyHeader.systemLayoutSizeFitting(
             CGSize(width: width, height: 0), withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
-        guard table.tableHeaderView == nil || historyHeader.frame.size != size else { return }
-        historyHeader.frame.size = size
+        let fitted = CGSize(width: width, height: ceil(size.height))
+        guard table.tableHeaderView == nil || historyHeader.frame.size != fitted else { return }
+        historyHeader.frame = CGRect(origin: .zero, size: fitted)
         table.tableHeaderView = historyHeader
     }
 
@@ -1940,7 +2012,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         } else if step < 0, snap?.earlier != nil {
             loadEarlier()
         } else {
-            statusLabel.text = step < 0 ? "No earlier prompt in this transcript" : "No later prompt: this is the latest"
+            setStatusText(step < 0 ? "No earlier prompt in this transcript" : "No later prompt: this is the latest")
+
         }
     }
 
@@ -2006,7 +2079,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard shownSuggestions.indices.contains(i) else { return }
         let item = shownSuggestions[i]
         guard item.available else {
-            statusLabel.text = "/\(item.name): \(item.note)"
+            setStatusText("/\(item.name): \(item.note)")
+
             return
         }
         input.text = "/\(item.name) "
@@ -2066,7 +2140,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         case .new, .agents, .resume: onWorkspaceCommand?(alias, self)
         case .copy: beginSelecting()
         case .jobs: showNativeInspection(.jobs, from: self, agent: liveAgent, model: model)
-        case .usage: showNativeInspection(.usage, from: self, agent: liveAgent, model: model)
+        case .usage: showUsage(from: self, model: model)
+
         case .image: openPhotos()
         case .upload:
             FileUploadFlow.present(from: self, directory: cwd, model: model) { [weak self] file in
@@ -2133,7 +2208,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         model.call({ try $0.modelChoices(cwd: dir) }) { [weak picker] result in
             switch result {
             case .failure(let error):
-                picker?.setMessage("Models unavailable: \(error.localizedDescription)")
+                picker?.setMessage("Models unavailable: \(inspectionMessage(error))")
+
             case .success(let choices):
                 picker?.setItems(choices.map {
                     PickerItem(id: $0.id, title: $0.id, subtitle: $0.detail, selected: $0.id == current)
@@ -2365,7 +2441,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func cycleThinking() {
         guard controlling else { return }
         guard snap?.reasoning == true else {
-            statusLabel.text = "This model has no thinking levels"
+            setStatusText("This model has no thinking levels")
+
             return
         }
         let levels = model.client.thinkingLevels()
@@ -2428,7 +2505,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         return cache
     }()
 
-    private func loadImage(_ image: TranscriptImage, into button: UIButton) {
+    private func loadImage(_ image: TranscriptImage, into button: TranscriptImageButton) {
+
         let cache = transcriptImages
         model.call({ client -> (Data, UIImage) in
             let key = image.blob as NSString
@@ -2453,9 +2531,20 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 button.setTitle("Image unavailable", for: .normal)
                 button.accessibilityLabel = "Image unavailable"
             case .success(let (data, thumbnail)):
+                if thumbnail.size.width > 0 {
+                    let ratio = min(max(thumbnail.size.height / thumbnail.size.width, 0.2), 1.5)
+                    if button.setAspect(ratio), let table = self?.table, button.isDescendant(of: table) {
+                        UIView.performWithoutAnimation {
+                            table.beginUpdates()
+                            table.endUpdates()
+                        }
+                    }
+                }
                 let preview = UIImageView(frame: button.bounds)
                 preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 preview.contentMode = .scaleAspectFit
+                preview.layer.cornerRadius = 10
+                preview.clipsToBounds = true
                 preview.image = thumbnail
                 button.addSubview(preview)
                 button.accessibilityLabel = "View attached image"
@@ -2664,7 +2753,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard !detached, !busy, let a = snap?.approval else { return }
         if allow, a.secret != nil {
             guard let typed = secretField.text, !typed.isEmpty else {
-                statusLabel.text = "Enter the secret first"
+                setStatusText("Enter the secret first")
                 return
             }
             let secret = Data(typed.utf8)

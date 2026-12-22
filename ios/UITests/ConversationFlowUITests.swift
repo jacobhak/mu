@@ -54,39 +54,35 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [changes], timeout: 2), .completed, "Recorded durations changed with wall time")
     }
 
-    func testLiveTurnAndJobClocksTickWithoutAConnection() {
+    func testLiveJobClockTicksWithoutAConnection() {
         app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
         app.launch()
-        let turn = app.staticTexts["turnElapsed"]
         let transcript = app.tables["transcript"]
         let summary = transcript.buttons["backgroundJobsToggle"]
         let job = transcript.staticTexts.matching(NSPredicate(
             format: "identifier == 'liveJobElapsed' AND label CONTAINS 'dev-server'"
         )).firstMatch
-        XCTAssertTrue(turn.waitForExistence(timeout: 20))
-        XCTAssertTrue(summary.appears(timeout: 10))
+        XCTAssertTrue(summary.appears(timeout: 20))
         reveal(summary, in: transcript, olderFirst: false)
         summary.tap()
         XCTAssertTrue(job.waitForExistence(timeout: 10))
-        XCTAssertFalse((turn.value as? String ?? "").contains("Estimated"))
         XCTAssertFalse((job.value as? String ?? "").contains("Estimated"))
+        XCTAssertTrue(app.buttons["interrupt"].isHittable)
         shot("timing-live")
 
         menu("Detach")
         let reconnect = app.buttons["reconnect"]
         XCTAssertTrue(reconnect.waitForExistence(timeout: 5))
-        assertClockAdvances(turn, estimated: true)
         assertClockAdvances(job, estimated: true)
         shot("timing-estimated")
 
         reconnect.tap()
         let authoritative = NSPredicate(format: "exists == true AND NOT (value BEGINSWITH 'Estimated: ')")
-        for clock in [turn, job] {
-            let expectation = XCTNSPredicateExpectation(predicate: authoritative, object: clock)
-            XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 15), .completed, "Clock stayed estimated after reconnect")
-        }
+        let expectation = XCTNSPredicateExpectation(predicate: authoritative, object: job)
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 15), .completed, "Clock stayed estimated after reconnect")
         shot("timing-reconnected")
     }
+
 
     private func assertClockAdvances(_ element: XCUIElement, estimated: Bool, file: StaticString = #filePath, line: UInt = #line) {
         guard let before = element.value as? String else {

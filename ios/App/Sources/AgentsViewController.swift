@@ -455,13 +455,21 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         })
         settings.accessibilityLabel = "Settings"
         settings.accessibilityIdentifier = "agentsSettings"
+        let usage = UIBarButtonItem(image: UIImage(systemName: "chart.bar"), primaryAction: UIAction { [weak self] _ in
+            guard let self else { return }
+            showUsage(from: self)
+        })
+        usage.accessibilityLabel = "Usage"
+        usage.accessibilityIdentifier = "hostUsage"
         let archive = UIBarButtonItem(image: UIImage(systemName: "archivebox"), primaryAction: UIAction { [weak self] _ in
             self?.showArchive()
         })
         archive.accessibilityLabel = "Session Archive"
         archive.accessibilityIdentifier = "showSessionArchive"
-        navigationItem.rightBarButtonItems = [add, archive, settings, updateItem, progressItem]
+        navigationItem.rightBarButtonItems = [progressItem]
+        toolbarItems = [updateItem, settings, usage, archive, .flexibleSpace(), add]
         updateListProgress()
+
         navigationItem.backButtonDisplayMode = .minimal
         let search = UISearchController(searchResultsController: nil)
         search.searchResultsUpdater = self
@@ -473,6 +481,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         search.searchBar.searchTextField.adjustsFontForContentSizeCategory = true
         search.searchBar.returnKeyType = .done
         navigationItem.searchController = search
+        navigationItem.preferredSearchBarPlacement = .stacked
         navigationItem.hidesSearchBarWhenScrolling = false
         definesPresentationContext = true
         tableView.keyboardDismissMode = .interactive
@@ -498,6 +507,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        navigationController?.setToolbarHidden(false, animated: animated)
         guard !smokeRun else { return }
         startWatch()
         if firstAppearance { updates.check(item: updateItem) } else { reload() }
@@ -506,8 +516,12 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        if navigationController?.topViewController !== self {
+            navigationController?.setToolbarHidden(true, animated: animated)
+        }
         openWhenResumed = false
     }
+
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()

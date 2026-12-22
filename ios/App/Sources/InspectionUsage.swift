@@ -7,12 +7,17 @@ final class InspectionUsageController: InspectionTableController {
         case limit(LimitLine)
     }
 
-    private let model: SessionModel
+    private let loadUsage: (@escaping (Result<[(String, [Row])], Error>) -> Void) -> Void
     private var sections: [(String, [Row])] = []
 
-    init(model: SessionModel) {
-        self.model = model
+    init(model: SessionModel? = nil) {
+        if let model {
+            self.loadUsage = { done in model.load({ Self.sections(for: try $0.usage()) }, done: done) }
+        } else {
+            self.loadUsage = { done in AppModel.shared.call({ Self.sections(for: try $0.usage()) }, completion: done) }
+        }
         super.init(style: .insetGrouped)
+        title = "Usage"
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -27,7 +32,8 @@ final class InspectionUsageController: InspectionTableController {
 
     override func reload() {
         guard beginLoad(keepingContent: !sections.isEmpty) else { return }
-        model.load({ Self.sections(for: try $0.usage()) }) { [weak self] result in
+        loadUsage { [weak self] result in
+
             guard let self else { return }
             endLoad()
             switch result {

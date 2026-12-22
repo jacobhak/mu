@@ -740,6 +740,7 @@ impl Model {
             cwd: self.cwd.clone(),
             context_tokens: status.and_then(|s| s.context_tokens),
             context_window: status.map_or(0, |s| s.context_window),
+            cost: status.map_or(0.0, |s| s.cost),
             can_take_queued: self.ready
                 && self.control
                 && self.wire >= 45

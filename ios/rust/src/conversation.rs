@@ -365,9 +365,8 @@ impl MobileClient {
     }
 
     /// Every model the host lists, to pick one for this session.
-    pub fn model_choices(&self, cwd: String) -> Result<Vec<ModelChoice>, MobileError> {
-        let cwd = Some(cwd.as_str()).filter(|c| !c.trim().is_empty());
-        let rows: ModelRows = self.host_answer_in(cwd, MODEL_ROWS, Value::Null)?;
+    pub fn model_choices(&self, _cwd: String) -> Result<Vec<ModelChoice>, MobileError> {
+        let rows: ModelRows = self.host_answer(MODEL_ROWS, Value::Null)?;
         Ok(rows.rows.into_iter().map(|r| ModelChoice { detail: detail(&r.kind), id: r.id }).collect())
     }
 

@@ -12,6 +12,18 @@ final class ReviewFeedbackUITests: XCTestCase {
     func testUsageAndFilePreview() {
         app.launch()
         app.buttons["sampleWorkspace"].tap()
+        let usageButton = app.buttons["hostUsage"]
+        XCTAssertTrue(usageButton.waitForExistence(timeout: 20))
+        usageButton.tap()
+        let usage = app.tables["inspectionUsage"]
+        XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 10))
+        XCTAssertFalse(usage.descendants(matching: .any)["inspectionLoading"].exists)
+        let reset = usage.cells.containing(NSPredicate(format: "value CONTAINS 'Resets in '")).firstMatch
+        XCTAssertTrue(reset.waitForExistence(timeout: 5), "usage limit should show relative reset time")
+        shot("52-usage")
+        app.buttons["closeUsage"].tap()
+        XCTAssertTrue(usage.waitForNonExistence(timeout: 5))
+
         let agent = app.cells["agent-release-docs"]
         XCTAssertTrue(agent.waitForExistence(timeout: 20))
         agent.tap()
@@ -19,13 +31,7 @@ final class ReviewFeedbackUITests: XCTestCase {
         XCTAssertTrue(changes.waitForExistence(timeout: 15))
         changes.tap()
         let segments = app.segmentedControls["inspectionSegments"]
-        segments.buttons["Usage"].tap()
-        let usage = app.tables["inspectionUsage"]
-        XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 10))
-        XCTAssertFalse(usage.descendants(matching: .any)["inspectionLoading"].exists)
-        let reset = usage.cells.containing(NSPredicate(format: "value CONTAINS 'Resets in '")).firstMatch
-        XCTAssertTrue(reset.waitForExistence(timeout: 5), "usage limit should show relative reset time")
-        shot("52-usage")
+        XCTAssertFalse(segments.buttons["Usage"].exists)
         segments.buttons["Files"].tap()
         let files = app.tables["inspectionFiles"]
         let readme = files.staticTexts["README.md"]

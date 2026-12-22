@@ -32,7 +32,7 @@ enum TranscriptDefaults {
 
 @MainActor
 enum TranscriptSetting: String, CaseIterable {
-    case showThinking, showProject, showModel, showThinkingLevel, showMode, showTurnTime
+    case showThinking, showProject, showModel, showThinkingLevel, showMode
 
     var title: String {
         switch self {
@@ -41,9 +41,9 @@ enum TranscriptSetting: String, CaseIterable {
         case .showModel: "Model name"
         case .showThinkingLevel: "Thinking level"
         case .showMode: "Active mode"
-        case .showTurnTime: "Live turn time"
         }
     }
+
 
     private var key: String { "mu.device.\(rawValue)" }
     var identifier: String { "device" + rawValue.prefix(1).uppercased() + rawValue.dropFirst() }

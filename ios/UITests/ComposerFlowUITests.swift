@@ -29,32 +29,20 @@ final class ComposerFlowUITests: XCTestCase {
         XCTAssertTrue(app.cells["agent-release-docs"].isHittable)
     }
 
-    func testDraftLaunchUsesTheSelectedModelThinkingAndPermissions() {
+    func testDraftLaunchStartsCleanlyWithoutRedundantControls() {
         app.buttons["sampleWorkspace"].tap()
         let add = app.buttons["newAgent"]
         XCTAssertTrue(add.waitForExistence(timeout: 20))
         add.tap()
         XCTAssertTrue(app.textFields["draftDirectory"].waitForExistence(timeout: 10))
-        for (control, choice, value) in [
-            ("draftModel", "demo/mini", "demo/mini"), ("draftThinking", "high", "High"),
-            ("draftPermissions", "ask", "Ask"),
-        ] {
-            let button = app.buttons[control]
-            XCTAssertEqual(button.value as? String, "Host Default")
-            button.tap()
-            let row = app.cells["pick-\(choice)"]
-            XCTAssertTrue(row.waitForExistence(timeout: 10))
-            row.tap()
-            let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: button)
-            XCTAssertEqual(XCTWaiter().wait(for: [selected], timeout: 5), .completed)
-        }
+        XCTAssertFalse(app.buttons["draftModel"].exists)
+        XCTAssertFalse(app.buttons["draftThinking"].exists)
+        XCTAssertFalse(app.buttons["draftPermissions"].exists)
         app.buttons["startAgent"].tap()
-        let sessionModel = app.buttons["model"]
-        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Model: Sample Mini"),
-                                                 object: sessionModel)
-        XCTAssertEqual(XCTWaiter().wait(for: [selected], timeout: 15), .completed)
-        XCTAssertEqual(app.buttons["thinking"].label, "Thinking: high")
+        XCTAssertTrue(app.buttons["model"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["thinking"].exists)
     }
+
 
     func testSwipeBackFromChangesReturnsToConversationThenList() {
         let row = openAgent("notes-sync")
