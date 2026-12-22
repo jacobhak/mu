@@ -89,10 +89,11 @@ while IFS= read -r f; do
       ;;
   esac
 
-  # Rust-only compile/unit checks for crates linked into ios/rust without booting the Simulator.
+  # Rust-only compile/unit/parity checks for crates linked into ios/rust or parsed by parity checks without booting the Simulator.
   case "$f" in
     */README.md|*/AGENTS.md) ;;
-    ios/rust/*|crates/mu-base/*|crates/mu-common/*|crates/mu-front/*|crates/mu-github/*|\
+    ios/rust/*|crates/mu-base/*|crates/mu-common/*|crates/mu-front/*|crates/mu-github/*|crates/mu-gui/*|\
+    docs/design/ios-parity.md|\
     Cargo.toml|rust-toolchain.toml|.cargo/*|scripts/ci-paths.sh|.github/workflows/ci.yml)
       iphone_rust=true
       ;;

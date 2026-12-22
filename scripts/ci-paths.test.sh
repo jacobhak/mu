@@ -18,9 +18,13 @@ docs/desktop-app.md
 crates/mu-gui/AGENTS.md"
 
 assert_paths "gui only" \
-  "core=false gui=true gui_ui=true bundle=false scripts=false iphone=false iphone_rust=false" \
+  "core=false gui=true gui_ui=true bundle=false scripts=false iphone=false iphone_rust=true" \
   "crates/mu-gui/src/shell.rs
 docs/desktop-app.md"
+
+assert_paths "ios parity doc only" \
+  "core=false gui=false gui_ui=false bundle=false scripts=false iphone=false iphone_rust=true" \
+  "docs/design/ios-parity.md"
 
 assert_paths "tui only" \
   "core=true gui=false gui_ui=false bundle=false scripts=false iphone=false iphone_rust=false" \

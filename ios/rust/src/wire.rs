@@ -2109,7 +2109,26 @@ impl Model {
                 self.row("notice", "the agent exited");
                 return Flow::Done;
             }
-            _ => {}
+            AgentEvent::Notice(_) => {}
+            AgentEvent::Replay(_)
+            | AgentEvent::HistoryCheckpoint
+            | AgentEvent::ReplayRetained
+            | AgentEvent::TurnMark { .. } => {}
+            AgentEvent::ThinkingLevel(_) => {}
+            AgentEvent::PtyOpen { .. } => {}
+            AgentEvent::Failover { .. } | AgentEvent::FailoverEnd { .. } => {}
+            AgentEvent::Thought { .. } => {}
+            AgentEvent::Compacting | AgentEvent::Compacted { .. } => {}
+            AgentEvent::JobsDelivered(_) => {}
+            AgentEvent::Ask { .. }
+            | AgentEvent::Approve { .. }
+            | AgentEvent::WebSetup { .. }
+            | AgentEvent::Review { .. }
+            | AgentEvent::Answered { .. } => {}
+            AgentEvent::PlanParked { .. } | AgentEvent::PlanList(_) => {}
+            AgentEvent::TurnFailed => {}
+            AgentEvent::Rewound => {}
+            AgentEvent::To { .. } => {}
         }
         Flow::Go
     }
