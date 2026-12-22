@@ -1573,6 +1573,33 @@ fn a_session_saved_in_a_model_entered_plan_mode_resumes_with_by_model_set() {
     });
 }
 
+#[test]
+fn resuming_a_compacted_session_keeps_pre_compaction_cost() {
+    run(async {
+        let (mut a, _rx) = agent(vec![]);
+        assert!(a.ensure_session().await);
+        let session = a.session.as_mut().unwrap();
+        let path = session.path.clone();
+        let reply = |cost| {
+            let mut m = assistant(vec![Block::text("ok")], StopReason::Stop);
+            let Message::Assistant { usage, .. } = &mut m else { unreachable!() };
+            usage.cost.total = cost;
+            m
+        };
+        session.message(&Message::user("first"));
+        session.message(&reply(10.25));
+        let kept = session.message(&Message::user("second")).unwrap();
+        session.message(&reply(2.5));
+        session.compaction("summary", &kept, 1000, 100);
+        session.message(&Message::user("third"));
+        session.message(&reply(1.25));
+        a.end_session().await;
+        a.reset_conversation();
+        assert!(a.load_session(&path).await);
+        assert_eq!(a.snapshot().cost, 14.0);
+    });
+}
+
 /// A copy of the built-in plan mode named `name`, writing `local://<slug>-<name>.md`.
 fn custom_mode(name: &str) -> mu_tools::context::ModeDef {
     use mu_base::events::ModeEffect::{Exit, Keep, Park, Refine};

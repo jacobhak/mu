@@ -22,7 +22,10 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertEqual(older.count, 0, "older history was loaded before scrolling")
         shot("history-1-initial-preview")
 
-        table.swipeDown()
+        // A fling can carry on past the nearest reply once the earlier rows arrive.
+        let start = table.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 160)),
+                    withVelocity: .slow, thenHoldForDuration: 0.1)
         let newest = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Archived audit answer 14'")).firstMatch
         XCTAssertTrue(newest.appears(timeout: 10))
         XCTAssertTrue(newest.isHittable, "loading earlier history skipped past the nearest reply")
@@ -113,7 +116,9 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
     }
 
     private func checkPromptImage(wide: Bool, expectedAspect: CGFloat, shotName: String) {
-        app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSeedAttachment"] + (wide ? ["-MuSeedWideScreenshot"] : [])
+        // The demo host cannot re-serve uploaded images when the transcript keeps only a blob name.
+        app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSeedAttachment",
+                               wide ? "-MuSeedWideScreenshot" : "-MuLargeAttachment"]
         app.launch()
         let table = app.tables["transcript"]
         let send = app.buttons["send"]

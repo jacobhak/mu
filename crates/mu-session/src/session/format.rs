@@ -2,7 +2,7 @@
 //! chain, and `history_page`, which reads one page of it without loading the rest.
 use anyhow::{Context, Result, bail};
 use mu_base::events::{AgentEvent, Timing};
-use mu_base::message::Message;
+use mu_base::message::{Message, Usage};
 use mu_common::time::iso_ms;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -59,11 +59,20 @@ pub struct CompactionState {
     pub summary: String,
 }
 
+#[derive(Debug)]
+pub struct StoredUsage {
+    pub provider: String,
+    pub model: String,
+    pub usage: Usage,
+}
+
 #[derive(Default)]
 pub struct Loaded {
     pub messages: Vec<Message>,
     /// Parallel to `messages`.
     pub entry_ids: Vec<String>,
+    /// Usage follows the active chain, including assistant messages outside the compaction window.
+    pub usage: Vec<StoredUsage>,
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub compaction: Option<CompactionState>,
@@ -151,6 +160,7 @@ struct Index {
     model_chain: bool,
     tool_arm: bool,
     timing: bool,
+    usage: Option<Box<StoredUsage>>,
 }
 
 impl Index {
@@ -172,7 +182,19 @@ struct Probe {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum MaybeUsage {
+    Ok(Usage),
+    Bad(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
 struct ProbeMessage {
+    role: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    #[serde(default)]
+    usage: Option<MaybeUsage>,
     #[serde(rename = "toolName")]
     tool_name: Option<String>,
     #[serde(rename = "isError")]
@@ -282,7 +304,21 @@ impl Scan {
             let Some(id) = p.id else { continue };
             let kind = p.kind.unwrap_or_default();
             let todo = kind == "message"
-                && p.message.is_some_and(|m| m.tool_name.as_deref() == Some("todo") && m.is_error == Some(false));
+                && p.message
+                    .as_ref()
+                    .is_some_and(|m| m.tool_name.as_deref() == Some("todo") && m.is_error == Some(false));
+            let usage = if kind == "message" {
+                p.message.and_then(|m| match (m.role.as_deref(), m.usage) {
+                    (Some("assistant"), Some(MaybeUsage::Ok(usage))) => Some(Box::new(StoredUsage {
+                        provider: m.provider.unwrap_or_default(),
+                        model: m.model.unwrap_or_default(),
+                        usage,
+                    })),
+                    _ => None,
+                })
+            } else {
+                None
+            };
             let custom = |name: &str| kind == "custom" && p.custom_type.as_deref() == Some(name);
             let (plugin_ctx, review_base) = (custom("plugin_context"), custom("review_base"));
             let (claude_runtime, antigravity_runtime, codex_runtime) =
@@ -307,6 +343,7 @@ impl Scan {
                 model_chain,
                 tool_arm,
                 timing,
+                usage,
             });
         }
         self.end = offset;
@@ -590,7 +627,7 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
     let scan = scan(path)?;
     let chain = scan.chain();
     let cut = scan.cut_warning(&chain);
-    let Scan { title, index, .. } = scan;
+    let Scan { title, mut index, .. } = scan;
     let mut rd = BufReader::new(File::open(path)?);
     let mut loaded = Loaded { title, ..Default::default() };
     loaded.warnings.extend(cut);
@@ -600,7 +637,10 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
     }
     let last_todo = chain.iter().rposition(|&i| index[i].todo);
     for (pos, &i) in chain.iter().enumerate() {
-        let e = &index[i];
+        let e = &mut index[i];
+        if let Some(usage) = e.usage.take() {
+            loaded.usage.push(*usage);
+        }
         let in_window = pos >= start;
         let needed = match e.kind.as_str() {
             "message" => in_window || last_todo == Some(pos),
@@ -1155,6 +1195,34 @@ mod tests {
         let (bytes, entries) = deepest;
         assert!(bytes <= 8 * budget as u64, "a page read {bytes} bytes for a budget of {budget}");
         assert!(entries <= 200, "a page deserialized {entries} entries");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn load_collects_active_chain_usage_before_and_after_compaction() {
+        let d = tmp("compacted-cost");
+        let p = d.join("s.jsonl");
+        let mut w = Written::new();
+        let reply = |cost: f64| {
+            json!({
+                "role":"assistant", "content":[], "api":"a", "provider":"p", "model":"m",
+                "usage":{"cost":{"total":cost}}, "stopReason":"stop", "timestamp":2
+            })
+        };
+        w.message(json!(Message::user("first")));
+        let fork = w.message(reply(10.25));
+        w.message(reply(99.0));
+        w.parent = json!(fork);
+        let kept = w.message(json!(Message::user("second")));
+        w.message(reply(2.5));
+        w.entry(json!({"type":"compaction", "summary":"sum", "firstKeptEntryId":kept, "tokensBefore":1000}));
+        w.message(json!(Message::user("third")));
+        w.message(reply(1.25));
+        w.write(&p);
+        let loaded = load(&p).unwrap();
+        assert_eq!(loaded.messages.len(), 4, "only messages from firstKeptEntryId onward are kept in memory");
+        let costs: Vec<_> = loaded.usage.iter().map(|u| u.usage.cost.total).collect();
+        assert_eq!(costs, [10.25, 2.5, 1.25]);
         std::fs::remove_dir_all(d).unwrap();
     }
 }

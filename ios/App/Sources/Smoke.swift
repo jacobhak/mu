@@ -158,7 +158,9 @@ final class SplitSmoke {
             }, ready: { [self] in
                 switch tab {
                 case 2: return (workspace.navigationController?.view.smokeFind("inspectionJobs") as? UITableView)?.numberOfRows(inSection: 0) == 1
-                case 3: return ((workspace.navigationController?.view.smokeFind("inspectionUsage") as? UITableView)?.numberOfSections ?? 0) > 0
+                case 3:
+                    let sheet = workspace.navigationController?.presentedViewController
+                    return ((sheet?.view.smokeFind("inspectionUsage") as? UITableView)?.numberOfSections ?? 0) > 0
                 default: return true
                 }
             }))
