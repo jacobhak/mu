@@ -1224,7 +1224,12 @@ impl AgentView {
             AgentEvent::QueuedDropped(queued) => fx.push(Effect::Restore { queued }),
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
             AgentEvent::TurnFailed => self.bell.on_turn_failed(),
-            AgentEvent::Exit | AgentEvent::ToolSkipped { .. } | AgentEvent::To { .. } | AgentEvent::Timing(_) => {}
+            AgentEvent::Exit
+            | AgentEvent::ToolSkipped { .. }
+            | AgentEvent::To { .. }
+            | AgentEvent::Timing(_)
+            | AgentEvent::Rewound
+            | AgentEvent::QueueTaken { .. } => {}
         }
         fx
     }

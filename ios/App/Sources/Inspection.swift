@@ -1,5 +1,14 @@
 import UIKit
 
+enum SessionNativeAlias: String, CaseIterable {
+    case new, agents, copy, jobs, usage, image, resume, roles, modelset, web, login, logout, memory, dependencies, mcp, settings
+    case plans, deliver, schedule, message, skills, plugins, context, upload, open, move
+}
+
+enum InspectionTab: Int {
+    case changes, files, jobs, usage
+}
+
 private let sideBySideWidth: CGFloat = 700
 
 private func canShowInspectionBeside(_ host: SessionViewController) -> Bool {
@@ -7,8 +16,16 @@ private func canShowInspectionBeside(_ host: SessionViewController) -> Bool {
 }
 
 func showInspection(from: SessionViewController, agent: Agent, model: SessionModel, tab: Int = 0) {
-    let host = from
-    host.view.endEditing(true)
+    showNativeInspection(InspectionTab(rawValue: tab) ?? .changes, from: from, agent: agent, model: model)
+}
+
+func showNativeInspection(_ tab: InspectionTab, from: UIViewController, agent: Agent, model: SessionModel) {
+    from.view.endEditing(true)
+    guard let host = from as? SessionViewController else {
+        let content = InspectionViewController(agent: agent, model: model, tab: tab, feedback: nil)
+        presentInspection(content, from: from)
+        return
+    }
     let content = InspectionViewController(agent: agent, model: model, tab: tab) { [weak host] text in
         guard let host else { return }
         host.addFeedback(text)
@@ -26,10 +43,20 @@ func showInspection(from: SessionViewController, agent: Agent, model: SessionMod
         existing.show(content)
     } else if host.traitCollection.userInterfaceIdiom == .pad {
         InspectionPanel(content: content).install(in: host)
-    } else if let nav = host.navigationController {
+    } else {
+        presentInspection(content, from: host)
+    }
+}
+
+private func presentInspection(_ content: InspectionViewController, from presenter: UIViewController) {
+    if let nav = presenter.navigationController {
         nav.pushViewController(content, animated: true)
     } else {
-        host.present(UINavigationController(rootViewController: content), animated: true)
+        content.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Close", primaryAction: UIAction { [weak content] _ in
+            content?.dismiss(animated: true)
+        })
+        content.navigationItem.rightBarButtonItem?.accessibilityIdentifier = "closeInspection"
+        presenter.present(UINavigationController(rootViewController: content), animated: true)
     }
 }
 
@@ -154,20 +181,20 @@ class InspectionTableController: UITableViewController {
     }
 }
 
-/// Segmented container for Review, Files, Jobs and Usage. Every tab reads through the session's own client.
+/// Every inspector tab reads through the session's own client.
 final class InspectionViewController: UIViewController {
-    private static let tabs = ["Review", "Files", "Jobs", "Usage"]
+    private static var tabs: [String] { DeviceShortcut.inspectorTabs.map(\.title) }
     private let agent: Agent
     private let model: SessionModel
-    private let initialTab: Int
-    private let feedback: (String) -> Void
+    private let initialTab: InspectionTab
+    private let feedback: ((String) -> Void)?
     private let segments = UISegmentedControl(items: InspectionViewController.tabs)
     private lazy var segmentsHeight = segments.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
     private let contentView = UIView()
     private var current: UIViewController?
-    private var selectedTab: Int?
+    private var selectedTab: InspectionTab?
 
-    init(agent: Agent, model: SessionModel, tab: Int, feedback: @escaping (String) -> Void) {
+    init(agent: Agent, model: SessionModel, tab: InspectionTab, feedback: ((String) -> Void)?) {
         self.agent = agent
         self.model = model
         self.initialTab = tab
@@ -181,9 +208,12 @@ final class InspectionViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        segments.selectedSegmentIndex = initialTab
+        segments.selectedSegmentIndex = initialTab.rawValue
         segments.accessibilityIdentifier = "inspectionSegments"
-        segments.addAction(UIAction { [weak self] _ in self?.select(self?.segments.selectedSegmentIndex ?? 0) }, for: .valueChanged)
+        segments.addAction(UIAction { [weak self] _ in
+            guard let self, let tab = InspectionTab(rawValue: segments.selectedSegmentIndex) else { return }
+            select(tab)
+        }, for: .valueChanged)
         navigationItem.largeTitleDisplayMode = .never
         let tabs = UIScrollView()
         tabs.showsHorizontalScrollIndicator = false
@@ -231,26 +261,24 @@ final class InspectionViewController: UIViewController {
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        Self.tabs.enumerated().map { index, name in
-            UIKeyCommand(title: name, action: #selector(pick(_:)), input: "\(index + 1)", modifierFlags: .command)
-        }
+        DeviceShortcut.inspectorTabs.compactMap { $0.command(action: #selector(pick(_:))) }
     }
 
     @objc private func pick(_ command: UIKeyCommand) {
-        guard let key = command.input, let index = Int(key) else { return }
-        segments.selectedSegmentIndex = index - 1
-        select(index - 1)
+        guard let index = DeviceShortcut.optionIndex(for: command), let tab = InspectionTab(rawValue: index) else { return }
+        segments.selectedSegmentIndex = index
+        select(tab)
     }
 
-    private func select(_ index: Int) {
-        guard index != selectedTab else { return }
-        selectedTab = index
+    private func select(_ tab: InspectionTab) {
+        guard tab != selectedTab else { return }
+        selectedTab = tab
         let next: UIViewController
-        switch index {
-        case 0: next = InspectionReviewController(agent: agent, model: model, feedback: feedback)
-        case 1: next = InspectionFilesController(directory: agent.cwd, model: model)
-        case 2: next = InspectionJobsController(model: model)
-        default: next = InspectionUsageController(model: model)
+        switch tab {
+        case .changes: next = InspectionReviewController(agent: agent, model: model, feedback: feedback)
+        case .files: next = InspectionFilesController(directory: agent.cwd, model: model)
+        case .jobs: next = InspectionJobsController(model: model)
+        case .usage: next = InspectionUsageController(model: model)
         }
         if let current {
             current.willMove(toParent: nil)

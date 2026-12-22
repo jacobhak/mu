@@ -65,10 +65,17 @@ use tokio::sync::{mpsc, oneshot};
 /// 40: `SubagentStatus` has no `changes` or `progress`, `AgentEvent::ChildEntry` and the `result_diff` and `result_apply` host calls are gone (remote workers are retired); an old peer's fields are ignored.
 /// 41: `present` carries snapshot metadata in `details.muPresent`; clients fetch blobs with `image_bytes`.
 /// 42: `Timing` events, timed session snapshots and opt-in `timings` on `history_page`.
+/// 43: `permissions_*` host calls read and edit the profile defaults, rules and stored project grants.
+/// 44: `agent_defaults`, `set_agent_default`, `mcp_inspect`, `mcp_edit` and `set_memory_config` host calls;
+/// `memory/files` accepts a host directory.
+/// 45: the full session archive, typed mobile launch options, rewind snapshots and mobile queue take-back.
+/// 47: the `remotes`, `remote_set`, `remote_remove` and `remote_check` host calls.
+/// 48: the `github_status`, `github_prs`, `github_pr`, `github_pr_diff` and `github_write` host calls, and the
+/// `diagnostics` and `config_inspect` host calls.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 42;
+pub const WIRE: u32 = 48;
 
 pub const TIMING_WIRE: u32 = 42;
 

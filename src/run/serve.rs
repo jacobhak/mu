@@ -12,7 +12,7 @@
 
 use super::hosted::Terminal;
 use mu_base::catchup::{Catchup, Wait, Waiting};
-use mu_base::config::{MuAgent, MuNotify, NotifyKind, parse_duration};
+use mu_base::config::{MuAgent, MuNotify, NotifyKind};
 use mu_base::events::{AgentEvent, Command, Timing};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
@@ -37,7 +37,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
+mod agent_message;
+mod schedule;
 mod snapshot;
+mod work_inspection;
 
 /// Set for an agent started by `mu agent --detach`.
 pub static DETACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -64,6 +67,7 @@ pub struct Init {
 /// Agent and UI channels for a terminal-hosted session.
 pub struct Hosted {
     pub host: Rc<dyn Host>,
+    pub schedule: mu_tui::host::schedule::Schedule,
     pub cmd: UnboundedSender<Command>,
     pub events: UnboundedReceiver<AgentEvent>,
     pub ui: UnboundedSender<AgentEvent>,
@@ -148,12 +152,18 @@ struct Server {
     host: Rc<dyn Host>,
     cmd: UnboundedSender<Command>,
     catchup: Catchup,
+    schedule: mu_tui::host::schedule::Schedule,
+    schedule_sent: bool,
+    child_jobs: Vec<mu_base::events::SubagentStatus>,
+    cwd: PathBuf,
     session: Option<PathBuf>,
     socket: Option<PathBuf>,
     listener: Option<UnixListener>,
     conns: Vec<Conn>,
     /// Highest enqueued message ID per hello client, retained even after its connections close.
     accepted_messages: HashMap<String, u64>,
+    /// One unclaimed take-back result per client, indexed by its origin across reconnects.
+    queue_drafts: HashMap<u64, (u64, Option<String>)>,
     origins: HashMap<String, u64>,
     process_token: String,
     history_checkpoint: Option<HistoryCheckpoint>,
@@ -176,9 +186,6 @@ struct Server {
     /// The profile has a state key, so the agent is locked until something unlocks it.
     sealed: bool,
     locked: bool,
-    /// A turn runs / a background job is active: either reads as `running` in the owner record.
-    turn: bool,
-    jobs: bool,
     deferred_model: Option<String>,
     /// Connections that cannot present a particular request. Zero is the hosting terminal.
     declined: HashMap<u64, HashSet<u64>>,
@@ -219,24 +226,30 @@ async fn take(args: serde_json::Value) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "session": v["session"] }))
 }
 
+fn idle_stop(config: &MuAgent) -> Option<Duration> {
+    config.idle_stop_duration().unwrap_or_else(|s| {
+        eprintln!("mu agent: idle_stop {s:?} is not a duration; the agent does not stop when idle");
+        None
+    })
+}
+
 impl Server {
     fn new(host: Rc<dyn Host>, cmd: UnboundedSender<Command>, config: MuAgent, notify: MuNotify) -> Self {
-        let idle_stop = config.idle_stop.as_deref().and_then(|s| {
-            let d = parse_duration(s);
-            if d.is_none() {
-                eprintln!("mu agent: idle_stop {s:?} is not a duration; the agent does not stop when idle");
-            }
-            d
-        });
+        let idle_stop = idle_stop(&config);
         Self {
+            cwd: host.info().cwd.clone(),
             host,
             cmd,
             catchup: Catchup::new(),
+            schedule: Default::default(),
+            schedule_sent: false,
+            child_jobs: Vec::new(),
             session: None,
             socket: None,
             listener: None,
             conns: Vec::new(),
             accepted_messages: HashMap::new(),
+            queue_drafts: HashMap::new(),
             origins: HashMap::new(),
             process_token: uuid::Uuid::new_v4().to_string(),
             history_checkpoint: None,
@@ -253,8 +266,6 @@ impl Server {
             flagged: false,
             sealed: false,
             locked: false,
-            turn: false,
-            jobs: false,
             deferred_model: None,
             declined: HashMap::new(),
         }
@@ -359,13 +370,7 @@ impl Server {
             return;
         }
         if cfg.mu.agent.idle_stop != self.config.idle_stop {
-            self.idle_stop = cfg.mu.agent.idle_stop.as_deref().and_then(|s| {
-                let d = parse_duration(s);
-                if d.is_none() {
-                    eprintln!("mu agent: idle_stop {s:?} is not a duration; the agent does not stop when idle");
-                }
-                d
-            });
+            self.idle_stop = idle_stop(&cfg.mu.agent);
             self.idle();
         }
         self.config = cfg.mu.agent.clone();
@@ -378,6 +383,8 @@ impl Server {
         let idle = self.hosted.is_none()
             && self.catchup.turn_base().is_none()
             && self.catchup.parked() == 0
+            && self.schedule.is_empty()
+            && !self.schedule_sent
             && self.conns.iter().all(Conn::idle_ok);
         self.idle_since = if idle { self.idle_since.or_else(|| Some(Instant::now())) } else { None };
     }
@@ -385,7 +392,7 @@ impl Server {
     /// When the agent stops for being idle.
     fn idle_deadline(&self) -> Option<tokio::time::Instant> {
         let stop = self.idle_stop?;
-        self.idle_since.map(|since| (since + stop).into())
+        self.idle_since?.checked_add(stop).map(Into::into)
     }
 
     /// The idle deadline passed: asks the agent to end if it is still idle. The clock starts again otherwise.
@@ -440,7 +447,7 @@ impl Server {
     /// When the first unattended request runs out of time.
     fn next_expiry(&self) -> Option<tokio::time::Instant> {
         let t = self.timeout()?;
-        self.unattended.values().min().map(|s| (*s + t).into())
+        self.unattended.values().min()?.checked_add(t).map(Into::into)
     }
 
     /// Answers the questions and approvals nobody took up in time: an approval as unavailable, a question as
@@ -503,7 +510,23 @@ impl Server {
     }
 
     fn on_event(&mut self, ev: AgentEvent) -> Option<PathBuf> {
+        if matches!(ev, AgentEvent::Rewound) {
+            self.refresh_rewind_snapshots();
+            return None;
+        }
         if let AgentEvent::To { origin, event } = ev {
+            if let AgentEvent::QueueTaken { id, .. } = &*event {
+                if let Some((pending, slot)) = self.queue_drafts.get_mut(&origin)
+                    && *pending == *id
+                {
+                    let line = event_line(WireEvent::Event(*event));
+                    if let Some(conn) = self.conns.iter().find(|c| c.origin == origin && c.role == Role::Control) {
+                        let _ = conn.writer.send(line.clone());
+                    }
+                    *slot = Some(line);
+                }
+                return None;
+            }
             if let Some(conn) = self.conns.iter().find(|c| c.origin == origin && c.role == Role::Control) {
                 let line = event_line(mu_base::wire::AgentAdapter::new().event(*event));
                 let _ = conn.writer.send(line);
@@ -526,6 +549,13 @@ impl Server {
             self.host.hand_out(file);
         }
         self.note(&ev);
+        self.schedule_event(&ev);
+        if let AgentEvent::Cwd(cwd) = &ev {
+            self.cwd.clone_from(cwd);
+        }
+        if let AgentEvent::Jobs(jobs) = &ev {
+            self.child_jobs = jobs.iter().filter(|j| j.kind == mu_base::events::JobKind::Subagent).cloned().collect();
+        }
         let pty = matches!(ev, AgentEvent::PtyOpen { .. });
         let request = matches!(
             ev,
@@ -553,21 +583,30 @@ impl Server {
         moved
     }
 
-    /// What an event says about the agent: whether a turn runs (the owner record's `running`), and the notify
-    /// command for a turn or a job that ends while nobody attends.
+    fn refresh_rewind_snapshots(&mut self) {
+        use mu_base::events::{REWIND_SNAPSHOT, REWIND_WIRE};
+
+        self.history_checkpoint = None;
+        let mut page = None;
+        for conn in self.conns.iter_mut().filter(|c| c.wire >= REWIND_WIRE && c.snapshot.is_some()) {
+            let (pages, line) = page.get_or_insert_with(|| {
+                let (pages, data) = snapshot::Pages::attach(&self.catchup, self.session.as_deref(), true);
+                (pages, to_line(&AgentLine::Pushed { name: REWIND_SNAPSHOT.into(), data }))
+            });
+            conn.snapshot = Some(pages.clone());
+            let _ = conn.writer.send(line.clone());
+        }
+    }
+
+    /// Records turn and job activity, and notifies when a turn or job ends while nobody attends.
     fn note(&mut self, ev: &AgentEvent) {
         match ev {
-            AgentEvent::TurnStart => self.turn = true,
-            AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed => self.turn = false,
-            AgentEvent::Jobs(jobs) => self.jobs = jobs.iter().any(|j| j.state.is_active()),
+            AgentEvent::TurnStart => owner::set_attention(|a| a.running = true),
+            AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed => owner::set_attention(|a| a.running = false),
+            AgentEvent::Jobs(jobs) => {
+                owner::set_attention(|a| a.jobs_active = jobs.iter().any(|j| j.state.is_active()))
+            }
             _ => {}
-        }
-        if matches!(
-            ev,
-            AgentEvent::TurnStart | AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed | AgentEvent::Jobs(_)
-        ) {
-            let running = self.turn || self.jobs;
-            owner::set_attention(|a| a.running = running);
         }
         match ev {
             AgentEvent::TurnEnd { .. } => self.notify_event(NotifyKind::TurnEnd, "turn ended"),
@@ -696,6 +735,7 @@ impl Server {
             _ => None,
         };
         let mut host = serde_json::to_value(self.host.info()).unwrap_or_default();
+        host["cwd"] = serde_json::Value::String(self.cwd.to_string_lossy().into_owned());
         host["process_token"] = serde_json::Value::String(self.process_token.clone());
         if recent.as_ref().is_some_and(|(_, _, retained)| *retained) {
             host["history_retained"] = serde_json::Value::Bool(true);
@@ -728,6 +768,12 @@ impl Server {
                 how => self.catchup.catch_up_as(self.history(how).unwrap_or_default(), skip_terminal),
             }
         };
+        if conn.role == Role::Control
+            && conn.wire >= 45
+            && let Some((_, Some(line))) = self.queue_drafts.get(&conn.origin)
+        {
+            let _ = conn.writer.send(line.clone());
+        }
         for line in lines {
             let _ = conn.writer.send(line);
         }
@@ -813,6 +859,36 @@ impl Server {
                     return;
                 }
                 match &c {
+                    WireCommand::Command(Command::TakeNewestQueued(id)) => {
+                        if conn.wire < 45 || conn.who.is_empty() {
+                            return;
+                        }
+                        if let Some((_, result)) = self.queue_drafts.get(&conn.origin) {
+                            if let Some(line) = result {
+                                let _ = writer.send(line.clone());
+                            }
+                        } else if self.queue_drafts.len() >= 128 {
+                            let error = AgentEvent::Error(
+                                "Too many unclaimed drafts on this agent; no message was removed".into(),
+                            );
+                            let _ = writer.send(event_line(WireEvent::Event(error)));
+                            let event = AgentEvent::QueueTaken { id: *id, input: None };
+                            let _ = writer.send(event_line(WireEvent::Event(event)));
+                        } else if self.cmd.send(Command::TakeNewestQueued(*id).with_origin(Some(conn.origin))).is_ok() {
+                            self.queue_drafts.insert(conn.origin, (*id, None));
+                        }
+                        return;
+                    }
+                    WireCommand::Command(Command::AcceptQueuedDraft(id)) => {
+                        if self
+                            .queue_drafts
+                            .get(&conn.origin)
+                            .is_some_and(|(pending, result)| pending == id && result.is_some())
+                        {
+                            self.queue_drafts.remove(&conn.origin);
+                        }
+                        return;
+                    }
                     WireCommand::Dropped { id } => return self.decline(*id, conn_id),
                     WireCommand::PtySize { id, .. } | WireCommand::PtyInput { id, .. }
                         if self.recipient(*id).is_none_or(|c| c.id != conn_id) =>
@@ -856,6 +932,10 @@ impl Server {
                 let _ = writer.send(to_line(&AgentLine::Receipt { id, accepted }));
             }
             ClientLine::Detach => self.drop_conn(conn_id),
+            ClientLine::Host { id, call, args } if call == mu_front::host::schedule::CALL => {
+                let result = self.schedule_call(args, conn.wire, role == Role::Control);
+                let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
+            }
             ClientLine::Host { id, call, args } if call == SNAPSHOT_PAGE => {
                 let result = conn
                     .snapshot
@@ -863,6 +943,78 @@ impl Server {
                     .ok_or_else(|| "session snapshot was not negotiated".to_string())
                     .and_then(|pages| pages.read(&args));
                 let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
+            }
+            ClientLine::Host { id, call, args } if call == mu_front::host::work_inspection::CHILD_TRANSCRIPT => {
+                static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                let target = if conn.wire < mu_front::host::work_inspection::CHILD_TRANSCRIPT_WIRE {
+                    Err("Update and restart the host agent to read child transcripts".into())
+                } else {
+                    work_inspection::target(&self.child_jobs, self.session.as_deref(), args)
+                };
+                match (target, READERS.try_acquire()) {
+                    (Ok(target), Ok(permit)) => {
+                        let out = writer.downgrade();
+                        tokio::task::spawn_local(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                work_inspection::read(target)
+                            })
+                            .await
+                            .unwrap_or_else(|_| Err("The child transcript cannot be read".into()));
+                            if let Some(writer) = out.upgrade() {
+                                let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
+                            }
+                        });
+                    }
+                    (Err(error), _) => {
+                        let _ = writer.send(to_line(&AgentLine::HostReply { id, result: Err(error) }));
+                    }
+                    _ => {
+                        let result = Err("Child transcripts are busy; try again".into());
+                        let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
+                    }
+                }
+            }
+            ClientLine::Host { id, call, args } if call == mu_front::host::agent_message::SEND => {
+                let request = mu_front::host::agent_message::authorize(conn.wire, role == Role::Control)
+                    .and_then(|()| self.session.clone().ok_or_else(|| "No active sender session".into()));
+                match request {
+                    Ok(sender) => {
+                        let out = writer.downgrade();
+                        let cwd = self.cwd.clone();
+                        tokio::task::spawn_local(async move {
+                            let result = tokio::task::spawn_blocking(move || agent_message::send(&sender, &cwd, args))
+                                .await
+                                .unwrap_or_else(|_| Err("Delivery was not confirmed".into()));
+                            if let Some(writer) = out.upgrade() {
+                                let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        let _ = writer.send(to_line(&AgentLine::HostReply { id, result: Err(error) }));
+                    }
+                }
+            }
+            ClientLine::Host { id, call, args } if call == mu_front::host::context::CONTEXT_CHANGE => {
+                match mu_tui::host::context::mobile_change(self.cwd.clone(), args, conn.wire, role == Role::Control) {
+                    mu_tui::host::Answer::Ready(result) => {
+                        let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
+                    }
+                    mu_tui::host::Answer::Pending(pending) => {
+                        let cmd = self.cmd.clone();
+                        let out = writer.downgrade();
+                        tokio::task::spawn_local(async move {
+                            let result = pending.await;
+                            if result.is_ok() {
+                                let _ = cmd.send(Command::ReloadContext);
+                            }
+                            if let Some(writer) = out.upgrade() {
+                                let _ = writer.send(to_line(&AgentLine::HostReply { id, result }));
+                            }
+                        });
+                    }
+                }
             }
             ClientLine::Host { id, call, args } if call == "take" => {
                 if self.hosted.is_some() {
@@ -895,6 +1047,10 @@ impl Server {
             }
             ClientLine::Host { id, call, args } => {
                 let reply = move |result| to_line(&AgentLine::HostReply { id, result });
+                if role != Role::Control && mu_front::host::context::mutation(&call) {
+                    let _ = writer.send(reply(Err("only a controlling attachment can change context trust".into())));
+                    return;
+                }
                 if let Some(error) = mu_front::host::usage::wire_error(&call, conn.wire) {
                     let _ = writer.send(reply(Err(error)));
                     return;
@@ -937,6 +1093,7 @@ impl Server {
 pub async fn observe(h: Hosted) {
     let (answers, mut local_answers) = unbounded_channel();
     let mut server = Server::new(h.host, h.cmd, MuAgent::default(), MuNotify::default());
+    server.schedule = h.schedule;
     server.local = Some(Terminal::new(h.ui, answers));
     server.hosted = Some(ClientInfo {
         host: mu_common::host::name(),
@@ -1153,8 +1310,12 @@ pub async fn run(init: Init) -> i32 {
     let (inbox_tx, mut inbox) = unbounded_channel::<Inbox>();
     let mut next_id = 0u64;
     let mut asked_to_stop = false;
+    let schedule = server.schedule.clone();
     loop {
         server.sync_config();
+        if !asked_to_stop {
+            server.schedule_deliver();
+        }
         let expiry = server.next_expiry();
         let idle_at = server.idle_deadline();
         tokio::select! {
@@ -1193,6 +1354,7 @@ pub async fn run(init: Init) -> i32 {
                 server.broadcast(line);
             },
             Some(n) = notices.recv() => eprintln!("mu agent: {n}"),
+            () = schedule.wake(), if !asked_to_stop => { schedule.mark_due(Instant::now()); },
             () = async {
                 match expiry {
                     Some(t) => tokio::time::sleep_until(t).await,
@@ -1246,6 +1408,186 @@ mod tests {
     use super::*;
     use mu_base::events::StatusSnapshot;
     use mu_front::host::{HostInfo, remote::RemoteHost};
+
+    #[tokio::test]
+    async fn attached_observer_can_read_its_child_but_cannot_stop_it() {
+        use mu_base::events::{JobKind, SubagentState, SubagentStatus};
+        use mu_base::message::Message;
+        use mu_front::host::work_inspection::{CHILD_TRANSCRIPT, CHILD_TRANSCRIPT_WIRE};
+        use mu_session::session::file::SessionFile;
+        use serde_json::json;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cwd = mu_testutil::tmp();
+                mu_testutil::home();
+                let parent = SessionFile::create(cwd.path(), None).unwrap();
+                let mut child = SessionFile::create(cwd.path(), Some(&parent.path)).unwrap();
+                child.message(&Message::user("Check the workspace build"));
+                let (cmd, mut commands) = unbounded_channel();
+                let host = RemoteHost::new(HostInfo::default());
+                let mut server = Server::new(host, cmd, MuAgent::default(), MuNotify::default());
+                server.session = Some(parent.path.clone());
+                let (writer, mut reader) = unbounded_channel();
+                let hello = Hello {
+                    wire: CHILD_TRANSCRIPT_WIRE,
+                    client: "phone".into(),
+                    host: String::new(),
+                    role: Role::Observe,
+                    attend: false,
+                    history: History::None,
+                    snapshot: false,
+                    history_checkpoint: None,
+                };
+                server.join(1, hello, writer, oneshot::channel().1);
+                let job = SubagentStatus {
+                    name: "review".into(),
+                    agent: "reviewer".into(),
+                    tools: 0,
+                    last: String::new(),
+                    kind: JobKind::Subagent,
+                    cwd: cwd.path().into(),
+                    task: String::new(),
+                    state: SubagentState::Running,
+                    started: std::time::UNIX_EPOCH,
+                    ended: None,
+                    delivered: false,
+                    note: None,
+                    session: Some(child.path.clone()),
+                    model: None,
+                    ports: vec![],
+                    call: None,
+                    result_line: None,
+                };
+                server.on_event(AgentEvent::Jobs(vec![job]));
+                server.on_line(1, ClientLine::Command(WireCommand::Command(Command::KillJobs(Some("review".into())))));
+                assert!(commands.try_recv().is_err());
+                server.on_line(
+                    1,
+                    ClientLine::Host {
+                        id: 7,
+                        call: CHILD_TRANSCRIPT.into(),
+                        args: json!({"name":"review","started_ms":0}),
+                    },
+                );
+                let data = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let line = reader.recv().await.unwrap();
+                        if let Ok(AgentLine::HostReply { id: 7, result }) = mu_base::wire::from_line(&line) {
+                            break result.unwrap();
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(data["rows"][0]["text"], "Check the workspace build");
+            })
+            .await;
+    }
+
+    #[test]
+    fn a_taken_draft_waits_for_the_same_client_across_a_disconnect() {
+        let (cmd, mut commands) = unbounded_channel();
+        let mut server =
+            Server::new(RemoteHost::new(HostInfo::default()), cmd, MuAgent::default(), MuNotify::default());
+        fn join(
+            server: &mut Server,
+            id: u64,
+            client: &str,
+            role: Role,
+        ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+            let (writer, reader) = unbounded_channel();
+            let hello = Hello {
+                wire: 45,
+                client: client.into(),
+                host: String::new(),
+                role,
+                attend: false,
+                history: History::None,
+                snapshot: false,
+                history_checkpoint: None,
+            };
+            server.join(id, hello, writer, oneshot::channel().1);
+            reader
+        }
+        let _first = join(&mut server, 1, "phone", Role::Control);
+        server.on_line(1, ClientLine::Command(WireCommand::Command(Command::TakeNewestQueued(1))));
+        assert!(matches!(commands.try_recv().unwrap().split_origin(), (Some(1), Command::TakeNewestQueued(1))));
+        server.drop_conn(1);
+        server.on_event(
+            AgentEvent::QueueTaken { id: 1, input: Some("private restored draft".into()) }.to_origin(Some(1)),
+        );
+        let receives_draft = |reader: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+            std::iter::from_fn(|| reader.try_recv().ok()).any(|line| line.contains("private restored draft"))
+        };
+        assert!(!receives_draft(&mut join(&mut server, 2, "tablet", Role::Control)));
+        assert!(!receives_draft(&mut join(&mut server, 3, "phone", Role::Observe)));
+        assert!(receives_draft(&mut join(&mut server, 4, "phone", Role::Control)));
+        server.on_line(4, ClientLine::Command(WireCommand::Command(Command::AcceptQueuedDraft(1))));
+        assert!(!receives_draft(&mut join(&mut server, 5, "phone", Role::Control)));
+    }
+
+    #[test]
+    fn rewind_refreshes_attached_snapshots_without_sharing_the_restored_draft() {
+        use mu_base::events::{REWIND_SNAPSHOT, REWIND_WIRE};
+        use mu_base::message::Message;
+        use mu_base::wire::{SnapshotPage, from_line};
+        use mu_session::session::file::SessionFile;
+
+        let mut file = SessionFile::create(mu_testutil::home(), None).unwrap();
+        file.message(&Message::user("kept"));
+        let point = file.message(&Message::user("returned only to the initiating client")).unwrap();
+        let (cmd, mut commands) = unbounded_channel();
+        let host = RemoteHost::new(HostInfo::default());
+        let mut server = Server::new(host, cmd, MuAgent::default(), MuNotify::default());
+        server.session = Some(file.path.clone());
+        let [mut control, mut observer, mut older] =
+            [(1, Role::Control, REWIND_WIRE), (2, Role::Observe, REWIND_WIRE), (3, Role::Observe, REWIND_WIRE - 1)]
+                .map(|(id, role, wire)| {
+                    let (writer, mut reader) = unbounded_channel();
+                    let hello = Hello {
+                        wire,
+                        client: id.to_string(),
+                        host: String::new(),
+                        role,
+                        attend: false,
+                        history: History::None,
+                        snapshot: true,
+                        history_checkpoint: None,
+                    };
+                    server.join(id, hello, writer, oneshot::channel().1);
+                    while reader.try_recv().is_ok() {}
+                    reader
+                });
+
+        let rewind = || ClientLine::Command(WireCommand::Command(Command::Rewind(point.clone())));
+        server.on_line(2, rewind());
+        assert!(commands.try_recv().is_err());
+        server.on_line(1, rewind());
+        assert!(matches!(commands.try_recv().unwrap().split_origin(), (Some(1), Command::Rewind(id)) if id == point));
+        file.rewind_before(&point).unwrap();
+        server.on_event(AgentEvent::Rewound);
+        server.on_event(AgentEvent::QueuePopped("returned only to the initiating client".into()).to_origin(Some(1)));
+
+        for reader in [&mut control, &mut observer] {
+            let line = from_line::<AgentLine>(&reader.try_recv().unwrap()).unwrap();
+            let AgentLine::Pushed { name, data } = line else { panic!("expected a replacement snapshot") };
+            assert_eq!(name, REWIND_SNAPSHOT);
+            let page: SnapshotPage = serde_json::from_value(data).unwrap();
+            let prompts = page.blocks.into_iter().flatten().filter_map(|event| match event {
+                AgentEvent::UserPrompt { text, .. } => Some(text),
+                _ => None,
+            });
+            assert_eq!(prompts.collect::<Vec<_>>(), ["kept"]);
+        }
+        assert!(matches!(
+            from_line::<AgentLine>(&control.try_recv().unwrap()).unwrap(),
+            AgentLine::Event(WireEvent::Event(AgentEvent::QueuePopped(input)))
+                if input.text == "returned only to the initiating client"
+        ));
+        assert!(observer.try_recv().is_err());
+        assert!(older.try_recv().is_err());
+    }
 
     #[test]
     fn retained_history_never_calls_the_loader_and_replays_the_live_turn_and_requests() {

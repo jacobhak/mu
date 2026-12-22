@@ -5,6 +5,7 @@ use mu_session::session::format;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 const PAGE_BYTES: usize = 24 * 1024;
 const PAGE_BLOCKS: usize = 48;
@@ -14,7 +15,8 @@ const WINDOW_BLOCKS: usize = 20_000;
 const PREVIEW_CHARS: usize = 300;
 
 /// The immutable pages between the latest page and the cursor for the rest of the session file.
-pub(super) struct Pages(HashMap<String, Value>);
+#[derive(Clone)]
+pub(super) struct Pages(Rc<HashMap<String, Value>>);
 
 impl Pages {
     pub(super) fn attach(catchup: &Catchup, path: Option<&Path>, timings: bool) -> (Self, Value) {
@@ -89,7 +91,7 @@ impl Pages {
             let page = SnapshotPage { blocks: page, earlier, preview: if latest { preview.take() } else { None } };
             let data = serde_json::to_value(page).unwrap_or_default();
             if latest {
-                return (Self(older), data);
+                return (Self(Rc::new(older)), data);
             }
             let token = format!("snapshot:{nonce}:{}", older.len());
             older.insert(token.clone(), data);

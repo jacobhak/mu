@@ -16,7 +16,7 @@ mod state;
 mod unlock;
 
 use crate::cli::Cli;
-use crate::cli::select::{agent_selector, model_label, pick_model, pick_model_or_none};
+use crate::cli::select::{agent_selector, pick_model, pick_model_or_none};
 use crate::workflow::{deliver, plans_cli::PlanRun};
 use anyhow::{Result, anyhow, bail};
 use mu_agent::agent;
@@ -27,7 +27,7 @@ use mu_common::paths;
 use mu_session::session::{inbox, list, owner};
 use mu_tools::{context, plugin};
 use mu_tui::app::{MoveRequest, RunOutcome};
-use serde_json::{Value, json};
+use serde_json::Value;
 use setup::{Setup, spawn_notice_printer};
 use std::rc::Rc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -199,7 +199,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
     };
     // The one reader of stdin, from here on: the parent's steering and approval lines for the subagent run.
     let lines = if task.is_some() { spawn_reader() } else { tokio::sync::mpsc::unbounded_channel().1 };
-    let model_label = model_label(role_sel.as_deref(), &spec.id);
+    let initial_model = spec.id.clone();
 
     if terminal && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         bail!("mu: interactive mode needs a terminal; use -p");
@@ -320,7 +320,8 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
             Armed::Subagent { task } => {
                 let printer = spawn_notice_printer(notice_rx);
                 plugin::process::exit_on_signals();
-                let code = subagent(&task, model_label, output_schema, handle.cmd, handle.ev, lines).await;
+                let model = headless::SubagentModel { id: initial_model, selector: role_sel.as_deref() };
+                let code = subagent(&task, model, output_schema, handle.cmd, handle.ev, lines).await;
                 (RunOutcome::Exit(code), Some(printer))
             }
             Armed::Print { run, stop } => {
@@ -497,14 +498,17 @@ async fn tui(
     // Loopback: every host call answers later, as a remote host's do.
     let host_for_ui: Rc<dyn mu_tui::host::Host> =
         if mu_base::wire::loopback_on() { Rc::new(mu_tui::host::Deferred(local)) } else { Rc::new(local) };
+    let schedule = mu_tui::host::schedule::Schedule::default();
     tokio::task::spawn_local(serve::observe(serve::Hosted {
         host: host_for_ui.clone(),
+        schedule: schedule.clone(),
         cmd: observers.0,
         events: observers.1,
         ui: observers.2,
     }));
     mu_tui::app::run(mu_tui::app::AppInit {
         host: host_for_ui,
+        schedule,
         move_source: Some("local".into()),
         cmd_tx,
         ev_rx,
@@ -535,10 +539,10 @@ async fn print(
     headless::print_mode(run.first, run.expect_park, cmd, ev, run.max_cost, stop).await
 }
 
-/// `--headless`: the task's prompt runs as a subagent, its `model` line first.
+/// `--headless`: the task's prompt runs as a subagent.
 async fn subagent(
     p: &Value,
-    model_label: String,
+    model: headless::SubagentModel<'_>,
     output_schema: Option<Value>,
     cmd: UnboundedSender<events::Command>,
     ev: UnboundedReceiver<events::AgentEvent>,
@@ -547,8 +551,7 @@ async fn subagent(
     let extra = p["context"].as_str().filter(|c| !c.is_empty());
     let task = p["task"].as_str().unwrap_or("");
     let prompt = extra.map_or(task.to_string(), |c| format!("{c}\n\n{task}"));
-    println!("{}", json!({"type": "model", "label": model_label}));
-    headless::subagent_mode(prompt, output_schema, cmd, ev, lines).await
+    headless::subagent_mode(prompt, output_schema, model, cmd, ev, lines).await
 }
 
 /// The subagent task on stdin, and the agent it names: a project agent, else one of mu's built-in

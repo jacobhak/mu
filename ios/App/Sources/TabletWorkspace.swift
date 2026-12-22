@@ -154,6 +154,10 @@ final class TabletWorkspace: UIViewController {
         view.setNeedsLayout()
     }
 
+    func showSidebar() {
+        collapsed = false
+        view.setNeedsLayout()
+    }
     func toggleSidebar() {
         if wide {
             collapsed.toggle()

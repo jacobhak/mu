@@ -10,7 +10,7 @@ A role is a name for a model, set in mu's own `models.toml` (see [below](#models
 | `plan` | The built-in plan mode's `model: "@plan"` ([Modes](modes.md)) | the session keeps its model |
 | `task` | `task` subagents (they can edit and run commands), and agents whose `model:` names nothing you have set | `@default` |
 | `scout` | `scout` subagents: read-only research, plan-mode research, the `/review` scouts | `@smol`, then `@default` |
-| `review` | The `/review` lead (its scouts run on `@scout`) | `@plan`, then `@default` |
+| `review` | When explicitly assigned, available to `task` subagents for code review. Also used by the `/review` lead (its scouts run on `@scout`). | `@plan`, then `@default` |
 | `smol` | Session titles, plugins that ask for a model, a cheap choice when you approve a plan | `@default` |
 | `memory` | The memory plugin's background review of sessions | `@smol`, then `@default` |
 | `slow` | A stronger model offered when you approve a plan | not offered |

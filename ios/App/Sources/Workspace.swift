@@ -5,7 +5,7 @@ import UIKit
 /// supervisor follows the other agents' states.
 final class WorkspaceViewController: UIViewController {
     private final class Pane {
-        let agent: Agent
+        var agent: Agent { session.liveAgent }
         let model: SessionModel
         let session: SessionViewController
         let root: UIViewController
@@ -13,9 +13,9 @@ final class WorkspaceViewController: UIViewController {
         let focusBar = UIView()
         var state = PaneState.connecting
         var listedTitle: String?
+        var alertState: TurnObservation?
 
-        init(agent: Agent, model: SessionModel, session: SessionViewController) {
-            self.agent = agent
+        init(model: SessionModel, session: SessionViewController) {
             self.model = model
             self.session = session
             // Only independent tablet panes need their own inspection stacks. On iPhone the list,
@@ -24,9 +24,16 @@ final class WorkspaceViewController: UIViewController {
         }
     }
 
+    private struct TurnObservation {
+        let running: Bool
+        let started: Int64?
+        let request: UInt64?
+    }
+
     /// Below this width only the focused pane shows.
     static let comparisonWidth: CGFloat = 704
     weak var tablet: TabletWorkspace?
+    weak var agentsList: AgentsViewController?
     var canCompare: Bool { tablet?.wide ?? sideBySide }
 
     private let scope: String
@@ -41,9 +48,8 @@ final class WorkspaceViewController: UIViewController {
     private var focused = 0
     private let stack = UIStackView()
     private let row = UIStackView()
-    private let banner = UIButton(type: .system)
-    private let bannerHolder = UIView()
-    private var bannerAgent: AgentStatus?
+    private let banner = AgentAlertBanner()
+    private var finishedAlert: (id: String, name: String)?
     private var phone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
     private var demo: Bool { AppModel.shared.isDemo }
     private var observers: [NSObjectProtocol] = []
@@ -74,32 +80,11 @@ final class WorkspaceViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        var config = UIButton.Configuration.gray()
-        config.baseForegroundColor = .label
-        config.cornerStyle = .medium
-        config.image = UIImage(systemName: "flag.fill", withConfiguration: UIImage.SymbolConfiguration(textStyle: .footnote))
-        config.imageColorTransformer = UIConfigurationColorTransformer { _ in .systemOrange }
-        config.imagePadding = 8
-        config.titleLineBreakMode = .byWordWrapping
-        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
-        banner.configuration = config
-        banner.isHidden = true
-        bannerHolder.isHidden = true
-        banner.accessibilityIdentifier = "waitingBanner"
-        banner.accessibilityHint = "Opens the agent that needs you"
-        banner.addAction(UIAction { [weak self] _ in self?.openBannerAgent() }, for: .touchUpInside)
-        banner.translatesAutoresizingMaskIntoConstraints = false
-        bannerHolder.addSubview(banner)
-        let bannerHeight = banner.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
-        bannerHeight.priority = .defaultHigh
-        NSLayoutConstraint.activate([
-            banner.topAnchor.constraint(equalTo: bannerHolder.topAnchor),
-            banner.bottomAnchor.constraint(equalTo: bannerHolder.bottomAnchor),
-            bannerHeight,
-            banner.centerXAnchor.constraint(equalTo: bannerHolder.centerXAnchor),
-            banner.leadingAnchor.constraint(greaterThanOrEqualTo: bannerHolder.layoutMarginsGuide.leadingAnchor),
-            banner.trailingAnchor.constraint(lessThanOrEqualTo: bannerHolder.layoutMarginsGuide.trailingAnchor),
-        ])
+        banner.onOpen = { [weak self] agent in self?.open(agent, beside: false) }
+        banner.onDismiss = { [weak self] in
+            self?.finishedAlert = nil
+            self?.refreshBanner()
+        }
 
         row.axis = .horizontal
         row.distribution = .fillEqually
@@ -110,7 +95,7 @@ final class WorkspaceViewController: UIViewController {
         stack.axis = .vertical
         stack.spacing = 4
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(bannerHolder)
+        stack.addArrangedSubview(banner)
         stack.addArrangedSubview(row)
         view.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -128,10 +113,13 @@ final class WorkspaceViewController: UIViewController {
 
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: UIScene.didEnterBackgroundNotification, object: nil, queue: .main) {
-            [weak self] _ in self?.supervisor?.stop()
+            [weak self] _ in self?.backgrounded()
         })
         observers.append(center.addObserver(forName: UIScene.willEnterForegroundNotification, object: nil, queue: .main) {
             [weak self] _ in self?.resumed()
+        })
+        observers.append(center.addObserver(forName: DevicePreferences.changed, object: nil, queue: .main) {
+            [weak self] _ in self?.updateChrome()
         })
     }
 
@@ -163,8 +151,11 @@ final class WorkspaceViewController: UIViewController {
         // A cancelled edge swipe also calls viewWillDisappear, but never removes the workspace.
         guard parent == nil, tablet?.relocating != true else { return }
         tablet?.detailRemoved()
-        if tablet == nil { supervisor?.stop() }
-        for pane in panes { pane.session.close() }
+        if let agentsList { agentsList.workspaceRemoved(self) } else { supervisor?.stop() }
+        for pane in panes {
+            pane.model.onWorkspaceSnapshot = nil
+            pane.session.close()
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -197,17 +188,32 @@ final class WorkspaceViewController: UIViewController {
         let model = try AppModel.shared.openSession(key)
         let drafts = drafts
         let session = SessionViewController(
-            agent: agent, model: model, smoke: smoke, draft: drafts[key], saveDraft: { text in drafts[key] = text },
+            agent: agent, model: model, smoke: smoke, drafts: drafts,
             reading: drafts.reading(key), saveReading: { drafts.setReading($0, for: key) })
         session.title = agent.displayTitle
-        let pane = Pane(agent: agent, model: model, session: session)
+        let pane = Pane(model: model, session: session)
         session.onFocus = { [weak self, weak pane] in
             guard let self, let pane, let index = self.panes.firstIndex(where: { $0 === pane }) else { return }
             self.focus(index, fromTouch: true)
         }
+        session.onWorkspaceCommand = { [weak self] alias, presenter in
+            guard let self else { return }
+            switch alias {
+            case .new: self.agentsList?.newAgent(from: presenter)
+            case .resume: self.agentsList?.showArchive(from: presenter)
+            case .agents:
+                if let tablet = self.tablet, tablet.wide { tablet.showSidebar() }
+                else { self.leave() }
+            default: break
+            }
+        }
         session.onState = { [weak self, weak pane] state in
             guard let self, let pane else { return }
             self.stateChanged(pane, state)
+        }
+        model.onWorkspaceSnapshot = { [weak self, weak pane] snapshot in
+            guard let self, let pane else { return }
+            self.observeTurn(snapshot, in: pane)
         }
         session.navigationItem.titleMenuProvider = { [weak self, weak pane] _ in
             guard let self, let pane else { return nil }
@@ -243,9 +249,11 @@ final class WorkspaceViewController: UIViewController {
         }
         row.insertArrangedSubview(pane.container, at: index)
         pane.root.didMove(toParent: self)
+        updateAttachedAgents()
     }
 
     private func remove(_ pane: Pane) {
+        pane.model.onWorkspaceSnapshot = nil
         pane.session.close()
         pane.root.willMove(toParent: nil)
         pane.container.removeFromSuperview()
@@ -305,6 +313,7 @@ final class WorkspaceViewController: UIViewController {
         }
         remove(pane)
         panes.remove(at: index)
+        updateAttachedAgents()
         focus(min(focused > index ? focused - 1 : focused, panes.count - 1))
     }
 
@@ -364,93 +373,136 @@ final class WorkspaceViewController: UIViewController {
         case .idle, .connecting, .running: state = ""
         default: state = pane.state.text
         }
-        let parts = [demo ? "Sample" : "", pane.agent.projectName, state].filter { !$0.isEmpty }
+        let project = TranscriptSetting.showProject.enabled ? pane.agent.projectName : ""
+        let parts = [demo ? "Sample" : "", project, state].filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// Agents that need an answer and are not this pane's: the other pane's by its own state, the rest as listed.
     private func waitingElsewhere(than pane: Pane?) -> [AgentStatus] {
-        var result: [AgentStatus] = []
-        for status in supervisor?.agents ?? [] where status.id != pane?.agent.id {
-            if let other = panes.first(where: { $0.agent.id == status.id }) {
-                if other.state.kind == .waiting { result.append(status) }
-            } else if status.state == "waiting" {
-                result.append(status)
-            }
+        func needsAnswer(_ pane: Pane) -> Bool {
+            pane.state.kind == .waiting || (pane.state.kind == .observing && pane.alertState?.request != nil)
+        }
+        let listed = supervisor?.agents ?? []
+        var result = listed.filter { status in
+            guard status.id != pane?.agent.id else { return false }
+            if let other = panes.first(where: { $0.agent.id == status.id }) { return needsAnswer(other) }
+            return status.state == "waiting"
+        }
+        for other in panes where other !== pane && needsAnswer(other) && !listed.contains(where: { $0.id == other.agent.id }) {
+            result.append(AgentStatus(id: other.agent.id, title: other.session.title ?? other.agent.title,
+                                      cwd: other.agent.cwd, started: 0, state: "waiting", controller: "", actions: []))
         }
         return result
     }
 
     private func stateChanged(_ pane: Pane, _ state: PaneState) {
-        let was = pane.state
         pane.state = state
-        if state.kind == .waiting, was.kind != .waiting, panes.firstIndex(where: { $0 === pane }) != focused {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
-        }
+        if state.kind == .detached || state.kind == .connecting { pane.alertState = nil }
         updateChrome()
         refreshBanner()
     }
 
-    func agentsChanged(_ agents: [AgentStatus], began: [AgentStatus]) {
+    private var canAlert: Bool { viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive }
+
+    private func observeTurn(_ snapshot: Snapshot, in pane: Pane) {
+        if pane.container.accessibilityIdentifier != "pane-\(pane.agent.id)" {
+            pane.container.accessibilityIdentifier = "pane-\(pane.agent.id)"
+            pane.listedTitle = nil
+            updateAttachedAgents()
+        }
+        guard snapshot.ready, !snapshot.reconnecting, !snapshot.paused, canAlert else {
+            pane.alertState = nil
+            return
+        }
+        let before = pane.alertState
+        let pending = snapshot.approval?.id ?? snapshot.request?.id
+        // The core hides the answered request while sending. Keep its identity until the answer settles.
+        let request = pending ?? (snapshot.sending ? before?.request : nil)
+        let start = snapshot.turnStartedMs ?? (snapshot.running ? before?.started : nil)
+        pane.alertState = TurnObservation(running: snapshot.running, started: start, request: request)
+        guard let before else { return }
+        if let pending, before.request != pending, panes[safe: focused] !== pane {
+            AgentNotification.waiting.playHaptic()
+        }
+        if snapshot.running || pending != nil {
+            if finishedAlert?.id == pane.agent.id { finishedAlert = nil; refreshBanner() }
+            return
+        }
+        guard before.running else { return }
+        if let started = before.started {
+            // A timed turn must have an end record; a replayed idle snapshot alone isn't a finish.
+            guard snapshot.rows.reversed().contains(where: {
+                $0.role == "timing" && $0.text == "Turn" && $0.startedMs == started && $0.durationMs != nil
+            }) else { return }
+        }
+        noteFinished(id: pane.agent.id, name: pane.session.title ?? pane.agent.displayTitle)
+        refreshBanner()
+    }
+
+    func agentsChanged(_ agents: [AgentStatus], transitions: AgentTransitions = AgentTransitions()) {
         for pane in panes {
             guard let listed = agents.first(where: { $0.id == pane.agent.id }), pane.listedTitle != listed.title else { continue }
             pane.listedTitle = listed.title
             if !listed.title.isEmpty || pane.session.title == Agent.firstMessageTitle { pane.session.title = listed.listTitle }
         }
-        let outside = began.filter { status in !panes.contains { $0.agent.id == status.id } }
-        if !outside.isEmpty { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+        if let alert = finishedAlert, !panes.contains(where: { $0.agent.id == alert.id }),
+           !agents.contains(where: { $0.id == alert.id && $0.state == "idle" }) { finishedAlert = nil }
+        if canAlert {
+            if !transitions.waiting.isEmpty { AgentNotification.waiting.playHaptic() }
+            if let finished = transitions.finished.first { noteFinished(id: finished.id, name: finished.listTitle) }
+        }
         updateChrome()
         refreshBanner()
     }
 
-    private func refreshBanner() {
-        let target = waitingElsewhere(than: panes[safe: focused])
-        let name = target.first?.listTitle
-        bannerAgent = target.first
-        guard let name else {
-            banner.isHidden = true
-            bannerHolder.isHidden = true
-            return
-        }
-        let title = target.count > 1 ? "\(target.count) agents waiting · Open next" : "\(name) is waiting"
-        banner.configuration?.title = title
-        banner.accessibilityLabel = title
-        banner.isHidden = false
-        bannerHolder.isHidden = false
+    private func noteFinished(id: String, name: String) {
+        if AgentNotification.finished.showsBanner { finishedAlert = (id, name) }
+        AgentNotification.finished.playHaptic()
     }
 
-    private func openBannerAgent() {
-        guard let status = bannerAgent else { return }
-        open(status.agent, beside: false)
+    private func refreshBanner() {
+        if !AgentNotification.finished.showsBanner { finishedAlert = nil }
+        let waiting = AgentNotification.waiting.showsBanner ? waitingElsewhere(than: panes[safe: focused]) : []
+        banner.show(waiting: waiting, finished: finishedAlert?.name)
+    }
+
+    private func updateAttachedAgents() {
+        supervisor?.setAttachedAgents(Set(panes.map { $0.agent.id }))
     }
 
     private func startSupervisor() {
-        if let tablet {
-            supervisor = tablet.agents.connectWatch()
-            if let supervisor { agentsChanged(supervisor.agents, began: []) }
-            return
+        if let agentsList {
+            supervisor = agentsList.connectWatch()
+        } else if supervisor == nil {
+            do {
+                let model = try AppModel.shared.openSession(SessionKey(scope: scope, id: "supervisor"))
+                let supervisor = Supervisor(model: model, initialAgents: initialAgents)
+                supervisor.onChange = { [weak self] agents, transitions in self?.agentsChanged(agents, transitions: transitions) }
+                self.supervisor = supervisor
+                supervisorError = nil
+            } catch {
+                supervisorError = inspectionMessage(error)
+            }
         }
-        do {
-            let model = try AppModel.shared.openSession(SessionKey(scope: scope, id: "supervisor"))
-            let supervisor = Supervisor(model: model, initialAgents: initialAgents)
-            supervisor.onChange = { [weak self] agents, began in self?.agentsChanged(agents, began: began) }
-            self.supervisor = supervisor
-            supervisorError = nil
-            if initialAgents != nil { agentsChanged(supervisor.agents, began: []) }
+        updateAttachedAgents()
+        if let supervisor {
+            agentsChanged(supervisor.agents)
             supervisor.start()
-        } catch {
-            supervisorError = inspectionMessage(error)
+            supervisor.refresh()
         }
+    }
+
+    private func backgrounded() {
+        if agentsList == nil { supervisor?.stop() }
+        for pane in panes { pane.alertState = nil }
+        finishedAlert = nil
+        refreshBanner()
     }
 
     private func resumed() {
         guard started, !panes.isEmpty else { return }
-        if let supervisor, tablet == nil {
-            supervisor.start()
-        } else {
-            startSupervisor()
-        }
-        supervisor?.refresh()
+        startSupervisor()
     }
 
     // MARK: switching
@@ -514,25 +566,19 @@ final class WorkspaceViewController: UIViewController {
     // MARK: keyboard
 
     override var keyCommands: [UIKeyCommand]? {
-        func command(_ input: String, _ mods: UIKeyModifierFlags, _ title: String, _ action: Selector) -> UIKeyCommand {
-            let c = UIKeyCommand(title: title, action: action, input: input, modifierFlags: mods)
-            c.wantsPriorityOverSystemBehavior = true
-            return c
-        }
-        var list = [
-            command("\t", .control, "Next Agent", #selector(keyNextAgent)),
-            command("\t", [.control, .shift], "Previous Agent", #selector(keyPreviousAgent)),
-            command("j", .command, "Go to Waiting Agent", #selector(keyWaiting)),
-            command("w", .command, "Close Pane", #selector(keyClosePane)),
-            command("b", [.command, .shift], "Open Beside", #selector(keyBeside)),
-            command("j", [.command, .shift], "Jobs", #selector(keyJobs)),
-            command("u", [.command, .shift], "Usage", #selector(keyUsage)),
+        var routes: [(DeviceShortcut, Selector)] = [
+            (.nextAgent, #selector(keyNextAgent)),
+            (.previousAgent, #selector(keyPreviousAgent)),
+            (.waiting, #selector(keyWaiting)),
+            (.closePane, #selector(keyClosePane)),
+            (.beside, #selector(keyBeside)),
+            (.jobs, #selector(keyJobs)),
+            (.usage, #selector(keyUsage)),
         ]
         if panes.count > 1 {
-            list.append(command(UIKeyCommand.inputRightArrow, [.command, .alternate], "Next Pane", #selector(keyNextPane)))
-            list.append(command(UIKeyCommand.inputLeftArrow, [.command, .alternate], "Previous Pane", #selector(keyPreviousPane)))
+            routes += [(.nextPane, #selector(keyNextPane)), (.previousPane, #selector(keyPreviousPane))]
         }
-        return list
+        return routes.compactMap { $0.0.command(action: $0.1) }
     }
 
     private func cycle(_ step: Int) {
@@ -579,12 +625,12 @@ final class WorkspaceViewController: UIViewController {
     /// The panes' agent ids, left to right, and which one has focus.
     var smokeLayout: (ids: [String], focused: Int) { (panes.map(\.agent.id), focused) }
     var smokeSideBySide: Bool { sideBySide }
-    var smokeBanner: String? { bannerHolder.isHidden ? nil : banner.configuration?.title }
+    var smokeBanner: String? { banner.text }
     func smokePane(_ id: String) -> SessionViewController? { panes.first { $0.agent.id == id }?.session }
     func smokeFocus(_ id: String) {
         if let index = panes.firstIndex(where: { $0.agent.id == id }) { focus(index) }
     }
-    func smokeTapBanner() { openBannerAgent() }
+    func smokeTapBanner() { banner.activate() }
     func smokeCompare() { keyBeside() }
     func smokeOpen(_ agent: Agent, beside: Bool) { open(agent, beside: beside) }
     func smokeInspect(tab: Int) {

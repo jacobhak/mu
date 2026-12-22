@@ -43,13 +43,13 @@ pub(crate) use self::agent::history_lines;
 pub use self::commands::interactive_reference;
 pub(crate) use self::commands::{command_entries, is_builtin};
 pub use self::move_session::MoveRequest;
-use self::schedule::Schedule;
 #[cfg(test)]
 use self::services::Services;
 pub(crate) use self::slash::custom_completion_ids;
 use self::ui_msgs::UiMsg;
 use crate::chat::composer::Composer;
 use crate::host::completion::{self, Completions, Expanded, PluginRow, SkillRow};
+use crate::host::schedule::Schedule;
 use crate::host::startup::{self, ImportOffer, Startup, UntrustedFile};
 use crate::host::{self, Host};
 use crate::render::Renderer;
@@ -92,6 +92,7 @@ const OBSERVING_HINT: &str = "watching · this agent is older: restart it to sen
 pub struct AppInit {
     /// Where the host's state is: this process (`host::local::LocalHost`) or a remote one.
     pub host: Rc<dyn Host>,
+    pub schedule: Schedule,
     /// The source configured by the launcher: `local`, a named remote, or `None` for an arbitrary attach.
     pub move_source: Option<String>,
     pub cmd_tx: UnboundedSender<Command>,
@@ -295,6 +296,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
     term::install_panic_hook();
     let AppInit {
         host,
+        schedule,
         move_source,
         cmd_tx,
         mut ev_rx,
@@ -386,7 +388,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
             predict: startup.predict,
         },
         dialogs: Dialogs::default(),
-        schedule: Schedule::default(),
+        schedule: schedule.clone(),
         flows: Flows {
             model_request_seq: 0,
             pick_deliver: false,
@@ -513,6 +515,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
             }
             Some(n) = notice_rx.recv() => app.notice(&n),
             Some(m) = ui_rx.recv() => app.on_ui(m),
+            () = schedule.wake() => app.on_schedule_wake(Instant::now()),
             Some(p) = async { match pushed.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => app.on_pushed(p),
             _ = tick.tick(), if app.busy() => app.on_tick(),
             _ = clock.tick(), if app.schedule_pending() || matches!(app.dialogs.shown, Some(Overlay::Usage { .. })) => app.screen.dirty = true,

@@ -124,6 +124,31 @@ fn add_with_trust(
     Ok(path)
 }
 
+/// Changes one option without reading credentials back to the caller or retargeting them.
+pub fn edit_options(
+    level: Level,
+    cwd: &Path,
+    agent: &Path,
+    name: &str,
+    change: impl FnOnce(&mut Map<String, Value>),
+) -> Result<PathBuf, String> {
+    check_name(name)?;
+    let path = file_for(level, cwd, agent);
+    if is_pi_file(cwd, agent, &path) || defined_in(cwd, agent, name)?.first() != Some(&path) {
+        return Err(format!("`{name}` is not defined in {} as the active source; left unchanged", path.display()));
+    }
+    let mut root = read_root(&path)?;
+    let Some(entry) = root.get_mut("mcpServers").and_then(|s| s.get_mut(name)).and_then(Value::as_object_mut) else {
+        return Err(format!("`{name}` has no editable definition in {}", path.display()));
+    };
+    let before = entry.clone();
+    change(entry);
+    if *entry != before {
+        write_root(&path, &root)?;
+    }
+    Ok(path)
+}
+
 /// Drops `name` from the user file's `disabledServers` and `enabledServers`.
 fn clear_switches(agent: &Path, name: &str) -> Result<(), String> {
     let path = agent.join("mcp.json");
@@ -277,6 +302,36 @@ mod tests {
         assert!(set_enabled(&cwd, &agent, "theirs", false).unwrap());
         assert_eq!(std::fs::read_to_string(&pi).unwrap(), before);
         assert_eq!(state(&cwd, &agent), vec![("theirs".into(), false)]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn edits_keep_other_options_and_never_change_a_shadowed_or_foreign_definition() {
+        mu_testutil::home();
+        let d = tmp();
+        let (cwd, agent) = (d.join("p"), d.join("a"));
+        let user = agent.join("mcp.json");
+        put(&user, r#"{"mcpServers":{"api":{"url":"https://api.example/mcp","headers":{"Example":"${EXAMPLE}"}}}}"#);
+        let set_timeout = |entry: &mut Map<String, Value>| {
+            entry.insert("timeout".into(), json!(5000));
+        };
+        assert_eq!(edit_options(Level::User, &cwd, &agent, "api", set_timeout).unwrap(), user);
+        let root = read_root(&user).unwrap();
+        assert_eq!(
+            root["mcpServers"]["api"],
+            json!({
+                "url": "https://api.example/mcp", "headers": {"Example": "${EXAMPLE}"}, "timeout": 5000,
+            })
+        );
+        let before = std::fs::read_to_string(&user).unwrap();
+        let foreign = cwd.join(".pi/mcp.json");
+        put(&foreign, r#"{"mcpServers":{"api":{"command":"foreign"}}}"#);
+        let foreign_before = std::fs::read_to_string(&foreign).unwrap();
+        assert!(edit_options(Level::User, &cwd, &agent, "api", set_timeout).is_err());
+        assert!(edit_options(Level::Project, &cwd, &agent, "api", set_timeout).is_err());
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), foreign_before);
+        assert!(!cwd.join(".mu/mcp.json").exists());
         let _ = std::fs::remove_dir_all(d);
     }
 

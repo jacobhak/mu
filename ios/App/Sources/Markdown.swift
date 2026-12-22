@@ -11,11 +11,16 @@ enum Markdown {
     private final class CachedParts {
         let traits: UITraitCollection
         let appContentSize: UIContentSizeCategory
+        let textSize: DeviceAppearance.TextSize
+        let palette: DeviceAppearance.Palette?
         let parts: [Part]
 
-        init(traits: UITraitCollection, appContentSize: UIContentSizeCategory, parts: [Part]) {
+        init(traits: UITraitCollection, appContentSize: UIContentSizeCategory, textSize: DeviceAppearance.TextSize,
+             palette: DeviceAppearance.Palette?, parts: [Part]) {
             self.traits = traits
             self.appContentSize = appContentSize
+            self.textSize = textSize
+            self.palette = palette
             self.parts = parts
         }
     }
@@ -37,24 +42,35 @@ enum Markdown {
         }
     }
 
-    static func parts(_ text: String, color: UIColor = .label) -> [Part] {
-        guard Thread.isMainThread, color == .label, text.utf8.count <= 32 << 10 else {
-            return renderParts(text, color: color)
+    static func parts(_ text: String, palette: DeviceAppearance.Palette? = nil) -> [Part] {
+        guard Thread.isMainThread, text.utf8.count <= 32 << 10 else {
+            return renderParts(text, palette: palette)
         }
         // String equality folds canonically equivalent spellings; rendered text preserves them.
         let key = Data(text.utf8) as NSData
         let traits = UITraitCollection.current
         // Font metrics can fall back to the app setting outside a view's trait environment.
         let appContentSize = MainActor.assumeIsolated { UIApplication.shared.preferredContentSizeCategory }
-        if let cached = partsCache.object(forKey: key), cached.traits == traits, cached.appContentSize == appContentSize {
+        let textSize = DeviceAppearance.textSize
+        if let cached = partsCache.object(forKey: key), cached.traits == traits, cached.appContentSize == appContentSize,
+           cached.textSize == textSize, cached.palette == palette {
             return cached.parts
         }
-        let parts = renderParts(text, color: color)
-        partsCache.setObject(CachedParts(traits: traits, appContentSize: appContentSize, parts: parts), forKey: key, cost: key.length)
+        let parts = renderParts(text, palette: palette)
+        let cached = CachedParts(traits: traits, appContentSize: appContentSize, textSize: textSize, palette: palette, parts: parts)
+        partsCache.setObject(cached, forKey: key, cost: key.length)
         return parts
     }
 
-    private static func renderParts(_ text: String, color: UIColor) -> [Part] {
+    private struct Ink {
+        let body: UIColor
+        let secondary: UIColor
+        let codeFill: UIColor
+    }
+
+    private static func renderParts(_ text: String, palette: DeviceAppearance.Palette?) -> [Part] {
+        let color = palette?.text.color
+        let ink = Ink(body: color ?? .label, secondary: color ?? .secondaryLabel, codeFill: palette?.surface.color ?? .tertiarySystemFill)
         var parts: [Part] = []
         var out = NSMutableAttributedString()
         var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
@@ -64,7 +80,7 @@ enum Markdown {
         var escapedBreak = false
         func flushParagraph() {
             guard !paragraph.isEmpty else { return }
-            out.append(block(paragraph, color: color, last: true))
+            out.append(block(paragraph, ink: ink, last: true))
             paragraph = ""
             hardBreak = false
             escapedBreak = false
@@ -82,7 +98,7 @@ enum Markdown {
             if let opening = fence(trimmed) {
                 flushParagraph()
                 let language = opening.rest.split(whereSeparator: \.isWhitespace).first.map(String.init)
-                if let language { out.append(codeHeader(language)) }
+                if let language { out.append(codeHeader(language, color: ink.secondary)) }
                 i += 1
                 let start = i
                 while i < lines.count {
@@ -91,15 +107,15 @@ enum Markdown {
                     i += 1
                 }
                 for j in start..<i {
-                    out.append(codeLine(lines[j], color: color, edge: (j == start && language == nil, j == i - 1)))
+                    out.append(codeLine(lines[j], color: ink.body, edge: (j == start && language == nil, j == i - 1)))
                 }
             } else if trimmed.isEmpty {
                 flushParagraph()
             } else if heading(trimmed) != nil || listItem(trimmed) != nil || trimmed.hasPrefix(">") {
                 flushParagraph()
                 let nextBlank = i + 1 >= lines.count || lines[i + 1].trimmingCharacters(in: .whitespaces).isEmpty
-                out.append(block(raw, color: color, last: nextBlank))
-            } else if let found = table(lines, at: i, color: color) {
+                out.append(block(raw, ink: ink, last: nextBlank))
+            } else if let found = table(lines, at: i, ink: ink) {
                 flushText()
                 parts.append(.table(found.rows))
                 i = found.end
@@ -119,7 +135,7 @@ enum Markdown {
         return parts
     }
 
-    private static func table(_ lines: [String], at start: Int, color: UIColor) -> (rows: [[NSAttributedString]], end: Int)? {
+    private static func table(_ lines: [String], at start: Int, ink: Ink) -> (rows: [[NSAttributedString]], end: Int)? {
         guard start + 1 < lines.count, let header = cells(lines[start]), let delimiter = cells(lines[start + 1]),
               header.count == delimiter.count else { return nil }
         var alignments: [NSTextAlignment] = []
@@ -136,7 +152,7 @@ enum Markdown {
                 let style = NSMutableParagraphStyle()
                 style.alignment = alignments[column]
                 style.lineSpacing = 3
-                let value = inline(column < values.count ? values[column] : "", base: font, color: color, style: style)
+                let value = inline(column < values.count ? values[column] : "", base: font, color: ink.body, codeFill: ink.codeFill, style: style)
                 return NSAttributedString(attributedString: value)
             }
         }
@@ -187,14 +203,14 @@ enum Markdown {
         return (marker, count, rest)
     }
 
-    private static func codeHeader(_ language: String) -> NSAttributedString {
+    private static func codeHeader(_ language: String, color: UIColor) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.firstLineHeadIndent = 12
         style.headIndent = 12
         style.paragraphSpacingBefore = 10
         style.paragraphSpacing = 4
         return NSAttributedString(string: language + "\n", attributes: [
-            .font: MobileStyle.secondary, .foregroundColor: UIColor.secondaryLabel,
+            .font: MobileStyle.secondary, .foregroundColor: color,
             .paragraphStyle: style, .markdownBlock: "code",
         ])
     }
@@ -215,13 +231,13 @@ enum Markdown {
         ])
     }
 
-    private static func block(_ raw: String, color: UIColor, last: Bool) -> NSAttributedString {
+    private static func block(_ raw: String, ink: Ink, last: Bool) -> NSAttributedString {
         var text = raw.trimmingCharacters(in: .whitespaces)
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 4
         style.paragraphSpacing = last ? 12 : 4
         var base = MobileStyle.body
-        var color = color
+        var color = ink.body
         var marker = ""
         if let level = heading(text) {
             text = String(text.drop(while: { $0 == "#" })).trimmingCharacters(in: .whitespaces)
@@ -238,12 +254,12 @@ enum Markdown {
             style.tabStops = [NSTextTab(textAlignment: .left, location: lead + width)]
         } else if text.hasPrefix(">") {
             text = String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
-            color = .secondaryLabel
+            color = ink.secondary
             style.firstLineHeadIndent = 12
             style.headIndent = 12
         }
         let out = NSMutableAttributedString(string: marker, attributes: [.font: base, .foregroundColor: color, .paragraphStyle: style])
-        out.append(inline(text, base: base, color: color, style: style))
+        out.append(inline(text, base: base, color: color, codeFill: ink.codeFill, style: style))
         out.append(NSAttributedString(string: "\n", attributes: [.font: base, .paragraphStyle: style]))
         if raw.trimmingCharacters(in: .whitespaces).hasPrefix(">") {
             out.addAttribute(.markdownBlock, value: "quote", range: NSRange(location: 0, length: out.length))
@@ -276,7 +292,7 @@ enum Markdown {
         font.fontDescriptor.withSymbolicTraits(.traitBold).map { UIFont(descriptor: $0, size: font.pointSize) } ?? font
     }
 
-    static func inline(_ text: String, base: UIFont, color: UIColor, style: NSParagraphStyle) -> NSAttributedString {
+    private static func inline(_ text: String, base: UIFont, color: UIColor, codeFill: UIColor, style: NSParagraphStyle) -> NSAttributedString {
         var options = AttributedString.MarkdownParsingOptions()
         options.interpretedSyntax = .inlineOnlyPreservingWhitespace
         options.failurePolicy = .returnPartiallyParsedIfPossible
@@ -291,7 +307,7 @@ enum Markdown {
             var font = base
             if intent.contains(.code) {
                 font = MobileStyle.code
-                attrs[.backgroundColor] = UIColor.tertiarySystemFill
+                attrs[.backgroundColor] = codeFill
             } else {
                 var traits: UIFontDescriptor.SymbolicTraits = []
                 if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }

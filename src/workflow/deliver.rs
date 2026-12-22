@@ -150,6 +150,7 @@ async fn prepare(a: &DeliverArgs, cwd: &Path) -> Result<(Job, Record), String> {
             }
         }
         (Some(id), true) => {
+            plans::validate_id(id)?;
             let dir = ddir.join(id);
             let r = load(&dir).map_err(|_| format!("no delivery '{id}' in {}", ddir.display()))?;
             if r.session.is_none() {
@@ -230,7 +231,7 @@ pub fn run_cli(a: DeliverArgs, cwd: &Path) -> i32 {
         }
     };
     if a.detach {
-        return detach(&exe, &job.dir, cwd);
+        return detach(&exe, &job.dir, cwd, &rec);
     }
     let _lock = match try_lock(&job.dir.join("lock")) {
         Ok(Some(f)) => f,
@@ -256,7 +257,7 @@ pub fn run_cli(a: DeliverArgs, cwd: &Path) -> i32 {
     }
 }
 
-fn detach(exe: &Path, dir: &Path, cwd: &Path) -> i32 {
+fn detach(exe: &Path, dir: &Path, cwd: &Path, rec: &Record) -> i32 {
     let log = dir.join("log");
     let opened = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&log))
@@ -268,12 +269,12 @@ fn detach(exe: &Path, dir: &Path, cwd: &Path) -> i32 {
             return 2;
         }
     };
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(at) = args.iter().take_while(|a| a.as_os_str() != "--").position(|a| a == "--detach") {
+        args.remove(at);
+    }
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(std::env::args_os().skip(1).filter(|a| a != "--detach"))
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
+    cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(out).stderr(err);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(mu_base::process::new_session);
@@ -296,7 +297,15 @@ fn detach(exe: &Path, dir: &Path, cwd: &Path) -> i32 {
         }
         return 2;
     }
-    println!("started: pid {} · log {} · record {}/delivery.json", child.id(), log.display(), dir.display());
+    println!(
+        "Delivery {} launched · worktree {} · branch {} · pid {} · log {} · record {}/delivery.json",
+        rec.id,
+        rec.worktree.display(),
+        rec.branch,
+        child.id(),
+        log.display(),
+        dir.display()
+    );
     0
 }
 
@@ -311,8 +320,9 @@ pub fn detached_starter() -> DeliverFn {
 async fn start_detached(id: String, session: PathBuf, cwd: PathBuf) -> Result<String, String> {
     let exe = self_exe().map_err(|e| format!("cannot find the mu binary: {e}"))?;
     let out = tokio::process::Command::new(exe)
-        .args(["deliver", &id, "--worktree", "--detach", "--notify"])
+        .args(["deliver", "--worktree", "--detach", "--notify"])
         .arg(session)
+        .args(["--", &id])
         .current_dir(&cwd)
         .stdin(Stdio::null())
         .output()

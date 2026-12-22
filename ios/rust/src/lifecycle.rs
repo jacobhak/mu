@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use mu_base::wire::{
     AgentLine, ClientLine, Decoded, History, MIN_WIRE, Role, WIRE, decode_line, hello_range, negotiate_wire, to_line,
 };
+use mu_front::host::sessions::{LOCAL_NEW_AGENT_WIRE, NEW_AGENT, StartedLocalAgent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -20,6 +21,10 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Seconds `mu agent restart` waits for a busy turn before reporting failure.
 const RESTART_WAIT: u32 = 30;
 const REPLY_MAX_BYTES: u64 = 8 << 20;
+/// What a link keeps of values the host pushed and nobody has taken yet. The bound is cumulative: the oldest are
+/// dropped first, so a flow that never reads them cannot grow the link.
+const PUSHED_MAX: usize = 256;
+const PUSHED_MAX_BYTES: usize = 1 << 20;
 const MAX_DIRS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -168,15 +173,13 @@ pub fn search_overview(overview: Overview, query: String) -> Overview {
 }
 
 fn parse_started(out: &str) -> Result<Agent> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Printed {
-        id: String,
-        cwd: String,
-    }
     let line = out.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
-    let printed: Printed =
+    let printed =
         serde_json::from_str(line).map_err(|e| anyhow!("mu agent --detach did not print an id ({e}): {line}"))?;
+    started_agent(printed)
+}
+
+fn started_agent(printed: StartedLocalAgent) -> Result<Agent> {
     ssh::check_id(&printed.id)?;
     Ok(Agent { id: printed.id, title: String::new(), cwd: printed.cwd })
 }
@@ -248,15 +251,146 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, line: &ClientLine) -> Result<()>
 
 /// How the hello presents the client: to a host process, or as a non-attending observer of an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Via {
+pub(crate) enum Via {
     Host,
     Observer,
 }
 
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: S, via: Via, call: &str, args: Value) -> Result<Value> {
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader.take(REPLY_MAX_BYTES)).lines();
-    let hello = ClientLine::Hello {
+    let mut link = HostLink::open(stream, via).await?;
+    let answer = link.call(call, args).await?;
+    link.close().await;
+    Ok(answer)
+}
+
+/// A pushed value a host call produced, in the order it arrived.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PushedLine {
+    pub name: String,
+    pub data: Value,
+    weight: usize,
+}
+
+/// One open host-call stream after its hello: later calls may depend on earlier answers, and the host remembers
+/// what an earlier call listed or started. Never carries a command line, only call names and arguments.
+pub(crate) struct HostLink<S> {
+    lines: tokio::io::Lines<BufReader<tokio::io::Take<tokio::io::ReadHalf<S>>>>,
+    writer: tokio::io::WriteHalf<S>,
+    next_id: u64,
+    pub(crate) pushed: Vec<PushedLine>,
+    /// The stream failed (write, read or close), so it cannot carry another call. A refusal by the host does not.
+    pub(crate) broken: bool,
+    pub(crate) version: String,
+    pub(crate) wire: u32,
+    /// The host's facts from its hello (`home`, `profile`, …).
+    pub(crate) host: Value,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> HostLink<S> {
+    pub(crate) async fn open(stream: S, via: Via) -> Result<Self> {
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut lines = BufReader::new(reader.take(REPLY_MAX_BYTES)).lines();
+        send(&mut writer, &hello_line(via)).await?;
+        let (version, wire, host) = match Self::read(&mut lines).await? {
+            AgentLine::Hello { wire, min_wire, version, host } => {
+                let (min, max) = hello_range(wire, min_wire);
+                let wire = negotiate_wire(min, max, MIN_WIRE, WIRE).map_err(|m| anyhow!("{m}"))?;
+                (version, wire, host)
+            }
+            AgentLine::Error(e) => bail!("the host process refused the connection: {e}"),
+            _ => bail!("the stream is not from a mu host process"),
+        };
+        Ok(Self { lines, writer, next_id: 1, pushed: Vec::new(), broken: false, version, wire, host })
+    }
+
+    async fn read(
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::Take<tokio::io::ReadHalf<S>>>>,
+    ) -> Result<AgentLine> {
+        // The limit is per reply, so a stream that stays open for a whole flow is not cut off.
+        lines.get_mut().get_mut().set_limit(REPLY_MAX_BYTES);
+        loop {
+            let line = lines.next_line().await.context("reading from the host process")?;
+            let line = line.ok_or_else(|| anyhow!("the host process closed the connection before answering"))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(&line).context("the host process sent an unreadable line")?;
+            match decode_line::<AgentLine>(value) {
+                Decoded::Line(l) => return Ok(l),
+                Decoded::Unknown | Decoded::Malformed(_) => {}
+            }
+        }
+    }
+
+    /// One call and its answer; values pushed meanwhile are kept in `pushed`.
+    pub(crate) async fn call(&mut self, call: &str, args: Value) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let sent = send(&mut self.writer, &ClientLine::Host { id, call: call.to_owned(), args }).await;
+        self.broken |= sent.is_err();
+        sent?;
+        let result = loop {
+            match Self::read(&mut self.lines).await {
+                Ok(AgentLine::HostReply { id: got, result }) if got == id => break result,
+                Ok(AgentLine::Pushed { name, data }) => self.keep(name, data),
+                Ok(_) => {}
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            }
+        };
+        result.map_err(|e| anyhow!("{call}: {e}"))
+    }
+
+    /// Keeps a pushed value within `PUSHED_MAX` and `PUSHED_MAX_BYTES`, dropping the oldest first.
+    fn keep(&mut self, name: String, data: Value) {
+        let weight = name.len() + data.to_string().len();
+        if weight > PUSHED_MAX_BYTES {
+            return;
+        }
+        self.pushed.push(PushedLine { name, data, weight });
+        let mut drop = self.pushed.len().saturating_sub(PUSHED_MAX);
+        let mut bytes: usize = self.pushed[drop..].iter().map(|p| p.weight).sum();
+        while bytes > PUSHED_MAX_BYTES {
+            bytes -= self.pushed[drop].weight;
+            drop += 1;
+        }
+        self.pushed.drain(..drop);
+    }
+
+    /// Waits up to `wait` for the host to push something unasked, for a flow whose steps arrive after its call
+    /// answered (a sign-in). Reading is cancel-safe, so a quiet host just ends the wait; a failed stream breaks
+    /// the link. The value is kept in `pushed`.
+    pub(crate) async fn wait_push(&mut self, wait: Duration) -> Result<()> {
+        let read = async {
+            loop {
+                if let AgentLine::Pushed { name, data } = Self::read(&mut self.lines).await? {
+                    return anyhow::Ok((name, data));
+                }
+            }
+        };
+        match timeout(wait, read).await {
+            Err(_) => Ok(()),
+            Ok(Ok((name, data))) => {
+                self.keep(name, data);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.broken = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Best effort: the process also ends when the channel closes.
+    pub(crate) async fn close(mut self) {
+        let _ = send(&mut self.writer, &ClientLine::Detach).await;
+    }
+}
+
+fn hello_line(via: Via) -> ClientLine {
+    ClientLine::Hello {
         wire: WIRE,
         min_wire: Some(MIN_WIRE),
         version: format!("mu-ios-spike {}", env!("CARGO_PKG_VERSION")),
@@ -270,43 +404,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: S, via: Via, call: 
         history: History::None,
         snapshot: false,
         history_checkpoint: None,
-    };
-    send(&mut writer, &hello).await?;
-    let mut next = async || -> Result<AgentLine> {
-        loop {
-            let line = lines.next_line().await.context("reading from the host process")?;
-            let line = line.ok_or_else(|| anyhow!("the host process closed the connection before answering"))?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let value: Value = serde_json::from_str(&line).context("the host process sent an unreadable line")?;
-            match decode_line::<AgentLine>(value) {
-                Decoded::Line(l) => return Ok(l),
-                Decoded::Unknown | Decoded::Malformed(_) => {}
-            }
-        }
-    };
-    match next().await? {
-        AgentLine::Hello { wire, min_wire, .. } => {
-            let (min, max) = hello_range(wire, min_wire);
-            negotiate_wire(min, max, MIN_WIRE, WIRE).map_err(|m| anyhow!("{m}"))?;
-        }
-        AgentLine::Error(e) => bail!("the host process refused the connection: {e}"),
-        _ => bail!("the stream is not from a mu host process"),
     }
-    let id = 1;
-    send(&mut writer, &ClientLine::Host { id, call: call.to_owned(), args }).await?;
-    let result = loop {
-        if let AgentLine::HostReply { id: got, result } = next().await?
-            && got == id
-        {
-            break result;
-        }
-    };
-    let answer = result.map_err(|e| anyhow!("{call}: {e}"))?;
-    // Best effort: the process also ends when the channel closes.
-    let _ = send(&mut writer, &ClientLine::Detach).await;
-    Ok(answer)
 }
 
 async fn command(host: &Host, command: String) -> Result<String> {
@@ -322,6 +420,21 @@ async fn command(host: &Host, command: String) -> Result<String> {
 async fn start(host: &Host, cwd: &str, resume: Option<&str>) -> Result<Agent> {
     let out = command(host, ssh::start_command(&host.profile, cwd, resume)?).await?;
     parse_started(&out)
+}
+
+async fn start_with_options<S: AsyncRead + AsyncWrite + Unpin>(stream: S, options: Value) -> Result<Agent> {
+    let mut link = HostLink::open(stream, Via::Host).await?;
+    if link.wire < LOCAL_NEW_AGENT_WIRE {
+        bail!("Update mu on the connected host to start with launch options, or choose Host Default for each option.");
+    }
+    let value = link.call(NEW_AGENT, json!({"local": options})).await?;
+    link.close().await;
+    started_agent(serde_json::from_value(value).context("unreadable launch result")?)
+}
+
+#[uniffi::export]
+pub fn agent_launch_permission_modes() -> Vec<String> {
+    mu_base::permissions::PermissionMode::NAMES.iter().map(|n| (*n).to_owned()).collect()
 }
 
 fn done<T>(r: Result<T>) -> Result<T, MobileError> {
@@ -399,6 +512,29 @@ impl MobileClient {
     pub fn start_agent(&self, cwd: String) -> Result<Agent, MobileError> {
         let host = self.host()?;
         self.block(start(&host, &cwd, None))
+    }
+
+    /// Empty overrides use the legacy launch path, including on hosts that predate typed launches.
+    pub fn start_agent_with_options(
+        &self,
+        cwd: String,
+        model: Option<String>,
+        thinking: Option<String>,
+        permissions: Option<String>,
+    ) -> Result<Agent, MobileError> {
+        if model.is_none() && thinking.is_none() && permissions.is_none() {
+            return self.start_agent(cwd);
+        }
+        let options = json!({"model": model, "thinking": thinking, "permissions": permissions});
+        let host = self.host()?;
+        self.block(async {
+            timeout(Duration::from_secs(70), async {
+                let stream = host.connection.host_stream(&host.profile, Some(&cwd)).await?;
+                start_with_options(stream, options).await
+            })
+            .await
+            .context("launch timed out")?
+        })
     }
 
     /// Resumes the ended session file `path` in `cwd`, or returns the live agent that already holds it.
@@ -545,6 +681,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_overrides_go_to_the_standalone_host_or_fail_before_sending_to_older_hosts() {
+        let options = json!({"model": "p/m; literal", "thinking": "high", "permissions": "ask"});
+        let (client, server) = duplex(1 << 16);
+        let launched = json!({"id": "new-1", "cwd": "/resolved"});
+        let host = tokio::spawn(peer(server, Ok(launched), None));
+        let agent = start_with_options(client, options.clone()).await.unwrap();
+        assert_eq!((agent.id.as_str(), agent.cwd.as_str()), ("new-1", "/resolved"));
+        let sent = host.await.unwrap();
+        assert_eq!(sent[0], format!("{NEW_AGENT} {}", json!({"local": options})));
+        assert_eq!(sent[1], to_line(&ClientLine::Detach));
+
+        let (client, server) = duplex(1 << 16);
+        let old = AgentLine::Hello {
+            wire: LOCAL_NEW_AGENT_WIRE - 1,
+            min_wire: Some(MIN_WIRE),
+            version: "old".into(),
+            host: Value::Null,
+        };
+        let host = tokio::spawn(peer(server, Ok(Value::Null), Some(old)));
+        let error = start_with_options(client, options).await.unwrap_err();
+        assert!(error.to_string().contains("Update mu on the connected host"), "{error}");
+        assert!(host.await.unwrap().is_empty(), "the older host got a launch request");
+    }
+
+    #[tokio::test]
     async fn a_host_call_sends_hello_then_call_then_detach_and_returns_the_reply() {
         let (client, server) = duplex(1 << 16);
         let peer = tokio::spawn(peer(server, Ok(json!(["~/code/"])), None));
@@ -553,6 +714,85 @@ mod tests {
         let rest = peer.await.unwrap();
         assert_eq!(rest[0], "complete_dirs \"~/c\"");
         assert!(rest[1].contains("detach"), "{rest:?}");
+    }
+
+    #[tokio::test]
+    async fn one_stream_carries_dependent_calls_keeps_pushes_and_survives_a_refused_call() {
+        let (client, server) = duplex(1 << 16);
+        let peer = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server);
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            let hello = AgentLine::Hello {
+                wire: WIRE,
+                min_wire: Some(MIN_WIRE),
+                version: "9.9".into(),
+                host: json!({"profile": "work"}),
+            };
+            w.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await.unwrap();
+            let mut seen = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let ClientLine::Host { id, call, .. } = serde_json::from_str(&line).unwrap() else { break };
+                let result = if call == "refuse" { Err("no".to_owned()) } else { Ok(json!(seen.len())) };
+                seen.push(call);
+                let push = AgentLine::Pushed { name: "step".into(), data: json!(id) };
+                let out = format!("{}\n{}\n", to_line(&push), to_line(&AgentLine::HostReply { id, result }));
+                w.write_all(out.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let mut link = HostLink::open(client, Via::Host).await.unwrap();
+        assert_eq!((link.version.as_str(), link.host["profile"].as_str()), ("9.9", Some("work")));
+        assert_eq!(link.call("first", Value::Null).await.unwrap(), json!(0));
+        assert!(link.call("refuse", Value::Null).await.unwrap_err().to_string().contains("refuse: no"));
+        assert!(!link.broken);
+        assert_eq!(link.call("third", Value::Null).await.unwrap(), json!(2));
+        let pushed: Vec<_> = link.pushed.iter().map(|p| p.data.clone()).collect();
+        assert_eq!(pushed, [json!(1), json!(2), json!(3)]);
+        link.close().await;
+        assert_eq!(peer.await.unwrap(), ["first", "refuse", "third"]);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_link_can_wait_again_for_pushes_and_bounds_unread_steps_across_calls() {
+        let (client, mut server) = duplex(1 << 16);
+        let peer = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(&mut server);
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            let hello =
+                AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "test".into(), host: Value::Null };
+            w.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let ClientLine::Host { id, .. } = serde_json::from_str(&line).unwrap() else { break };
+                let reply = AgentLine::HostReply { id, result: Ok(Value::Null) };
+                let push = AgentLine::Pushed { name: "step".into(), data: json!(id) };
+                w.write_all(format!("{}\n{}\n", to_line(&reply), to_line(&push)).as_bytes()).await.unwrap();
+            }
+        });
+        let mut link = HostLink::open(client, Via::Host).await.unwrap();
+        link.wait_push(Duration::ZERO).await.unwrap();
+        assert!(link.pushed.is_empty());
+        for _ in 0..PUSHED_MAX + 1 {
+            link.call("test", Value::Null).await.unwrap();
+            link.wait_push(Duration::from_secs(2)).await.unwrap();
+        }
+        assert_eq!(link.pushed.len(), PUSHED_MAX);
+        assert_eq!(link.pushed.first().unwrap().data, json!(2));
+        assert_eq!(link.pushed.last().unwrap().data, json!(PUSHED_MAX + 1));
+        link.close().await;
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lost_stream_marks_the_link_broken() {
+        let (client, server) = duplex(1 << 16);
+        let peer = tokio::spawn(peer(server, Ok(Value::Null), None));
+        let mut link = HostLink::open(client, Via::Host).await.unwrap();
+        link.call("a", Value::Null).await.unwrap();
+        peer.abort();
+        assert!(link.call("b", Value::Null).await.is_err());
+        assert!(link.broken);
     }
 
     #[tokio::test]
@@ -578,5 +818,109 @@ mod tests {
         let (client, server) = duplex(1 << 16);
         drop(server);
         assert!(exchange(client, Via::Host, "x", Value::Null).await.is_err());
+    }
+}
+
+mod archive {
+    use super::*;
+    use mu_front::host::sessions::{ArchiveArgs, ArchivePage, SESSION_ARCHIVE, SESSION_ARCHIVE_WIRE};
+
+    #[derive(uniffi::Record)]
+    pub struct SessionArchivePage {
+        pub rows: Vec<EndedSession>,
+        pub next_cursor: Option<String>,
+    }
+
+    #[uniffi::export]
+    impl MobileClient {
+        /// `None` means this host only offers the recent history call.
+        pub fn session_archive(
+            &self,
+            query: String,
+            cursor: Option<String>,
+        ) -> Result<Option<SessionArchivePage>, MobileError> {
+            let host = self.host()?;
+            self.block(async {
+                timeout(CALL_TIMEOUT, async {
+                    let stream = host.connection.host_stream(&host.profile, None).await?;
+                    exchange_archive(stream, ArchiveArgs { query, cursor }).await
+                })
+                .await
+                .context("loading the session archive timed out")?
+            })
+        }
+    }
+
+    async fn exchange_archive<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        args: ArchiveArgs,
+    ) -> Result<Option<SessionArchivePage>> {
+        let mut link = HostLink::open(stream, Via::Host).await?;
+        let reply = if link.wire >= SESSION_ARCHIVE_WIRE {
+            link.call(SESSION_ARCHIVE, serde_json::to_value(args)?).await.map(Some)
+        } else {
+            Ok(None)
+        };
+        link.close().await;
+        let Some(reply) = reply? else { return Ok(None) };
+        let ArchivePage { rows, next_cursor } = serde_json::from_value(reply).context("unreadable session archive")?;
+        let rows = rows
+            .into_iter()
+            .map(|r| EndedSession { path: r.path, id: r.id, title: r.title, cwd: r.cwd, modified: r.modified })
+            .collect();
+        Ok(Some(SessionArchivePage { rows, next_cursor }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use tokio::io::duplex;
+
+        #[tokio::test]
+        async fn the_archive_call_requires_the_negotiated_capability() {
+            for (wire, has_archive) in [(SESSION_ARCHIVE_WIRE - 1, false), (WIRE, true)] {
+                let (client, server) = duplex(4096);
+                let peer = tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(server);
+                    let mut lines = BufReader::new(r).lines();
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    assert!(matches!(
+                        serde_json::from_str::<ClientLine>(&line).unwrap(),
+                        ClientLine::Hello { host_only: true, .. }
+                    ));
+                    let hello =
+                        AgentLine::Hello { wire, min_wire: Some(MIN_WIRE), version: "test".into(), host: Value::Null };
+                    w.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await.unwrap();
+                    let mut line = lines.next_line().await.unwrap().unwrap();
+                    if has_archive {
+                        let ClientLine::Host { id, call, args } = serde_json::from_str(&line).unwrap() else {
+                            panic!("expected an archive call, got {line}");
+                        };
+                        assert_eq!(call, SESSION_ARCHIVE);
+                        assert_eq!(args, json!({"query":"saved work", "cursor":"page one"}));
+                        let reply = AgentLine::HostReply {
+                            id,
+                            result: Ok(json!({
+                                "rows": [{"id":"a", "path":"/s/t_a.jsonl", "title":"Saved work", "cwd":"/p", "modified":1}],
+                                "next_cursor": "page three",
+                            })),
+                        };
+                        w.write_all(format!("{}\n", to_line(&reply)).as_bytes()).await.unwrap();
+                        line = lines.next_line().await.unwrap().unwrap();
+                    }
+                    assert!(matches!(serde_json::from_str::<ClientLine>(&line).unwrap(), ClientLine::Detach));
+                });
+                let args = ArchiveArgs { query: "saved work".into(), cursor: Some("page one".into()) };
+                let page = exchange_archive(client, args).await.unwrap();
+                peer.await.unwrap();
+                if has_archive {
+                    let page = page.unwrap();
+                    assert_eq!(page.rows[0].path, "/s/t_a.jsonl");
+                    assert_eq!(page.next_cursor.as_deref(), Some("page three"));
+                } else {
+                    assert!(page.is_none());
+                }
+            }
+        }
     }
 }

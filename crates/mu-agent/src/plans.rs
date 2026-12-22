@@ -57,6 +57,21 @@ pub(crate) async fn base_now(root: &Path) -> Option<Base> {
     Some(Base { tree, commit: commit.filter(|c| !c.is_empty()) })
 }
 
+pub fn validate_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+        return Err("invalid plan id: use letters, numbers, underscores or hyphens".into());
+    }
+    Ok(())
+}
+
+fn read_regular(path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular plan file", path.display()));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
 impl Store {
     fn json_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
@@ -67,12 +82,17 @@ impl Store {
     }
 
     fn read_meta(&self, id: &str) -> Result<PlanMeta, String> {
+        validate_id(id)?;
         let p = self.json_path(id);
         if !p.exists() {
             return Err(format!("plan '{id}' not found in {}", self.dir.display()));
         }
-        let raw = std::fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-        serde_json::from_str(&raw).map_err(|e| format!("cannot parse {}: {e}", p.display()))
+        let raw = read_regular(&p)?;
+        let meta: PlanMeta = serde_json::from_str(&raw).map_err(|e| format!("cannot parse {}: {e}", p.display()))?;
+        if meta.id != id {
+            return Err(format!("{} does not describe plan '{id}'", p.display()));
+        }
+        Ok(meta)
     }
 
     fn write_meta(&self, m: &PlanMeta) -> Result<(), String> {
@@ -91,9 +111,8 @@ impl Store {
             if p.extension().is_none_or(|x| x != "json") {
                 continue;
             }
-            let parsed = std::fs::read_to_string(&p)
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<PlanMeta>(&s).map_err(|e| e.to_string()));
+            let Some(id) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+            let parsed = self.read_meta(id);
             match parsed {
                 Ok(m) if all || m.status == Status::Pending => out.push(m),
                 Ok(_) => {}
@@ -107,7 +126,7 @@ impl Store {
     pub fn load(&self, id: &str) -> Result<(PlanMeta, String), String> {
         let meta = self.read_meta(id)?;
         let p = self.md_path(id);
-        let text = std::fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+        let text = read_regular(&p)?;
         Ok((meta, text))
     }
 
@@ -121,6 +140,7 @@ impl Store {
     }
 
     pub fn save(&self, s: Save) -> Result<PlanMeta, String> {
+        validate_id(s.slug)?;
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
         let now = mu_common::time::iso_ms();
         let session = s.session.map(Path::to_path_buf);
@@ -188,7 +208,7 @@ impl Store {
     pub fn approve(&self, id: &str, decision: &str, session: Option<&Path>) -> Result<(), String> {
         let mut m = self.require_pending(id)?;
         let p = self.md_path(id);
-        let text = std::fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+        let text = read_regular(&p)?;
         m.status = Status::Approved;
         m.approved = Some(Approval {
             at: mu_common::time::iso_ms(),
@@ -417,6 +437,24 @@ mod tests {
         assert!(s.list(false).0.is_empty());
         assert_eq!(s.list(true).0.len(), 2);
         assert!(s.load("zz").unwrap_err().starts_with("plan 'zz' not found in "));
+    }
+
+    #[test]
+    fn a_plan_id_cannot_read_other_files_or_follow_links() {
+        let parent = tmp();
+        let other = store_in(&parent);
+        save(&other, "outside", None, None, &[]);
+        let store = store_in(&parent.join("plans"));
+        save(&store, "inside", None, None, &[]);
+        assert!(store.load_pending("../outside").unwrap_err().contains("invalid plan id"));
+        std::fs::remove_file(store.md_path("inside")).unwrap();
+        std::os::unix::fs::symlink(other.md_path("outside"), store.md_path("inside")).unwrap();
+        assert!(store.load_pending("inside").unwrap_err().contains("not a regular plan file"));
+        assert!(store.approve("inside", "keep", None).is_err());
+        std::os::unix::fs::symlink(other.json_path("outside"), store.json_path("outside")).unwrap();
+        let (listed, warnings) = store.list(false);
+        assert_eq!(listed.iter().map(|plan| plan.id.as_str()).collect::<Vec<_>>(), ["inside"]);
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]

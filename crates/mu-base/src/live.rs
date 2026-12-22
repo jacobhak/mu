@@ -47,7 +47,7 @@ pub struct LiveSession {
     /// All interactive and observing connections.
     #[serde(default)]
     pub clients: Vec<ClientInfo>,
-    /// A turn runs in the agent.
+    /// The agent has an active turn or unfinished background jobs.
     #[serde(default)]
     pub running: bool,
 }

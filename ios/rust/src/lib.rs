@@ -1,15 +1,38 @@
+mod agent_message;
+mod branch;
+mod context_inspection;
 mod conversation;
 #[cfg(any(test, feature = "demo"))]
 mod demo;
+mod diagnostics;
+mod download;
+mod github;
 mod host_update;
 mod inspect;
 mod lifecycle;
+mod live_host;
+mod plans;
 mod presentations;
+mod schedule;
+mod session_move;
+mod settings;
+mod settings_accounts;
+mod settings_agent;
+mod settings_dependencies;
+mod settings_mcp;
+mod settings_memory;
+mod settings_models;
+mod settings_permissions;
+mod settings_remotes;
+mod settings_web;
 mod ssh;
 mod supervision;
+mod terminal;
 mod tools;
 mod unlock;
+mod upload;
 mod wire;
+mod work_inspection;
 
 #[cfg(test)]
 mod agent_test;
@@ -122,12 +145,22 @@ pub struct Snapshot {
     /// The model takes thinking levels; `thinking` is the current one (`off`, `low`, …).
     pub reasoning: bool,
     pub thinking: String,
+    /// The session's own tool-permission mode (`ask`, `edits`, `yolo`); empty until the agent has reported.
+    pub permissions: String,
     /// The agent's active mode, such as `plan`; empty when none is on.
     pub mode: String,
     /// The last turn failed or was aborted and nothing has run since: `/retry` applies.
     pub can_retry: bool,
     /// The session file on the agent's host, once the agent has said.
     pub session_path: String,
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    /// Estimated size of the next model input, rather than total usage across the session.
+    pub context_tokens: Option<u64>,
+    pub context_window: u32,
+    pub can_take_queued: bool,
+    pub restored_drafts: Vec<RestoredDraft>,
     /// Stored conversation exists before the first row; the token for `load_earlier`.
     pub earlier: Option<String>,
     pub history_preview: Option<String>,
@@ -135,6 +168,15 @@ pub struct Snapshot {
     pub job_details: Vec<JobDetail>,
     /// The agent's todo list as it last reported it; empty when it keeps none.
     pub todo: Vec<TodoPhase>,
+    /// The terminal of a bash call on a pty, from when the agent offers it until `terminal_dismiss`.
+    pub terminal: Option<terminal::TerminalState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RestoredDraft {
+    pub id: u64,
+    pub text: String,
+    pub images: Vec<TranscriptImage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -156,6 +198,7 @@ pub struct JobDetail {
     pub name: String,
     /// `bash`, or the subagent's agent name.
     pub kind: String,
+    pub is_subagent: bool,
     /// `queued`, `running`, `done` or `failed`.
     pub state: String,
     pub task: String,
@@ -203,10 +246,14 @@ impl Host {
         input: mpsc::Receiver<wire::Action>,
         state: watch::Sender<Snapshot>,
     ) -> anyhow::Result<()> {
-        let command = ssh::attach_command(&self.profile, &id)?;
+        let view = state.subscribe();
         let connect = |hello| {
-            let stream = self.connection.stream(command.clone(), Some(hello));
-            async move { timeout(CONNECT_TIMEOUT, stream).await? }
+            let path = &view.borrow().session_path;
+            let id = if path.is_empty() { id.clone() } else { mu_base::live::id_of(std::path::Path::new(path)) };
+            async move {
+                let command = ssh::attach_command(&self.profile, &id)?;
+                timeout(CONNECT_TIMEOUT, self.connection.stream(command, Some(hello))).await?
+            }
         };
         wire::run(connect, take, input, state).await
     }

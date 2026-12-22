@@ -140,6 +140,78 @@ final class ComposerDecisionsUITests: XCTestCase {
         XCTAssertTrue(queue.waitForNonExistence(timeout: 15), "Clear All left the queue")
     }
 
+    func testTakeBackNewestKeepsAnExistingDraft() {
+        launch()
+        open("notes-sync")
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        input.tap()
+        input.typeText("steer first")
+        let send = app.buttons["send"]
+        send.tap()
+        input.tap()
+        input.typeText("follow-up newest")
+        send.press(forDuration: 1.0)
+        let after = menuItem(NSPredicate(format: "label BEGINSWITH %@", "Queue after this turn"))
+        XCTAssertTrue(after.waitForExistence(timeout: 10))
+        after.tap()
+        input.tap()
+        input.typeText("unsent scratch draft")
+        let queue = app.buttons["queue"]
+        XCTAssertTrue(queue.waitForExistence(timeout: 10))
+        queue.tap()
+        let take = app.buttons["takeNewestQueued"]
+        XCTAssertTrue(take.waitForExistence(timeout: 10))
+        shot("phase5-queue-take-back")
+        take.tap()
+        let recovered = app.buttons["restoredDrafts"]
+        XCTAssertTrue(recovered.waitForExistence(timeout: 10))
+        XCTAssertEqual(input.value as? String, "unsent scratch draft")
+        recovered.tap()
+        app.staticTexts["follow-up newest"].tap()
+        let newest = NSPredicate(format: "value == %@", "follow-up newest")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: newest, object: input)], timeout: 10), .completed)
+        recovered.tap()
+        app.staticTexts["unsent scratch draft"].tap()
+        let scratch = NSPredicate(format: "value == %@", "unsent scratch draft")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: scratch, object: input)], timeout: 10), .completed)
+        XCTAssertTrue(queue.label.contains("steer first"))
+        XCTAssertFalse(queue.label.contains("follow-up newest"))
+    }
+
+    func testSessionDetailsAndTypedSessionActions() {
+        launch()
+        open("release-docs")
+        let input = app.textViews["input"]
+        let send = app.buttons["send"]
+        let context = app.buttons["contextUsage"]
+        XCTAssertTrue(context.waitForExistence(timeout: 20))
+        XCTAssertTrue(context.label.hasPrefix("Context:"))
+        func command(_ text: String) {
+            input.tap()
+            input.typeText(text)
+            XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+            send.tap()
+        }
+        func notice(_ text: String) -> XCUIElement {
+            app.tables["transcript"].textViews.matching(NSPredicate(format: "value == %@", text)).firstMatch
+        }
+        command("/cd /home/demo/code/toolbox/docs")
+        command("/refresh status")
+        XCTAssertTrue(notice("Status refreshed").waitForExistence(timeout: 10))
+        command("/reload")
+        XCTAssertTrue(notice("Configuration reloaded").waitForExistence(timeout: 10))
+        command("/compact keep test results")
+        XCTAssertTrue(notice("Context compacted: keep test results").waitForExistence(timeout: 10))
+        command("/session")
+        XCTAssertTrue(app.navigationBars["Session Details"].waitForExistence(timeout: 10))
+        shot("phase5-session-details")
+        let directory = app.staticTexts["pick-session-directory"]
+        let usage = app.staticTexts["pick-session-context"]
+        XCTAssertTrue(directory.staticTexts["/home/demo/code/toolbox/docs"].exists)
+        XCTAssertTrue(usage.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "tokens")).firstMatch.exists)
+    }
+
     func testBusyComposerKeepsSelectorsBelowDraft() {
         launch()
         open("notes-sync")

@@ -148,6 +148,8 @@ done
     let events: Vec<serde_json::Value> = output.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(events.last().unwrap()["text"], "hello from the fake");
     assert_eq!(events.iter().filter(|e| e["type"] == "tool" && e["name"] == "read").count(), 1);
+    let models: Vec<_> = events.iter().filter(|e| e["type"] == "model").map(|e| e["label"].as_str().unwrap()).collect();
+    assert_eq!(models, ["task · claude-code/sonnet", &format!("task · {MODEL}")]);
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].contains("read the sample"));

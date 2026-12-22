@@ -69,6 +69,7 @@ impl Agent {
         if !self.reopen(&path, Reopen::Rewind).await {
             return;
         }
+        self.emit(AgentEvent::Rewound);
         if let Some(draft) = draft {
             let first = draft.text.lines().next().unwrap_or_default();
             self.notice(format!("── rewound to before: {}", mu_base::text::truncate_text(first, 80)));

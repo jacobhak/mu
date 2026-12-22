@@ -34,6 +34,8 @@ The agent ends on `/quit` or Ctrl-D in a client, on `SIGTERM`, `SIGHUP` or `SIGI
 
 `mu remote` reaches machines you list in the active profile's `config.toml`. Entries in the shared `~/.mu/config.toml` apply to every profile. Listing a host grants trust: mu runs agents there as you. Names may contain letters, digits, dots, underscores and hyphens, cannot start with a hyphen, and cannot be `local`.
 
+The iOS app can list, add, edit, remove and check these entries on the host it is connected to (wire 47 or later); it edits the host's `config.toml` only and never connects through them.
+
 Each host keeps its own checkouts, sign-ins and sessions. Subagents run on the same host as their parent. For builds and tests, run a tool such as `offload run -- cargo test` there; mu doesn't schedule compute or copy the checkout when it starts an agent.
 
 ```toml
@@ -77,7 +79,7 @@ mu remote check devbox       # what fails, if something does
 
 ## Move a session
 
-Use `/move devbox` to move an idle session to a trusted named remote, or `/move local` to bring it back. The client can also relay a move between two named remotes. Both hosts must run the same mu version and profile, and the destination needs model access. Use a remote that advertises a host connection and, for destinations, agent startup (a `[remote.NAME]` over ssh). An arbitrary `--attach` command is not a named remote.
+Use `/move devbox` to move an idle session to a trusted named remote, or `/move local` to bring it back. The client can also relay a move between two named remotes. Both hosts must run the same mu version and profile, and the destination needs model access. Use a remote that advertises a host connection and, for destinations, agent startup (a `[remote.NAME]` over ssh). An arbitrary `--attach` command is not a named remote. The iOS app can move an idle session between two of its saved direct SSH connections: it opens a `mu host --stdio` stream to each and relays the same `session_move` calls, so the hosts never connect to each other.
 
 For a closed session use the full id:
 

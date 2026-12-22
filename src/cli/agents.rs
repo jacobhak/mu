@@ -68,15 +68,14 @@ fn agents() -> Vec<Value> {
 /// oldest first. With `watch_states`, each row has only the id, title, cwd and state.
 fn mobile_listing(watch_states: bool) -> Value {
     use std::os::unix::fs::FileTypeExt;
-    let mut found: Vec<(i64, Value)> = owner::live_sessions_without_header_parents()
-        .into_iter()
-        .filter_map(|s| {
+    let mut found: Vec<(i64, Value)> = owner::live_sessions_with_turn_state()
+        .filter_map(|(s, turn_running)| {
             let terminal = match s.kind.as_deref()? {
                 "agent" => false,
                 "tui" => listen::socket_path(&s.path).ok()?.metadata().ok()?.file_type().is_socket().then_some(true)?,
                 _ => return None,
             };
-            let state = match (s.locked, s.waiting, s.running) {
+            let state = match (s.locked, s.waiting, turn_running) {
                 (true, ..) => "locked",
                 (_, true, _) => "waiting",
                 (_, _, true) => "running",

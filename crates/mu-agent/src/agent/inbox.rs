@@ -120,9 +120,11 @@ pub(super) fn take_queued(inbox: &SharedInbox, events: &EventTx) -> Vec<UserInpu
 
 /// Appends `input` to the steer queue: after earlier steering, and after queued follow-ups, which
 /// become steering too.
-pub(super) fn steer_input(input: Queued, inbox: &SharedInbox, events: &EventTx) {
+pub(super) fn steer_input(mut input: Queued, inbox: &SharedInbox, events: &EventTx) {
     {
         let mut ib = inbox.borrow_mut();
+        ib.queue_serial += 1;
+        input.serial = ib.queue_serial;
         let follow: Vec<Queued> = ib.follow_up.drain(..).collect();
         ib.steer.extend(follow);
         ib.steer.push_back(input);
@@ -138,7 +140,7 @@ pub(super) fn steer_now(c: Command, origin: Option<u64>, inbox: &SharedInbox, ev
         Command::Prompt(i) | Command::Steer(i) | Command::FollowUp(i) => i,
         _ => return false,
     };
-    steer_input(Queued { input, origin }, inbox, events);
+    steer_input(Queued { input, origin, serial: 0 }, inbox, events);
     true
 }
 
@@ -170,13 +172,19 @@ pub(super) fn publish(inbox: &SharedInbox, events: &EventTx) {
 
 /// Queue and stop commands act on the inbox at once, mid-turn or between turns. Any other command is handed back.
 pub(super) fn inbox_cmd(c: Command, origin: Option<u64>, inbox: &SharedInbox, events: &EventTx) -> Result<(), Command> {
+    let steer = matches!(&c, Command::Steer(_));
     match c {
-        Command::Steer(input) => {
+        Command::Steer(input) | Command::FollowUp(input) => {
             let mut ib = inbox.borrow_mut();
-            ib.steer.push_back(Queued { input, origin });
-            ib.steer_notify.notify_one();
+            ib.queue_serial += 1;
+            let queued = Queued { input, origin, serial: ib.queue_serial };
+            if steer {
+                ib.steer.push_back(queued);
+                ib.steer_notify.notify_one();
+            } else {
+                ib.follow_up.push_back(queued);
+            }
         }
-        Command::FollowUp(input) => inbox.borrow_mut().follow_up.push_back(Queued { input, origin }),
         Command::PopQueue => {
             let popped = {
                 let mut ib = inbox.borrow_mut();
@@ -186,6 +194,26 @@ pub(super) fn inbox_cmd(c: Command, origin: Option<u64>, inbox: &SharedInbox, ev
             if let Some(p) = popped {
                 let _ = events.send(AgentEvent::QueuePopped(p.input).to_origin(origin));
             }
+        }
+        Command::TakeNewestQueued(id) => {
+            let mut ib = inbox.borrow_mut();
+            let newest = |lane: &std::collections::VecDeque<Queued>| {
+                lane.iter().enumerate().map(|(index, q)| (q.serial, index)).max()
+            };
+            let s = newest(&ib.steer);
+            let f = newest(&ib.follow_up);
+            let (lane, point) = if s >= f { (&mut ib.steer, s) } else { (&mut ib.follow_up, f) };
+            let input = point.and_then(|(_, index)| lane.remove(index)).map(|p| {
+                let mut input = p.input;
+                for image in &mut input.images {
+                    let metadata = mu_base::image::metadata(image);
+                    if !metadata.blob.is_empty() {
+                        *image = metadata;
+                    }
+                }
+                input
+            });
+            let _ = events.send(AgentEvent::QueueTaken { id, input }.to_origin(origin));
         }
         Command::Cancel => {
             inbox.borrow().cancel.cancel();

@@ -339,3 +339,267 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
     assert_eq!(PathBuf::from(fresh.cwd), home.path());
     service.abort();
 }
+
+/// Two isolated mu homes behind two loopback SSH servers and one scripted model, as a phone sees two saved hosts.
+mod real_hosts {
+    use super::*;
+
+    /// A scripted Anthropic endpoint that picks each reply from the request body, because mu also sends title
+    /// requests whose timing is not fixed.
+    async fn model(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let reply = Arc::new(reply);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..p]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                                .unwrap_or(0usize);
+                            if buf.len() >= p + 4 + len {
+                                break;
+                            }
+                        }
+                        if n == 0 {
+                            return;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).into_owned();
+                    let body = if req.contains("3–7 word title") { ANSWER.to_owned() } else { reply(&req) };
+                    let out = format!(
+                        "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(out.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    fn tool_use(command: &str) -> String {
+        let start = json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}});
+        let delta = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": json!({"command": command, "pty": true}).to_string()}});
+        format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\"}}}}\n\n\
+             event: content_block_start\ndata: {start}\n\n\
+             event: content_block_delta\ndata: {delta}\n\n\
+             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+             event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        )
+    }
+
+    fn env(bin: &OsString, home: &std::path::Path, client: &MobileClient) -> Env {
+        let allowed = PublicKey::from_openssh(&client.public_key().unwrap()).unwrap();
+        Env {
+            bin: bin.clone(),
+            home: home.to_owned(),
+            agent: String::new(),
+            allowed: allowed.fingerprint(HashAlg::Sha256).to_string(),
+            resume: Mutex::default(),
+            fresh: Mutex::default(),
+        }
+    }
+
+    fn point_at(home: &std::path::Path, base: &str) {
+        let store = json!({"version":1,"providers":{"anthropic":{"key":"test-only","baseUrl":base}}});
+        std::fs::write(home.join("auth.json"), store.to_string()).unwrap();
+    }
+
+    /// A detached-from-ssh agent in `cwd`; its stdout stays open so it never takes a broken pipe.
+    async fn agent(
+        env: &mut Env,
+        cwd: &std::path::Path,
+    ) -> (tokio::process::Child, tokio::io::Lines<BufReader<tokio::process::ChildStdout>>) {
+        let mut agent = env
+            .process()
+            .current_dir(cwd)
+            .args(["agent", "--model", "anthropic/claude-sonnet-5-5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(agent.stdout.take().unwrap()).lines();
+        let first = timeout(Duration::from_secs(30), lines.next_line()).await.unwrap().unwrap().unwrap();
+        env.agent = serde_json::from_str::<Value>(&first).unwrap()["session"].as_str().unwrap().to_owned();
+        (agent, lines)
+    }
+
+    /// Serves `env` on a loopback port; returns the port, the host key pin and the server task.
+    fn serve(rt: &tokio::runtime::Runtime, env: Arc<Env>) -> (u16, String, JoinHandle<()>) {
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pin = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut gate = Gate(env);
+        let task = rt.spawn(async move {
+            let _ = gate.run_on_socket(config, &listener).await;
+        });
+        (port, pin, task)
+    }
+
+    fn screen(t: &crate::terminal::TerminalState) -> String {
+        t.screen
+            .iter()
+            .map(|r| r.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires MU_TEST_BINARY pointing to a built mu"]
+    fn a_real_agent_runs_a_command_on_a_terminal_the_phone_types_into() {
+        let rt = runtime();
+        let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(wait_until(what, ready));
+        let bin = std::env::var_os("MU_TEST_BINARY").expect("MU_TEST_BINARY");
+        let home = tmp();
+        let client = MobileClient::new().unwrap();
+        let mut env = env(&bin, home.path(), &client);
+        let base = rt.block_on(model(|req| {
+            if req.contains("\"tool_result\"") {
+                ANSWER.replace("from the agent", "the terminal said it")
+            } else {
+                tool_use("printf 'Continue? '; read x; echo got-$x")
+            }
+        }));
+        point_at(home.path(), &base);
+        let (_agent, _lines) = rt.block_on(agent(&mut env, home.path()));
+        let id = env.agent.clone();
+        let (port, pin, service) = serve(&rt, Arc::new(env));
+        client.connect("127.0.0.1".into(), port, USER.into(), pin, String::new()).unwrap();
+        client.attach(id.clone(), false).unwrap();
+        wait("control of the agent", &mut || {
+            let s = client.snapshot();
+            s.ready && s.control
+        });
+
+        client.prompt("run it".into()).unwrap();
+        wait("an interactive terminal showing the prompt", &mut || {
+            client.terminal_state().is_some_and(|t| t.interactive && screen(&t).contains("Continue?"))
+        });
+        assert!(client.terminal_state().is_some_and(|t| t.tool == "t1" && !t.closed));
+        client.terminal_resize(100, 30).unwrap();
+        wait("the terminal's new size", &mut || client.terminal_state().is_some_and(|t| (t.cols, t.rows) == (100, 30)));
+        client.terminal_input(b"y\r".to_vec()).unwrap();
+        wait("the typed answer reaching the command", &mut || {
+            client.terminal_state().is_none_or(|t| screen(&t).contains("got-y"))
+        });
+        wait("the turn to finish", &mut || {
+            client.snapshot().rows.iter().any(|r| r.role == "assistant" && r.text == "the terminal said it")
+        });
+        if let Some(t) = client.terminal_state() {
+            assert!(t.closed, "the command is over: {t:?}");
+            client.terminal_dismiss().unwrap();
+        }
+        assert!(client.terminal_state().is_none());
+
+        client.detach();
+        client.stop_agent(id).unwrap();
+        service.abort();
+    }
+
+    #[test]
+    #[ignore = "requires MU_TEST_BINARY pointing to a built mu"]
+    fn a_session_moves_between_two_real_hosts_through_the_phone() {
+        let rt = runtime();
+        let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(wait_until(what, ready));
+        let bin = std::env::var_os("MU_TEST_BINARY").expect("MU_TEST_BINARY");
+        let (home_a, home_b) = (tmp(), tmp());
+        // The isolated hosts have only their own home on PATH. Migration needs Git on both ends.
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("git"))
+            .find(|path| path.is_file())
+            .unwrap();
+        for home in [&home_a, &home_b] {
+            std::os::unix::fs::symlink(&git, home.join("git")).unwrap();
+        }
+        let (phone_a, phone_b) = (MobileClient::new().unwrap(), Arc::new(MobileClient::new().unwrap()));
+        let (mut env_a, mut env_b) = (env(&bin, home_a.path(), &phone_a), env(&bin, home_b.path(), &phone_b));
+        let base = rt.block_on(model(|_| ANSWER.to_owned()));
+        point_at(home_a.path(), &base);
+        point_at(home_b.path(), &base);
+
+        // A Git workspace with a modified and an untracked file travels with the session.
+        let work = mu_testutil::repo();
+        std::fs::write(work.join("a.txt"), "edited on the source\n").unwrap();
+        std::fs::write(work.join("new.txt"), "untracked\n").unwrap();
+
+        let (_agent, _lines) = rt.block_on(agent(&mut env_a, &work));
+        let id = env_a.agent.clone();
+        env_b.agent = id.clone();
+        let (port_a, pin_a, service_a) = serve(&rt, Arc::new(env_a));
+        let (port_b, pin_b, service_b) = serve(&rt, Arc::new(env_b));
+        phone_a.connect("127.0.0.1".into(), port_a, USER.into(), pin_a, String::new()).unwrap();
+        phone_b.connect("127.0.0.1".into(), port_b, USER.into(), pin_b, String::new()).unwrap();
+        assert!(phone_b.agent_overview().unwrap().agents.is_empty(), "the destination starts empty");
+
+        phone_a.attach(id.clone(), false).unwrap();
+        wait("control of the source agent", &mut || {
+            let s = phone_a.snapshot();
+            s.ready && s.control
+        });
+        phone_a.prompt("hello".into()).unwrap();
+        wait("the answer", &mut || {
+            phone_a.snapshot().rows.iter().any(|r| r.role == "assistant" && r.text == "from the agent")
+        });
+        wait("an idle, saved session", &mut || {
+            let s = phone_a.snapshot();
+            !s.running && !s.sending && !s.session_path.is_empty()
+        });
+        assert_eq!(phone_a.move_blocker(), None);
+
+        let moved = phone_a.move_session(phone_b.clone()).unwrap();
+        assert_eq!(moved.id, id);
+        assert!(moved.source_archived, "{}", moved.notice);
+        let dir = PathBuf::from(&moved.cwd);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "edited on the source\n");
+        assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "untracked\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "one\n");
+
+        let source = phone_a.agent_overview().unwrap();
+        assert!(source.agents.iter().all(|a| a.id != id), "the source agent stopped");
+        assert!(source.ended.iter().all(|e| e.id != id), "the archived source leaves Recent");
+        let destination = phone_b.agent_overview().unwrap();
+        assert!(destination.agents.iter().any(|a| a.id == id), "{:?}", destination.agents);
+
+        phone_a.detach();
+        phone_b.attach(id.clone(), false).unwrap();
+        wait("history on the destination", &mut || {
+            let s = phone_b.snapshot();
+            s.ready && s.control && s.rows.iter().any(|r| r.role == "assistant" && r.text == "from the agent")
+        });
+        let rows = phone_b.snapshot().rows;
+        assert_eq!(rows.iter().filter(|r| r.role == "user" && r.text == "hello").count(), 1);
+        phone_b.prompt("again".into()).unwrap();
+        wait("the moved agent answering", &mut || {
+            phone_b.snapshot().rows.iter().filter(|r| r.role == "assistant" && r.text == "from the agent").count() == 2
+        });
+
+        phone_b.detach();
+        phone_b.stop_agent(id).unwrap();
+        service_a.abort();
+        service_b.abort();
+    }
+}

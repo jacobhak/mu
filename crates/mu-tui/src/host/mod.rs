@@ -16,14 +16,17 @@
 //!
 //! Values the host sends unasked arrive as `Pushed` and are routed by `App::on_pushed`.
 
+mod agent_defaults;
 pub mod chatgpt;
 pub mod completion;
 pub mod context;
 pub mod custom;
 pub mod cwd;
 pub mod dependencies;
+mod diagnostics;
 pub mod files;
 pub mod gateway_login;
+mod github;
 pub mod history;
 pub mod images;
 pub mod keys;
@@ -33,9 +36,12 @@ pub mod mcp_login;
 pub mod memory;
 mod mobile_recent;
 pub mod models;
+pub mod permissions;
 pub mod plans;
 pub mod remote;
+mod remotes;
 pub mod review;
+pub mod schedule;
 pub mod sessions;
 pub mod startup;
 pub mod state;

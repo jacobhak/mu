@@ -11,17 +11,22 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus, Timing};
 use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
-use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope};
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, PermissionMode};
 use mu_base::wire::{
     AgentLine, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role as WireRole, SNAPSHOT_PAGE, SNAPSHOT_WIRE,
     SnapshotPage, WIRE, WireCommand, WireEvent, decode_line, hello_range, negotiate_wire, to_line,
 };
 use mu_front::block::parts::skill_call;
+use mu_front::host::schedule::{self, Request as ScheduleRequest, Row as ScheduleRow};
+use mu_front::host::work_inspection::{CHILD_TRANSCRIPT, CHILD_TRANSCRIPT_WIRE, ChildArgs};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
+use crate::branch::{Branch, Reply as BranchReply, RewindChoice};
+use crate::live_host::{AttachedCall, AttachedRequests};
+use crate::terminal;
 use crate::tools::{Call, ToolRun, ToolStatus};
 use crate::{Approval, Row, SecretPrompt, Snapshot, TranscriptImage};
 
@@ -57,20 +62,46 @@ pub enum Action {
     },
     Interrupt,
     ClearQueue,
+    TakeNewestQueued(BranchReply<()>),
+    AcknowledgeDrafts(u64),
+    SessionCommand {
+        command: Command,
+        reply: BranchReply<()>,
+    },
     Rename(String),
     /// No replies dismiss the request.
     Respond(u64, Vec<ReplyChoice>),
     Retry,
     /// Stops the running job called so.
     StopJob(String),
+    Schedule {
+        request: ScheduleRequest,
+        reply: ScheduleReply,
+    },
+    ChildTranscript {
+        name: String,
+        started_ms: i64,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    AttachedHost(AttachedCall),
     SetModel(String),
     SetThinking(Thinking),
+    /// The session's own permission mode, as `/permissions <mode>` sets it; allowed while a turn runs.
+    SetPermissions(PermissionMode),
+    /// `/permissions` with no argument: says the mode in the status line.
+    ShowPermissions,
     /// `/<mode> [prompt]`: turns the mode on, then runs the prompt when there is one.
     EnterMode {
         name: String,
         prompt: Option<String>,
     },
     ExitMode,
+    ForkSession(BranchReply<()>),
+    ListRewind(BranchReply<Vec<RewindChoice>>),
+    Rewind {
+        id: String,
+        reply: BranchReply<()>,
+    },
     /// A page of stored history read for `upto`, the token the transcript was waiting on.
     Prepend {
         upto: String,
@@ -81,7 +112,13 @@ pub enum Action {
         upto: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    Terminal {
+        op: terminal::Op,
+        reply: BranchReply<()>,
+    },
 }
+
+type ScheduleReply = oneshot::Sender<Result<Vec<ScheduleRow>, String>>;
 
 pub(crate) fn snapshot_token(token: &str) -> bool {
     token.starts_with("snapshot:")
@@ -134,7 +171,7 @@ const CLIENT_MIN: u32 = if MIN_WIRE > RECEIPT_WIRE { MIN_WIRE } else { RECEIPT_W
 /// An approval is offered only when its whole text fits here.
 const MAX_APPROVAL_BYTES: usize = 16 << 10;
 const MAX_JOBS: usize = 50;
-const MAX_TAIL_LINES: usize = 40;
+const JOB_TAIL_BYTES: usize = 16 << 10;
 const MAX_TODO_PHASES: usize = 20;
 const MAX_TODO_TASKS: usize = 50;
 const MAX_QUEUE: usize = 50;
@@ -355,6 +392,9 @@ async fn drive(
             let wire = negotiate_wire(min, max, CLIENT_MIN, WIRE).map_err(|m| Failure::Fatal(anyhow!("{m}")))?;
             let token = host["process_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
             model.hello(wire, token);
+            if let Some(cwd) = host["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
+                model.cwd = cwd.to_owned();
+            }
         }
         Some(AgentLine::Busy { .. }) => return Err(Failure::Busy),
         Some(AgentLine::Error(e)) => return Err(Failure::Fatal(anyhow!("the agent refused the connection: {e}"))),
@@ -373,6 +413,20 @@ async fn drive(
                     Frame::Line(l) if l.is_empty() => {}
                     Frame::Line(l) => match decode(&l) {
                         Some(AgentLine::HostReply { id, result }) => {
+                            if let Some((_, reply)) = model.schedule_request.take_if(|(pending, _)| *pending == id) {
+                                let rows = result.and_then(|rows| serde_json::from_value(rows)
+                                    .map_err(|_| "The agent returned an invalid schedule".to_owned()));
+                                let _ = reply.send(rows);
+                                continue;
+                            }
+                            if let Some((_, reply)) = model.child_request.take_if(|(pending, _)| *pending == id) {
+                                let _ = reply.send(result);
+                                continue;
+                            }
+                            if let Some(reply) = model.attached.take_reply(id) {
+                                let _ = reply.send(result);
+                                continue;
+                            }
                             if model.snapshot_reply(id, result, state) {
                                 continue;
                             }
@@ -563,6 +617,9 @@ struct Model {
     received_snapshot: bool,
     page_id: u64,
     page_request: Option<PageRequest>,
+    schedule_request: Option<(u64, ScheduleReply)>,
+    child_request: Option<(u64, oneshot::Sender<Result<Value, String>>)>,
+    attached: AttachedRequests,
     /// Requests answered on a connection that dropped; whether the answer arrived is not known.
     dropped_answers: BTreeSet<u64>,
     rows: Vec<Row>,
@@ -589,6 +646,15 @@ struct Model {
     /// Asks and reviews, answered through `Action::Respond`.
     requests: BTreeMap<u64, Offered>,
     queue: Vec<String>,
+    discard_pops: usize,
+    take_pending: bool,
+    last_take: u64,
+    received_take: u64,
+    draft_receipts: BTreeMap<u64, u64>,
+    accepted_draft: Option<u64>,
+    restored_drafts: Vec<crate::RestoredDraft>,
+    last_draft: u64,
+    cwd: String,
     jobs: Vec<SubagentStatus>,
     /// The newest lines of output of each running bash job, by name, oldest first.
     job_tail: BTreeMap<String, Vec<String>>,
@@ -600,11 +666,14 @@ struct Model {
     last_id: u64,
     /// The newest status the agent sent: model, thinking level and session file.
     agent_status: Option<StatusSnapshot>,
+    branch: Branch,
+    permissions: Option<PermissionMode>,
     /// The stored conversation goes on before the first row, up to this session entry.
     earlier: Option<String>,
     history_preview: Option<String>,
     /// The last turn failed or was aborted and nothing has run since.
     failed: bool,
+    terminal: terminal::Pane,
 }
 
 impl Model {
@@ -658,9 +727,26 @@ impl Model {
             model_id: status.map(|s| s.model_id.clone()).unwrap_or_default(),
             reasoning: status.is_some_and(|s| s.reasoning),
             thinking: status.map(|s| s.thinking.clone()).unwrap_or_default(),
+            permissions: self.permissions.map(|m| m.as_str().to_owned()).unwrap_or_default(),
             mode: status.and_then(|s| s.mode.as_deref()).map(|m| plain(m, 60)).unwrap_or_default(),
             can_retry: self.failed && !self.running && self.ready && self.control,
             session_path: status.and_then(|s| s.session_path.clone()).unwrap_or_default(),
+            session_id: status
+                .and_then(|s| s.session_path.as_deref())
+                .map(std::path::Path::new)
+                .map(mu_base::live::id_of)
+                .unwrap_or_default(),
+            title: status.and_then(|s| s.title.clone()).unwrap_or_default(),
+            cwd: self.cwd.clone(),
+            context_tokens: status.and_then(|s| s.context_tokens),
+            context_window: status.map_or(0, |s| s.context_window),
+            can_take_queued: self.ready
+                && self.control
+                && self.wire >= 45
+                && !self.queue.is_empty()
+                && !self.take_pending
+                && self.discard_pops == 0,
+            restored_drafts: self.restored_drafts.clone(),
             earlier: self.earlier.clone(),
             history_preview: self.history_preview.clone().filter(|_| {
                 self.earlier.is_some()
@@ -671,6 +757,33 @@ impl Model {
             }),
             job_details: self.job_details(),
             todo: self.todo_view(),
+            terminal: self.terminal.state(self.terminal_live()),
+        }
+    }
+
+    fn terminal_live(&self) -> terminal::Live {
+        if self.ended.is_some() || self.link != Link::Live || !self.ready {
+            terminal::Live::Offline
+        } else if self.control {
+            terminal::Live::Controller
+        } else {
+            terminal::Live::Observer
+        }
+    }
+
+    /// Opens a read-only view of each running call on a terminal that no controller offered to this client.
+    fn watch_terminals(&mut self) {
+        if self.control {
+            return;
+        }
+        for (id, call) in &self.calls {
+            if let OpenCall::Running(call) = call
+                && call.name == "bash"
+                && call.args["pty"].as_bool() == Some(true)
+                && let Some(run) = self.tool_index(id).and_then(|i| self.rows[i].tool.as_ref())
+            {
+                self.terminal.watch(id, clip(&run.title, 200), &run.output);
+            }
         }
     }
 
@@ -725,6 +838,7 @@ impl Model {
                     result: j.result_line.as_deref().map(|r| plain(r, 240)).unwrap_or_default(),
                     name: plain(&j.name, 60),
                     kind: if bash { "bash".into() } else { plain(&j.agent, 40) },
+                    is_subagent: !bash,
                     state: match j.state {
                         mu_base::events::SubagentState::Queued => "queued",
                         mu_base::events::SubagentState::Running => "running",
@@ -735,7 +849,7 @@ impl Model {
                     task: plain(&j.task, 240),
                     output: output.map(|line| plain(line, 240)).unwrap_or_default(),
                     note: j.note.as_deref().map(|n| plain(n, 80)).unwrap_or_default(),
-                    model: j.model.as_deref().map(|m| plain(m, 80)).unwrap_or_default(),
+                    model: j.model.as_deref().map(|m| plain(m, 240)).unwrap_or_default(),
                     ports: j.ports.clone(),
                     tools: j.tools,
                     started: since_epoch.map_or(0, |d| d.as_secs() as i64),
@@ -772,8 +886,14 @@ impl Model {
         let status = self.status();
         let reconnecting = matches!(self.link, Link::Reconnecting { .. });
         let paused = self.link == Link::Paused;
+        let terminal = self.terminal.state(self.terminal_live());
         state.send_if_modified(|s| {
-            if s.status == status && s.reconnecting == reconnecting && s.paused == paused && !s.ready {
+            if s.status == status
+                && s.reconnecting == reconnecting
+                && s.paused == paused
+                && !s.ready
+                && s.terminal == terminal
+            {
                 return false;
             }
             s.status = status;
@@ -789,6 +909,7 @@ impl Model {
             s.can_retry = false;
             s.earlier = None;
             s.history_preview = None;
+            s.terminal = terminal;
             true
         });
     }
@@ -818,6 +939,7 @@ impl Model {
         self.requests.clear();
         self.answering.clear();
         self.agent_status = None;
+        self.permissions = None;
         self.failed = false;
         self.token = None;
     }
@@ -831,7 +953,11 @@ impl Model {
     /// The connection is gone. Requests cannot be answered any more and are shown again only if the agent still
     /// has them; messages without a receipt wait for the next connection to decide.
     fn connection_lost(&mut self) {
+        self.branch.disconnect();
         self.page_request = None;
+        self.schedule_request = None;
+        self.child_request = None;
+        self.attached.clear();
         self.rows.clear();
         self.bytes = 0;
         self.dropped_answers.extend(std::mem::take(&mut self.answering));
@@ -850,6 +976,12 @@ impl Model {
         self.jobs.clear();
         self.job_tail.clear();
         self.todo.clear();
+        self.discard_pops = 0;
+        self.terminal.connection_lost();
+        if std::mem::take(&mut self.take_pending) {
+            self.note =
+                Some("Queue take-back was not confirmed. Check the conversation and queue before sending again".into());
+        }
     }
 
     fn pause(&mut self) {
@@ -875,16 +1007,28 @@ impl Model {
                 );
             }
         }
+        let rows = &self.rows;
+        self.terminal.caught_up(|id| {
+            let run = rows.iter().rev().find_map(|r| r.tool.as_ref().filter(|t| t.id == id))?;
+            Some((run.status == ToolStatus::Running, run.output.clone()))
+        });
+        self.watch_terminals();
         let same_process = self.token.is_some() && self.token == self.caught_up_token;
         self.caught_up_token.clone_from(&self.token);
-        if self.inflight.is_empty() {
-            return Vec::new();
+        let mut lines = Vec::new();
+        if same_process
+            && self.control
+            && self.wire >= 45
+            && let Some(id) = self.accepted_draft
+        {
+            lines.push(ClientLine::Command(WireCommand::Command(Command::AcceptQueuedDraft(id))));
         }
         if same_process && self.control && self.wire >= RECEIPT_WIRE {
-            return self.inflight.iter().map(|(id, p)| p.line(*id)).collect();
+            lines.extend(self.inflight.iter().map(|(id, p)| p.line(*id)));
+        } else {
+            self.uncertain();
         }
-        self.uncertain();
-        Vec::new()
+        lines
     }
 
     /// Reports every message without a receipt as possibly delivered. Nothing is sent again.
@@ -931,6 +1075,19 @@ impl Model {
         self.bytes += text.len();
         self.rows.push(Row::text(role, text));
         self.trim();
+    }
+
+    fn restore_draft(&mut self, input: UserInput) {
+        self.last_draft += 1;
+        self.restored_drafts.push(crate::RestoredDraft {
+            id: self.last_draft,
+            text: input.command.unwrap_or(input.text),
+            images: input
+                .images
+                .into_iter()
+                .map(|i| crate::TranscriptImage { blob: i.blob, data: STANDARD.decode(i.data).unwrap_or_default() })
+                .collect(),
+        });
     }
 
     fn user_row(&mut self, text: String, images: Vec<Image>) {
@@ -1061,15 +1218,20 @@ impl Model {
     }
 
     fn finish(&mut self, error: Option<String>, state: &watch::Sender<Snapshot>) {
+        self.branch.disconnect();
         self.ended = Some(error.unwrap_or_else(|| "session ended".into()));
         if !self.ready {
             self.rows.clone_from(&state.borrow().rows);
             self.bytes = self.rows.iter().map(Row::weight).sum();
             self.agent_status = None;
+            self.permissions = None;
         }
         self.earlier = None;
         self.missed.clear();
         self.page_request = None;
+        self.schedule_request = None;
+        self.child_request = None;
+        self.attached.clear();
         self.link = Link::Live;
         self.ready = false;
         self.control = false;
@@ -1083,6 +1245,7 @@ impl Model {
         self.jobs.clear();
         self.job_tail.clear();
         self.todo.clear();
+        self.terminal.ended_all("The session ended");
         self.uncertain();
     }
 
@@ -1100,14 +1263,82 @@ impl Model {
             Action::Suspend | Action::Resume => None,
             Action::Interrupt => self.interrupt(),
             Action::ClearQueue => return self.clear_queue(),
+            Action::TakeNewestQueued(reply) => {
+                let command = if self.wire < 45 {
+                    Err("Update and restart the host agent to take back a queued message".into())
+                } else if !self.ready
+                    || !self.control
+                    || self.take_pending
+                    || self.discard_pops > 0
+                    || self.queue.is_empty()
+                {
+                    Err("No queued message can be taken back now".into())
+                } else {
+                    self.last_take += 1;
+                    Ok(Command::TakeNewestQueued(self.last_take))
+                };
+                let line = Self::branch_command(command, reply);
+                self.take_pending |= line.is_some();
+                line
+            }
+            Action::AcknowledgeDrafts(through) => {
+                self.restored_drafts.retain(|draft| draft.id > through);
+                let keep = self.draft_receipts.split_off(&through.saturating_add(1));
+                let receipts = std::mem::replace(&mut self.draft_receipts, keep);
+                if let Some(id) = receipts.into_values().max() {
+                    self.accepted_draft = Some(id);
+                    if self.ready && self.control {
+                        return vec![ClientLine::Command(WireCommand::Command(Command::AcceptQueuedDraft(id)))];
+                    }
+                }
+                None
+            }
+            Action::SessionCommand { command, reply } => {
+                let result = if !self.ready || !self.control {
+                    Err("Not in control of a connected session".into())
+                } else if matches!(command, Command::SetCwd(_)) && (self.running || self.compacting) {
+                    Err("Finish or interrupt the running turn before changing directory".into())
+                } else if matches!(command, Command::ReloadConfig) && self.wire < 35 {
+                    Err("Update and restart the host agent to reload its configuration".into())
+                } else {
+                    Ok(command)
+                };
+                Self::branch_command(result, reply)
+            }
             Action::Rename(title) => self.control_command(Command::Rename(title)),
             Action::Respond(id, replies) => self.respond(id, replies),
             Action::Retry => self.retry(),
             Action::StopJob(name) => self.stop_job(name),
+            Action::Schedule { request, reply } => self.request_schedule(request, reply),
+            Action::ChildTranscript { name, started_ms, reply } => self.request_child(name, started_ms, reply),
+            Action::AttachedHost(request) => {
+                self.attached.request(request, self.ready, self.control, self.wire, &mut self.page_id)
+            }
             Action::SetModel(id) => self.control_command(Command::SetModel(id)),
             Action::SetThinking(level) => self.control_command(Command::SetThinking(level)),
+            Action::SetPermissions(mode) => self.control_command(Command::SetPermissionMode(mode)),
+            Action::ShowPermissions => {
+                let mode = self.permissions.map_or("not reported yet", PermissionMode::as_str);
+                self.note = Some(format!("permissions: {mode} (ask | edits | yolo)"));
+                None
+            }
             Action::EnterMode { name, prompt } => self.mode_command(Command::Mode { name, prompt }),
             Action::ExitMode => self.mode_command(Command::ExitMode),
+            Action::ForkSession(reply) => {
+                let result = self.branch_ready().map(|()| Command::Fork);
+                Self::branch_command(result, reply)
+            }
+            Action::ListRewind(reply) => match self.rewind_ready() {
+                Ok(()) => self.branch.list(reply).map(|c| ClientLine::Command(WireCommand::Command(c))),
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    None
+                }
+            },
+            Action::Rewind { id, reply } => {
+                let result = self.rewind_ready().and_then(|()| self.branch.rewind(id));
+                Self::branch_command(result, reply)
+            }
             Action::Prepend { upto, events, earlier } => {
                 if self.has_earlier(&upto) && !snapshot_token(&upto) {
                     let mut page = Self::default();
@@ -1119,8 +1350,46 @@ impl Model {
                 None
             }
             Action::LoadSnapshotPage { upto, reply } => self.request_snapshot(upto, reply),
+            Action::Terminal { op, reply } => return self.terminal_op(op, reply),
         };
         line.into_iter().collect()
+    }
+
+    fn terminal_op(&mut self, op: terminal::Op, reply: BranchReply<()>) -> Vec<ClientLine> {
+        let result = self.terminal.apply(op, self.terminal_live());
+        let (lines, result) = match result {
+            Ok(lines) => (lines, Ok(())),
+            Err(e) => (Vec::new(), Err(e)),
+        };
+        let _ = reply.send(result);
+        lines
+    }
+
+    fn branch_ready(&self) -> Result<(), String> {
+        if !self.ready || !self.control {
+            Err("Not in control of a connected session".into())
+        } else if self.running || self.compacting || !self.inflight.is_empty() {
+            Err("Finish or interrupt the running turn first".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn rewind_ready(&self) -> Result<(), String> {
+        if self.wire < mu_base::events::REWIND_WIRE {
+            return Err("Update and restart the host agent to rewind from this device".into());
+        }
+        self.branch_ready()
+    }
+
+    fn branch_command(command: Result<Command, String>, reply: BranchReply<()>) -> Option<ClientLine> {
+        match command {
+            Ok(command) => reply.send(Ok(())).ok().map(|()| ClientLine::Command(WireCommand::Command(command))),
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                None
+            }
+        }
     }
 
     fn stop_job(&mut self, name: String) -> Option<ClientLine> {
@@ -1137,6 +1406,61 @@ impl Model {
             return None;
         }
         self.control_command(Command::Retry)
+    }
+
+    fn request_child(
+        &mut self,
+        name: String,
+        started_ms: i64,
+        reply: oneshot::Sender<Result<Value, String>>,
+    ) -> Option<ClientLine> {
+        let error = if !self.ready {
+            "Not connected to a session"
+        } else if self.wire < CHILD_TRANSCRIPT_WIRE {
+            "Update and restart the host agent to read child transcripts"
+        } else if self.child_request.as_ref().is_some_and(|(_, p)| !p.is_closed()) {
+            "A child transcript is already being read"
+        } else {
+            let mut matching = self.jobs.iter().filter(|j| {
+                j.kind == mu_base::events::JobKind::Subagent
+                    && ChildArgs::started_ms(j.started) == Some(started_ms)
+                    && plain(&j.name, 60) == name
+            });
+            if let Some(job) = matching.next()
+                && matching.next().is_none()
+            {
+                self.page_id += 1;
+                let id = self.page_id;
+                self.child_request = Some((id, reply));
+                let args = json!(ChildArgs { name: job.name.clone(), started_ms });
+                return Some(ClientLine::Host { id, call: CHILD_TRANSCRIPT.into(), args });
+            }
+            "This subagent is no longer listed"
+        };
+        let _ = reply.send(Err(error.into()));
+        None
+    }
+
+    fn request_schedule(&mut self, request: ScheduleRequest, reply: ScheduleReply) -> Option<ClientLine> {
+        if reply.is_closed() {
+            return None;
+        }
+        let error = if !self.ready {
+            "Not connected to a session"
+        } else if self.wire < schedule::WIRE {
+            "Update and restart the host agent to manage scheduled prompts"
+        } else if request.mutates() && !self.control {
+            schedule::OBSERVER_ERROR
+        } else if self.schedule_request.as_ref().is_some_and(|(_, p)| !p.is_closed()) {
+            "Another schedule request is still in progress"
+        } else {
+            self.page_id += 1;
+            let id = self.page_id;
+            self.schedule_request = Some((id, reply));
+            return Some(ClientLine::Host { id, call: schedule::CALL.into(), args: json!(request) });
+        };
+        let _ = reply.send(Err(error.into()));
+        None
     }
 
     fn has_earlier(&self, upto: &str) -> bool {
@@ -1291,8 +1615,13 @@ impl Model {
             self.note = Some("the queue is empty".into());
             return Vec::new();
         }
+        if self.take_pending || self.discard_pops != 0 {
+            return Vec::new();
+        }
         let n = self.queue.len();
-        (0..n).filter_map(|_| self.control_command(Command::PopQueue)).collect()
+        let lines: Vec<_> = (0..n).filter_map(|_| self.control_command(Command::PopQueue)).collect();
+        self.discard_pops = lines.len();
+        lines
     }
 
     fn respond(&mut self, id: u64, replies: Vec<ReplyChoice>) -> Option<ClientLine> {
@@ -1417,6 +1746,14 @@ impl Model {
                 self.earlier = page.earlier;
                 self.received_snapshot = true;
             }
+            AgentLine::Pushed { name, data }
+                if self.ready
+                    && self.wire >= mu_base::events::REWIND_WIRE
+                    && name == mu_base::events::REWIND_SNAPSHOT =>
+            {
+                let page = serde_json::from_value(data).context("reading the rewound transcript")?;
+                self.replace_rewind(page);
+            }
             AgentLine::Error(e) => bail!("the agent reported an error: {e}"),
             AgentLine::Hello { .. }
             | AgentLine::Busy { .. }
@@ -1426,6 +1763,26 @@ impl Model {
             | AgentLine::TunnelClose { .. } => {}
         }
         Ok((out, flow))
+    }
+
+    fn replace_rewind(&mut self, page: SnapshotPage) {
+        self.branch.invalidate();
+        self.page_request = None;
+        self.rows.clear();
+        self.bytes = 0;
+        self.open = false;
+        self.calls.clear();
+        self.missed.clear();
+        self.note = None;
+        self.earlier = page.earlier;
+        self.history_preview = page.preview.map(|s| plain(&s, 320));
+        self.received_snapshot = true;
+        self.snapshot_blocks(page.blocks);
+        self.open = false;
+        self.running = false;
+        self.turn_started_ms = None;
+        self.compacting = false;
+        self.failed = false;
     }
 
     fn receipt(&mut self, id: u64, accepted: bool) {
@@ -1440,9 +1797,17 @@ impl Model {
 
     fn wire_event(&mut self, e: WireEvent, out: &mut Vec<ClientLine>) -> Flow {
         match e {
+            WireEvent::Event(e @ AgentEvent::QueueTaken { id, .. }) => {
+                let flow = self.event(e);
+                if self.control && self.accepted_draft.is_some_and(|last| id <= last) {
+                    out.push(ClientLine::Command(WireCommand::Command(Command::AcceptQueuedDraft(id))));
+                }
+                return flow;
+            }
             WireEvent::Event(e) => return self.event(e),
             WireEvent::CaughtUp => out.extend(self.caught_up()),
             WireEvent::Pending { ids } => {
+                self.terminal.pending(&ids, self.ready);
                 self.offered.retain(|id, _| ids.contains(id));
                 self.requests.retain(|id, _| ids.contains(id));
                 self.answering.retain(|id| ids.contains(id));
@@ -1484,6 +1849,14 @@ impl Model {
                     format!("The agent asks for a review not offered here ({why}): answer it from another client"),
                 ),
             },
+            WireEvent::PtyOpen { id, tool } if self.control && self.wire >= terminal::PTY_WIRE => {
+                let (title, seed) = self
+                    .tool_index(&tool)
+                    .and_then(|i| self.rows[i].tool.as_ref())
+                    .map(|t| (clip(&t.title, 200), t.output.clone()))
+                    .unwrap_or_default();
+                out.extend(self.terminal.open(id, tool, title, &seed));
+            }
             // Both fall back when the handle is dropped; only the controller may say so.
             WireEvent::PtyOpen { id, .. } | WireEvent::WebSetup { id } => {
                 if self.control {
@@ -1497,6 +1870,7 @@ impl Model {
                 return Flow::Done;
             }
             WireEvent::Demoted { host, .. } => {
+                self.branch.invalidate();
                 self.control = false;
                 self.row("notice", format!("{} took control: this device now observes", clip(&host, 60)));
             }
@@ -1526,12 +1900,38 @@ impl Model {
                     .chain(q.follow_up.iter().map(|i| format!("After turn: {}", line(i))))
                     .take(MAX_QUEUE)
                     .collect();
-            }
-            AgentEvent::QueuedDropped(inputs) => {
-                for i in inputs {
-                    self.row("notice", format!("Queued message not taken by the turn: {}", clip(&i.text, 200)));
+                if self.queue.is_empty() {
+                    self.discard_pops = 0;
                 }
             }
+            AgentEvent::QueueTaken { id, input } => {
+                self.take_pending = false;
+                if id > self.received_take {
+                    self.received_take = id;
+                    if let Some(input) = input {
+                        self.restore_draft(input);
+                        self.draft_receipts.insert(self.last_draft, id);
+                        self.note = None;
+                    } else {
+                        self.accepted_draft = Some(id);
+                        self.note = Some("No queued message was returned; it may already be running".into());
+                    }
+                }
+            }
+            AgentEvent::QueuePopped(input) => {
+                if self.discard_pops > 0 {
+                    self.discard_pops -= 1;
+                } else {
+                    self.take_pending = false;
+                    self.restore_draft(input);
+                }
+            }
+            AgentEvent::QueuedDropped(inputs) => {
+                for input in inputs {
+                    self.restore_draft(input);
+                }
+            }
+            AgentEvent::Cwd(path) => self.cwd = path.to_string_lossy().into_owned(),
             AgentEvent::Jobs(jobs) => {
                 // Keep the last output on completion, but not when the agent reuses a job name.
                 let visible = Self::visible_jobs(&jobs);
@@ -1544,15 +1944,32 @@ impl Model {
                 self.jobs = jobs;
             }
             AgentEvent::JobOutput { id, tail } => {
-                let lines: Vec<String> = tail.lines().filter(|l| !l.trim().is_empty()).map(|l| plain(l, 200)).collect();
-                let from = lines.len().saturating_sub(MAX_TAIL_LINES);
+                let from = tail.ceil_char_boundary(tail.len().saturating_sub(JOB_TAIL_BYTES));
+                let lines = tail[from..].lines().filter(|l| !l.trim().is_empty()).map(|l| plain(l, 200)).collect();
                 if self.job_tail.len() < MAX_JOBS || self.job_tail.contains_key(&id) {
-                    self.job_tail.insert(id, lines[from..].to_vec());
+                    self.job_tail.insert(id, lines);
                 }
             }
             AgentEvent::Todo(v) => self.todo = serde_json::from_value(v).unwrap_or_default(),
             AgentEvent::Earlier { upto } => self.earlier = Some(upto),
-            AgentEvent::Status(s) => self.agent_status = Some(s),
+            AgentEvent::RewindPoints(points) => self.branch.points(points),
+            AgentEvent::Status(s) => {
+                if self.agent_status.as_ref().is_some_and(|old| old.session_path != s.session_path) {
+                    self.branch.invalidate();
+                    self.failed = false;
+                }
+                self.permissions = Some(s.permissions);
+                if let Some(cwd) = &s.local_dir {
+                    self.cwd.clone_from(cwd);
+                }
+                self.agent_status = Some(s);
+            }
+            AgentEvent::PermissionMode(m) => {
+                self.permissions = Some(m);
+                if self.note.as_deref().is_some_and(|n| n.starts_with("permissions: ")) {
+                    self.note = None;
+                }
+            }
             AgentEvent::Woken { jobs, notify } => {
                 let why = match (jobs, notify) {
                     (true, true) => " · a finished job and a message",
@@ -1612,19 +2029,26 @@ impl Model {
                 if !streamed || !self.tool_update(&id, |current| *current = run.clone()) {
                     self.tool_row(run);
                 }
+                if self.ready {
+                    self.watch_terminals();
+                }
             }
+            AgentEvent::PtyWaiting { id, waiting } => self.terminal.waiting(&id, waiting),
             AgentEvent::ToolOutput { id, chunk } => {
+                self.terminal.output(&id, &chunk);
                 if !self.tool_update(&id, |run| run.append(&chunk)) {
                     self.miss(id.clone(), AgentEvent::ToolOutput { id, chunk });
                 }
             }
             AgentEvent::ToolSkipped { id } => {
+                self.terminal.ended(&id, "The command was skipped");
                 self.calls.remove(&id);
                 if !self.tool_update(&id, ToolRun::skipped) {
                     self.miss(id.clone(), AgentEvent::ToolSkipped { id });
                 }
             }
             AgentEvent::ToolEnd { id, name, output } => {
+                self.terminal.ended(&id, "The command finished");
                 let call = match self.calls.remove(&id) {
                     Some(OpenCall::Running(call) | OpenCall::Preparing { call, .. }) => call,
                     None => Call::unseen(&name),
@@ -1651,6 +2075,7 @@ impl Model {
             }
             AgentEvent::Timing(timing) => self.timing(timing),
             AgentEvent::TurnStart => {
+                self.branch.invalidate();
                 self.running = true;
                 self.failed = false;
                 // The synthesized running state follows the snapshot, which can include an open prose block.
@@ -1659,6 +2084,9 @@ impl Model {
                 }
             }
             AgentEvent::TurnEnd { aborted } => {
+                if self.ready {
+                    self.terminal.ended_all("The turn ended");
+                }
                 self.running = false;
                 self.turn_started_ms = None;
                 self.open = false;
@@ -1668,6 +2096,9 @@ impl Model {
                 }
             }
             AgentEvent::Role { control, controller } => {
+                if !control {
+                    self.branch.invalidate();
+                }
                 self.control = control;
                 if let Some(c) = controller.filter(|_| !control && !self.legacy_busy) {
                     self.row("notice", format!("{} controls this session: this device observes", clip(&c.host, 60)));
@@ -1779,6 +2210,8 @@ mod tests {
     use super::*;
     use mu_base::permissions::SecretRequest;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+
+    mod pty;
 
     const LIMIT: Duration = Duration::from_secs(5);
 
@@ -1939,7 +2372,7 @@ mod tests {
 
         async fn check_before_caught_up(&mut self) -> Snapshot {
             // Its response proves that the client reduced the preceding frames, with CaughtUp still withheld.
-            self.wire(WireEvent::PtyOpen { id: 2, tool: "barrier".into() }).await;
+            self.wire(WireEvent::WebSetup { id: 2 }).await;
             assert!(matches!(self.agent.recv().await, ClientLine::Command(WireCommand::Dropped { id: 2 })));
             self.act(Action::Prompt("not yet".into())).await;
             self.until(|s| s.status.contains("not sent")).await
@@ -2694,10 +3127,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_requests_get_no_decision_and_a_pty_falls_back() {
+    async fn unsupported_requests_get_no_decision_and_a_web_setup_falls_back() {
         let mut rig = Rig::ready().await;
         rig.wire(WireEvent::Ask { id: 1, questions: vec![] }).await;
-        rig.wire(WireEvent::PtyOpen { id: 2, tool: "t".into() }).await;
+        rig.wire(WireEvent::WebSetup { id: 2 }).await;
         let s = rig.until(|s| s.rows.iter().any(|r| r.text.contains("asks a question"))).await;
         assert!(s.request.is_none());
         assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Dropped { id: 2 })));
@@ -3015,6 +3448,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observer_reads_a_child_by_job_identity_and_gets_later_model_updates() {
+        use mu_base::events::{JobKind, SubagentState};
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(WIRE, None).await;
+        rig.agent.event(AgentEvent::Role { control: false, controller: None }).await;
+        rig.wire(WireEvent::CaughtUp).await;
+        let mut job = SubagentStatus {
+            name: "review".into(),
+            agent: "reviewer".into(),
+            tools: 0,
+            last: String::new(),
+            kind: JobKind::Subagent,
+            cwd: "/project".into(),
+            task: String::new(),
+            state: SubagentState::Running,
+            started: std::time::UNIX_EPOCH,
+            ended: None,
+            delivered: false,
+            note: None,
+            session: Some("/host-only-child-path.jsonl".into()),
+            model: Some("review · demo/primary".into()),
+            ports: vec![],
+            call: None,
+            result_line: None,
+        };
+        rig.agent.event(AgentEvent::Jobs(vec![job.clone()])).await;
+        let initial = rig.until(|s| s.ready && !s.job_details.is_empty()).await;
+        assert!(!initial.control);
+        assert_eq!(initial.job_details[0].model, "review · demo/primary");
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::ChildTranscript { name: "review".into(), started_ms: 0, reply }).await;
+        let ClientLine::Host { id, call, args } = rig.agent.recv().await else { panic!("expected a child read") };
+        assert_eq!(call, CHILD_TRANSCRIPT);
+        assert_eq!(args, json!({"name":"review","started_ms":0}));
+        let data = json!({"available":true,"truncated":false,"rows":[{"role":"assistant","text":"Cache verified."}]});
+        rig.agent.send(AgentLine::HostReply { id, result: Ok(data.clone()) }).await;
+        assert_eq!(within(result).await.unwrap().unwrap(), data);
+        job.model = Some("review · demo/fallback".into());
+        rig.agent.event(AgentEvent::Jobs(vec![job])).await;
+        let updated = rig.until(|s| s.job_details[0].model == "review · demo/fallback").await;
+        assert!(!updated.control);
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::ChildTranscript { name: "/host-only-child-path.jsonl".into(), started_ms: 0, reply }).await;
+        assert!(within(result).await.unwrap().unwrap_err().contains("no longer listed"));
+    }
+
+    #[tokio::test]
     async fn job_output_survives_completion_but_not_name_reuse() {
         use mu_base::events::{JobKind, SubagentState};
         let job = |name: &str, state| SubagentStatus {
@@ -3037,19 +3517,13 @@ mod tests {
             result_line: None,
         };
         let mut rig = Rig::ready().await;
+        rig.agent.event(AgentEvent::TurnStart).await;
         rig.agent
             .event(AgentEvent::ToolStart {
                 id: "wait1".into(),
                 name: "wait".into(),
                 args: serde_json::json!({"ids":["j1"]}),
                 builtin: true,
-            })
-            .await;
-        rig.agent
-            .event(AgentEvent::ToolEnd {
-                id: "wait1".into(),
-                name: "wait".into(),
-                output: mu_base::tool::ToolOutput::ok("Timed out"),
             })
             .await;
         let mut build = job("j1", SubagentState::Running);
@@ -3059,7 +3533,20 @@ mod tests {
         worker.started += Duration::from_millis(1375);
         let jobs = vec![job("older", SubagentState::Done), build.clone(), worker.clone()];
         rig.agent.event(AgentEvent::Jobs(jobs)).await;
-        let s = rig.until(|s| !s.jobs.is_empty()).await;
+        let waiting = rig.until(|s| !s.jobs.is_empty()).await;
+        assert!(waiting.running);
+        assert_eq!(waiting.status, "working");
+        assert_eq!(only_tool(&waiting).status, crate::tools::ToolStatus::Running);
+        rig.agent
+            .event(AgentEvent::ToolEnd {
+                id: "wait1".into(),
+                name: "wait".into(),
+                output: mu_base::tool::ToolOutput::ok("Timed out"),
+            })
+            .await;
+        rig.agent.event(AgentEvent::TurnEnd { aborted: false }).await;
+        let s = rig.until(|s| !s.running).await;
+        assert_eq!(s.status, "idle");
         assert_eq!(s.jobs, ["bash j1: starting", "worker j2: starting"]);
         let poll = s.rows.last().unwrap().tool.as_ref().unwrap();
         assert_eq!(poll.status, crate::tools::ToolStatus::Done);
@@ -3073,7 +3560,10 @@ mod tests {
         assert_eq!((s.job_details[0].started_ms, s.job_details[0].duration_ms), (Some(1234), None));
         assert_eq!((s.job_details[1].started_ms, s.job_details[1].duration_ms), (Some(1375), None));
         assert_eq!(s.job_details[2].duration_ms, None);
-        rig.agent.event(AgentEvent::JobOutput { id: "j1".into(), tail: "a\n\u{1b}[2Jlast line\n\n".into() }).await;
+        let mut lines = (1..=64).map(|i| format!("retained line {i}")).collect::<Vec<_>>();
+        lines.extend(["a".into(), "\u{1b}[2Jlast line".into()]);
+        let output = lines.join("\n") + "\n\n";
+        rig.agent.event(AgentEvent::JobOutput { id: "j1".into(), tail: output }).await;
         let s = rig.until(|s| s.jobs.first().is_some_and(|j| j.contains("last line"))).await;
         assert_eq!(s.jobs, ["bash j1: [2Jlast line", "worker j2: starting"]);
         build.state = SubagentState::Done;
@@ -3086,7 +3576,8 @@ mod tests {
             .await;
         let s = rig.until(|s| s.rows.last().is_some_and(|r| r.role == "timing")).await;
         assert!(s.jobs.is_empty());
-        assert_eq!(s.job_details[0].tail, ["a", "[2Jlast line"]);
+        *lines.last_mut().unwrap() = "[2Jlast line".into();
+        assert_eq!(s.job_details[0].tail, lines);
         assert_eq!(s.job_details[0].duration_ms, Some(451));
         assert_eq!(s.job_details[1].duration_ms, Some(1690));
         assert!(only_tool(&s).live_job.is_none());
@@ -3232,6 +3723,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_permissions_follow_the_agent_and_can_change_while_a_turn_runs() {
+        let mut rig = Rig::ready().await;
+        assert_eq!(rig.until(|s| s.ready).await.permissions, "");
+        let st = StatusSnapshot { permissions: PermissionMode::Ask, ..Default::default() };
+        rig.agent.event(AgentEvent::Status(st)).await;
+        rig.until(|s| s.permissions == "ask").await;
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.until(|s| s.running).await;
+        rig.act(Action::SetPermissions(PermissionMode::Edits)).await;
+        assert!(matches!(
+            rig.agent.recv().await,
+            ClientLine::Command(WireCommand::Command(Command::SetPermissionMode(PermissionMode::Edits)))
+        ));
+        assert_eq!(rig.until(|s| s.running).await.permissions, "ask", "the agent's event decides, not the request");
+        rig.agent.event(AgentEvent::PermissionMode(PermissionMode::Edits)).await;
+        rig.until(|s| s.permissions == "edits").await;
+        rig.act(Action::ShowPermissions).await;
+        rig.until(|s| s.status.contains("permissions: edits (ask | edits | yolo)")).await;
+    }
+
+    #[tokio::test]
     async fn model_and_thinking_commands_need_control_and_follow_the_agents_status() {
         let mut rig = Rig::ready().await;
         rig.agent.event(status("low", true)).await;
@@ -3272,6 +3784,79 @@ mod tests {
         rig.until(|s| s.running).await;
         rig.act(Action::ExitMode).await;
         rig.until(|s| s.status.contains("running turn")).await;
+    }
+
+    #[tokio::test]
+    async fn branch_commands_are_typed_and_need_an_idle_controller() {
+        let mut rig = Rig::ready().await;
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::ForkSession(reply)).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::Fork))));
+        assert_eq!(within(result).await.unwrap(), Ok(()));
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::ListRewind(reply)).await;
+        assert!(within(result).await.unwrap().unwrap_err().contains("Update and restart"));
+
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.until(|s| s.running).await;
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::ForkSession(reply)).await;
+        assert!(within(result).await.unwrap().unwrap_err().contains("running turn"));
+
+        rig.agent.event(AgentEvent::TurnEnd { aborted: false }).await;
+        rig.agent.event(AgentEvent::Role { control: false, controller: None }).await;
+        rig.until(|s| !s.control && !s.running).await;
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::ForkSession(reply)).await;
+        assert!(within(result).await.unwrap().unwrap_err().contains("Not in control"));
+    }
+
+    #[tokio::test]
+    async fn rewind_selects_a_host_point_and_replaces_the_transcript_and_history_cursor() {
+        use mu_base::events::{REWIND_SNAPSHOT, RewindPoint};
+
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(WIRE, None).await;
+        rig.agent.snapshot(vec![vec![AgentEvent::user_prompt("abandoned")]], Some("snapshot:before")).await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready && s.earlier.as_deref() == Some("snapshot:before")).await;
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::ListRewind(reply)).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::ListRewind))));
+        rig.agent
+            .event(AgentEvent::RewindPoints(vec![
+                RewindPoint { id: "old-prompt".into(), text: "An older question".into(), reply: false },
+                RewindPoint { id: "old-reply".into(), text: "An older answer".into(), reply: true },
+            ]))
+            .await;
+        let choices = within(result).await.unwrap().unwrap();
+        assert_eq!(
+            choices.iter().map(|p| (p.id.as_str(), p.reply)).collect::<Vec<_>>(),
+            [("old-reply", true), ("old-prompt", false),]
+        );
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::Rewind { id: choices[0].id.clone(), reply }).await;
+        assert!(
+            matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::Rewind(id))) if id == "old-reply")
+        );
+        assert_eq!(within(result).await.unwrap(), Ok(()));
+        assert_eq!(rig.state.borrow().rows[0].text, "abandoned", "only the agent can confirm a reset");
+
+        rig.agent
+            .send(AgentLine::Pushed {
+                name: REWIND_SNAPSHOT.into(),
+                data: json!({"blocks": [[AgentEvent::Text("An older answer".into())]], "earlier": "snapshot:after"}),
+            })
+            .await;
+        let reset = rig.until(|s| s.earlier.as_deref() == Some("snapshot:after")).await;
+        assert!(reset.ready && reset.control && !reset.running);
+        assert_eq!(reset.rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["An older answer"]);
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::Rewind { id: choices[1].id.clone(), reply }).await;
+        assert!(within(result).await.unwrap().unwrap_err().contains("conversation changed"));
     }
 
     #[tokio::test]

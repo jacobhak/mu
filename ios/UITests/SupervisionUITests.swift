@@ -59,7 +59,50 @@ final class SupervisionUITests: XCTestCase {
         shot("43-job-stopped")
     }
 
-    func testReviewShowsLiveAndFinalJobDurations() {
+    func testBackgroundJobStaysVisibleAfterTheAgentGoesIdle() {
+        app.launch()
+        let sample = app.buttons["sampleWorkspace"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 20))
+        sample.tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        search.tap()
+        search.typeText("Cursor pagination for /orders")
+        let agent = app.cells["agent-orders-pagination"]
+        XCTAssertTrue(agent.waitForExistence(timeout: 20))
+        XCTAssertTrue(agent.label.contains("Needs you"), agent.label)
+        agent.tap()
+
+        let details = app.buttons["approvalDetails"]
+        XCTAssertTrue(details.waitForExistence(timeout: 15))
+        details.tap()
+        app.buttons["allowDetail"].tap()
+        let done = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@", "Both tests pass")).firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 30))
+        let send = app.buttons.matching(NSPredicate(format: "identifier == 'send' AND label == 'Send'")).firstMatch
+        XCTAssertTrue(send.waitForExistence(timeout: 10), "The composer still thinks there is an active turn")
+        XCTAssertFalse(app.activityIndicators["sessionActivity"].exists, "The job makes the session look busy")
+        XCTAssertFalse(app.buttons["interrupt"].exists)
+
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
+        if phone {
+            app.navigationBars["Cursor pagination for /orders"].buttons.firstMatch.tap()
+        }
+        XCTAssertTrue(agent.waitForExistence(timeout: 15))
+        let idle = NSPredicate(format: "label CONTAINS %@", ", Idle,")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: idle, object: agent)], timeout: 15),
+                       .completed, "The agents list still shows the background-only session as working: \(agent.label)")
+        shot("46-background-job-idle-list")
+
+        if phone { agent.tap() }
+        openJobs()
+        XCTAssertTrue(app.cells["job-dev-server"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["1 running · 1 finished"].exists)
+        shot("47-idle-with-running-job")
+    }
+
+    func testInspectorShowsLiveAndFinalJobDurations() {
         app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
         app.launch()
         openJobs()
@@ -135,11 +178,93 @@ final class SupervisionUITests: XCTestCase {
         XCTAssertEqual(output.value as? String, text)
     }
 
+    func testJobsAndUsageAliasesOpenTheRequestedInspectorTab() {
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
+        app.launch()
+        let input = app.textViews["input"]
+        let send = app.buttons["send"]
+        let tabs = app.segmentedControls["inspectionSegments"]
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        input.tap()
+        input.typeText("/jobs")
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: send)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+        send.tap()
+        let jobs = app.tables["inspectionJobs"]
+        XCTAssertTrue(jobs.cells["job-dev-server"].waitForExistence(timeout: 15))
+        XCTAssertTrue(tabs.buttons["Jobs"].isSelected)
+        XCTAssertFalse(app.tables["inspectionReview"].exists)
+
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            app.buttons["closeInspection"].tap()
+        } else {
+            app.navigationBars["Cursor pagination for /orders"].buttons.firstMatch.tap()
+        }
+        XCTAssertTrue(jobs.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("/usage")
+        send.tap()
+        let usage = app.tables["inspectionUsage"]
+        XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 15))
+        XCTAssertTrue(tabs.buttons["Usage"].isSelected)
+        XCTAssertFalse(app.tables["inspectionReview"].exists)
+    }
+
+    func testReadsChildTranscriptWithLiveModelChangeAndLongRetainedJobOutput() {
+        app.launchArguments = ["-MuSampleAgent", "work-inspection"]
+        app.launch()
+        openJobs()
+        let child = app.cells["job-scan-cache"]
+        XCTAssertTrue(child.waitForExistence(timeout: 15))
+        XCTAssertTrue(child.label.contains("scout · demo/primary"), child.label)
+        child.tap()
+        let transcriptButton = app.buttons["openSubagentTranscript"]
+        XCTAssertTrue(transcriptButton.waitForExistence(timeout: 5))
+        transcriptButton.tap()
+
+        let transcript = app.tables["subagentTranscript"]
+        let actualModel = transcript.cells["subagentModel"]
+        XCTAssertTrue(actualModel.waitForExistence(timeout: 10))
+        XCTAssertTrue(actualModel.label.contains("Actual model"), actualModel.label)
+        XCTAssertTrue(actualModel.label.contains("scout · demo/primary"), actualModel.label)
+        let first = transcript.cells.matching(NSPredicate(format: "label CONTAINS %@", "I found the cache invalidation path.")).firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["stopJob"].exists, "The transcript must not offer job controls")
+        shot("48-child-primary-model")
+
+        let refresh = app.buttons["refreshSubagentTranscript"]
+        refresh.tap()
+        let changed = NSPredicate(format: "label CONTAINS %@", "scout · demo/fallback")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: changed, object: actualModel)], timeout: 10),
+                       .completed, "the already-open transcript did not follow the child's model: \(actualModel.label)")
+        XCTAssertFalse(actualModel.label.contains("demo/primary"))
+        let reply = transcript.cells.matching(NSPredicate(format: "label CONTAINS %@", "Cache invalidation verified after failover.")).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        shot("49-child-fallback-model")
+
+        app.navigationBars["Subagent transcript"].buttons.matching(
+            NSPredicate(format: "identifier != %@", "refreshSubagentTranscript")).firstMatch.tap()
+        let header = app.staticTexts["jobHeader"]
+        XCTAssertTrue(header.waitForExistence(timeout: 10))
+        XCTAssertTrue(header.label.contains("scout · demo/fallback"), header.label)
+        app.navigationBars["scan-cache"].buttons.firstMatch.tap()
+        let build = app.cells["job-compile-checks"]
+        XCTAssertTrue(build.waitForExistence(timeout: 10))
+        build.tap()
+        let output = app.textViews["jobOutput"]
+        XCTAssertTrue(output.waitForExistence(timeout: 10))
+        let text = output.value as? String ?? ""
+        XCTAssertTrue(text.contains("Check 001: passed"), "Inspecting retained output lost lines before the latest 40")
+        XCTAssertTrue(text.contains("Check 072: passed") && text.contains("All 72 checks passed."))
+        shot("50-long-retained-job-output")
+    }
+
     private func openJobs() {
-        let review = app.buttons["review"]
-        XCTAssertTrue(review.waitForExistence(timeout: 15))
+        let changes = app.buttons["review"]
+        XCTAssertTrue(changes.waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["jobsAttention"].exists)
-        review.tap()
+        changes.tap()
         app.segmentedControls["inspectionSegments"].buttons["Jobs"].tap()
     }
 

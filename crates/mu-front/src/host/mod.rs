@@ -11,6 +11,8 @@
 //!
 //! Values the host sends unasked arrive as `Pushed`.
 
+pub mod agent_defaults;
+pub mod agent_message;
 pub mod chatgpt;
 pub mod complete;
 pub mod completion;
@@ -19,9 +21,11 @@ pub mod credential;
 pub mod custom;
 pub mod cwd;
 pub mod dependencies;
+pub mod diagnostics;
 pub mod endpoint;
 pub mod files;
 pub mod gateway_login;
+pub mod github;
 pub mod history;
 pub mod images;
 pub mod keys;
@@ -29,14 +33,18 @@ pub mod mcp;
 pub mod mcp_login;
 pub mod memory;
 pub mod models;
+pub mod permissions;
 pub mod plans;
 pub mod remote;
+pub mod remotes;
 pub mod review;
+pub mod schedule;
 pub mod sessions;
 pub mod startup;
 pub mod state;
 pub mod usage;
 pub mod web;
+pub mod work_inspection;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;

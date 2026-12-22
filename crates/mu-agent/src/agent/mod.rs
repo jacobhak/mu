@@ -726,11 +726,13 @@ impl Agent {
             | Command::Interrupt(_)
             | Command::FollowUp(_)
             | Command::PopQueue
+            | Command::TakeNewestQueued(_)
             | Command::Cancel
             | Command::Stop => {
                 unreachable!("queue and stop commands are handled above")
             }
             Command::From { .. } => unreachable!("split above"),
+            Command::AcceptQueuedDraft(_) => {}
             Command::Prompt(t) => drive(self.turn(Some(t)), q).await,
             Command::Retry => drive(self.retry(), q).await,
             Command::EnsureSession => {

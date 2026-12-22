@@ -17,8 +17,6 @@ pub(super) enum UiMsg {
         text: String,
         ghost: String,
     },
-    /// A scheduled prompt reached its deadline; the app decides when it goes out.
-    ScheduleDue(u64),
     /// The host answered a call that took a while (`App::host_call`): what to do with the reply.
     Host(Box<dyn FnOnce(&mut App)>),
 }
@@ -32,7 +30,6 @@ impl App {
                 Ok(n) => self.notice(&n),
                 Err(e) => self.error(&format!("copy failed: {e}")),
             },
-            UiMsg::ScheduleDue(id) => self.on_schedule_due(id),
             UiMsg::Host(then) => then(self),
             UiMsg::ClipboardImage(r) => match r {
                 Ok(Some(_)) if self.typing() => self.notice("image paste ignored while typing"),

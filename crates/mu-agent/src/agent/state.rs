@@ -87,6 +87,7 @@ pub(super) struct Inbox {
     pub(super) tool_cancel: CancellationToken,
     /// An `Interrupt` arrived and its steering text has not been taken yet: calls not started are skipped.
     pub(super) urgent: bool,
+    pub(super) queue_serial: u64,
     /// A `/compact [focus]` queued mid-turn; runs at the next tool-round boundary (or turn end).
     pub(super) compact: Option<Option<String>>,
     /// A `/model <sel>` queued mid-turn; applies at the next step boundary (or turn end).
@@ -101,11 +102,12 @@ pub(super) type SharedInbox = Rc<RefCell<Inbox>>;
 pub(super) struct Queued {
     pub(super) input: UserInput,
     pub(super) origin: Option<u64>,
+    pub(super) serial: u64,
 }
 
 impl<T: Into<UserInput>> From<T> for Queued {
     fn from(input: T) -> Self {
-        Self { input: input.into(), origin: None }
+        Self { input: input.into(), origin: None, serial: 0 }
     }
 }
 
@@ -117,6 +119,7 @@ pub(super) fn new_inbox() -> SharedInbox {
         stop: false,
         tool_cancel: CancellationToken::new(),
         urgent: false,
+        queue_serial: 0,
         compact: None,
         model: None,
         steer_notify: Rc::new(tokio::sync::Notify::new()),

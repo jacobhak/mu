@@ -20,3 +20,37 @@ pub struct WriteFile {
     pub path: PathBuf,
     pub text: String,
 }
+
+pub const PARKED_PLANS: &str = "parked_plans";
+pub const PARKED_PLAN: &str = "parked_plan";
+pub const PARKED_PLANS_WIRE: u32 = 46;
+pub const PLAN_TEXT_LIMIT: usize = 64 << 10;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedPlanRow {
+    pub id: String,
+    pub title: String,
+    pub mode: String,
+    pub updated: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedPlanList {
+    pub rows: Vec<ParkedPlanRow>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParkedPlanArgs {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedPlanDetail {
+    pub row: ParkedPlanRow,
+    pub content: String,
+    pub note: String,
+    pub stale: bool,
+    pub git: bool,
+}

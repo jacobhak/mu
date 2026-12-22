@@ -57,10 +57,15 @@ final class ConversationFlowUITests: XCTestCase {
         app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
         app.launch()
         let turn = app.staticTexts["turnElapsed"]
-        let job = app.tables["transcript"].staticTexts.matching(NSPredicate(
+        let transcript = app.tables["transcript"]
+        let summary = transcript.buttons["backgroundJobsToggle"]
+        let job = transcript.staticTexts.matching(NSPredicate(
             format: "identifier == 'liveJobElapsed' AND label CONTAINS 'dev-server'"
         )).firstMatch
         XCTAssertTrue(turn.waitForExistence(timeout: 20))
+        XCTAssertTrue(summary.appears(timeout: 10))
+        reveal(summary, in: transcript, olderFirst: false)
+        summary.tap()
         XCTAssertTrue(job.waitForExistence(timeout: 10))
         XCTAssertFalse((turn.value as? String ?? "").contains("Estimated"))
         XCTAssertFalse((job.value as? String ?? "").contains("Estimated"))
@@ -149,8 +154,9 @@ final class ConversationFlowUITests: XCTestCase {
         shot("present-3-portrait-page")
         portrait.swipeLeft()
         let toggle = table.buttons["togglePresentedReport"]
-        XCTAssertTrue(toggle.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        reveal(toggle, in: table, olderFirst: false)
         toggle.tap()
+        XCTAssertTrue(toggle.hasValue("expanded", timeout: 10))
         let figure = table.buttons.matching(NSPredicate(format: "identifier == 'presentedImage' AND label == 'Six latency runs'")).firstMatch
         let read = table.buttons["openPresentedReport"]
         reveal(figure, in: table, olderFirst: false)
@@ -339,15 +345,23 @@ final class ConversationFlowUITests: XCTestCase {
     private func reconnectAtLatest() {
         let table = app.tables["transcript"]
         let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Which strategy'")).firstMatch
+        func checkReply() {
+            // The question can appear before the transcript has laid out its cells.
+            let visible = NSPredicate { _, _ in
+                guard let frame = try? reply.snapshot().frame else { return false }
+                return !frame.isEmpty && table.frame.intersects(frame) && frame.maxY <= table.frame.maxY + 1
+            }
+            let ready = XCTNSPredicateExpectation(predicate: visible, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, "the decision dock obscures the latest reply")
+            XCTAssertTrue(reply.isHittable)
+        }
         XCTAssertTrue(app.buttons["minimizeQuestion"].waitForExistence(timeout: 20))
-        XCTAssertTrue(reply.isHittable)
+        checkReply()
         shot("35-initial")
-        XCTAssertLessThanOrEqual(reply.frame.maxY, table.frame.maxY + 1, "the decision dock obscures the latest reply")
         XCUIDevice.shared.press(.home)
         app.activate()
         XCTAssertTrue(app.buttons["attach"].wait(for: \.isEnabled, toEqual: true, timeout: 15))
-        XCTAssertTrue(reply.isHittable, "reconnect started above the current reply")
-        XCTAssertLessThanOrEqual(reply.frame.maxY, table.frame.maxY + 1)
+        checkReply()
         XCTAssertFalse(app.buttons["latest"].exists)
         shot("35-reconnected")
     }
@@ -371,26 +385,90 @@ final class ConversationFlowUITests: XCTestCase {
     func testLiveJobTail() {
         app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
         app.launch()
-        let card = app.buttons["liveJobToggle"]
-        XCTAssertTrue(card.appears(timeout: 20))
+        let table = app.tables["transcript"]
+        let summary = table.buttons["backgroundJobsToggle"]
+        let card = table.buttons["liveJobToggle"]
+        let output = table.textViews["transcriptJobOutput"]
+        XCTAssertTrue(summary.appears(timeout: 20))
+        reveal(summary, in: table, olderFirst: false)
+        summary.tap()
+        reveal(card, in: table, olderFirst: false)
         XCTAssertTrue(card.label.contains("dev-server"))
-        let output = app.tables["transcript"].textViews.matching(NSPredicate(format: "value CONTAINS 'limit=500'")).firstMatch
-        XCTAssertTrue(output.appears(timeout: 5))
-        XCTAssertFalse((output.value as? String ?? "").contains("listening on"))
+        XCTAssertFalse(output.exists)
         card.tap()
         XCTAssertEqual(card.value as? String, "expanded")
-        XCTAssertTrue((output.value as? String ?? "").contains("listening on"))
-        XCTAssertTrue(app.tables["transcript"].frame.contains(CGPoint(x: output.frame.midX, y: output.frame.midY)))
+        XCTAssertTrue(output.appears(timeout: 5))
+        let retained = output.value as? String ?? ""
+        XCTAssertTrue(retained.contains("$ cargo run"))
+        XCTAssertTrue(retained.contains("listening on"))
+        XCTAssertTrue(retained.contains("limit=500"))
         shot("34-live-job")
         cycleDetail(keyboard: true)
         app.typeKey(.downArrow, modifierFlags: [.command, .control])
+        XCTAssertEqual(summary.value as? String, "expanded")
         XCTAssertEqual(card.value as? String, "collapsed")
+        XCTAssertFalse(output.exists)
         cycleDetail(keyboard: true)
         app.typeKey(.downArrow, modifierFlags: [.command, .control])
         XCTAssertEqual(card.value as? String, "expanded")
-        reveal(card, in: app.tables["transcript"], olderFirst: false)
-        card.tap()
-        XCTAssertEqual(card.value as? String, "collapsed")
+        XCTAssertTrue(output.exists)
+        cycleDetail(keyboard: true)
+        app.typeKey(.downArrow, modifierFlags: [.command, .control])
+        XCTAssertEqual(summary.value as? String, "collapsed")
+        XCTAssertFalse(card.exists)
+    }
+
+    func testFourBackgroundJobsStayCompact() {
+        app.launchArguments = ["-MuSampleAgent", "background-checks"]
+        app.launch()
+        let table = app.tables["transcript"]
+        let summary = table.buttons["backgroundJobsToggle"]
+        let jobs = table.buttons.matching(identifier: "liveJobToggle")
+        let output = table.textViews["transcriptJobOutput"]
+        let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'You can review the release notes'")).firstMatch
+        XCTAssertTrue(summary.appears(timeout: 20))
+        XCTAssertEqual(summary.label, "Background jobs · 4 running")
+        XCTAssertEqual(summary.value as? String, "collapsed")
+        XCTAssertLessThanOrEqual(summary.frame.height, 52)
+        XCTAssertTrue(reply.isHittable, "The jobs obscured the last reply")
+        XCTAssertGreaterThan(reply.frame.width, 160, "The reply needs enough room to render its text")
+        XCTAssertEqual(jobs.count, 0)
+        XCTAssertFalse(output.exists)
+        shot("background-jobs-1-collapsed")
+
+        summary.tap()
+        XCTAssertEqual(summary.value as? String, "expanded")
+        XCTAssertEqual(jobs.count, 4)
+        for (i, job) in jobs.allElementsBoundByIndex.enumerated() {
+            XCTAssertEqual(job.label, "bg_\(41 + i) · Running")
+            XCTAssertEqual(job.value as? String, "collapsed")
+            XCTAssertLessThanOrEqual(job.frame.height, 52)
+            if i > 0 { XCTAssertLessThanOrEqual(job.frame.minY - jobs.element(boundBy: i - 1).frame.minY, 54) }
+        }
+        XCTAssertFalse(output.exists)
+        shot("background-jobs-2-list")
+
+        let first = jobs.matching(NSPredicate(format: "label BEGINSWITH 'bg_41'")).firstMatch
+        let second = jobs.matching(NSPredicate(format: "label BEGINSWITH 'bg_42'")).firstMatch
+        first.tap()
+        XCTAssertTrue(output.appears(timeout: 5))
+        XCTAssertEqual(first.value as? String, "expanded")
+        XCTAssertEqual(second.value as? String, "collapsed")
+        let retained = output.value as? String ?? ""
+        XCTAssertTrue(retained.contains("$ cargo test --workspace --locked --all-features"))
+        XCTAssertTrue(retained.contains("Resolving test targets"))
+        XCTAssertTrue(retained.contains("Processing targets"))
+        shot("background-jobs-3-output")
+
+        XCTAssertTrue(summary.isHittable)
+        summary.tap()
+        XCTAssertEqual(jobs.count, 0)
+        XCTAssertFalse(output.exists)
+        summary.tap()
+        XCTAssertEqual(first.value as? String, "expanded", "Folding the group reset the individual job")
+        XCTAssertEqual(second.value as? String, "collapsed")
+        first.tap()
+        XCTAssertFalse(output.exists)
     }
 
     private func sameJobGroup() {
@@ -585,8 +663,9 @@ final class ConversationFlowUITests: XCTestCase {
                         file: StaticString = #filePath, line: UInt = #line) {
         // The dock can cover most of the table while an approval is pending.
         var visible = table.frame
-        let dockTop = app.otherElements["sessionDock"].frame.minY
-        let height = max(0, dockTop - visible.minY) / visible.height
+        let dock = app.otherElements["sessionDock"]
+        let bottom = dock.exists && !dock.frame.isEmpty ? min(dock.frame.minY, visible.maxY) : visible.maxY
+        let height = max(0, bottom - visible.minY) / visible.height
         visible.size.height *= height
         func shown() -> Bool {
             guard let frame = try? element.snapshot().frame else { return false }

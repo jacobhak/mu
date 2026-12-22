@@ -54,6 +54,8 @@ pub struct Attention {
     pub clients: Vec<ClientInfo>,
     /// A turn runs.
     pub running: bool,
+    /// At least one background job is queued or running.
+    pub jobs_active: bool,
     /// State encryption is on and nothing has unlocked it yet.
     pub locked: bool,
 }
@@ -63,6 +65,7 @@ static ATTENTION: std::sync::Mutex<Attention> = std::sync::Mutex::new(Attention 
     client: None,
     clients: Vec::new(),
     running: false,
+    jobs_active: false,
     locked: false,
 });
 
@@ -158,13 +161,19 @@ fn set_attention_fields(rec: &mut Value, a: &Attention) {
             }
         }
     }
-    match a.running {
+    // Restart and older readers use `running` for either a turn or active jobs.
+    match a.running || a.jobs_active {
         true => rec["running"] = json!(true),
         false => {
             if let Some(o) = rec.as_object_mut() {
                 o.remove("running");
             }
         }
+    }
+    if a.jobs_active && !a.running {
+        rec["background_only"] = json!(true);
+    } else if let Some(o) = rec.as_object_mut() {
+        o.remove("background_only");
     }
 }
 
@@ -267,6 +276,7 @@ pub(super) struct LiveRecord {
     client: Option<ClientInfo>,
     clients: Vec<ClientInfo>,
     running: bool,
+    background_only: bool,
 }
 
 fn record_path(session: &Path) -> Option<PathBuf> {
@@ -325,6 +335,7 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
         client: serde_json::from_value(v["client"].clone()).ok(),
         clients: serde_json::from_value(v["clients"].clone()).unwrap_or_default(),
         running: v["running"].as_bool().unwrap_or(false),
+        background_only: v["background_only"].as_bool().unwrap_or(false),
     })
 }
 
@@ -385,6 +396,15 @@ pub fn live_sessions_in(run_dir: &Path) -> Vec<LiveSession> {
 /// `live_sessions` without opening any session file: `parent` is only what the record names.
 pub fn live_sessions_without_header_parents() -> Vec<LiveSession> {
     scan_records(&paths::profile_home().join("run")).map(|r| into_live(r, |_| None)).collect()
+}
+
+/// Live sessions and whether each has an active turn, without opening session files.
+/// Older owners do not distinguish background-only work; use their `running` flag as written.
+pub fn live_sessions_with_turn_state() -> impl Iterator<Item = (LiveSession, bool)> {
+    scan_records(&paths::profile_home().join("run")).map(|r| {
+        let turn_running = r.running && !r.background_only;
+        (into_live(r, |_| None), turn_running)
+    })
 }
 
 pub type LiveAgent = (LiveSession, Option<String>, Option<Build>);

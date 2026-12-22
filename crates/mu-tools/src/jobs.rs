@@ -1933,13 +1933,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_subagent_job_records_its_task_and_session_path() {
-        let base = std::env::temp_dir().join(format!("mu-jobs-session-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&base).unwrap();
-        let exe = base.join("fake-mu");
-        let script = "#!/bin/sh\ncat <<'EOF'\n{\"type\":\"session\",\"path\":\"/s/child.jsonl\"}\n{\"type\":\"result\",\"text\":\"ok\"}\nEOF\n";
-        mu_testutil::write_executable(&exe, script);
-        let h = handle();
+    async fn a_subagent_job_reports_its_model_changes_live_and_on_reconnect() {
+        use mu_base::catchup::Catchup;
+        use mu_base::wire::{AgentLine, WireEvent, from_line};
+
+        let (base, exe) = fake_child(
+            r#"cat <<'EOF'
+{"type":"session","path":"/s/child.jsonl"}
+{"type":"model","label":"scout · a/primary"}
+{"type":"model","label":"scout · b/fallback"}
+{"type":"result","text":"ok"}
+EOF
+"#,
+        );
+        let (wake, _) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let h = JobsHandle::new(wake, events);
         tokio::task::LocalSet::new()
             .run_until(async {
                 h.spawn(
@@ -1952,7 +1961,10 @@ pub(crate) mod tests {
                     base.join("artifacts"),
                     SpawnOpts { call: Some("call-1".into()), ..SpawnOpts::default() },
                 );
-                assert_eq!(h.finished().await.len(), 1);
+                assert_eq!(
+                    h.wait_ready(&[], &CancellationToken::new(), &CancellationToken::new()).await,
+                    WaitReady::Ready(vec!["A".into()])
+                );
             })
             .await;
         let snap = h.snapshot();
@@ -1961,6 +1973,31 @@ pub(crate) mod tests {
         assert_eq!(snap[0].call.as_deref(), Some("call-1"), "the job knows the call that started it");
         assert_eq!(snap[0].result_line.as_deref(), Some("ok"), "the first line of the result");
         assert_eq!((snap[0].cwd.as_path(), snap[0].state.clone()), (base.as_path(), SubagentState::Done));
+        assert_eq!(snap[0].model.as_deref(), Some("scout · b/fallback"));
+        assert!(h.status(Some("A"), 0).unwrap().contains("\nmodel: scout · b/fallback\n"));
+
+        let read_model = |line: &str| match from_line::<AgentLine>(line).unwrap() {
+            AgentLine::Event(WireEvent::Event(AgentEvent::Jobs(rows))) => {
+                rows.into_iter().find(|row| row.name == "A").and_then(|row| row.model.map(|model| (row.state, model)))
+            }
+            _ => None,
+        };
+        let mut catchup = Catchup::new();
+        let mut live = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let Some(model) = read_model(&catchup.event(event)) {
+                assert_eq!(catchup.snapshot_state(false).iter().find_map(|line| read_model(line)), Some(model.clone()));
+                live.push(model);
+            }
+        }
+        assert_eq!(
+            live,
+            [
+                (SubagentState::Running, "scout · a/primary".to_string()),
+                (SubagentState::Running, "scout · b/fallback".to_string()),
+                (SubagentState::Done, "scout · b/fallback".to_string()),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -21,7 +21,7 @@ impl Terminal {
             | AgentEvent::Approve { .. }
             | AgentEvent::Review { .. }
             | AgentEvent::WebSetup { .. } => return Some(event),
-            AgentEvent::To { .. } => return Some(event),
+            AgentEvent::To { .. } | AgentEvent::Rewound => return Some(event),
             AgentEvent::PtyOpen { .. }
             | AgentEvent::QueuePopped(_)
             | AgentEvent::QueuedDropped(_)

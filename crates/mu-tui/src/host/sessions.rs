@@ -69,6 +69,7 @@ pub(super) fn register(r: &mut Registry) {
     r.add(NEW_AGENT, new_agent);
     r.add(REMOTE_MAINTAIN, remote_maintain);
     r.add("mobile_recent", super::mobile_recent::mobile_recent);
+    r.add(mu_front::host::sessions::SESSION_ARCHIVE, session_archive);
 }
 
 thread_local! {
@@ -85,6 +86,22 @@ fn recent_sessions(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 .await
                 .unwrap_or_default())
         }
+    })
+}
+
+fn session_archive(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+    use mu_front::host::sessions::{ArchiveArgs, session_archive};
+
+    pending(args, |args: ArchiveArgs| async move {
+        tokio::task::spawn_blocking(move || {
+            session_archive(&mu_common::paths::Home::from_env(), args, |path| {
+                let info = list::info(Path::new(path))?;
+                let title = info.title.filter(|title| !title.trim().is_empty()).unwrap_or(info.first_prompt);
+                Some((title, info.cwd?.to_str()?.to_owned()))
+            })
+        })
+        .await
+        .map_err(|e| format!("cannot read the session archive: {e}"))?
     })
 }
 

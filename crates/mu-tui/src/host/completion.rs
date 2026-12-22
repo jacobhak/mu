@@ -74,20 +74,32 @@ fn expand(l: &Rc<Local>, args: serde_json::Value) -> Answer {
 
 fn skills(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
+        let cwd = l.cwd();
         Ok(l.ctx()
             .skills
             .iter()
-            .map(|s| SkillRow { name: s.name.clone(), hidden: s.hidden, description: s.description.clone() })
+            .map(|s| SkillRow {
+                name: mu_base::secrets::redact(&s.name, &cwd).text,
+                hidden: s.hidden,
+                description: mu_base::secrets::redact(&s.description, &cwd).text,
+            })
             .collect::<Vec<_>>())
     })
 }
 
 fn plugins(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |(): ()| {
+        let cwd = l.cwd();
+        let safe = |text: &str| mu_base::secrets::redact(text, &cwd).text;
         Ok(l.plugins
             .status()
             .into_iter()
-            .map(|(name, label, running, extra)| PluginRow { name, label, running, extra })
+            .map(|(name, label, running, extra)| PluginRow {
+                name: safe(&name),
+                label: safe(&label),
+                running,
+                extra: safe(&extra),
+            })
             .collect::<Vec<_>>())
     })
 }

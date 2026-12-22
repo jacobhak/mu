@@ -36,6 +36,29 @@ final class AppModel {
     }
     #endif
 
+    /// A second client for a move's destination; the app's own connection stays as it is until `adopt`.
+    func destinationClient(for saved: SavedConnection?) throws -> MobileClient {
+        #if DEBUG
+        if saved == nil { return try MobileClient.sampleStagingWorkspace() }
+        #endif
+        guard let saved else { throw MobileError.Failed(message: "Choose a saved connection") }
+        guard var stored = try IdentityStore.load() else {
+            throw MobileError.Failed(message: "This device has no SSH key yet")
+        }
+        defer { stored.wipe() }
+        let client = try MobileClient.fromKey(data: stored, passphrase: nil)
+        _ = try client.connect(host: saved.host, port: saved.port, user: saved.user, pin: saved.pin, profile: saved.profile)
+        return client
+    }
+
+    /// Makes a client the app's connection, after a move, and lets go of the one it replaces.
+    func adopt(_ replacement: MobileClient, sample: Bool) {
+        let previous = client
+        client = replacement
+        isDemo = sample
+        queue.async { previous?.disconnect() }
+    }
+
     func leaveSample() {
         guard isDemo else { return }
         client = nil

@@ -351,6 +351,36 @@ fn a_host_only_connection_answers_host_calls_and_creates_no_session_or_owner_rec
 }
 
 #[test]
+fn a_typed_host_launch_starts_an_agent_with_the_requested_options() {
+    use mu_front::host::sessions::NEW_AGENT;
+
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    std::fs::write(
+        home.join("auth.json"),
+        r#"{"version":1,"providers":{"anthropic":{"key":"test-key","baseUrl":"http://127.0.0.1:1"}}}"#,
+    )
+    .unwrap();
+    let mut host = HostProc::start(&home, &cwd);
+    host.hello(true);
+    let model = "anthropic/claude-sonnet-5-5";
+    let args = json!({"local": {"model": model, "thinking": "high", "permissions": "ask"}});
+    let result = host.call(1, NEW_AGENT, args);
+    let id = result["Ok"]["id"].as_str().unwrap_or_else(|| panic!("launch failed: {result}"));
+    assert_eq!(result["Ok"]["cwd"], json!(cwd.path().canonicalize().unwrap()));
+    host.send(json!("detach"));
+
+    let mut agent = HostProc::spawn(mu(&home, &cwd).args(["attach", "--stdio", id]));
+    assert!(agent.hello(false)["hello"].is_object());
+    let status = (0..32)
+        .find_map(|_| agent.next()?.get("event")?.get("Event")?.get("Status").cloned())
+        .expect("the agent reports its status");
+    assert_eq!(status["model_id"], model);
+    assert_eq!(status["thinking"], "high");
+    assert_eq!(status["permissions"], "ask");
+    assert!(mu(&home, &cwd).args(["agent", "stop", id]).output().unwrap().status.success());
+}
+
+#[test]
 fn host_only_streams_ignore_reliable_messages() {
     let (home, cwd) = (home(), mu_testutil::tmp());
     let mut host = HostProc::start(&home, &cwd);
@@ -442,6 +472,51 @@ fn a_different_wire_number_is_refused() {
     assert_eq!(host.ends_within(Duration::from_secs(5)), Some(1));
 }
 
+#[test]
+fn the_session_archive_searches_across_projects_and_pages_past_recent_history() {
+    use mu_front::host::sessions::{ArchivePage, SESSION_ARCHIVE};
+    use std::time::UNIX_EPOCH;
+
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let write = |folder: &str, id: &str, project: &str, title: &str, seconds| {
+        let dir = home.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("2026-11-30T10-00-00_{id}.jsonl"));
+        let mut file = std::fs::File::create(path).unwrap();
+        writeln!(file, "{}", json!({"type":"title", "title":title})).unwrap();
+        writeln!(file, "{}", json!({"type":"session", "cwd":project})).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+    };
+    for i in 0..103 {
+        write("sessions/active-project", &format!("recent-{i:03}"), "/work/active", "Recent work", 20);
+    }
+    write("sessions/old-project", "v1", "/work/old-project", "Database migration", 10);
+    write("profiles/private/sessions/secret", "secret", "/work/old-project", "Database migration", 30);
+
+    let mut host = HostProc::start(&home, &cwd);
+    assert!(host.hello(true).get("hello").is_some());
+    let mut page = |id, query, cursor: Option<String>| -> ArchivePage {
+        let result = host.call(id, SESSION_ARCHIVE, json!({"query":query,"cursor":cursor}));
+        serde_json::from_value(result["Ok"].clone()).unwrap_or_else(|_| panic!("{result}"))
+    };
+    let first = page(1, "", None);
+    assert_eq!(first.rows.len(), 40);
+    assert_eq!(first.rows[0].id, "recent-000");
+    let second = page(2, "", first.next_cursor);
+    assert_eq!(second.rows.len(), 40);
+    assert_eq!(second.rows[0].id, "recent-040", "equal timestamps must not skip rows");
+    let third = page(3, "", second.next_cursor);
+    assert_eq!(third.rows.len(), 24);
+    assert_eq!(third.rows[0].id, "recent-080");
+    assert_eq!(third.rows.last().unwrap().id, "v1");
+    assert!(third.next_cursor.is_none());
+
+    let found = page(4, "DATABASE old-project v1", None);
+    assert_eq!(found.rows.len(), 1);
+    assert_eq!(found.rows[0], *third.rows.last().unwrap());
+    assert!(found.next_cursor.is_none());
+}
+
 /// An owner record with its session in `profile_home`, live while the returned lock is held.
 fn live_record(
     profile_home: &Path,
@@ -525,7 +600,14 @@ fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
     let _records = [
         live_record(&home, "idle", "agent", None, true, json!({"started":at(0), "client":client})),
         live_record(&home, "running", "tui", Some("A title"), true, json!({"started":at(1), "running":true})),
-        live_record(&home, "waiting", "tui", None, true, json!({"started":at(2), "running":true, "waiting":true})),
+        live_record(
+            &home,
+            "waiting",
+            "tui",
+            None,
+            true,
+            json!({"started":at(2), "running":true, "background_only":true, "waiting":true}),
+        ),
         live_record(
             &home,
             "locked",

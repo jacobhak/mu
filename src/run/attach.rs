@@ -180,6 +180,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
         let host: Rc<dyn Host> = host;
         Ok(mu_tui::app::run(mu_tui::app::AppInit {
             host,
+            schedule: Default::default(),
             move_source: source,
             cmd_tx,
             ev_rx,
