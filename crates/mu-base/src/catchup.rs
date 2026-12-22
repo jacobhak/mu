@@ -167,6 +167,11 @@ impl Catchup {
             AgentEvent::WebSetup { .. } => Some((Wait::WebSetup, String::new())),
             _ => None,
         };
+        // The adapter replaces blob references with inline bytes. Snapshots need the original names.
+        let prompt_images = match &ev {
+            AgentEvent::UserPrompt { images, .. } if !images.is_empty() => Some(images.clone()),
+            _ => None,
+        };
         let wire = self.adapter.event(ev);
         let request = match &wire {
             WireEvent::Ask { id, .. }
@@ -209,7 +214,12 @@ impl Catchup {
                     match e {
                         AgentEvent::Jobs(jobs) => self.job_tails.jobs(&jobs),
                         AgentEvent::JobOutput { id, tail } => self.job_tails.output(id, tail),
-                        e if self.base.is_some() => self.transcript.event(e),
+                        mut e if self.base.is_some() => {
+                            if let (AgentEvent::UserPrompt { images, .. }, Some(original)) = (&mut e, prompt_images) {
+                                *images = original;
+                            }
+                            self.transcript.event(e);
+                        }
                         _ => {}
                     }
                 }
@@ -528,6 +538,22 @@ mod tests {
             command: None,
             images: vec![image],
         }]);
+        assert!(matches!(&blocks[0][..], [AgentEvent::UserPrompt { images, .. }]
+            if images.len() == 1 && images[0].blob == hash && images[0].data.is_empty()));
+    }
+
+    #[test]
+    fn live_prompt_images_stay_fetchable_in_mid_turn_snapshots() {
+        mu_testutil::home();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        let image = crate::image::from_bytes(png).unwrap();
+        let hash = crate::image::blob_hash(&image.data).unwrap().to_string();
+        let mut c = Catchup::new();
+        start(&mut c, "entry");
+        let bytes = crate::image::resolve(&image.data).unwrap();
+        let live = c.event(AgentEvent::UserPrompt { text: "look".into(), command: None, images: vec![image] });
+        assert!(live.contains(&bytes) && !live.contains("blob:sha256:"), "a connected client gets the bytes inline");
+        let blocks = c.snapshot_blocks(Vec::new());
         assert!(matches!(&blocks[0][..], [AgentEvent::UserPrompt { images, .. }]
             if images.len() == 1 && images[0].blob == hash && images[0].data.is_empty()));
     }

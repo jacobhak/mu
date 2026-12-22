@@ -845,7 +845,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         updateControls()
         attach()
         #if DEBUG
-        if AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuSeedAttachment") {
+        if AppModel.shared.isDemo || ProcessInfo.processInfo.environment["MU_REAL_HOST"] != nil,
+           ProcessInfo.processInfo.arguments.contains("-MuSeedAttachment") {
             seedAttachment(wide: ProcessInfo.processInfo.arguments.contains("-MuSeedWideScreenshot"))
         }
         #endif
@@ -1130,7 +1131,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             if secretApproval != nil { clearSecret(); secretApproval = nil }
         }
         if let r = s.request, s.control, s.ready {
-            if dock.requestID != r.id, input.isFirstResponder, traitCollection.horizontalSizeClass == .compact {
+            if dock.requestID != r.id, input.isFirstResponder {
                 dismissKeyboard()
             }
             dock.configure(r)
@@ -1668,7 +1669,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func updatePending() {
         let browsing = selecting || !findBar.isHidden
-        let composing = input.isFirstResponder && traitCollection.horizontalSizeClass == .compact
+        let composing = input.isFirstResponder && (!dock.isHidden || traitCollection.horizontalSizeClass == .compact)
         if dock.isHidden || minimizedQuestion != dock.requestID { minimizedQuestion = nil }
         pending.isHidden = browsing || composing || (minimizedQuestion != nil && approvalBox.isHidden)
         showPending.isHidden = browsing || !pending.isHidden || (dock.isHidden && approvalBox.isHidden)

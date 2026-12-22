@@ -287,15 +287,25 @@ final class ComposerDecisionsUITests: XCTestCase {
 
     func testSeveralQuestionsAreAnsweredInTheirOwnSheet() {
         launch()
+        let tablet = UIDevice.current.userInterfaceIdiom == .pad
+        if tablet { XCUIDevice.shared.orientation = .landscapeLeft }
+        defer { if tablet { XCUIDevice.shared.orientation = .portrait } }
         open("release-docs")
         let input = app.textViews["input"]
         XCTAssertTrue(input.waitForExistence(timeout: 20))
         input.tap()
         input.typeText("release questions")
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        shot("28-compose")
         app.buttons["send"].tap()
         let expand = app.buttons["expandQuestion"]
         XCTAssertTrue(expand.waitForExistence(timeout: 30), "new questions stayed hidden behind the composer")
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
         XCTAssertFalse(app.buttons["showPending"].exists)
+        let first = app.buttons["option-0-0"]
+        XCTAssertTrue(first.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertLessThanOrEqual(first.frame.maxY, app.buttons["submitRequest"].frame.minY)
         shot("29-inline-questions")
         expand.tap()
         let sheet = app.otherElements["questionSheet"]
@@ -317,6 +327,7 @@ final class ComposerDecisionsUITests: XCTestCase {
         let recorded = app.descendants(matching: .any).matching(
             NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Release checklist recorded", "Ada"))
         XCTAssertTrue(recorded.firstMatch.waitForExistence(timeout: 30), "the agent never got every answer")
+        shot("31-recorded")
     }
 
     func testPlanReviewOpensInFullAndApproves() {
