@@ -47,6 +47,15 @@ final class AgentLifecycleUITests: XCTestCase {
         XCTAssertLessThan(first.minY - app.navigationBars.firstMatch.frame.maxY, first.height)
         XCTAssertLessThan(idle.frame.minY - last.maxY, first.height)
         XCTAssertGreaterThanOrEqual(first.height, 44)
+        XCTAssertTrue(idle.label.contains("Last active 1h ago"), idle.label)
+        idle.tap()
+        let title = app.navigationBars.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH 'Document the release process' AND label ENDSWITH 'Actions Menu'")).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        let session = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        session.name = "44-session"
+        session.lifetime = .keepAlways
+        add(session)
     }
 
     func testRestartRefusalKeepsTheAgentAndAnErrorInTheList() {

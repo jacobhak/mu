@@ -64,10 +64,22 @@ fn agents() -> Vec<Value> {
     found.into_iter().map(|(_, row)| row).collect()
 }
 
+/// The session file's mtime in Unix seconds, 0 when unknown.
+fn modified(path: &std::path::Path) -> i64 {
+    path.metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
 /// What `mu agent list --json --mobile` prints: the agents and the terminal sessions with a socket to attach to,
-/// oldest first. With `watch_states`, each row has only the id, title, cwd and state.
+/// oldest first. With `watch_states`, each row has only the id, title, cwd and state. `MU_MOBILE_ACTIVITY=1` adds
+/// `modified` to every row; strict older parsers deny unknown fields, so it is opt-in.
 fn mobile_listing(watch_states: bool) -> Value {
     use std::os::unix::fs::FileTypeExt;
+    let activity = std::env::var_os("MU_MOBILE_ACTIVITY").is_some_and(|v| v == "1");
     let mut found: Vec<(i64, Value)> = owner::live_sessions_with_turn_state()
         .filter_map(|(s, turn_running)| {
             let terminal = match s.kind.as_deref()? {
@@ -88,6 +100,9 @@ fn mobile_listing(watch_states: bool) -> Value {
                 "cwd": s.cwd.as_ref().map(|c| c.to_string_lossy()).unwrap_or_default(),
                 "state": state,
             });
+            if activity {
+                row["modified"] = json!(modified(&s.path));
+            }
             if !watch_states {
                 row["kind"] = json!(s.kind);
                 row["started"] = json!(started);

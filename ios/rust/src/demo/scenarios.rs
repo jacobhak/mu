@@ -200,7 +200,7 @@ fn tokens(command: &str) -> Result<Vec<Tok>> {
 
 /// The directory a `cd` prefix names and the command after it.
 fn parse(command: &str) -> Result<(Option<String>, Cmd)> {
-    let toks = tokens(command)?;
+    let toks = tokens(command.strip_prefix("env MU_MOBILE_ACTIVITY=1 ").unwrap_or(command))?;
     let mut words: Vec<&str> = Vec::new();
     let mut cwd = None;
     let mut rest = &toks[..];
@@ -343,6 +343,7 @@ struct Session {
     branch: String,
     path: String,
     started: i64,
+    modified: i64,
     process: u32,
     process_id: uuid::Uuid,
     build_sha: &'static str,
@@ -399,13 +400,15 @@ fn rel<'a>(cwd: &str, path: &'a str) -> &'a str {
 
 impl Session {
     fn new(id: &str, title: &str, cwd: &str, branch: &str, minutes: i64, topic: Topic) -> Self {
+        let started = now() - minutes * 60;
         Self {
             id: id.into(),
             title: title.into(),
             cwd: cwd.into(),
             branch: branch.into(),
             path: format!("{HOME}/.mu/sessions/2026-12-16T09-00-00_{id}.jsonl"),
-            started: now() - minutes * 60,
+            started,
+            modified: started,
             process: 1,
             process_id: uuid::Uuid::new_v4(),
             build_sha: INITIAL_SHA,
@@ -1810,6 +1813,7 @@ fn dash_session() -> Seed {
 fn docs_session() -> Seed {
     let mut s =
         Session::new("release-docs", "Document the release process", TOOLBOX, "docs/releasing", 180, Topic::Docs);
+    s.modified = s.started + 2 * 3600;
     s.model = 1;
     let steps = vec![
         Step::Job(job("shellcheck", "shellcheck scripts/*.sh", TOOLBOX, SubagentState::Done, Vec::new(), 170, Some("exit 0"))),
@@ -1965,7 +1969,7 @@ impl Workspace {
             .iter()
             .map(|s| {
                 let mut row = json!({
-                    "id": s.id, "title": s.title, "cwd": s.cwd,
+                    "id": s.id, "title": s.title, "cwd": s.cwd, "modified": s.modified,
                     "state": if !s.pending.is_empty() { "waiting" } else if s.running { "running" } else { "idle" },
                 });
                 if !watch {
@@ -2549,6 +2553,7 @@ impl Workspace {
                     let mut st = self.state();
                     let State { sessions, files, .. } = &mut *st;
                     let Some(s) = sessions.iter_mut().find(|s| s.id == id) else { return };
+                    s.modified = now();
                     if s.abort {
                         s.abort = false;
                         if s.running {

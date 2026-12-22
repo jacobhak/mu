@@ -34,6 +34,8 @@ pub struct AgentStatus {
     pub cwd: String,
     /// Unix seconds; 0 when the host did not say.
     pub started: i64,
+    /// Session modification time in Unix seconds; 0 on older hosts.
+    pub modified: i64,
     /// `waiting` (a request needs an answer), `running` (a turn runs), `locked` or `idle`.
     pub state: String,
     /// The host name of the connection that controls the agent; empty when none does.
@@ -78,6 +80,8 @@ struct ListRow {
     cwd: String,
     #[serde(default)]
     started: i64,
+    #[serde(default)]
+    modified: i64,
     state: String,
     #[serde(default)]
     controller: String,
@@ -100,6 +104,7 @@ pub(crate) fn parse_agents(text: &str) -> Result<Overview> {
                 title: r.title.unwrap_or_default(),
                 cwd: r.cwd,
                 started: r.started,
+                modified: r.modified,
                 state: r.state,
                 controller: r.controller,
             }
@@ -118,6 +123,8 @@ struct Watch {
 #[serde(deny_unknown_fields)]
 struct WatchRow {
     id: String,
+    #[serde(default)]
+    modified: i64,
     title: Option<String>,
     cwd: String,
     state: String,
@@ -472,6 +479,7 @@ impl MobileClient {
                 state: r.state,
                 actions: Vec::new(),
                 started: 0,
+                modified: r.modified,
                 controller: String::new(),
             })
             .collect())
@@ -573,10 +581,12 @@ mod tests {
     #[test]
     fn mobile_listing_is_limited_to_fields_used_by_the_screen() {
         let mut data = json!({"sources":true,"agents":[
-            {"id":"a","kind":"agent","cwd":"/a","state":"running","controller":"laptop","started":123},
-            {"id":"b","kind":"tui","cwd":"/b","state":"waiting"}
+            {"id":"a","kind":"agent","cwd":"/a","state":"running","controller":"laptop","started":123,"modified":456},
+            {"id":"b","kind":"tui","cwd":"/b","state":"waiting","started":123}
         ]});
         let rows = parse_agents(&data.to_string()).unwrap().agents;
+        assert_eq!(rows[0].modified, 456);
+        assert_eq!(rows[1].modified, 0);
         assert_eq!(rows[0].controller, "laptop");
         assert_eq!(rows[0].actions, ["cancel", "restart", "stop"]);
         assert_eq!(rows[1].state, "waiting");

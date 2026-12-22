@@ -400,7 +400,7 @@ pub(crate) fn mu(profile: &str) -> Result<String> {
 }
 
 pub(crate) fn list_command(profile: &str) -> Result<String> {
-    Ok(format!("{} agent list --json --mobile", mu(profile)?))
+    Ok(format!("env MU_MOBILE_ACTIVITY=1 {} agent list --json --mobile", mu(profile)?))
 }
 
 pub(crate) fn attach_command(profile: &str, id: &str) -> Result<String> {
@@ -477,8 +477,11 @@ mod tests {
 
     #[test]
     fn commands_are_quoted_and_profile_scoped() {
-        assert_eq!(list_command("").unwrap(), "mu agent list --json --mobile");
-        assert_eq!(list_command("it's").unwrap(), r"mu --profile 'it'\''s' agent list --json --mobile");
+        assert_eq!(list_command("").unwrap(), LIST);
+        assert_eq!(
+            list_command("it's").unwrap(),
+            r"env MU_MOBILE_ACTIVITY=1 mu --profile 'it'\''s' agent list --json --mobile"
+        );
         assert_eq!(attach_command("", "ab-1.x").unwrap(), "mu attach --stdio 'ab-1.x'");
         assert_eq!(attach_command("w", "a1").unwrap(), "mu --profile 'w' attach --stdio 'a1'");
     }
@@ -673,6 +676,7 @@ mod tests {
     const AVAILABLE: &str = r#"{"version":"0.1.0 (b3b60b0b80c0) oh-my-pi crates 19.8.1","update":{"status":"available","tag":"mu-20261215-92f9e2cce42cac5abcecd9f85e6b5403e2f68b30"},"runtimes":{"claude":{"version":"2.1.353","latest":"2.1.355","status":"available"},"codex":{"version":"0.177.4","latest":"0.179.0","status":"available"},"antigravity":{"version":"1.6.2","latest":"1.6.2","status":"up_to_date"}}}"#;
     const CHECK_UPDATE: &str = "mu update --check --json";
     const RESTART_STALE: &str = "mu agent restart --stale --wait 0 --json";
+    const LIST: &str = "env MU_MOBILE_ACTIVITY=1 mu agent list --json --mobile";
 
     fn connect_client(client: &MobileClient, profile: &str) -> Arc<Mutex<Seen>> {
         let (port, pin, seen) = client.runtime.block_on(start());
@@ -688,13 +692,12 @@ mod tests {
     fn discovery_ignores_the_hosts_session_sources() {
         let client = MobileClient::new().unwrap();
         let (port, pin, seen) = client.runtime.block_on(start());
-        let list = "mu agent list --json --mobile";
-        reply(&seen, list, r#"{"sources":true,"agents":[{"id":"local","kind":"agent","cwd":"/w","state":"idle"}]}"#, 0);
+        reply(&seen, LIST, r#"{"sources":true,"agents":[{"id":"local","kind":"agent","cwd":"/w","state":"idle"}]}"#, 0);
         let overview = client.connect("127.0.0.1".into(), port, "smoke".into(), pin, String::new()).unwrap();
         assert_eq!(overview.agents.len(), 1);
         assert_eq!(overview.agents[0].id, "local");
         assert_eq!(client.agent_overview().unwrap(), overview);
-        assert_eq!(seen.lock().unwrap().commands, [list, list]);
+        assert_eq!(seen.lock().unwrap().commands, [LIST, LIST]);
     }
 
     #[test]
@@ -757,7 +760,7 @@ mod tests {
         );
         assert_eq!(
             seen.lock().unwrap().commands,
-            [format!("{prefix} agent list --json --mobile"), check, update_claude, update_codex, update_mu, restart,]
+            [list_command("it's").unwrap(), check, update_claude, update_codex, update_mu, restart,]
         );
     }
 
@@ -773,7 +776,7 @@ mod tests {
         let err = client.install_host_software(old_offer, None).unwrap_err().to_string();
         assert!(err.contains("host connection changed"), "{err}");
         for seen in [old, new] {
-            assert_eq!(seen.lock().unwrap().commands, ["mu agent list --json --mobile", CHECK_UPDATE]);
+            assert_eq!(seen.lock().unwrap().commands, [LIST, CHECK_UPDATE]);
         }
     }
 
@@ -794,10 +797,7 @@ mod tests {
             assert!(!offer.items()[0].available);
             assert!(client.install_host_software(offer, None).is_err());
         }
-        assert_eq!(
-            seen.lock().unwrap().commands,
-            ["mu agent list --json --mobile", CHECK_UPDATE, CHECK_UPDATE, CHECK_UPDATE, CHECK_UPDATE]
-        );
+        assert_eq!(seen.lock().unwrap().commands, [LIST, CHECK_UPDATE, CHECK_UPDATE, CHECK_UPDATE, CHECK_UPDATE]);
     }
 
     #[test]
@@ -820,7 +820,7 @@ mod tests {
         reply(&seen, "mu update", "", 4);
         let err = client.install_host_software(client.check_host_update().unwrap(), None).unwrap_err().to_string();
         assert!(err.contains("agent restart was not run") && err.contains("status 4"), "{err}");
-        assert_eq!(seen.lock().unwrap().commands, ["mu agent list --json --mobile", CHECK_UPDATE, "mu update"]);
+        assert_eq!(seen.lock().unwrap().commands, [LIST, CHECK_UPDATE, "mu update"]);
 
         reply(&seen, "mu update", "", 0);
         reply(
@@ -834,7 +834,7 @@ mod tests {
         assert!(err.contains("mu update completed") && err.contains("Restarted 1 stale agent, 1 failed"), "{err}");
         assert_eq!(
             seen.lock().unwrap().commands,
-            ["mu agent list --json --mobile", CHECK_UPDATE, "mu update", CHECK_UPDATE, "mu update", RESTART_STALE]
+            [LIST, CHECK_UPDATE, "mu update", CHECK_UPDATE, "mu update", RESTART_STALE]
         );
     }
 
@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(agents.len(), 2);
         assert_eq!((agents[0].id.as_str(), agents[0].title.as_str(), agents[0].cwd.as_str()), ("a1", "T", "/w"));
         assert_eq!(agents[1].title, "");
-        assert_eq!(seen.lock().unwrap().commands, ["mu --profile 'w' agent list --json --mobile"]);
+        assert_eq!(seen.lock().unwrap().commands, [list_command("w").unwrap()]);
     }
 
     #[tokio::test]
