@@ -7,8 +7,12 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 fn configured(cfg: &Configs, name: &str) -> bool {
-    let provider = if name == "claude" { "claude-code/" } else { "antigravity/" };
-    let enabled = if name == "claude" { cfg.mu.claude.enabled } else { cfg.mu.antigravity.enabled };
+    let (provider, enabled) = match name {
+        "claude" => ("claude-code/", cfg.mu.claude.enabled),
+        "codex" => ("codex/", cfg.mu.codex.enabled),
+        "antigravity" => ("antigravity/", cfg.mu.antigravity.enabled),
+        _ => return false,
+    };
     let models = cfg.models.borrow();
     enabled
         && (paths::load_config().0.get(name).is_some()
@@ -25,6 +29,7 @@ fn command(cfg: &Configs, name: &str) -> Result<Command> {
     let base = paths::profile_home();
     let path = match name {
         "claude" => mu_claude::resolve_command(cfg.mu.claude.command.as_deref(), &base),
+        "codex" => mu_codex::resolve_command(cfg.mu.codex.command.as_deref(), &base),
         "antigravity" => mu_antigravity::resolve_command(cfg.mu.antigravity.command.as_deref(), &base),
         _ => bail!("Unknown runtime"),
     }
@@ -49,29 +54,35 @@ pub fn install(name: &str) -> Result<i32> {
 }
 
 fn latest(cfg: &Configs, name: &str) -> Result<String> {
-    let url = if name == "claude" {
-        let dir = cfg
-            .mu
-            .claude
-            .config_dir
-            .clone()
-            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(Into::into))
-            .unwrap_or_else(|| paths::home().join(".claude"));
-        let settings =
-            std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let channel = if settings.is_some_and(|s| s["autoUpdatesChannel"] == "stable") { "stable" } else { "latest" };
-        format!("https://downloads.claude.ai/claude-code-releases/{channel}")
-    } else {
-        let os = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            _ => bail!("Unsupported architecture"),
-        };
-        let suffix = if cfg!(target_env = "musl") { "_musl" } else { "" };
-        format!(
-            "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{os}_{arch}{suffix}.json"
-        )
+    let url = match name {
+        "claude" => {
+            let dir = cfg
+                .mu
+                .claude
+                .config_dir
+                .clone()
+                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(Into::into))
+                .unwrap_or_else(|| paths::home().join(".claude"));
+            let settings =
+                std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let channel =
+                if settings.is_some_and(|s| s["autoUpdatesChannel"] == "stable") { "stable" } else { "latest" };
+            format!("https://downloads.claude.ai/claude-code-releases/{channel}")
+        }
+        "codex" => "https://registry.npmjs.org/@openai/codex/latest".to_owned(),
+        "antigravity" => {
+            let os = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
+            let arch = match std::env::consts::ARCH {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                _ => bail!("Unsupported architecture"),
+            };
+            let suffix = if cfg!(target_env = "musl") { "_musl" } else { "" };
+            format!(
+                "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{os}_{arch}{suffix}.json"
+            )
+        }
+        _ => bail!("Unknown runtime"),
     };
     let out = Command::new("curl").args(["-qfsSL", "--max-time", "6", &url]).output()?;
     if !out.status.success() {
@@ -98,7 +109,7 @@ fn probe(cfg: &Configs, name: &str) -> Result<Value> {
         bail!("Version check failed")
     }
     let text = String::from_utf8(out.stdout)?;
-    let installed = text.split_whitespace().next().context("No version reported")?;
+    let installed = text.split_whitespace().find(|tok| version(tok).is_ok()).context("No version reported")?;
     let latest = latest(cfg, name)?;
     let status = if version(installed)? < version(&latest)? { "available" } else { "up_to_date" };
     Ok(json!({"version":installed,"latest":latest,"status":status}))
@@ -107,7 +118,7 @@ fn probe(cfg: &Configs, name: &str) -> Result<Value> {
 pub fn check() -> Value {
     let cfg = Configs::load();
     let mut result = json!({});
-    for name in ["claude", "antigravity"] {
+    for name in ["claude", "codex", "antigravity"] {
         if configured(&cfg, name) {
             result[name] = probe(&cfg, name).unwrap_or_else(|e| json!({"status":"unknown","reason":e.to_string()}));
         }
