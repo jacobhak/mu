@@ -53,9 +53,16 @@ struct ModelsRow {
 }
 
 struct ModelsSection {
+    struct OrderedItems {
+        let count: Int
+        let move: (Int, Int) -> Void
+        let delete: (Int) -> Void
+    }
+
     var title: String
     var rows: [ModelsRow]
     var footer: String?
+    var orderedItems: OrderedItems?
 }
 
 /// The host's own words for a failure.
@@ -210,7 +217,7 @@ enum ModelsHome {
 
 /// A table of sections that come from `loader`, which may wait on the host. It reloads whenever it appears, so a
 /// screen that pushed an edit shows what the host holds afterwards.
-final class ModelsTableViewController: UITableViewController {
+final class ModelsTableViewController: UITableViewController, UITableViewDragDelegate {
     typealias Loader = (ModelsTableViewController, @escaping (Result<[ModelsSection], Error>) -> Void) -> Void
 
     private let identifier: String
@@ -275,6 +282,8 @@ final class ModelsTableViewController: UITableViewController {
             switch result {
             case .success(let found):
                 sections = found
+                tableView.dragDelegate = found.contains { $0.orderedItems != nil } ? self : nil
+                tableView.dragInteractionEnabled = tableView.dragDelegate != nil
                 status.text = nil
             case .failure(let error):
                 if sections.isEmpty { status.text = "Not available: \(modelsMessage(error))" }
@@ -314,7 +323,20 @@ final class ModelsTableViewController: UITableViewController {
         cell.accessibilityIdentifier = row.identifier
         cell.accessibilityLabel = row.title
         cell.accessibilityValue = row.detail
-        if let state = row.toggle {
+        if let items = orderedItems(at: indexPath), items.count > 1 {
+            let handle = UIImageView(image: UIImage(systemName: "line.3.horizontal"))
+            handle.tintColor = .secondaryLabel
+            cell.accessoryView = handle
+            cell.selectionStyle = .none
+            let index = indexPath.row
+            cell.accessibilityCustomActions = [("Move up", index - 1), ("Move down", index + 1)].compactMap { name, target in
+                guard (0..<items.count).contains(target) else { return nil }
+                return UIAccessibilityCustomAction(name: name) { _ in
+                    items.move(index, target)
+                    return true
+                }
+            }
+        } else if let state = row.toggle {
             let toggle = UISwitch()
             toggle.isOn = state.isOn
             toggle.accessibilityIdentifier = row.identifier + "Switch"
@@ -330,6 +352,42 @@ final class ModelsTableViewController: UITableViewController {
             if row.action != nil { cell.accessibilityTraits.insert(.button) }
         }
         return cell
+    }
+
+    private func orderedItems(at path: IndexPath) -> ModelsSection.OrderedItems? {
+        guard let items = sections[path.section].orderedItems, path.row < items.count else { return nil }
+        return items
+    }
+
+    override func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
+        orderedItems(at: indexPath) != nil
+    }
+
+    override func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt path: IndexPath) {
+        if editingStyle == .delete { orderedItems(at: path)?.delete(path.row) }
+    }
+
+    override func tableView(_ tableView: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool {
+        (orderedItems(at: indexPath)?.count ?? 0) > 1
+    }
+
+    func tableView(_ tableView: UITableView, itemsForBeginning session: UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
+        guard self.tableView(tableView, canMoveRowAt: indexPath) else { return [] }
+        return [UIDragItem(itemProvider: NSItemProvider())]
+    }
+
+    func tableView(_ tableView: UITableView, dragSessionIsRestrictedToDraggingApplication session: UIDragSession) -> Bool { true }
+
+    override func tableView(_ tableView: UITableView, targetIndexPathForMoveFromRowAt source: IndexPath,
+                            toProposedIndexPath target: IndexPath) -> IndexPath {
+        guard let items = orderedItems(at: source) else { return source }
+        let first = IndexPath(row: 0, section: source.section)
+        let last = IndexPath(row: items.count - 1, section: source.section)
+        return min(max(target, first), last)
+    }
+
+    override func tableView(_ tableView: UITableView, moveRowAt source: IndexPath, to destination: IndexPath) {
+        orderedItems(at: source)?.move(source.row, destination.row)
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
