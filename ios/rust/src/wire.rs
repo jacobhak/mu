@@ -1143,8 +1143,8 @@ impl Model {
         true
     }
 
-    fn timing_row(&mut self, text: &str, started_ms: i64, duration_ms: u64) {
-        self.row("timing", text);
+    fn timing_row(&mut self, role: &str, text: &str, started_ms: i64, duration_ms: u64) {
+        self.row(role, text);
         if let Some(row) = self.rows.last_mut() {
             row.started_ms = Some(started_ms);
             row.duration_ms = Some(duration_ms);
@@ -1156,7 +1156,7 @@ impl Model {
             Timing::Turn { started_ms, duration_ms } => {
                 if let Some(duration_ms) = duration_ms {
                     self.turn_started_ms = None;
-                    self.timing_row("Turn", started_ms, duration_ms);
+                    self.timing_row("timing", "Turn", started_ms, duration_ms);
                 } else {
                     self.turn_started_ms = Some(started_ms);
                 }
@@ -1172,7 +1172,9 @@ impl Model {
                     self.miss(id.clone(), AgentEvent::Timing(timing));
                 }
             }
-            Timing::Job { name, started_ms, duration_ms } => self.timing_row(&name, started_ms, duration_ms),
+            Timing::Job { name, started_ms, duration_ms } => {
+                self.timing_row("jobTiming", &name, started_ms, duration_ms)
+            }
         }
     }
 
@@ -1960,9 +1962,6 @@ impl Model {
                     self.failed = false;
                 }
                 self.permissions = Some(s.permissions);
-                if let Some(cwd) = &s.local_dir {
-                    self.cwd.clone_from(cwd);
-                }
                 self.agent_status = Some(s);
             }
             AgentEvent::PermissionMode(m) => {
@@ -3594,14 +3593,14 @@ mod tests {
         rig.agent
             .event(AgentEvent::Timing(Timing::Job { name: "j2".into(), started_ms: 1375, duration_ms: 1690 }))
             .await;
-        let s = rig.until(|s| s.rows.last().is_some_and(|r| r.role == "timing")).await;
+        let s = rig.until(|s| s.rows.last().is_some_and(|r| r.role == "jobTiming")).await;
         assert!(s.jobs.is_empty());
         *lines.last_mut().unwrap() = "[2Jlast line".into();
         assert_eq!(s.job_details[0].tail, lines);
         assert_eq!(s.job_details[0].duration_ms, Some(451));
         assert_eq!(s.job_details[1].duration_ms, Some(1690));
         assert!(only_tool(&s).live_job.is_none());
-        assert_eq!(roles(&s)[1], ("timing", "j2"));
+        assert_eq!(roles(&s)[1], ("jobTiming", "j2"));
         assert_eq!((s.rows[1].started_ms, s.rows[1].duration_ms), (Some(1375), Some(1690)));
         let mut next = job("j1", SubagentState::Running);
         next.started += std::time::Duration::from_secs(1);
@@ -3740,6 +3739,19 @@ mod tests {
         rig.agent.event(AgentEvent::Text("done".into())).await;
         rig.agent.event(AgentEvent::TurnEnd { aborted: false }).await;
         rig.until(|s| !s.running && !s.can_retry).await;
+    }
+
+    #[tokio::test]
+    async fn status_keeps_the_worktree_as_the_inspection_directory() {
+        let mut rig = Rig::ready().await;
+        rig.agent.event(AgentEvent::Cwd("/work/branch".into())).await;
+        let status = StatusSnapshot {
+            local_dir: Some("/home/user/.mu/local/session".into()),
+            permissions: PermissionMode::Ask,
+            ..Default::default()
+        };
+        rig.agent.event(AgentEvent::Status(status)).await;
+        assert_eq!(rig.until(|s| s.permissions == "ask").await.cwd, "/work/branch");
     }
 
     #[tokio::test]

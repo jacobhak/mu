@@ -269,7 +269,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         case "assistant": return "Assistant"
         case "tool": return "Tool"
         case "error": return "Error"
-        case "notice", "woken", "job", "timing": return nil
+        case "notice", "woken", "job", "timing", "jobTiming": return nil
         default: return role.capitalized
         }
     }
@@ -292,7 +292,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         elapsed.textColor = secondary
         let name = disclosure == nil ? jobTitle ?? Self.label(for: row.role) : Self.label(for: row.role)
         let timing = row.workTiming
-        let historyTiming = row.role == "timing" && timing != nil
+        let historyTiming = row.isHistoryTiming && timing != nil
         let jobName = disclosure?.title ?? jobTitle ?? row.text
         let compact = disclosure?.compact == true
         if compact != (elapsed.superview === foldLine) {
@@ -311,8 +311,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         elapsed.setContentCompressionResistancePriority(compact ? .required : .defaultHigh, for: .horizontal)
         elapsed.numberOfLines = compact ? 1 : 0
         elapsed.accessibilityIdentifier = historyTiming ? "historyTiming" : "liveJobElapsed"
-        elapsed.configure(timing, clock: clock, label: historyTiming ? row.text : "Elapsed time for \(jobName)",
-                          title: historyTiming ? row.text : nil)
+        let timingTitle = row.role == "jobTiming" ? "Background job \(row.text)" : row.text
+        elapsed.configure(timing, clock: clock, label: historyTiming ? timingTitle : "Elapsed time for \(jobName)",
+                          title: historyTiming ? timingTitle : nil)
         let jobPreview = !compact && row.role == "job" && disclosure?.open == false
         body.textContainer.maximumNumberOfLines = jobPreview ? 4 : 0
         body.textContainer.lineBreakMode = jobPreview ? .byTruncatingTail : .byWordWrapping

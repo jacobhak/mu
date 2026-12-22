@@ -159,9 +159,10 @@ private struct Node {
     var current: [String] = []
     var required = false
 
-    var isWork: Bool { kind == .row && tool?.barrier == false && tool?.rich == nil }
+    var completedJob: String?
+    var isWork: Bool { completedJob != nil || (kind == .row && tool?.barrier == false && tool?.rich == nil) }
     var isExplore: Bool { isWork && ["read", "search"].contains(tool?.activity ?? "") }
-    var job: String? { tool?.job }
+    var job: String? { tool?.job ?? completedJob }
     var foldsIntoRun: Bool { kind == .thought && folds }
 
     static func leaf(_ i: Int, _ row: Row, key: String) -> Node {
@@ -181,6 +182,8 @@ private struct Node {
                 node.current = ["\(job) \(live.lowercased())"]
             }
             node.required = run.barrier && run.status == .running
+        } else if row.role == "jobTiming" {
+            node.completedJob = row.text
         } else if row.role == "error" {
             node.severity = .error
         }
@@ -282,7 +285,7 @@ struct OutlineBuilder {
     }
 
     static func messageKeyBase(_ row: Row) -> String {
-        if row.role == "timing", let start = row.startedMs { return "timing:\(start):\(row.text)" }
+        if row.isHistoryTiming, let start = row.startedMs { return "\(row.role):\(start):\(row.text)" }
         return "\(row.role):\(row.text.prefix(24))"
     }
 
@@ -312,7 +315,7 @@ struct OutlineBuilder {
         return nodes
     }
 
-    /// Consecutive calls, and the thoughts between them when thinking is folded away, form a work group.
+    /// Calls, completed jobs and folded thoughts form a work group.
     private func runs(_ nodes: [Node]) -> [Node] {
         var result: [Node] = []
         var i = 0
@@ -334,13 +337,14 @@ struct OutlineBuilder {
                 continue
             }
             let children = specialize(run)
-            if children.count == 1 {
+            if children.count == 1 && children[0].completedJob == nil {
                 result.append(children[0])
             } else {
                 let calls = children.reduce(0) { $0 + $1.calls }
+                let label = calls > 0 ? plural(calls, "tool call", "tool calls")
+                    : plural(run.compactMap(\.completedJob).count, "job result", "job results")
                 result.append(.group(
-                    .work, key: "work:\(children[0].key)", label: plural(calls, "tool call", "tool calls"),
-                    subject: "", children: children))
+                    .work, key: "work:\(children[0].key)", label: label, subject: "", children: children))
             }
         }
         return result
