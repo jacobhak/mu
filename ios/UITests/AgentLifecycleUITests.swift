@@ -59,8 +59,11 @@ final class AgentLifecycleUITests: XCTestCase {
         shot.name = "44-agent-groups"
         shot.lifetime = .keepAlways
         add(shot)
-        let first = app.cells["agent-notes-sync"].frame
-        let last = app.cells["agent-dash-dark"].frame
+        let first = app.cells["agent-dash-dark"].frame
+        let last = app.cells["agent-notes-sync"].frame
+        XCTAssertLessThan(first.minY, last.minY)
+        XCTAssertLessThan(last.minY, idle.frame.minY)
+        XCTAssertLessThan(idle.frame.minY, app.cells["agent-history-audit"].frame.minY)
         XCTAssertLessThan(first.minY - app.navigationBars.firstMatch.frame.maxY, first.height)
         XCTAssertLessThan(idle.frame.minY - last.maxY, first.height)
         XCTAssertGreaterThanOrEqual(first.height, 44)

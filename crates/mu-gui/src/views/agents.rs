@@ -230,8 +230,8 @@ impl Listing {
                 }
                 let sections = [
                     ("state:needs_you", "Needs you", HeadKind::NeedsYou, needs_you, false),
-                    ("state:working", "Working", HeadKind::Working, working, false),
                     ("state:idle", "Idle", HeadKind::Idle, idle, false),
+                    ("state:working", "Working", HeadKind::Working, working, false),
                     ("state:recent", "Recent", HeadKind::Recent, recent, true),
                 ];
                 let mut out = Vec::new();
@@ -1449,12 +1449,25 @@ mod tests {
             heads,
             [
                 ("Needs you", HeadKind::NeedsYou, 2),
-                ("Working", HeadKind::Working, 1),
                 ("Idle", HeadKind::Idle, 2),
+                ("Working", HeadKind::Working, 1),
                 ("Recent", HeadKind::Recent, 1),
             ]
         );
-        assert_eq!(keys(&l.shown("")), ["e", "w", "a", "d", "c", "r"]);
+        assert_eq!(keys(&l.shown("")), ["e", "w", "d", "c", "a", "r"]);
+    }
+
+    #[test]
+    fn state_groups_list_needs_you_then_idle_then_working_each_newest_activity_first() {
+        let l = Listing::of(vec![
+            row("run-old", "/p", AgentState::Running, 20),
+            row("idle-old", "/p", AgentState::Idle, 10),
+            row("run-new", "/p", AgentState::Running, 100),
+            row("idle-new", "/p", AgentState::Idle, 90),
+            row("wait-old", "/p", AgentState::NeedsYou, 5),
+            row("wait-new", "/p", AgentState::NeedsYou, 70),
+        ]);
+        assert_eq!(keys(&l.shown("")), ["wait-new", "wait-old", "idle-new", "idle-old", "run-new", "run-old"]);
     }
 
     #[test]

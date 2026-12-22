@@ -864,10 +864,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     private func applyFilter() {
         var found = query.isEmpty ? full : searchOverview(overview: full, query: query)
-        // Agents that need an answer first, then running, then the rest with locked ones last; the host's order is
-        // kept within a group.
-        func rank(_ a: AgentStatus) -> Int { a.group.rawValue * 2 + (a.state == "locked" ? 1 : 0) }
-        let ordered = found.agents.sorted { rank($0) < rank($1) }
+        let ordered = found.agents.sorted(by: AgentStatus.listedBefore)
         found = Overview(agents: ordered, ended: found.ended, warnings: found.warnings)
         shown = found
         blocks = AgentGroup.allCases.filter { group in shown.agents.contains { $0.group == group } }.map(Block.agents)
