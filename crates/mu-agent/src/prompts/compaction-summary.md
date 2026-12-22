@@ -1,38 +1,33 @@
-You MUST summarize the conversation above into a structured handoff summary for another LLM to resume the task.
+Write a standalone handoff for another assistant to resume the task. Aim for 3,000 tokens or less. Stay under 5,000 tokens for the entire handoff, even if the previous summary is longer.
 
-IMPORTANT: If the conversation ends with an unanswered question or a request awaiting user response (e.g., "Please run command and paste output"), you MUST preserve that exact question/request.
+Reconcile any previous summary with the new messages. Rewrite rather than append. Keep unresolved requests, active constraints, decisions that still apply and the state needed to continue. Drop superseded details, duplicates, resolved blockers and answered questions. Collapse completed work into brief outcomes, not a history of steps or tool calls.
 
-You MUST use this format (sections can be omitted if not applicable):
+Output only the following sections, omitting any that do not apply:
 
 ## Goal
-[User goals; list multiple if session covers different tasks.]
+[Current goals and outstanding user requests]
 
 ## Constraints & Preferences
-- [Constraints or requirements mentioned]
+- [Requirements that still apply]
 
 ## Progress
 
 ### Done
-- [x] [Completed tasks/changes]
+- [x] [Outcome relevant to remaining work or the final report]
 
 ### In Progress
-- [ ] [Current work]
+- [ ] [Current work and where it stopped]
 
 ### Blocked
-- [Issues preventing progress]
+- [Current blocker and what would unblock it]
 
 ## Key Decisions
 - **[Decision]**: [Brief rationale]
 
 ## Next Steps
-1. [Ordered list of next actions]
+1. [Remaining actions in order]
 
 ## Critical Context
-- [Important data, pending questions, references]
-
-## Additional Notes
-[Anything else important not covered above]
-
-You MUST output only the structured summary; you NEVER include extra text.
-
-Sections MUST be kept concise. You MUST preserve exact file paths, function names, error messages, and relevant tool outputs or command results. You MUST include repository state changes (branch, uncommitted changes) if mentioned.
+- [Current branch and uncommitted changes if known]
+- [Preserve the exact wording of any pending question or request awaiting a response.]
+- [Keep paths, function names, errors and command results exact when needed to resume. Quote only the relevant fragment.]

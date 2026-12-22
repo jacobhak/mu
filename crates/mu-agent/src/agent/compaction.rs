@@ -16,7 +16,6 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const SUMMARY_PROMPT: &str = include_str!("../prompts/compaction-summary.md");
-const UPDATE_PROMPT: &str = include_str!("../prompts/compaction-update-summary.md");
 const SYSTEM_PROMPT: &str = include_str!("../prompts/summarization-system.md");
 const CONTEXT_TEMPLATE: &str = include_str!("../prompts/compaction-summary-context.md");
 const KEEP_TOKENS: u64 = 20_000;
@@ -149,7 +148,7 @@ pub(crate) fn summary_prompt(serialized: &str, prev: Option<&str>, focus: Option
     if let Some(prev) = prev {
         p.push_str(&format!("<previous-summary>\n{prev}\n</previous-summary>\n\n"));
     }
-    p.push_str(if prev.is_some() { UPDATE_PROMPT } else { SUMMARY_PROMPT }.trim_end());
+    p.push_str(SUMMARY_PROMPT.trim_end());
     if let Some(f) = focus.filter(|f| !f.trim().is_empty()) {
         p.push_str(&format!("\n\nAdditional focus: {f}"));
     }
@@ -816,6 +815,15 @@ mod tests {
         };
         let msgs = vec![u("a"), u(&big), tr.clone(), tr.clone(), tr];
         assert_eq!(cut_point(&msgs, &target, KEEP_TOKENS), 1); // never lands on a tool result
+    }
+
+    #[test]
+    fn updating_a_handoff_keeps_the_same_output_budget() {
+        let first = summary_prompt("new", None, None, &[]);
+        let update = summary_prompt("new", Some("old"), None, &[]);
+        let instructions = first.split_once("</conversation>\n\n").unwrap().1;
+        assert_eq!(update.split_once("</previous-summary>\n\n").unwrap().1, instructions);
+        assert!(instructions.contains("5,000 tokens"));
     }
 
     #[test]
