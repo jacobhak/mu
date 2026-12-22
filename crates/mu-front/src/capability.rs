@@ -419,7 +419,7 @@ impl Capability {
             Capability::SessionMove => "Move an idle session between hosts",
             Capability::ScheduledPrompts => "Create, list and cancel scheduled prompts",
             Capability::MultipleHostsAndProfiles => "Connect to multiple hosts and mu profiles",
-            Capability::HostMuUpdate => "Check and update mu on the connected host",
+            Capability::HostMuUpdate => "Check and update mu and CLI runtimes on the connected host",
             Capability::ForceTakeover => "Force-takeover a busy session",
             Capability::SecondHopRemoteAgents => "List and start agents on second-hop [remote.NAME] hosts",
             Capability::WorkingTreeAndBranchDiff => "Inspect working-tree and branch diffs and quote lines",

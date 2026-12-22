@@ -64,7 +64,7 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 | Attach to and interact with an agent-started PTY | Supported | Native PTY screen with accessory key row, hardware keys, resize and confirmed close. |
 | Scroll back through PTY terminal history | Deferred | Interactive PTY view has no scrollback or mouse input. |
 | Inspect profile costs, tokens and provider limits | Supported | Inspect profile costs, tokens and provider limits via `/usage` or the inspector. |
-| Filter usage by tab and date range | Deferred | No tab or date-range filter controls in the usage view. |
+| Filter usage by tab and date range | Supported | Switch between Limits, Cost and Tokens tabs and 24h, 7d, 30d and 90d rolling ranges in the usage view. |
 
 ## Sessions & Hosts
 
@@ -76,7 +76,7 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 | Move an idle session between hosts | Supported | Move an idle session between saved SSH connections through this device. |
 | Create, list and cancel scheduled prompts | Supported | Create, edit, pause, resume and remove scheduled prompts via `/schedule`. |
 | Connect to multiple hosts and mu profiles | Supported | Connect directly over SSH to multiple saved hosts and mu profiles. |
-| Check and update mu on the connected host | Supported | Check and install `mu` updates on the connected host from Agents. |
+| Check and update mu and CLI runtimes on the connected host | Supported | Check and install `mu` and CLI runtime (Claude Code, Codex, Antigravity) updates on the connected host from Agents. |
 | Force-takeover a busy session | Deferred | No forced takeover (`jobs.take`) of a session controlled by another client. |
 | List and start agents on second-hop [remote.NAME] hosts | Platform-different | Mobile connects directly over SSH to saved hosts; Settings > Remotes edits `[remote.NAME]` config without second-hop agent listing. |
 
