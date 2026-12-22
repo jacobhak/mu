@@ -11,7 +11,7 @@ use mu_front::commands::COMMANDS;
 
 /// Ratchet: the exact count of `Deferred` capabilities below.
 /// Never raise without an explicit decision; lower it whenever a deferred capability ships.
-const MAX_DEFERRED: usize = 24;
+const MAX_DEFERRED: usize = 23;
 
 /// Ratchet: built-in slash commands in `mu_front::commands::COMMANDS` that remain unavailable
 /// as typed slash commands on mobile (because a native control replaces them or the capability
@@ -192,8 +192,9 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             proof: Proof::UiTest("ReviewFeedbackUITests.testUsageAndFilePreview"),
             note: "Inspect profile costs, tokens and provider limits via `/usage` or the inspector.",
         },
-        Capability::UsageFilterAndRange => Deferred {
-            gap: "No tab or date-range filter controls in the usage view.",
+        Capability::UsageFilterAndRange => Supported {
+            proof: Proof::UiTest("ReviewFeedbackUITests.testUsageAndFilePreview"),
+            note: "Switch between Limits, Cost and Tokens tabs and 24h, 7d, 30d and 90d rolling ranges in the usage view.",
         },
 
         // Sessions & Hosts
@@ -223,7 +224,7 @@ fn mobile_status(cap: Capability) -> MobileStatus {
         },
         Capability::HostMuUpdate => Supported {
             proof: Proof::UiTest("AgentLifecycleUITests.testInstallHostUpdate"),
-            note: "Check and install `mu` updates on the connected host from Agents.",
+            note: "Check and install `mu` and CLI runtime (Claude Code, Codex, Antigravity) updates on the connected host from Agents.",
         },
         Capability::ForceTakeover => Deferred {
             gap: "No forced takeover (`jobs.take`) of a session controlled by another client.",
