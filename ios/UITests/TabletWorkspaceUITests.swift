@@ -44,6 +44,32 @@ final class TabletWorkspaceUITests: XCTestCase {
         shot(app, "wide-transcript-scrolled")
     }
 
+    func testSidebarReturnsToLatestReply() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        app.buttons["sampleWorkspace"].tap()
+        let notes = app.cells["agent-notes-sync"]
+        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        let reply = app.tables["transcript"].textViews.matching(
+            NSPredicate(format: "value BEGINSWITH 'The engine now calls'")).firstMatch
+        for visit in 1...2 {
+            notes.tap()
+            XCTAssertTrue(app.buttons["minimizeQuestion"].waitForExistence(timeout: 10))
+            XCTAssertTrue(reply.wait(for: \.isHittable, toEqual: true, timeout: 5), "Reply obscured on visit \(visit)")
+            shot(app, "visit-\(visit)")
+            XCTAssertFalse(app.buttons["latest"].exists)
+            if visit == 1 {
+                app.cells["agent-release-docs"].tap()
+                XCTAssertTrue(app.buttons["waitingBanner"].waitForExistence(timeout: 10))
+                shot(app, "between-visits")
+            }
+        }
+    }
+
     func testSidebarSwitchesOneConversationAndRestoresSelection() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
         continueAfterFailure = false
