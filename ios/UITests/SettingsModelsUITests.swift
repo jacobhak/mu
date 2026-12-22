@@ -46,21 +46,47 @@ final class SettingsModelsUITests: XCTestCase {
         openModels()
         let list = app.tables["settingsModelsList"]
         let editor = app.tables["settingsRoleEditor"]
-        reveal("settingsRole-default", in: list).tap()
+        let role = reveal("settingsRole-default", in: list)
+        shot("settings-models-3-roles")
+        role.tap()
         XCTAssertTrue(editor.waitForExistence(timeout: 10))
-        XCTAssertEqual(app.cells["settingsRoleChain-0"].label, "1. demo/mini")
-        app.cells["settingsRoleChain-0"].tap()
-        app.alerts.buttons["Move down"].tap()
-        XCTAssertEqual(app.cells["settingsRoleChain-0"].label, "1. lab/model-02")
+        let first = app.cells["settingsRoleChain-0"]
+        let second = app.cells["settingsRoleChain-1"]
+        func showChain() {
+            let add = reveal("settingsRoleChainAdd", in: editor)
+            XCTAssertLessThanOrEqual(add.frame.maxY, editor.frame.maxY)
+            XCTAssertTrue(first.isHittable && second.isHittable)
+        }
+        showChain()
+        XCTAssertEqual(first.label, "1. demo/mini")
+        XCTAssertEqual(second.label, "2. lab/model-02")
+        shot("settings-models-3-failover-before")
+
+        second.swipeLeft()
+        shot("settings-models-3-swipe")
+        app.buttons["Delete"].tap()
+        XCTAssertTrue(second.waitForNonExistence(timeout: 10))
+        XCTAssertEqual(first.label, "1. demo/mini")
         reveal("settingsRoleChainAdd", in: editor).tap()
         pick("model-09", option: "lab/model-09")
-        XCTAssertTrue(reveal("settingsRoleChain-2", in: editor).exists)
+        showChain()
+        XCTAssertEqual(second.label, "2. lab/model-09")
+
+        let inset = CGVector(dx: -30, dy: 0)
+        let handle = first.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5)).withOffset(inset)
+        let target = second.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.9)).withOffset(inset)
+        handle.press(forDuration: 0.8, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.5)
+        XCTAssertTrue(first.wait(for: \.label, toEqual: "1. lab/model-09", timeout: 10))
+        XCTAssertEqual(second.label, "2. demo/mini")
         shot("settings-models-3-failover")
         app.buttons["settingsRoleSave"].tap()
         reveal("settingsRole-default", in: list).tap()
         XCTAssertTrue(editor.waitForExistence(timeout: 10))
-        XCTAssertEqual(app.cells["settingsRoleChain-0"].label, "1. lab/model-02")
-        XCTAssertEqual(reveal("settingsRoleChain-2", in: editor).label, "3. lab/model-09")
+        showChain()
+        XCTAssertEqual(first.label, "1. lab/model-09")
+        XCTAssertEqual(second.label, "2. demo/mini")
+        XCTAssertFalse(app.cells["settingsRoleChain-2"].exists)
+        shot("settings-models-3-failover-reopened")
         app.navigationBars.buttons.firstMatch.tap()
 
     }

@@ -99,9 +99,7 @@ private final class ModelsRoleEditor {
 
     private func failoverSection() -> ModelsSection {
         var rows = draft.chain.enumerated().map { index, model in
-            ModelsRow(title: "\(index + 1). \(model)", detail: "Move or remove", identifier: "settingsRoleChain-\(index)", monospaced: true) { [weak self] in
-                self?.chainActions(index)
-            }
+            ModelsRow(title: "\(index + 1). \(model)", identifier: "settingsRoleChain-\(index)")
         }
         rows.append(ModelsRow(title: "Add model…", identifier: "settingsRoleChainAdd", chevron: true) { [weak self] in
             guard let self else { return }
@@ -113,7 +111,16 @@ private final class ModelsRoleEditor {
         })
         let note = draft.model != nil ? "Tried in order on a rate limit. Save the role to apply changes."
             : "Until assigned, this role uses its fallback's failover settings."
-        return ModelsSection(title: "Rate-limit failover", rows: rows, footer: note)
+        let items = ModelsSection.OrderedItems(count: draft.chain.count, move: { [weak self] from, to in
+            guard let self else { return }
+            let model = draft.chain.remove(at: from)
+            draft.chain.insert(model, at: to)
+            changed()
+        }, delete: { [weak self] index in
+            self?.draft.chain.remove(at: index)
+            self?.changed()
+        })
+        return ModelsSection(title: "Rate-limit failover", rows: rows, footer: note, orderedItems: items)
     }
 
     private func customSection() -> ModelsSection {
@@ -151,25 +158,6 @@ private final class ModelsRoleEditor {
         }
         alert.addAction(UIAlertAction(title: "No override", style: .default) { _ in pick(nil) })
         for level in modelsThinkingLevels() { alert.addAction(UIAlertAction(title: level, style: .default) { _ in pick(level) }) }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        screen.present(alert, animated: true)
-    }
-
-    private func chainActions(_ index: Int) {
-        guard let screen else { return }
-        let alert = UIAlertController(title: draft.chain[index], message: "Rate-limit failover", preferredStyle: .alert)
-        let move = { [weak self] (to: Int) in
-            guard let self else { return }
-            let item = draft.chain.remove(at: index)
-            draft.chain.insert(item, at: to)
-            changed()
-        }
-        if index > 0 { alert.addAction(UIAlertAction(title: "Move up", style: .default) { _ in move(index - 1) }) }
-        if index + 1 < draft.chain.count { alert.addAction(UIAlertAction(title: "Move down", style: .default) { _ in move(index + 1) }) }
-        alert.addAction(UIAlertAction(title: "Remove", style: .destructive) { [weak self] _ in
-            self?.draft.chain.remove(at: index)
-            self?.changed()
-        })
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         screen.present(alert, animated: true)
     }
