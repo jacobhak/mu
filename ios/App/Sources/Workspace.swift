@@ -537,6 +537,7 @@ final class WorkspaceViewController: UIViewController {
         }
         var sections: [UIMenuElement] = [UIMenu(title: "Open panes", options: .displayInline, children: openPanes)]
         let others = listed.filter { status in !panes.contains { $0.agent.id == status.id } }
+            .sorted(by: AgentStatus.listedBefore)
         if others.isEmpty {
             if let failure = supervisor?.failure ?? supervisorError {
                 sections.append(UIAction(title: "Cannot list agents: \(failure)", attributes: .disabled) { _ in })

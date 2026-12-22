@@ -193,9 +193,8 @@ struct PaneState: Equatable {
     }
 }
 
-/// How a listed agent is grouped: what needs the reader first, then what is working, then the rest.
 enum AgentGroup: Int, CaseIterable {
-    case waiting, running, other
+    case waiting, other, running
 
     var title: String {
         switch self {
@@ -208,6 +207,14 @@ enum AgentGroup: Int, CaseIterable {
 
 extension AgentStatus {
     var displayName: String { title.isEmpty ? id : title }
+
+    static func listedBefore(_ a: AgentStatus, _ b: AgentStatus) -> Bool {
+        if a.group != b.group { return a.group.rawValue < b.group.rawValue }
+        if (a.state == "locked") != (b.state == "locked") { return b.state == "locked" }
+        return a.lastActivity > b.lastActivity
+    }
+
+    private var lastActivity: Int64 { modified > 0 ? modified : started }
 
     var group: AgentGroup {
         switch state {
