@@ -4,9 +4,9 @@ import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
-// A workspace banner or find bar can resize the table after the controller's layout pass.
+// Self-sizing rows and workspace banners can move the end after the controller's layout pass.
 private final class TranscriptTable: UITableView {
-    var resized: ((CGFloat) -> Void)?
+    var endMoved: ((CGFloat) -> Void)?
     #if DEBUG
     var reconfigured = 0
     override func reconfigureRows(at paths: [IndexPath]) {
@@ -14,14 +14,14 @@ private final class TranscriptTable: UITableView {
         super.reconfigureRows(at: paths)
     }
     #endif
-    private var lastHeight: CGFloat = 0
+    private var lastEnd: CGFloat?
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.height != lastHeight else { return }
-        let old = lastHeight
-        lastHeight = bounds.height
-        resized?(old)
+        let end = contentSize.height - bounds.height
+        let previous = lastEnd
+        lastEnd = end
+        if let previous, end != previous { endMoved?(end - previous) }
     }
 }
 
@@ -406,7 +406,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
         table.dataSource = self
         table.delegate = self
-        table.resized = { [weak self] previous in self?.transcriptResized(from: previous) }
+        table.endMoved = { [weak self] delta in self?.keepLatestVisible(lost: delta) }
         table.alwaysBounceVertical = true
         table.allowsSelection = false
         table.separatorStyle = .none
@@ -1157,6 +1157,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if s.ready, cached == nil, follow, !restored, !items.isEmpty, !table.isDragging, !table.isDecelerating, !selecting, findBar.isHidden {
             UIView.performWithoutAnimation {
                 view.layoutIfNeeded()
+                guard distanceFromLatest > 0.5 else { return }
                 table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
                 table.layoutIfNeeded()
             }
@@ -2023,10 +2024,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             emptyCenterY.constant = targetCenterY
         }
         keepLatestVisible(lost: table.adjustedContentInset.bottom - oldAdjusted)
-    }
-
-    private func transcriptResized(from previous: CGFloat) {
-        keepLatestVisible(lost: previous - table.bounds.height)
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
@@ -3448,25 +3445,38 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func smokeSubmit() { submit() }
 
     func smokeAttachImage() {
-        guard var next = snap, let data = UIImage(systemName: "photo")?.pngData() else { return }
+        guard var next = snap, let data = UIImage(systemName: "iphone")?.pngData() else { return }
         next.jobDetails = []
-        next.rows = [
+        next.rows = (1...30).map { i in
+            Row(role: "assistant", text: "Reviewing screenshot \(i).", tool: nil, images: [], startedMs: nil, durationMs: nil)
+        } + [
             Row(role: "user", text: "What’s in this image?", tool: nil, images: [TranscriptImage(blob: "", data: data)],
                 startedMs: nil, durationMs: nil),
             Row(role: "assistant", text: "I’ll take a look.", tool: nil, images: [], startedMs: nil, durationMs: nil)
         ]
         apply(next)
+        table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
+        table.layoutIfNeeded()
+        if abs(distanceFromLatest) > 1 { SmokeConfig.fail("not at end before image load: \(distanceFromLatest)") }
     }
 
     func smokeImageRefresh() -> Bool? {
         guard var next = snap, let image = table.findButton("transcriptImage"),
               image.accessibilityLabel == "View attached image" else { return nil }
-        next.rows.append(Row(role: "assistant", text: "It shows a landscape.", tool: nil, images: [], startedMs: nil, durationMs: nil))
+        guard readingAnchor()?.following == true else {
+            SmokeConfig.fail("image load lost latest: gap \(distanceFromLatest)")
+            return nil
+        }
+        next.rows.append(Row(role: "assistant", text: "It shows a phone.", tool: nil, images: [], startedMs: nil, durationMs: nil))
         next.running = true
         next.status = "working"
         next.compacting = true
         apply(next)
         view.layoutIfNeeded()
+        guard abs(distanceFromLatest) <= 1 else {
+            SmokeConfig.fail("stream after image load: gap \(distanceFromLatest)")
+            return nil
+        }
         guard smokeActivityVisible, smokeStatusText == "Compacting context", activitySpinner.accessibilityLabel == smokeStatusText else {
             SmokeConfig.fail("missing compaction progress")
             return nil
@@ -3519,6 +3529,18 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard let previous = table.cellForRow(at: IndexPath(row: 30, section: 0)),
               shows(previous, "Step 30: checking the build logs for the current release.") else { return "stale Markdown on return" }
         table.scrollToRow(at: path, at: .bottom, animated: false)
+        table.layoutIfNeeded()
+        for line in 1...40 {
+            next.rows[last].text += "\n\n**Check \(line)**: reviewing the latest release build logs and running the integration tests."
+            apply(next, change: .between(rows, next.rows))
+            table.layoutIfNeeded()
+            guard abs(distanceFromLatest) <= 1 else { return "stream line \(line): gap \(distanceFromLatest)" }
+        }
+        let width = table.bounds.width
+        table.bounds.size.width = min(320, width - 40)
+        table.layoutIfNeeded()
+        guard readingAnchor()?.following == true else { return "lost end on resize: gap \(distanceFromLatest)" }
+        table.bounds.size.width = width
         table.layoutIfNeeded()
         apply(original)
         return nil
