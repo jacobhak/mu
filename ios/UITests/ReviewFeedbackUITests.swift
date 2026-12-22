@@ -16,11 +16,33 @@ final class ReviewFeedbackUITests: XCTestCase {
         XCTAssertTrue(usageButton.waitForExistence(timeout: 20))
         usageButton.tap()
         let usage = app.tables["inspectionUsage"]
-        XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 10))
+        XCTAssertTrue(usage.staticTexts["Account limits"].waitForExistence(timeout: 10))
         XCTAssertFalse(usage.descendants(matching: .any)["inspectionLoading"].exists)
-        let reset = usage.cells.containing(NSPredicate(format: "value CONTAINS 'Resets in '")).firstMatch
+        XCTAssertTrue(usage.staticTexts["Anthropic · Max 20x"].waitForExistence(timeout: 5))
+        let reset = usage.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'Resets in '")).firstMatch
         XCTAssertTrue(reset.waitForExistence(timeout: 5), "usage limit should show relative reset time")
-        shot("52-usage")
+        let usageTabs = app.segmentedControls["usageTabs"]
+        let usageRange = app.segmentedControls["usageRange"]
+        XCTAssertTrue(usageTabs.exists)
+        XCTAssertFalse(usageRange.isHittable, "range picker should be hidden on Limits tab")
+        shot("52-usage-limits")
+
+        usageTabs.buttons["Cost"].tap()
+        XCTAssertTrue(usage.staticTexts["Estimated cost"].waitForExistence(timeout: 5))
+        XCTAssertTrue(usage.staticTexts["Daily cost (USD) · UTC"].waitForExistence(timeout: 5))
+        XCTAssertTrue(usage.staticTexts["By model"].waitForExistence(timeout: 5))
+        XCTAssertTrue(usageRange.waitForExistence(timeout: 5))
+        shot("52-usage-cost")
+
+        usageRange.buttons["24h"].tap()
+        XCTAssertTrue(usage.staticTexts["Hourly cost (USD) · UTC"].waitForExistence(timeout: 10))
+
+        usageTabs.buttons["Tokens"].tap()
+        XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 5))
+        XCTAssertTrue(usage.staticTexts["Cache hit rate"].waitForExistence(timeout: 5))
+        XCTAssertTrue(usage.staticTexts["Hourly tokens (millions) · UTC"].waitForExistence(timeout: 5))
+        shot("52-usage-tokens")
+
         app.buttons["closeUsage"].tap()
         XCTAssertTrue(usage.waitForNonExistence(timeout: 5))
 

@@ -207,7 +207,7 @@ final class SupervisionUITests: XCTestCase {
         input.typeText("/usage")
         send.tap()
         let usage = app.tables["inspectionUsage"]
-        XCTAssertTrue(usage.staticTexts["Total tokens"].waitForExistence(timeout: 15))
+        XCTAssertTrue(usage.staticTexts["Account limits"].waitForExistence(timeout: 15))
         XCTAssertFalse(tabs.exists)
         XCTAssertFalse(app.tables["inspectionReview"].exists)
 

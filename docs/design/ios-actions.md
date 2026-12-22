@@ -166,9 +166,9 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | system.Minimize system.FullScreen | excluded | Window presentation is controlled by iPadOS or iOS. |
 | system.Updates | AgentLifecycleUITests.testInstallHostUpdate | Software Update manages the SSH host, not the mobile app. |
 | system.Usage view.Usage | Workspace.keyUsage | Open usage for the current host. |
-| usage.Refresh | InspectionUsage.reload | Reload the usage summary. |
-| usage.Tab usage.NextTab usage.PrevTab | excluded | Usage shows combined sections instead of limits, costs and tokens tabs. |
-| usage.Range | excluded | Usage does not offer selectable date ranges. |
+| usage.Refresh | InspectionUsage.reload | Reload profile usage and live account limits. |
+| usage.Tab usage.NextTab usage.PrevTab | InspectionUsage.selectTab | Switch between Limits, Cost and Tokens tabs via segmented control or keyboard. |
+| usage.Range | InspectionUsage.selectRange | Switch between 24h, 7d, 30d and 90d rolling usage ranges. |
 | view.Session | SessionViewController.apply | Follow the live session transcript. |
 | session.StartAgent | DraftAgentViewController.start | Launch an agent in the selected directory. |
 | session.CancelStart | excluded | The launch sheet cannot cancel an in-flight start. |

@@ -2649,7 +2649,7 @@ impl Workspace {
             "startup" => json!({
                 "warnings": [], "untrusted_mcp": [], "refused_imports": [], "predict": false,
             }),
-            "usage" => usage(&st.sessions),
+            "usage" => usage(&st.sessions, args),
             "image_bytes" => {
                 let blob = args["blob"].as_str().unwrap_or_default();
                 let data = super::presentations::image_bytes(blob).ok_or("No stored copy of this image or report")?;
@@ -2728,52 +2728,120 @@ fn complete_dirs(files: &Files, typed: &str) -> Vec<String> {
         .collect()
 }
 
-fn usage(sessions: &[Session]) -> Value {
-    let totals = |replies: u64, input: u64, output: u64, cost: f64| json!({"replies": replies, "input": input, "output": output, "cache_read": input * 3, "cache_write": input / 4, "cost": cost});
+fn usage(sessions: &[Session], args: &Value) -> Value {
+    let range = args["range"].as_str().unwrap_or("7d");
+    let (scale_num, scale_den, span_ms, weights): (u64, u64, i64, &[u64]) = match range {
+        "24h" => (1, 3, 3_600_000, &[0, 2, 5, 1, 0, 8, 12, 6, 4, 9, 15, 11]),
+        "30d" => (3, 1, 86_400_000, &[6, 11, 8, 14, 10, 18, 12, 9, 15, 20, 13, 16, 7, 12]),
+        "90d" => (8, 1, 86_400_000, &[8, 14, 10, 22, 16, 12, 19, 25, 15, 18, 21, 14, 17, 20]),
+        _ => (1, 1, 86_400_000, &[8, 17, 12, 24, 6, 21, 12]),
+    };
+    let scaled = |n: u64| (n.saturating_mul(scale_num) / scale_den).max(u64::from(n > 0));
+    let totals = |replies: u64, unpriced: u64, input: u64, output: u64, cost: f64| {
+        json!({
+            "replies": replies,
+            "unpriced_replies": unpriced,
+            "input": input,
+            "output": output,
+            "cache_read": input * 3,
+            "cache_write": input / 4,
+            "cost": cost,
+        })
+    };
     let sum = |model: Option<usize>| {
-        sessions
-            .iter()
-            .filter(|s| model.is_none_or(|m| s.model == m))
-            .fold((0, 0, 0, 0.0), |a, s| (a.0 + s.replies, a.1 + s.tokens_in, a.2 + s.tokens_out, a.3 + s.cost))
+        sessions.iter().filter(|s| model.is_none_or(|m| s.model == m)).fold((0_u64, 0_u64, 0_u64, 0.0_f64), |a, s| {
+            (a.0 + s.replies, a.1 + s.tokens_in, a.2 + s.tokens_out, a.3 + s.cost)
+        })
     };
-    let t = |model| {
+    let t = |model: Option<usize>| {
         let (r, i, o, c) = sum(model);
-        totals(r, i, o, c)
+        let r = scaled(r);
+        let unpriced = if model == Some(1) || model.is_none() { 1 } else { 0 };
+        totals(r, unpriced.min(r), scaled(i), scaled(o), c * scale_num as f64 / scale_den as f64)
     };
+    let (all_r, all_i, all_o, all_c) = sum(None);
     let now_ms = now() * 1_000;
+    let total_weight: u64 = weights.iter().sum::<u64>().max(1);
+    let buckets: Vec<Value> = weights
+        .iter()
+        .enumerate()
+        .map(|(idx, &w)| {
+            let back = (weights.len() - 1 - idx) as i64;
+            let start = now_ms.div_euclid(span_ms) * span_ms - back * span_ms;
+            let frac = w as f64 / total_weight as f64;
+            let r = ((scaled(all_r) as f64) * frac).round() as u64;
+            let i = ((scaled(all_i) as f64) * frac).round() as u64;
+            let o = ((scaled(all_o) as f64) * frac).round() as u64;
+            let c = (all_c * scale_num as f64 / scale_den as f64) * frac;
+            json!({"start": start, "totals": totals(r, 0, i, o, c)})
+        })
+        .collect();
+    let hour = 3_600_000_i64;
+    let minute = 60_000_i64;
+    let limit = |id: &str, label: &str, window_id: Option<&str>, tier: Option<&str>, used: f64, reset_ms: i64| {
+        json!({
+            "id": id,
+            "label": label,
+            "window_id": window_id,
+            "window_label": null,
+            "duration_ms": null,
+            "resets_at": now_ms + reset_ms,
+            "tier": tier,
+            "model_id": null,
+            "shared": null,
+            "shared_group": null,
+            "used_fraction": used,
+            "status": null,
+        })
+    };
     json!({
         "stats": {
             "totals": t(None),
             "providers": {"demo": t(None)},
             "models": MODELS.iter().enumerate().map(|(i, (_, id))| json!({"provider": "demo", "model": id, "totals": t(Some(i))})).collect::<Vec<_>>(),
-            "buckets": [],
+            "buckets": buckets,
         },
         "limits": {
             "fetched_at": now_ms,
-            "accounts": [{
-                "identity": null,
-                "source": "gateway",
-                "fetched_at": now_ms,
-                "provider": "demo",
-                "account_label": "demo@example.com",
-                "plan": null,
-                "limits": [
-                    {
-                        "id": "5h",
-                        "label": "Demo 5 Hour",
-                        "window_id": "5h",
-                        "window_label": null,
-                        "duration_ms": 18_000_000,
-                        "resets_at": now_ms + 4 * 3_600_000 + 30 * 60_000,
-                        "tier": null,
-                        "model_id": null,
-                        "shared": null,
-                        "shared_group": null,
-                        "used_fraction": 0.42,
-                        "status": null,
-                    },
-                ],
-            }],
+            "accounts": [
+                {
+                    "identity": null,
+                    "source": "gateway",
+                    "fetched_at": now_ms,
+                    "provider": "Anthropic",
+                    "account_label": "dev@example.com",
+                    "plan": "Max 20x",
+                    "limits": [
+                        limit("5h", "5h", None, None, 0.62, hour + 13 * minute),
+                        limit("7d", "7d", None, None, 0.31, 54 * hour),
+                        limit("7d-opus", "7d", None, Some("Opus"), 0.45, 54 * hour),
+                    ],
+                },
+                {
+                    "identity": null,
+                    "source": "gateway",
+                    "fetched_at": now_ms,
+                    "provider": "OpenAI",
+                    "account_label": "work@example.com",
+                    "plan": "Codex Pro",
+                    "limits": [
+                        limit("5h", "5h", None, None, 0.12, 4 * hour + 32 * minute),
+                        limit("7d", "7d", None, None, 0.81, 37 * hour),
+                    ],
+                },
+                {
+                    "identity": null,
+                    "source": "antigravity",
+                    "fetched_at": now_ms,
+                    "provider": "Antigravity",
+                    "account_label": "dev@example.com",
+                    "plan": null,
+                    "limits": [
+                        limit("gemini-weekly", "Gemini Models", Some("weekly"), Some("gemini"), 0.28, 122 * hour),
+                        limit("3p-5h", "Claude and GPT models", Some("5h"), Some("3p"), 0.20, 2 * hour + 40 * minute),
+                    ],
+                },
+            ],
         },
         "limits_error": null,
         "host": "demo",

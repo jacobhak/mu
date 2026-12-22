@@ -1,91 +1,186 @@
 //! Concurrent sessions and what a host reports about usage.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use mu_front::host::usage::view::{self as usage_view, Metric};
 use mu_front::host::usage::{USAGE, UsageArgs, UsageRange, UsageReply};
 
 use crate::{MobileClient, MobileError, failed};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileUsageRange {
+    Hours24,
+    Days7,
+    Days30,
+    Days90,
+}
+
+impl From<MobileUsageRange> for UsageRange {
+    fn from(range: MobileUsageRange) -> Self {
+        match range {
+            MobileUsageRange::Hours24 => Self::Hours24,
+            MobileUsageRange::Days7 => Self::Days7,
+            MobileUsageRange::Days30 => Self::Days30,
+            MobileUsageRange::Days90 => Self::Days90,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct UsageLine {
-    pub name: String,
+pub struct UsageModelRow {
+    pub model: String,
+    pub provider: String,
     pub replies: u64,
-    pub tokens: u64,
+    pub unpriced_replies: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total_input: u64,
+    pub total_tokens: u64,
     pub cost: f64,
+    pub cost_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct UsagePoint {
+    /// UTC bucket start, Unix seconds.
+    pub timestamp_sec: f64,
+    /// Cost in USD.
+    pub cost: f64,
+    /// Total tokens in millions, matching desktop's trend chart scale.
+    pub tokens_millions: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct LimitLine {
-    pub account: String,
     pub label: String,
     /// 0 to 100 and beyond when over the limit; none when the provider gave no fraction.
     pub used_percent: Option<f64>,
     /// Unix milliseconds.
     pub resets_at: Option<i64>,
+    pub status: Option<String>,
 }
 
-/// The last seven days of the profile the host serves, as the host reports them.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct UsageAccount {
+    pub provider: String,
+    pub plan: Option<String>,
+    pub account_label: Option<String>,
+    pub limits: Vec<LimitLine>,
+}
+
+/// Profile usage and account limits for a selected range, as the host reports them.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct UsageSummary {
     pub host: String,
+    pub range: MobileUsageRange,
     pub replies: u64,
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    pub total_input: u64,
+    pub total_tokens: u64,
     pub cost: f64,
     pub unpriced_replies: u64,
-    pub models: Vec<UsageLine>,
-    pub limits: Vec<LimitLine>,
+    pub unpriced_note: Option<String>,
+    pub models: Vec<UsageModelRow>,
+    pub series: Vec<UsagePoint>,
+    /// Unix milliseconds of the last limits refresh, if limits were returned.
+    pub limits_fetched_at: Option<i64>,
+    pub accounts: Vec<UsageAccount>,
     pub limits_error: String,
 }
 
-const MAX_LINES: usize = 20;
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
 
-fn summarize(reply: UsageReply) -> UsageSummary {
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+fn summarize(reply: UsageReply, range: MobileUsageRange, now_ms: i64) -> UsageSummary {
     let totals = reply.stats.totals;
     let mut models: Vec<_> = reply
         .stats
         .models
         .iter()
-        .map(|m| UsageLine {
-            name: format!("{}/{}", m.provider, m.model.strip_prefix(&format!("{}/", m.provider)).unwrap_or(&m.model)),
+        .map(|m| UsageModelRow {
+            model: m.model.clone(),
+            provider: m.provider.clone(),
             replies: m.totals.replies,
-            tokens: u64::try_from(m.totals.total_tokens()).unwrap_or(u64::MAX),
+            unpriced_replies: m.totals.unpriced_replies,
+            input: m.totals.input,
+            output: m.totals.output,
+            cache_read: m.totals.cache_read,
+            cache_write: m.totals.cache_write,
+            total_input: u64::try_from(m.totals.total_input_tokens()).unwrap_or(u64::MAX),
+            total_tokens: u64::try_from(m.totals.total_tokens()).unwrap_or(u64::MAX),
             cost: m.totals.cost,
+            cost_text: usage_view::model_cost(m.totals),
         })
         .collect();
-    models.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(b.tokens.cmp(&a.tokens)));
-    models.truncate(MAX_LINES);
-    let limits = reply
+    models.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(b.total_tokens.cmp(&a.total_tokens)));
+
+    let host_range = UsageRange::from(range);
+    let span_sec = if host_range == UsageRange::Hours24 { 3_600 } else { 86_400 };
+    let cost_values = usage_view::series(&reply.stats, host_range, now_ms, Metric::Cost);
+    let token_values = usage_view::series(&reply.stats, host_range, now_ms, Metric::Tokens);
+    let first = now_ms.div_euclid(span_sec * 1_000) - (cost_values.len() as i64 - 1);
+    let series = cost_values
+        .into_iter()
+        .zip(token_values)
+        .enumerate()
+        .map(|(i, (cost, tokens))| UsagePoint {
+            timestamp_sec: ((first + i as i64) * span_sec) as f64,
+            cost,
+            tokens_millions: tokens / 1e6,
+        })
+        .collect();
+
+    let limits_fetched_at = reply.limits.as_ref().map(|snapshot| snapshot.fetched_at);
+    let accounts = reply
         .limits
         .iter()
         .flat_map(|snapshot| &snapshot.accounts)
-        .flat_map(|account| {
-            let who = account.account_label.clone().unwrap_or_else(|| account.provider.clone());
-            account.limits.iter().map(move |l| LimitLine {
-                account: who.clone(),
-                label: match &l.window_label {
-                    Some(window) => format!("{} · {window}", l.label),
-                    None => l.label.clone(),
-                },
-                used_percent: l.used_fraction.map(|f| (f * 1000.0).round() / 10.0),
-                resets_at: l.resets_at,
-            })
+        .map(|account| UsageAccount {
+            provider: account.provider.clone(),
+            plan: account.plan.clone(),
+            account_label: account.account_label.clone(),
+            limits: account
+                .limits
+                .iter()
+                .map(|l| LimitLine {
+                    label: usage_view::limit_label(l, account.source),
+                    used_percent: l.used_fraction.filter(|f| f.is_finite()).map(|f| (f * 1000.0).round() / 10.0),
+                    resets_at: l.resets_at,
+                    status: l.status.as_deref().map(sentence),
+                })
+                .collect(),
         })
-        .take(MAX_LINES)
         .collect();
+
     UsageSummary {
         host: reply.host,
+        range,
         replies: totals.replies,
         input: totals.input,
         output: totals.output,
         cache_read: totals.cache_read,
         cache_write: totals.cache_write,
+        total_input: u64::try_from(totals.total_input_tokens()).unwrap_or(u64::MAX),
+        total_tokens: u64::try_from(totals.total_tokens()).unwrap_or(u64::MAX),
         cost: totals.cost,
         unpriced_replies: totals.unpriced_replies,
+        unpriced_note: usage_view::unpriced_note(totals.unpriced_replies),
         models,
-        limits,
+        series,
+        limits_fetched_at,
+        accounts,
         limits_error: reply.limits_error.unwrap_or_default(),
     }
 }
@@ -93,10 +188,19 @@ fn summarize(reply: UsageReply) -> UsageSummary {
 /// Formats a quota reset timestamp (Unix ms) relative to `now_ms`, matching desktop usage view.
 #[uniffi::export]
 pub fn format_usage_reset(resets_at: Option<i64>, now_ms: i64) -> Option<String> {
-    mu_front::host::usage::view::reset(resets_at, now_ms).map(|text| {
-        let mut chars = text.chars();
-        chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
-    })
+    usage_view::reset(resets_at, now_ms).map(|text| sentence(&text))
+}
+
+/// Formats a limits refresh timestamp (Unix ms) relative to `now_ms`, matching desktop usage view.
+#[uniffi::export]
+pub fn format_usage_age(fetched_at: i64, now_ms: i64) -> String {
+    sentence(&usage_view::age(fetched_at, now_ms))
+}
+
+/// Formats a token count with desktop's compact units.
+#[uniffi::export]
+pub fn format_usage_tokens(count: u64) -> String {
+    usage_view::tokens(u128::from(count))
 }
 
 #[uniffi::export]
@@ -110,11 +214,16 @@ impl MobileClient {
         Ok(Arc::new(client))
     }
 
-    /// Usage over the last seven days, as reported by the host.
+    /// Usage over the last seven days with live limits, as reported by the host.
     pub fn usage(&self) -> Result<UsageSummary, MobileError> {
-        let args =
-            serde_json::to_value(UsageArgs { range: UsageRange::Days7, refresh_limits: true }).map_err(failed)?;
-        self.host_answer::<UsageReply>(USAGE, args).map(summarize)
+        self.usage_for_range(MobileUsageRange::Days7, true)
+    }
+
+    /// Usage for a chosen rolling range; `refresh_limits: false` returns cached limits immediately.
+    pub fn usage_for_range(&self, range: MobileUsageRange, refresh_limits: bool) -> Result<UsageSummary, MobileError> {
+        let args = serde_json::to_value(UsageArgs { range: range.into(), refresh_limits }).map_err(failed)?;
+        let now = now_ms();
+        self.host_answer::<UsageReply>(USAGE, args).map(|reply| summarize(reply, range, now))
     }
 }
 
@@ -367,36 +476,53 @@ mod tests {
     }
 
     #[test]
-    fn usage_refreshes_limits_instead_of_returning_the_cached_value() {
+    fn usage_refreshes_limits_and_supports_cached_reads() {
         let (_rt, _, client) = connected();
+        let cached = client.usage_for_range(MobileUsageRange::Hours24, false).unwrap();
+        assert_eq!(cached.range, MobileUsageRange::Hours24);
+        assert_eq!(cached.series.len(), 25);
+        assert_eq!(cached.accounts[0].limits[0].used_percent, Some(25.0));
+
         let summary = client.usage().unwrap();
-        let row = &summary.limits[0];
-        assert_eq!(row.account, "dev@example.com");
+        let account = &summary.accounts[0];
+        assert_eq!(account.provider, "claude-code");
+        assert_eq!(account.account_label.as_deref(), Some("dev@example.com"));
+        let row = &account.limits[0];
         assert_eq!(row.label, "Claude Code · 5h");
         assert_eq!(row.used_percent, Some(75.0));
         assert_eq!(row.resets_at, Some(1_797_869_400_000));
     }
 
     #[test]
-    fn usage_becomes_totals_costliest_models_first_and_limit_percentages() {
+    fn usage_becomes_totals_costliest_models_first_and_series_points() {
         let totals = |replies, cost| UsageTotals { replies, input: 10, output: 5, cost, ..Default::default() };
         let reply = UsageReply {
             stats: UsageStats {
-                totals: totals(3, 1.5),
+                totals: UsageTotals { unpriced_replies: 1, ..totals(3, 1.5) },
                 models: vec![
                     UsageModel { provider: "p".into(), model: "p/cheap".into(), totals: totals(2, 0.5) },
-                    UsageModel { provider: "p".into(), model: "dear".into(), totals: totals(1, 1.0) },
+                    UsageModel {
+                        provider: "p".into(),
+                        model: "dear".into(),
+                        totals: UsageTotals { unpriced_replies: 1, ..totals(1, 0.0) },
+                    },
+                    UsageModel { provider: "p".into(), model: "mid".into(), totals: totals(1, 1.0) },
                 ],
                 ..Default::default()
             },
-            limits: Some(LimitsSnapshot { fetched_at: 0, accounts: Vec::new() }),
+            limits: Some(LimitsSnapshot { fetched_at: 1_797_853_000_000, accounts: Vec::new() }),
             limits_error: Some("expired".into()),
             host: "box".into(),
         };
-        let s = summarize(reply);
+        let s = summarize(reply, MobileUsageRange::Days7, 1_797_853_352_000);
         assert_eq!((s.host.as_str(), s.replies, s.cost, s.limits_error.as_str()), ("box", 3, 1.5, "expired"));
-        assert_eq!(s.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["p/dear", "p/cheap"]);
-        assert_eq!(s.models[0].tokens, 15);
+        assert_eq!(s.models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(), ["mid", "p/cheap", "dear"]);
+        assert_eq!(s.models[0].total_tokens, 15);
+        assert_eq!(s.models[2].cost_text, "—");
+        assert_eq!(s.unpriced_note.as_deref(), Some("Total excludes 1 unpriced reply."));
+        assert_eq!(s.series.len(), 8);
+        assert_eq!(format_usage_age(1_797_853_000_000, 1_797_853_352_000), "Updated 5m ago");
+        assert_eq!(format_usage_tokens(1_260_000), "1.3M");
     }
 
     #[test]
