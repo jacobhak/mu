@@ -6,8 +6,9 @@ enum SessionNativeAlias: String, CaseIterable {
 }
 
 enum InspectionTab: Int {
-    case changes, files, jobs, usage
+    case changes, files, jobs
 }
+
 
 private let sideBySideWidth: CGFloat = 700
 
@@ -48,7 +49,17 @@ func showNativeInspection(_ tab: InspectionTab, from: UIViewController, agent: A
     }
 }
 
+func showUsage(from presenter: UIViewController, model: SessionModel? = nil) {
+    let usage = InspectionUsageController(model: model)
+    usage.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak usage] _ in
+        usage?.dismiss(animated: true)
+    })
+    usage.navigationItem.leftBarButtonItem?.accessibilityIdentifier = "closeUsage"
+    presentSheet(usage, from: presenter)
+}
+
 private func presentInspection(_ content: InspectionViewController, from presenter: UIViewController) {
+
     if let nav = presenter.navigationController {
         nav.pushViewController(content, animated: true)
     } else {
@@ -278,7 +289,7 @@ final class InspectionViewController: UIViewController {
         case .changes: next = InspectionReviewController(agent: agent, model: model, feedback: feedback)
         case .files: next = InspectionFilesController(directory: agent.cwd, model: model)
         case .jobs: next = InspectionJobsController(model: model)
-        case .usage: next = InspectionUsageController(model: model)
+
         }
         if let current {
             current.willMove(toParent: nil)

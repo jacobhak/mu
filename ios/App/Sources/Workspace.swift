@@ -618,7 +618,7 @@ final class WorkspaceViewController: UIViewController {
 
     @objc private func keyUsage() {
         guard let pane = panes[safe: focused] else { return }
-        showInspection(from: pane.session, agent: pane.agent, model: pane.model, tab: 3)
+        showUsage(from: pane.session, model: pane.model)
     }
 
     #if DEBUG

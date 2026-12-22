@@ -147,10 +147,11 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         label.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(label)
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 20),
+            label.topAnchor.constraint(equalTo: box.safeAreaLayoutGuide.topAnchor, constant: 20),
             label.leadingAnchor.constraint(equalTo: box.readableContentGuide.leadingAnchor),
             label.trailingAnchor.constraint(equalTo: box.readableContentGuide.trailingAnchor),
         ])
+
         tableView.backgroundView = label.text == nil ? nil : box
     }
 

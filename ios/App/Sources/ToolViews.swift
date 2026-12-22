@@ -51,7 +51,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     private let titleLabel = UILabel()
     private let metaLabel = UILabel()
     private let elapsed = ElapsedLabel()
-    private let timerRow = UIStackView()
+
     private let chevron = UIImageView()
     private let body = UIStackView()
     private let detail = UIStackView()
@@ -188,11 +188,14 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         detail.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 20, bottom: 6, trailing: 8)
         detail.addArrangedSubview(body)
         elapsed.accessibilityIdentifier = "toolElapsed"
-        timerRow.addArrangedSubview(elapsed)
-        timerRow.isLayoutMarginsRelativeArrangement = true
-        timerRow.directionalLayoutMargins = .init(top: 0, leading: 58, bottom: 4, trailing: 8)
-        timerRow.isHidden = true
-        let stack = UIStackView(arrangedSubviews: [header, timerRow, detail])
+        elapsed.setContentHuggingPriority(.required, for: .horizontal)
+        elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let headerRow = UIStackView(arrangedSubviews: [header, elapsed])
+        headerRow.axis = .horizontal
+        headerRow.spacing = 8
+        headerRow.alignment = .center
+        let stack = UIStackView(arrangedSubviews: [headerRow, detail])
+
         stack.axis = .vertical
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -257,7 +260,6 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         empty.font = MobileStyle.summary
         empty.textColor = secondary
         elapsed.configure(timing, clock: clock, label: "Elapsed time for \(run.shownLabel) \(run.title)")
-        timerRow.isHidden = timing == nil
         leadingEdge.constant = TranscriptLayout.margin + CGFloat(indent) * 14
         let severity = run.severity
         let symbol = switch run.status {

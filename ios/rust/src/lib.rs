@@ -159,7 +159,10 @@ pub struct Snapshot {
     /// Estimated size of the next model input, rather than total usage across the session.
     pub context_tokens: Option<u64>,
     pub context_window: u32,
+    /// Session spend in US dollars, when reported by the host.
+    pub cost: f64,
     pub can_take_queued: bool,
+
     pub restored_drafts: Vec<RestoredDraft>,
     /// Stored conversation exists before the first row; the token for `load_earlier`.
     pub earlier: Option<String>,

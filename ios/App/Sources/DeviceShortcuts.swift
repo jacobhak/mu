@@ -77,7 +77,8 @@ struct DeviceShortcut {
     static let zoomOut = Self("zoom-out", "Zoom Out", "-", .command, scope: .preview)
     static let actualFit = Self("actual-fit", "Actual Fit", "0", .command, scope: .preview)
 
-    static let inspectorTabs = ["Changes", "Files", "Jobs", "Usage"].enumerated().map { index, name in
+    static let inspectorTabs = ["Changes", "Files", "Jobs"].enumerated().map { index, name in
+
         Self("inspector-\(index + 1)", name, "\(index + 1)", .command, optionIndex: index, scope: .inspector, takesPriority: false)
     }
 
