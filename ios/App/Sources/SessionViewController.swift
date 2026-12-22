@@ -202,6 +202,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let reading: ReadingAnchor?
     private let saveReading: (ReadingAnchor) -> Void
     private var restoredReading = false
+    private var cached: SavedTranscript?
+    private var historyPages = 0
 
     init(
         agent: Agent, model: SessionModel, smoke: Bool, drafts: DraftStore,
@@ -836,6 +838,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             forName: UIScene.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.foregrounded() })
 
+        if let saved = drafts.takeTranscript(model.key) {
+            cached = saved
+            updateRows(saved.rows, change: .other, jobs: [], following: true)
+        }
         updateControls()
         attach()
         #if DEBUG
@@ -874,6 +880,17 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
     #endif
 
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        guard cached != nil, !restoredReading else { return }
+        restoredReading = true
+        view.layoutIfNeeded()
+        if let reading, !reading.following, restoreReading(reading) { return }
+        if !items.isEmpty {
+            table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
+        }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateTranscriptInsets()
@@ -890,6 +907,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func close() {
         saveDraft(input.text ?? "")
         if let anchor = readingAnchor() { saveReading(anchor) }
+        if !rows.isEmpty {
+            drafts.saveTranscript(cached ?? SavedTranscript(rows: rows, pages: historyPages), for: draftKey)
+        }
         clearSecret()
         stopPolling()
         if !detached { model.detach() }
@@ -1035,11 +1055,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func apply(_ s: Snapshot, change: TranscriptChange = .other) {
         let connecting = s.ready && (snap?.ready != true || resumed)
         // Opening starts at the latest; a reconnect keeps the reader's place.
-        let follow = (connecting && !opened) || rows.isEmpty || distanceFromLatest <= 40
+        let follow = (connecting && !opened && !restoredReading) || rows.isEmpty || distanceFromLatest <= 40
         let pageChanged = snap?.earlier != s.earlier
         if pageChanged { requestedCursor = nil }
         let prepending = !connecting && s.ready && pageChanged && snap?.earlier != nil
-        let places = (connecting && !follow) || prepending ? readingPlaces() : []
+        if connecting { historyPages = 0 }
+        if prepending { historyPages += 1 }
+        if !s.sessionId.isEmpty, s.sessionId != attachID { cached = nil }
+        if s.ready, cached?.needsEarlier(s, loaded: historyPages) == false { cached = nil }
+        let places = cached == nil && ((connecting && !follow) || prepending) ? readingPlaces() : []
         let before = rows
         if s.ready {
             opened = true
@@ -1063,7 +1087,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         model.elapsedClock.estimated = !s.ready
 
         model.publish(s)
-        if s.ready || !s.rows.isEmpty {
+        if cached != nil {
+            if s.ready { loadEarlier() }
+        } else if s.ready || !s.rows.isEmpty {
             updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), following: follow)
         }
         if s.status.lowercased().hasPrefix("disconnected") || s.status.hasPrefix("Detached") {
@@ -1123,11 +1149,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         updateControls()
         restorePlaces(places, from: before)
         var restored = false
-        if s.ready, !restoredReading, !rows.isEmpty {
+        if s.ready, cached == nil, !restoredReading, !rows.isEmpty {
             restoredReading = true
             if let anchor = reading, !anchor.following { restored = restoreReading(anchor) }
         }
-        if s.ready, follow, !restored, !items.isEmpty, !table.isDragging, !table.isDecelerating, !selecting, findBar.isHidden {
+        if s.ready, cached == nil, follow, !restored, !items.isEmpty, !table.isDragging, !table.isDecelerating, !selecting, findBar.isHidden {
             UIView.performWithoutAnimation {
                 view.layoutIfNeeded()
                 table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
@@ -1191,11 +1217,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// Puts the topmost retained item back where it was. A reconnect can drop older rows, so look-alike rows are told
     /// apart by their neighbours, not their index. Nothing is loaded to find a row that was dropped.
     private func restorePlaces(_ places: [Place], from old: [Row]) {
-        func same(_ a: Row, _ b: Row) -> Bool {
-            if a.role != b.role { return false }
-            if let run = a.tool { return run.id == b.tool?.id }
-            return b.tool == nil && b.text.hasPrefix(a.text.prefix(120))
-        }
+        func same(_ a: Row, _ b: Row) -> Bool { a.matchesStart(of: b) }
         func context(_ i: Int, _ j: Int) -> Int {
             var before = 1
             while before <= 3, i >= before, j >= before, same(old[i - before], rows[j - before]) { before += 1 }
@@ -1459,7 +1481,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let ready = !detached && (snap?.ready ?? false)
         historyStatus.isHidden = loadingEarlier
         if loadingEarlier { historySpinner.startAnimating() } else { historySpinner.stopAnimating() }
-        historyPreview.text = snap?.historyPreview
+        historyPreview.text = cached == nil ? snap?.historyPreview : nil
         historyPreview.isHidden = historyPreview.text == nil
         if ready && snap?.earlier != nil {
             sizeHistoryHeader()
@@ -1921,7 +1943,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             self.updateConversationControls()
             if case .failure(let error) = result {
                 self.requestedCursor = nil
+                if self.cached != nil, let snapshot = self.snap, snapshot.ready {
+                    self.cached = nil
+                    self.apply(snapshot)
+                }
                 presentError(error, from: self, title: "Earlier history unavailable")
+            } else if self.cached != nil, self.snap?.ready == true {
+                self.loadEarlier()
             }
             let next = self.afterEarlier
             self.afterEarlier = nil

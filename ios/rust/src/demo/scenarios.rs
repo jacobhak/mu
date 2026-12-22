@@ -1836,12 +1836,13 @@ fn docs_session() -> Seed {
 const HISTORY_TOKEN: &str = "snapshot:history-audit:1";
 const AUDIT_PROMPT: &str = "Check whether the latest export contains every archived note.";
 
-fn history_page() -> SnapshotPage {
+fn history_page(refreshed: bool) -> SnapshotPage {
+    let note = if refreshed { " The totals still match." } else { "" };
     let mut blocks: Vec<_> = (1..=14)
         .map(|n| {
             vec![
                 AgentEvent::user_prompt(format!("Archived audit question {n}")),
-                AgentEvent::Text(format!("Archived audit answer {n}: the export kept every archived note.")),
+                AgentEvent::Text(format!("Archived audit answer {n}: the export kept every archived note.{note}")),
                 AgentEvent::BlockEnd,
             ]
         })
@@ -2689,7 +2690,7 @@ impl Workspace {
                 if args["upto"].as_str() != Some(HISTORY_TOKEN) {
                     return Err(format!("{call}: unknown page"));
                 }
-                json!(history_page())
+                json!(history_page(st.session("history-audit").is_some_and(|s| s.conn_seq > 1)))
             }
             "completions" => {
                 let entry = |name: &str, desc: &str, needs_arg: bool| json!({"name": name, "desc": desc, "needs_arg": needs_arg, "args": [], "arg_descs": []});

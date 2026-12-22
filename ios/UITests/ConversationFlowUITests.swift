@@ -31,6 +31,40 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertTrue(newest.isHittable, "loading earlier history skipped past the nearest reply")
         XCTAssertFalse(preview.exists)
         shot("history-2-loaded-by-scrolling")
+        app.buttons["more"].tap()
+        let top = app.buttons["Top of Transcript"]
+        if top.waitForExistence(timeout: 5) { top.tap() } else { app.menuItems["Top of Transcript"].tap() }
+        let first = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Archived audit answer 1:'")).firstMatch
+        XCTAssertTrue(first.appears(timeout: 5))
+        XCTAssertTrue(first.isHittable)
+        shot("history-3-reading")
+
+        func switchTo(_ id: String) {
+            let menu = app.navigationBars.buttons.matching(NSPredicate(format: "label ENDSWITH 'Actions Menu'")).firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 5))
+            menu.tap()
+            let item = app.descendants(matching: .any).matching(identifier: "switch-\(id)").firstMatch
+            XCTAssertTrue(item.waitForExistence(timeout: 5))
+            item.tap()
+        }
+        switchTo("release-docs")
+        XCTAssertTrue(app.otherElements["pane-release-docs"].waitForExistence(timeout: 5))
+        XCTAssertFalse(first.exists)
+        shot("history-4-other-session")
+        switchTo("history-audit")
+        XCTAssertTrue(first.appears(timeout: 10))
+        XCTAssertTrue(first.isHittable)
+        let refreshed = table.textViews.matching(NSPredicate(
+            format: "value CONTAINS 'Archived audit answer 1:' AND value CONTAINS 'The totals still match.'")).firstMatch
+        XCTAssertTrue(refreshed.appears(timeout: 10))
+        XCTAssertTrue(refreshed.isHittable)
+        XCTAssertFalse(preview.exists)
+        shot("history-5-return")
+        app.buttons["latest"].tap()
+        let turn = table.staticTexts.matching(identifier: "historyTiming").matching(NSPredicate(format: "label == 'Turn'")).firstMatch
+        XCTAssertTrue(turn.appears(timeout: 5))
+        XCTAssertLessThan(turn.frame.maxY, app.textViews["input"].frame.minY)
+        shot("history-6-latest")
     }
 
     func testRecordedTurnAndToolDurationsAreFrozenInHistory() {

@@ -16,10 +16,46 @@ struct ReadingAnchor: Equatable {
     var within: CGFloat
 }
 
-/// Unsent text and reading position per session, in memory only: both survive switching away and back.
+extension Row {
+    func matchesStart(of other: Row) -> Bool {
+        guard role == other.role else { return false }
+        if let tool { return tool.id == other.tool?.id }
+        return other.tool == nil && other.text.hasPrefix(text.prefix(120))
+    }
+}
+
+struct SavedTranscript {
+    let rows: [Row]
+    let pages: Int
+
+    // Cursors expire on detach. Allow a few extra pages for new work, but don't search
+    // the entire log for a row that was edited or removed.
+    func needsEarlier(_ snapshot: Snapshot, loaded: Int) -> Bool {
+        guard snapshot.earlier != nil, loaded < pages + 4, let first = rows.first else { return false }
+        return !snapshot.rows.indices.contains { index in
+            guard snapshot.rows.count - index >= rows.count else { return false }
+            return first.matchesStart(of: snapshot.rows[index])
+        }
+    }
+}
+
+/// Session state kept in memory while switching panes.
 final class DraftStore {
     private var texts: [SessionKey: String] = [:]
     private var anchors: [SessionKey: ReadingAnchor] = [:]
+    private var transcripts: [(key: SessionKey, value: SavedTranscript)] = []
+
+    func takeTranscript(_ key: SessionKey) -> SavedTranscript? {
+        guard let index = transcripts.firstIndex(where: { $0.key == key }) else { return nil }
+        return transcripts.remove(at: index).value
+    }
+
+    func saveTranscript(_ transcript: SavedTranscript, for key: SessionKey) {
+        transcripts.removeAll { $0.key == key }
+        transcripts.append((key, transcript))
+        if transcripts.count > 4 { transcripts.removeFirst() }
+    }
+
     var recovered: [SessionKey: [RestoredDraft]] = [:]
     var attachments: [SessionKey: [Attachment]] = [:]
 
