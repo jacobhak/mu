@@ -1,6 +1,6 @@
 import XCTest
 
-/// Real touches: pick diff lines in the review and quote them, with file and position, into the session's draft.
+/// Real touches: pick diff lines in Changes and quote them, with file and position, into the session's draft.
 final class ReviewFeedbackUITests: XCTestCase {
     private var app: XCUIApplication!
 
@@ -15,9 +15,9 @@ final class ReviewFeedbackUITests: XCTestCase {
         let agent = app.cells["agent-release-docs"]
         XCTAssertTrue(agent.waitForExistence(timeout: 20))
         agent.tap()
-        let review = app.buttons["review"]
-        XCTAssertTrue(review.waitForExistence(timeout: 15))
-        review.tap()
+        let changes = app.buttons["review"]
+        XCTAssertTrue(changes.waitForExistence(timeout: 15))
+        changes.tap()
         let segments = app.segmentedControls["inspectionSegments"]
         segments.buttons["Usage"].tap()
         let usage = app.tables["inspectionUsage"]
@@ -40,7 +40,7 @@ final class ReviewFeedbackUITests: XCTestCase {
         shot("54-preview")
     }
 
-    func testQuotingReviewLinesKeepsTheDraftAndSendsNothing() {
+    func testQuotingChangedLinesKeepsTheDraftAndSendsNothing() {
         app.launch()
         let sample = app.buttons["sampleWorkspace"]
         XCTAssertTrue(sample.waitForExistence(timeout: 20), "Explore sample workspace is not on the Connect screen")
@@ -58,9 +58,9 @@ final class ReviewFeedbackUITests: XCTestCase {
         input.tap()
         input.typeText("my earlier draft")
 
-        let review = app.buttons["review"]
-        XCTAssertTrue(review.waitForExistence(timeout: 10))
-        review.tap()
+        let changes = app.buttons["review"]
+        XCTAssertTrue(changes.waitForExistence(timeout: 10))
+        changes.tap()
         let file = app.buttons["reviewFile.README.md"]
         XCTAssertTrue(file.waitForExistence(timeout: 15), "the changed README is not listed")
         let summary = app.staticTexts["reviewSummary"]
@@ -83,14 +83,14 @@ final class ReviewFeedbackUITests: XCTestCase {
         XCTAssertTrue(input.waitForExistence(timeout: 10), "tapping Quote did not return to the conversation")
         let text = input.value as? String ?? ""
         XCTAssertTrue(text.hasPrefix("my earlier draft"), "the existing draft was lost: \(text)")
-        XCTAssertTrue(text.contains("Review feedback on README.md:9:"), "file and position are missing: \(text)")
-        XCTAssertTrue(text.contains("Review feedback on README.md:5:"), "The separate context line lost its anchor: \(text)")
+        XCTAssertTrue(text.contains("Feedback on changes in README.md:9:"), "file and position are missing: \(text)")
+        XCTAssertTrue(text.contains("Feedback on changes in README.md:5:"), "The separate context line lost its anchor: \(text)")
         if UIDevice.current.userInterfaceIdiom == .pad {
             XCTAssertTrue(app.tables["inspectionReview"].isHittable, "The side inspector closed after quoting")
         }
         XCTAssertTrue(text.contains("+Releases are cut by maintainers"), "the excerpt is missing: \(text)")
         XCTAssertFalse(app.keyboards.firstMatch.exists, "quoting raised the keyboard")
-        XCTAssertEqual(app.cells.matching(NSPredicate(format: "label CONTAINS 'Review feedback on'")).count, 0, "feedback was sent")
+        XCTAssertEqual(app.cells.matching(NSPredicate(format: "label CONTAINS 'Feedback on changes in'")).count, 0, "feedback was sent")
         XCTAssertTrue(app.buttons["send"].exists)
         shot("51-review-draft")
     }

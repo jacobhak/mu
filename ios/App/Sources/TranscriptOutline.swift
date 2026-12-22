@@ -3,7 +3,7 @@ import Foundation
 // MARK: depth
 
 /// How much of the transcript is open: groups folded, groups open with their calls folded, or everything open.
-enum FoldDepth: Int {
+enum FoldDepth: Int, CaseIterable {
     case compact, outline, expanded
 
     var next: FoldDepth { FoldDepth(rawValue: (rawValue + 1) % 3) ?? .compact }
@@ -59,6 +59,7 @@ struct Heading: Equatable {
 struct OutlineItem: Equatable {
     enum Kind: Equatable {
         case group(Heading)
+        case backgroundJobs(String)
         case liveJob(String)
         case row
         case thought
@@ -81,31 +82,58 @@ struct OutlineItem: Equatable {
 }
 
 struct Outline {
+    static let backgroundJobsKey = "backgroundJobs"
+
     var items: [OutlineItem] = []
     var index: [String: Int] = [:]
     /// Per source row, the keys to open to show it, outermost first; a fold-away thought ends with its own key.
     var chains: [Int: [String]] = [:]
     /// Per source row, the item that shows it, or the folded item that hides it.
     var owner: [Int: Int] = [:]
+    var historyCount = 0
 
-    mutating func appendJobs(_ jobs: [JobDetail], depth: FoldDepth, folds: [String: Bool]) {
-        for job in jobs {
-            let key = "live:\(job.started):\(job.name)"
-            let bash = job.kind == "bash"
-            let title = [job.name, job.state.capitalized, job.model, job.tools == 0 ? "" : "\(job.tools) tools"]
-                .filter { !$0.isEmpty }.joined(separator: " · ")
-            let open = folds[key] ?? (depth == .expanded)
-            let tail = job.tail.suffix(open ? job.tail.count : 3)
-            let summary = bash && !job.task.isEmpty ? "$ \(job.task)" : ""
-            let output = tail.isEmpty ? job.output : tail.joined(separator: "\n")
-            let text = [summary, output].filter { !$0.isEmpty }.joined(separator: "\n")
-            let row = Row(role: "job", text: text.isEmpty ? title : text, tool: nil, images: [],
-                          startedMs: job.startedMs, durationMs: job.durationMs)
+    mutating func updateJobs(_ jobs: [JobDetail], depth: FoldDepth, folds: [String: Bool]) {
+        for item in items[historyCount...] { index.removeValue(forKey: item.key) }
+        items.removeSubrange(historyCount...)
+        let commands = jobs.filter { !$0.isSubagent }
+        if !commands.isEmpty {
+            let key = Self.backgroundJobsKey
+            let running = commands.count { $0.state == "running" }
+            let queued = commands.count - running
+            let title = (["Background jobs"] + [running > 0 ? "\(running) running" : nil,
+                                                queued > 0 ? "\(queued) queued" : nil].compactMap { $0 })
+                .joined(separator: " · ")
+            let open = folds[key] ?? (depth != .compact)
             index[key] = items.count
             items.append(OutlineItem(
-                key: key, kind: .liveJob(title), own: [], rows: [row], all: [], ancestors: [],
-                indent: 0, open: job.tail.count > 3 || text.count > 120 ? open : nil, required: false))
+                key: key, kind: .backgroundJobs(title), own: [], rows: [], all: [], ancestors: [],
+                indent: 0, open: open, required: false))
+            if open {
+                for job in commands { appendJob(job, depth: depth, folds: folds, ancestors: [key]) }
+            }
         }
+        for job in jobs where job.isSubagent { appendJob(job, depth: depth, folds: folds, ancestors: []) }
+    }
+
+    private mutating func appendJob(_ job: JobDetail, depth: FoldDepth, folds: [String: Bool], ancestors: [String]) {
+        let key = "live:\(job.started):\(job.name)"
+        let title = [job.name, job.state.capitalized, job.model, job.tools == 0 ? "" : "\(job.tools) tools"]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        let open = folds[key] ?? (depth == .expanded)
+        let command = !ancestors.isEmpty
+        var text = ""
+        if !command || open {
+            let tail = job.tail.suffix(open ? job.tail.count : 3)
+            let output = tail.isEmpty ? job.output : tail.joined(separator: "\n")
+            let task = command && !job.task.isEmpty ? "$ \(job.task)" : ""
+            text = [task, output].filter { !$0.isEmpty }.joined(separator: "\n")
+        }
+        let row = Row(role: "job", text: command || !text.isEmpty ? text : title, tool: nil, images: [],
+                      startedMs: job.startedMs, durationMs: job.durationMs)
+        index[key] = items.count
+        items.append(OutlineItem(
+            key: key, kind: .liveJob(title), own: [], rows: [row], all: [], ancestors: ancestors,
+            indent: ancestors.count, open: command || job.tail.count > 3 || text.count > 120 ? open : nil, required: false))
     }
 }
 
@@ -264,6 +292,7 @@ struct OutlineBuilder {
             emit(node, chain: [], indent: 0, visible: true)
         }
         for (i, item) in out.items.enumerated() { out.index[item.key] = i }
+        out.historyCount = out.items.count
         return out
     }
 

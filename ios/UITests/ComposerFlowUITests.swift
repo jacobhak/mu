@@ -29,12 +29,41 @@ final class ComposerFlowUITests: XCTestCase {
         XCTAssertTrue(app.cells["agent-release-docs"].isHittable)
     }
 
-    func testSwipeBackFromReviewReturnsToConversationThenList() {
+    func testDraftLaunchUsesTheSelectedModelThinkingAndPermissions() {
+        app.buttons["sampleWorkspace"].tap()
+        let add = app.buttons["newAgent"]
+        XCTAssertTrue(add.waitForExistence(timeout: 20))
+        add.tap()
+        XCTAssertTrue(app.textFields["draftDirectory"].waitForExistence(timeout: 10))
+        for (control, choice, value) in [
+            ("draftModel", "demo/mini", "demo/mini"), ("draftThinking", "high", "High"),
+            ("draftPermissions", "ask", "Ask"),
+        ] {
+            let button = app.buttons[control]
+            XCTAssertEqual(button.value as? String, "Host Default")
+            button.tap()
+            let row = app.cells["pick-\(choice)"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: button)
+            XCTAssertEqual(XCTWaiter().wait(for: [selected], timeout: 5), .completed)
+        }
+        app.buttons["startAgent"].tap()
+        let sessionModel = app.buttons["model"]
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Model: Sample Mini"),
+                                                 object: sessionModel)
+        XCTAssertEqual(XCTWaiter().wait(for: [selected], timeout: 15), .completed)
+        XCTAssertEqual(app.buttons["thinking"].label, "Thinking: high")
+    }
+
+    func testSwipeBackFromChangesReturnsToConversationThenList() {
         let row = openAgent("notes-sync")
-        let review = app.buttons["review"]
-        XCTAssertTrue(review.waitForExistence(timeout: 10))
-        review.tap()
+        let changes = app.buttons["review"]
+        XCTAssertTrue(changes.waitForExistence(timeout: 10))
+        XCTAssertEqual(changes.label, "Changes")
+        changes.tap()
         XCTAssertTrue(app.tables["inspectionReview"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.segmentedControls["inspectionSegments"].buttons["Changes"].isSelected)
         swipeBackFromLeftEdge()
         XCTAssertTrue(app.textViews["input"].waitForExistence(timeout: 5))
         swipeBackFromLeftEdge()

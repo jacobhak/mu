@@ -118,6 +118,11 @@ impl LocalHost {
         super::keys::register(&mut registry);
         super::gateway_login::register(&mut registry);
         super::web::register(&mut registry);
+        super::permissions::register(&mut registry);
+        super::agent_defaults::register(&mut registry);
+        super::remotes::register(&mut registry);
+        super::github::register(&mut registry);
+        super::diagnostics::register(&mut registry);
         super::chatgpt::register(&mut registry);
         super::mcp_login::register(&mut registry);
         super::custom::register(&mut registry);
@@ -586,6 +591,21 @@ mod tests {
         assert_eq!(ready(&h, GATEWAY_LOGINS, Value::Null).unwrap(), json!([]));
         let Answer::Pending(f) = h.call(REFRESH_SOURCE, json!("gateway")) else { panic!("a refresh is asynchronous") };
         assert_eq!(mu_testutil::block_on(f).unwrap(), Value::Null, "no gateway error for a gateway nobody chose");
+    }
+
+    #[test]
+    fn a_github_write_is_only_described_until_confirmed_and_a_bad_repository_never_reaches_github() {
+        let h = host();
+        let call = |args: Value| {
+            let Answer::Pending(f) = h.call("github_write", args) else { panic!("a GitHub call is asynchronous") };
+            mu_testutil::block_on(f)
+        };
+        let comment = |repo: &str, confirm: bool| json!({"repo": repo, "number": 7, "action": {"kind": "comment", "body": "hi"}, "confirm": confirm});
+        let said = call(comment("acme/widget", false)).unwrap();
+        assert_eq!(said["done"], false);
+        assert!(said["summary"].as_str().unwrap().contains("acme/widget#7"), "{said}");
+        assert!(call(comment("../widget", true)).unwrap_err().contains("owner/name"));
+        assert!(call(json!({"repo": "acme/widget", "number": 7, "action": {"kind": "comment", "body": " "}})).is_err());
     }
 
     #[test]

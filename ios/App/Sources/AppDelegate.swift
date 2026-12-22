@@ -6,7 +6,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        true
+        DownloadFolder.purgeStale()
+        return true
     }
 }
 
@@ -20,8 +21,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     ) {
         guard let windowScene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: windowScene)
+        self.window = window
+        applyAppearance()
         window.rootViewController = UINavigationController(rootViewController: ConnectViewController())
         window.makeKeyAndVisible()
-        self.window = window
+        NotificationCenter.default.addObserver(self, selector: #selector(applyAppearance),
+                                               name: DevicePreferences.changed, object: nil)
+    }
+
+    @objc private func applyAppearance() {
+        let style = DeviceAppearance.theme.interfaceStyle
+        if window?.overrideUserInterfaceStyle != style { window?.overrideUserInterfaceStyle = style }
     }
 }

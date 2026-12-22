@@ -12,7 +12,7 @@ use mu_base::events::{
     ReviewRequest, StatusSnapshot, SubagentState, SubagentStatus, Timing, decision_line,
 };
 use mu_base::message::{UserInput, now_ms};
-use mu_base::permissions::{ApprovalDecision, ApprovalRequest, Grant};
+use mu_base::permissions::{ApprovalDecision, ApprovalRequest, Grant, PermissionMode};
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
 use mu_base::wire::{
     AgentLine, ClientLine, MIN_WIRE, Role, SNAPSHOT_PAGE, SnapshotPage, WIRE, WireCommand, WireEvent, event_line,
@@ -21,11 +21,22 @@ use mu_base::wire::{
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
+use super::host_settings::{Answered, Settings};
+use super::{context_inspection, schedule, upload, work_inspection};
+
+#[path = "plans.rs"]
+mod plans;
+#[path = "session_move.rs"]
+mod session_move;
+#[path = "terminal.rs"]
+mod terminal;
+
 const HOME: &str = "/home/demo";
 const INITIAL_SHA: &str = "b31c9de42b7a";
 const LATEST_SHA: &str = "d94fc08a12e5";
 const LATEST_TAG: &str = "mu-20261221-d94fc08a12e59b7c6413d282e56a9e9132b04f6c";
-const MAX_LINE: usize = 1 << 20;
+/// Above the base64 of the largest upload.
+const MAX_LINE: usize = 8 << 20;
 const MODELS: [(&str, &str); 2] = [("Sample", "demo/standard"), ("Sample Mini", "demo/mini")];
 /// Further models the host lists, so a picker meets a catalogue longer than a screen.
 const LAB_MODELS: usize = 58;
@@ -53,12 +64,30 @@ pub(super) struct Workspace(Arc<Shared>);
 
 struct Shared {
     state: Mutex<State>,
+    settings: Mutex<Settings>,
     tick: watch::Sender<u64>,
+}
+
+impl Workspace {
+    /// The same host without its seeded sessions.
+    pub(super) fn empty() -> Self {
+        let workspace = Self::default();
+        {
+            let mut st = workspace.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sessions.clear();
+            st.ended.clear();
+        }
+        workspace
+    }
 }
 
 impl Default for Workspace {
     fn default() -> Self {
-        Self(Arc::new(Shared { state: Mutex::new(State::seeded()), tick: watch::channel(0).0 }))
+        Self(Arc::new(Shared {
+            state: Mutex::new(State::seeded()),
+            settings: Mutex::default(),
+            tick: watch::channel(0).0,
+        }))
     }
 }
 
@@ -226,8 +255,12 @@ struct File {
 
 struct State {
     sessions: Vec<Session>,
+    plans: plans::Sample,
+    context: context_inspection::Sample,
+    fork_sources: HashMap<String, Vec<Entry>>,
     ended: Vec<Ended>,
     files: Files,
+    moves: session_move::Transfer,
     started: u32,
     build_sha: &'static str,
 }
@@ -256,6 +289,7 @@ struct Facts {
     notes: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Entry {
     line: String,
     /// The request this line offers; replayed only while it is pending.
@@ -267,7 +301,9 @@ enum Next {
     Strategy,
     Tests,
     Plan,
+    ParkedPlan,
     Checklist,
+    Terminal,
 }
 
 struct Pending {
@@ -285,8 +321,8 @@ enum Reply {
 }
 
 enum Work {
-    Prompt(UserInput),
-    Steer(UserInput),
+    Prompt(UserInput, u64),
+    Steer(UserInput, u64),
     Resume(Next, Reply),
 }
 
@@ -305,15 +341,18 @@ struct Session {
     path: String,
     started: i64,
     process: u32,
+    process_id: uuid::Uuid,
     build_sha: &'static str,
     topic: Topic,
     facts: Facts,
     model: usize,
     mode: Option<String>,
     thinking: String,
+    permissions: PermissionMode,
     log: Vec<Entry>,
     pending: Vec<Pending>,
     queue: VecDeque<Work>,
+    queue_serial: u64,
     running: bool,
     turn_started_ms: Option<i64>,
     runner: bool,
@@ -324,6 +363,9 @@ struct Session {
     receipted: HashSet<(String, u64)>,
     jobs: Vec<SubagentStatus>,
     tails: BTreeMap<String, String>,
+    schedule: schedule::Schedule,
+    work_inspection: work_inspection::WorkInspection,
+    terminal: Option<terminal::Run>,
     todo: Value,
     replies: u64,
     tokens_in: u64,
@@ -362,15 +404,18 @@ impl Session {
             path: format!("{HOME}/.mu/sessions/2026-12-16T09-00-00_{id}.jsonl"),
             started: now() - minutes * 60,
             process: 1,
+            process_id: uuid::Uuid::new_v4(),
             build_sha: INITIAL_SHA,
             topic,
             facts: Facts::default(),
             model: 0,
             mode: None,
             thinking: "medium".into(),
+            permissions: PermissionMode::default(),
             log: Vec::new(),
             pending: Vec::new(),
             queue: VecDeque::new(),
+            queue_serial: 0,
             running: false,
             turn_started_ms: None,
             runner: false,
@@ -381,6 +426,9 @@ impl Session {
             receipted: HashSet::new(),
             jobs: Vec::new(),
             tails: BTreeMap::new(),
+            schedule: Default::default(),
+            work_inspection: Default::default(),
+            terminal: None,
             todo: json!([]),
             replies: 0,
             tokens_in: 0,
@@ -390,7 +438,7 @@ impl Session {
     }
 
     fn token(&self) -> String {
-        format!("demo-{}-{}", self.id, self.process)
+        format!("demo-{}-{}", self.process_id, self.process)
     }
 
     fn push_event(&mut self, e: AgentEvent) {
@@ -399,6 +447,54 @@ impl Session {
 
     fn notice(&mut self, text: &str) {
         self.push_event(AgentEvent::Notice(text.into()));
+    }
+
+    fn rewind_points(&self) -> Vec<(mu_base::events::RewindPoint, usize, Option<UserInput>)> {
+        use mu_base::events::RewindPoint;
+
+        let mut points = Vec::new();
+        let mut text = String::new();
+        for (i, entry) in self.log.iter().enumerate() {
+            match from_line::<AgentLine>(&entry.line) {
+                Ok(AgentLine::Event(WireEvent::Event(AgentEvent::UserPrompt { text: prompt, images, command }))) => {
+                    let point = RewindPoint { id: format!("prompt-{i}"), text: prompt.clone(), reply: false };
+                    points.push((point, i, Some(UserInput { text: prompt, images, command })));
+                    text.clear();
+                }
+                Ok(AgentLine::Event(WireEvent::Event(AgentEvent::Text(chunk)))) => text.push_str(&chunk),
+                Ok(AgentLine::Event(WireEvent::Event(AgentEvent::ToolStart { .. }))) => text.clear(),
+                Ok(AgentLine::Event(WireEvent::Event(AgentEvent::TurnEnd { aborted }))) => {
+                    if !aborted && !text.trim().is_empty() {
+                        let point =
+                            RewindPoint { id: format!("reply-{i}"), text: std::mem::take(&mut text), reply: true };
+                        points.push((point, i + 1, None));
+                    }
+                    text.clear();
+                }
+                _ => {}
+            }
+        }
+        if points.last().is_some_and(|(point, ..)| point.reply) {
+            points.pop();
+        }
+        points
+    }
+
+    fn rewind(&mut self, id: &str) -> Option<(SnapshotPage, Option<UserInput>)> {
+        let (_, end, draft) = self.rewind_points().into_iter().find(|(point, ..)| point.id == id)?;
+        self.log.truncate(end);
+        self.jobs.clear();
+        self.tails.clear();
+        self.todo = json!([]);
+        let events = self
+            .log
+            .iter()
+            .filter_map(|entry| match from_line::<AgentLine>(&entry.line).ok()? {
+                AgentLine::Event(WireEvent::Event(event)) => Some(event),
+                _ => None,
+            })
+            .collect();
+        Some((SnapshotPage { blocks: vec![events], earlier: None, preview: None }, draft))
     }
 
     fn take_id(&mut self) -> u64 {
@@ -418,6 +514,7 @@ impl Session {
             mode: self.mode.clone(),
             reasoning: true,
             thinking: self.thinking.clone(),
+            permissions: self.permissions,
             title: Some(self.title.clone()).filter(|t| !t.is_empty()),
             session_path: Some(self.path.clone()),
             context_tokens: Some(self.tokens_in.min(150_000)),
@@ -441,8 +538,8 @@ impl Session {
         let mut queued = QueueState::default();
         for work in &self.queue {
             match work {
-                Work::Prompt(t) => queued.follow_up.push(t.clone()),
-                Work::Steer(t) => queued.steer.push(t.clone()),
+                Work::Prompt(t, _) => queued.follow_up.push(t.clone()),
+                Work::Steer(t, _) => queued.steer.push(t.clone()),
                 Work::Resume(..) => {}
             }
         }
@@ -451,6 +548,7 @@ impl Session {
     }
 
     fn cancel(&mut self) {
+        terminal::interrupt(self);
         let ids: Vec<u64> = self.pending.iter().map(|p| p.id).collect();
         if ids.is_empty() && self.running && self.runner {
             self.abort = true;
@@ -471,15 +569,17 @@ impl Session {
     }
 
     fn command(&mut self, cmd: Command) {
+        self.queue_serial += 1;
+        let serial = self.queue_serial;
         match cmd {
-            Command::Prompt(i) | Command::FollowUp(i) => self.queue.push_back(Work::Prompt(i)),
+            Command::Prompt(i) | Command::FollowUp(i) => self.queue.push_back(Work::Prompt(i, serial)),
             Command::Steer(i) => {
-                let at = self.queue.iter().position(|w| matches!(w, Work::Prompt(_))).unwrap_or(self.queue.len());
-                self.queue.insert(at, Work::Steer(i));
+                let at = self.queue.iter().position(|w| matches!(w, Work::Prompt(..))).unwrap_or(self.queue.len());
+                self.queue.insert(at, Work::Steer(i, serial));
             }
             Command::Interrupt(i) => {
                 self.cancel();
-                self.queue.push_front(Work::Prompt(i));
+                self.queue.push_front(Work::Prompt(i, serial));
             }
             Command::Cancel => self.cancel(),
             Command::Mode { name, prompt } => {
@@ -488,7 +588,7 @@ impl Session {
                 } else {
                     self.mode = Some(name);
                     if let Some(p) = prompt {
-                        self.queue.push_back(Work::Prompt(p.into()));
+                        self.queue.push_back(Work::Prompt(p.into(), serial));
                     }
                 }
             }
@@ -498,6 +598,11 @@ impl Session {
                 None => self.notice("That model is not part of the demo workspace."),
             },
             Command::SetThinking(level) => self.thinking = level.as_str().into(),
+            Command::SetPermissionMode(mode) => {
+                self.permissions = mode;
+                self.push_event(AgentEvent::PermissionMode(mode));
+                self.notice(&format!("permissions: {}", mode.as_str()));
+            }
             Command::Rename(title) => self.title = title,
             Command::KillJobs(which) => {
                 for job in self.jobs.iter_mut().filter(|j| j.state.is_active()) {
@@ -514,11 +619,24 @@ impl Session {
                 let at = self
                     .queue
                     .iter()
-                    .rposition(|w| matches!(w, Work::Steer(_)))
-                    .or_else(|| self.queue.iter().rposition(|w| matches!(w, Work::Prompt(_))));
-                if let Some(Work::Prompt(input) | Work::Steer(input)) = at.and_then(|i| self.queue.remove(i)) {
-                    self.push_event(AgentEvent::QueuePopped(input));
+                    .rposition(|w| matches!(w, Work::Steer(..)))
+                    .or_else(|| self.queue.iter().rposition(|w| matches!(w, Work::Prompt(..))));
+                if let Some(at) = at {
+                    self.queue.remove(at);
                 }
+            }
+            Command::SetCwd(path) => {
+                let new = if path.is_absolute() { path } else { PathBuf::from(&self.cwd).join(path) };
+                self.cwd = new.to_string_lossy().into_owned();
+                self.push_event(AgentEvent::Cwd(new));
+            }
+            Command::RefreshStatus => self.notice("Status refreshed"),
+            Command::ReloadConfig => self.notice("Configuration reloaded"),
+            Command::Compact(focus) => {
+                self.push_event(AgentEvent::Compacting);
+                self.notice(&format!("Context compacted{}", focus.map(|f| format!(": {f}")).unwrap_or_default()));
+                self.push_event(AgentEvent::Compacted { before: self.tokens_in, after: self.tokens_in / 2 });
+                self.tokens_in /= 2;
             }
             _ => self.notice("That command is not part of the demo workspace."),
         }
@@ -570,6 +688,11 @@ impl State {
         let mut s = Session::new(&id, &e.title, &e.cwd, "main", 0, Topic::Open);
         s.path = e.path;
         s.build_sha = self.build_sha;
+        if let Some(log) = self.fork_sources.remove(&s.path) {
+            s.log = log;
+            self.sessions.push(s);
+            return Ok(id);
+        }
         let steps = vec![
             Step::Prompt(e.first_prompt.into()),
             Step::Start,
@@ -587,13 +710,29 @@ impl State {
     }
 
     fn seeded() -> Self {
-        let mut st =
-            Self { sessions: Vec::new(), ended: Vec::new(), files: Files::new(), started: 0, build_sha: INITIAL_SHA };
+        let mut st = Self {
+            sessions: Vec::new(),
+            plans: Default::default(),
+            context: Default::default(),
+            fork_sources: HashMap::new(),
+            ended: Vec::new(),
+            files: Files::new(),
+            moves: Default::default(),
+            started: 0,
+            build_sha: INITIAL_SHA,
+        };
         for (cwd, rel, text) in project_files() {
             st.put(cwd, rel, text);
         }
-        let mut seeds = vec![sync_session(), orders_session(), dash_session(), docs_session(), history_session()];
-        for (mut s, steps) in seeds.drain(..) {
+        for (mut s, steps) in [
+            sync_session(),
+            orders_session(),
+            dash_session(),
+            docs_session(),
+            history_session(),
+            jobs_session(),
+            work_inspection_session(),
+        ] {
             for step in steps {
                 apply(&mut s, &mut st.files, step);
             }
@@ -625,8 +764,42 @@ impl State {
             ended(DASH, 28, "d03e58", "Fix chart tooltip clipping on iPad", "Chart tooltips get clipped on iPad."),
             ended(TOOLBOX, 100, "e66b14", "Bump dependencies", "Bump the dependencies and fix what breaks."),
         ];
+        st.ended.extend(archive_fixture());
         st
     }
+}
+
+fn archive_fixture() -> impl Iterator<Item = Ended> {
+    let entry = |id: &str, title: &str, modified| Ended {
+        path: format!("{HOME}/.mu/sessions/archive/2026-09-01T10-00-00_{id}.jsonl"),
+        title: title.into(),
+        first_prompt: title.into(),
+        cwd: format!("{HOME}/work/ArchiveLab"),
+        modified,
+    };
+    let base = now() - 90 * 24 * 3600;
+    (1..=104)
+        .map(move |n| entry(&format!("archive-check-{n:03}"), &format!("Ledger check {n}"), base + n))
+        .chain(std::iter::once(entry("archive-ledger-v1", "Reconcile the archived ledger", base)))
+}
+
+fn archive_reply(st: &State, args: &Value) -> Result<Value, String> {
+    use mu_front::host::sessions::archive_page;
+
+    let args = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+    let rows: BTreeMap<_, _> = st
+        .ended
+        .iter()
+        .map(|r| (r.path.as_str(), (r.modified, &r.title, &r.cwd)))
+        .chain(st.sessions.iter().map(|r| (r.path.as_str(), (r.started, &r.title, &r.cwd))))
+        .collect();
+    let candidates = rows
+        .iter()
+        .map(|(&path, &(modified, _, _))| (UNIX_EPOCH + Duration::from_secs(modified as u64), path.to_owned()))
+        .collect();
+    let page =
+        archive_page(args, candidates, |path| rows.get(path).map(|&(_, title, cwd)| (title.clone(), cwd.clone())))?;
+    serde_json::to_value(page).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------- scripted turns
@@ -645,6 +818,7 @@ enum Step {
     AskMany { next: Next, summary: String, questions: Vec<AskQuestion> },
     Approve { next: Next, request: ApprovalRequest },
     Review { next: Next, request: ReviewRequest },
+    Terminal,
     Job(SubagentStatus),
     Tail(String, String),
     Todo(Value),
@@ -739,6 +913,7 @@ fn apply(s: &mut Session, files: &mut Files, step: Step) {
             s.log.push(Entry { line: event_line(WireEvent::Review { id, request }), request: Some(id) });
             s.pending.push(Pending { id, next, summary, approval: false });
         }
+        Step::Terminal => terminal::start(s),
         Step::Job(job) => {
             s.jobs.retain(|j| j.name != job.name);
             s.jobs.push(job);
@@ -823,7 +998,7 @@ impl Step {
 
 fn plan(s: &Session, files: &Files, work: Work) -> Vec<Step> {
     match work {
-        Work::Prompt(input) | Work::Steer(input) => {
+        Work::Prompt(input, _) | Work::Steer(input, _) => {
             let waiting = !s.pending.is_empty();
             let body = answer(s, files, &input.text, waiting);
             let mut v = vec![Step::Prompt(input)];
@@ -832,7 +1007,13 @@ fn plan(s: &Session, files: &Files, work: Work) -> Vec<Step> {
             }
             let open = matches!(
                 body.last(),
-                Some(Step::Ask { .. } | Step::AskMany { .. } | Step::Approve { .. } | Step::Review { .. })
+                Some(
+                    Step::Ask { .. }
+                        | Step::AskMany { .. }
+                        | Step::Approve { .. }
+                        | Step::Review { .. }
+                        | Step::Terminal
+                )
             );
             v.extend(body);
             if !waiting && !open {
@@ -849,6 +1030,8 @@ fn plan(s: &Session, files: &Files, work: Work) -> Vec<Step> {
         Work::Resume(Next::Strategy, reply) => strategy_steps(reply),
         Work::Resume(Next::Tests, reply) => tests_steps(s, reply),
         Work::Resume(Next::Plan, reply) => plan_steps(s, reply),
+        Work::Resume(Next::ParkedPlan, _) => Vec::new(),
+        Work::Resume(Next::Terminal, reply) => terminal::finished(reply),
         Work::Resume(Next::Checklist, reply) => {
             let answers = match reply {
                 Reply::Free(text) => text,
@@ -874,6 +1057,12 @@ fn answer(s: &Session, files: &Files, prompt: &str, waiting: bool) -> Vec<Step> 
         steps.extend(super::presentations::chart_calls().into_iter().map(|args| tool("chart", args, "Chart shown")));
         steps.push(Step::Present);
         return steps;
+    }
+    if terminal::wants(&t) && !waiting {
+        return vec![
+            Step::Text("I'll run the installer in a terminal; it asks before it changes anything.".into()),
+            Step::Terminal,
+        ];
     }
     let changed = changes(files, &s.cwd);
     let say = |text: String| vec![Step::Text(text)];
@@ -1672,6 +1861,44 @@ fn history_session() -> Seed {
     (s, Vec::new())
 }
 
+fn jobs_session() -> Seed {
+    let s =
+        Session::new("background-checks", "Check the release in parallel", TOOLBOX, "release/checks", 260, Topic::Open);
+    let mut steps = vec![
+        Step::Prompt("Run the four release checks in the background. What should I review while they run?".into()),
+        Step::Start,
+        Step::Text("The four checks are running. You can review the release notes while they finish.".into()),
+        Step::End { aborted: false },
+    ];
+    for (i, (task, first)) in [
+        ("cargo test --workspace --locked --all-features", "Resolving test targets"),
+        ("cargo clippy --workspace --locked --all-targets -- -D warnings", "Checking compiler flags"),
+        (
+            "xcodebuild test -scheme MuSpikeUITests -destination 'platform=iOS Simulator,name=iPad Pro 11-inch (M5)'",
+            "Preparing iPad simulator",
+        ),
+        ("cargo build --release --locked --bin mu --features remote", "Reading release manifest"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("bg_{}", 41 + i);
+        steps.push(Step::Job(job(&name, task, TOOLBOX, SubagentState::Running, Vec::new(), 4, None)));
+        steps.push(Step::Tail(
+            name,
+            format!("{first}\nLoading workspace\nChecking dependencies\nStarting workers\nProcessing targets"),
+        ));
+    }
+    (s, steps)
+}
+
+fn work_inspection_session() -> Seed {
+    let s =
+        Session::new("work-inspection", "Verify cache and compile checks", TOOLBOX, "checks/cache", 270, Topic::Open);
+    let (child, job, output) = work_inspection::seed(&s.cwd);
+    (s, vec![Step::Job(child), Step::Job(job), Step::Tail("compile-checks".into(), output)])
+}
+
 // ---------------------------------------------------------------- the host
 
 enum Frame {
@@ -1764,6 +1991,37 @@ impl Workspace {
         out.line(json!({"id": id, "cwd": cwd}).to_string()).await
     }
 
+    fn launch_local(&self, args: Value, cwd: &str, wire: u32) -> Result<Value, String> {
+        use mu_front::host::sessions::NewLocalAgentArgs;
+
+        let options = NewLocalAgentArgs::parse(args, wire)?.local;
+        let model = options
+            .model
+            .map(|name| {
+                (0..MODELS.len() + LAB_MODELS)
+                    .find(|&at| model_at(at).1 == name)
+                    .ok_or_else(|| format!("unknown model {name}"))
+            })
+            .transpose()?;
+        let id = {
+            let mut st = self.state();
+            let id = st.spawn(cwd);
+            let s = st.sessions.last_mut().expect("spawn appended a session");
+            if let Some(model) = model {
+                s.model = model;
+            }
+            if let Some(level) = options.thinking {
+                s.thinking = level.as_str().into();
+            }
+            if let Some(mode) = options.permissions {
+                s.permissions = mode;
+            }
+            id
+        };
+        self.changed();
+        Ok(json!({"id": id, "cwd": cwd}))
+    }
+
     fn act(&self, verb: &str, id: &str) -> Result<()> {
         {
             let mut st = self.state();
@@ -1793,6 +2051,7 @@ impl Workspace {
                 Some(s) if s.runner => ("busy", "a turn is running"),
                 Some(s) => {
                     s.process += 1;
+                    s.schedule = Default::default();
                     s.build_sha = build_sha;
                     ("restarted", "")
                 }
@@ -1835,19 +2094,39 @@ impl Workspace {
 
     async fn host_stream(&self, lines: &mut Lines, out: &Out, cwd: &str) -> Result<()> {
         let first = lines.next().await?.context("closed before the hello")?;
-        let ClientLine::Hello { host_only, .. } = from_line::<ClientLine>(&first)? else { bail!("expected a hello") };
+        let ClientLine::Hello { host_only, role, wire, .. } = from_line::<ClientLine>(&first)? else {
+            bail!("expected a hello")
+        };
         ensure!(host_only, "a host process takes host calls only");
         out.line(self.agent_hello(cwd, "demo-host")).await?;
-        self.host_loop(lines, out, cwd).await
+        self.host_loop(lines, out, cwd, (role == Role::Control).then_some(wire.min(WIRE)), None).await
     }
 
-    async fn host_loop(&self, lines: &mut Lines, out: &Out, cwd: &str) -> Result<()> {
+    async fn host_loop(
+        &self,
+        lines: &mut Lines,
+        out: &Out,
+        cwd: &str,
+        launch_wire: Option<u32>,
+        observer: Option<&str>,
+    ) -> Result<()> {
         while let Some(line) = lines.next().await? {
             match from_line::<ClientLine>(&line) {
                 Ok(ClientLine::Detach) => return Ok(()),
-                Ok(ClientLine::Host { id, call, args }) => {
-                    let result = self.host_call(&call, &args, cwd);
+                Ok(ClientLine::Host { id, call, args })
+                    if call == mu_front::host::sessions::NEW_AGENT && args.get("local").is_some() =>
+                {
+                    let result = launch_wire
+                        .ok_or_else(|| "launch requires a standalone host controller".to_owned())
+                        .and_then(|wire| self.launch_local(args, cwd, wire));
                     out.line(to_line(&AgentLine::HostReply { id, result })).await?;
+                }
+                Ok(ClientLine::Host { id, call, args }) => {
+                    if let Some(result) = self.live_host(&call, &args, observer, None) {
+                        out.line(to_line(&AgentLine::HostReply { id, result })).await?;
+                    } else {
+                        self.answer_host(id, &call, &args, cwd, out).await?;
+                    }
                 }
                 _ => {}
             }
@@ -1867,7 +2146,7 @@ impl Workspace {
         };
         out.line(self.agent_hello(&cwd, &token)).await?;
         if role == Role::Observe {
-            return self.host_loop(lines, out, &cwd).await;
+            return self.host_loop(lines, out, &cwd, None, Some(id)).await;
         }
         let claimed = {
             let mut st = self.state();
@@ -1888,10 +2167,11 @@ impl Workspace {
         };
         self.changed();
         let mut ticks = self.0.tick.subscribe();
-        let result = self.control(id, conn, &client, &host, lines, out, &mut ticks).await;
+        let mut current_id = id.to_owned();
+        let result = self.control(&mut current_id, conn, &client, &host, lines, out, &mut ticks).await;
         {
             let mut st = self.state();
-            if let Some(s) = st.session_mut(id)
+            if let Some(s) = st.session_mut(&current_id)
                 && s.controller.as_ref().is_some_and(|c| c.conn == conn)
             {
                 s.controller = None;
@@ -1904,7 +2184,7 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     async fn control(
         &self,
-        id: &str,
+        id: &mut String,
         conn: u64,
         client: &str,
         host: &str,
@@ -1940,7 +2220,7 @@ impl Workspace {
             tokio::select! {
                 line = lines.next() => {
                     let Some(line) = line? else { return Ok(()) };
-                    if self.client_line(id, conn, client, host, &line, out).await? {
+                    if self.client_line(id, conn, client, host, &line, out, &mut cursor).await? {
                         return Ok(());
                     }
                 }
@@ -1986,15 +2266,62 @@ impl Workspace {
     }
 
     /// One line from the connection that controls the session. Returns whether the client detached.
-    async fn client_line(&self, id: &str, conn: u64, client: &str, host: &str, line: &str, out: &Out) -> Result<bool> {
+    #[allow(clippy::too_many_arguments)]
+    async fn client_line(
+        &self,
+        id: &mut String,
+        conn: u64,
+        client: &str,
+        host: &str,
+        line: &str,
+        out: &Out,
+        cursor: &mut usize,
+    ) -> Result<bool> {
         let Ok(parsed) = from_line::<ClientLine>(line) else { return Ok(false) };
         match parsed {
             ClientLine::Detach => return Ok(true),
             ClientLine::Host { id: call_id, call, args } => {
-                let cwd = self.state().session(id).map(|s| s.cwd.clone()).unwrap_or_default();
-                let result = self.host_call(&call, &args, &cwd);
-                out.line(to_line(&AgentLine::HostReply { id: call_id, result })).await?;
+                if let Some(result) = self.live_host(&call, &args, Some(id), Some(conn)) {
+                    out.line(to_line(&AgentLine::HostReply { id: call_id, result })).await?;
+                    self.changed();
+                } else {
+                    let cwd = self.state().session(id).map(|s| s.cwd.clone()).unwrap_or_default();
+                    self.answer_host(call_id, &call, &args, &cwd, out).await?;
+                }
             }
+            ClientLine::Command(WireCommand::Command(
+                c @ (Command::Fork | Command::ListRewind | Command::Rewind(_)),
+            )) => {
+                for line in self.branch_command(id, conn, c, cursor) {
+                    out.line(line).await?;
+                }
+                self.changed();
+            }
+            ClientLine::Command(WireCommand::Command(Command::TakeNewestQueued(take_id))) => {
+                let restored = {
+                    let mut state = self.state();
+                    state.session_mut(id).filter(|s| s.controller.as_ref().is_some_and(|c| c.conn == conn)).and_then(
+                        |s| {
+                            let (_, at) = s
+                                .queue
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, w)| match w {
+                                    Work::Prompt(_, serial) | Work::Steer(_, serial) => Some((*serial, i)),
+                                    Work::Resume(..) => None,
+                                })
+                                .max()?;
+                            match s.queue.remove(at)? {
+                                Work::Prompt(input, _) | Work::Steer(input, _) => Some(input),
+                                Work::Resume(..) => None,
+                            }
+                        },
+                    )
+                };
+                out.line(ev(AgentEvent::QueueTaken { id: take_id, input: restored })).await?;
+                self.changed();
+            }
+            ClientLine::Command(WireCommand::Command(Command::AcceptQueuedDraft(_))) => {}
             ClientLine::Command(c) => self.wire_command(id, conn, host, c),
             ClientLine::Message { id: message, command } => {
                 let accepted = {
@@ -2018,11 +2345,70 @@ impl Workspace {
         Ok(false)
     }
 
+    fn branch_command(&self, id: &mut String, conn: u64, command: Command, cursor: &mut usize) -> Vec<String> {
+        let mut state = self.state();
+        let State { sessions, ended, fork_sources, started, .. } = &mut *state;
+        let Some(s) =
+            sessions.iter_mut().find(|s| s.id == *id && s.controller.as_ref().is_some_and(|c| c.conn == conn))
+        else {
+            return Vec::new();
+        };
+        if s.running || s.runner {
+            return vec![ev(AgentEvent::Error("Finish or interrupt the running turn first".into()))];
+        }
+        match command {
+            Command::ListRewind => {
+                let points = s.rewind_points().into_iter().map(|(point, ..)| point).collect();
+                vec![ev(AgentEvent::RewindPoints(points))]
+            }
+            Command::Rewind(point) => {
+                let Some((page, draft)) = s.rewind(&point) else {
+                    return vec![ev(AgentEvent::Error("That point is not in the conversation any more".into()))];
+                };
+                *cursor = s.log.len();
+                let mut lines = vec![to_line(&AgentLine::Pushed {
+                    name: mu_base::events::REWIND_SNAPSHOT.into(),
+                    data: serde_json::to_value(page).unwrap_or_default(),
+                })];
+                if let Some(draft) = draft {
+                    lines.push(ev(AgentEvent::QueuePopped(draft)));
+                }
+                s.notice("Rewound conversation; files were not changed.");
+                lines
+            }
+            Command::Fork => {
+                let Some((first, ..)) = s.rewind_points().into_iter().next() else {
+                    return vec![ev(AgentEvent::Error("Nothing to fork yet".into()))];
+                };
+                *started += 1;
+                let new_id = format!("fork-{started}");
+                let new_path = Session::new(&new_id, "", &s.cwd, &s.branch, 0, s.topic).path;
+                let source = std::mem::replace(&mut s.path, new_path);
+                fork_sources.insert(source.clone(), s.log.clone());
+                ended.push(Ended {
+                    path: source,
+                    title: s.title.clone(),
+                    first_prompt: first.text,
+                    cwd: s.cwd.clone(),
+                    modified: now(),
+                });
+                s.id.clone_from(&new_id);
+                *id = new_id;
+                s.notice("Forked: continuing in a copy. The original session is unchanged.");
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn wire_command(&self, id: &str, conn: u64, host: &str, cmd: WireCommand) {
         let answer = match cmd {
             WireCommand::Command(c) => {
                 let mut st = self.state();
-                if let Some(s) = st.session_mut(id).filter(|s| s.controller.as_ref().is_some_and(|c| c.conn == conn)) {
+                if let Err(c) = plans::command(&mut st, id, conn, c)
+                    && let Some(s) =
+                        st.session_mut(id).filter(|s| s.controller.as_ref().is_some_and(|c| c.conn == conn))
+                {
                     s.command(c);
                 }
                 None
@@ -2068,16 +2454,34 @@ impl Workspace {
                 Some((id, Reply::Pick(choice.id, choice.text), shown))
             }
             WireCommand::Dropped { id } => Some((id, Reply::Cancel, "dismissed".into())),
+            WireCommand::PtySize { id: request, cols, rows } => {
+                self.with_controlled(id, conn, |s| terminal::size(s, request, (cols, rows)));
+                None
+            }
+            WireCommand::PtyInput { id: request, input } => {
+                self.with_controlled(id, conn, |s| terminal::input(s, request, input));
+                None
+            }
             _ => None,
         };
-        if let Some((request, reply, line)) = answer
-            && let Some(s) = self.state().session_mut(id)
-            && s.controller.as_ref().is_some_and(|c| c.conn == conn)
-        {
-            s.resolve(request, reply, host, line);
+        if let Some((request, reply, line)) = answer {
+            let mut st = self.state();
+            if !plans::answer(&mut st, id, conn, request, &reply, host, &line)
+                && let Some(s) = st.session_mut(id)
+                && s.controller.as_ref().is_some_and(|c| c.conn == conn)
+            {
+                s.resolve(request, reply, host, line);
+            }
         }
         self.kick(id);
         self.changed();
+    }
+
+    fn with_controlled(&self, id: &str, conn: u64, change: impl FnOnce(&mut Session)) {
+        let mut st = self.state();
+        if let Some(s) = st.session_mut(id).filter(|s| s.controller.as_ref().is_some_and(|c| c.conn == conn)) {
+            change(s);
+        }
     }
 
     /// Starts the turn runner of session `id` when it has work and none runs.
@@ -2139,13 +2543,81 @@ impl Workspace {
         }
     }
 
-    fn host_call(&self, call: &str, args: &Value, _cwd: &str) -> Result<Value, String> {
-        let st = self.state();
+    fn live_host(
+        &self,
+        call: &str,
+        args: &Value,
+        id: Option<&str>,
+        conn: Option<u64>,
+    ) -> Option<Result<Value, String>> {
+        use mu_front::host::{agent_message, context, schedule::CALL, work_inspection::CHILD_TRANSCRIPT};
+        if !matches!(call, CALL | CHILD_TRANSCRIPT | context::CONTEXT_CHANGE | agent_message::SEND)
+            && !context::mutation(call)
+        {
+            return None;
+        }
+        Some((|| {
+            let id = id.ok_or("This operation requires an attached session")?;
+            let mut st = self.state();
+            let session = st.session_mut(id).ok_or("No active session")?;
+            let control = conn.is_some_and(|conn| session.controller.as_ref().is_some_and(|c| c.conn == conn));
+            match call {
+                CALL => session.schedule.call(call, args, control).expect("schedule call"),
+                CHILD_TRANSCRIPT => session.work_inspection.call(&mut session.jobs, args),
+                agent_message::SEND => {
+                    agent_message::authorize(WIRE, control)?;
+                    let message: agent_message::Message =
+                        serde_json::from_value(args.clone()).map_err(|_| "Expected a recipient and message")?;
+                    agent_message::validate(&message, id)?;
+                    let target =
+                        st.session_mut(&message.recipient).ok_or("That agent is no longer running on this host")?;
+                    target.notice(&format!("↳ mu notify from iOS {id}: {}", message.text));
+                    Ok(json!("Delivered to the sample agent"))
+                }
+                _ if !control => Err("Only a controlling attachment can change context trust".into()),
+                context::CONTEXT_CHANGE => {
+                    let cwd = session.cwd.clone();
+                    st.context.call(call, args, &cwd).expect("context change")
+                }
+                _ => Err("Use the Context Trust sheet to change trust".into()),
+            }
+        })())
+    }
+
+    /// Settings' areas answer first (and may push after the reply); every other call is the demo host's own.
+    async fn answer_host(&self, id: u64, call: &str, args: &Value, cwd: &str, out: &Out) -> Result<()> {
+        let answered = self.0.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).call(call, args);
+        let Answered { result, pushes } =
+            answered.unwrap_or_else(|| Answered { result: self.host_call(call, args, cwd), pushes: Vec::new() });
+        out.line(to_line(&AgentLine::HostReply { id, result })).await?;
+        for (name, data) in pushes {
+            out.line(to_line(&AgentLine::Pushed { name, data })).await?;
+        }
+        Ok(())
+    }
+
+    fn host_call(&self, call: &str, args: &Value, cwd: &str) -> Result<Value, String> {
+        let mut st = self.state();
+        if let Some(result) = st.plans.call(call, args, cwd).or_else(|| st.context.call(call, args, cwd)) {
+            return result;
+        }
+        if let Some(result) = session_move::call(&mut st, call, args) {
+            return result;
+        }
+        if call == mu_front::host::files::WRITE_BYTES {
+            let (path, text) = upload::parse(args)?;
+            if st.files.contains_key(&path) {
+                return Err(format!("{path} already exists"));
+            }
+            st.files.insert(path, File { base: None, text });
+            return Ok(Value::Null);
+        }
         let files = &st.files;
         let path_arg =
             |key: &str| args[key].as_str().map(str::to_owned).ok_or_else(|| format!("{call}: missing {key}"));
         Ok(match call {
             "complete_dirs" => json!(complete_dirs(files, args.as_str().unwrap_or(""))),
+            mu_front::host::sessions::SESSION_ARCHIVE => return archive_reply(&st, args),
             "mobile_recent" => {
                 let dirs = args["dirs"].as_array().ok_or("missing directories")?;
                 let ended: Vec<_> = st
@@ -2168,8 +2640,15 @@ impl Workspace {
             "read_bytes" => {
                 let path = path_arg("path")?;
                 let file = files.get(&path).ok_or_else(|| format!("{path}: no such file"))?;
+                let max = args["max"].as_u64().unwrap_or(u64::MAX);
+                if file.text.len() as u64 > max {
+                    return Err(format!("{path} is larger than {max} bytes"));
+                }
                 json!({"size": file.text.len(), "data_b64": STANDARD.encode(&file.text)})
             }
+            "startup" => json!({
+                "warnings": [], "untrusted_mcp": [], "refused_imports": [], "predict": false,
+            }),
             "usage" => usage(&st.sessions),
             "image_bytes" => {
                 let blob = args["blob"].as_str().unwrap_or_default();
@@ -2187,6 +2666,7 @@ impl Workspace {
                 json!({"error": null, "entries": [
                     entry("model", "Switch this session's model", false),
                     entry("thinking", "Set the thinking level", false),
+                    entry("permissions", "Show or set tool permissions: ask, edits or yolo", false),
                     entry("rename", "Rename this session", true),
                     entry("focus", "Work on one task at a time [prompt]", true),
                 ]})

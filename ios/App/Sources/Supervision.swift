@@ -93,7 +93,10 @@ final class JobOutputViewController: UIViewController {
     private let model: SessionModel
     private let stops: JobStops
     private let name: String
+    private let started: Int64?
     private var lastJob: JobDetail?
+    private weak var transcript: SubagentTranscriptViewController?
+    private let openTranscript = UIButton(type: .system)
     private let header = UILabel()
     private let stateIcon = UIImageView()
     private let output = UITextView()
@@ -105,6 +108,7 @@ final class JobOutputViewController: UIViewController {
         self.model = model
         self.stops = stops
         name = job.name
+        started = job.startedMs
         lastJob = job
         super.init(nibName: nil, bundle: nil)
         title = name
@@ -131,7 +135,7 @@ final class JobOutputViewController: UIViewController {
         summary.alignment = .top
         summary.spacing = 10
         let outputLabel = UILabel()
-        outputLabel.text = "Output"
+        outputLabel.text = lastJob?.isSubagent == true ? "Result" : "Output"
         outputLabel.font = MobileStyle.heading
         outputLabel.adjustsFontForContentSizeCategory = true
         outputLabel.accessibilityTraits.insert(.header)
@@ -143,7 +147,24 @@ final class JobOutputViewController: UIViewController {
         output.layer.cornerRadius = 10
         output.textContainerInset = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
         output.accessibilityIdentifier = "jobOutput"
-        let stack = UIStackView(arrangedSubviews: [summary, outputLabel, output])
+        if lastJob?.isSubagent == true {
+            var config = UIButton.Configuration.tinted()
+            config.title = "Subagent transcript"
+            config.image = UIImage(systemName: "text.alignleft")
+            config.imagePadding = 8
+            config.buttonSize = .large
+            openTranscript.configuration = config
+            openTranscript.accessibilityIdentifier = "openSubagentTranscript"
+            openTranscript.addAction(UIAction { [weak self] _ in
+                guard let self, let job = lastJob, let start = started, model.latest?.ready == true else { return }
+                let next = SubagentTranscriptViewController(client: model.client, job: job, started: start)
+                transcript = next
+                navigationController?.pushViewController(next, animated: true)
+            }, for: .touchUpInside)
+        } else {
+            openTranscript.isHidden = true
+        }
+        let stack = UIStackView(arrangedSubviews: [summary, openTranscript, outputLabel, output])
         stack.axis = .vertical
         stack.spacing = 10
         stack.setCustomSpacing(18, after: summary)
@@ -178,7 +199,9 @@ final class JobOutputViewController: UIViewController {
 
     func update(_ s: Snapshot?) {
         guard isViewLoaded else { return }
-        if let s, s.ready { lastJob = s.jobDetails.first { $0.name == name } }
+        if let s, s.ready { lastJob = s.jobDetails.first { $0.name == name && $0.startedMs == started } }
+        openTranscript.isEnabled = lastJob != nil && started != nil && s?.ready == true
+        transcript?.update(s)
         elapsed.configure(lastJob?.workTiming, clock: model.elapsedClock, label: "Elapsed time for \(name)")
         guard let job = lastJob else {
             stateIcon.image = nil

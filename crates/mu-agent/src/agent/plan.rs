@@ -230,11 +230,14 @@ impl Agent {
 
     /// `/deliver`: runs the injected `DeliverFn`, which wakes this session when the delivery finishes.
     pub(super) async fn deliver(&mut self, id: &str) {
+        if let Err(error) = plans::validate_id(id) {
+            self.error(error);
+            return;
+        }
         if !self.ensure_session().await {
             return;
         }
         let Some(session) = self.session.as_ref().map(|s| s.path.clone()) else { return };
-        self.notice(format!("starting delivery of plan {id}…"));
         match (self.ports.deliver)(id.to_string(), session, self.cwd.clone()).await {
             Ok(out) => self.notice(format!("▸ {out}")),
             Err(e) => self.error(e),
@@ -267,7 +270,7 @@ impl Agent {
         let note =
             format!("written against {} · {}", crate::plans::base_label(&meta, &self.cwd).await, drift.describe());
         let request =
-            context::mode_request(&m, &meta.title, &m.file_uri(id), store.md_path(id), shown.clone(), true, Some(note));
+            context::mode_request(&m, &meta.title, &m.file_uri(id), store.md_path(id), shown, true, Some(note));
         self.emit(AgentEvent::Review { request, reply: tx });
         let choice = tokio::select! {
             r = rx => r.ok()?,
@@ -275,7 +278,13 @@ impl Agent {
         };
         let decision = context::choice_action(&choice)?;
         // The user may have edited the file with Ctrl-G while the dialog was up.
-        let content = std::fs::read_to_string(store.md_path(id)).unwrap_or(shown);
+        let content = match store.load_pending(id) {
+            Ok((_, content)) => content,
+            Err(e) => {
+                self.error(e);
+                return None;
+            }
+        };
         self.apply_stored(&store, &meta, &m, content, drift.describe(), decision).await
     }
 

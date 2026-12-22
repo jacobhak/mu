@@ -11,7 +11,7 @@ private struct Pick: Hashable {
 final class InspectionReviewController: InspectionTableController {
     private let agent: Agent
     private let model: SessionModel
-    private let feedback: (String) -> Void
+    private let feedback: ((String) -> Void)?
     private var review: Review?
     private var unfolded: [String: [DiffLine]] = [:]
     private var picked: Set<Pick> = []
@@ -22,7 +22,7 @@ final class InspectionReviewController: InspectionTableController {
     private let quoteButton = UIButton(type: .system)
     private let summary = UILabel()
 
-    init(agent: Agent, model: SessionModel, feedback: @escaping (String) -> Void) {
+    init(agent: Agent, model: SessionModel, feedback: ((String) -> Void)?) {
         self.agent = agent
         self.model = model
         self.feedback = feedback
@@ -76,7 +76,7 @@ final class InspectionReviewController: InspectionTableController {
         quoteButton.addAction(UIAction { [weak self] _ in self?.quotePicked() }, for: .touchUpInside)
         bar.addArrangedSubview(previousButton)
         bar.addArrangedSubview(nextButton)
-        bar.addArrangedSubview(quoteButton)
+        if feedback != nil { bar.addArrangedSubview(quoteButton) }
         bar.backgroundColor = .secondarySystemBackground
         bar.layer.cornerRadius = 10
         bar.layer.zPosition = 10
@@ -281,7 +281,7 @@ final class InspectionReviewController: InspectionTableController {
     }
 
     override func tableView(_ tableView: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
-        guard let line = unfolded[files[indexPath.section].path]?[indexPath.row],
+        guard feedback != nil, let line = unfolded[files[indexPath.section].path]?[indexPath.row],
               line.newLine != nil || line.oldLine != nil else { return nil }
         return indexPath
     }
@@ -325,6 +325,7 @@ final class InspectionReviewController: InspectionTableController {
     }
 
     private func quotePicked() {
+        guard let feedback else { return }
         var blocks: [String] = []
         for file in files {
             guard let lines = unfolded[file.path] else { continue }
@@ -357,7 +358,7 @@ final class InspectionReviewController: InspectionTableController {
             default: return " " + line.text
             }
         }.joined(separator: "\n")
-        return "Review feedback on \(path)\(place):\n```diff\n\(text)\n```"
+        return "Feedback on changes in \(path)\(place):\n```diff\n\(text)\n```"
     }
 }
 

@@ -1,6 +1,22 @@
 //! The simulator's sample host speaks SSH over a private memory stream. No listener, shell or network fallback.
+mod context_inspection;
+mod diagnostics;
+mod github;
+mod host_settings;
 mod presentations;
 mod scenarios;
+mod schedule;
+mod settings_accounts;
+mod settings_agent;
+mod settings_dependencies;
+mod settings_mcp;
+mod settings_memory;
+mod settings_models;
+mod settings_permissions;
+mod settings_remotes;
+mod settings_web;
+mod upload;
+mod work_inspection;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,16 +40,27 @@ pub(crate) struct Sample {
 impl MobileClient {
     #[uniffi::constructor]
     pub fn sample_workspace() -> Result<Self, MobileError> {
+        Self::sample_on("sample.invalid", Workspace::default())
+    }
+
+    /// A second sample host with no sessions, to move a sample session to.
+    #[uniffi::constructor]
+    pub fn sample_staging_workspace() -> Result<Self, MobileError> {
+        Self::sample_on("staging.invalid", Workspace::empty())
+    }
+}
+
+impl MobileClient {
+    fn sample_on(host: &str, workspace: Workspace) -> Result<Self, MobileError> {
         let mut client = Self::new()?;
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).map_err(failed)?;
         let pin = key.public_key().fingerprint(HashAlg::Sha256).to_string();
         Arc::get_mut(&mut client.identity).unwrap().sample = Some(Sample {
             runtime: client.runtime.handle().clone(),
             config: Arc::new(server::Config { keys: vec![key], ..Default::default() }),
-            workspace: Workspace::default(),
+            workspace,
         });
-        let connection =
-            crate::ssh::Connection::new(client.identity.clone(), "sample.invalid".into(), 0, "demo".into(), pin);
+        let connection = crate::ssh::Connection::new(client.identity.clone(), host.into(), 0, "demo".into(), pin);
         client.state.lock().unwrap().host = Some(Arc::new(crate::Host { connection, profile: "demo".into() }));
         Ok(client)
     }
@@ -139,6 +166,33 @@ mod tests {
     }
 
     #[test]
+    fn sample_settings_read_the_device_and_host_through_one_guarded_channel() {
+        let root = MobileClient::sample_workspace().unwrap();
+        let device = root.device_facts().unwrap();
+        assert!(
+            device.sample && device.fingerprint.starts_with("SHA256:") && device.public_key.starts_with("ssh-ed25519 ")
+        );
+        let refused = root.open_host_channel("someone@else:22/".into()).err().unwrap();
+        assert!(refused.to_string().contains("another host"));
+        let channel = root.open_host_channel("sample".into()).unwrap();
+        let facts = channel.facts();
+        assert_eq!(
+            (facts.profile.as_str(), facts.reported_profile.as_str(), facts.scope.as_str()),
+            ("demo", "demo", "sample")
+        );
+        assert_eq!((facts.home.as_str(), facts.profile_home.as_str()), ("/home/demo", "/home/demo/.mu"));
+        let startup = channel.startup().unwrap();
+        assert!(startup.warnings.is_empty() && startup.untrusted_mcp_files == 0);
+        assert!(channel.call("bash".into(), "null".into()).unwrap_err().to_string().contains("not a settings call"));
+        // A session client shares the host, not the channel.
+        let session = root.session_client().unwrap().open_host_channel("sample".into()).unwrap();
+        assert_eq!(session.startup().unwrap(), startup);
+        channel.close();
+        assert!(channel.startup().unwrap_err().to_string().contains("closed"));
+        assert!(session.startup().is_ok());
+    }
+
+    #[test]
     fn sample_supports_inspection_start_and_resume_without_a_real_host() {
         let root = MobileClient::sample_workspace().unwrap();
         let cwd = "/home/demo/code/notes-ios".to_owned();
@@ -149,13 +203,73 @@ mod tests {
         assert_eq!(resumed.id, past.id);
         let dirs = root.complete_directories("~/code/".into()).unwrap();
         assert!(!dirs.is_empty());
-        let started = root.start_agent(cwd.clone()).unwrap();
+        let started = root.start_agent_with_options(cwd.clone(), None, None, None).unwrap();
         root.stop_agent(started.id).unwrap();
         let files = root.outline(cwd.clone()).unwrap();
         let readme = files.iter().find(|f| f.name == "README.md").unwrap();
         assert!(root.read_file(readme.path.clone()).unwrap().text.unwrap().contains("Notes"));
         assert!(root.usage().unwrap().replies > 0);
         assert!(root.model_choices(cwd).unwrap().len() >= 2);
+    }
+
+    #[test]
+    fn a_sample_launch_applies_options_before_attaching_and_refuses_an_observer() {
+        use crate::lifecycle::observer_call;
+        use mu_front::host::sessions::NEW_AGENT;
+        use serde_json::json;
+
+        let root = MobileClient::sample_workspace().unwrap();
+        let list = root.agent_overview().unwrap();
+        let host = root.host().unwrap();
+        let attach = crate::ssh::attach_command(&host.profile, "release-docs").unwrap();
+        let args = json!({"local": {"permissions": "ask"}});
+        let error = root.runtime.block_on(observer_call(&host, &attach, NEW_AGENT, args)).unwrap_err();
+        assert!(error.to_string().contains("standalone host controller"), "{error}");
+        assert_eq!(root.agent_overview().unwrap(), list);
+
+        let agent = root
+            .start_agent_with_options(
+                "~/code/".into(),
+                Some("demo/mini".into()),
+                Some("high".into()),
+                Some("ask".into()),
+            )
+            .unwrap();
+        assert_eq!(agent.cwd, "/home/demo/code");
+        let session = root.session_client().unwrap();
+        session.attach(agent.id, false).unwrap();
+        let state = until(&session, |s| s.ready);
+        assert_eq!(
+            (state.model_id.as_str(), state.thinking.as_str(), state.permissions.as_str()),
+            ("demo/mini", "high", "ask")
+        );
+    }
+
+    #[test]
+    fn sample_fork_reconnects_to_the_copy_and_the_original_can_still_be_resumed() {
+        let root = MobileClient::sample_workspace().unwrap();
+        let session = root.session_client().unwrap();
+        session.attach("release-docs".into(), false).unwrap();
+        let original = until(&session, |s| s.ready).session_path;
+        session.fork_session().unwrap();
+        let copy = until(&session, |s| s.ready && !s.session_path.is_empty() && s.session_path != original);
+        assert!(copy.rows.iter().any(|r| r.text.contains("RELEASING.md is written")));
+
+        session.suspend().unwrap();
+        session.resume().unwrap();
+        let reconnected = until(&session, |s| s.ready && s.control);
+        assert_eq!(reconnected.session_path, copy.session_path);
+        let point = session.rewind_points().unwrap().into_iter().find(|p| !p.reply).unwrap();
+        session.rewind_session(point.id).unwrap();
+        let rewound = until(&session, |s| s.rows.iter().any(|r| r.text.starts_with("Rewound conversation")));
+        assert!(!rewound.rows.iter().any(|r| r.role == "user" || r.role == "assistant"));
+
+        let resumed = root.resume_session(original.clone(), "/home/demo/code/toolbox".into()).unwrap();
+        let source = root.session_client().unwrap();
+        source.attach(resumed.id, false).unwrap();
+        let reopened = until(&source, |s| s.ready);
+        assert_eq!(reopened.session_path, original);
+        assert!(reopened.rows.iter().any(|r| r.text.contains("RELEASING.md is written")));
     }
 
     #[test]

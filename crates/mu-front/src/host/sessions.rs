@@ -16,6 +16,8 @@ mod sources;
 pub use sources::follow_sources;
 
 pub const RECENT_SESSIONS: &str = "recent_sessions";
+pub const SESSION_ARCHIVE: &str = "session_archive";
+pub const SESSION_ARCHIVE_WIRE: u32 = 45;
 pub const SESSION_OWNER: &str = "session_owner";
 pub const SESSION_EXISTS: &str = "session_exists";
 pub const LIVE_SESSIONS: &str = "live_sessions";
@@ -28,6 +30,119 @@ pub const TERMINATE_SESSION: &str = "terminate_session";
 pub const REMOTE_ACTION: &str = "remote_action";
 pub const NEW_AGENT: &str = "new_agent";
 pub const REMOTE_MAINTAIN: &str = "remote_maintain";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveArgs {
+    pub query: String,
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveRow {
+    pub path: String,
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub modified: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArchivePage {
+    pub rows: Vec<ArchiveRow>,
+    pub next_cursor: Option<String>,
+}
+
+const ARCHIVE_PAGE_SIZE: usize = 40;
+const ARCHIVE_PATH_BYTES: usize = 8192;
+
+/// Looks in every project of this profile. Active files are eligible too: resume resolves their holder.
+pub fn session_archive(
+    home: &Home,
+    args: ArchiveArgs,
+    metadata: impl FnMut(&str) -> Option<(String, String)>,
+) -> Result<ArchivePage, String> {
+    let root = std::path::absolute(home.profile_home().join("sessions")).map_err(|e| e.to_string())?;
+    let dirs = match std::fs::read_dir(root) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return archive_page(args, Vec::new(), metadata),
+        Err(e) => return Err(format!("cannot read the session archive: {e}")),
+    };
+    let candidates = dirs
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|d| std::fs::read_dir(d.path()).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") || !e.file_type().ok()?.is_file() {
+                return None;
+            }
+            Some((e.metadata().ok()?.modified().ok()?, path.to_str()?.to_owned()))
+        })
+        .collect();
+    archive_page(args, candidates, metadata)
+}
+
+pub fn archive_page(
+    args: ArchiveArgs,
+    mut candidates: Vec<(SystemTime, String)>,
+    mut metadata: impl FnMut(&str) -> Option<(String, String)>,
+) -> Result<ArchivePage, String> {
+    use std::cmp::Reverse;
+    use std::time::UNIX_EPOCH;
+
+    if args.query.len() > 4096 {
+        return Err("session archive search is too long".into());
+    }
+    let after: Option<(SystemTime, String)> = args
+        .cursor
+        .map(|s| {
+            if s.len() > 6 * ARCHIVE_PATH_BYTES + 128 {
+                return Err("invalid session archive cursor".to_owned());
+            }
+            serde_json::from_str(&s).map_err(|_| "invalid session archive cursor".to_owned())
+        })
+        .transpose()?;
+    let terms: Vec<_> = args.query.split_whitespace().map(str::to_lowercase).collect();
+    for (modified, _) in &mut candidates {
+        *modified = (*modified).max(UNIX_EPOCH);
+    }
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut rows = Vec::new();
+    let mut last = None;
+    for (modified, path) in candidates {
+        if path.len() > ARCHIVE_PATH_BYTES
+            || after.as_ref().is_some_and(|(m, p)| (Reverse(modified), &path) <= (Reverse(*m), p))
+        {
+            continue;
+        }
+        let Some((title, cwd)) = metadata(&path) else { continue };
+        if cwd.is_empty() || cwd.len() > ARCHIVE_PATH_BYTES {
+            continue;
+        }
+        let id = id_of(Path::new(&path));
+        if !terms.is_empty() {
+            let fields = [id.to_lowercase(), title.to_lowercase(), cwd.to_lowercase()];
+            if !terms.iter().all(|word| fields.iter().any(|field| field.contains(word))) {
+                continue;
+            }
+        }
+        if rows.len() == ARCHIVE_PAGE_SIZE {
+            let cursor = serde_json::to_string(&last).map_err(|e| e.to_string())?;
+            return Ok(ArchivePage { rows, next_cursor: Some(cursor) });
+        }
+        last = Some((modified, path.clone()));
+        rows.push(ArchiveRow {
+            path,
+            id,
+            title: title.chars().take(512).collect(),
+            cwd,
+            modified: modified.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
+        });
+    }
+    Ok(ArchivePage { rows, next_cursor: None })
+}
 
 /// The reply of `session_exists`: whether the file is there, and the `--profile` flag a resume hint needs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -192,6 +307,45 @@ pub struct RemoteActionArgs {
 pub struct NewAgentArgs {
     pub remote: String,
     pub args: Vec<String>,
+}
+
+/// The `new_agent` variant for the standalone host, not a session-source target.
+pub const LOCAL_NEW_AGENT_WIRE: u32 = 45;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewLocalAgentArgs {
+    pub local: LocalAgentOptions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalAgentOptions {
+    pub model: Option<String>,
+    pub thinking: Option<mu_base::models::Thinking>,
+    pub permissions: Option<mu_base::permissions::PermissionMode>,
+}
+
+impl NewLocalAgentArgs {
+    pub fn parse(args: serde_json::Value, wire: u32) -> Result<Self, String> {
+        if wire < LOCAL_NEW_AGENT_WIRE {
+            return Err(format!("launch options require wire {LOCAL_NEW_AGENT_WIRE}"));
+        }
+        let a: Self = serde_json::from_value(args).map_err(|e| format!("bad launch options: {e}"))?;
+        if let Some(model) = &a.local.model
+            && (model.trim().is_empty() || model.starts_with('-') || model.chars().any(char::is_control))
+        {
+            return Err("invalid launch model".into());
+        }
+        Ok(a)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartedLocalAgent {
+    pub id: String,
+    pub cwd: String,
 }
 
 /// `remote_maintain` arguments: `verb` is `update` or `status`; `remote` the one it runs on (`None`: every remote
@@ -748,6 +902,37 @@ pub async fn maintain(
     Ok(out)
 }
 
+/// Starts an agent in the standalone host process's working directory and profile.
+pub async fn start_local_agent(args: serde_json::Value, wire: u32) -> Result<serde_json::Value, String> {
+    let options = NewLocalAgentArgs::parse(args, wire)?.local;
+    let exe = mu_common::paths::self_exe().map_err(|e| format!("cannot locate mu: {e}"))?;
+    let exe = exe.to_str().ok_or("mu executable path is not UTF-8")?;
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot find the working directory: {e}"))?;
+    let started = run_local_agent(&Home::from_env(), exe, &cwd, options).await?;
+    serde_json::to_value(started).map_err(|e| e.to_string())
+}
+
+async fn run_local_agent(
+    home: &Home,
+    exe: &str,
+    cwd: &Path,
+    options: LocalAgentOptions,
+) -> Result<StartedLocalAgent, String> {
+    let mut argv = [exe, "agent", "--detach", "--mobile", "--owner", "ios"].map(String::from).to_vec();
+    if let Some(model) = options.model {
+        argv.push(format!("--model={model}"));
+    }
+    if let Some(thinking) = options.thinking {
+        argv.extend(["--thinking".into(), thinking.as_str().into()]);
+    }
+    if let Some(permissions) = options.permissions {
+        argv.extend(["--permissions".into(), permissions.as_str().into()]);
+    }
+    // The detach driver allows 60 seconds for the agent to start.
+    let line = run_action(home, &argv, None, Some(cwd), Duration::from_secs(65)).await?;
+    serde_json::from_str(&line).map_err(|e| format!("mu agent --detach did not print a launch result: {e}"))
+}
+
 /// Starts an agent on remote `a.remote` with the source's `new` command `argv` (run in `cwd`, with `a.args`
 /// appended). The first line it prints is a source row for the new agent: the row comes back with the
 /// commands for acting on it.
@@ -940,6 +1125,44 @@ mod tests {
         let rows = source_listing("prog", out).rows;
         assert_eq!(rows.len(), 1, "a target line is not a row");
         assert_eq!(rows[0].0.host.as_deref(), Some("prog"));
+    }
+
+    #[tokio::test]
+    async fn a_local_launch_passes_options_as_arguments_and_omits_host_defaults() {
+        use serde_json::json;
+
+        let dir = mu_testutil::tmp();
+        let s = script(dir.path(), "printf '%s\\n' \"$@\" > args; printf '{\"id\":\"n1\",\"cwd\":\"/resolved\"}\\n'");
+        let model = "p/name; $(false)";
+        let args = json!({"local": {"model": model, "thinking": "off", "permissions": "edits"}});
+        let options = NewLocalAgentArgs::parse(args, LOCAL_NEW_AGENT_WIRE).unwrap().local;
+        let started = run_local_agent(&home(), s.to_str().unwrap(), dir.path(), options).await.unwrap();
+        assert_eq!((started.id.as_str(), started.cwd.as_str()), ("n1", "/resolved"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("args")).unwrap(),
+            format!(
+                "agent\n--detach\n--mobile\n--owner\nios\n--model={model}\n--thinking\noff\n--permissions\nedits\n"
+            )
+        );
+        let options = NewLocalAgentArgs::parse(json!({"local": {}}), LOCAL_NEW_AGENT_WIRE).unwrap().local;
+        run_local_agent(&home(), s.to_str().unwrap(), dir.path(), options).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap(), "agent\n--detach\n--mobile\n--owner\nios\n");
+    }
+
+    #[test]
+    fn local_launches_refuse_old_wire_and_invalid_options() {
+        use serde_json::json;
+
+        let args = json!({"local": {"permissions": "ask"}});
+        assert!(NewLocalAgentArgs::parse(args, LOCAL_NEW_AGENT_WIRE - 1).unwrap_err().contains("require wire"));
+        for invalid in [
+            json!({"local": {"permissions": "allow"}}),
+            json!({"local": {"thinking": "minimal"}}),
+            json!({"local": {"model": "--detached"}}),
+            json!({"local": {"owner": "other"}}),
+        ] {
+            assert!(NewLocalAgentArgs::parse(invalid, LOCAL_NEW_AGENT_WIRE).is_err());
+        }
     }
 
     #[tokio::test]

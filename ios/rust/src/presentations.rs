@@ -245,7 +245,7 @@ impl From<Chart> for NativeChart {
                 Kind::Bar => NativeChartKind::Bar,
                 Kind::Spark => NativeChartKind::Spark,
             },
-            title: chart.title.map(&label).unwrap_or_default(),
+            title: chart.title.map(label).unwrap_or_default(),
             series: chart
                 .series
                 .into_iter()

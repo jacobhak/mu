@@ -65,9 +65,10 @@ pub async fn serve<H: Host + 'static>(
 
     let negotiated = match lines.next_line().await {
         Some(Line::Value(v)) => match serde_json::from_value::<ClientLine>(v) {
-            Ok(ClientLine::Hello { wire, min_wire, host_only: true, .. }) => {
+            Ok(ClientLine::Hello { wire, min_wire, host_only: true, role, .. }) => {
                 let (client_min, client_max) = hello_range(wire, min_wire);
                 negotiate_wire(MIN_WIRE, WIRE, client_min, client_max)
+                    .map(|wire| (wire, role))
                     .map_err(|e| e.to_string().replacen("the agent speaks", "this host process speaks", 1))
             }
             Ok(ClientLine::Hello { .. }) => {
@@ -77,8 +78,8 @@ pub async fn serve<H: Host + 'static>(
         },
         _ => Err("no hello".to_string()),
     };
-    let wire = match negotiated {
-        Ok(wire) => wire,
+    let (wire, role) = match negotiated {
+        Ok(negotiated) => negotiated,
         Err(why) => {
             let _ = out.send(to_line(&AgentLine::Error(why)));
             drop(out);
@@ -108,6 +109,23 @@ pub async fn serve<H: Host + 'static>(
                             let _ = out.send(reply(Err(error)));
                             continue;
                         }
+                        use mu_front::host::sessions::{NEW_AGENT, SESSION_ARCHIVE, SESSION_ARCHIVE_WIRE};
+                        if call == SESSION_ARCHIVE && wire < SESSION_ARCHIVE_WIRE {
+                            let _ = out.send(reply(Err(format!("the session archive requires wire {SESSION_ARCHIVE_WIRE}"))));
+                            continue;
+                        }
+                        if call == NEW_AGENT && args.get("local").is_some() {
+                            if role != mu_base::wire::Role::Control {
+                                let _ = out.send(reply(Err("only a controlling connection can launch an agent".into())));
+                            } else {
+                                let replies = replies_tx.clone();
+                                tokio::task::spawn_local(async move {
+                                    let result = mu_front::host::sessions::start_local_agent(args, wire).await;
+                                    let _ = replies.send(reply(result));
+                                });
+                            }
+                            continue;
+                        }
                         if call == mu_front::migration::METHOD {
                             if wire < mu_front::migration::WIRE {
                                 let _ = out.send(reply(Err(format!("session moves require wire {}", mu_front::migration::WIRE))));
@@ -125,7 +143,20 @@ pub async fn serve<H: Host + 'static>(
                             }
                             continue;
                         }
-                        match host.call(&call, args) {
+                        if call == mu_front::host::context::CONTEXT_CHANGE
+                            || call == mu_front::host::agent_message::SEND
+                            || (role != mu_base::wire::Role::Control && mu_front::host::context::mutation(&call))
+                        {
+                            let _ = out.send(reply(Err("this operation requires a controlling attachment".into())));
+                            continue;
+                        }
+                        let answer = match call.as_str() {
+                            mu_front::host::plans::PARKED_PLAN | mu_front::host::plans::PARKED_PLANS =>
+                                crate::workflow::plans_cli::browser_call(&host.info().cwd, &call, args, wire)
+                                    .expect("parked plan browser call"),
+                            _ => host.call(&call, args),
+                        };
+                        match answer {
                             Answer::Ready(r) => {
                                 drain(&mut pushed, &out);
                                 let _ = out.send(reply(r));

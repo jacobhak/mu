@@ -47,8 +47,8 @@ const DOCS: [Doc; 8] = [
     },
     Doc {
         name: "review",
-        purpose: "/review lead",
-        used_by: "The lead of /review and `mu review`. Its scouts run on @scout.",
+        purpose: "code review",
+        used_by: "Review subagents when assigned, and the lead of /review and `mu review`. Its scouts run on @scout.",
         unset: "the review uses the session's model",
     },
     Doc {
@@ -256,19 +256,17 @@ pub fn unsaved(name: &str) -> RoleView {
     }
 }
 
-/// Custom roles the model may pick for a subagent: `delegate = true` and something in the chain is
-/// set. (name, description)
+/// Roles offered to the parent for a subagent, with their delegation instructions.
 pub fn delegated(cfg: &Configs) -> Vec<(String, String)> {
-    cfg.custom_role_names()
-        .into_iter()
-        .filter_map(|name| {
-            let meta = cfg.role_meta(&name).unwrap_or_default();
-            if !meta.delegate || role_selector(&name, cfg).is_none() {
-                return None;
-            }
-            Some((name, meta.description.unwrap_or_else(|| "(no description)".into())))
-        })
-        .collect()
+    let review = cfg.role("review").map(|_| ("review".into(), "Review code changes for actionable defects".into()));
+    let custom = cfg.custom_role_names().into_iter().filter_map(|name| {
+        let meta = cfg.role_meta(&name).unwrap_or_default();
+        if !meta.delegate || role_selector(&name, cfg).is_none() {
+            return None;
+        }
+        Some((name, meta.description.unwrap_or_else(|| "(no description)".into())))
+    });
+    review.into_iter().chain(custom).collect()
 }
 
 /// `@role` has no model: what it is for, and where mu goes instead.
@@ -321,7 +319,7 @@ mod tests {
             "commit is listed after the roles mu uses"
         );
         assert_eq!(find(&v, "default").row(), "a/b · main session");
-        assert_eq!(find(&v, "review").row(), "(unset → @default) · /review lead");
+        assert_eq!(find(&v, "review").row(), "(unset → @default) · code review");
         assert_eq!(find(&v, "slow").row(), "(unset) · plan execution");
         let c = find(&v, "commit");
         assert_eq!(c.row(), "c/d · custom role");
@@ -333,6 +331,15 @@ mod tests {
         let v = views(&cfg("[sets.main]\ndefault = \"a/b\"\nsmol = \"s/m\"\n"), &[]);
         assert_eq!(find(&v, "scout").row(), "(unset → @smol) · read-only scouts");
         assert_eq!(find(&v, "task").row(), "(unset → @default) · subagents");
+    }
+
+    #[test]
+    fn review_is_offered_to_subagents_only_when_assigned_in_the_active_set() {
+        let c = cfg("[sets.main]\nreview = 'a/b'\n");
+        assert_eq!(delegated(&c)[0].0, "review");
+        assert_eq!(role_selector("review", &c).as_deref(), Some("@review"));
+        let c = cfg("set = 'main'\n[sets.main]\ndefault = 'a/b'\n[sets.other]\nreview = 'c/d'\n");
+        assert!(delegated(&c).is_empty());
     }
 
     #[test]
@@ -407,7 +414,7 @@ mod tests {
         let c = cfg("[sets.main]\nsmol = \"s/m\"\n[roles.writer]\ndescription = \"Docs\"\nfallback = [\"smol\"]\n");
         assert_eq!(
             not_configured("review", &c),
-            "model role @review is not configured (/review lead; when unset mu falls back to @plan then @default)"
+            "model role @review is not configured (code review; when unset mu falls back to @plan then @default)"
         );
         assert_eq!(not_configured("slow", &c), "model role @slow is not configured (plan execution)");
         assert_eq!(not_configured("mine", &c), "model role @mine is not configured");

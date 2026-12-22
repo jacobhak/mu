@@ -54,7 +54,7 @@ mod tests {
         assert_eq!(
             json(),
             serde_json::json!({
-                "wire": 42, "min_wire": 26, "agents": 1, "attach": 1, "sources": 2, "helper": 1
+                "wire": 48, "min_wire": 26, "agents": 1, "attach": 1, "sources": 2, "helper": 1
             })
         );
     }

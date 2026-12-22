@@ -6,7 +6,8 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | --- | --- | --- |
 | chat.toggle_expanded depth.Compact depth.Outline depth.Expanded | ConversationFlowUITests.testNotesConversation | Cycle from collapsed work to open groups to open details and back. |
 | row.Work row.Explore transcript.Group transcript.Entry | ConversationFlowUITests.testNotesConversation | Expand consecutive work or reads and searches without hiding messages. |
-| transcript.Job transcript.Chips | ConversationFlowUITests.testLiveJobTail | Expand recent job output independently or with transcript detail. The jobs button provides the compact count and opens the list. |
+| transcript.Job | ConversationFlowUITests.testFourBackgroundJobsStayCompact | Open the background command group for single-line rows and each command for output. The transcript detail cycle applies to both folds. |
+| transcript.Chips | ConversationFlowUITests.testLiveJobTail | The jobs button opens the live inspector independently of transcript disclosure. |
 | transcript.Prose | ConversationFlowUITests.testNotesConversation | Read formatted assistant text and search it without markup. |
 | row.Agent | ConversationFlowUITests.testNotesConversation | Group calls for one job. |
 | chat.toggle_thinking transcript.Thinking transcript.Thoughts | ConversationFlowUITests.testNotesConversation | Show thinking separately or fold it into adjacent work. |
@@ -22,10 +23,10 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | composer.FocusConnection | excluded | Tab navigation from a draft to the reconnect buttons is desktop-only. |
 | chat.abort composer.Abort | SessionViewController.interrupt | Interrupt the current turn. |
 | chat.queue | ComposerDecisionsUITests.testQueueSteerAndMultilineEditor | Queue a follow-up during a turn. |
-| chat.pop_queue composer.PopQueue | excluded | The queue can be cleared but its last item cannot be restored for editing. |
+| chat.pop_queue composer.PopQueue | ComposerDecisionsUITests.testTakeBackNewestKeepsAnExistingDraft | Take back the newest queued message without overwriting the unsent draft. |
 | chat.cycle_thinking composer.CycleThinking | SessionViewController.cycleThinking | Cycle the current reasoning level. |
 | chat.model_picker composer.ChipWanted chip.Model | ComposerDecisionsUITests.testModelSheetSearchesTheWholeCatalogueAndSwitches | Search models and switch the session. |
-| chat.mode_picker chip.Mode | excluded | Slash modes do not replace the desktop permission-mode picker. |
+| chat.mode_picker chip.Mode | SettingsPermissionsUITests.testTheOpenSessionsModeIsSetFromSettingsAndFromTheSlashCommand | Choose the running session's tool permissions under Settings or with `/permissions`; no composer mode chip. |
 | chat.folder_picker | DraftAgentViewController.textChanged | Complete a remote working directory when starting an agent. |
 | chat.host_picker | ConnectViewController.fill | Choose a saved SSH connection before starting a draft. |
 | chat.toggle_todo | SessionViewController.showProgress | Open progress in a sheet rather than a tile overlay. |
@@ -75,7 +76,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | agents.CycleScope agents.CycleGroup | excluded | Cannot regroup agents or cycle list scope. |
 | agents.Message | excluded | No direct message from a list row. |
 | agents.Cancel agents.Terminate | SessionHistory.perform | Interrupt or stop an agent. |
-| jobs.open job.Open | excluded | Job details show recent output, not a separate transcript or full output tile. |
+| jobs.open job.Open | SupervisionUITests.testReadsChildTranscriptWithLiveModelChangeAndLongRetainedJobOutput | Open retained command output or a read-only child transcript from a listed job. |
 | job.Close | Inspection.close | Dismiss the jobs inspection panel. |
 | job.Kill | SupervisionUITests.testProgressJobOutputAndStopOnAPhone | Stop one running job after confirmation. |
 | job.KillAll | excluded | No bulk job cancellation. |
@@ -88,7 +89,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | jobs.top jobs.bottom | excluded | Job list has no dedicated endpoint commands. |
 | jobs.switch_tab | excluded | Agent list and jobs are separate screens, not adjacent tabs. |
 | jobs.kill_all | excluded | Only single-job cancellation is offered. |
-| jobs.message | excluded | No agent-list notification composer. |
+| jobs.message | AgentMessageUITests.testMessageAnotherAgentKeepsTheCurrentConversation | Pick another live agent on this host and send a message without leaving the conversation. |
 | jobs.stop jobs.terminate window.stop_agent | SessionHistory.perform | Cancel the turn or stop the agent from its lifecycle actions. |
 | jobs.take | excluded | Shared sessions have no forced takeover action. |
 | jobs.find | AgentsViewController.updateSearchResults | Filter the agent list by search text. |
@@ -123,8 +124,9 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | review.slider_next review.slider_prev | excluded | There is no review model slider. |
 | tile.Close | Workspace.keyClosePane | Close the focused session pane. |
 | tile.Beside | Workspace.keyBeside | Open a session alongside the first on wide iPad. |
-| tile.Pr tile.PrReview tile.Pulls | excluded | Cannot open GitHub pull request lists, details or reviews. |
-| memory.Save memory.OpenExternal | excluded | Cannot save memory files or edit them externally. |
+| tile.Pr tile.PrReview tile.Pulls | PullRequests.makePullRequestsSettings | Browse, open and review pull requests from Settings > Pull Requests rather than a tile. |
+| memory.Save | SettingsMemoryUITests.testMemoryFileAndProfileSettingsCanBeEditedWithoutAConversation | Edit and save the host memory file in the app. |
+| memory.OpenExternal | excluded | Use the in-app editor instead of opening the file externally. |
 | palette.Close palette.SendSlash palette.Picked | SessionViewController.chooseCommand | Select a slash command or dismiss the command sheet. |
 | palette.RunAction | excluded | The command picker does not dispatch arbitrary application shortcuts. |
 | palette.SwitchLayout palette.SaveLayout | excluded | No picker for loading or saving named layouts. |
@@ -158,7 +160,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | window.save_layout picker.SaveLayout | excluded | Fixed workspace geometry cannot be saved as a named layout. |
 | window.switch_layout picker.SwitchLayout | excluded | No desktop layout file loader. |
 | window.switch_profile picker.Profile | ConnectViewController.fill | Choose a saved SSH connection with its host profile. |
-| window.settings | excluded | Connection configuration does not expose the desktop settings window. |
+| window.settings | Settings.presentSettings | Open Settings from the agent list or a session for this device, the host's profile and the session; desktop panes arrive as separate rows. |
 | window.quit | excluded | iOS manages app termination and backgrounding. |
 | system.Hide system.HideOthers system.ShowAll | excluded | Cross-app visibility belongs to the system app switcher. |
 | system.Minimize system.FullScreen | excluded | Window presentation is controlled by iPadOS or iOS. |
@@ -182,16 +184,16 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.Reattach | SessionViewController.attach | Reconnect to an existing agent. |
 | session.RestartAgent session.StopAgent | SessionHistory.perform | Restart or stop through the agent list. |
 | session.UpdateHost | excluded | No remote updater on a wire mismatch. |
-| session.NewAgent | AgentsViewController.newAgent | Start another agent from the list. |
+| session.NewAgent | ComposerFlowUITests.testDraftLaunchUsesTheSelectedModelThinkingAndPermissions | Start an agent with model, thinking and permissions overrides from the list or with `/new`. |
 | session.OpenView | Inspection.showInspection | Open the inspector for the selected session. |
-| session.TogglePr session.OpenPrRef | excluded | Neither a PR badge nor a linked reference opens a GitHub panel. |
+| session.TogglePr session.OpenPrRef | excluded | Neither a PR badge nor a linked reference opens a GitHub panel; open the pull request from Settings. |
 | session.ReloadConfig | excluded | No command reloads desktop configuration on the device. |
 | session.OpenBlock | excluded | A transcript block cannot occupy an independent pane. |
 | session.QuickLook | ConversationFlowUITests.testPromptImageOpensFromTranscript | Preview images attached to prompts, not tool output. |
-| session.QuickLookFile | ConversationFlowUITests.testPresentedArtifactsAndNativeChartsStayVisibleOnReplay | Open a presented image at full size. |
+| session.QuickLookFile | FileDownloadUITests.testQuickLookOpensAndCloses | Preview a host file in Quick Look; presented images also open at full size with Share. |
 | session.HostFileWritten | excluded | The file viewer is read-only and has no write-back event. |
 | session.Remote | excluded | Connect directly instead of listing another host’s session sources. |
-| session.Move | excluded | The workspace cannot transfer sessions between hosts. |
+| session.Move | SessionMoveUITests.testMovesAnIdleSessionToAnotherHostAndOpensItThere | Move an idle session between two saved direct SSH connections through this device. |
 | dock.Ask | ComposerDecisionsUITests.testSeveralQuestionsAreAnsweredInTheirOwnSheet | Answer multiple pending questions in one sheet. |
 | dock.Approve | ComposerDecisionsUITests.testLongApprovalIsReadInFullAndAllowed | Review the full command and approve once. |
 | dock.Review | ComposerDecisionsUITests.testPlanReviewOpensInFullAndApproves | Inspect the full plan before choosing an action. |
@@ -201,79 +203,84 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | approval.Width | excluded | One-time approvals do not offer broader command matches. |
 | approval.Pattern | excluded | No custom permission pattern editor. |
 | approval.Scope | excluded | Cannot persist a grant to a session or profile. |
-| setup.Login setup.ChatGpt setup.Logout | excluded | SSH credentials do not configure provider or ChatGPT sign-ins. |
-| setup.Web | excluded | No search backend credential flow. |
-| setup.Memory | excluded | No host memory history browser. |
-| setup.Models setup.ModelSets | excluded | Cannot edit host role fallbacks or model sets. |
+| setup.Login setup.ChatGpt setup.Logout | SettingsAccountsUITests.testAccountsKeysEndpointsAndChatGPTOnTheSampleHost | Use host Settings to configure keys and sign in to or out of ChatGPT. |
+| setup.Web settings.WebSearch | SettingsWebUITests.testFreeProviderNeedsApprovalAndOffClearsIt | Choose the profile's search provider, approve keyless endpoints, or use stored credentials. |
+| setup.Memory settings.Memory | SettingsMemoryUITests.testHistoryShowsThePatchAndRevertRestoresTheFile | Inspect memory history and revert a change; configure background review and size limits. |
+| setup.Models setup.ModelSets | SettingsModels.makeModelsSettings | Edit the active set's roles and failovers and manage model sets in host Settings. |
 | setup.Theme | excluded | The device has no desktop theme preview. |
-| setup.ImportOffer | excluded | Cannot import settings from omp or pi. |
+| setup.ImportOffer | SettingsModelsUITests.testImportShowsWhatItCopiesAndRefreshReportsBack | Preview and confirm host model imports from omp or pi. |
 | setup.TrustOffer | excluded | Cannot approve project MCP trust on connection. |
-| setup.Mcp setup.McpAdd setup.McpImport | excluded | Cannot list, register or import MCP servers. |
-| mcp.Enable mcp.Disable | excluded | No switches for MCP server availability. |
-| mcp.Reconnect mcp.Test | excluded | No connection or diagnostic actions for MCP servers. |
-| mcp.Login | excluded | No OAuth flow for MCP servers. |
-| mcp.Remove | excluded | No host server removal action. |
+| setup.Mcp setup.McpAdd setup.McpImport settings.Mcp | SettingsMcp.makeMcpSettings | List, add and import host MCP servers; edit timeout and server instructions. |
+| mcp.Enable mcp.Disable | SettingsMcp.makeMcpSettings | Change server availability for the selected host configuration. |
+| mcp.Reconnect mcp.Test mcp.Login | SettingsMcpUITests.testOAuthSignInRefreshesTheInspectedToolList | Reconnect or sign in with OAuth, then inspect the reported tools. |
+| mcp.Remove | SettingsMcpUITests.testImportInspectEditAndRemoveInTheSampleProfile | Confirm removal of a server from the host configuration. |
 | updates.Check updates.One | AgentLifecycleUITests.testInstallHostUpdate | Check and update mu on the connected host. |
 | updates.All | excluded | Only one SSH connection is active at a time. |
-| view.Agents | AgentsViewController.applyFilter | Browse live agents and recent sessions. |
-| view.Jobs | InspectionJobs.InspectionJobsController | Inspect the session's background jobs. |
-| view.Review | ReviewFeedbackUITests.testQuotingReviewLinesKeepsTheDraftAndSendsNothing | Inspect changes and quote selected lines. |
+| view.Agents | AgentsViewController.applyFilter | Browse live agents, recent sessions and the full session archive; `/agents` opens the list. |
+| view.Jobs | SupervisionUITests.testJobsAndUsageAliasesOpenTheRequestedInspectorTab | Inspect the session's background jobs from `/jobs` or Changes. |
+| view.Review | ReviewFeedbackUITests.testQuotingChangedLinesKeepsTheDraftAndSendsNothing | Open Changes to inspect the worktree and quote selected lines. |
 | view.Files | InspectionFiles.InspectionFilesController | Browse and preview host files. |
-| view.Plan picker.Plans | excluded | Active plan approval does not provide a parked-plan browser. |
-| view.SubagentTranscript | excluded | The job inspector has recent output but no child transcript. |
-| view.Memory | excluded | No host memory file editor. |
+| view.Plan picker.Plans | PlansUITests.testParkedPlanCanBeRefinedSavedReopenedAndApproved | Browse parked plans and read their full text before refining or approving. |
+| view.SubagentTranscript | SupervisionUITests.testReadsChildTranscriptWithLiveModelChangeAndLongRetainedJobOutput | Open a bounded child transcript and follow the actual model reported by the host. |
+| view.Memory | SettingsMemory.makeMemorySettings | Read and edit user and project memory and reference notes in host settings. |
 | /model | SessionViewController.chooseModel | Choose a session model. |
 | /retry | SessionViewController.retry | Resend an unanswered request. |
 | /rename | SessionViewController.promptRename | Set a session title. |
-| /login /logout settings.Accounts | excluded | Device SSH identity cannot manage provider OAuth or API keys. |
-| /web settings.WebSearch | excluded | Host search provider configuration is not exposed. |
-| /dependencies setup.Dependencies | excluded | The mobile client cannot install, activate or remove tools on the host. |
-| /mcp settings.Mcp | excluded | No host MCP server configuration or reconnect panel. |
-| /context | excluded | No slash command for inspecting context usage. |
-| /roles /modelset settings.Models | excluded | Picking a model cannot edit host roles or model sets. |
-| /theme settings.Appearance | excluded | System appearance replaces the desktop theme picker. |
-| /memory settings.Memory | excluded | Memory configuration and history are host-only. |
-| settings.Transcript | excluded | Session disclosure controls do not persist desktop transcript defaults. |
-| settings.Notifications | excluded | No configurable desktop notification rules or background delivery. |
-| settings.Keys | excluded | Hardware shortcuts cannot be rebound in the app. |
-| settings.Status | excluded | Desktop status bar configuration has no mobile editor. |
-| /resume | excluded | Resume is an agent-list action, not a slash command. |
-| picker.Resume | AgentsViewController.resume | Resume from recent directory history rather than the global archive. |
-| /plans | excluded | No command opens parked plans. |
-| /deliver picker.Deliver | excluded | No picker for running parked plans. |
-| /rewind picker.Rewind | excluded | Cannot rewind the session to a previous turn. |
-| /review | excluded | Use the Review button instead of a slash command. |
-| /cd | excluded | Directory selection is available before launch only. |
-| /refresh /reload | excluded | No command refreshes host instructions or reloads host extensions. |
-| /session | excluded | No command opens the session information report. |
-| /skills /plugins | excluded | Completion does not provide skill and plugin inspection reports. |
-| /copy picker.Copy | excluded | Copy selected blocks directly rather than choosing from a reply and code picker. |
-| /fork | excluded | No command creates a session branch. |
-| /compact | excluded | No command requests manual context compaction. |
-| /image /upload | excluded | Choose attachments through native pickers, not host path commands. |
-| /open picker.Open | excluded | Files inspector cannot launch paths in an external host app. |
-| /remote | excluded | Connect directly via SSH rather than managing host session sources. |
-| /move | excluded | A session cannot be relocated to another destination. |
-| /schedule | excluded | No command creates scheduled prompts. |
-| /usage | excluded | Usage is opened from the inspector, not a slash command. |
-| window.show_pull_requests view.PullRequests | excluded | No GitHub pull request list on the SSH client. |
-| pull_requests.my_prs pull_requests.review_requested | excluded | No author or review-requested GitHub feeds. |
-| pull_requests.down pull_requests.up pull_requests.next | excluded | No cursor or pagination for GitHub feed results. |
-| pull_requests.browser pull_requests.open | excluded | No selected GitHub feed item to open externally or in a panel. |
-| pull_requests.refresh | excluded | Agent refresh does not fetch GitHub feeds. |
-| pull_requests.search pull_requests.filter | excluded | Agent search cannot search or filter GitHub pull requests. |
-| pull_requests.files | excluded | No Files Changed view from a pull request list. |
+| /login /logout | SettingsUITests.testLogoutAliasListsStoredKeysWithoutRemovingThem | Open native Accounts or the confirmation-first sign-out list. |
+| settings.Accounts | SettingsAccounts.makeAccountsSettings | Manage provider and search keys, custom endpoints and ChatGPT sign-in on the SSH host. |
+| /web /dependencies | SessionViewController.openAlias | Open Web Search or Dependencies directly in Settings. |
+| setup.Dependencies | SettingsDependenciesUITests.testPlanConfirmActivateAndRemoveOnTheSampleHost | Check dependencies, review host plans and confirm installs, activation or removal. |
+| /mcp | SessionViewController.openAlias | Open MCP Servers directly in Settings. |
+| /context | ContextInspectionUITests.testContextTrustRequiresConfirmationAndRefreshesBothLists | Inspect blocked imports and trusted directories; confirm grants and revocations. |
+| /roles /modelset | SettingsUITests.testSettingsAliasesOpenTheirOwnScreens | Open separate model roles and model sets pages directly. |
+| settings.Models | SettingsModels.makeModelsSettings | Manage the profile's roles, fallbacks and model sets without opening a session. |
+| /theme | excluded | Open Appearance from Settings rather than invoking a slash command. |
+| settings.Appearance | SettingsDeviceUITests.testAppearanceChoicesAreAccessibleAndPersist | Choose system, light, dark or a custom transcript palette, and a text size that follows Dynamic Type. |
+| /memory | SessionViewController.openAlias | Open Memory directly in host Settings. |
+| settings.Transcript | SettingsDeviceUITests.testTranscriptDefaultsUpdateAnOpenConversationAndSurviveRelaunch | Save work detail and thinking defaults on the device. |
+| settings.Notifications | SettingsDeviceUITests.testNotificationPreferencesPersistWithoutHidingDecisions | Configure foreground banners and haptics for waiting and finished turns. No background delivery. |
+| settings.Keys | SettingsDeviceUITests.testHardwareShortcutCanBeReassignedAndUsedAfterRelaunch | Rebind hardware shortcuts without changing native text editing. |
+| settings.Status | SettingsDeviceUITests.testStatusPreferencesUpdateAnOpenConversation | Choose which status fields to display without hiding conversation controls. |
+| /resume picker.Resume | AgentLifecycleUITests.testFindsAndResumesASessionBeyondRecentHistory | Search the profile-wide archive and resume a session outside the recent list. |
+| /plans | PlansUITests.testParkedPlanCanBeRefinedSavedReopenedAndApproved | Read a parked plan, send feedback to refine it, save the revision, or approve it. |
+| /deliver picker.Deliver | PlansUITests.testDeliverConfirmsThenReportsTheSampleWorktreeOutcome | Select and read a parked plan, confirm worktree delivery, and see the outcome in the conversation. |
+| /rewind picker.Rewind | BranchUITests.testRewindRequiresConfirmationAndReturnsThePromptToTheComposer | Choose a host-provided prompt or reply, confirm, then continue from that point. |
+| /review | excluded | The Changes inspector shows the worktree; plan review is still answered in the conversation. |
+| /cd /refresh /reload | ComposerDecisionsUITests.testSessionDetailsAndTypedSessionActions | Change the live working directory, refresh Git and quota status, or reload host config and models. |
+| /session | SessionViewController.showSessionDetails | See the title, directory, file, model, permissions and estimated context usage. |
+| /skills /plugins | ContextInspectionUITests.testSkillsAndPluginsShowHostReportsWithoutRunningThem | Inspect skill descriptions and plugin status without invoking them. |
+| /copy picker.Copy | SessionViewController.beginSelecting | Enter native selection, then copy selected transcript blocks. |
+| /fork | SessionViewController.runSlash | Continue in a host-side copy while leaving the original session available. |
+| /compact | ComposerDecisionsUITests.testSessionDetailsAndTypedSessionActions | Ask the agent to compact context with an optional focus. |
+| /image | SessionViewController.openPhotos | Open the native photo picker without passing a host path. |
+| /upload | FileUploadUITests.testUploadedFileListsReadsBackAndDuplicateKeepsBoth | Upload a Photos or Files item into the browsed host folder after confirming; a taken name can keep both. |
+| /open picker.Open | FileDownloadUITests.testShareOpensTheSystemShareSheet | Open the Files inspector; a file's toolbar shares it, opens it in Quick Look or saves it to Files. `/open PATH` is not offered. |
+| /remote | excluded | Listing and starting agents on other hosts stays out: the app connects directly via SSH. Settings > Remotes (`SettingsRemotes.makeRemotesSettings`) edits the host's `[remote.NAME]` entries only. |
+| /move | SessionMoveUITests.testAFailedMoveSaysTheSessionIsRunningAgainAtTheSource | Choose a saved connection and confirm. If installation is refused, the app tries to restart the source. |
+| /schedule | ScheduleUITests.testScheduleCreatesEditsPausesResumesAndRemovesASamplePrompt | Create, edit, pause, resume or remove a prompt scheduled on the attached agent. |
+| /usage | SupervisionUITests.testJobsAndUsageAliasesOpenTheRequestedInspectorTab | Open profile costs and limits directly in the Usage inspector. |
+| window.show_pull_requests view.PullRequests | PullRequests.makePullRequestsSettings | Open the pull request list from Settings, Pull Requests, on the SSH host's GitHub access. |
+| pull_requests.my_prs pull_requests.review_requested | PullRequestsUITests.testListsReviewRequestedAndOwnPullRequests | Switch between the host user's own open pull requests and those waiting for their review. |
+| pull_requests.down pull_requests.up pull_requests.next | excluded | No keyboard cursor, and the list shows at most 30 results with no next page. |
+| pull_requests.open | PullRequestsUITests.testDetailShowsTheFailingCheckAndTheThread | Tap a pull request to read its checks, reviews, threads and commits. |
+| pull_requests.browser | excluded | The app never opens GitHub in a browser; the host reads GitHub, the device shows what it returns. |
+| pull_requests.refresh | PullRequests.makePullRequestsSettings | Pull to refresh the list; a detail reloads whenever it reappears. |
+| pull_requests.search | PullRequests.makePullRequestsSettings | Search GitHub pull requests from the host with GitHub's own query syntax. |
+| pull_requests.filter | excluded | The list has no agent-style text filter; use the search. |
+| pull_requests.files | PullRequestDiffUITests.testTheDiffShowsAnAddedLineAndItsThreadAndAPendingCommentAfterConfirming | Open Files changed from a pull request's detail. |
 | panel.CheckLog pr.check_log | excluded | Cannot open a GitHub check log. |
 | panel.EditComment panel.DeleteComment pr.edit_comment pr.delete_comment | excluded | Cannot edit or delete posted GitHub comments. |
 | pr_diff.edit_comment pr_diff.file_comment | excluded | Cannot edit a pending review comment or comment on an entire file. |
-| pr_diff.filter pr_diff.find | excluded | No GitHub diff file filter or text search. |
-| pr_diff.prev_file pr_diff.next_file | excluded | No stepping between files of a GitHub review. |
+| pr_diff.filter | PullRequestDiffUITests.testTheFilterNarrowsTheFileList | Narrow the changed files by name. |
+| pr_diff.find | excluded | No text search inside a GitHub diff. |
+| pr_diff.prev_file pr_diff.next_file | PullRequestDiffUITests.testPreviousAndNextMoveBetweenFiles | Step between changed files with Previous and Next. |
 | pr_diff.split pr_diff.whitespace | excluded | No split GitHub comparison or whitespace toggle. |
 | pr_diff.copy | excluded | Local review excerpts cannot copy a selection from a GitHub diff. |
 | window.show_pr view.Pr | excluded | No linked pull request inspector for sessions. |
 | pr.activate pr.back pr.toggle_passing panel.Activate panel.Back panel.TogglePassing | excluded | No PR inspector cursor, history or check folds. |
 | pr.open pr.copy_url panel.Open panel.CopyUrl github.PinChanged | excluded | No opening, copying or pinning linked GitHub PRs. |
-| pr.refresh pr.rerun panel.Refresh panel.Rerun | excluded | Cannot fetch PR state or rerun GitHub checks. |
+| pr.refresh panel.Refresh | PullRequestDetail.PullRequestDetailController | Reload the pull request whenever its screen appears or after a confirmed write. |
+| pr.rerun panel.Rerun | excluded | Cannot rerun GitHub checks. |
 | pr.send pr.send_review panel.Send panel.SendReview github.Send | excluded | Cannot send GitHub annotations or unresolved threads to an agent. |
 | pr.merge pr.merge_options panel.Merge panel.MergeOptions github.MergeOptionsChanged | excluded | Cannot configure or execute a GitHub merge. |
 | pr.method_merge pr.method_rebase pr.method_squash panel.Method | excluded | No GitHub merge strategy selector. |
@@ -287,17 +294,21 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | pr.edit panel.Edit prEdit.Save prEdit.Dismiss | excluded | Cannot edit a PR title or description. |
 | prEdit.Step prEdit.Select prEdit.Move prEdit.Button | excluded | No PR metadata form navigation or selection. |
 | prForm.Step prForm.Activate | excluded | No GitHub review form control navigation or activation. |
-| pr.conversation pr.reply pr_write.post pr_write.cancel panel.Conversation panel.Reply panel.WriteReviewText panel.CancelReviewText | excluded | No GitHub conversation or thread reply composer. |
-| pr.resolve pr.dismiss_review panel.Resolve panel.DismissReview | excluded | Cannot resolve GitHub threads or dismiss reviews. |
-| pr.files view.PrDiff panel.Files github.Files | excluded | Local changes do not include GitHub Files Changed. |
-| pr_diff.select pr_diff.focus pr_diff.close | excluded | Cannot open or focus a PR file diff. |
+| pr.conversation pr.reply pr_write.post pr_write.cancel panel.Conversation panel.Reply panel.WriteReviewText panel.CancelReviewText | PullRequestsUITests.testAddingACommentAsksFirstAndCancelChangesNothing | Comment on the conversation or reply to a thread; the host describes the write, and nothing is sent unless it is confirmed. |
+| pr.resolve panel.Resolve | PullRequestsUITests.testReplyToAndResolveAThread | Resolve or reopen a review thread after confirming. |
+| pr.dismiss_review panel.DismissReview | excluded | Cannot dismiss a submitted review. |
+| pr.files view.PrDiff panel.Files github.Files | PullRequestDiff.PullRequestDiffViewController | Open the changed files of a pull request, with a split list and diff on a wide iPad. |
+| pr_diff.select pr_diff.focus pr_diff.close | PullRequestDiffUITests.testPreviousAndNextMoveBetweenFiles | Open a file from the list; Back closes it. |
 | pr_diff.up pr_diff.down pr_diff.fold | excluded | Local review navigation does not target GitHub diff rows. |
 | pr_diff.viewed | excluded | No GitHub viewed-file state. |
 | pr_diff.scope pr_diff.prev_commit pr_diff.next_commit | excluded | No per-commit or since-review GitHub comparison. |
 | pr_diff.next_thread pr_diff.prev_thread | excluded | No navigation among inline GitHub threads. |
 | pr_diff.open | excluded | No browser link for a PR file. |
-| pr_diff.range pr_diff.range_up pr_diff.range_down | excluded | Selected local lines cannot anchor a GitHub review. |
-| pr_diff.comment pr_diff.reply pr_diff.resolve | excluded | Cannot comment on PR lines or manage inline threads. |
-| pr_diff.review pr_diff_write.approve pr_diff_write.request_changes pr_diff_write.review_comment | excluded | No GitHub review summary or verdict editor. |
-| pr_diff_write.post pr_diff_write.cancel | excluded | Cannot submit or cancel a GitHub review edit. |
-| pr_diff.delete_comment pr_diff.discard | excluded | Cannot remove pending GitHub comments or discard a review. |
+| pr_diff.range | PullRequestDiffComposer.PullRequestLineCommentController | Extend a line comment backwards to a range on the same side from the composer's Lines menu. |
+| pr_diff.range_up pr_diff.range_down | excluded | The range is chosen from a menu, not stepped by keyboard. |
+| pr_diff.comment | PullRequestDiffUITests.testTheDiffShowsAnAddedLineAndItsThreadAndAPendingCommentAfterConfirming | Add a line comment to the pending review after confirming; the left side takes removed lines. |
+| pr_diff.reply pr_diff.resolve | PullRequestsUITests.testReplyToAndResolveAThread | Reply to or resolve an inline thread from the pull request's thread list. |
+| pr_diff.review pr_diff_write.approve pr_diff_write.request_changes pr_diff_write.review_comment | PullRequestsUITests.testRequestingChangesNeedsANote | Submit the pending review as Approve, Request changes or Comment; the verdicts are unavailable on your own pull request. |
+| pr_diff_write.post pr_diff_write.cancel | PullRequestsUITests.testRequestingChangesNeedsANote | Confirm the host's description of the review or cancel it with nothing sent. |
+| pr_diff.delete_comment | excluded | A single pending comment cannot be removed; discard the whole pending review. |
+| pr_diff.discard | PullRequestDetail.PullRequestDetailController | Discard your pending review and its unsent comments after confirming. |

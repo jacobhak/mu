@@ -20,6 +20,8 @@ struct ReadingAnchor: Equatable {
 final class DraftStore {
     private var texts: [SessionKey: String] = [:]
     private var anchors: [SessionKey: ReadingAnchor] = [:]
+    var recovered: [SessionKey: [RestoredDraft]] = [:]
+    var attachments: [SessionKey: [Attachment]] = [:]
 
     subscript(key: SessionKey) -> String {
         get { texts[key] ?? "" }
@@ -60,16 +62,19 @@ final class SessionModel {
     @MainActor private(set) lazy var elapsedClock = ElapsedClock()
     /// Told of each snapshot the session shows, for views that follow the session (jobs).
     var onSnapshot: ((Snapshot) -> Void)?
+    var onWorkspaceSnapshot: (@MainActor (Snapshot) -> Void)?
 
     init(key: SessionKey, client: MobileClient) {
         self.key = key
         self.client = client
     }
 
+    @MainActor
     func publish(_ snapshot: Snapshot) {
         latest = snapshot
         jobStops.reconcile(snapshot)
         onSnapshot?(snapshot)
+        onWorkspaceSnapshot?(snapshot)
     }
 
     func run(_ work: @escaping (MobileClient) throws -> Void, completion: @escaping (Error?) -> Void) {

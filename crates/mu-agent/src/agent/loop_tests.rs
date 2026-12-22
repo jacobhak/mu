@@ -1902,7 +1902,12 @@ fn rewind_takes_a_prompt_back_and_the_session_continues_from_before_it() {
         let path = a.session.as_ref().unwrap().path.clone();
         a.rewind(&points[2].id, None).await;
         let evs = drain(&mut rx);
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::QueuePopped(p) if p.text == "second")));
+        let reset = evs.iter().position(|e| matches!(e, AgentEvent::Rewound)).expect("the transcript is reset");
+        let popped = evs
+            .iter()
+            .position(|e| matches!(e, AgentEvent::QueuePopped(p) if p.text == "second"))
+            .expect("the prompt returns to the composer");
+        assert!(reset < popped);
         assert!(!evs.iter().any(|e| matches!(e, AgentEvent::UserPrompt { .. })), "the screen is not replayed");
         assert_eq!(user_texts(&a), ["first"]);
         assert_eq!(a.messages.len(), 2);
@@ -1934,6 +1939,7 @@ fn rewind_to_a_reply_keeps_it_and_drops_what_came_after() {
         let path = a.session.as_ref().unwrap().path.clone();
         a.rewind(&points[1].id, None).await;
         let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Rewound)));
         assert!(!evs.iter().any(|e| matches!(e, AgentEvent::QueuePopped(_))), "nothing goes back to the composer");
         assert_eq!(user_texts(&a), ["first"]);
         assert_eq!(a.messages.len(), 2, "the reply stays");

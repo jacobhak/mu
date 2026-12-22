@@ -66,6 +66,7 @@ syntax = [
 ]
 
 [dev-dependencies]
+mu-github = { workspace = true, features = ["fake"] }
 mu-testutil.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "process", "io-util", "time", "net", "macros", "test-util"] }
 

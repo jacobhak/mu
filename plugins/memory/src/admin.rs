@@ -3,10 +3,21 @@
 use crate::mem::{Config, Mem};
 use crate::{ctx, gitx, review, store};
 use serde_json::{Value, json};
+use std::path::Path;
 
 pub async fn call(method: &str, p: &Value) -> Result<Value, String> {
     let c = ctx::get();
-    let mem = Mem::open(&c.cwd, Config::load()).await;
+    let cwd = match (method, p["cwd"].as_str()) {
+        ("memory/files", Some(dir)) => {
+            let path = Path::new(dir);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(format!("{dir}: use an existing absolute directory on the host"));
+            }
+            path
+        }
+        _ => &c.cwd,
+    };
+    let mem = Mem::open(cwd, Config::load()).await;
     match method {
         "memory/status" => status(&mem),
         "memory/files" => files(&mem),

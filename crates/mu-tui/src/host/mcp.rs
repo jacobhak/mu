@@ -11,7 +11,7 @@ use mu_tools::mcp::discover::{self, Roots};
 use mu_tools::mcp::store::{self, Level};
 use mu_tools::mcp::trust;
 use mu_tools::plugin::host::McpInfo;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -22,6 +22,7 @@ pub use mu_front::host::mcp::{
     Applied, FoundRow, MCP_ADD, MCP_APPLY, MCP_ENV_SET, MCP_NAMES, MCP_RECONNECT, MCP_REMOVE, MCP_SERVERS,
     MCP_SET_ENABLED, MCP_TRUST, MCP_UNTRUST, McpServers, NewEntry, Reconnected, ServerRow,
 };
+use mu_front::host::mcp::{Edit, Inspection, MCP_EDIT, MCP_INSPECT, Options};
 pub use mu_front::host::mcp_login::MCP_AFTER_LOGIN;
 
 /// The entries the last import listing found, which `MCP_ADD` names by row: they stay on this host.
@@ -42,6 +43,8 @@ pub(super) fn register(r: &mut Registry) {
     r.add(MCP_ADD, add);
     r.add(MCP_REMOVE, remove);
     r.add(MCP_SET_ENABLED, set_enabled);
+    r.add(MCP_INSPECT, inspect);
+    r.add(MCP_EDIT, edit);
 }
 
 /// `scheme://host` of a url: paths, queries and credentials may carry secrets.
@@ -98,6 +101,66 @@ fn state_of(l: &Local, e: &Entry) -> String {
     }
 }
 
+fn server_row(l: &Local, e: &Entry, user_file: &std::path::Path) -> ServerRow {
+    let s = &e.server;
+    ServerRow {
+        name: s.name.clone(),
+        kind_label: s.kind_label().to_string(),
+        target: match &s.kind {
+            Kind::Http { url, .. } => origin(url),
+            Kind::Stdio { command, .. } => command.clone(),
+        },
+        level: level_of(l, e, user_file),
+        state: state_of(l, e),
+        enabled: e.enabled,
+        needs_login: l.plugins.mcp_info(&s.name).is_some_and(|i| i.needs_login),
+        wants_oauth: s.wants_oauth(),
+    }
+}
+
+fn inspect(l: &Rc<Local>, args: Value) -> Answer {
+    ready(args, |name: String| {
+        let agent = paths::profile_home();
+        let cwd = l.cwd();
+        let (all, _) = config::load_all(&cwd, &agent);
+        let e = all
+            .iter()
+            .find(|e| e.server.name == name)
+            .ok_or_else(|| format!("no MCP server `{name}` is configured"))?;
+        let editable_level =
+            [Level::User, Level::Project].into_iter().find(|level| e.file == store::file_for(*level, &cwd, &agent));
+        let tools = if e.trusted && e.enabled {
+            l.plugins.mcp_info(&name).filter(|i| i.listed && !i.failed && !i.needs_login).map(|i| i.tools)
+        } else {
+            None
+        };
+        Ok(Inspection {
+            server: server_row(l, e, &agent.join("mcp.json")),
+            trusted: e.trusted,
+            editable_level,
+            timeout_ms: e.server.timeout_ms,
+            instructions: e.server.instructions,
+            tools,
+        })
+    })
+}
+
+fn edit(l: &Rc<Local>, args: Value) -> Answer {
+    ready(args, |Edit { name, level, options }: Edit| {
+        store::edit_options(level, &l.cwd(), &paths::profile_home(), &name, |entry| match options {
+            Options::Timeout(Some(ms)) => {
+                entry.insert("timeout".into(), json!(ms));
+            }
+            Options::Timeout(None) => {
+                entry.shift_remove("timeout");
+            }
+            Options::Instructions(on) => {
+                entry.insert("instructions".into(), json!(on));
+            }
+        })
+    })
+}
+
 fn servers(l: &Rc<Local>, args: Value) -> Answer {
     ready(args, |with_found: bool| {
         let agent = paths::profile_home();
@@ -122,25 +185,7 @@ fn servers(l: &Rc<Local>, args: Value) -> Answer {
                 target: f.target,
             })
             .collect();
-        let servers = all
-            .iter()
-            .map(|e| {
-                let s = &e.server;
-                ServerRow {
-                    name: s.name.clone(),
-                    kind_label: s.kind_label().to_string(),
-                    target: match &s.kind {
-                        Kind::Http { url, .. } => origin(url),
-                        Kind::Stdio { command, .. } => command.clone(),
-                    },
-                    level: level_of(l, e, &user_file),
-                    state: state_of(l, e),
-                    enabled: e.enabled,
-                    needs_login: l.plugins.mcp_info(&s.name).is_some_and(|i| i.needs_login),
-                    wants_oauth: s.wants_oauth(),
-                }
-            })
-            .collect();
+        let servers = all.iter().map(|e| server_row(l, e, &user_file)).collect();
         Ok(McpServers { servers, warnings, found })
     })
 }

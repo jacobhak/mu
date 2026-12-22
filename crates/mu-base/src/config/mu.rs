@@ -349,6 +349,7 @@ impl MuAutocompact {
 
 pub(super) fn check_autocompact(a: &MuAutocompact, warn: &mut Vec<String>) {
     if let Some(v) = &a.after_idle
+        && v.trim() != "off"
         && a.after_idle().is_none()
     {
         warn.push(format!(
@@ -742,6 +743,16 @@ pub struct MuAgent {
     pub state_key: StateKey,
     pub state_key_file: Option<String>,
     pub state_key_command: Option<String>,
+}
+
+impl MuAgent {
+    pub fn idle_stop_duration(&self) -> Result<Option<std::time::Duration>, &str> {
+        match self.idle_stop.as_deref() {
+            None => Ok(None),
+            Some(s) if s.trim() == "off" => Ok(None),
+            Some(s) => super::parse_duration(s).map(Some).ok_or(s),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

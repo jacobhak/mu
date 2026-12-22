@@ -95,12 +95,22 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
-        let size = Self::size_for(width, height);
-        if size != self.size {
-            self.size = size;
-            self.parser.screen_mut().set_size(nz(size.1), nz(size.0));
-            let _ = self.input.send(PtyInput::Resize { cols: size.0, rows: size.1 });
+        let (cols, rows) = Self::size_for(width, height);
+        self.set_size(cols, rows);
+    }
+
+    /// Resizes to exactly `cols` by `rows` and tells the command when that changes the size.
+    pub fn set_size(&mut self, cols: u16, rows: u16) {
+        if (cols, rows) != self.size {
+            self.size = (cols, rows);
+            self.parser.screen_mut().set_size(nz(rows), nz(cols));
+            let _ = self.input.send(PtyInput::Resize { cols, rows });
         }
+    }
+
+    /// (cols, rows)
+    pub fn size(&self) -> (u16, u16) {
+        self.size
     }
 
     pub fn screen(&self) -> Screen {
@@ -140,6 +150,20 @@ impl Terminal {
             let _ = self.input.send(PtyInput::Kill);
             return;
         }
+        self.write(k);
+    }
+
+    /// Sends the keystroke `k` stands for; unlike `key`, no key kills the command, and Esc is a keystroke.
+    pub fn send(&self, k: Key) {
+        match k.code {
+            KeyCode::Esc => {
+                let _ = self.input.send(PtyInput::Bytes(vec![0x1b]));
+            }
+            _ => self.write(k),
+        }
+    }
+
+    fn write(&self, k: Key) {
         if let Some(b) = encode_key(k, self.parser.screen().application_cursor()) {
             let _ = self.input.send(PtyInput::Bytes(b));
         }
@@ -244,6 +268,19 @@ mod tests {
         assert!(rx.try_recv().is_err(), "Esc no longer kills, and is no keystroke");
         v.key(k(KeyCode::F(5), Mods::NONE), &km);
         assert!(matches!(rx.try_recv(), Ok(PtyInput::Kill)));
+    }
+
+    #[test]
+    fn send_makes_escape_a_keystroke_and_resizing_to_a_size_tells_the_command() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut v = Terminal::new("x".into(), tx, (80, 24));
+        v.send(k(KeyCode::Esc, Mods::NONE));
+        assert!(matches!(rx.try_recv(), Ok(PtyInput::Bytes(b)) if b == [0x1b]));
+        v.set_size(100, 40);
+        assert!(matches!(rx.try_recv(), Ok(PtyInput::Resize { cols: 100, rows: 40 })));
+        assert_eq!(v.size(), (100, 40));
+        v.set_size(100, 40);
+        assert!(rx.try_recv().is_err(), "an unchanged size says nothing");
     }
 
     #[test]

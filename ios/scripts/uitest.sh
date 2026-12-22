@@ -31,6 +31,7 @@ fi
 if [[ $# -gt 0 ]]; then shift; fi
 if [[ $out = build/uitest-ipad && $# = 0 ]]; then
     set -- TabletWorkspaceUITests ReviewFeedbackUITests SupervisionUITests \
+        ConversationFlowUITests/testFourBackgroundJobsStayCompact \
         ComposerDecisionsUITests/testModelSheetSearchesTheWholeCatalogueAndSwitches \
         ComposerDecisionsUITests/testPlanReviewOpensInFullAndApproves
 fi

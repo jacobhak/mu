@@ -85,6 +85,25 @@ final class AgentLifecycleUITests: XCTestCase {
         XCTAssertTrue(recentCell.waitForNonExistence(timeout: 5))
     }
 
+    func testFindsAndResumesASessionBeyondRecentHistory() {
+        let app = sample()
+        let archive = app.buttons["showSessionArchive"]
+        XCTAssertTrue(archive.waitForExistence(timeout: 10))
+        archive.tap()
+        let search = app.searchFields["searchSessionArchive"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        let oldSession = app.tables["sessionArchive"].cells["archive-archive-ledger-v1"]
+        XCTAssertFalse(oldSession.exists)
+        search.tap()
+        search.typeText("reconcile ArchiveLab")
+        XCTAssertTrue(oldSession.waitForExistence(timeout: 10))
+        oldSession.tap()
+        let title = app.navigationBars.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH 'Reconcile the archived ledger' AND label ENDSWITH 'Actions Menu'")).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10), "Opening the archived session should keep its saved title")
+        XCTAssertTrue(app.tables["transcript"].exists)
+    }
+
     func testStoppedSessionMovesToRecentAndCanBeResumed() {
         let app = sample()
         let live = app.cells["agent-release-docs"]

@@ -26,7 +26,7 @@ fn elapsed_text(secs: u64) -> String {
 }
 
 impl Agent {
-    /// The custom roles the model may pick for a `task`'s `model`; only the top-level session has them.
+    /// Only the top-level session can choose a model role for a task.
     pub(super) fn delegated_roles(&self) -> Vec<(String, String)> {
         if self.run.subagent { Vec::new() } else { mu_base::roles::delegated(&self.ports.providers.cfg()) }
     }

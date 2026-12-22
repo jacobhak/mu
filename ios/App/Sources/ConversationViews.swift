@@ -11,6 +11,7 @@ struct Disclosure: Equatable {
     var title: String
     var open: Bool
     var identifier: String
+    var compact = false
 }
 
 func messageTextView() -> UITextView {
@@ -32,7 +33,7 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     var restoredOffset: CGFloat?
     var onScroll: ((CGFloat) -> Void)?
 
-    init(_ rows: [[NSAttributedString]], makeCell: (NSAttributedString) -> UITextView) {
+    init(_ rows: [[NSAttributedString]], palette: DeviceAppearance.Palette? = nil, makeCell: (NSAttributedString) -> UITextView) {
         super.init(frame: .zero)
         delegate = self
         showsVerticalScrollIndicator = false
@@ -60,7 +61,8 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
             for (column, value) in row.enumerated() {
                 let cell = makeCell(value)
                 cell.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
-                cell.backgroundColor = index == 0 ? .secondarySystemBackground : .systemBackground
+                cell.backgroundColor = if let palette { (index == 0 ? palette.surface : palette.background).color }
+                    else { index == 0 ? .secondarySystemBackground : .systemBackground }
                 cell.widthAnchor.constraint(equalToConstant: widths[column]).isActive = true
                 line.addArrangedSubview(cell)
                 cells.append(cell)
@@ -104,6 +106,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     var onTableScroll: ((Int, CGFloat) -> Void)?
 
     private let column = UIStackView()
+    private let foldLine = UIStackView()
     private let foldButton = UIButton(type: .system)
     private let roleLabel = UILabel()
     private let elapsed = ElapsedLabel()
@@ -120,6 +123,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         return nil
     }
     private var blockFills: [UIView] = []
+    private var palette: DeviceAppearance.Palette?
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -148,7 +152,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             }
             let fill = blockFills[used]
             fill.frame = body.convert(rect, to: bubble)
-            fill.backgroundColor = quote ? .separator : .tertiarySystemFill
+            fill.backgroundColor = if let palette { (quote ? palette.accent : palette.surface).color }
+                else { quote ? .separator : .tertiarySystemFill }
             fill.layer.cornerRadius = quote ? 1.5 : 6
             used += 1
         }
@@ -158,6 +163,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     private lazy var promptWidth = bubble.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth)
     private var stackLeading: NSLayoutConstraint!
     private var stackTrailing: NSLayoutConstraint!
+    private var bubbleTop: NSLayoutConstraint!
+    private var bubbleBottom: NSLayoutConstraint!
     private var stackTop: NSLayoutConstraint!
     private var stackBottom: NSLayoutConstraint!
     private var centered: NSLayoutConstraint!
@@ -177,6 +184,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         foldButton.translatesAutoresizingMaskIntoConstraints = false
         foldButton.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
         foldButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        foldLine.alignment = .center
+        foldLine.spacing = 8
         let stack = column
         stack.addArrangedSubview(roleLabel)
         stack.addArrangedSubview(elapsed)
@@ -194,6 +203,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         leading.priority = UILayoutPriority(999)
         trailing.priority = UILayoutPriority(750)
         centered = bubble.centerXAnchor.constraint(equalTo: contentView.centerXAnchor)
+        bubbleTop = bubble.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 9)
+        bubbleBottom = bubble.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -9)
         stackTop = stack.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 10)
         stackBottom = stack.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -10)
         stackLeading = stack.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 14)
@@ -203,8 +214,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             bubble.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
             bubble.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: TranscriptLayout.margin),
             bubble.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
-            bubble.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 9),
-            bubble.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -9),
+            bubbleTop, bubbleBottom,
             stackTop, stackBottom, stackLeading, stackTrailing,
         ])
     }
@@ -230,21 +240,45 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
 
     func configure(_ row: Row, clock: ElapsedClock, find: FindHighlight? = nil, disclosure: Disclosure? = nil,
                    indent: Int = 0, jobTitle: String? = nil, tableOffsets: [Int: CGFloat] = [:]) {
+        let palette = DeviceAppearance.customPalette
+        self.palette = palette
+        let foreground = palette?.text.color
+        let surface = palette?.surface.color
+        let secondary = foreground ?? .secondaryLabel
+        roleLabel.font = MobileStyle.font(15, weight: .semibold)
+        elapsed.refreshFont()
+        elapsed.textColor = secondary
         let name = disclosure == nil ? jobTitle ?? Self.label(for: row.role) : Self.label(for: row.role)
         let timing = row.workTiming
         let historyTiming = row.role == "timing" && timing != nil
         let jobName = disclosure?.title ?? jobTitle ?? row.text
+        let compact = disclosure?.compact == true
+        if compact != (elapsed.superview === foldLine) {
+            foldButton.removeFromSuperview()
+            elapsed.removeFromSuperview()
+            if compact {
+                foldLine.addArrangedSubview(foldButton)
+                foldLine.addArrangedSubview(elapsed)
+                column.insertArrangedSubview(foldLine, at: 1)
+            } else {
+                foldLine.removeFromSuperview()
+                column.insertArrangedSubview(elapsed, at: 1)
+            }
+        }
+        elapsed.setContentHuggingPriority(compact ? .defaultHigh : UILayoutPriority(251), for: .horizontal)
+        elapsed.setContentCompressionResistancePriority(compact ? .required : .defaultHigh, for: .horizontal)
+        elapsed.numberOfLines = compact ? 1 : 0
         elapsed.accessibilityIdentifier = historyTiming ? "historyTiming" : "liveJobElapsed"
         elapsed.configure(timing, clock: clock, label: historyTiming ? row.text : "Elapsed time for \(jobName)",
                           title: historyTiming ? row.text : nil)
-        let compactJob = row.role == "job" && disclosure?.open == false
-        body.textContainer.maximumNumberOfLines = compactJob ? 4 : 0
-        body.textContainer.lineBreakMode = compactJob ? .byTruncatingTail : .byWordWrapping
+        let jobPreview = !compact && row.role == "job" && disclosure?.open == false
+        body.textContainer.maximumNumberOfLines = jobPreview ? 4 : 0
+        body.textContainer.lineBreakMode = jobPreview ? .byTruncatingTail : .byWordWrapping
         roleLabel.text = name
         roleLabel.isHidden = name == nil || row.role == "assistant" || (disclosure != nil && row.role == "thinking")
-        roleLabel.textColor = row.role == "error" ? .systemRed : .secondaryLabel
+        roleLabel.textColor = foreground ?? (row.role == "error" ? .systemRed : .secondaryLabel)
         var fill = UIColor.clear
-        var color = UIColor.label
+        var color = foreground ?? .label
         var mono = false
         var small = false
         var pad = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
@@ -255,10 +289,12 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         trailing.priority = UILayoutPriority(750)
         centered.isActive = false
         body.textAlignment = .natural
-        body.linkTextAttributes = [.foregroundColor: UIColor.tintColor]
+        var linkAttributes: [NSAttributedString.Key: Any] = [.foregroundColor: palette?.accent.color ?? UIColor.tintColor]
+        if palette != nil || row.role == "user" { linkAttributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+        body.linkTextAttributes = linkAttributes
         switch row.role {
         case "user":
-            fill = .secondarySystemBackground
+            fill = surface ?? .secondarySystemBackground
             pad = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
             let size = (row.text as NSString).size(withAttributes: [.font: MobileStyle.body])
             leading.constant = 48 + TranscriptLayout.margin
@@ -266,30 +302,31 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             promptWidth.constant = max(ceil(size.width), row.images.isEmpty ? 0 : 240) + pad.left + pad.right + 1
             trailing.priority = UILayoutPriority(999)
             radius = 14
-            body.linkTextAttributes = [.foregroundColor: UIColor.tintColor, .underlineStyle: NSUnderlineStyle.single.rawValue]
         case "tool", "job":
-            fill = .quaternarySystemFill
-            color = .secondaryLabel
+            fill = surface ?? .quaternarySystemFill
+            color = secondary
             mono = true
             radius = 10
             pad = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
         case "thinking":
-            color = .secondaryLabel
+            color = secondary
         case "notice", "woken":
-            color = .secondaryLabel
+            color = secondary
             small = true
             body.textAlignment = .center
             leading.constant = 32
             trailing.constant = -32
         case "error":
-            fill = UIColor.systemRed.withAlphaComponent(0.14)
+            fill = surface ?? UIColor.systemRed.withAlphaComponent(0.14)
             radius = 12
             pad = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
         default:
             break
         }
-        stackTop.constant = pad.top
-        stackBottom.constant = -pad.bottom
+        bubbleTop.constant = compact ? 1 : 9
+        bubbleBottom.constant = compact ? -1 : -9
+        stackTop.constant = compact ? 0 : pad.top
+        stackBottom.constant = compact && row.text.isEmpty ? 0 : -pad.bottom
         stackLeading.constant = pad.left
         stackTrailing.constant = -pad.right
         bubble.layer.cornerRadius = radius
@@ -298,6 +335,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         promptWidth.isActive = row.role == "user"
         centered.isActive = row.role == "notice" || row.role == "woken"
         body.accessibilityLabel = row.role == "user" ? "You" : name
+        body.accessibilityIdentifier = compact ? "transcriptJobOutput" : nil
         for block in extraBlocks { block.removeFromSuperview() }
         extraBlocks.removeAll()
         var counter = 0
@@ -306,11 +344,13 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             if row.role == "thinking" { Self.italicize(text) }
             if let find { FindMark.paint(text, query: find.query, counter: &counter, current: find.current) }
             view.attributedText = text
+            if palette != nil { view.linkTextAttributes = linkAttributes }
             view.delegate = self
             return view
         }
-        let parts: [Markdown.Part] = row.role == "assistant" ? Markdown.parts(row.text, color: color)
-            : [.text(Self.styled(row.text, color: color, mono: mono, small: small))]
+        let parts: [Markdown.Part] = if compact && row.text.isEmpty { [] }
+            else if row.role == "assistant" { Markdown.parts(row.text, palette: palette) }
+            else { [.text(Self.styled(row.text, color: color, mono: mono, small: small, codeFill: surface ?? .tertiarySystemFill))] }
         body.isHidden = true
         for (index, part) in parts.enumerated() {
             let block: UIView
@@ -324,7 +364,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                 }
                 block = display(value, in: messageTextView())
             case .table(let rows):
-                let grid = MarkdownGrid(rows) { display($0, in: messageTextView()) }
+                let grid = MarkdownGrid(rows, palette: palette) { display($0, in: messageTextView()) }
                 grid.restoredOffset = tableOffsets[index]
                 grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
                 block = grid
@@ -332,15 +372,16 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             column.insertArrangedSubview(block, at: column.arrangedSubviews.count - imageButtons.count)
             extraBlocks.append(block)
         }
-        foldButton.removeFromSuperview()
+        if !compact { foldButton.removeFromSuperview() }
         if let disclosure {
             var config = UIButton.Configuration.plain()
             config.title = disclosure.title
+            if compact { config.titleLineBreakMode = .byTruncatingTail }
             config.image = UIImage(systemName: disclosure.open ? "chevron.down" : "chevron.forward",
                                    withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small))
             config.imagePadding = 6
             config.contentInsets = .zero
-            config.baseForegroundColor = .secondaryLabel
+            config.baseForegroundColor = secondary
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
                 attrs.font = MobileStyle.font(16, weight: .semibold)
@@ -351,8 +392,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             foldButton.accessibilityIdentifier = disclosure.identifier
             foldButton.accessibilityLabel = disclosure.title
             foldButton.accessibilityValue = disclosure.open ? "expanded" : "collapsed"
-            column.insertArrangedSubview(foldButton, at: 1)
+            if !compact { column.insertArrangedSubview(foldButton, at: 1) }
         }
+        setNeedsLayout()
     }
 
     func configureImages(_ images: [TranscriptImage], load: (TranscriptImage, UIButton) -> Void) {
@@ -381,7 +423,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         }
     }
 
-    static func styled(_ text: String, color: UIColor, mono: Bool, small: Bool = false) -> NSAttributedString {
+    static func styled(_ text: String, color: UIColor, mono: Bool, small: Bool = false,
+                       codeFill: UIColor = .tertiarySystemFill) -> NSAttributedString {
         let code = MobileStyle.code
         let base = mono ? code : small ? MobileStyle.summary : MobileStyle.body
         let style = NSMutableParagraphStyle()
@@ -397,7 +440,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                 out.append(NSAttributedString(string: String(block), attributes: [
                     .font: code,
                     .foregroundColor: color,
-                    .backgroundColor: UIColor.tertiarySystemFill,
+                    .backgroundColor: codeFill,
                     .paragraphStyle: style,
                 ]))
             } else {
@@ -505,6 +548,14 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
     }
 
     func configure(_ heading: Heading, open: Bool, indent: Int, clock: ElapsedClock) {
+        let palette = DeviceAppearance.customPalette
+        let foreground = palette?.text.color
+        titleLabel.font = MobileStyle.emphasis
+        titleLabel.textColor = foreground ?? .label
+        metaLabel.font = MobileStyle.secondary
+        elapsed.refreshFont()
+        elapsed.textColor = foreground ?? .secondaryLabel
+        chevron.tintColor = foreground ?? .secondaryLabel
         leadingEdge.constant = TranscriptLayout.margin + CGFloat(indent) * 14
         elapsed.configure(open ? nil : heading.timing, clock: clock, label: "Current tool elapsed time")
         let symbol = switch heading.kind {
@@ -517,14 +568,14 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         let tint: UIColor = switch heading.severity {
         case .error: .systemRed
         case .warn: .systemOrange
-        case .ok: heading.running ? .tintColor : .secondaryLabel
+        case .ok: heading.running ? (palette?.accent.color ?? .tintColor) : (foreground ?? .secondaryLabel)
         }
         icon.image = UIImage(systemName: symbol)
         icon.tintColor = tint
         titleLabel.text = [heading.label, heading.subject].filter { !$0.isEmpty }.joined(separator: " ")
         metaLabel.text = heading.facts
         metaLabel.isHidden = heading.facts.isEmpty
-        metaLabel.textColor = tint
+        metaLabel.textColor = foreground ?? tint
         chevron.image = UIImage(systemName: open ? "chevron.down" : "chevron.forward")
         header.accessibilityLabel = heading.summary
         header.accessibilityValue = open ? "expanded" : "collapsed"
@@ -602,6 +653,12 @@ final class ComposerTextView: UITextView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func refreshTypography() {
+        font = MobileStyle.body
+        placeholderLabel.font = MobileStyle.body
+        refresh()
+    }
 
     func refresh() {
         centerFirstLine()
@@ -1352,16 +1409,11 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        var list = [UIKeyCommand(title: "Close", action: #selector(close), input: UIKeyCommand.inputEscape, modifierFlags: [])]
+        var routes: [(DeviceShortcut, Selector)] = [(.closePreview, #selector(close))]
         if content.image != nil {
-            list += [
-                UIKeyCommand(title: "Zoom In", action: #selector(zoomIn), input: "+", modifierFlags: .command),
-                UIKeyCommand(title: "Zoom Out", action: #selector(zoomOut), input: "-", modifierFlags: .command),
-                UIKeyCommand(title: "Actual Fit", action: #selector(zoomReset), input: "0", modifierFlags: .command),
-            ]
+            routes += [(.zoomIn, #selector(zoomIn)), (.zoomOut, #selector(zoomOut)), (.actualFit, #selector(zoomReset))]
         }
-        list.forEach { $0.wantsPriorityOverSystemBehavior = true }
-        return list
+        return routes.compactMap { $0.0.command(action: $0.1) }
     }
 
     /// Double tap: in to the tapped point, or back out to the whole image.

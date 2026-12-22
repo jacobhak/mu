@@ -350,6 +350,18 @@ impl MobileClient {
         self.dispatch(Action::StopJob(name), None)
     }
 
+    pub fn take_newest_queued(&self) -> Result<(), MobileError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.dispatch(Action::TakeNewestQueued(reply), None)?;
+        result.blocking_recv().map_err(|_| failed("Session ended before taking back a message"))?.map_err(failed)
+    }
+
+    pub fn acknowledge_restored_drafts(&self, through: u64) {
+        if let Some(session) = self.state.lock().unwrap().session.as_ref() {
+            let _ = session.input.try_send(Action::AcknowledgeDrafts(through));
+        }
+    }
+
     pub fn clear_queue(&self) -> Result<(), MobileError> {
         self.dispatch(Action::ClearQueue, None)
     }

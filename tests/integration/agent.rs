@@ -627,7 +627,16 @@ fn tool_model(call: Value) -> String {
 }
 
 fn tool_model_reply(reply: String) -> String {
+    tool_model_replies(
+        move |req| {
+            if req.contains("\"tool_result\"") { text_reply("the terminal said it") } else { reply.clone() }
+        },
+    )
+}
+
+fn tool_model_replies(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
     use std::io::Read;
+    let reply = std::sync::Arc::new(reply);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -657,13 +666,7 @@ fn tool_model_reply(reply: String) -> String {
                     }
                 }
                 let req = String::from_utf8_lossy(&buf).into_owned();
-                let body = if req.contains("3–7 word title") {
-                    text_reply("A title")
-                } else if req.contains("\"tool_result\"") {
-                    text_reply("the terminal said it")
-                } else {
-                    reply
-                };
+                let body = if req.contains("3–7 word title") { text_reply("A title") } else { reply(&req) };
                 let out = format!(
                     "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -673,6 +676,65 @@ fn tool_model_reply(reply: String) -> String {
         }
     });
     base
+}
+
+#[test]
+fn a_background_job_is_idle_on_mobile_until_a_turn_waits_for_it() {
+    let home = home_with_key(&tool_model_replies(|req| {
+        if req.contains("wait for the job") && !req.contains("wait-job") {
+            tool_use_body("wait-job", "wait", &json!({}))
+        } else if req.contains("\"tool_result\"") {
+            ANSWER.into()
+        } else {
+            tool_use_body("start-job", "bash", &json!({"command": "/bin/cat gate", "async": true}))
+        }
+    }));
+    let cwd = mu_testutil::tmp();
+    assert!(Command::new("mkfifo").arg(cwd.join("gate")).status().unwrap().success());
+    let mut agent = Agent::start(&home, &cwd, &[]);
+    let state = |watch| {
+        let mut cmd = mu(&home, &cwd);
+        cmd.args(["agent", "list", "--json", "--mobile"]);
+        if watch {
+            cmd.arg("--watch-states");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let listing: Value = serde_json::from_slice(&out.stdout).unwrap();
+        listing["agents"][0]["state"].clone()
+    };
+    let mut c = control(&agent, "controller", false);
+    c.command(AgentCommand::Prompt("start the job".into()));
+    c.until(|v| event_is(v, "TurnEnd"));
+
+    let mut phone = Client::connect(&agent.socket);
+    join_snapshot(&mut phone, "phone");
+    let caught = phone.until(caught_up);
+    assert!(!caught.iter().any(|v| event_is(v, "TurnStart")), "no live turn: {caught:?}");
+    assert!(
+        caught.iter().any(|v| {
+            v["event"]["Event"]["Jobs"].as_array().is_some_and(|jobs| jobs.iter().any(|j| j["state"] == "Running"))
+        }),
+        "the job is still running: {caught:?}"
+    );
+    let idle = (state(false), state(true));
+
+    let (code, rows) = restart_json(&home, &cwd, &[&agent.session, "--wait", "0"]);
+    assert_eq!(code, Some(1), "{rows:?}");
+    assert_eq!(rows[0]["reason"], "still busy after 0 s", "restart must not stop the job");
+
+    c.command(AgentCommand::Prompt("wait for the job".into()));
+    let seen = phone.until(|v| v["event"]["Event"]["ToolStart"]["name"] == "wait");
+    assert!(seen.iter().any(|v| event_is(v, "TurnStart")), "the phone sees the turn start: {seen:?}");
+    assert_eq!(state(false), "running");
+    assert_eq!(state(true), "running");
+
+    c.command(AgentCommand::KillJobs(None));
+    phone.until(|v| event_is(v, "TurnEnd"));
+    c.command(AgentCommand::Exit);
+    phone.until(|v| event_is(v, "Exit"));
+    assert!(agent.wait_exit().success());
+    assert_eq!(idle, (json!("idle"), json!("idle")), "only the background job is running");
 }
 
 #[test]
@@ -981,7 +1043,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":42,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":48,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 

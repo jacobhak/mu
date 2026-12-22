@@ -206,33 +206,55 @@ fn session_line(seen: &mut Option<String>, path: Option<String>) -> Option<Strin
 /// Asked once when a turn ends without a result and the task has an output schema.
 const NUDGE: &str = "You have not submitted a result. Call the `yield` tool now with `data` matching the output schema (or `error` if you cannot).";
 
-/// `--headless`: one subagent run. NDJSON on stdout: one `session` line when its session file exists,
-/// a `tool` line per tool call, then one `result`.
+pub(super) struct SubagentModel<'a> {
+    pub id: String,
+    pub selector: Option<&'a str>,
+}
+
+impl SubagentModel<'_> {
+    fn line(&self) -> serde_json::Value {
+        serde_json::json!({"type": "model", "label": crate::cli::select::model_label(self.selector, &self.id)})
+    }
+
+    fn report(&mut self, id: String, out: &impl Fn(serde_json::Value)) {
+        if id != self.id {
+            self.id = id;
+            out(self.line());
+        }
+    }
+}
+
+/// `--headless`: one subagent run. NDJSON on stdout: a `model` line first and on model changes,
+/// a `session` line when its session file exists, and a `tool` line per call, then one `result`.
 /// With `output_schema` the run must end in a successful `yield` call; its validated `data` goes
 /// in the result as `data` with `schemaOk: true`, and anything else is an error.
-pub async fn subagent_mode(
+pub(super) async fn subagent_mode(
     prompt: String,
     output_schema: Option<serde_json::Value>,
+    model: SubagentModel<'_>,
     cmd: UnboundedSender<Command>,
     ev: UnboundedReceiver<AgentEvent>,
     lines: UnboundedReceiver<String>,
 ) -> i32 {
     // `lines` are the parent's steering and approval answers, one JSON line each (see `spawn_reader`
     // in `run`); a closed stdin means nobody can answer.
-    let (result, code) = run_subagent(prompt, output_schema.is_some(), cmd, ev, lines, |l| println!("{l}")).await;
+    let (result, code) =
+        run_subagent(prompt, output_schema.is_some(), model, cmd, ev, lines, |l| println!("{l}")).await;
     println!("{result}");
     code
 }
 
-pub(crate) async fn run_subagent(
+async fn run_subagent(
     prompt: String,
     structured: bool,
+    mut model: SubagentModel<'_>,
     cmd: UnboundedSender<Command>,
     mut ev: UnboundedReceiver<AgentEvent>,
     mut lines: UnboundedReceiver<String>,
     out: impl Fn(serde_json::Value),
 ) -> (serde_json::Value, i32) {
     use serde_json::json;
+    out(model.line());
     let _ = cmd.send(Command::Prompt(prompt.into()));
     // A structured run may need a second prompt, so `Exit` waits for the end of the turn.
     let mut exit_sent = !structured;
@@ -321,13 +343,15 @@ pub(crate) async fn run_subagent(
             }
             AgentEvent::Failover { from, to, attempt, total } => {
                 eprintln!("Rate limit: {from}. Partial response abandoned; trying failover {attempt}/{total}: {to}");
+                model.report(to, &out);
             }
-            AgentEvent::FailoverEnd { model, success } => {
+            AgentEvent::FailoverEnd { model: id, success } => {
                 if success {
-                    eprintln!("Switched session model to {model}");
+                    eprintln!("Switched session model to {id}");
                 } else {
-                    eprintln!("Failover stopped; session model remains {model}");
+                    eprintln!("Failover stopped; session model remains {id}");
                 }
+                model.report(id, &out);
             }
             AgentEvent::Notice(s) => eprintln!("{s}"),
             AgentEvent::Error(s) => {
@@ -405,6 +429,10 @@ mod tests {
     use std::path::Path;
     use tokio::sync::mpsc::unbounded_channel;
 
+    fn initial_model() -> SubagentModel<'static> {
+        SubagentModel { id: "a/m".into(), selector: Some("@task:high") }
+    }
+
     #[test]
     fn subagent_without_exit_is_an_error() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
@@ -412,7 +440,7 @@ mod tests {
         let (etx, erx) = unbounded_channel();
         drop(etx); // the agent task died before sending Exit
         let (_ltx, lrx) = unbounded_channel();
-        assert_eq!(rt.block_on(subagent_mode("x".into(), None, ctx, erx, lrx)), 1);
+        assert_eq!(rt.block_on(subagent_mode("x".into(), None, initial_model(), ctx, erx, lrx)), 1);
         let (ctx, _crx) = unbounded_channel();
         let (etx, erx) = unbounded_channel();
         drop(etx);
@@ -554,6 +582,32 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_subagent_failover_restores_the_session_model() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (ctx, _crx) = unbounded_channel();
+        let (etx, erx) = unbounded_channel();
+        let (_ltx, lrx) = unbounded_channel();
+        for e in [
+            AgentEvent::Failover { from: "a/m".into(), to: "b/m".into(), attempt: 1, total: 2 },
+            AgentEvent::Failover { from: "b/m".into(), to: "c/m".into(), attempt: 2, total: 2 },
+            AgentEvent::FailoverEnd { model: "a/m".into(), success: false },
+            AgentEvent::TurnEnd { aborted: true },
+            AgentEvent::Exit,
+        ] {
+            etx.send(e).unwrap();
+        }
+        let lines = std::cell::RefCell::new(Vec::new());
+        let (_, code) = rt
+            .block_on(run_subagent("x".into(), false, initial_model(), ctx, erx, lrx, |l| lines.borrow_mut().push(l)));
+        assert_eq!(code, 1);
+        assert_eq!(
+            lines.into_inner(),
+            ["task · a/m", "task · b/m", "task · c/m", "task · a/m"]
+                .map(|label| json!({"type": "model", "label": label}))
+        );
+    }
+
+    #[test]
     fn the_session_line_is_printed_once() {
         let mut seen = None;
         assert_eq!(session_line(&mut seen, None), None);
@@ -587,7 +641,7 @@ mod tests {
             etx.send(e).unwrap();
         }
         let (_line_tx, line_rx) = unbounded_channel();
-        let (r, code) = rt.block_on(run_subagent("x".into(), structured, ctx, erx, line_rx, |_| {}));
+        let (r, code) = rt.block_on(run_subagent("x".into(), structured, initial_model(), ctx, erx, line_rx, |_| {}));
         let mut cmds = Vec::new();
         while let Ok(c) = crx.try_recv() {
             cmds.push(c);
@@ -605,7 +659,7 @@ mod tests {
             let (ctx, mut crx) = unbounded_channel();
             let (etx, erx) = unbounded_channel();
             let (ltx, lrx) = unbounded_channel();
-            let sub = run_subagent("x".into(), false, ctx, erx, lrx, |l| lines.borrow_mut().push(l));
+            let sub = run_subagent("x".into(), false, initial_model(), ctx, erx, lrx, |l| lines.borrow_mut().push(l));
             let feed = async {
                 ltx.send(json!({"type": "steer", "text": "a", "urgent": false}).to_string()).unwrap();
                 ltx.send(json!({"type": "steer", "text": "b", "urgent": true}).to_string()).unwrap();
@@ -659,11 +713,14 @@ mod tests {
         }
         let lines = std::cell::RefCell::new(Vec::new());
         let (_line_tx, line_rx) = unbounded_channel();
-        rt.block_on(run_subagent("x".into(), false, ctx, erx, line_rx, |l| lines.borrow_mut().push(l)));
+        rt.block_on(run_subagent("x".into(), false, initial_model(), ctx, erx, line_rx, |l| {
+            lines.borrow_mut().push(l)
+        }));
         let lines = lines.into_inner();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert_eq!(lines[0], serde_json::json!({"type": "session", "path": "/s/a.jsonl"}));
-        assert_eq!(lines[1]["type"], "tool");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], json!({"type": "model", "label": "task · a/m"}));
+        assert_eq!(lines[1], json!({"type": "session", "path": "/s/a.jsonl"}));
+        assert_eq!(lines[2]["type"], "tool");
     }
 
     #[test]
@@ -711,7 +768,8 @@ mod tests {
             }
         };
         let (_line_tx, line_rx) = unbounded_channel();
-        let (_, r) = tokio::join!(agent_side, run_subagent("go".into(), structured, ctx, rx, line_rx, |_| {}));
+        let (_, r) =
+            tokio::join!(agent_side, run_subagent("go".into(), structured, initial_model(), ctx, rx, line_rx, |_| {}));
         r
     }
 

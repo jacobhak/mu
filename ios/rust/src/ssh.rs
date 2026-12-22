@@ -26,6 +26,14 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// The identity belongs to the in-memory sample workspace.
+    pub(crate) fn is_sample(&self) -> bool {
+        #[cfg(any(test, feature = "demo"))]
+        return self.sample.is_some();
+        #[cfg(not(any(test, feature = "demo")))]
+        false
+    }
+
     pub fn generate() -> Result<Self> {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).context("generate ed25519 key")?;
         Ok(Self::from_key(key))
@@ -168,6 +176,12 @@ async fn open_within(handle: &Arc<Handle<Pinned>>, limit: Duration) -> Result<Se
 }
 
 impl Connection {
+    /// `(host, port, user)` as the user configured them.
+    pub(crate) fn endpoint(&self) -> (&str, u16, &str) {
+        let s = &*self.shared;
+        (&s.host, s.port, &s.user)
+    }
+
     pub fn new(identity: Arc<Identity>, host: String, port: u16, user: String, pin: String) -> Self {
         let transport = tokio::sync::Mutex::default();
         Self { shared: Arc::new(Shared { identity, host, port, user, pin, transport }) }

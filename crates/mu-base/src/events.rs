@@ -108,6 +108,10 @@ pub enum Command {
     FollowUp(UserInput),
     /// Take the newest queued message back as `QueuePopped`.
     PopQueue,
+    /// Mobile take-back, across both lanes in submission order (wire 45).
+    TakeNewestQueued(u64),
+    /// A client has saved the returned draft. The session server handles this without an agent turn.
+    AcceptQueuedDraft(u64),
     /// Abort the in-flight turn (Esc, quit, plan review cancel, ACP cancel, SIGUSR1).
     Cancel,
     /// Finish at the next tool/turn boundary, leaving the session resumable (headless first Ctrl-C).
@@ -131,6 +135,7 @@ impl Command {
                 | Self::FollowUp(_)
                 | Self::Interrupt(_)
                 | Self::PopQueue
+                | Self::TakeNewestQueued(_)
                 | Self::ListRewind
                 | Self::Rewind(_)),
             ) => Self::From { origin, command: Box::new(command) },
@@ -145,6 +150,10 @@ impl Command {
         }
     }
 }
+
+/// First wire that refreshes the transcript and its page cursors after a successful rewind.
+pub const REWIND_WIRE: u32 = 45;
+pub const REWIND_SNAPSHOT: &str = "rewind_snapshot";
 
 /// A prompt `Command::Rewind` can go back before, or an agent reply it can go back to just after.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -854,8 +863,16 @@ pub enum AgentEvent {
     Queue(QueueState),
     /// A queued message taken back by `Command::PopQueue`, or the prompt `Command::Rewind` took back.
     QueuePopped(UserInput),
+    /// Reply to mobile take-back: the session server keeps the result for this connection's successor.
+    QueueTaken {
+        id: u64,
+        input: Option<UserInput>,
+    },
     /// The prompts and closing replies of the conversation that `Command::Rewind` can go back to, oldest first.
     RewindPoints(Vec<RewindPoint>),
+    /// In-process only: the session was reopened after rewind; attached snapshot clients need a fresh page.
+    #[serde(skip)]
+    Rewound,
     /// Queued input a finished turn did not take. Sent after its `TurnEnd`; the front end restores it.
     QueuedDropped(Vec<UserInput>),
     Exit,

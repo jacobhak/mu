@@ -51,6 +51,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// Set by the workspace: this pane was touched, and what it shows changed.
     var onFocus: (() -> Void)?
     var onState: ((PaneState) -> Void)?
+    var onWorkspaceCommand: ((SessionNativeAlias, UIViewController) -> Void)?
     private var lastState = PaneState.connecting
     /// An unfocused or hidden pane polls less often.
     var pollInterval: TimeInterval = 0.3 {
@@ -94,12 +95,16 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private let statusLabel = UILabel()
+    private let modeLabel = UILabel()
+    private let contextButton = UIButton(type: .system)
+    private let recoveredButton = UIButton(type: .system)
     private let turnElapsed = ElapsedLabel()
     private let activitySpinner = UIActivityIndicatorView(style: .medium)
     private var interrupting = false
     private var submissions = 0
     private var commands = 0
     private let progressButton = UIButton(type: .system)
+    private lazy var terminalEntry = TerminalEntry(model: model) { [weak self] in self }
     private weak var todoSheet: TodoViewController?
     private let emptyLabel = UILabel()
     private let table = TranscriptTable(frame: .zero, style: .plain)
@@ -147,8 +152,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// What the table shows after folding work groups. Rows stay the retained messages.
     private var outline = Outline()
     private var items: [OutlineItem] { outline.items }
-    private var depth = FoldDepth.compact
-    private var showThinking = false
+    private var defaultDepth = TranscriptDefaults.depth
+    private var defaultThinking = TranscriptSetting.showThinking.enabled
+    private var depth = TranscriptDefaults.depth
+    private var showThinking = TranscriptSetting.showThinking.enabled
+    private var appearanceSize = DeviceAppearance.textSize
+    private var appearancePalette = DeviceAppearance.customPalette
     /// Folds the reader set, by item key; they outlast streaming and a call finishing, and a depth change clears them.
     private var folds: [String: Bool] = [:]
     /// Which tool cards show all their output lines, by call id.
@@ -181,16 +190,20 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var smokeStage = 0
     private var secretApproval: UInt64?
 
-    private let saveDraft: (String) -> Void
+    private let drafts: DraftStore
+    private var draftKey: SessionKey { SessionKey(scope: model.key.scope, id: liveAgent.id) }
+    private var restoredThrough: UInt64 = 0
+    private var openingRestoredDraft = false
+    private func saveDraft(_ text: String) { drafts[draftKey] = text; drafts.attachments[draftKey] = attachments }
     private let reading: ReadingAnchor?
     private let saveReading: (ReadingAnchor) -> Void
     private var restoredReading = false
 
     init(
-        agent: Agent, model: SessionModel, smoke: Bool, draft: String, saveDraft: @escaping (String) -> Void,
+        agent: Agent, model: SessionModel, smoke: Bool, drafts: DraftStore,
         reading: ReadingAnchor? = nil, saveReading: @escaping (ReadingAnchor) -> Void = { _ in }
     ) {
-        self.saveDraft = saveDraft
+        self.drafts = drafts
         self.reading = reading
         self.saveReading = saveReading
         self.agent = agent
@@ -198,12 +211,16 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         self.smoke = smoke
         super.init(nibName: nil, bundle: nil)
         title = agent.title.isEmpty ? agent.id : agent.title
-        input.text = draft
+        input.text = drafts[model.key]
+        attachments = drafts.attachments[model.key] ?? []
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private var cwd: String { agent.cwd }
+    private var cwd: String { snap.flatMap { $0.cwd.isEmpty ? nil : $0.cwd } ?? agent.cwd }
+    private var attachID: String { attachedID ?? agent.id }
+    private var attachedID: String?
+    var liveAgent: Agent { Agent(id: attachID, title: title ?? agent.title, cwd: cwd) }
     private var running: Bool { snap?.running ?? false }
     private var controlling: Bool { !detached && !resumed && !busy && (snap?.ready ?? false) && (snap?.control ?? false) }
     private var requestVisible: Bool { !pending.isHidden && !dock.isHidden }
@@ -215,7 +232,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         view.backgroundColor = .systemBackground
         reviewButton.setImage(UIImage(systemName: "doc.text.magnifyingglass"), for: .normal)
         reviewButton.addAction(UIAction { [weak self] _ in self?.review() }, for: .touchUpInside)
-        reviewButton.accessibilityLabel = "Review"
+        reviewButton.accessibilityLabel = "Changes"
         reviewButton.accessibilityIdentifier = "review"
         let more = UIButton(type: .system)
         more.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
@@ -228,6 +245,30 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             },
             UIAction(title: "Rename…", image: UIImage(systemName: "pencil")) { [weak self] _ in self?.promptRename() },
             UIAction(title: "Commands…", image: UIImage(systemName: "slash.circle")) { [weak self] _ in self?.chooseCommand() },
+            UIAction(title: "Settings", image: UIImage(systemName: "gearshape")) { [weak self] _ in self?.openSettings() },
+            UIMenu(title: "Host & Agents", image: UIImage(systemName: "rectangle.stack"), children: [
+                UIDeferredMenuElement.uncached { [weak self] completion in
+                    guard let self else { completion([]); return }
+                    let actions: [(String, String, SessionNativeAlias, Bool)] = [
+                        ("Message Another Agent…", "envelope", .message, self.controlling),
+                        ("Move to Another Host…", "arrow.left.arrow.right", .move, self.controlling),
+                        ("Parked Plans", "doc.text", .plans, true),
+                        ("Deliver…", "arrow.triangle.branch", .deliver, self.controlling),
+                        ("Scheduled Prompts", "calendar", .schedule, true),
+                        ("Skills", "book", .skills, true),
+                        ("Plugins", "puzzlepiece.extension", .plugins, true),
+                        ("Context Trust", "checkmark.shield", .context, true),
+                    ]
+                    completion(actions.map { title, symbol, alias, enabled in
+                        UIAction(title: title, image: UIImage(systemName: symbol), attributes: enabled ? [] : .disabled) {
+                            [weak self] _ in self?.openAlias(alias)
+                        }
+                    })
+                },
+            ]),
+            UIAction(title: "Session Details", image: UIImage(systemName: "info.circle")) {
+                [weak self] _ in self?.showSessionDetails()
+            },
             UIAction(title: "Queued Messages", image: UIImage(systemName: "text.badge.plus")) {
                 [weak self] _ in self?.showQueue()
             },
@@ -292,8 +333,26 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.numberOfLines = 0
         statusLabel.accessibilityIdentifier = "sessionStatus"
+        modeLabel.font = MobileStyle.summary
+        modeLabel.adjustsFontForContentSizeCategory = true
+        modeLabel.textColor = .secondaryLabel
+        modeLabel.numberOfLines = 0
+        modeLabel.isHidden = true
+        modeLabel.accessibilityIdentifier = "modeStatus"
         turnElapsed.accessibilityIdentifier = "turnElapsed"
-        let sessionStatus = UIStackView(arrangedSubviews: [statusLabel, turnElapsed])
+        contextButton.titleLabel?.font = MobileStyle.summary
+        contextButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        contextButton.contentHorizontalAlignment = .leading
+        contextButton.accessibilityIdentifier = "contextUsage"
+        contextButton.accessibilityHint = "Shows session details"
+        contextButton.addAction(UIAction { [weak self] _ in self?.showSessionDetails() }, for: .touchUpInside)
+        contextButton.isHidden = true
+        recoveredButton.titleLabel?.font = MobileStyle.summary
+        recoveredButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        recoveredButton.accessibilityIdentifier = "restoredDrafts"
+        recoveredButton.addAction(UIAction { [weak self] _ in self?.showRecoveredDrafts() }, for: .touchUpInside)
+        recoveredButton.isHidden = true
+        let sessionStatus = UIStackView(arrangedSubviews: [statusLabel, modeLabel, turnElapsed, contextButton])
         sessionStatus.axis = .vertical
         sessionStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -345,12 +404,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.register(PresentedChartCell.self, forCellReuseIdentifier: PresentedChartCell.reuse)
         table.register(GroupCell.self, forCellReuseIdentifier: GroupCell.reuse)
         table.accessibilityIdentifier = "transcript"
+        table.backgroundColor = MobileStyle.transcriptBackground
         table.contentInset = UIEdgeInsets(top: 8, left: 0, bottom: 12, right: 0)
         table.cellLayoutMarginsFollowReadableWidth = false
         emptyLabel.text = "No messages yet\nSend a message to start."
         emptyLabel.numberOfLines = 0
         emptyLabel.textAlignment = .center
-        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.textColor = appearancePalette?.text.color ?? .secondaryLabel
         emptyLabel.font = MobileStyle.body
         emptyLabel.adjustsFontForContentSizeCategory = true
         emptyLabel.accessibilityIdentifier = "emptyTranscript"
@@ -369,6 +429,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: SessionViewController, _) in
             controller.refreshTranscriptType()
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged),
+                                               name: DevicePreferences.changed, object: nil)
 
         queueLabel.font = MobileStyle.summary
         queueLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
@@ -597,6 +659,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             config.baseForegroundColor = .secondaryLabel
             button.configuration = config
             button.accessibilityIdentifier = id
+            let width = button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            width.priority = .defaultHigh
+            width.isActive = true
             button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         }
         // A long model name gives way before the thinking level does.
@@ -653,7 +718,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         topStack.axis = .vertical
         topStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topStack)
-        for subview in [activity, queueBox, pending, showPending, suggestionList, selectionBar, dockArea] {
+        for subview in [activity, terminalEntry.button, queueBox, recoveredButton, pending, showPending, suggestionList, selectionBar, dockArea] {
             bottomStack.addArrangedSubview(subview)
         }
         bottomStack.axis = .vertical
@@ -807,7 +872,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         model.elapsedClock.estimated = true
         reportState(.connecting)
         updateControls()
-        let id = agent.id
+        let id = attachID
+        restoredThrough = 0
         model.run({ try $0.attach(id: id, take: false) }) { [weak self] error in
             guard let self else { return }
             self.busy = false
@@ -941,12 +1007,22 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             resumed = false
         }
         if snap?.approval?.id != s.approval?.id { approvalScroll.contentOffset = .zero }
-        snap = s
-        model.elapsedClock.estimated = !s.ready
-        if s.ready {
-            let timing = WorkTiming(started: s.running ? s.turnStartedMs : nil, duration: nil)
-            turnElapsed.configure(timing, clock: model.elapsedClock, label: "Turn elapsed time", title: "Turn")
+        let previousDir = cwd
+        let previousKey = draftKey
+        if !s.sessionId.isEmpty, s.sessionId != attachID {
+            attachedID = s.sessionId
+            drafts[previousKey] = ""
+            drafts.attachments[previousKey] = nil
+            let recovered = drafts.recovered.removeValue(forKey: previousKey) ?? []
+            drafts.recovered[draftKey, default: []].append(contentsOf: recovered)
+            saveDraft(input.text ?? "")
         }
+        snap = s
+        if cwd != previousDir { invalidateSuggestions() }
+        if !s.title.isEmpty, title != s.title { title = s.title }
+        receiveRestoredDrafts(s.restoredDrafts)
+        model.elapsedClock.estimated = !s.ready
+        if s.ready { updateTurnTiming(s) }
         model.publish(s)
         if s.ready || !s.rows.isEmpty {
             updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), following: follow)
@@ -962,6 +1038,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         if !s.running || !s.control || !s.ready { interrupting = false }
         showSupervision(s)
+        terminalEntry.update(s)
         if let a = s.approval, s.control, s.ready {
             if approvalText.text != a.text { approvalText.text = a.text }
             if let secret = a.secret {
@@ -1113,17 +1190,19 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         for key in matchPath { visible[key] = true }
         outline = OutlineBuilder.build(
             rows: rows, depth: depth, showThinking: showThinking, folds: visible, pinned: selecting ? selected : [])
-        outline.appendJobs(liveJobs, depth: depth, folds: folds)
+        outline.updateJobs(liveJobs, depth: depth, folds: folds)
     }
 
     /// Keep visible cells in place as text streams and new messages push the live job cards down.
-    private func applyItems(from old: [OutlineItem], streamingAfter historyCount: Int? = nil, keeping port: Viewport?) {
+    private func applyItems(from old: [OutlineItem], streamingAfter historyCount: Int? = nil,
+                            unchangedThrough prefix: Int? = nil, keeping port: Viewport?) {
         let new = items
-        guard new != old else { return }
+        let start = prefix ?? 0
+        guard old[start...] != new[start...] else { return }
         // Only the newest history rows can regroup during streaming. Older changes need viewport restoration.
-        let settled = historyCount.map { max($0 - 2, 0) } ?? old.count
+        let settled = prefix ?? historyCount.map { max($0 - 2, 0) } ?? old.count
         var changed: [IndexPath] = []
-        var common = 0
+        var common = start
         while common < min(old.count, new.count) {
             let a = old[common], b = new[common]
             if a != b {
@@ -1137,7 +1216,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
             common += 1
         }
-        if !old.isEmpty, common >= settled, new.count >= (historyCount ?? old.count), historyCount != nil || changed.count <= 6 {
+        if !old.isEmpty, common >= settled, new.count >= (prefix ?? historyCount ?? old.count),
+           historyCount != nil || changed.count <= 6 {
             let previous = old[common...]
             let current = new[common...]
             let moves = current.map(\.key).difference(from: previous.map(\.key))
@@ -1159,7 +1239,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                         table.insertRows(at: added, with: .none)
                     }
                 }
-                if historyCount != nil {
+                if let prefix, prefix == historyCount {
+                    table.reconfigureRows(at: changed)
+                } else if historyCount != nil {
                     // A completed presentation replaces the running tool cell with a different cell class.
                     let oldRich = Set(old.filter { $0.rows.first?.tool?.rich != nil }.map(\.key))
                     let resized = changed.filter { path in
@@ -1172,6 +1254,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 } else {
                     // A disclosure can change the cell from a single line to a full output panel.
                     table.reloadRows(at: changed, with: .none)
+                }
+                if let boundary = prefix ?? historyCount, let port, old[boundary...].contains(where: { $0.key == port.key }),
+                   !table.isDragging, !table.isDecelerating {
+                    table.layoutIfNeeded()
+                    restore(port)
                 }
             }
         } else {
@@ -1206,12 +1293,17 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         let old = items
         let port = following ? nil : viewport()
-        let historyCount = old.count - liveJobs.count
+        let historyCount = outline.historyCount
         liveJobs = jobs
-        rows = new
-        rebuildOutline()
-        applyItems(from: old, streamingAfter: historyCount, keeping: port)
-        refreshMatches()
+        if change == .unchanged {
+            outline.updateJobs(liveJobs, depth: depth, folds: folds)
+            applyItems(from: old, streamingAfter: historyCount, unchangedThrough: historyCount, keeping: port)
+        } else {
+            rows = new
+            rebuildOutline()
+            applyItems(from: old, streamingAfter: historyCount, keeping: port)
+            refreshMatches()
+        }
     }
 
     /// Rebuilds after a fold, depth or thinking change; the item the reader acted on stays where it is on screen.
@@ -1228,11 +1320,62 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if !open {
             for ancestor in items[at].ancestors { folds[ancestor] = true }
         }
-        refold(anchoring: key)
-        if !open, case .liveJob = items[at].kind {
+        guard at >= outline.historyCount else { refold(anchoring: key); return }
+        let old = items
+        let port = viewport(of: key)
+        outline.updateJobs(liveJobs, depth: depth, folds: folds)
+        applyItems(from: old, unchangedThrough: outline.historyCount, keeping: port)
+        if !open {
             table.layoutIfNeeded()
-            table.scrollToRow(at: IndexPath(row: at, section: 0), at: .top, animated: false)
+            let path = IndexPath(row: at, section: 0)
+            let visibleBottom = table.bounds.maxY - table.adjustedContentInset.bottom
+            let delegate: Bool = if case .liveJob = old[at].kind { old[at].ancestors.isEmpty } else { false }
+            // Make room for the first revealed line if the disclosure was at the bottom of the viewport.
+            if delegate || table.rectForRow(at: path).minY + 72 > visibleBottom {
+                table.scrollToRow(at: path, at: .top, animated: false)
+            }
         }
+    }
+
+    @objc private func preferencesChanged() {
+        let newDepth = TranscriptDefaults.depth
+        let newThinking = TranscriptSetting.showThinking.enabled
+        var refolding = false
+        if defaultDepth != newDepth {
+            defaultDepth = newDepth
+            depth = newDepth
+            folds.removeAll()
+            refolding = true
+        }
+        if defaultThinking != newThinking {
+            defaultThinking = newThinking
+            showThinking = newThinking
+            refolding = true
+        }
+        if refolding { refold() }
+
+        let size = DeviceAppearance.textSize
+        let palette = DeviceAppearance.customPalette
+        if appearanceSize != size || appearancePalette != palette {
+            appearanceSize = size
+            appearancePalette = palette
+            table.backgroundColor = MobileStyle.transcriptBackground
+            emptyLabel.textColor = palette?.text.color ?? .secondaryLabel
+            emptyLabel.font = MobileStyle.body
+            statusLabel.font = MobileStyle.summary
+            modeLabel.font = MobileStyle.summary
+            turnElapsed.refreshFont()
+            input.refreshTypography()
+            refreshTranscriptType()
+        }
+        if let snap { updateTurnTiming(snap) }
+        updateConversationControls()
+    }
+
+    private func updateTurnTiming(_ snapshot: Snapshot) {
+        let start = snapshot.running && TranscriptSetting.showTurnTime.enabled ? snapshot.turnStartedMs : nil
+        turnElapsed.configure(WorkTiming(started: start, duration: nil), clock: model.elapsedClock,
+                              label: "Turn elapsed time", title: "Turn")
     }
 
     private func cycleDepth() {
@@ -1295,14 +1438,21 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         retryButton.isHidden = !retryButton.isEnabled
 
         let modelName = snap?.model ?? ""
-        modelButton.configuration?.title = modelName.isEmpty ? "Model" : modelName
+        modelButton.configuration?.title = TranscriptSetting.showModel.enabled ? (modelName.isEmpty ? "Model" : modelName) : nil
         modelButton.accessibilityLabel = modelName.isEmpty ? "Model" : "Model: \(modelName)"
         modelButton.isEnabled = controlling
         let level = snap?.thinking ?? ""
         thinkingButton.isHidden = snap?.reasoning != true
-        thinkingButton.configuration?.title = level
+        thinkingButton.configuration?.title = TranscriptSetting.showThinkingLevel.enabled ? level : nil
         thinkingButton.accessibilityLabel = "Thinking: \(level)"
         thinkingButton.isEnabled = controlling
+        let mode = snap?.mode ?? ""
+        modeLabel.isHidden = !TranscriptSetting.showMode.enabled || mode.isEmpty
+        modeLabel.text = modeLabel.isHidden ? nil : "\(mode.capitalized) mode"
+        let context = snap.flatMap { sessionContext($0, compact: true) }
+        contextButton.isHidden = context == nil
+        contextButton.setTitle(context, for: .normal)
+        updateRecoveredButton()
     }
 
     private func thinkingMenu() -> [UIMenuElement] {
@@ -1456,11 +1606,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func submit(afterTurn: Bool = false) {
         let text = (input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard controlling, !text.isEmpty || !attachments.isEmpty else { return }
-        if attachments.isEmpty, let name = slashName(line: text) {
-            if suggestions.contains(where: { $0.name == name }) {
-                runSlash(text, fromComposer: true)
+        if let name = slashName(line: text), suggestions.contains(where: { $0.name == name }) {
+            guard attachments.isEmpty else {
+                showNote("Remove attachments before running a slash command")
                 return
             }
+            runSlash(text, fromComposer: true)
+            return
+        }
+        if attachments.isEmpty, slashName(line: text) != nil {
             if !suggestionsFetched {
                 holdSubmit(text, afterTurn: afterTurn)
                 return
@@ -1618,7 +1772,39 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func review() {
-        showInspection(from: self, agent: agent, model: model)
+        showInspection(from: self, agent: liveAgent, model: model)
+    }
+
+    private func openSettings(_ destination: SettingsDestination = .home) {
+        presentSettings(from: self, context: SettingsContext(
+            scope: model.key.scope, client: model.client, session: model, agent: liveAgent), destination: destination)
+    }
+
+    private func sessionContext(_ snapshot: Snapshot, compact: Bool) -> String? {
+        guard let used = snapshot.contextTokens else { return nil }
+        let tokens = used.formatted()
+        guard snapshot.contextWindow > 0 else { return "Context: \(tokens) tokens" }
+        let fraction = Double(used) / Double(snapshot.contextWindow)
+        let percent = fraction.formatted(.percent.precision(.fractionLength(0)))
+        if compact { return "Context: \(percent)" }
+        return "\(tokens) / \(snapshot.contextWindow.formatted()) tokens (\(percent))"
+    }
+
+    @objc private func showSessionDetails() {
+        guard presentedViewController == nil else { return }
+        let snapshot = snap
+        let path = snapshot?.sessionPath ?? ""
+        let fields = [
+            PickerItem(id: "session-title", title: "Title", subtitle: title ?? "Untitled"),
+            PickerItem(id: "session-directory", title: "Working Directory", subtitle: cwd),
+            PickerItem(id: "session-file", title: "Session File", subtitle: path.isEmpty ? "Not saved yet" : path),
+            PickerItem(id: "session-model", title: "Model", subtitle: snapshot?.modelId ?? ""),
+            PickerItem(id: "session-permissions", title: "Permissions", subtitle: snapshot?.permissions ?? ""),
+            PickerItem(id: "session-context", title: "Estimated Context Usage", subtitle: snapshot.flatMap { sessionContext($0, compact: false) } ?? "Not reported by the host"),
+        ]
+        let picker = PickerViewController(title: "Session Details", noun: "details", items: fields,
+                                          searchable: false, selectable: false) { _ in }
+        presentSheet(picker, from: self)
     }
 
     // MARK: older history and transcript navigation
@@ -1760,6 +1946,16 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     // MARK: slash commands, model, thinking and retry
 
+    private var suggestionRevision = 0
+
+    private func invalidateSuggestions() {
+        suggestionRevision += 1
+        suggestionsLoaded = false
+        suggestionsFetched = false
+        suggestions = builtinSuggestions()
+        if !afterSuggestions.isEmpty || input.text?.hasPrefix("/") == true { updateSuggestions(); loadSuggestions() }
+    }
+
     /// The host's list is read on first demand, once; `then` runs when it is in.
     private func loadSuggestions(then: (() -> Void)? = nil) {
         if suggestionsFetched { then?(); return }
@@ -1767,8 +1963,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard !suggestionsLoaded, snap?.ready == true, !resumed, !detached else { return }
         suggestionsLoaded = true
         let dir = cwd
+        let revision = suggestionRevision
         model.call({ $0.slashSuggestions(cwd: dir) }) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.suggestionRevision == revision else { return }
             self.suggestionsFetched = true
             if case .success(let list) = result, !list.isEmpty {
                 // A selection moved to with the keyboard stays on its command.
@@ -1794,7 +1991,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             return
         }
         suggestionIndex = 0
-        shownSuggestions = Array(rankSuggestions(all: suggestions, query: String(text.dropFirst())).prefix(6))
+        shownSuggestions = Array(rankSuggestions(all: suggestions.filter { $0.name != "review" }, query: String(text.dropFirst())).prefix(6))
         suggestionList.show(shownSuggestions, selected: suggestionIndex)
         loadSuggestions()
     }
@@ -1819,12 +2016,30 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func runSlash(_ line: String, fromComposer: Bool = false) {
+        guard let name = slashName(line: line) else { return }
+        let argument = line.split(maxSplits: 1, whereSeparator: \.isWhitespace).dropFirst().first
+        let alias = SessionNativeAlias(rawValue: name)
+        let local = alias != nil || name == "session" || name == "rewind" || (name == "cd" && argument == nil)
+        if local, argument != nil {
+            showNote("Use /\(name) without arguments to open its controls")
+            return
+        }
+        if name == "review" {
+            showNote("Use Changes to inspect the worktree. Plan review opens when the agent asks.")
+            return
+        }
         if history.last != line { history.append(line) }
         historyIndex = nil
         if fromComposer {
             input.text = ""
             saveDraft("")
             updateSuggestions()
+        }
+        if local {
+            if let alias { openAlias(alias) }
+            else if name == "rewind" { presentRewind(from: self, model: model) }
+            else { showSessionDetails() }
+            return
         }
         let dir = cwd
         commands += 1
@@ -1833,14 +2048,71 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             guard let self else { return }
             self.commands -= 1
             self.updateActivity()
-            guard case .failure(let error) = result else { return }
-            if fromComposer, self.input.text?.isEmpty == true {
-                self.input.text = line
-                self.saveDraft(line)
-                self.updateSuggestions()
+            if case .success = result {
+                if name == "reload" { self.invalidateSuggestions() }
+                return
             }
-            presentError(error, from: self, title: "Command failed")
+            if case .failure(let error) = result {
+                if fromComposer {
+                    self.addRecovered([RestoredDraft(id: 0, text: line, images: [])])
+                }
+                presentError(error, from: self, title: "Command failed")
+            }
         }
+    }
+
+    private func openAlias(_ alias: SessionNativeAlias) {
+        switch alias {
+        case .new, .agents, .resume: onWorkspaceCommand?(alias, self)
+        case .copy: beginSelecting()
+        case .jobs: showNativeInspection(.jobs, from: self, agent: liveAgent, model: model)
+        case .usage: showNativeInspection(.usage, from: self, agent: liveAgent, model: model)
+        case .image: openPhotos()
+        case .upload:
+            FileUploadFlow.present(from: self, directory: cwd, model: model) { [weak self] file in
+                self?.showNote("Uploaded \((file.path as NSString).lastPathComponent)")
+            }
+        case .open: showNativeInspection(.files, from: self, agent: liveAgent, model: model)
+        case .move:
+            guard controlling else { return }
+            presentMoveSession(from: self, model: model)
+        case .roles: openSettings(.roles)
+        case .modelset: openSettings(.modelset)
+        case .web: openSettings(.web)
+        case .login: openSettings(.login)
+        case .logout: openSettings(.logout)
+        case .memory: openSettings(.memory)
+        case .dependencies: openSettings(.dependencies)
+        case .mcp: openSettings(.mcp)
+        case .settings: openSettings()
+        case .plans, .deliver:
+            presentParkedPlans(from: self, client: model.client, cwd: cwd, canMutate: controlling, delivery: alias == .deliver)
+        case .schedule:
+            presentSchedule(from: self, client: model.client, canMutate: { [weak self] in self?.controlling == true })
+        case .skills: presentContextInspection(.skills(cwd: cwd), from: self, client: model.client)
+        case .plugins: presentContextInspection(.plugins, from: self, client: model.client)
+        case .context: presentContextInspection(.trust(cwd: cwd, canMutate: controlling), from: self, client: model.client)
+        case .message:
+            guard controlling else { return }
+            presentAgentMessage(from: self, model: model, excluding: liveAgent.id) { [weak self] outcome in
+                self?.showNote(outcome)
+            }
+        }
+    }
+
+    private func askCommandArgument(_ name: String, title: String, placeholder: String, action: String) {
+        let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = placeholder
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: action, style: .default) { [weak self, weak alert] _ in
+            guard let self, let text = alert?.textFields?.first?.text else { return }
+            self.runSlash("/\(name) \(text)")
+        })
+        present(alert, animated: true)
     }
 
     private func chooseModel() {
@@ -1876,7 +2148,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let picker = PickerViewController(
             title: "Commands", noun: "commands", items: [], emptyText: "This host lists no commands"
         ) { [weak self] item in self?.runCommand(item.id) }
-        if !suggestionsFetched { picker.showLoading() }
+        picker.setItems(commandItems())
         presentSheet(picker, from: self)
         loadSuggestions { [weak self, weak picker] in
             guard let self else { return }
@@ -1903,6 +2175,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         case "model": chooseModel()
         case "rename": promptRename()
         case "retry": retry()
+        case "cd": askCommandArgument("cd", title: "Change Directory", placeholder: "Directory on the host", action: "Change")
+        case "compact": askCommandArgument("compact", title: "Compact Context", placeholder: "Focus (optional)", action: "Compact")
         default:
             if !command.args.isEmpty {
                 let picker = PickerViewController(
@@ -1953,8 +2227,95 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         })
         clear.tintColor = .systemRed
         clear.accessibilityIdentifier = "clearQueueSheet"
-        picker.navigationItem.rightBarButtonItem = clear
+        if controlling {
+            let take = UIBarButtonItem(title: "Take Back Newest", primaryAction: UIAction { [weak self, weak picker] _ in
+                picker?.dismiss(animated: true) { self?.takeNewestQueued() }
+            })
+            take.accessibilityIdentifier = "takeNewestQueued"
+            take.isEnabled = snap?.canTakeQueued == true
+            picker.navigationItem.rightBarButtonItems = [clear, take]
+        }
         presentSheet(picker, from: self, medium: true)
+    }
+
+    private func takeNewestQueued() {
+        model.run({ try $0.takeNewestQueued() }) { [weak self] error in
+            if let self, let error { presentError(error, from: self, title: "Could not take back message") }
+        }
+    }
+
+    private func receiveRestoredDrafts(_ items: [RestoredDraft]) {
+        let fresh = items.filter { $0.id > restoredThrough }
+        guard let last = fresh.last else { return }
+        addRecovered(fresh)
+        restoredThrough = last.id
+        model.run({ $0.acknowledgeRestoredDrafts(through: last.id) }) { _ in }
+    }
+
+    private func addRecovered(_ items: [RestoredDraft]) {
+        drafts.recovered[draftKey, default: []].append(contentsOf: items)
+        if input.text?.isEmpty == true, attachments.isEmpty, !openingRestoredDraft,
+           let last = drafts.recovered[draftKey]?.last, last.images.allSatisfy({ !$0.data.isEmpty }) {
+            openRecoveredDraft(at: (drafts.recovered[draftKey]?.count ?? 1) - 1)
+        }
+        updateRecoveredButton()
+    }
+
+    private func updateRecoveredButton() {
+        let count = drafts.recovered[draftKey]?.count ?? 0
+        recoveredButton.setTitle("Restored Drafts (\(count))", for: .normal)
+        recoveredButton.isHidden = count == 0
+        recoveredButton.isEnabled = !openingRestoredDraft
+    }
+
+    private func showRecoveredDrafts() {
+        guard let entries = drafts.recovered[draftKey], !entries.isEmpty, presentedViewController == nil else { return }
+        let picker = PickerViewController(title: "Restored Drafts", noun: "drafts", items: entries.enumerated().map { index, draft in
+            PickerItem(id: String(index), title: draft.text.isEmpty ? "Images" : draft.text,
+                       subtitle: draft.images.isEmpty ? "" : "\(draft.images.count) attachment(s)")
+        }, searchable: false) { [weak self] item in
+            if let index = Int(item.id) { self?.openRecoveredDraft(at: index) }
+        }
+        presentSheet(picker, from: self)
+    }
+
+    private func openRecoveredDraft(at index: Int) {
+        let key = draftKey
+        guard !openingRestoredDraft, let saved = drafts.recovered[key], saved.indices.contains(index) else { return }
+        let draft = saved[index]
+        guard !draft.images.isEmpty else { applyRecovered(draft, at: index, key: key, images: []); return }
+        openingRestoredDraft = true
+        model.call({ client -> [Attachment] in
+            try draft.images.map { image in
+                let data = image.data.isEmpty ? try client.transcriptImage(blob: image.blob) : image.data
+                guard let thumbnail = UIImage(data: data) else {
+                    throw NSError(domain: "mu", code: 2, userInfo: [NSLocalizedDescriptionKey: "A restored attachment could not be opened"])
+                }
+                return Attachment(thumbnail: thumbnail, data: data)
+            }
+        }) { [weak self] result in
+            guard let self else { return }
+            self.openingRestoredDraft = false
+            switch result {
+            case .success(let loaded): self.applyRecovered(draft, at: index, key: key, images: loaded)
+            case .failure(let error): presentError(error, from: self, title: "Could not open draft")
+            }
+            self.updateRecoveredButton()
+        }
+    }
+
+    private func applyRecovered(_ draft: RestoredDraft, at index: Int, key: SessionKey, images: [Attachment]) {
+        guard draftKey == key, let saved = drafts.recovered[key], saved.indices.contains(index), saved[index] == draft else { return }
+        drafts.recovered[key]?.remove(at: index)
+        if input.text?.isEmpty == false || !attachments.isEmpty {
+            let saved = attachments.map { TranscriptImage(blob: "", data: $0.data) }
+            drafts.recovered[key, default: []].append(RestoredDraft(id: 0, text: input.text ?? "", images: saved))
+        }
+        input.text = draft.text
+        attachments = images
+        refreshStrip()
+        textViewDidChange(input)
+        updateRecoveredButton()
     }
 
     private func showApprovalDetails() {
@@ -2342,43 +2703,36 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     // MARK: hardware keyboard
 
     override var keyCommands: [UIKeyCommand]? {
-        func command(_ input: String, _ mods: UIKeyModifierFlags, _ title: String, _ action: Selector) -> UIKeyCommand {
-            let c = UIKeyCommand(title: title, action: action, input: input, modifierFlags: mods)
-            c.wantsPriorityOverSystemBehavior = true
-            return c
-        }
-        var list = [
-            command(UIKeyCommand.inputEscape, [], "Interrupt", #selector(keyInterrupt)),
-            command("\r", .command, "Steer, Allow or Submit", #selector(keyPrimary)),
-            command(".", .command, "Deny", #selector(keyDeny)),
-            command("r", [.command, .shift], "Review", #selector(keyReview)),
-            command("k", [.command, .shift], "Clear Queue", #selector(keyClearQueue)),
-            command("r", [.command, .alternate], "Rename", #selector(keyRename)),
-            command("l", .command, "Focus Message", #selector(keyFocus)),
-            command("f", .command, "Find in Conversation", #selector(keyFind)),
-            command("s", [.command, .shift], "Select Messages", #selector(keySelect)),
-            command("g", .command, "Next Match", #selector(keyNextMatch)),
-            command("g", [.command, .shift], "Previous Match", #selector(keyPrevMatch)),
-            command("m", [.command, .shift], "Choose Model", #selector(keyModel)),
-            command("p", .command, "Commands", #selector(keyPalette)),
-            command("e", [.command, .alternate], "Full-Screen Editor", #selector(keyEditor)),
-            command("q", [.command, .alternate], "Queued Messages", #selector(keyQueue)),
-            command("\r", [.command, .shift], "Expand Question", #selector(keyExpand)),
-            command("t", [.command, .shift], "Cycle Thinking", #selector(keyThinking)),
-            command("o", .control, "Cycle Transcript Detail", #selector(keyDepth)),
-            command("t", [.command, .alternate], "Show Thinking", #selector(keyShowThinking)),
-            command("y", [.command, .shift], "Retry", #selector(keyRetry)),
-            command("e", [.command, .shift], "Load Earlier History", #selector(keyEarlier)),
-            command(UIKeyCommand.inputUpArrow, [.command, .alternate], "Previous Prompt", #selector(keyPrevPrompt)),
-            command(UIKeyCommand.inputDownArrow, [.command, .alternate], "Next Prompt", #selector(keyNextPrompt)),
-            command(UIKeyCommand.inputUpArrow, [.command, .control], "Top of Transcript", #selector(keyTop)),
-            command(UIKeyCommand.inputDownArrow, [.command, .control], "Latest", #selector(keyBottom)),
+        let routes: [(DeviceShortcut, Selector)] = [
+            (.interrupt, #selector(keyInterrupt)),
+            (.primary, #selector(keyPrimary)),
+            (.deny, #selector(keyDeny)),
+            (.review, #selector(keyReview)),
+            (.clearQueue, #selector(keyClearQueue)),
+            (.rename, #selector(keyRename)),
+            (.focus, #selector(keyFocus)),
+            (.find, #selector(keyFind)),
+            (.select, #selector(keySelect)),
+            (.nextMatch, #selector(keyNextMatch)),
+            (.previousMatch, #selector(keyPrevMatch)),
+            (.model, #selector(keyModel)),
+            (.palette, #selector(keyPalette)),
+            (.editor, #selector(keyEditor)),
+            (.queue, #selector(keyQueue)),
+            (.expand, #selector(keyExpand)),
+            (.thinking, #selector(keyThinking)),
+            (.depth, #selector(keyDepth)),
+            (.showThinking, #selector(keyShowThinking)),
+            (.retry, #selector(keyRetry)),
+            (.earlier, #selector(keyEarlier)),
+            (.previousPrompt, #selector(keyPrevPrompt)),
+            (.nextPrompt, #selector(keyNextPrompt)),
+            (.top, #selector(keyTop)),
+            (.bottom, #selector(keyBottom)),
         ]
-        for n in 1...9 {
-            list.append(command("\(n)", .command, "Choose Option \(n)", #selector(keyOption(_:))))
-            list.append(command("\(n)", .alternate, "Inspect Option \(n)", #selector(keyInspect(_:))))
-        }
-        return list
+        return routes.compactMap { $0.0.command(action: $0.1) }
+            + DeviceShortcut.chooseOptions.compactMap { $0.command(action: #selector(keyOption(_:))) }
+            + DeviceShortcut.inspectOptions.compactMap { $0.command(action: #selector(keyInspect(_:))) }
     }
 
     @objc private func keyInterrupt() {
@@ -2410,8 +2764,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     @objc private func keyBottom() { scrollBottom() }
 
     @objc private func keyInspect(_ command: UIKeyCommand) {
-        guard requestVisible, let n = command.input.flatMap({ Int($0) }) else { return }
-        dock.inspectOption(n - 1)
+        guard requestVisible, let index = DeviceShortcut.optionIndex(for: command) else { return }
+        dock.inspectOption(index)
     }
     @objc private func keyReview() { review() }
     @objc private func keyClearQueue() { clearQueue() }
@@ -2434,8 +2788,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     @objc private func keyOption(_ command: UIKeyCommand) {
-        guard requestVisible, let n = command.input.flatMap({ Int($0) }) else { return }
-        dock.selectOption(n - 1)
+        guard requestVisible, let index = DeviceShortcut.optionIndex(for: command) else { return }
+        dock.selectOption(index)
     }
 
     // MARK: table
@@ -2484,6 +2838,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 tool.onQuote = { [weak self] text in self?.quote(text) }
                 tool.onCopy = { [weak self] text in self?.copy(text, note: "Copied") }
                 tool.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
+                tool.onTerminal = snap?.terminal?.tool == run.id ? { [weak self] in self?.terminalEntry.open() } : nil
                 cell = tool
             }
         default:
@@ -2492,9 +2847,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             var disclosure: Disclosure?
             var jobTitle: String?
             switch item.kind {
+            case .backgroundJobs(let title):
+                row.role = "job"
+                disclosure = Disclosure(title: title, open: item.open == true, identifier: "backgroundJobsToggle", compact: true)
             case .liveJob(let title):
                 if let open = item.open {
-                    disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle")
+                    disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle", compact: !item.ancestors.isEmpty)
                 } else if row.text != title {
                     jobTitle = title
                 }
@@ -2710,7 +3068,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func selectedTexts(limitTool: Bool) -> [String] {
         items.filter { selected.contains($0.key) }.map { item in
             if case .group(let heading) = item.kind { return heading.summary }
-            if case .liveJob(let title) = item.kind { return title }
+            switch item.kind {
+            case .backgroundJobs(let title), .liveJob(let title): return title
+            default: break
+            }
             let text = item.rows.map(\.plainText).joined(separator: "\n\n")
             guard limitTool, item.rows.first?.tool != nil else { return text }
             let lines = text.components(separatedBy: "\n")
@@ -3005,7 +3366,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         next.rows[call].tool?.liveJob = "Queued"
         next.jobDetails = (1...3).map { n in
             JobDetail(
-                name: "bg_\(n)", kind: "bash", state: "running", task: "make \(n)", output: "", note: "", model: "",
+                name: "bg_\(n)", kind: "bash", isSubagent: false, state: n == 1 ? "queued" : "running", task: "make \(n)",
+                output: "", note: "", model: "",
                 ports: [], tools: 0, started: Int64(n), startedMs: nil, durationMs: nil, tail: ["step 1"], result: "")
         }
         func cells() -> [String: UITableViewCell] {
@@ -3017,20 +3379,40 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         func update(_ what: String, _ change: () -> Void) -> String? {
             let before = cells()
             change()
-            apply(next)
+            apply(next, change: .between(rows, next.rows))
             let after = cells()
             let kept = before.keys.filter { after[$0] != nil }
-            guard kept.contains(where: { $0.hasPrefix("live:") }) else { return "\(what): no job card stayed on screen" }
+            guard kept.contains(where: { $0 == Outline.backgroundJobsKey || $0.hasPrefix("live:") }) else {
+                return "\(what): no job card stayed on screen"
+            }
             let replaced = kept.filter { before[$0] !== after[$0] }.sorted()
             return replaced.isEmpty ? nil : "\(what) replaced cells: \(replaced.joined(separator: ", "))"
         }
         apply(next)
-        return update("job output") {
-            next.rows[call].tool?.liveJob = "Running"
-            for i in next.jobDetails.indices { next.jobDetails[i].tail.append("step 2") }
+        let summary = Outline.backgroundJobsKey
+        let first = "live:1:bg_1"
+        let second = "live:2:bg_2"
+        guard let at = outline.index[summary], items[at].kind == .backgroundJobs("Background jobs · 2 running · 1 queued"),
+              items[at].open == false, outline.index[first] == nil else { return "Missing collapsed queued summary" }
+        let before = table.reconfigured
+        next.jobDetails[1].tail.append("step 2")
+        apply(next, change: .between(rows, next.rows))
+        guard table.reconfigured == before else { return "Hidden job output reconfigured the transcript" }
+        toggleFold(summary)
+        toggleFold(first)
+        let issue = update("job output") {
+            next.jobDetails[0].state = "running"
+            next.jobDetails[0].tail.append("step 2")
         } ?? update("a new message") {
             next.rows.append(Row(role: "assistant", text: "Still building.", tool: nil, images: [], startedMs: nil, durationMs: nil))
         }
+        if let issue { return issue }
+        guard let group = outline.index[summary], items[group].kind == .backgroundJobs("Background jobs · 3 running"),
+              let opened = outline.index[first], items[opened].rows.first?.text.hasSuffix("step 2") == true,
+              items[opened].open == true, let closed = outline.index[second], items[closed].open == false else {
+            return "Job streaming changed the reader's folds"
+        }
+        return nil
     }
 
     private func shownArtifact() -> ArtifactViewController? {

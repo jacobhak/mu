@@ -358,6 +358,24 @@ fn pop_queue_takes_the_newest_steer_and_reports_the_rest() {
 }
 
 #[test]
+fn take_newest_queued_uses_submission_order_across_lanes_and_returns_to_the_requester() {
+    run(async {
+        let (tx, rx) = unbounded_channel();
+        let (etx, mut erx) = unbounded_channel();
+        let inbox = new_inbox();
+        tx.send(Command::FollowUp("oldest".into())).unwrap();
+        tx.send(Command::Steer("steer".into())).unwrap();
+        tx.send(Command::FollowUp("newest\nwith its full text".into()).with_origin(Some(5))).unwrap();
+        tx.send(Command::TakeNewestQueued(9).with_origin(Some(7))).unwrap();
+        drive(crate::testing::long_turn(), &mut queue(rx, &inbox, etx)).await;
+        let evs = drain(&mut erx);
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::To { origin: 7, event }
+            if matches!(event.as_ref(), AgentEvent::QueueTaken { id: 9, input: Some(p) } if p.text == "newest\nwith its full text"))));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::QueuedDropped(d) if texts(d) == ["steer", "oldest"])));
+    });
+}
+
+#[test]
 fn a_shared_queue_hands_input_back_to_its_sender_and_a_pop_to_the_one_who_popped() {
     run(async {
         let (tx, rx) = unbounded_channel();

@@ -260,16 +260,27 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     }
 
     private var watch: Supervisor?
+    private weak var observedWorkspace: WorkspaceViewController?
+    private let alertBanner = AgentAlertBanner()
+    private var waitingAlerts: [AgentStatus] = []
+    private var finishedAlert: AgentStatus?
 
     private func startWatch() {
-        guard let tablet, watch == nil else { return }
+        if let watch {
+            watch.start()
+            return
+        }
         let key = SessionKey(scope: scope, id: "supervisor")
         do {
             let watch = Supervisor(model: try AppModel.shared.openSession(key), initialAgents: full.agents)
-            watch.onChange = { [weak self, weak tablet, weak watch] agents, began in
+            watch.onChange = { [weak self, weak watch] agents, transitions in
                 guard let self, let watch, self.watch === watch else { return }
                 if watch.failure == nil { self.refreshIfChanged(agents) }
-                tablet?.detail?.agentsChanged(agents, began: began)
+                if let workspace = self.observedWorkspace {
+                    workspace.agentsChanged(agents, transitions: transitions)
+                } else {
+                    self.updateAlerts(agents, transitions: transitions)
+                }
             }
             self.watch = watch
             watch.start()
@@ -283,9 +294,63 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         return watch
     }
 
-    @objc func stopWatch() {
+    func workspaceRemoved(_ workspace: WorkspaceViewController) {
+        guard observedWorkspace === workspace else { return }
+        observedWorkspace = nil
+        watch?.setAttachedAgents([])
+        watch?.refresh()
+    }
+
+    func stopWatch() {
         watch?.stop()
         watch = nil
+    }
+
+    @objc private func pauseWatch() {
+        watch?.stop()
+        waitingAlerts.removeAll()
+        finishedAlert = nil
+        refreshAlertBanner()
+    }
+
+    private func updateAlerts(_ agents: [AgentStatus], transitions: AgentTransitions) {
+        let active = isCurrent && viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive
+        if AgentNotification.waiting.showsBanner {
+            var waiting = Set(waitingAlerts.map(\.id))
+            if active { waiting.formUnion(transitions.waiting.map(\.id)) }
+            waitingAlerts = agents.filter { waiting.contains($0.id) && $0.state == "waiting" }
+        }
+        if let finishedAlert, !agents.contains(where: { $0.id == finishedAlert.id && $0.state == "idle" }) { self.finishedAlert = nil }
+        if active {
+            if !transitions.waiting.isEmpty { AgentNotification.waiting.playHaptic() }
+            if let finished = transitions.finished.first {
+                if AgentNotification.finished.showsBanner { finishedAlert = finished }
+                AgentNotification.finished.playHaptic()
+            }
+        }
+        refreshAlertBanner()
+    }
+
+    @objc private func refreshAlertBanner() {
+        if !AgentNotification.waiting.showsBanner { waitingAlerts.removeAll() }
+        if !AgentNotification.finished.showsBanner { finishedAlert = nil }
+        alertBanner.show(waiting: waitingAlerts, finished: finishedAlert?.listTitle)
+        layoutAlertBanner()
+    }
+
+    private func layoutAlertBanner() {
+        if alertBanner.isHidden {
+            if tableView.tableHeaderView === alertBanner { tableView.tableHeaderView = nil }
+            return
+        }
+        let width = tableView.bounds.width
+        guard width > 0 else { return }
+        let size = alertBanner.systemLayoutSizeFitting(CGSize(width: width, height: 0),
+                                                       withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
+        if tableView.tableHeaderView !== alertBanner || alertBanner.frame.size != size {
+            alertBanner.frame.size = size
+            tableView.tableHeaderView = alertBanner
+        }
     }
 
     private func refreshIfChanged(_ live: [AgentStatus]) {
@@ -355,10 +420,21 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func openMoved(id: String) {
+        guard let agent = full.agents.first(where: { $0.id == id })?.agent else { return }
+        open(agent, smoke: false)
+    }
+
     func discovered(_ discovery: Overview) {
         full = discovery
         hasOverview = true
         applyFilter()
+    }
+
+    private func openSettings() {
+        guard let client = try? AppModel.shared.makeClient() else { return }
+        presentSettings(from: self, context: SettingsContext(
+            scope: scope, client: client, session: nil, agent: nil))
     }
 
     override func viewDidLoad() {
@@ -374,7 +450,17 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         listSpinner.accessibilityIdentifier = "agentsLoading"
         updateItem.accessibilityIdentifier = "hostUpdates"
         updateItem.accessibilityLabel = "Software Update"
-        navigationItem.rightBarButtonItems = [add, updateItem, progressItem]
+        let settings = UIBarButtonItem(image: UIImage(systemName: "gearshape"), primaryAction: UIAction { [weak self] _ in
+            self?.openSettings()
+        })
+        settings.accessibilityLabel = "Settings"
+        settings.accessibilityIdentifier = "agentsSettings"
+        let archive = UIBarButtonItem(image: UIImage(systemName: "archivebox"), primaryAction: UIAction { [weak self] _ in
+            self?.showArchive()
+        })
+        archive.accessibilityLabel = "Session Archive"
+        archive.accessibilityIdentifier = "showSessionArchive"
+        navigationItem.rightBarButtonItems = [add, archive, settings, updateItem, progressItem]
         updateListProgress()
         navigationItem.backButtonDisplayMode = .minimal
         let search = UISearchController(searchResultsController: nil)
@@ -392,8 +478,14 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         tableView.keyboardDismissMode = .interactive
         refreshControl = UIRefreshControl()
         refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
+        alertBanner.onOpen = { [weak self] agent in self?.open(agent, smoke: false) }
+        alertBanner.onDismiss = { [weak self] in
+            self?.finishedAlert = nil
+            self?.refreshAlertBanner()
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(returned), name: UIScene.willEnterForegroundNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(stopWatch), name: UIScene.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(pauseWatch), name: UIScene.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshAlertBanner), name: DevicePreferences.changed, object: nil)
         applyFilter()
     }
 
@@ -417,6 +509,16 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         openWhenResumed = false
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        layoutAlertBanner()
+    }
+
+    override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        if parent == nil { stopWatch() }
+    }
+
     private var isCurrent: Bool { navigationController?.topViewController === self }
 
     private var actionPresenter: UIViewController? {
@@ -435,10 +537,8 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        [
-            UIKeyCommand(title: "Refresh", action: #selector(refreshCommand), input: "r", modifierFlags: .command),
-            UIKeyCommand(title: "New Agent", action: #selector(newCommand), input: "n", modifierFlags: .command),
-        ]
+        [DeviceShortcut.refreshAgents.command(action: #selector(refreshCommand)),
+         DeviceShortcut.newAgent.command(action: #selector(newCommand))].compactMap { $0 }
     }
 
     @objc private func refreshCommand() { reload() }
@@ -908,13 +1008,36 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         present(alert, animated: true)
     }
 
-    private func newAgent() {
-        guard let actionPresenter else { return }
-        let draft = DraftAgentViewController(recents: recents) { [weak self, weak actionPresenter] agent in
-            actionPresenter?.dismiss(animated: true) { self?.open(agent, smoke: false) }
+    func newAgent(from presenter: UIViewController? = nil) {
+        guard let anchor = presenter ?? actionPresenter else { return }
+        let fromWorkspace = presenter != nil
+        let draft = DraftAgentViewController(recents: recents) { [weak self, weak anchor] agent in
+            anchor?.dismiss(animated: true) { self?.openPicked(agent, fromWorkspace: fromWorkspace) }
         }
         let nav = UINavigationController(rootViewController: draft)
-        actionPresenter.present(nav, animated: true)
+        anchor.present(nav, animated: true)
+    }
+
+    func showArchive(from presenter: UIViewController? = nil) {
+        guard let anchor = presenter ?? actionPresenter else { return }
+        let fromWorkspace = presenter != nil
+        let live = Overview(agents: full.agents, ended: [], warnings: full.warnings)
+        let dirs = stoppedDirs + recents.all + live.agents.map(\.cwd) + ["~"]
+        let archive = SessionArchiveViewController(query: fromWorkspace ? "" : query, loadRecent: { done in
+            Lifecycle.recent(live, dirs: dirs, done)
+        }) { [weak self] agent in
+            self?.recents.remember(agent.cwd)
+            self?.openPicked(agent, fromWorkspace: fromWorkspace)
+        }
+        presentSheet(archive, from: anchor)
+    }
+
+    private func openPicked(_ agent: Agent, fromWorkspace: Bool) {
+        if fromWorkspace, let workspace = observedWorkspace {
+            workspace.open(agent, beside: false)
+        } else {
+            open(agent, smoke: false)
+        }
     }
 
     private func resume(_ session: EndedSession) {
@@ -954,6 +1077,12 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         let workspace = WorkspaceViewController(
             scope: scope, agent: agent, smoke: smoke, drafts: drafts,
             initialAgents: !loading && !listFailed && full.agents.contains(where: { $0.id == agent.id }) ? full.agents : nil)
+        workspace.agentsList = self
+        observedWorkspace = workspace
+        watch?.setAttachedAgents([agent.id])
+        waitingAlerts.removeAll()
+        finishedAlert = nil
+        refreshAlertBanner()
         if let tablet {
             tablet.showDetail(workspace)
         } else {

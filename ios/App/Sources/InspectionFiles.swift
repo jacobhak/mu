@@ -14,10 +14,39 @@ final class InspectionFilesController: InspectionTableController {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private lazy var uploadItem: UIBarButtonItem = {
+        let item = UIBarButtonItem(image: UIImage(systemName: "square.and.arrow.up"), primaryAction: UIAction { [weak self] _ in
+            self?.upload()
+        })
+        item.accessibilityLabel = "Upload file"
+        item.accessibilityIdentifier = "uploadButton"
+        return item
+    }()
+    private weak var uploadOwner: UIViewController?
+
     override func viewDidLoad() {
         super.viewDidLoad()
         tableView.accessibilityIdentifier = "inspectionFiles"
         tableView.sectionHeaderTopPadding = 0
+    }
+
+    /// The listing inside the inspector shows Upload in the inspector's bar; a pushed folder shows it in its own.
+    override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        if let owner = uploadOwner {
+            owner.navigationItem.rightBarButtonItems = owner.navigationItem.rightBarButtonItems?.filter { $0 !== uploadItem }
+            uploadOwner = nil
+        }
+        guard parent != nil else { return }
+        let owner = parent as? InspectionViewController ?? self
+        owner.navigationItem.rightBarButtonItems = (owner.navigationItem.rightBarButtonItems ?? []) + [uploadItem]
+        uploadOwner = owner
+    }
+
+    private func upload() {
+        FileUploadFlow.present(from: parent ?? self, directory: directory, model: model, anchor: uploadItem) { [weak self] _ in
+            self?.reload()
+        }
     }
 
     override func reload() {
@@ -81,6 +110,7 @@ final class InspectionFileController: UIViewController {
     private let status = UILabel()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let retry = UIButton(type: .system)
+    private var knownSize: UInt64?
 
     init(path: String, model: SessionModel) {
         self.path = path
@@ -93,6 +123,11 @@ final class InspectionFileController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        navigationItem.rightBarButtonItems = [
+            downloadItem("square.and.arrow.up", "Share", "fileShareButton", #selector(shareFile(_:))),
+            downloadItem("eye", "Open in Quick Look", "fileOpenButton", #selector(openFile(_:))),
+            downloadItem("square.and.arrow.down", "Save to Files", "fileSaveButton", #selector(saveFile(_:))),
+        ]
         textView.isEditable = false
         textView.font = inspectionCodeFont()
         textView.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
@@ -148,6 +183,21 @@ final class InspectionFileController: UIViewController {
         load()
     }
 
+    private func downloadItem(_ symbol: String, _ label: String, _ id: String, _ action: Selector) -> UIBarButtonItem {
+        let item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain, target: self, action: action)
+        item.accessibilityLabel = label
+        item.accessibilityIdentifier = id
+        return item
+    }
+
+    @objc private func shareFile(_ sender: UIBarButtonItem) { download(.share, sender) }
+    @objc private func openFile(_ sender: UIBarButtonItem) { download(.open, sender) }
+    @objc private func saveFile(_ sender: UIBarButtonItem) { download(.save, sender) }
+
+    private func download(_ action: FileDownloadAction, _ sender: UIBarButtonItem) {
+        FileDownloadFlow.present(from: self, path: path, model: model, action: action, size: knownSize, anchor: sender)
+    }
+
     private func notify(_ text: String?, retryable: Bool = false) {
         status.text = text
         status.isHidden = text == nil
@@ -177,6 +227,7 @@ final class InspectionFileController: UIViewController {
             retry.isEnabled = true
             switch result {
             case .success(let (file, image)):
+                knownSize = file.size
                 if let image {
                     notify(nil)
                     textView.isHidden = true

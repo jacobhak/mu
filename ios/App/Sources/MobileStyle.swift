@@ -8,6 +8,8 @@ enum MobileStyle {
     static var secondary: UIFont { font(15) }
     static var code: UIFont { font(16, monospaced: true) }
 
+    static var transcriptBackground: UIColor { DeviceAppearance.customPalette?.background.color ?? .systemBackground }
+
     static func sectionLabel(_ text: String, footer: Bool = false) -> UITableViewHeaderFooterView {
         let view = UITableViewHeaderFooterView(reuseIdentifier: nil)
         let label = UILabel()
@@ -30,6 +32,7 @@ enum MobileStyle {
     }
 
     static func font(_ size: CGFloat, weight: UIFont.Weight = .regular, monospaced: Bool = false) -> UIFont {
+        let size = size * DeviceAppearance.textSize.scale
         let base = monospaced ? UIFont.monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
         return UIFontMetrics(forTextStyle: .body).scaledFont(for: base)
     }
@@ -127,7 +130,7 @@ final class ElapsedLabel: UILabel {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedDigitSystemFont(ofSize: 15, weight: .regular))
+        refreshFont()
         adjustsFontForContentSizeCategory = true
         textColor = .secondaryLabel
         numberOfLines = 0
@@ -136,6 +139,11 @@ final class ElapsedLabel: UILabel {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func refreshFont() {
+        let size = 15 * DeviceAppearance.textSize.scale
+        font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedDigitSystemFont(ofSize: size, weight: .regular))
+    }
 
     func configure(_ timing: WorkTiming?, clock: ElapsedClock, label: String, title: String? = nil) {
         if self.clock !== clock { self.clock?.setActive(self, false) }

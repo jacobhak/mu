@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mu_base::models::Thinking;
+use mu_base::permissions::PermissionMode;
 use mu_front::commands::{COMMANDS, is_builtin};
 use mu_front::host::complete::score;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
@@ -26,6 +27,13 @@ const MAX_NAME: usize = 200;
 const SNAPSHOT_PAGE_WAIT: Duration = Duration::from_secs(30);
 
 impl MobileClient {
+    fn session_command(&self, name: &str, arg: String) -> Result<(), MobileError> {
+        let command = session_command(name, arg)?;
+        let (reply, result) = oneshot::channel();
+        self.dispatch(Action::SessionCommand { command, reply }, None)?;
+        result.blocking_recv().map_err(|_| failed("Session ended before sending the command"))?.map_err(failed)
+    }
+
     pub(crate) fn stored_bytes(&self, blob: String) -> Result<Vec<u8>, MobileError> {
         let args = serde_json::to_value(ImageBytes { blob }).map_err(failed)?;
         let reply: ImageReply = self.host_answer(IMAGE_BYTES, args)?;
@@ -41,8 +49,42 @@ impl MobileClient {
     }
 }
 
-/// Commands this client carries out; every other built-in is listed as unavailable.
-const SUPPORTED: [&str; 4] = ["retry", "model", "thinking", "rename"];
+const AGENT_COMMANDS: &[&str] =
+    &["retry", "model", "thinking", "rename", "permissions", "compact", "cd", "refresh", "reload", "fork"];
+const NATIVE_COMMANDS: &[(&str, &str)] = &[
+    ("session", "Show the session details and estimated context usage"),
+    ("rewind", "Return to a point in the conversation"),
+    ("new", "Open the new agent form"),
+    ("agents", "Open the agents list"),
+    ("copy", "Select transcript blocks to copy"),
+    ("jobs", "Inspect background jobs"),
+    ("message", "Send a message to another agent"),
+    ("plans", "Browse parked plans"),
+    ("deliver", "Run a parked plan in its own worktree"),
+    ("schedule", "Manage scheduled prompts"),
+    ("skills", "Inspect available skills"),
+    ("plugins", "Inspect host plugins"),
+    ("context", "Inspect and manage context trust"),
+    ("usage", "Show costs, tokens and provider limits"),
+    ("image", "Choose an image from this device"),
+    ("upload", "Send a photo or file from this device to the host"),
+    ("open", "Browse, share and open files on the host"),
+    ("move", "Move this idle session to another saved connection"),
+    ("resume", "Search and resume a saved session"),
+    ("roles", "Open model roles in Settings"),
+    ("modelset", "Open model sets in Settings"),
+    ("web", "Open web search in Settings"),
+    ("login", "Open accounts in Settings"),
+    ("logout", "Open stored sign-ins and keys in Settings"),
+    ("memory", "Open memory in Settings"),
+    ("dependencies", "Open dependencies in Settings"),
+    ("mcp", "Open MCP servers in Settings"),
+    ("settings", "Open Settings"),
+];
+
+fn native_command(name: &str) -> Option<&'static str> {
+    NATIVE_COMMANDS.iter().find_map(|&(id, desc)| (name == id).then_some(desc))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Suggestion {
@@ -74,20 +116,36 @@ pub struct ArtifactContent {
 
 fn unavailable(name: &str) -> String {
     match name {
-        "new" | "resume" | "cd" | "fork" | "rewind" => {
-            "Not available here: start or resume sessions from the agent list.".into()
-        }
         "detach" | "exit" | "quit" => "Use Detach in the toolbar.".into(),
-        "review" | "open" | "image" | "upload" | "copy" | "reply" => {
-            "Not available as a command: use Review, the attach button or Quote.".into()
-        }
+        "review" => "Use Changes to inspect the worktree. Plan review opens when the agent asks.".into(),
+        "open" | "reply" => "Use Files, Attach or Quote in the conversation.".into(),
         _ => "Not available on iPhone or iPad: use a desktop or terminal client.".into(),
     }
 }
 
 fn suggestion(name: &str, desc: &str, needs_arg: bool, args: Vec<String>) -> Suggestion {
+    if let Some(desc) = native_command(name) {
+        return Suggestion {
+            name: name.into(),
+            desc: desc.into(),
+            needs_arg: false,
+            args: Vec::new(),
+            available: true,
+            note: String::new(),
+        };
+    }
+    if name == "cd" {
+        return Suggestion {
+            name: name.into(),
+            desc: desc.into(),
+            needs_arg: true,
+            args,
+            available: true,
+            note: String::new(),
+        };
+    }
     let builtin = is_builtin(name);
-    let (available, note) = match (builtin, SUPPORTED.contains(&name)) {
+    let (available, note) = match (builtin, AGENT_COMMANDS.contains(&name)) {
         (true, false) => (false, unavailable(name)),
         (true, true) => (true, String::new()),
         (false, _) => (true, String::new()),
@@ -98,23 +156,39 @@ fn suggestion(name: &str, desc: &str, needs_arg: bool, args: Vec<String>) -> Sug
 /// The built-in commands alone, for a host that cannot list its own.
 #[uniffi::export]
 pub fn builtin_suggestions() -> Vec<Suggestion> {
-    COMMANDS.iter().map(|c| suggestion(c.name, c.desc, c.needs_arg, command_args(c.name))).collect()
+    COMMANDS
+        .iter()
+        .map(|c| suggestion(c.name, c.desc, c.needs_arg, command_args(c.name)))
+        .chain(
+            NATIVE_COMMANDS
+                .iter()
+                .filter(|(name, _)| !is_builtin(name))
+                .map(|(name, desc)| suggestion(name, desc, false, Vec::new())),
+        )
+        .collect()
 }
 
 fn command_args(name: &str) -> Vec<String> {
-    if name == "thinking" { Thinking::NAMES.iter().map(|n| (*n).to_owned()).collect() } else { Vec::new() }
+    match name {
+        "thinking" => Thinking::NAMES.iter().map(|n| (*n).to_owned()).collect(),
+        "permissions" => PermissionMode::NAMES.iter().map(|n| (*n).to_owned()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn from_completions(c: Completions) -> Vec<Suggestion> {
     let mut seen = HashSet::new();
-    c.entries
+    let mut list: Vec<_> = c
+        .entries
         .into_iter()
         .filter(|e| seen.insert(e.name.clone()))
         .map(|e| {
             let args = if is_builtin(&e.name) { command_args(&e.name) } else { Vec::new() };
             suggestion(&e.name, &e.desc, e.needs_arg, args)
         })
-        .collect()
+        .collect();
+    list.extend(builtin_suggestions().into_iter().filter(|s| seen.insert(s.name.clone())));
+    list
 }
 
 /// The commands matching what follows the slash, best first; an empty query lists them all.
@@ -143,6 +217,27 @@ fn words(line: &str) -> (String, String) {
         Some((name, arg)) => (name.to_owned(), arg.trim().to_owned()),
         None => (rest.to_owned(), String::new()),
     }
+}
+
+fn session_command(name: &str, arg: String) -> Result<mu_base::events::Command, MobileError> {
+    use mu_base::events::Command;
+    if arg.len() > crate::wire::MAX_PROMPT_BYTES {
+        return Err(failed("Command argument is too long"));
+    }
+    Ok(match name {
+        "compact" => Command::Compact((!arg.is_empty()).then_some(arg)),
+        "cd" if !arg.is_empty() && !hidden(&arg) => Command::SetCwd(arg.into()),
+        "refresh" if arg.is_empty() || arg == "status" => Command::RefreshStatus,
+        "reload" if arg.is_empty() => Command::ReloadConfig,
+        "cd" => return Err(failed("usage: /cd <directory>")),
+        "refresh" => return Err(failed("usage: /refresh [status]")),
+        "reload" => return Err(failed("usage: /reload")),
+        _ => return Err(failed("Unknown session action")),
+    })
+}
+
+fn permissions_usage() -> MobileError {
+    failed("usage: /permissions ask|edits|yolo")
 }
 
 fn hidden(s: &str) -> bool {
@@ -211,15 +306,23 @@ impl MobileClient {
         if name.is_empty() {
             return Err(failed("Type a command after the slash"));
         }
+        if native_command(&name).is_some() {
+            return Err(failed(format!("/{name} opens a native control")));
+        }
         if is_builtin(&name) {
-            if !SUPPORTED.contains(&name.as_str()) {
+            if !AGENT_COMMANDS.contains(&name.as_str()) {
                 return Err(failed(format!("/{name}: {}", unavailable(&name))));
             }
             return match name.as_str() {
                 "retry" => self.retry(),
                 "model" => self.set_model(arg),
                 "thinking" => self.set_thinking(arg),
-                _ => self.rename(arg),
+                "permissions" if arg.is_empty() => self.dispatch(Action::ShowPermissions, None),
+                "permissions" => self.set_permissions(arg),
+                "rename" => self.rename(arg),
+                "fork" if arg.is_empty() => self.fork_session(),
+                "fork" => Err(failed("usage: /fork")),
+                _ => self.session_command(&name, arg),
             };
         }
         let cwd = Some(cwd.as_str()).filter(|c| !c.trim().is_empty());
@@ -291,6 +394,13 @@ impl MobileClient {
             return Err(failed("This model has no thinking levels"));
         }
         self.dispatch(Action::SetThinking(parsed), None)
+    }
+
+    /// Sets this session's permission mode (`ask`, `edits`, `yolo`); allowed while a turn runs. Other sessions and
+    /// the host's default are not touched.
+    pub fn set_permissions(&self, mode: String) -> Result<(), MobileError> {
+        let mode = PermissionMode::parse(mode.trim()).ok_or_else(permissions_usage)?;
+        self.dispatch(Action::SetPermissions(mode), None)
     }
 
     /// The bytes of a transcript image whose row did not carry them, from the agent's host. Blocks on the network.
@@ -402,10 +512,10 @@ mod tests {
     fn suggestions_rank_by_match_and_list_what_cannot_run_as_unavailable() {
         let all = builtin_suggestions();
         let by = |name: &str| all.iter().find(|s| s.name == name).unwrap();
-        for ok in SUPPORTED {
+        for ok in AGENT_COMMANDS.iter().copied().chain(NATIVE_COMMANDS.iter().map(|(name, _)| *name)) {
             assert!(by(ok).available && by(ok).note.is_empty(), "{ok}");
         }
-        for no in ["login", "theme", "mcp", "compact", "new", "detach"] {
+        for no in ["review", "theme", "detach"] {
             assert!(!by(no).available && !by(no).note.is_empty(), "{no}");
         }
         assert_eq!(by("thinking").args, ["off", "low", "medium", "high", "xhigh", "max"]);
@@ -416,6 +526,23 @@ mod tests {
         assert!(names("zzzz").is_empty());
         let tie = rank_suggestions(vec![s("mock", false), s("model", true)], "mo".into());
         assert_eq!(tie.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["model", "mock"], "available first");
+    }
+
+    #[test]
+    fn session_commands_preserve_paths_and_focus_as_data_and_validate_arguments() {
+        use mu_base::events::Command;
+        let dir = "~/work/a b; $(printf data)";
+        assert!(
+            matches!(session_command("cd", dir.into()).unwrap(), Command::SetCwd(p) if p == std::path::Path::new(dir))
+        );
+        assert!(session_command("cd", "a\nb".into()).is_err());
+        assert!(
+            matches!(session_command("compact", "keep tests\nand results".into()).unwrap(), Command::Compact(Some(f)) if f == "keep tests\nand results")
+        );
+        assert!(matches!(session_command("compact", String::new()).unwrap(), Command::Compact(None)));
+        assert!(matches!(session_command("refresh", "status".into()).unwrap(), Command::RefreshStatus));
+        assert!(session_command("refresh", "context".into()).is_err());
+        assert!(matches!(session_command("reload", String::new()).unwrap(), Command::ReloadConfig));
     }
 
     #[test]
@@ -780,13 +907,19 @@ mod tests {
         // Suggestions come from the host; what this client cannot run is listed as such and refused with a reason.
         let all = client.slash_suggestions(String::new());
         let flags: Vec<_> = all.iter().map(|s| (s.name.as_str(), s.available)).collect();
-        assert_eq!(flags, [("retry", true), ("theme", false), ("deploy", true)]);
+        assert_eq!(&flags[..3], [("retry", true), ("theme", false), ("deploy", true)]);
+        assert_eq!(flags.iter().filter(|(name, _)| *name == "retry").count(), 1);
+        assert!(flags.contains(&("settings", true)), "native controls also work with an older completion list");
+        assert!(flags.contains(&("review", false)));
         let refused = client.run_slash("/theme".into(), String::new()).unwrap_err().to_string();
         assert!(refused.contains("/theme") && refused.contains("Not available"), "{refused}");
         assert!(
             client.run_slash("/nope".into(), String::new()).unwrap_err().to_string().contains("Unknown command /nope")
         );
         assert!(client.run_slash("/model".into(), String::new()).is_err());
+        let usage = client.run_slash("/permissions loud".into(), String::new()).unwrap_err().to_string();
+        assert!(usage.contains("usage: /permissions ask|edits|yolo"), "{usage}");
+        assert!(client.set_permissions(String::new()).is_err());
         client.run_slash("/thinking low".into(), String::new()).unwrap();
         client.run_slash("/deploy staging".into(), String::new()).unwrap();
         wait("the expanded prompt", &mut || sent().len() == 4);

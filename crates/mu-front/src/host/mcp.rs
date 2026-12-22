@@ -1,6 +1,7 @@
 //! MCP servers and plugin status (table row "MCP"): the configured servers and their state, changes to
 //! the config files, trust, and bringing the running servers in line. The sign-in is `mcp_login`.
 
+use mu_base::mcp::Level;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,6 +25,9 @@ pub const MCP_ADD: &str = "mcp_add";
 pub const MCP_REMOVE: &str = "mcp_remove";
 /// `(name, on)` -> whether anything changed.
 pub const MCP_SET_ENABLED: &str = "mcp_set_enabled";
+/// Server name -> configuration and cached tools, without connecting.
+pub const MCP_INSPECT: &str = "mcp_inspect";
+pub const MCP_EDIT: &str = "mcp_edit";
 
 /// One configured server, as the lists show it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,6 +64,32 @@ pub struct FoundRow {
 pub enum NewEntry {
     Found(usize),
     Typed(Value),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Inspection {
+    pub server: ServerRow,
+    pub trusted: bool,
+    pub editable_level: Option<Level>,
+    pub timeout_ms: Option<u64>,
+    pub instructions: bool,
+    /// `None` when tools have not been listed; an empty list is a known result.
+    pub tools: Option<Vec<String>>,
+}
+
+/// Changes only non-credential fields, in the same file the inspected server came from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Edit {
+    pub name: String,
+    pub level: Level,
+    pub options: Options,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Options {
+    /// `None` restores the default; `Some(0)` disables the timeout.
+    Timeout(Option<u64>),
+    Instructions(bool),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

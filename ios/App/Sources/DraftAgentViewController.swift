@@ -7,6 +7,14 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         let directory: String
     }
     private static var pendingStarts: Set<Start> = []
+    private enum LaunchField: String, CaseIterable {
+        case model = "Model", thinking = "Thinking", permissions = "Permissions"
+    }
+
+    private static let hostDefault = "Host Default"
+    private var overrides: [LaunchField: String] = [:]
+    private var launchButtons: [LaunchField: UIButton] = [:]
+    private var offeredKeyboard = false
     private let recents: RecentDirectories
     private let onStarted: (Agent) -> Void
     private let field = UITextField()
@@ -100,7 +108,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         table.estimatedRowHeight = 52
         table.register(UITableViewCell.self, forCellReuseIdentifier: "folder")
 
-        let top = UIStackView(arrangedSubviews: [place, field, status, matches])
+        let top = UIStackView(arrangedSubviews: [place, field, launchControls(), status, matches])
         top.axis = .vertical
         top.spacing = 10
         top.translatesAutoresizingMaskIntoConstraints = false
@@ -125,10 +133,76 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if recents.all.isEmpty { field.becomeFirstResponder() }
+        if !offeredKeyboard, recents.all.isEmpty { field.becomeFirstResponder() }
+        offeredKeyboard = true
     }
 
     private var typed: String { (field.text ?? "").trimmingCharacters(in: .whitespaces) }
+
+    private func launchControls() -> UIView {
+        let buttons = LaunchField.allCases.map { option in
+            var config = UIButton.Configuration.tinted()
+            config.title = option.rawValue
+            config.titleAlignment = .center
+            config.subtitle = Self.hostDefault
+            config.subtitleLineBreakMode = .byTruncatingMiddle
+            config.contentInsets = .init(top: 5, leading: 4, bottom: 5, trailing: 4)
+            let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
+                self?.chooseLaunchOption(option)
+            })
+            button.accessibilityIdentifier = "draft\(option.rawValue)"
+            button.accessibilityLabel = option.rawValue
+            button.accessibilityValue = Self.hostDefault
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+            launchButtons[option] = button
+            return button
+        }
+        let stack = UIStackView(arrangedSubviews: buttons)
+        stack.spacing = 6
+        stack.distribution = .fillEqually
+        return stack
+    }
+
+    private func chooseLaunchOption(_ option: LaunchField) {
+        guard !starting, !closing, presentedViewController == nil else { return }
+        view.endEditing(true)
+        let current = overrides[option]
+        let useDefault = PickerItem(id: "", title: Self.hostDefault, selected: current == nil)
+        let (choices, noun): ([String], String) = switch option {
+        case .model: ([], "models")
+        case .thinking: (modelsThinkingLevels(), "thinking levels")
+        case .permissions: (agentLaunchPermissionModes(), "permission modes")
+        }
+        let items = [useDefault] + choices.map {
+            PickerItem(id: $0, title: $0.capitalized,
+                       symbol: option == .permissions && $0 == "yolo" ? "exclamationmark.triangle" : nil,
+                       selected: $0 == current)
+        }
+        let picker = PickerViewController(
+            title: option.rawValue, noun: noun, items: items, searchable: option == .model
+        ) { [weak self] item in
+            self?.overrides[option] = item.id.isEmpty ? nil : item.id
+            let display = item.id.isEmpty ? Self.hostDefault : item.title
+            self?.launchButtons[option]?.configuration?.subtitle = display
+            self?.launchButtons[option]?.accessibilityValue = display
+        }
+        if option == .model { picker.showLoading() }
+        presentSheet(picker, from: self)
+        guard option == .model else { return }
+        let dir = typed
+        AppModel.shared.call({ try $0.modelChoices(cwd: dir) }) { [weak picker] result in
+            switch result {
+            case .success(let choices):
+                picker?.setItems([useDefault] + choices.map {
+                    PickerItem(id: $0.id, title: $0.id, subtitle: $0.detail, selected: $0.id == current)
+                })
+            case .failure(let error):
+                picker?.setItems([useDefault, PickerItem(
+                    id: "model-error", title: "Models unavailable", subtitle: inspectionMessage(error), enabled: false
+                )])
+            }
+        }
+    }
 
     private func setStatus(_ text: String?) {
         status.text = text
@@ -203,18 +277,20 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         }
         starting = true
         field.isEnabled = false
+        launchButtons.values.forEach { $0.isEnabled = false }
         table.isUserInteractionEnabled = false
         view.endEditing(true)
         navigationItem.rightBarButtonItem?.isEnabled = false
         let announcement = "Starting an agent in \(dir)"
         setProgress(announcement)
         UIAccessibility.post(notification: .announcement, argument: announcement)
-        Lifecycle.start(cwd: dir) { [weak self, recents] result in
+        let complete: (Result<Agent, Error>) -> Void = { [weak self, recents] result in
             Self.pendingStarts.remove(request)
             if case .success = result { recents.remember(dir) }
             guard let self, !self.closing else { return }
             self.starting = false
             self.field.isEnabled = true
+            self.launchButtons.values.forEach { $0.isEnabled = true }
             self.table.isUserInteractionEnabled = true
             self.navigationItem.rightBarButtonItem?.isEnabled = true
             switch result {
@@ -222,8 +298,16 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
                 self.setStatus(nil)
                 if self.view.window != nil, self.navigationController?.isBeingDismissed == false { self.onStarted(agent) }
             case .failure(let error):
-                self.setStatus("Could not start: \(error)")
+                self.setStatus("Could not start: \(inspectionMessage(error))")
             }
+        }
+        if overrides.isEmpty {
+            Lifecycle.start(cwd: dir, complete)
+        } else {
+            let model = overrides[.model], thinking = overrides[.thinking], permissions = overrides[.permissions]
+            AppModel.shared.call({
+                try $0.startAgentWithOptions(cwd: dir, model: model, thinking: thinking, permissions: permissions)
+            }, completion: complete)
         }
     }
 

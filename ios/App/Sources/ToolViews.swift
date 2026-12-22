@@ -42,6 +42,8 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     var onQuote: ((String) -> Void)?
     var onCopy: ((String) -> Void)?
     var onSelect: (() -> Void)?
+    /// Set while the call's terminal is open on the agent.
+    var onTerminal: (() -> Void)?
 
     private(set) var run: ToolRun?
     private let header = UIControl()
@@ -244,6 +246,19 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     func configure(_ run: ToolRun, timing: WorkTiming?, clock: ElapsedClock,
                    expanded: Bool, all: Bool, find: FindHighlight?, indent: Int = 0) {
         self.run = run
+        let palette = DeviceAppearance.customPalette
+        let textColor = palette?.text.color ?? .label
+        let secondary = palette?.text.color ?? .secondaryLabel
+        elapsed.refreshFont()
+        elapsed.textColor = secondary
+        chevron.tintColor = secondary
+        body.backgroundColor = palette?.surface.color ?? .tertiarySystemFill
+        for caption in [inputCaption, outputCaption] {
+            caption.font = MobileStyle.font(15, weight: .semibold)
+            caption.textColor = secondary
+        }
+        empty.font = MobileStyle.summary
+        empty.textColor = secondary
         elapsed.configure(timing, clock: clock, label: "Elapsed time for \(run.shownLabel) \(run.title)")
         timerRow.isHidden = timing == nil
         leadingEdge.constant = TranscriptLayout.margin + CGFloat(indent) * 14
@@ -266,7 +281,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         let tint: UIColor = switch severity {
         case .error: .systemRed
         case .warn: .systemOrange
-        case .ok: run.status == .running ? .tintColor : .secondaryLabel
+        case .ok: run.status == .running ? (palette?.accent.color ?? .tintColor) : secondary
         }
         statusIcon.image = UIImage(systemName: symbol)
         statusIcon.tintColor = tint
@@ -288,32 +303,32 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         let command = Self.hasCommand(run)
         let labelFont = MobileStyle.summary
         let codeFont = MobileStyle.code
-        let heading = NSMutableAttributedString(attributedString: marked(run.shownLabel, font: labelFont, color: .label))
+        let heading = NSMutableAttributedString(attributedString: marked(run.shownLabel, font: labelFont, color: textColor))
         if !run.title.isEmpty, !command || !expanded {
             heading.append(NSAttributedString(string: " ", attributes: [.font: labelFont]))
             if command {
-                heading.append(NSAttributedString(string: run.title, attributes: [.font: codeFont, .foregroundColor: UIColor.label]))
+                heading.append(NSAttributedString(string: run.title, attributes: [.font: codeFont, .foregroundColor: textColor]))
             } else {
-                heading.append(marked(run.title, font: codeFont, color: .label))
+                heading.append(marked(run.title, font: codeFont, color: textColor))
             }
         }
         titleLabel.attributedText = heading
         titleLabel.numberOfLines = expanded ? 0 : 2
-        metaLabel.attributedText = marked(state, font: MobileStyle.secondary, color: tint)
+        metaLabel.attributedText = marked(state, font: MobileStyle.secondary, color: palette?.text.color ?? tint)
 
         let input = Self.shownInput(run)
         let shown = Self.shownOutput(run.output, all: all)
         let hasOutput = !run.output.isEmpty
         inputCaption.isHidden = !expanded || input.isEmpty || command
         inputText.isHidden = !expanded || input.isEmpty
-        if !inputText.isHidden { inputText.attributedText = marked(input, font: codeFont, color: .label, detail: true) }
+        if !inputText.isHidden { inputText.attributedText = marked(input, font: codeFont, color: textColor, detail: true) }
         outputCaption.isHidden = !expanded || !hasOutput || input.isEmpty || command
         outputText.isHidden = !expanded || !hasOutput
         empty.isHidden = !expanded || hasOutput || run.status == .running || command
         if !outputText.isHidden {
             let prose = run.activity == "delegate" || run.activity == "wait" || severity == .error && !command
             let font = prose ? MobileStyle.summary : codeFont
-            outputText.attributedText = marked(shown.text, font: font, color: .secondaryLabel, detail: true)
+            outputText.attributedText = marked(shown.text, font: font, color: secondary, detail: true)
         }
         moreButton.isHidden = !expanded || shown.hidden == 0
         moreButton.configuration?.title = "Show all \(Self.previewLines + shown.hidden) lines"
@@ -347,6 +362,9 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
             }
             if !run.output.isEmpty {
                 items.append(UIAction(title: "Copy Output", image: UIImage(systemName: "doc.on.doc")) { _ in self?.onCopy?(run.output) })
+            }
+            if self?.onTerminal != nil {
+                items.append(UIAction(title: "Open Terminal", image: UIImage(systemName: "terminal")) { _ in self?.onTerminal?() })
             }
             items.append(UIAction(title: "Select Messages", image: UIImage(systemName: "checkmark.circle")) { _ in self?.onSelect?() })
             return UIMenu(children: items)
