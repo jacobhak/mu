@@ -5,6 +5,20 @@ import UIKit
 enum TranscriptLayout {
     static let maxWidth: CGFloat = 640
     static let margin: CGFloat = 16
+
+    static func readingColumn(in view: UIView) -> UILayoutGuide {
+        let guide = UILayoutGuide()
+        view.addLayoutGuide(guide)
+        let fill = guide.widthAnchor.constraint(equalTo: view.widthAnchor)
+        fill.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([
+            guide.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            guide.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor),
+            guide.widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth + 2 * margin),
+            fill,
+        ])
+        return guide
+    }
 }
 
 struct Disclosure: Equatable {
@@ -55,6 +69,11 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
         let widths = rows[0].indices.map { column in
             min(limit, rows.reduce(CGFloat(64)) { max($0, ceil($1[column].size().width) + 26) })
         }
+        let total = widths.reduce(0, +)
+        let gaps = CGFloat(widths.count - 1) * grid.spacing
+        let fit = grid.widthAnchor.constraint(equalTo: frameLayoutGuide.widthAnchor)
+        fit.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([grid.widthAnchor.constraint(greaterThanOrEqualToConstant: total + gaps), fit])
         for (index, row) in rows.enumerated() {
             let line = UIStackView()
             line.spacing = 1
@@ -63,8 +82,11 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
                 cell.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
                 cell.backgroundColor = if let palette { (index == 0 ? palette.surface : palette.background).color }
                     else { index == 0 ? .secondarySystemBackground : .systemBackground }
-                cell.widthAnchor.constraint(equalToConstant: widths[column]).isActive = true
                 line.addArrangedSubview(cell)
+                if column < widths.count - 1 {
+                    let share = widths[column] / total
+                    cell.widthAnchor.constraint(equalTo: line.widthAnchor, multiplier: share, constant: -gaps * share).isActive = true
+                }
                 cells.append(cell)
             }
             grid.addArrangedSubview(line)
@@ -168,6 +190,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     private var stackTop: NSLayoutConstraint!
     private var stackBottom: NSLayoutConstraint!
     private var centered: NSLayoutConstraint!
+    private var wideConstraints: [NSLayoutConstraint] = []
+    private lazy var proseWidth = bubble.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth)
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -197,8 +221,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         bubble.translatesAutoresizingMaskIntoConstraints = false
         bubble.addSubview(stack)
         contentView.addSubview(bubble)
-        leading = bubble.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin)
-        trailing = bubble.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin)
+        let reading = TranscriptLayout.readingColumn(in: contentView)
+        leading = bubble.leadingAnchor.constraint(equalTo: reading.leadingAnchor, constant: TranscriptLayout.margin)
+        trailing = bubble.trailingAnchor.constraint(equalTo: reading.trailingAnchor, constant: -TranscriptLayout.margin)
         // The side that does not anchor the bubble gives way, so a wide pane keeps a readable column.
         leading.priority = UILayoutPriority(999)
         trailing.priority = UILayoutPriority(750)
@@ -211,7 +236,6 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         stackTrailing = stack.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -14)
         NSLayoutConstraint.activate([
             leading, trailing,
-            bubble.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
             bubble.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: TranscriptLayout.margin),
             bubble.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
             bubbleTop, bubbleBottom,
@@ -299,7 +323,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             let size = (row.text as NSString).size(withAttributes: [.font: MobileStyle.body])
             leading.constant = 48 + TranscriptLayout.margin
             leading.priority = UILayoutPriority(750)
-            promptWidth.constant = max(ceil(size.width), row.images.isEmpty ? 0 : 240) + pad.left + pad.right + 1
+            promptWidth.constant = ceil(size.width) + pad.left + pad.right + 1
             trailing.priority = UILayoutPriority(999)
             radius = 14
         case "tool", "job":
@@ -332,7 +356,10 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         bubble.layer.cornerRadius = radius
         bubble.backgroundColor = fill
         promptWidth.priority = UILayoutPriority(800)
-        promptWidth.isActive = row.role == "user"
+        promptWidth.isActive = row.role == "user" && row.images.isEmpty
+        NSLayoutConstraint.deactivate(wideConstraints)
+        wideConstraints.removeAll()
+        column.alignment = .fill
         centered.isActive = row.role == "notice" || row.role == "woken"
         body.accessibilityLabel = row.role == "user" ? "You" : name
         body.accessibilityIdentifier = compact ? "transcriptJobOutput" : nil
@@ -372,6 +399,26 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             column.insertArrangedSubview(block, at: column.arrangedSubviews.count - imageButtons.count)
             extraBlocks.append(block)
         }
+        let wide = !row.images.isEmpty || extraBlocks.contains { $0 is MarkdownGrid }
+        proseWidth.isActive = !wide
+        leading.isActive = !wide
+        trailing.isActive = !wide
+        if wide {
+            column.alignment = .center
+            wideConstraints = [
+                bubble.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin + CGFloat(indent) * 14),
+                bubble.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
+            ]
+            for block in column.arrangedSubviews where !imageButtons.contains(where: { $0 === block }) {
+                let fill = block.widthAnchor.constraint(equalTo: column.widthAnchor)
+                if !(block is MarkdownGrid) {
+                    fill.priority = UILayoutPriority(999)
+                    wideConstraints.append(block.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth))
+                }
+                wideConstraints.append(fill)
+            }
+            NSLayoutConstraint.activate(wideConstraints)
+        }
         if !compact { foldButton.removeFromSuperview() }
         if let disclosure {
             var config = UIButton.Configuration.plain()
@@ -408,8 +455,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             let button = UIButton(configuration: config)
             button.accessibilityIdentifier = "transcriptImage"
             button.accessibilityLabel = "Loading attached image"
-            button.heightAnchor.constraint(equalToConstant: 120).isActive = true
             column.addArrangedSubview(button)
+            button.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+            button.heightAnchor.constraint(equalTo: button.widthAnchor, multiplier: 2 / 3).isActive = true
             load(image, button)
             return button
         }
@@ -519,14 +567,11 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         header.accessibilityIdentifier = "groupHeader"
         header.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
         header.addInteraction(UIContextMenuInteraction(delegate: self))
-        let fill = stack.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -2 * TranscriptLayout.margin)
-        fill.priority = UILayoutPriority(750)
-        leadingEdge = stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin)
+        let reading = TranscriptLayout.readingColumn(in: contentView)
+        leadingEdge = stack.leadingAnchor.constraint(equalTo: reading.leadingAnchor, constant: TranscriptLayout.margin)
         NSLayoutConstraint.activate([
             leadingEdge,
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
-            fill,
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
+            stack.trailingAnchor.constraint(equalTo: reading.trailingAnchor, constant: -TranscriptLayout.margin),
             stack.topAnchor.constraint(equalTo: contentView.topAnchor),
             stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             header.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),

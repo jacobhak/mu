@@ -197,19 +197,16 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(stack)
-        let fill = stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin)
-        fill.priority = UILayoutPriority(999)
+        let reading = TranscriptLayout.readingColumn(in: contentView)
         titleLabel.setContentCompressionResistancePriority(UILayoutPriority(749), for: .horizontal)
         for view in [inputText, outputText, empty] {
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         }
-        leadingEdge = stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: TranscriptLayout.margin)
+        leadingEdge = stack.leadingAnchor.constraint(equalTo: reading.leadingAnchor, constant: TranscriptLayout.margin)
         NSLayoutConstraint.activate([
             leadingEdge,
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -TranscriptLayout.margin),
-            fill,
-            stack.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
+            stack.trailingAnchor.constraint(equalTo: reading.trailingAnchor, constant: -TranscriptLayout.margin),
             stack.topAnchor.constraint(equalTo: contentView.topAnchor),
             stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
         ])

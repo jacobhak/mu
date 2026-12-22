@@ -10,6 +10,40 @@ final class TabletWorkspaceUITests: XCTestCase {
         beside.tap()
     }
 
+    func testScrollFromTranscriptMargin() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Wide transcript")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let notes = app.cells["agent-notes-sync"]
+        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        notes.tap()
+        let minimize = app.buttons["minimizeQuestion"]
+        if minimize.waitForExistence(timeout: 10) { minimize.tap() }
+        app.buttons["toggleAgents"].tap()
+        XCTAssertTrue(notes.waitForNonExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let table = app.tables["transcript"]
+        let latest = app.buttons["latest"]
+        if latest.exists { latest.tap() }
+        XCTAssertTrue(latest.waitForNonExistence(timeout: 5))
+        shot(app, "wide-transcript")
+        let first = table.textViews.matching(NSPredicate(format: "value == 'Tunnel commute on the phone'")).firstMatch
+        let last = table.textViews.matching(NSPredicate(format: "value == 'Overwrites remoteBody'")).firstMatch
+        let prose = table.textViews.matching(NSPredicate(format: "value BEGINSWITH 'Only the first row'")).firstMatch
+        XCTAssertEqual(first.frame.minX, table.frame.minX + 16, accuracy: 1)
+        XCTAssertEqual(last.frame.maxX, table.frame.maxX - 16, accuracy: 1)
+        XCTAssertEqual(prose.frame.midX, table.frame.midX, accuracy: 1)
+        XCTAssertEqual(prose.frame.width, 640, accuracy: 1)
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let edge = origin.withOffset(CGVector(dx: app.frame.width - 60, dy: prose.frame.midY))
+        edge.press(forDuration: 0.1, thenDragTo: edge.withOffset(CGVector(dx: 0, dy: 220)))
+        XCTAssertTrue(latest.waitForExistence(timeout: 5))
+        shot(app, "wide-transcript-scrolled")
+    }
+
     func testSidebarSwitchesOneConversationAndRestoresSelection() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
         continueAfterFailure = false
