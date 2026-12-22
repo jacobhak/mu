@@ -45,9 +45,9 @@ Enter the host, port, user, optional mu profile and independently verified SHA25
 
 ## Update the host
 
-After connecting, the app checks for mu releases in the background. A badge on **Software Update** (the down arrow in **Agents**) means an update is available. Tap it to review the release, check again or choose **Install Update**. This runs `mu update` on the connected SSH host, not on the phone. Keep the app open while it runs.
+After connecting, the app checks for mu and configured CLI runtime (Claude Code, Codex, Antigravity) releases in the background. A badge on **Software Updates** (the down arrow in **Agents**) means an update is available. Tap it to review each item, check again, update an individual item or choose **Update All** (which updates CLIs first and mu last). This runs `mu update` / `mu update --runtime <name>` on the connected SSH host, not on the phone.
 
-After a successful update, mu restarts agents running an older build. It waits up to ten minutes for busy agents to finish their turn and leaves agents waiting for an answer paused. The result shows restart counts or explains what failed.
+After updating mu, idle agents running an older build restart immediately. Busy agents keep running so the updater never blocks waiting for long turns, and agents waiting for an answer stay paused. The result shows restart counts or explains what failed.
 
 ## Manage a host
 

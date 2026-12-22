@@ -69,7 +69,9 @@ fn release_label(tag: &str) -> &str {
 
 fn rows(status: &Value, can_update: bool) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (name, runtime) in [("mu", None), ("Claude Code", Some("claude")), ("Antigravity", Some("antigravity"))] {
+    for (name, runtime) in
+        [("mu", None), ("Claude Code", Some("claude")), ("Codex", Some("codex")), ("Antigravity", Some("antigravity"))]
+    {
         let info = match runtime {
             None => &status["update"],
             Some(key) => {
@@ -428,9 +430,15 @@ pub fn open(hub: Entity<Hub>, theme: Theme, zoom: u16, cx: &mut App) -> Result<(
 fn available_mu_shows_the_installed_build_and_short_release_without_dependency_versions() {
     let status = serde_json::json!({
         "version":"0.1.0 (b3b60b0b80c0) oh-my-pi crates 19.4.5",
-        "update":{"status":"available","tag":"mu-20261215-92f9e2cce42cac5abcecd9f85e6b5403e2f68b30"}
+        "update":{"status":"available","tag":"mu-20261215-92f9e2cce42cac5abcecd9f85e6b5403e2f68b30"},
+        "runtimes":{"codex":{"version":"0.177.4","latest":"0.179.0","status":"available"}}
     });
-    assert_eq!(rows(&status, true)[0].detail, "0.1.0 (b3b60b0b80c0) → mu-20261215-92f9e2c");
+    let r = rows(&status, true);
+    assert_eq!(r[0].detail, "0.1.0 (b3b60b0b80c0) → mu-20261215-92f9e2c");
+    assert_eq!(
+        (r[1].name, r[1].runtime, r[1].detail.as_str(), r[1].available),
+        ("Codex", Some("codex"), "0.177.4 → 0.179.0", true)
+    );
 }
 
 #[cfg(feature = "shots")]

@@ -143,6 +143,7 @@ enum Cmd {
     RestartStale,
     CheckUpdate,
     InstallUpdate,
+    InstallRuntime(String),
 }
 
 enum Tok {
@@ -235,9 +236,10 @@ fn parse(command: &str) -> Result<(Option<String>, Cmd)> {
         ["agent", "stop", id] => Cmd::Act("stop", (*id).into()),
         ["agent", "cancel", id] => Cmd::Act("cancel", (*id).into()),
         ["agent", "restart", id, "--json", "--wait", n] if n.parse::<u32>().is_ok() => Cmd::Restart((*id).into()),
-        ["agent", "restart", "--stale", "--wait", "600", "--json"] => Cmd::RestartStale,
+        ["agent", "restart", "--stale", "--wait", n, "--json"] if n.parse::<u32>().is_ok() => Cmd::RestartStale,
         ["update", "--check", "--json"] => Cmd::CheckUpdate,
         ["update"] => Cmd::InstallUpdate,
+        ["update", "--runtime", name @ ("claude" | "codex" | "antigravity")] => Cmd::InstallRuntime((*name).into()),
         _ => bail!("unsupported command"),
     };
     Ok((cwd, cmd))
@@ -263,6 +265,7 @@ struct State {
     moves: session_move::Transfer,
     started: u32,
     build_sha: &'static str,
+    updated_runtimes: HashSet<String>,
 }
 
 struct Ended {
@@ -720,6 +723,7 @@ impl State {
             moves: Default::default(),
             started: 0,
             build_sha: INITIAL_SHA,
+            updated_runtimes: HashSet::new(),
         };
         for (cwd, rel, text) in project_files() {
             st.put(cwd, rel, text);
@@ -1946,6 +1950,7 @@ impl Workspace {
             }
             Cmd::CheckUpdate => self.check_update(&out).await,
             Cmd::InstallUpdate => self.install_update(&out).await,
+            Cmd::InstallRuntime(name) => self.install_runtime(&name, &out).await,
         };
         match done {
             Err(e) if e.downcast_ref::<Gone>().is_some() => Ok(()),
@@ -2062,15 +2067,30 @@ impl Workspace {
     }
 
     async fn check_update(&self, out: &Out) -> Result<()> {
-        let sha = self.state().build_sha;
+        let (sha, updated) = {
+            let st = self.state();
+            (st.build_sha, st.updated_runtimes.clone())
+        };
         let update = if sha == LATEST_SHA {
             json!({"status": "up_to_date", "tag": LATEST_TAG})
         } else {
             json!({"status": "available", "tag": LATEST_TAG, "ahead": 3})
         };
+        let runtime = |name: &str, old: &str, new: &str| {
+            if updated.contains(name) {
+                json!({"version": new, "latest": new, "status": "up_to_date"})
+            } else {
+                json!({"version": old, "latest": new, "status": "available"})
+            }
+        };
         let status = json!({
             "version": format!("0.1.0 ({sha}) oh-my-pi crates 19.8.1"),
             "update": update,
+            "runtimes": {
+                "claude": runtime("claude", "2.1.353", "2.1.355"),
+                "codex": json!({"version": "0.179.0", "latest": "0.179.0", "status": "up_to_date"}),
+                "antigravity": runtime("antigravity", "1.6.1", "1.6.2"),
+            },
         });
         out.line(status.to_string()).await
     }
@@ -2082,6 +2102,11 @@ impl Workspace {
         } else {
             out.line(format!("Installed mu {LATEST_TAG}")).await
         }
+    }
+
+    async fn install_runtime(&self, name: &str, out: &Out) -> Result<()> {
+        self.state().updated_runtimes.insert(name.to_owned());
+        out.line(format!("Updated {name}")).await
     }
 
     fn agent_hello(&self, cwd: &str, token: &str) -> String {

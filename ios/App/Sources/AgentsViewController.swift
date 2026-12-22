@@ -143,26 +143,46 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
     }
 }
 
-private final class HostUpdates: UIViewController {
+private final class HostUpdates: UITableViewController {
+    private struct Row {
+        let name: String
+        let runtime: String?
+        var detail: String
+        var available: Bool
+        var installing = false
+    }
+
     private let host: String
     private let refresh: () -> Void
     private weak var item: UIBarButtonItem?
+    private var update: HostUpdate?
+    private var rows: [Row] = []
+    private var checkError: String?
+    private var busy = false
+    private let navSpinner = UIActivityIndicatorView(style: .medium)
+
+    private var availableCount: Int { rows.filter(\.available).count }
+    private var muAvailable: Bool { rows.contains { $0.runtime == nil && $0.available } }
 
     init(host: String, refresh: @escaping () -> Void) {
         self.host = host
         self.refresh = refresh
-        super.init(nibName: nil, bundle: nil)
-        title = "Software Update"
+        super.init(style: .insetGrouped)
+        title = "Software Updates"
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        tableView.accessibilityIdentifier = "softwareUpdates"
         navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
             self?.dismiss(animated: true)
         })
+        let pull = UIRefreshControl()
+        pull.addAction(UIAction { [weak self] _ in self?.check() }, for: .valueChanged)
+        refreshControl = pull
+        syncChrome()
     }
 
     func check(item: UIBarButtonItem) {
@@ -171,55 +191,213 @@ private final class HostUpdates: UIViewController {
     }
 
     private func check() {
-        progress("Checking for updates")
+        guard !busy else {
+            refreshControl?.endRefreshing()
+            return
+        }
+        busy = true
+        checkError = nil
+        syncChrome()
         AppModel.shared.call({ try $0.checkHostUpdate() }) { [weak self] result in
             guard let self else { return }
+            self.busy = false
+            self.refreshControl?.endRefreshing()
             switch result {
             case .success(let update):
-                self.show(update.message(), detail: "Installed: \(update.version())", update: update)
+                self.update = update
+                self.rows = update.items().map {
+                    Row(name: $0.name, runtime: $0.runtime, detail: $0.detail, available: $0.available)
+                }
+                self.checkError = nil
             case .failure(let error):
-                self.show("Couldn’t check for updates", detail: inspectionMessage(error))
+                self.update = nil
+                self.rows = []
+                self.checkError = inspectionMessage(error)
             }
+            self.syncChrome()
         }
     }
 
-    private func install(_ update: HostUpdate) {
-        progress("Installing mu and restarting older agents")
-        AppModel.shared.call({ try $0.installHostUpdate(update: update) }) { [weak self] result in
-            guard let self else { return }
+    private func confirmInstall(indices: [Int], all: Bool) {
+        guard !busy, let update, !indices.isEmpty else { return }
+        let includesMu = indices.contains { rows[$0].runtime == nil }
+        let message = includesMu
+            ? "Updating mu restarts idle agents on an older build. Busy agents keep running and agents waiting for answers stay paused."
+            : "Run the CLI updater on \(host). Running agents are not restarted."
+        let alert = UIAlertController(title: "Install software updates?", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: all ? "Update All" : "Update", style: .default) { [weak self] _ in
+            self?.runInstalls(update: update, queue: indices)
+        })
+        present(alert, animated: true)
+    }
+
+    private func runInstalls(update: HostUpdate, queue: [Int]) {
+        guard !busy, !queue.isEmpty else { return }
+        busy = true
+        syncChrome()
+        installNext(update: update, remaining: queue)
+    }
+
+    private func installNext(update: HostUpdate, remaining: [Int]) {
+        guard let index = remaining.first, rows.indices.contains(index) else {
+            busy = false
+            syncChrome()
+            return
+        }
+        let rest = Array(remaining.dropFirst())
+        let runtime = rows[index].runtime
+        rows[index].installing = true
+        syncChrome()
+        AppModel.shared.call({ try $0.installHostSoftware(update: update, runtime: runtime) }) { [weak self] result in
+            guard let self, self.rows.indices.contains(index) else { return }
             switch result {
-            case .success(let summary): self.show("Update complete", detail: summary)
-            case .failure(let error): self.show("Update incomplete", detail: inspectionMessage(error))
+            case .failure(let error):
+                self.rows[index].installing = false
+                self.rows[index].available = false
+                self.rows[index].detail = "Update failed: \(inspectionMessage(error))"
+                self.syncChrome()
+                self.installNext(update: update, remaining: rest)
+            case .success(let summary):
+                if runtime != nil {
+                    self.rows[index].installing = false
+                    self.rows[index].available = false
+                    self.rows[index].detail = summary
+                    self.syncChrome()
+                    self.installNext(update: update, remaining: rest)
+                } else {
+                    self.rows[index].detail = "Updated · Restarting idle agents"
+                    self.syncChrome()
+                    AppModel.shared.call({ try $0.restartStaleAgents() }) { [weak self] restartResult in
+                        guard let self, self.rows.indices.contains(index) else { return }
+                        self.rows[index].installing = false
+                        self.rows[index].available = false
+                        switch restartResult {
+                        case .success(let restartSummary):
+                            self.rows[index].detail = "Updated · \(restartSummary)"
+                        case .failure(let error):
+                            self.rows[index].detail = "Updated · \(inspectionMessage(error))"
+                        }
+                        self.refresh()
+                        self.syncChrome()
+                        self.installNext(update: update, remaining: rest)
+                    }
+                }
             }
-            self.refresh()
         }
     }
 
-    private func progress(_ text: String) {
-        item?.badge = nil
-        item?.accessibilityValue = text
-        var content = UIContentUnavailableConfiguration.loading()
-        content.text = text
-        content.secondaryText = host
-        contentUnavailableConfiguration = content
+    private func syncChrome() {
+        let count = availableCount
+        if busy {
+            item?.badge = nil
+            item?.accessibilityValue = rows.isEmpty ? "Checking for updates" : "Updating software"
+            navSpinner.startAnimating()
+            navigationItem.rightBarButtonItem = UIBarButtonItem(customView: navSpinner)
+        } else {
+            navSpinner.stopAnimating()
+            if count > 0 {
+                item?.badge = .indicator()
+                item?.accessibilityValue = count == 1 ? "1 update available" : "\(count) updates available"
+                let all = UIBarButtonItem(title: "Update All", primaryAction: UIAction { [weak self] _ in
+                    guard let self else { return }
+                    // Replace mu last: the installer can replace the bundled runtime launcher too.
+                    let targets = self.rows.indices.reversed().filter { self.rows[$0].available }
+                    self.confirmInstall(indices: targets, all: true)
+                })
+                all.accessibilityIdentifier = "updateAllSoftware"
+                navigationItem.rightBarButtonItem = all
+            } else {
+                item?.badge = nil
+                item?.accessibilityValue = checkError != nil ? "Couldn’t check for updates" : "All software is up to date"
+                navigationItem.rightBarButtonItem = nil
+            }
+        }
+
+        if rows.isEmpty && busy {
+            var content = UIContentUnavailableConfiguration.loading()
+            content.text = "Checking for updates"
+            content.secondaryText = host
+            contentUnavailableConfiguration = content
+        } else if rows.isEmpty, let checkError {
+            var content = UIContentUnavailableConfiguration.empty()
+            content.text = "Couldn’t check for updates"
+            content.secondaryText = "\(host)\n\(checkError)"
+            content.button = .tinted()
+            content.button.title = "Check Again"
+            content.buttonProperties.primaryAction = UIAction { [weak self] _ in self?.check() }
+            contentUnavailableConfiguration = content
+        } else {
+            contentUnavailableConfiguration = nil
+        }
+        if isViewLoaded { tableView.reloadData() }
     }
 
-    private func show(_ title: String, detail: String, update: HostUpdate? = nil) {
-        var content = UIContentUnavailableConfiguration.empty()
-        content.text = title
-        content.secondaryText = "\(host)\n\(detail)"
-        item?.accessibilityValue = title
-        if let update, let tag = update.tag() {
-            content.secondaryText?.append("\nLatest: \(tag.prefix(24))")
-            item?.badge = .indicator()
-            content.secondaryText?.append("\n\nOlder agents restart when idle. Busy agents get up to 10 minutes to finish. Agents waiting for answers stay paused.")
-            content.button = .filled()
-            content.button.title = "Install Update"
-            content.buttonProperties.primaryAction = UIAction { [weak self] _ in self?.install(update) }
+    override func numberOfSections(in tableView: UITableView) -> Int {
+        rows.isEmpty ? 0 : 2
+    }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        section == 0 ? rows.count : 1
+    }
+
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        section == 0 ? host : nil
+    }
+
+    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        if section == 0 && muAvailable {
+            return "Updating mu restarts idle agents on an older build. Busy agents keep running and agents waiting for answers stay paused."
         }
-        content.secondaryButton.title = "Check Again"
-        content.secondaryButtonProperties.primaryAction = UIAction { [weak self] _ in self?.check() }
-        contentUnavailableConfiguration = content
+        return nil
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        if indexPath.section == 1 {
+            let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+            var config = cell.defaultContentConfiguration()
+            config.text = "Check Again"
+            config.textProperties.color = busy ? .tertiaryLabel : view.tintColor
+            config.textProperties.alignment = .center
+            cell.contentConfiguration = config
+            cell.selectionStyle = busy ? .none : .default
+            cell.accessibilityTraits = .button
+            cell.accessibilityIdentifier = "checkUpdatesAgain"
+            return cell
+        }
+        let row = rows[indexPath.row]
+        let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+        var config = cell.defaultContentConfiguration()
+        config.text = row.name
+        config.secondaryText = row.detail
+        config.secondaryTextProperties.color = .secondaryLabel
+        config.secondaryTextProperties.numberOfLines = 0
+        cell.contentConfiguration = config
+        cell.selectionStyle = .none
+        cell.accessibilityIdentifier = "software-\(row.runtime ?? "mu")"
+        if row.installing {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.startAnimating()
+            cell.accessoryView = spinner
+        } else if row.available && !busy {
+            var buttonConfig = UIButton.Configuration.tinted()
+            buttonConfig.title = "Update"
+            buttonConfig.buttonSize = .small
+            let button = UIButton(configuration: buttonConfig, primaryAction: UIAction { [weak self] _ in
+                self?.confirmInstall(indices: [indexPath.row], all: false)
+            })
+            button.sizeToFit()
+            button.accessibilityIdentifier = "update-\(row.runtime ?? "mu")"
+            cell.accessoryView = button
+        } else {
+            cell.accessoryView = nil
+        }
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        if indexPath.section == 1 && !busy { check() }
     }
 }
 

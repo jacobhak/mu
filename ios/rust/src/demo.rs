@@ -413,4 +413,24 @@ mod tests {
         assert_eq!(changes(&fresh), initial);
         assert_ne!(root.public_key().unwrap(), fresh.public_key().unwrap());
     }
+
+    #[test]
+    fn sample_software_updates_install_runtimes_and_mu_and_restart_stale_agents() {
+        let root = MobileClient::sample_workspace().unwrap();
+        let offer = root.check_host_update().unwrap();
+        assert_eq!(offer.available_count(), 3);
+        assert_eq!(
+            root.install_host_software(offer.clone(), Some("antigravity".into())).unwrap(),
+            "Updater finished · Check again to verify"
+        );
+        assert_eq!(
+            root.install_host_software(offer.clone(), Some("claude".into())).unwrap(),
+            "Updater finished · Check again to verify"
+        );
+        assert_eq!(root.install_host_software(offer, None).unwrap(), "Updated");
+        let summary = root.restart_stale_agents().unwrap();
+        assert_eq!(summary, "Restarted 4 stale agents, 3 waiting for an answer (left paused)");
+        let after = root.check_host_update().unwrap();
+        assert_eq!(after.available_count(), 0);
+    }
 }

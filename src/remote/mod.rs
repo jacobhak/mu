@@ -105,7 +105,7 @@ pub(crate) enum RemoteCommand {
         #[arg(long, value_name = "omp|pi", num_args = 0..=1, conflicts_with_all = ["tag", "force"])]
         upstream: Option<Option<String>>,
         /// Update only this configured runtime; leave agents running.
-        #[arg(long, value_parser = ["claude", "antigravity"], conflicts_with_all = ["tag", "force", "upstream"], requires = "name")]
+        #[arg(long, value_parser = ["claude", "codex", "antigravity"], conflicts_with_all = ["tag", "force", "upstream"], requires = "name")]
         runtime: Option<String>,
         /// Seconds a busy agent may take to end its turn before it is restarted.
         #[arg(long, value_name = "SECONDS")]

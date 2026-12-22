@@ -670,9 +670,9 @@ mod tests {
         Connection::new(identity, "127.0.0.1".into(), port, user.into(), pin.into())
     }
 
-    const AVAILABLE: &str = r#"{"version":"old","update":{"status":"available","tag":"mu-new"}}"#;
+    const AVAILABLE: &str = r#"{"version":"0.1.0 (b3b60b0b80c0) oh-my-pi crates 19.8.1","update":{"status":"available","tag":"mu-20261215-92f9e2cce42cac5abcecd9f85e6b5403e2f68b30"},"runtimes":{"claude":{"version":"2.1.353","latest":"2.1.355","status":"available"},"codex":{"version":"0.177.4","latest":"0.179.0","status":"available"},"antigravity":{"version":"1.6.2","latest":"1.6.2","status":"up_to_date"}}}"#;
     const CHECK_UPDATE: &str = "mu update --check --json";
-    const RESTART_STALE: &str = "mu agent restart --stale --wait 600 --json";
+    const RESTART_STALE: &str = "mu agent restart --stale --wait 0 --json";
 
     fn connect_client(client: &MobileClient, profile: &str) -> Arc<Mutex<Seen>> {
         let (port, pin, seen) = client.runtime.block_on(start());
@@ -698,34 +698,66 @@ mod tests {
     }
 
     #[test]
-    fn host_update_runs_only_the_fixed_profile_commands_and_leaves_waiting_agents_paused() {
+    fn host_update_runs_only_the_fixed_profile_commands_and_reports_busy_and_waiting_agents() {
         let client = MobileClient::new().unwrap();
         let seen = connect_client(&client, "it's");
         let prefix = r"mu --profile 'it'\''s'";
         let check = format!("{prefix} update --check --json");
-        let update = format!("{prefix} update");
-        let restart = format!("{prefix} agent restart --stale --wait 600 --json");
+        let update_claude = format!("{prefix} update --runtime claude");
+        let update_codex = format!("{prefix} update --runtime codex");
+        let update_mu = format!("{prefix} update");
+        let restart = format!("{prefix} agent restart --stale --wait 0 --json");
         reply(&seen, &check, AVAILABLE, 0);
-        reply(&seen, &update, "installer finished", 0);
+        reply(&seen, &update_claude, "claude updated", 0);
+        reply(&seen, &update_codex, "codex updated", 0);
+        reply(&seen, &update_mu, "installer finished", 0);
         reply(
             &seen,
             &restart,
             concat!(
                 "{\"id\":\"a\",\"status\":\"restarted\",\"reason\":null}\n",
-                "{\"id\":\"b\",\"status\":\"skipped_waiting\",\"reason\":\"waiting\"}\n"
+                "{\"id\":\"b\",\"status\":\"failed\",\"reason\":\"still busy after 0 s\"}\n",
+                "{\"id\":\"c\",\"status\":\"skipped_waiting\",\"reason\":\"waiting\"}\n"
             ),
-            0,
+            1,
         );
         let offer = client.check_host_update().unwrap();
-        assert_eq!(offer.version(), "old");
-        assert_eq!(offer.tag().as_deref(), Some("mu-new"));
-        assert_eq!(offer.message(), "Update available");
-        let result = client.install_host_update(offer.clone()).unwrap();
-        assert_eq!(result, "mu update completed. Restarted 1 stale agent, 1 waiting for an answer (left paused).");
-        assert!(client.install_host_update(offer).is_err());
+        assert_eq!(offer.available_count(), 3);
+        assert_eq!(offer.summary(), "3 updates available");
+        let items = offer.items();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].name, "mu");
+        assert_eq!(items[0].detail, "0.1.0 (b3b60b0b80c0) → mu-20261215-92f9e2c");
+        assert!(items[0].available);
+        assert_eq!(items[1].name, "Claude Code");
+        assert_eq!(items[1].detail, "2.1.353 → 2.1.355");
+        assert!(items[1].available);
+        assert_eq!(items[2].name, "Codex");
+        assert_eq!(items[2].detail, "0.177.4 → 0.179.0");
+        assert!(items[2].available);
+        assert_eq!(items[3].name, "Antigravity");
+        assert_eq!(items[3].detail, "1.6.2 · Up to date");
+        assert!(!items[3].available);
+
+        assert_eq!(
+            client.install_host_software(offer.clone(), Some("claude".into())).unwrap(),
+            "Updater finished · Check again to verify"
+        );
+        assert_eq!(
+            client.install_host_software(offer.clone(), Some("codex".into())).unwrap(),
+            "Updater finished · Check again to verify"
+        );
+        assert!(client.install_host_software(offer.clone(), Some("antigravity".into())).is_err());
+        assert!(client.install_host_software(offer.clone(), Some("unknown".into())).is_err());
+        assert_eq!(client.install_host_software(offer.clone(), None).unwrap(), "Updated");
+        assert!(client.install_host_software(offer, None).is_err());
+        assert_eq!(
+            client.restart_stale_agents().unwrap(),
+            "Restarted 1 stale agent, 1 busy (restart when idle), 1 waiting for an answer (left paused)"
+        );
         assert_eq!(
             seen.lock().unwrap().commands,
-            [format!("{prefix} agent list --json --mobile"), check, update, restart]
+            [format!("{prefix} agent list --json --mobile"), check, update_claude, update_codex, update_mu, restart,]
         );
     }
 
@@ -737,8 +769,8 @@ mod tests {
         let old_offer = client.check_host_update().unwrap();
         let new = connect_client(&client, "");
         reply(&new, CHECK_UPDATE, AVAILABLE, 0);
-        assert!(client.check_host_update().unwrap().tag().is_some());
-        let err = client.install_host_update(old_offer).unwrap_err().to_string();
+        assert_eq!(client.check_host_update().unwrap().available_count(), 3);
+        let err = client.install_host_software(old_offer, None).unwrap_err().to_string();
         assert!(err.contains("host connection changed"), "{err}");
         for seen in [old, new] {
             assert_eq!(seen.lock().unwrap().commands, ["mu agent list --json --mobile", CHECK_UPDATE]);
@@ -749,17 +781,18 @@ mod tests {
     fn host_update_ignores_tags_without_an_available_update() {
         let client = MobileClient::new().unwrap();
         let seen = connect_client(&client, "");
-        for (body, status, message) in [
-            (r#"{"status":"up_to_date","tag":"mu-new"}"#, 0, "mu is up to date"),
-            (r#"{"status":"dev"}"#, 0, "This development build cannot be compared with releases"),
+        for (body, status, detail) in [
+            (r#"{"status":"up_to_date","tag":"mu-new"}"#, 0, "old · Up to date"),
+            (r#"{"status":"dev"}"#, 0, "old · Development build"),
             (r#"{"status":"no_releases"}"#, 0, "No releases have been published yet"),
-            (r#"{"status":"unknown","reason":"offline"}"#, 1, "Could not check for updates: offline"),
+            (r#"{"status":"unknown","reason":"offline"}"#, 1, "offline"),
         ] {
             reply(&seen, CHECK_UPDATE, &format!(r#"{{"version":"old","update":{body}}}"#), status);
             let offer = client.check_host_update().unwrap();
-            assert_eq!(offer.tag(), None);
-            assert_eq!(offer.message(), message);
-            assert!(client.install_host_update(offer).is_err());
+            assert_eq!(offer.available_count(), 0);
+            assert_eq!(offer.items()[0].detail, detail);
+            assert!(!offer.items()[0].available);
+            assert!(client.install_host_software(offer, None).is_err());
         }
         assert_eq!(
             seen.lock().unwrap().commands,
@@ -774,7 +807,8 @@ mod tests {
         reply(&seen, CHECK_UPDATE, AVAILABLE, 0);
         reply(&seen, "mu update", "", 0);
         reply(&seen, RESTART_STALE, "not JSON", 0);
-        let err = client.install_host_update(client.check_host_update().unwrap()).unwrap_err().to_string();
+        assert_eq!(client.install_host_software(client.check_host_update().unwrap(), None).unwrap(), "Updated");
+        let err = client.restart_stale_agents().unwrap_err().to_string();
         assert!(err.contains("mu update completed") && err.contains("Unreadable agent restart result"), "{err}");
     }
 
@@ -784,7 +818,7 @@ mod tests {
         let seen = connect_client(&client, "");
         reply(&seen, CHECK_UPDATE, AVAILABLE, 0);
         reply(&seen, "mu update", "", 4);
-        let err = client.install_host_update(client.check_host_update().unwrap()).unwrap_err().to_string();
+        let err = client.install_host_software(client.check_host_update().unwrap(), None).unwrap_err().to_string();
         assert!(err.contains("agent restart was not run") && err.contains("status 4"), "{err}");
         assert_eq!(seen.lock().unwrap().commands, ["mu agent list --json --mobile", CHECK_UPDATE, "mu update"]);
 
@@ -795,7 +829,8 @@ mod tests {
             concat!("{\"id\":\"a\",\"status\":\"restarted\"}\n", "{\"id\":\"b\",\"status\":\"failed\"}\n"),
             1,
         );
-        let err = client.install_host_update(client.check_host_update().unwrap()).unwrap_err().to_string();
+        assert_eq!(client.install_host_software(client.check_host_update().unwrap(), None).unwrap(), "Updated");
+        let err = client.restart_stale_agents().unwrap_err().to_string();
         assert!(err.contains("mu update completed") && err.contains("Restarted 1 stale agent, 1 failed"), "{err}");
         assert_eq!(
             seen.lock().unwrap().commands,

@@ -5,23 +5,33 @@ final class AgentLifecycleUITests: XCTestCase {
         let app = sample()
         let updates = app.buttons["hostUpdates"]
         XCTAssertTrue(updates.waitForExistence(timeout: 10))
-        let badge = expectation(for: NSPredicate(format: "value == 'Update available'"), evaluatedWith: updates)
+        let badge = expectation(for: NSPredicate(format: "value == '3 updates available'"), evaluatedWith: updates)
         wait(for: [badge], timeout: 10)
         updates.tap()
-        let install = app.buttons["Install Update"]
-        XCTAssertTrue(install.waitForExistence(timeout: 5))
+        let table = app.tables["softwareUpdates"]
+        XCTAssertTrue(table.waitForExistence(timeout: 5))
+        XCTAssertTrue(table.cells["software-mu"].exists)
+        XCTAssertTrue(table.cells["software-claude"].exists)
+        XCTAssertTrue(table.cells["software-codex"].exists)
+        XCTAssertTrue(table.cells["software-antigravity"].exists)
+        let updateAll = app.buttons["updateAllSoftware"]
+        XCTAssertTrue(updateAll.waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "45-host-update"
         shot.lifetime = .keepAlways
         add(shot)
-        install.tap()
-        XCTAssertTrue(app.staticTexts["Update complete"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(
-            format: "label CONTAINS 'Restarted 2' AND label CONTAINS '3 waiting'"
-        )).firstMatch.exists)
-        app.buttons["Check Again"].tap()
-        XCTAssertTrue(app.staticTexts["mu is up to date"].waitForExistence(timeout: 10))
-        XCTAssertFalse(install.exists)
+        updateAll.tap()
+        let alert = app.alerts["Install software updates?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["Update All"].tap()
+        XCTAssertTrue(table.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS 'Restarted 4' AND label CONTAINS '3 waiting'"
+        )).firstMatch.waitForExistence(timeout: 10))
+        table.cells["checkUpdatesAgain"].tap()
+        XCTAssertTrue(table.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS 'Up to date'"
+        )).firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(updateAll.exists)
     }
 
     func testCompactAgentGroups() {

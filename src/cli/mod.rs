@@ -95,7 +95,7 @@ pub enum Sub {
         #[arg(long, value_name = "omp|pi", num_args = 0..=1, conflicts_with_all = ["check", "force", "tag"])]
         upstream: Option<Option<String>>,
         /// Run the configured CLI's own updater, leaving mu alone.
-        #[arg(long, value_parser = ["claude", "antigravity"], conflicts_with_all = ["check", "force", "tag", "upstream"])]
+        #[arg(long, value_parser = ["claude", "codex", "antigravity"], conflicts_with_all = ["check", "force", "tag", "upstream"])]
         runtime: Option<String>,
     },
     /// Provider API keys and the ChatGPT sign-in: `mu auth add|login|logout|list|rm|test`. A provider
