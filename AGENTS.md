@@ -6,6 +6,8 @@ Rust coding agent. Toolchain (with rustfmt and clippy) is pinned in `rust-toolch
 
 Never report a `-p <crate>` failure as pre-existing without verifying or fixing it.
 
+For user-visible changes to iOS, desktop or terminal, run `skill://ux-review` before calling the change done. Review the rendered workflow against `DESIGN.md` (“Client interfaces”), not just the diff.
+
 Every worktree builds into its own `target/`; never share a target dir between worktrees. `scripts/start.sh` sets up sccache for the new worktree in its git-ignored `.cargo/local.toml`. Everything that changes what is built lives in tracked files (the dev profile, `.cargo/config.toml`), never in a CI environment or a wrapper. A worktree with an untracked `.cargo/config.toml` that blocks a rebase: `mv .cargo/config.toml .cargo/local.toml` first. A worktree with a `target` symlink into `.mu-target`: `rm` the symlink.
 
 PR checks test the merge with `main`. For failures outside the diff, compare with CI on the tested base commit before attributing them to the PR.

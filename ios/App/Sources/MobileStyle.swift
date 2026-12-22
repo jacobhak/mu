@@ -122,6 +122,21 @@ struct WorkTiming: Equatable {
     deinit { timer?.invalidate() }
 }
 
+final class ElapsedHeaderRow: UIStackView {
+    init(header: UIView, elapsed: ElapsedLabel) {
+        super.init(frame: .zero)
+        elapsed.setContentHuggingPriority(.required, for: .horizontal)
+        elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addArrangedSubview(header)
+        addArrangedSubview(elapsed)
+        axis = .horizontal
+        spacing = 8
+        alignment = .center
+    }
+
+    required init(coder: NSCoder) { fatalError() }
+}
+
 final class ElapsedLabel: UILabel {
     private var timing: WorkTiming?
     private weak var clock: ElapsedClock?

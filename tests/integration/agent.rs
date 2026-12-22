@@ -27,11 +27,14 @@ const ANSWER: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"
     event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
 fn serve(replies: Vec<Reply>) -> String {
+    serve_recording(replies).0
+}
+
+fn serve_recording(replies: Vec<Reply>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         block_on(async move {
-            let (base, _) = fake_server(replies).await;
-            tx.send(base).unwrap();
+            tx.send(fake_server(replies).await).unwrap();
             std::future::pending::<()>().await;
         })
     });
@@ -1665,7 +1668,10 @@ struct Far {
 
 impl Far {
     fn new() -> Far {
-        let (remote, cwd) = fixture();
+        Far::over(fixture())
+    }
+
+    fn over((remote, cwd): (mu_testutil::TempDir, mu_testutil::TempDir)) -> Far {
         let client = mu_testutil::tmp();
         let dir = mu_testutil::tmp();
         let script = format!(
@@ -1727,6 +1733,37 @@ fn the_ui_attaches_over_a_command_link_detaches_and_rejoins() {
     assert_eq!(far.agents().len(), 1);
     again.command("/detach");
     assert!(again.wait_exit().success());
+}
+
+#[test]
+fn a_chosen_model_answers_before_and_after_the_ui_rejoins() {
+    let (base, seen) = serve_recording(vec![sse(ANSWER), sse(&ANSWER.replace("hello from the fake", "second reply"))]);
+    let far = Far::over((home_with_key(&base), mu_testutil::tmp()));
+    let agent = far.start(&[]);
+    let mut term = Term::spawn(far.mu(&agent.session));
+    wait_until("the agent to have a client", || far.client_host().is_some());
+
+    term.command("/model anthropic/claude-haiku-5-5");
+    term.command("first question");
+    term.wait_for("hello from the fake");
+    term.command("/detach");
+    assert!(term.wait_exit().success(), "{}", term.text());
+    wait_until("the client to leave", || far.client_host().is_none());
+
+    let mut again = Term::spawn(far.mu(&agent.session));
+    wait_until("the second client", || far.client_host().is_some());
+    again.wait_for("first question");
+    again.command("second question");
+    again.wait_for("second reply");
+    again.command("/detach");
+    assert!(again.wait_exit().success(), "{}", again.text());
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap()["model"], "claude-haiku-5-5");
+    }
 }
 
 #[test]

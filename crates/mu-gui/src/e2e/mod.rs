@@ -4,10 +4,11 @@
 //! assert what a user sees, not model state over a fake.
 //!
 //! `scripts/gui-checks.sh` builds `mu` first and passes it as `MU_BIN`; run by hand, `target/debug/mu` is used and
-//! must be built (`cargo build -p mu`). Every wait is bounded (`WAIT`), so a hang fails the test instead of the job.
+//! must be built (`cargo build -p mu`).
 //! The environment is the process's, so the tests run one at a time (`Env`).
 
 mod journeys;
+mod layout;
 mod tree_spend;
 
 use crate::launch::{self, AgentRow};
@@ -20,10 +21,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, Instant};
-
-/// The longest any wait lasts.
-pub const WAIT: Duration = Duration::from_secs(10);
+use std::time::Duration;
 
 /// What the fake model says to a request: its body, as the model API would receive it.
 pub type Say = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -444,32 +442,27 @@ fn mu_bin() -> PathBuf {
     built.canonicalize().expect("mu's path")
 }
 
-/// Lets the window of `owner` run until `done` holds, at most `limit`: each look runs what is queued and draws a
-/// frame, and between looks real time passes (and the test executor's clock with it) for what other threads and
-/// timers answer. Panics saying `what` and `why` otherwise.
+/// Bound stalled journeys by frames, not the machine's speed. GPUI timers use the simulated clock;
+/// real host processes and I/O threads run independently of it.
 pub fn poll<T>(
     owner: &mut T,
     window: fn(&mut T) -> &mut VisualTestContext,
-    limit: Duration,
     what: &str,
     mut done: impl FnMut(&mut T) -> bool,
     why: impl Fn(&mut T) -> String,
 ) {
-    let end = Instant::now() + limit;
-    let mut last = Instant::now();
-    loop {
+    const MAX_FRAMES: usize = 1024;
+    for _ in 0..MAX_FRAMES {
         let vcx = window(owner);
         vcx.run_until_parked();
         vcx.update(|window, cx| window.draw(cx).clear(cx));
         if done(owner) {
             return;
         }
-        assert!(Instant::now() < end, "timed out after {limit:?} waiting for {what}\n{}", why(owner));
-        std::thread::sleep(Duration::from_millis(20));
-        let now = Instant::now();
-        window(owner).executor().advance_clock(now - last);
-        last = now;
+        std::thread::yield_now();
+        window(owner).executor().advance_clock(Duration::from_millis(16));
     }
+    panic!("still waiting for {what} after {MAX_FRAMES} frames\n{}", why(owner));
 }
 
 /// The running app: its window, its shell, and the context to drive it.
@@ -525,9 +518,14 @@ impl App {
         self.shell.read_with(&self.vcx, |s, _| s.session_views().into_iter().last().expect("a session tile"))
     }
 
-    /// Lets the window run until `done` holds, at most `WAIT`; panics saying `what` otherwise.
     pub fn wait_for(&mut self, what: &str, done: impl FnMut(&mut Self) -> bool) {
-        poll(self, |app| &mut app.vcx, WAIT, what, done, Self::describe);
+        poll(self, |app| &mut app.vcx, what, done, Self::describe);
+    }
+
+    /// Fixture changes must not depend on the source worker's retry backoff.
+    pub fn refresh_sources(&mut self, what: &str, done: impl FnMut(&mut Self) -> bool) {
+        self.shell.read_with(&self.vcx, |s, cx| s.hub().read(cx).refresh_sources());
+        self.wait_for(what, done);
     }
 
     /// Runs everything that is queued, background work included, and draws a frame: what a check that nothing more

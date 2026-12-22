@@ -143,6 +143,30 @@ mod tests {
         Keymap::defaults()
     }
 
+    #[test]
+    fn the_composer_stays_inside_the_terminal_for_long_wide_and_multiline_input() {
+        let inputs = [
+            String::new(),
+            "a question".to_string(),
+            "word ".repeat(60),
+            "x".repeat(300),
+            "日本語のとても長い質問です。".repeat(8),
+            "first line\n\nthird line after a blank one\n".repeat(3),
+        ];
+        for w in crate::layout_check::WIDTHS {
+            // Text one short of, exactly at and one past a full row: the cursor then takes its own row.
+            let avail = w - super::draw::PAD - super::draw::PREFIX_W;
+            let edge = [avail - 1, avail, avail + 1].map(|n| "x".repeat(n));
+            for text in inputs.iter().chain(&edge) {
+                let mut c = Composer::new(None);
+                c.set_text(text);
+                let (lines, cursor) = render(&c, w);
+                crate::layout_check::assert_fits("the composer", &lines, w);
+                crate::layout_check::assert_cursor_inside("the composer", &lines, cursor, w);
+            }
+        }
+    }
+
     fn press(c: &mut Composer, code: KeyCode, mods: KeyModifiers) -> Action {
         c.on_key(key(code, mods), false, &[], &km())
     }

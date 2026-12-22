@@ -577,12 +577,7 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         row.isUserInteractionEnabled = false
         row.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(row)
-        elapsed.setContentHuggingPriority(.required, for: .horizontal)
-        elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let stack = UIStackView(arrangedSubviews: [header, elapsed])
-        stack.axis = .horizontal
-        stack.spacing = 8
-        stack.alignment = .center
+        let stack = ElapsedHeaderRow(header: header, elapsed: elapsed)
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(stack)
 

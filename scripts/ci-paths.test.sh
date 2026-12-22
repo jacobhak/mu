@@ -81,9 +81,9 @@ assert_paths "ios/rust/Cargo.lock" \
   "core=false gui=false gui_ui=false bundle=false scripts=false iphone=true iphone_rust=true" \
   "ios/rust/Cargo.lock"
 
-assert_paths "simulator build" \
-  "core=false gui=false gui_ui=false bundle=false scripts=true iphone=true iphone_rust=false" \
-  "ios/scripts/build.sh"
+for path in ios/scripts/build.sh ios/scripts/uitest.sh ios/scripts/real-host-uitest.sh; do
+  assert_paths "$path" "core=false gui=false gui_ui=false bundle=false scripts=true iphone=true iphone_rust=false" "$path"
+done
 
 assert_paths "transitive mobile dependency checks rust only" \
   "core=true gui=false gui_ui=false bundle=false scripts=false iphone=false iphone_rust=true" \

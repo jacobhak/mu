@@ -225,7 +225,7 @@ final class ComposerDecisionsUITests: XCTestCase {
         let stop = app.buttons["interrupt"]
         XCTAssertTrue(attach.isHittable && send.isHittable && stop.isHittable)
         XCTAssertEqual(send.frame.width, send.frame.height, accuracy: 1, "Send is not round: \(send.frame)")
-        XCTAssertLessThanOrEqual(stop.frame.maxY, input.frame.minY, "Stop crowds the draft")
+        XCTAssertGreaterThanOrEqual(stop.frame.minY, input.frame.maxY - 1, "Stop crowds the draft")
         XCTAssertGreaterThan(input.frame.width, app.tables["transcript"].frame.width * 0.6, "controls crowd the draft: \(input.frame)")
         for id in ["queueAfterTurn", "mode"] {
             XCTAssertFalse(app.buttons[id].exists, "\(id) is still outside the menu")

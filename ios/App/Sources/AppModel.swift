@@ -68,6 +68,9 @@ final class AppModel {
     /// Smoke runs use an ephemeral key and never touch the Keychain.
     var isEphemeral: Bool {
         #if DEBUG
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["MU_SIM_IDENTITY"] != nil { return true }
+        #endif
         return ProcessInfo.processInfo.arguments.contains("-MuSmoke")
         #else
         return false
@@ -103,6 +106,12 @@ final class AppModel {
 
     // Generates only when the Keychain has no identity; an unreadable one is an error, never regenerated.
     private func loadClient() throws -> MobileClient {
+        #if DEBUG && targetEnvironment(simulator)
+        if let key = ProcessInfo.processInfo.environment["MU_SIM_IDENTITY"], var data = Data(base64Encoded: key) {
+            defer { data.wipe() }
+            return try MobileClient.fromKey(data: data, passphrase: nil)
+        }
+        #endif
         if isEphemeral { return try MobileClient() }
         if var stored = try IdentityStore.load() {
             defer { stored.wipe() }

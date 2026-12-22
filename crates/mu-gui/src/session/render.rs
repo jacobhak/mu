@@ -6,8 +6,11 @@ use mu_base::config::AskLayout;
 
 #[cfg(test)]
 impl SessionView {
-    pub(crate) fn history_scroll_target(&self) -> (gpui::Point<gpui::Pixels>, gpui::Pixels) {
-        (self.list.viewport_bounds().center(), self.list.max_offset_for_scrollbar().y)
+    pub(crate) fn history_scroll_target(&self) -> Option<(gpui::Point<gpui::Pixels>, gpui::Pixels)> {
+        if self.paging || self.agent.catching_up {
+            return None;
+        }
+        Some((self.list.viewport_bounds().center(), self.list.max_offset_for_scrollbar().y))
     }
 }
 

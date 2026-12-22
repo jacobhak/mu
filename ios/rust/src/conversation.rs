@@ -370,7 +370,7 @@ impl MobileClient {
     }
 
     /// Every model the host lists, to pick one for this session.
-    pub fn model_choices(&self, _cwd: String) -> Result<Vec<ModelChoice>, MobileError> {
+    pub fn model_choices(&self) -> Result<Vec<ModelChoice>, MobileError> {
         let rows: ModelRows = self.host_answer(MODEL_ROWS, Value::Null)?;
         Ok(rows.rows.into_iter().map(|r| ModelChoice { detail: detail(&r.kind), id: r.id }).collect())
     }
@@ -902,7 +902,7 @@ mod tests {
         assert!(matches!(&commands[1], Command::SetModel(m) if m == "local/tiny"));
         assert!(client.set_thinking("loud".into()).is_err() && client.set_model("  ".into()).is_err());
         assert_eq!(client.thinking_levels().len(), 6);
-        let models = client.model_choices(String::new()).unwrap();
+        let models = client.model_choices().unwrap();
         assert_eq!(
             models.iter().map(|m| (m.id.as_str(), m.detail.as_str())).collect::<Vec<_>>(),
             [("anthropic/claude-sonnet-5-5", "anthropic"), ("local/tiny", "listed")]

@@ -666,6 +666,14 @@ mod tests {
     const LEFT: &[&str] = &["pi", "model", "path", "git", "context_pct", "cost"];
 
     #[test]
+    fn the_status_line_never_outgrows_the_terminal() {
+        for w in crate::layout_check::WIDTHS {
+            let lines = render(&snap(), &env(LEFT, &["session_name"], Path::new("/home/u/code/mu")), w);
+            crate::layout_check::assert_fits("the status line", &lines, w);
+        }
+    }
+
+    #[test]
     fn renders_segments_in_order_with_right_title() {
         let lines = render(&snap(), &env(LEFT, &["session_name"], Path::new("/home/u/code/mu")), 140);
         assert_eq!(lines.len(), 1);

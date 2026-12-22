@@ -838,18 +838,22 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         updateControls()
         attach()
         #if DEBUG
-        if AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuSeedAttachment") { seedAttachment() }
+        if AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuSeedAttachment") {
+            seedAttachment(wide: ProcessInfo.processInfo.arguments.contains("-MuSeedWideScreenshot"))
+        }
         #endif
     }
 
     #if DEBUG
     /// UI tests cannot drive the system photo picker: this puts a picture through the same attachment path.
-    private func seedAttachment() {
-        let size = CGSize(width: 1200, height: 800)
+    private func seedAttachment(wide: Bool) {
+        let size = wide ? CGSize(width: 1400, height: 600) : CGSize(width: 1200, height: 800)
+        let columns = Int(size.width) / 200
+        let rows = Int(size.height) / 200
         let image = UIGraphicsImageRenderer(size: size).image { context in
-            for column in 0..<6 {
-                for row in 0..<4 {
-                    UIColor(hue: CGFloat(column * 4 + row) / 24, saturation: 0.6, brightness: 0.9, alpha: 1).setFill()
+            for column in 0..<columns {
+                for row in 0..<rows {
+                    UIColor(hue: CGFloat(column * rows + row) / CGFloat(columns * rows), saturation: 0.6, brightness: 0.9, alpha: 1).setFill()
                     context.fill(CGRect(x: column * 200, y: row * 200, width: 200, height: 200))
                     ("\(column + 1)-\(row + 1)" as NSString).draw(
                         at: CGPoint(x: column * 200 + 60, y: row * 200 + 80),
@@ -2192,7 +2196,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func chooseModel() {
         guard controlling else { return }
-        let dir = cwd
         guard presentedViewController == nil else { return }
         let current = snap?.modelId ?? ""
         let picker = PickerViewController(
@@ -2205,7 +2208,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         picker.showLoading()
         presentSheet(picker, from: self)
-        model.call({ try $0.modelChoices(cwd: dir) }) { [weak picker] result in
+        model.call({ try $0.modelChoices() }) { [weak picker] result in
             switch result {
             case .failure(let error):
                 picker?.setMessage("Models unavailable: \(inspectionMessage(error))")

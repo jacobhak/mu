@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(test)]
 use mu_testutil::{Reply, fake_server, tmp, wait_until};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Server as _, Session, VerifiedPublicKey};
@@ -18,9 +19,29 @@ use tokio::process::{ChildStdin, Command};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::{MobileClient, Snapshot};
+use crate::MobileClient;
+#[cfg(test)]
+use crate::Snapshot;
 
-use crate::agent_test::ANSWER;
+pub(crate) const ANSWER: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"m1"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"from the agent"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":2}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
 
 const USER: &str = "tester";
 
@@ -278,7 +299,7 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
     let commands = client.slash_suggestions(home.display().to_string());
     assert!(commands.iter().any(|s| s.name == "retry" && s.available));
     assert!(commands.iter().any(|s| s.name == "theme" && !s.available));
-    client.model_choices(home.display().to_string()).unwrap();
+    client.model_choices().unwrap();
     assert!(client.run_slash("/definitely-not-a-command".into(), home.display().to_string()).is_err());
 
     client.suspend().unwrap();
@@ -341,7 +362,7 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
 }
 
 /// Two isolated mu homes behind two loopback SSH servers and one scripted model, as a phone sees two saved hosts.
-mod real_hosts {
+pub(crate) mod real_hosts {
     use super::*;
 
     /// A scripted Anthropic endpoint that picks each reply from the request body, because mu also sends title
@@ -386,6 +407,7 @@ mod real_hosts {
         base
     }
 
+    #[cfg(test)]
     fn tool_use(command: &str) -> String {
         let start = json!({"type": "content_block_start", "index": 0,
             "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}});
@@ -432,7 +454,11 @@ mod real_hosts {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(agent.stdout.take().unwrap()).lines();
-        let first = timeout(Duration::from_secs(30), lines.next_line()).await.unwrap().unwrap().unwrap();
+        let first = timeout(Duration::from_secs(30), lines.next_line())
+            .await
+            .expect("mu agent startup timed out")
+            .unwrap()
+            .expect("mu agent exited before reporting its session");
         env.agent = serde_json::from_str::<Value>(&first).unwrap()["session"].as_str().unwrap().to_owned();
         (agent, lines)
     }
@@ -456,6 +482,7 @@ mod real_hosts {
         (port, pin, task)
     }
 
+    #[cfg(test)]
     fn screen(t: &crate::terminal::TerminalState) -> String {
         t.screen
             .iter()
@@ -466,6 +493,31 @@ mod real_hosts {
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn with_simulator_host(home: &std::path::Path, run: impl FnOnce(u16, String, String, MobileClient)) {
+        let rt = runtime();
+        let bin = std::env::var_os("MU_TEST_BINARY").expect("MU_TEST_BINARY");
+        let client = MobileClient::new().unwrap();
+        let mut env = env(&bin, home, &client);
+        let base = rt.block_on(model(|req| {
+            let (_, body) = req.split_once("\r\n\r\n").unwrap();
+            let request: Value = serde_json::from_str(body).unwrap();
+            let id = request["model"].as_str().unwrap();
+            let turn = if body.contains("and again") { "second" } else { "first" };
+            ANSWER.replace("from the agent", &format!("{turn} model: {id}"))
+        }));
+        point_at(home, &base);
+        // The agent can use the project, but the SSH login only allows host calls from home.
+        let project = home.join("worktree");
+        std::fs::create_dir(&project).unwrap();
+        let (mut child, _lines) = rt.block_on(agent(&mut env, &project));
+        let id = env.agent.clone();
+        let (port, pin, service) = serve(&rt, Arc::new(env));
+        run(port, pin, id, client);
+        service.abort();
+        rt.block_on(child.kill()).unwrap();
     }
 
     #[test]

@@ -188,12 +188,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         detail.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 20, bottom: 6, trailing: 8)
         detail.addArrangedSubview(body)
         elapsed.accessibilityIdentifier = "toolElapsed"
-        elapsed.setContentHuggingPriority(.required, for: .horizontal)
-        elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let headerRow = UIStackView(arrangedSubviews: [header, elapsed])
-        headerRow.axis = .horizontal
-        headerRow.spacing = 8
-        headerRow.alignment = .center
+        let headerRow = ElapsedHeaderRow(header: header, elapsed: elapsed)
         let stack = UIStackView(arrangedSubviews: [headerRow, detail])
 
         stack.axis = .vertical

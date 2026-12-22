@@ -55,7 +55,7 @@ fn rig<'a>(cx: &'a mut TestAppContext, world: Arc<World>, numbers: &[u64]) -> (R
 
 /// Lets the window and the GitHub threads run until `done`, within a bound.
 fn wait_for(vcx: &mut VisualTestContext, what: &str, done: impl FnMut(&mut VisualTestContext) -> bool) {
-    poll(vcx, |vcx| vcx, Duration::from_secs(20), what, done, |_| String::new());
+    poll(vcx, |vcx| vcx, what, done, |_| String::new());
 }
 
 fn loaded(rig: &Rig, vcx: &mut VisualTestContext) {

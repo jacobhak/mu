@@ -258,6 +258,13 @@ Non-goal: running pi or omp TypeScript extensions.
 `mu-bench` (`crates/mu-bench`) runs scripted sessions against a fake model and reports private memory after
 each turn, split by region, and compares other harnesses; `check` is its pass/fail gate (`crates/mu-bench/README.md`).
 
+## Client interfaces
+
+- Give each action one home at the scope it affects: host, session or item. A shortcut or a second entry point should lead to the same action, not a second set of controls to maintain.
+- Protect space for the conversation and draft. Keep routine metadata beside the content it describes. Prefer an indicator with an accessible name to a second line announcing progress. Keep failures and recovery actions explicit.
+- Start with the controls needed for the current task. Put details and occasional actions one step away. Before adding a persistent control, check whether one can go away.
+- Share layout and interaction rules within each client. Preserve the behaviour across clients, not the arrangement of widgets. Narrow windows, large text and the on-screen keyboard must leave the primary action reachable.
+
 ## Desktop app
 
 - A separate binary, `mu-gui` (GPUI with gpui-component): a `.app` on macOS, a binary and a `.desktop` file on Linux. `mu` stays free of the GUI stack. Builds are ad-hoc signed until a Developer ID exists.

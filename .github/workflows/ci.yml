@@ -263,7 +263,7 @@ jobs:
         run: |
           rustup target add aarch64-apple-ios-sim
           cargo check --manifest-path ios/rust/Cargo.toml --target aarch64-apple-ios-sim --locked
-      - name: exercise mobile transcript parity
+      - name: exercise mobile layout, transcript parity and real-host model selection
         if: steps.paths.outputs.iphone == 'true'
         env:
           MU_UITEST_REUSE_SIM: "1"
@@ -271,12 +271,18 @@ jobs:
           MU_UITEST_PARALLEL: "2"
         run: |
           rustup target add aarch64-apple-ios-sim
-          ios/scripts/uitest.sh iphone ConversationFlowUITests ConversationFlowArtifactsUITests
+          ios/scripts/real-host-uitest.sh LayoutUITests ConversationFlowUITests ConversationFlowArtifactsUITests \
+            ComposerFlowUITests/testDraftLaunchStartsCleanlyWithoutRedundantControls \
+            ComposerDecisionsUITests/testBusyComposerKeepsSelectorsBelowDraft \
+            ReviewFeedbackUITests/testUsageAndFilePreview
           tests=$(grep -oE 'ConversationFlowUITests\.test[[:alnum:]_]+' docs/design/ios-actions.md | sort -u)
           for test in $tests; do
             method=${test#*.}
             grep -Eq "(ConversationFlowUITests ${method}\]|\.${method}\(\))' passed" ios/build/uitest/result.txt
           done
+          ios/scripts/uitest.sh ipad LayoutUITests/testPreviewStaysInTheReadingColumn \
+            LayoutUITests/testHostActionsLeaveRoomForTheListTitle \
+            ConversationFlowArtifactsUITests/testWideScreenshotThumbnailUsesActualAspect
       - name: save iOS Rust target snapshot
         if: success() && (steps.paths.outputs.iphone == 'true' || steps.paths.outputs.iphone_rust == 'true')
         run: scripts/ci-mac-target.sh save ios

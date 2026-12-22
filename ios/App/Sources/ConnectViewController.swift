@@ -406,6 +406,15 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         AppModel.shared.leaveSample()
         AppModel.shared.client?.disconnect()
         #if DEBUG && targetEnvironment(simulator)
+        if let endpoint = ProcessInfo.processInfo.environment["MU_REAL_HOST"] {
+            let fields = endpoint.split(separator: " ")
+            if fields.count == 3 {
+                host.text = "127.0.0.1"
+                user.text = "tester"
+                port.text = String(fields[0])
+                pin.text = String(fields[1])
+            }
+        }
         if !smokeStarted, let stage = UserDefaults.standard.string(forKey: "MuSampleSmoke") {
             smokeStarted = true
             SampleSmoke.run(from: self, stage: stage)
