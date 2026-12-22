@@ -8,6 +8,8 @@ pub(crate) mod golden;
 pub mod host;
 pub(crate) mod keymap;
 pub mod labels;
+#[cfg(test)]
+pub(crate) mod layout_check;
 pub(crate) mod panels;
 pub(crate) mod render;
 pub(crate) mod status;

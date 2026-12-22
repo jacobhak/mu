@@ -205,11 +205,11 @@ mod tests {
         assert!(!dirs.is_empty());
         let started = root.start_agent_with_options(cwd.clone(), None, None, None).unwrap();
         root.stop_agent(started.id).unwrap();
-        let files = root.outline(cwd.clone()).unwrap();
+        let files = root.outline(cwd).unwrap();
         let readme = files.iter().find(|f| f.name == "README.md").unwrap();
         assert!(root.read_file(readme.path.clone()).unwrap().text.unwrap().contains("Notes"));
         assert!(root.usage().unwrap().replies > 0);
-        assert!(root.model_choices(cwd).unwrap().len() >= 2);
+        assert!(root.model_choices().unwrap().len() >= 2);
     }
 
     #[test]
@@ -278,7 +278,7 @@ mod tests {
         let session = root.session_client().unwrap();
         session.attach("release-docs".into(), false).unwrap();
         until(&session, |s| s.ready);
-        let models = session.model_choices(String::new()).unwrap();
+        let models = session.model_choices().unwrap();
         assert!(models.len() > 40, "the whole catalogue is listed, not a prefix: {}", models.len());
         session.set_model("lab/model-57".into()).unwrap();
         assert_eq!(until(&session, |s| s.model_id == "lab/model-57").model, "Lab 57");

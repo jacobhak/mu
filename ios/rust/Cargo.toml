@@ -12,6 +12,7 @@ crate-type = ["staticlib", "lib"]
 
 [features]
 demo = []
+simulator-journey = ["tokio/process", "dep:mu-testutil"]
 bindgen = ["uniffi/cli"]
 
 [[bin]]
@@ -19,12 +20,19 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
+[[bin]]
+name = "real-host"
+path = "src/bin/real-host.rs"
+required-features = ["simulator-journey"]
+test = false
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
 mu-base = { path = "../../crates/mu-base" }
 mu-common = { path = "../../crates/mu-common" }
 mu-front = { path = "../../crates/mu-front" }
+mu-testutil = { path = "../../crates/mu-testutil", optional = true }
 rand = "0.10"
 russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "key-encryption"] }
 serde = { version = "1", features = ["derive"] }

@@ -3,6 +3,7 @@
 use super::*;
 use gpui::{TestAppContext, px};
 
+mod model_journey;
 mod role_failover;
 mod transcript_context;
 
@@ -1067,12 +1068,9 @@ fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the
     assert!(oldest > 1000, "attaching holds a tail of the turns, not all: from q{oldest}");
     assert!(app.vcx.read_entity(&view, |v, _| v.agent().earlier().is_some()), "the rest is on disk");
 
-    // reading back: wheel up over the transcript, a page at a time in front, until the window holds what browsing
-    // allows. A page is read once the reader is near the top and the tile's host answers, so each page is waited for
-    // by its effect (an older first turn) while the wheel keeps turning.
+    // Each scroll measures more of the virtual list. Stop sending input while a page is in flight.
     let wheel = |app: &mut App, toward_end: bool| {
-        // The transcript can be one of several tiles. Its measured extent changes as pages arrive.
-        let (position, extent) = app.vcx.read_entity(&view, |v, _| v.history_scroll_target());
+        let Some((position, extent)) = app.vcx.read_entity(&view, |v, _| v.history_scroll_target()) else { return };
         let dy = if toward_end { -extent } else { extent };
         app.vcx.simulate_event(gpui::ScrollEvent {
             position,
@@ -1087,8 +1085,11 @@ fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the
     let mut before = oldest;
     for _ in 0..200 {
         app.wait_for("an earlier page", |app| {
+            if held_turns(app, &view).0 < before {
+                return true;
+            }
             wheel(app, false);
-            held_turns(app, &view).0 < before
+            false
         });
         before = held_turns(&mut app, &view).0;
         if full(&mut app) {
@@ -1103,8 +1104,11 @@ fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the
 
     // back to the end: the window shrinks to its size again
     app.wait_for("the reader back at the end", |app| {
+        if app.vcx.read_entity(&view, |v, _| !v.agent().browsing()) {
+            return true;
+        }
         wheel(app, true);
-        app.vcx.read_entity(&view, |v, _| !v.agent().browsing())
+        false
     });
     app.wait_for("the window back to its size", |app| held_turns(app, &view).2 <= WINDOW_CAP_BYTES);
 }
@@ -1340,7 +1344,7 @@ fn a_new_draft_falls_back_to_this_machine_when_the_last_host_is_unlisted(cx: &mu
     assert_eq!(host(&app, &first), preferred);
 
     std::fs::write(&listing, format!("{other}\n")).unwrap();
-    app.wait_for("only the other remote to be listed", |app| {
+    app.refresh_sources("only the other remote to be listed", |app| {
         app.shell.read_with(&app.vcx, |s, _| s.remote_targets() == ["other"])
     });
     app.press("cmd-t");
@@ -1352,7 +1356,7 @@ fn a_new_draft_falls_back_to_this_machine_when_the_last_host_is_unlisted(cx: &mu
     );
 
     std::fs::write(&listing, format!("{other}\n{remote}\n")).unwrap();
-    app.wait_for("the preferred remote to return", |app| {
+    app.refresh_sources("the preferred remote to return", |app| {
         app.shell.read_with(&app.vcx, |s, _| s.remote_targets().len() == 2)
     });
     app.press("cmd-t");
@@ -1509,9 +1513,13 @@ fn the_sidebar_keeps_remote_agents_when_the_host_disconnects(cx: &mut TestAppCon
 
     view.update_in(&mut app.vcx, |_, _, cx| cx.emit(crate::session::SessionEvent::StopAgent));
     app.wait_for("the offline tile to close", |app| app.session().read_with(&app.vcx, |v, _| v.is_draft()));
+    let name = ("here".to_string(), id);
+    let pending = |app: &App| app.shell.read_with(&app.vcx, |s, cx| s.hub().read(cx).pending_stop(&name));
+    assert!(pending(&app));
     assert_eq!(env.agents().len(), 1, "the remote is still unreachable");
     std::fs::remove_file(offline).unwrap();
-    app.wait_for("the queued stop to reach the remote", |_| env.agents().is_empty());
+    app.refresh_sources("the queued stop to complete on reconnect", |app| reachable(app) && !pending(app));
+    assert!(env.agents().is_empty(), "the queued stop did not reach the remote");
     app.wait_for("a successful empty listing to clear the row", |app| reachable(app) && !shown(app).contains(&key));
 }
 
@@ -1544,28 +1552,28 @@ fn a_failed_source_keeps_only_its_own_sidebar_rows(cx: &mut TestAppContext) {
     let replacement = env.home.join("next-list");
     std::fs::write(&replacement, format!("{failed}\n{fresh}\n")).unwrap();
     std::fs::rename(&replacement, &failing).unwrap();
-    app.wait_for("the host failure to leave its row unlisted", |app| {
+    app.refresh_sources("the host failure to leave its row unlisted", |app| {
         !listed(app, "far/retained") && shown(app, "far/retained")
     });
 
     // Nonzero exit exercises the same capture result as a timeout, without waiting for the deadline.
     std::fs::remove_file(&failing).unwrap();
     std::fs::write(&healthy, "").unwrap();
-    app.wait_for("the failed command and the other command's empty listing", |app| {
+    app.refresh_sources("the failed command and the other command's empty listing", |app| {
         !listed(app, "near/fresh") && !shown(app, "near/cleared")
     });
     assert!(shown(&app, "far/retained"), "the source failure dropped an already retained row");
     assert!(shown(&app, "near/fresh"), "the source failure dropped a previously fresh row");
 
     std::fs::write(&failing, "").unwrap();
-    app.wait_for("successful empty output to replace the failed source's history", |app| {
+    app.refresh_sources("successful empty output to replace the failed source's history", |app| {
         !shown(app, "far/retained") && !shown(app, "near/fresh")
     });
 
     std::fs::write(&failing, format!("{fresh}\n")).unwrap();
-    app.wait_for("the source's row to return", |app| listed(app, "near/fresh"));
+    app.refresh_sources("the source's row to return", |app| listed(app, "near/fresh"));
     std::fs::remove_file(&failing).unwrap();
-    app.wait_for("the row to be retained again", |app| !listed(app, "near/fresh") && shown(app, "near/fresh"));
+    app.refresh_sources("the row to be retained again", |app| !listed(app, "near/fresh") && shown(app, "near/fresh"));
     hub.update(&mut app.vcx, |h, cx| {
         h.configure(vec![command(&healthy)], Default::default(), cx);
         h.poll(cx);
@@ -2465,6 +2473,15 @@ fn opening_an_agent_shown_in_another_window_brings_that_window_forward(cx: &mut 
     app.wait_for("the first window to come forward", |app| app.vcx.update(|window, _| window.is_window_active()));
 }
 
+fn finish_turns_in_both_windows(app: &mut App, second: &mut App) {
+    let (first_view, second_view) = (app.session(), second.session());
+    second.wait_for("the second window's draft", |second| second.vcx.read_entity(&second_view, |v, _| v.is_draft()));
+    send(app, "hi");
+    send(second, "hi");
+    wait_for_reply(app, &first_view, "the first profile's completed reply", "hello from the fake");
+    wait_for_reply(second, &second_view, "the second profile's completed reply", "hello from the fake");
+}
+
 /// Quit stops the agents the app started under every profile a window is open on, each under its own.
 #[gpui::test]
 fn quit_stops_the_agents_of_every_open_profile(cx: &mut TestAppContext) {
@@ -2472,20 +2489,15 @@ fn quit_stops_the_agents_of_every_open_profile(cx: &mut TestAppContext) {
     let other = env.profile("other");
     let mut app = App::launch(cx);
     let mut second = app.open_window(cx, Some("other"));
-    let (first_view, second_view) = (app.session(), second.session());
-    second.wait_for("the second window's draft", |second| second.vcx.read_entity(&second_view, |v, _| v.is_draft()));
-    send(&mut app, "hi");
-    send(&mut second, "hi");
-    app.wait_for("an agent under each profile", |_| !env.agents().is_empty() && !env.agents_in(&other).is_empty());
-    app.wait_for("both replies", |app| {
-        second.vcx.update(|window, cx| window.draw(cx).clear(cx));
-        app.vcx.read_entity(&first_view, |v, _| v.transcript_text().contains("hello from the fake"))
-            && second.vcx.read_entity(&second_view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    finish_turns_in_both_windows(&mut app, &mut second);
+    for agents in [env.agents(), env.agents_in(&other)] {
+        assert_eq!(agents.len(), 1);
+        assert!(!agents[0].running && !agents[0].waiting, "Quit needs an idle agent: {agents:?}");
+    }
     app.press("cmd-q");
-    app.wait_for("both profiles' agents to be stopped", |_| {
-        env.agents().is_empty() && env.agents_in(&other).is_empty()
-    });
+    app.vcx.run_until_parked();
+    assert!(!app.vcx.has_pending_prompt(), "idle agents should not prompt on Quit");
+    assert!(env.agents().is_empty() && env.agents_in(&other).is_empty(), "Quit stops both profiles' agents");
     let (here, there) =
         (env.started(), crate::guard::background(|| launch::Started::load(&launch::Started::path(&other))));
     assert!(here.ids().is_empty() && there.ids().is_empty(), "{:?} {:?}", here.ids(), there.ids());
@@ -2498,16 +2510,7 @@ fn two_windows_on_two_profiles_come_back_after_a_quit(cx: &mut TestAppContext) {
     let other = env.profile("other");
     let mut app = App::launch(cx);
     let mut second = app.open_window(cx, Some("other"));
-    let (first_view, second_view) = (app.session(), second.session());
-    second.wait_for("the second window's draft", |second| second.vcx.read_entity(&second_view, |v, _| v.is_draft()));
-    send(&mut app, "hi");
-    send(&mut second, "hi");
-    app.wait_for("an agent under each profile", |_| !env.agents().is_empty() && !env.agents_in(&other).is_empty());
-    app.wait_for("both replies", |app| {
-        second.vcx.update(|window, cx| window.draw(cx).clear(cx));
-        app.vcx.read_entity(&first_view, |v, _| v.transcript_text().contains("hello from the fake"))
-            && second.vcx.read_entity(&second_view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
+    finish_turns_in_both_windows(&mut app, &mut second);
     let (here, there) = (env.agents().remove(0).id, env.agents_in(&other).remove(0).id);
     app.wait_for("both windows in windows.json", |_| {
         open_windows(&env).is_some_and(|f| {
@@ -2602,19 +2605,6 @@ fn window_profiles(cx: &mut TestAppContext) -> Vec<Option<String>> {
     cx.update(|cx| crate::windows::all(cx).iter().map(|e| e.home.profile().map(str::to_string)).collect())
 }
 
-/// Lets the app run until `done` holds, at most `WAIT`; for when no window is left to wait with.
-fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-    let end = Instant::now() + WAIT;
-    loop {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        assert!(Instant::now() < end, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// A file that lists windows only on other profiles restores them and adds none for the profile the environment names.
 #[gpui::test]
 fn a_launch_restores_the_windows_of_the_file_and_adds_none_for_the_environments_profile(cx: &mut TestAppContext) {
@@ -2677,14 +2667,13 @@ fn the_dock_icon_opens_a_window_on_the_profile_the_last_one_had(cx: &mut TestApp
     app.window.update(&mut app.vcx, |_, window, _| window.remove_window()).expect("the window closes");
     second.wait_for("the first window to go", |second| count_windows(second) == 1);
     second.window.update(&mut second.vcx, |_, window, _| window.remove_window()).expect("the window closes");
-    settle(cx, "windows.json to name the profile of the last window", |_| {
-        open_windows(&env).is_some_and(|f| f.windows.is_empty() && f.last() == Some(Some("other".to_string())))
-    });
+    cx.run_until_parked();
+    assert!(open_windows(&env).is_some_and(|f| f.windows.is_empty() && f.last() == Some(Some("other".to_string()))));
     assert!(window_profiles(cx).is_empty());
     assert!(hub.upgrade().is_some(), "the profile of the last window keeps its hub with no window open");
 
     cx.update(crate::app::reopen);
-    settle(cx, "the window of the Dock icon", |cx| window_profiles(cx).len() == 1);
+    cx.run_until_parked();
     assert_eq!(window_profiles(cx), [Some("other".to_string())]);
     let joined = cx.update(|cx| crate::windows::all(cx)[0].shell().map(|s| s.read(cx).hub().entity_id()));
     assert_eq!(joined, hub.upgrade().map(|h| h.entity_id()), "the new window joins the hub that stayed");

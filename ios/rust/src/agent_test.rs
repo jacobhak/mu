@@ -9,27 +9,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
-use crate::{Snapshot, wire};
-
-pub(crate) const ANSWER: &str = r#"event: message_start
-data: {"type":"message_start","message":{"id":"m1"}}
-
-event: content_block_start
-data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"from the agent"}}
-
-event: content_block_stop
-data: {"type":"content_block_stop","index":0}
-
-event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":2}}
-
-event: message_stop
-data: {"type":"message_stop"}
-
-"#;
+use crate::{Snapshot, live_test::ANSWER, wire};
 
 #[tokio::test]
 #[ignore = "requires MU_TEST_BINARY pointing to a built mu"]

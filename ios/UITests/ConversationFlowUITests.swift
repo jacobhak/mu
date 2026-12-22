@@ -105,7 +105,15 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
     }
 
     func testPromptImageOpensFromTranscript() {
-        app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSeedAttachment"]
+        checkPromptImage(wide: false, expectedAspect: 800.0 / 1200.0, shotName: "prompt-image")
+    }
+
+    func testWideScreenshotThumbnailUsesActualAspect() {
+        checkPromptImage(wide: true, expectedAspect: 600.0 / 1400.0, shotName: "prompt-image-wide")
+    }
+
+    private func checkPromptImage(wide: Bool, expectedAspect: CGFloat, shotName: String) {
+        app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSeedAttachment"] + (wide ? ["-MuSeedWideScreenshot"] : [])
         app.launch()
         let table = app.tables["transcript"]
         let send = app.buttons["send"]
@@ -116,6 +124,8 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertTrue(image.waitForExistence(timeout: 10))
         reveal(image, in: table)
         XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 10))
+        XCTAssertEqual(image.frame.height / image.frame.width, expectedAspect, accuracy: 0.03,
+                       "Thumbnail container must follow the image aspect, not a fixed ratio")
         if table.frame.width > 760 {
             XCTAssertEqual(image.frame.width, table.frame.width - 64, accuracy: 2)
             XCTAssertEqual(image.frame.midX, table.frame.midX, accuracy: 2)
@@ -123,7 +133,7 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
             XCTAssertEqual(dock.frame.midX, table.frame.midX, accuracy: 1)
             XCTAssertLessThan(dock.frame.width, image.frame.width)
         }
-        shot("prompt-image")
+        shot(shotName)
         image.tap()
         XCTAssertTrue(app.images["artifactImageView"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["removeFromPreview"].exists)

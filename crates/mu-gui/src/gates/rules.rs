@@ -841,6 +841,26 @@ fn a_masked_composer_draws_bullets_before_it_reaches_the_engine() {
 }
 
 #[test]
+fn journeys_wait_for_state_not_wall_time() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    super::walk(&root.join("src/e2e"), &mut files, false);
+    assert!(!files.is_empty());
+    let mut violations = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let src = Source::parse(path.strip_prefix(root).unwrap().to_str().unwrap(), &text);
+        for (i, line) in src.code.lines().enumerate() {
+            let code: String = line.split_whitespace().collect();
+            if ["sleep(", "sleep_until(", "Instant::now()+", ".elapsed()"].iter().any(|s| code.contains(s)) {
+                violations.push(format!("{}:{}: {}", src.path, i + 1, src.raw[i].trim()));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "drive the event and wait for its effect:\n{}", violations.join("\n"));
+}
+
+#[test]
 fn the_crate_has_source_to_scan() {
     assert!(sources().len() > 40, "the gates found {} files", sources().len());
 }

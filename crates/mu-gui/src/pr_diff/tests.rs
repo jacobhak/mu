@@ -5,7 +5,6 @@ use gpui::{TestAppContext, VisualTestContext, div};
 use mu_github::fake::{Fake, Resp};
 use mu_github::{Client, Token};
 use serde_json::json;
-use std::time::Duration;
 
 fn run(tile: &Entity<PrDiff>, cx: &mut VisualTestContext, action: Action) {
     tile.update_in(cx, |tile, window, cx| tile.action(action, window, cx));
@@ -118,14 +117,7 @@ fn viewed_success_advances_and_a_stale_scope_response_cannot_replace_the_patch(c
     });
     let tile = host.read_with(vcx, |host, _| host.pr_diff().unwrap());
     let wait = |vcx: &mut VisualTestContext, what, done: fn(&PrDiff) -> bool| {
-        poll(
-            vcx,
-            |vcx| vcx,
-            Duration::from_secs(20),
-            what,
-            |vcx| tile.read_with(vcx, |tile, _| done(tile)),
-            |_| String::new(),
-        );
+        poll(vcx, |vcx| vcx, what, |vcx| tile.read_with(vcx, |tile, _| done(tile)), |_| String::new());
     };
     wait(vcx, "files and viewed state", |tile| tile.viewed_reason().is_none());
     vcx.update(|window, cx| window.draw(cx).clear(cx));
@@ -221,14 +213,7 @@ fn keyboard_range_comment_stays_pending_until_the_review_is_submitted(cx: &mut T
     });
     let tile = host.read_with(vcx, |host, _| host.pr_diff().unwrap());
     let wait = |vcx: &mut VisualTestContext, what, done: fn(&PrDiff) -> bool| {
-        poll(
-            vcx,
-            |vcx| vcx,
-            Duration::from_secs(20),
-            what,
-            |vcx| tile.read_with(vcx, |tile, _| done(tile)),
-            |_| String::new(),
-        );
+        poll(vcx, |vcx| vcx, what, |vcx| tile.read_with(vcx, |tile, _| done(tile)), |_| String::new());
     };
     let draw = |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.draw(cx).clear(cx));
     wait(vcx, "files to load", |tile| tile.files.len() == 4);
@@ -363,7 +348,6 @@ fn expanding_hunk_gap_fetches_file_once_and_blocks_comments_on_expanded_context(
     poll(
         vcx,
         |w| w,
-        Duration::from_secs(3),
         "files loaded",
         |vcx| tile.read_with(vcx, |t, _| !t.loading && !t.files.is_empty()),
         |_| "files never loaded".into(),
@@ -376,7 +360,6 @@ fn expanding_hunk_gap_fetches_file_once_and_blocks_comments_on_expanded_context(
     poll(
         vcx,
         |w| w,
-        Duration::from_secs(3),
         "file contents loaded",
         |vcx| tile.read_with(vcx, |t, _| t.file_loading.is_none() && !t.file_contents.is_empty()),
         |_| "file contents never loaded".into(),
@@ -497,7 +480,6 @@ fn deep_link_split_find_copy_filter_full_file_and_single_or_file_comments(cx: &m
     poll(
         vcx,
         |w| w,
-        Duration::from_secs(3),
         "files loaded and target focused",
         |vcx| tile.read_with(vcx, |t, _| !t.loading && t.files.len() == 2 && t.area == Area::Patch),
         |_| "files never loaded".into(),
@@ -531,7 +513,6 @@ fn deep_link_split_find_copy_filter_full_file_and_single_or_file_comments(cx: &m
     poll(
         vcx,
         |w| w,
-        Duration::from_secs(3),
         "full file loaded",
         |vcx| tile.read_with(vcx, |t, _| t.patch.full_file && t.patch.row_count() == 3),
         |_| "full file never loaded".into(),
@@ -550,7 +531,6 @@ fn deep_link_split_find_copy_filter_full_file_and_single_or_file_comments(cx: &m
     poll(
         vcx,
         |w| w,
-        Duration::from_secs(3),
         "pending comment edited",
         |vcx| pending_edits.load(std::sync::atomic::Ordering::SeqCst) == 1 && tile.read_with(vcx, |t, _| !t.writing),
         |_| "pending comment never edited".into(),
@@ -567,7 +547,6 @@ fn deep_link_split_find_copy_filter_full_file_and_single_or_file_comments(cx: &m
     poll(
         vcx,
         |w| w,
-        Duration::from_secs(3),
         "single file comment posted",
         |vcx| single_posts.load(std::sync::atomic::Ordering::SeqCst) == 1 && tile.read_with(vcx, |t, _| !t.writing),
         |_| "single file comment never posted".into(),
@@ -587,7 +566,6 @@ fn deep_link_split_find_copy_filter_full_file_and_single_or_file_comments(cx: &m
     poll(
         vcx,
         |w| w,
-        Duration::from_secs(3),
         "single line comment posted",
         |vcx| single_posts.load(std::sync::atomic::Ordering::SeqCst) == 2 && tile.read_with(vcx, |t, _| !t.writing),
         |_| "single line comment never posted".into(),

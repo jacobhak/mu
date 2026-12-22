@@ -4,6 +4,8 @@
 
 use super::agent::Agent;
 use crate::golden;
+use crate::layout_check::{WIDTHS, assert_wraps_whole};
+use crate::text::line::Line;
 use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
 use mu_front::agent_view::AgentView;
@@ -68,6 +70,10 @@ fn job(name: &str, kind: JobKind, state: SubagentState, task: &str) -> SubagentS
 }
 
 fn transcript(w: usize) -> String {
+    golden::lines_text(&transcript_lines(w))
+}
+
+fn transcript_lines(w: usize) -> Vec<Line> {
     let mut v = Agent::new(AgentView::new(true, false));
     let ev = |v: &mut Agent, e: AgentEvent| {
         v.on_event(e, w);
@@ -138,7 +144,14 @@ fn transcript(w: usize) -> String {
     ev(&mut v, AgentEvent::Notice("a notice\nover two lines".into()));
     ev(&mut v, AgentEvent::Error("provider failed: 529 overloaded\nrequest id req_123".into()));
     ev(&mut v, AgentEvent::TurnEnd { aborted: true });
-    golden::lines_text(&v.tr.pending)
+    v.tr.pending
+}
+
+#[test]
+fn wrapping_transcript_rows_preserves_their_text() {
+    for w in WIDTHS {
+        assert_wraps_whole("the transcript", &transcript_lines(w), w);
+    }
 }
 
 #[test]

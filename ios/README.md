@@ -117,6 +117,12 @@ The build script defaults to `iphonesimulator`. It builds the Rust library, gene
 
 `uitest.sh` drives the sample with XCUITest. On iPhone it types with the onscreen keyboard, checks answer visibility, cancels and completes swipes, sends a restored draft and exercises transcript tools, model search, modes, image zoom, queueing, approvals and job controls. On iPad it types in two visible sessions and sends one draft without clearing the other. Both check that four live background commands collapse to one row without obscuring the last reply. To focus a run, pass the device and a test class or method, e.g. `ios/scripts/uitest.sh iphone ComposerFlowUITests`.
 
+`real-host-uitest.sh` runs the composer against a real `mu` in a temporary profile over authenticated loopback SSH. The simulator gets a disposable identity and a prefilled Connect form. The test selects a model, sends a prompt, relaunches, reconnects and sends again. A local provider echoes the requested model on each turn. Pass `LayoutUITests` to also check the toolbar, composer and transcript geometry.
+
+```sh
+offload run --os macos --fetch ios/build/uitest/screenshots -- ios/scripts/real-host-uitest.sh
+```
+
 The smoke script creates temporary iPhone 17 and iPad Pro 11-inch (M5) simulators. Pass `iphone` or `ipad` for one device. It checks Keychain restoration and the offline sample entry, decision and follow-up. It then uses an ephemeral identity and a scripted loopback SSH server for these journeys:
 
 - SSH discovery, launch, attach, conversation, history, commands, question artifacts and diff inspection.
