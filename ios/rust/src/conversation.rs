@@ -117,8 +117,13 @@ pub struct ArtifactContent {
 fn unavailable(name: &str) -> String {
     match name {
         "detach" | "exit" | "quit" => "Use Detach in the toolbar.".into(),
+        "reconnect" => "Use Reconnect in the conversation when disconnected.".into(),
         "review" => "Use Changes to inspect the worktree. Plan review opens when the agent asks.".into(),
-        "open" | "reply" => "Use Files, Attach or Quote in the conversation.".into(),
+        "reply" => "Use Select and Quote in the conversation.".into(),
+        "todo" => "Use the progress button in the conversation.".into(),
+        "hotkeys" => "Open Settings > Hardware Shortcuts.".into(),
+        "theme" => "Not available on iPhone or iPad: open Settings > Appearance.".into(),
+        "remote" => "Connect directly to saved hosts from Agents, or edit remotes in Settings > Remotes.".into(),
         _ => "Not available on iPhone or iPad: use a desktop or terminal client.".into(),
     }
 }

@@ -37,6 +37,8 @@ mod work_inspection;
 #[cfg(test)]
 mod agent_test;
 #[cfg(test)]
+mod capability;
+#[cfg(test)]
 mod live_test;
 #[cfg(test)]
 mod parity;

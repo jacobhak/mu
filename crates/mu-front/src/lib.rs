@@ -10,6 +10,7 @@ pub mod attach;
 pub mod bell;
 pub mod block;
 pub mod cache;
+pub mod capability;
 pub mod child;
 pub mod commands;
 pub mod composer;
