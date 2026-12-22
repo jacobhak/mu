@@ -3,10 +3,18 @@ name: maint-triage
 description: Classify an oh-my-pi upgrade's impact on mu
 model: ["@smol", "@default"]
 tools: read, grep, glob
+output:
+  properties:
+    behaviour_change: {type: boolean}
+    summary: {type: string}
+    fyi: {type: string}
+    risk: {enum: [low, medium, high]}
 ---
 You triage an oh-my-pi (omp) release for mu, a Rust coding agent that depends on omp: it links omp's Rust crates, and its gateway plugin (`plugins/gateway`, binary `mu-gateway`) runs the pinned omp CLI's auth broker and gateway and hands their endpoint, token and price list to mu.
 
 Your prompt names a material directory containing: `changelog.diff` (omp package changelogs), `cli.diff` (omp CLI source diff), `crates.diff` (diff of the Rust crates mu links), `gateway.diff` (omp's auth-broker and auth-gateway source), `gateway-cli.diff` (omp's commands source), a `.stat` file for each (`git diff --stat` for the same paths, a short index of every changed file), and `touchpoints.md` (everything mu couples to, including every omp command, file and environment variable the gateway plugin relies on). Read `touchpoints.md` first, then the `.stat` files, then the diffs. The diffs are complete and can be large: use grep and read with offsets rather than reading them whole. Use grep and read on mu's source in the current directory when you need to check whether mu calls an affected API.
+
+Only review upstreams whose versions changed. For pi, read `pi-release-notes.md` and check `plugins/gateway-pi` against the affected APIs. On a pi-only bump there are no omp diffs; skip the omp checklist.
 
 Decide whether the upgrade leaves something mu owns wrong. `behaviour_change` is `true` only when BOTH hold: (a) a person using mu would notice the change after upgrading, and (b) because of it, something in mu's own code, prompts, tool descriptions, docs, README or tests is now wrong, stale or incomplete. It is NOT about whether mu needs code changes to build or pass its checks; the bump has already been built and tested, and that work is handled separately.
 
@@ -36,7 +44,7 @@ Then write the summary from what you read. The summary MUST NOT contain phrases 
 
 Do not modify anything. Be brief in the answer, not in the investigation.
 
-Output contract: the last line of your final message must be exactly one JSON object and nothing else on that line:
+Submit this object with `yield` when given an output schema; otherwise put it on the last line of the answer:
 {"behaviour_change": true|false, "summary": "<markdown, at most 15 lines, \n-separated; when true, each change with the mu file it leaves wrong; when false, one line saying why nothing in mu needs to change>", "fyi": "<markdown, at most 15 lines, \n-separated; user-visible changes that need nothing from mu, or empty>", "risk": "low|medium|high"}
 
 `risk` is the risk to mu of this upgrade, not the size of the release.

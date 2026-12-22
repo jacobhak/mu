@@ -13,13 +13,15 @@ mkdir -p "$out"
 
 if [ -n "$pi_old" ] && [ -n "$pi_new" ] && [ "$pi_old" != "$pi_new" ]; then
   : > "$out/pi-release-notes.md"
-  for t in $(gh release list -R earendil-works/pi -L 100 --json tagName -q '.[].tagName' 2>/dev/null | sort -V || true); do
+  tags=$(gh release list -R earendil-works/pi -L 100 --json tagName -q '.[].tagName' | sort -V)
+  for t in $tags; do
     v="${t#v}"
     [ "$v" != "$pi_old" ] || continue
     [ "$(printf '%s\n%s\n' "$pi_old" "$v" | sort -V | head -1)" = "$pi_old" ] || continue
     [ "$(printf '%s\n%s\n' "$v" "$pi_new" | sort -V | head -1)" = "$v" ] || continue
-    { echo "## $t"; echo; gh release view "$t" -R earendil-works/pi --json body -q .body 2>/dev/null || true; echo; } >> "$out/pi-release-notes.md"
+    { echo "## $t"; echo; gh release view "$t" -R earendil-works/pi --json body -q .body; echo; } >> "$out/pi-release-notes.md"
   done
+  grep -Fqx "## v$pi_new" "$out/pi-release-notes.md"
 fi
 
 omp_material() {
@@ -29,7 +31,7 @@ else
   timeout 1200 git clone -q --filter=blob:none https://github.com/can1357/oh-my-pi "$OMPSRC"
 fi
 
-d() { git -C "$OMPSRC" diff "v$old" "v$new" -- "${@}" > "$out/$DEST" || true; }
+d() { git -C "$OMPSRC" diff "v$old" "v$new" -- "${@}" > "$out/$DEST"; }
 GW=(packages/ai/src/auth-broker packages/ai/src/auth-gateway)
 GWCLI=(packages/coding-agent/src/commands)
 DEST=changelog.diff; d 'packages/*/CHANGELOG.md'
@@ -38,7 +40,7 @@ DEST=crates.diff; d crates/edit crates/shell crates/diff crates/xfs crates/predi
 DEST=gateway.diff; d "${GW[@]}"
 DEST=gateway-cli.diff; d "${GWCLI[@]}"
 # stat files: a short index of every changed file
-stat() { git -C "$OMPSRC" diff --stat=200 "v$old" "v$new" -- "${@:2}" > "$out/$1" || true; }
+stat() { git -C "$OMPSRC" diff --stat=200 "v$old" "v$new" -- "${@:2}" > "$out/$1"; }
 stat cli.stat packages/coding-agent/src/cli
 stat crates.stat crates/edit crates/shell crates/diff crates/xfs crates/predict crates/vendor
 stat gateway.stat "${GW[@]}"

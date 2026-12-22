@@ -1,7 +1,7 @@
 ---
 name: maint-fixer
 description: Adapt mu to an oh-my-pi upgrade or fix a broken main
-model: ["@slow", "@default"]
+model: ["@default"]
 thinkingLevel: high
 tools: read, write, edit, bash, grep, glob, todo
 ---

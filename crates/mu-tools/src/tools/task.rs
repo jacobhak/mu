@@ -490,7 +490,7 @@ async fn run_foreground(
         .join("\n\n");
     let mut res = if all_failed { ToolOutput::err(text) } else { ToolOutput::ok(text) };
     res.details = Some(json!({"subagents": rows.borrow().iter().zip(&outs).map(|(r, o)| {
-        let mut s = json!({"name": r.name, "agent": r.agent, "model": r.model, "tools": r.tools});
+        let mut s = json!({"name": r.name, "agent": r.agent, "model": r.model, "tools": r.tools, "cost": o.cost});
         if let Some(d) = &o.data {
             s["data"] = d.clone();
         }

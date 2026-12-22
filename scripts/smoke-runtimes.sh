@@ -37,6 +37,10 @@ run_runtime_smoke() {
   fi
   if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF "MU_RUNTIME_SMOKE_42"; then
     pass "$name ($model: schema + MCP read)"
+  elif grep -qiE 'RESOURCE_EXHAUSTED \(code 429\)|HTTP 429|Individual quota reached' "$err" ||
+       grep -qiE 'RESOURCE_EXHAUSTED \(code 429\)|Individual quota reached' <<< "$out"; then
+    echo "blocked $name ($model: provider rate limit)"
+    if [ "$fail" = 0 ]; then fail=75; fi
   else
     bad "$name ($model: rc=$rc)"
     sed 's/^/     | /' "$err" | head -n 40
