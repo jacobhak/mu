@@ -438,12 +438,11 @@ pub(crate) mod real_hosts {
         base
     }
 
-    #[cfg(test)]
-    fn tool_use(command: &str) -> String {
+    fn tool_use(name: &str, input: Value) -> String {
         let start = json!({"type": "content_block_start", "index": 0,
-            "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}});
+            "content_block": {"type": "tool_use", "id": "t1", "name": name, "input": {}}});
         let delta = json!({"type": "content_block_delta", "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": json!({"command": command, "pty": true}).to_string()}});
+            "delta": {"type": "input_json_delta", "partial_json": input.to_string()}});
         format!(
             "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\"}}}}\n\n\
              event: content_block_start\ndata: {start}\n\n\
@@ -536,6 +535,14 @@ pub(crate) mod real_hosts {
             let (_, body) = req.split_once("\r\n\r\n").unwrap();
             let request: Value = serde_json::from_str(body).unwrap();
             let id = request["model"].as_str().unwrap();
+            // Keep the image turn open across the simulator's reconnect.
+            if body.contains("which model") && !body.contains("\"type\":\"tool_result\"") && !body.contains("and again")
+            {
+                return tool_use(
+                    "ask",
+                    json!({"questions": [{"id": "check", "question": "Check this attachment?", "confirm": true}]}),
+                );
+            }
             let turn = if body.contains("and again") { "second" } else { "first" };
             ANSWER.replace("from the agent", &format!("{turn} model: {id}"))
         }));
@@ -565,7 +572,7 @@ pub(crate) mod real_hosts {
             if req.contains("\"tool_result\"") {
                 ANSWER.replace("from the agent", "the terminal said it")
             } else {
-                tool_use("printf 'Continue? '; read x; echo got-$x")
+                tool_use("bash", json!({"command": "printf 'Continue? '; read x; echo got-$x", "pty": true}))
             }
         }));
         point_at(home.path(), &base);

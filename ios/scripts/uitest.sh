@@ -33,6 +33,8 @@ if [[ $out = build/uitest-ipad && $# = 0 ]]; then
     set -- TabletWorkspaceUITests ReviewFeedbackUITests SupervisionUITests \
         ConversationFlowUITests/testFourBackgroundJobsStayCompact \
         ComposerDecisionsUITests/testModelSheetSearchesTheWholeCatalogueAndSwitches \
+        ComposerDecisionsUITests/testSeveralQuestionsAreAnsweredInTheirOwnSheet \
+        ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard \
         ComposerDecisionsUITests/testPlanReviewOpensInFullAndApproves
 fi
 if [[ ${MU_UITEST_PARALLEL:-0} -gt 1 ]]; then

@@ -29,6 +29,7 @@ final class RealHostUITests: XCTestCase {
             input.typeText(text)
             app.buttons["send"].tap()
         }
+        app.launchArguments = ["-MuSeedAttachment", "-MuLargeAttachment"]
         connect()
         chooseDiscoveredModel(in: app)
         model.tap()
@@ -52,10 +53,31 @@ final class RealHostUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 10), .completed)
         let label = model.label
         send("which model")
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 30))
+        minimize.tap()
+        let image = transcript.buttons["transcriptImage"].firstMatch
+        XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 15), "Sent image: \(image.label)")
+        app.terminate()
+        app.launchArguments = []
+        connect()
+        XCTAssertTrue(minimize.waitForExistence(timeout: 20))
+        minimize.tap()
+        XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 15), "Mid-turn image: \(image.label)")
+        if env["MU_SKIP_SHOTS"] != "1" {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "mid-turn-image"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        app.buttons["showPending"].tap()
+        app.buttons["option-0-0"].tap()
+        app.buttons["submitRequest"].tap()
         XCTAssertTrue(reply("first").waitForExistence(timeout: 30))
         app.terminate()
         connect()
         XCTAssertTrue(reply("first").waitForExistence(timeout: 20), "Missing reply after reconnect")
+        XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 15), "Restored image: \(image.label)")
         XCTAssertEqual(model.label, label)
         send("and again")
         XCTAssertTrue(reply("second").waitForExistence(timeout: 30))
