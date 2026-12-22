@@ -438,10 +438,10 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
             }.margins(.horizontal, 4).margins(.vertical, 4)
 
         case .account(let account):
-            cell.backgroundColor = .secondarySystemGroupedBackground
+            cell.backgroundColor = .clear
             cell.contentConfiguration = UIHostingConfiguration {
-                UsageAccountCardView(account: account, nowMs: nowMs, regular: regular)
-            }.margins(.all, 16)
+                UsageAccountView(account: account, nowMs: nowMs)
+            }.margins(.horizontal, 4).margins(.vertical, 10)
 
         case .empty(let message):
             cell.backgroundColor = .secondarySystemGroupedBackground
@@ -481,10 +481,9 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
 
 }
 
-private struct UsageAccountCardView: View {
+private struct UsageAccountView: View {
     let account: UsageAccount
     let nowMs: Int64
-    let regular: Bool
 
     private var title: String {
         if let plan = account.plan, !plan.isEmpty {
@@ -513,21 +512,9 @@ private struct UsageAccountCardView: View {
                 Text("No limits reported.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-            } else if regular && account.limits.count > 1 {
-                let columns = Array(
-                    repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
-                    count: min(account.limits.count, 3)
-                )
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
-                    ForEach(Array(account.limits.enumerated()), id: \.offset) { _, limit in
-                        UsageQuotaView(limit: limit, nowMs: nowMs)
-                    }
-                }
             } else {
-                VStack(alignment: .leading, spacing: 14) {
-                    ForEach(Array(account.limits.enumerated()), id: \.offset) { _, limit in
-                        UsageQuotaView(limit: limit, nowMs: nowMs)
-                    }
+                ForEach(Array(account.limits.enumerated()), id: \.offset) { _, limit in
+                    UsageQuotaView(limit: limit, nowMs: nowMs)
                 }
             }
         }
@@ -567,35 +554,45 @@ private struct UsageQuotaView: View {
         return parts.joined(separator: ", ")
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(limit.label)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 4)
-                Text(usedText)
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.primary)
-            }
+    @ScaledMetric(relativeTo: .subheadline) private var labelWidth = 216.0
+    @ScaledMetric(relativeTo: .subheadline) private var valueWidth = 84.0
+    @ScaledMetric(relativeTo: .footnote) private var resetWidth = 136.0
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
+    private var bar: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color(uiColor: .tertiarySystemFill))
+                if let fraction {
                     Capsule()
-                        .fill(Color(uiColor: .tertiarySystemFill))
-                    if let fraction {
-                        Capsule()
-                            .fill(barColor)
-                            .frame(width: max(0, geo.size.width * min(max(fraction, 0), 1)))
-                    }
+                        .fill(barColor)
+                        .frame(width: geo.size.width * min(max(fraction, 0), 1))
                 }
             }
-            .frame(height: 6)
+        }
+        .frame(height: 6)
+    }
 
-            if let resetText {
-                Text(resetText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+    var body: some View {
+        let label = Text(limit.label).font(.subheadline.weight(.medium))
+        let value = Text(usedText).font(.subheadline.monospacedDigit())
+        let reset = Text(resetText ?? "—").font(.footnote).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    label.frame(width: labelWidth, alignment: .leading)
+                    bar.frame(minWidth: 120)
+                    value.frame(width: valueWidth, alignment: .trailing)
+                    reset.frame(width: resetWidth, alignment: .trailing)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        label
+                        Spacer(minLength: 4)
+                        value.layoutPriority(1)
+                    }
+                    bar
+                    if resetText != nil { reset }
+                }
             }
             if let status = limit.status, !status.isEmpty {
                 Text(status)
