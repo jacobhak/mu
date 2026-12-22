@@ -14,13 +14,19 @@ final class ReviewFeedbackUITests: XCTestCase {
         app.buttons["sampleWorkspace"].tap()
         let usageButton = app.buttons["hostUsage"]
         XCTAssertTrue(usageButton.waitForExistence(timeout: 20))
+        shot("52-agents")
         usageButton.tap()
         let usage = app.tables["inspectionUsage"]
         XCTAssertTrue(usage.staticTexts["Account limits"].waitForExistence(timeout: 10))
         XCTAssertFalse(usage.descendants(matching: .any)["inspectionLoading"].exists)
         XCTAssertTrue(usage.staticTexts["Anthropic · Max 20x"].waitForExistence(timeout: 5))
-        let reset = usage.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'Resets in '")).firstMatch
-        XCTAssertTrue(reset.waitForExistence(timeout: 5), "usage limit should show relative reset time")
+        let limits = usage.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'Resets in '"))
+        XCTAssertTrue(limits.firstMatch.waitForExistence(timeout: 5), "usage limit should show relative reset time")
+        let frames = limits.allElementsBoundByIndex.map(\.frame).sorted { $0.minY < $1.minY }
+        XCTAssertGreaterThanOrEqual(frames.count, 3)
+        for (above, below) in zip(frames, frames.dropFirst()) {
+            XCTAssertLessThanOrEqual(above.maxY, below.minY, "Each limit should occupy its own row")
+        }
         let usageTabs = app.segmentedControls["usageTabs"]
         let usageRange = app.segmentedControls["usageRange"]
         XCTAssertTrue(usageTabs.exists)
