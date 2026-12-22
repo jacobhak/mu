@@ -404,23 +404,27 @@ impl Agent {
             }
             text
         });
-        let prompt = prompt::system_prompt_antigravity(&PromptInput {
-            ctx: &self.ctx,
-            cwd: &self.cwd,
-            model: &self.model.model.id,
-            agent_prompt: self.run.agent_prompt.as_deref(),
-            mode: mode.as_deref(),
-            plugin_ctx: &self.plugin_ctx,
-            mcp_instructions: mcp.as_deref(),
-            hashline: mu_tools::tools::edit::is_hashline(),
-            bash: self.policy().permits("bash"),
-            shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
-            jobs: self.tools.jobs.is_some(),
-            ask: self.policy().permits("ask"),
-            task: self.policy().permits("task"),
-            subagent: self.run.subagent,
-            roles: &roles,
-        });
+        let tools = self.tool_defs();
+        let prompt = prompt::system_prompt_antigravity(
+            &PromptInput {
+                ctx: &self.ctx,
+                cwd: &self.cwd,
+                model: &self.model.model.id,
+                agent_prompt: self.run.agent_prompt.as_deref(),
+                mode: mode.as_deref(),
+                plugin_ctx: &self.plugin_ctx,
+                mcp_instructions: mcp.as_deref(),
+                hashline: mu_tools::tools::edit::is_hashline(),
+                bash: self.policy().permits("bash"),
+                shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
+                jobs: self.tools.jobs.is_some(),
+                ask: self.policy().permits("ask"),
+                task: self.policy().permits("task"),
+                subagent: self.run.subagent,
+                roles: &roles,
+            },
+            &tools,
+        );
         let prompt = super::apply_system_prompt(prompt, self.run.system_prompt.as_ref());
         secrets::redact(&prompt, &self.cwd).text
     }
@@ -1590,6 +1594,15 @@ done
 
             let log = std::fs::read_to_string(&log_file).expect("read log");
             assert!(log.contains("\"systemPrompt\""), "must pass _meta.antigravity.systemPrompt.append");
+            assert!(log.contains("# mu Tools"), "system prompt must inline offered mu tools");
+            assert!(
+                log.contains("## read\\n") && log.contains("## edit\\n") && log.contains("## bash\\n"),
+                "system prompt must include core mu tool definitions"
+            );
+            assert!(
+                log.contains("# Tools\\n") && log.contains("# Working\\n"),
+                "system prompt must include mu tool and working instructions"
+            );
             assert!(log.contains("\"http://127.0.0.1:"), "must attach loopback HTTP MCP server");
             assert!(log.contains("Bearer "), "must attach per-process bearer token");
             assert!(log.contains("\"id\":7001") && log.contains("\"optionId\":\"reject\""), "builtin must be rejected");

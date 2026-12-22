@@ -1,6 +1,7 @@
 //! The system prompt: mu's built-in rules and workstation facts, then the context files, rules,
 //! skills and per-run blocks that a `Context` and the run supply. Builds on the `context` types;
 //! `context` never imports this module.
+use mu_base::tool::ToolDef;
 use mu_tools::context::{Context, Skill};
 use std::path::Path;
 
@@ -179,29 +180,8 @@ pub(crate) fn system_prompt(i: &PromptInput) -> String {
         .replace("{date}", &date.to_string())
         .replace("{model}", i.model)
         .replace("{cwd}", &i.cwd.display().to_string());
-    if i.ask {
-        s.push_str(
-            "\n# Decisions\n\
-A decision that belongs to the user (scope, design, trade-offs, anything ambiguous, risky or hard to undo) MUST be asked with `ask`; NEVER end a turn with a decision question or an option list in prose. Informational and rhetorical questions are fine in prose.\n",
-        );
-    }
-    if i.task && !i.subagent {
-        s.push_str(
-            "\n# Delegation\n\
-When the `task` tool is available, SHOULD use it instead of doing everything inline:\n\
-- User says `parallel` or `parallelize` → MUST use `task` subagents; parallel tool calls are not enough.\n\
-- Substantial work that splits into 2+ independent, self-contained slices (multi-file changes, refactors, features, tests, investigations) → fan the slices out in one `tasks[]` batch. Set shared interfaces in `context`; one agent owns any shared edit.\n\
-- Unmapped code spanning several areas → `scout` agents rather than reading file after file yourself.\n\
-- Do it yourself: a single small edit, a slice you already have open, a direct question, a prerequisite the others depend on.\n\
-- Agents start blank: give each full requirements, never rely on conversation history. NEVER spawn then idle, and NEVER serialize independent work.\n",
-        );
-        if !i.roles.is_empty() {
-            s.push_str("\n- A task runs on its agent's model. Set its `model` to one of these roles only when the role's description fits that task:\n");
-            for (name, description) in i.roles {
-                s.push_str(&format!("  - `@{name}`: {}\n", description.replace('\n', " ")));
-            }
-        }
-    }
+    append_decisions(&mut s, i);
+    append_delegation(&mut s, i, false);
     if i.subagent {
         s.push_str("\nYou are a subagent. Your final message is returned verbatim to the parent agent as your result; make it complete and self-contained.\n");
     }
@@ -273,30 +253,8 @@ pub(crate) fn system_prompt_claude(i: &PromptInput) -> String {
         None => (SYSTEM, ""),
     };
     let mut s = tool_text(static_base, i).replace("{bash_wait_rule}", bash_wait_rule);
-    if i.ask {
-        s.push_str(
-            "\n# Decisions\n\
-A decision that belongs to the user (scope, design, trade-offs, anything ambiguous, risky or hard to undo) MUST be asked with `ask`; NEVER end a turn with a decision question or an option list in prose. Informational and rhetorical questions are fine in prose.\n",
-        );
-    }
-    if i.task && !i.subagent {
-        s.push_str(
-            "\n# Delegation\n\
-When the `task` tool is available, SHOULD use it instead of doing everything inline:\n\
-- User says `parallel` or `parallelize` → MUST use `task` subagents; parallel tool calls are not enough.\n\
-- Substantial work that splits into 2+ independent, self-contained slices (multi-file changes, refactors, features, tests, investigations) → fan the slices out in one `tasks[]` batch. Set shared interfaces in `context`; one agent owns any shared edit.\n\
-- Unmapped code spanning several areas → `scout` agents rather than reading file after file yourself.\n\
-- Do it yourself: a single small edit, a slice you already have open, a direct question, a prerequisite the others depend on.\n\
-- Agents start blank: give each full requirements, never rely on conversation history. NEVER spawn then idle, and NEVER serialize independent work.\n\
-- Use `task` for structured `yield` output, worktrees, or non-Claude models; when Claude's native `Agent` tool is enabled, it may be used for lightweight in-session Claude delegates.\n",
-        );
-        if !i.roles.is_empty() {
-            s.push_str("\n- A task runs on its agent's model. Set its `model` to one of these roles only when the role's description fits that task:\n");
-            for (name, description) in i.roles {
-                s.push_str(&format!("  - `@{name}`: {}\n", description.replace('\n', " ")));
-            }
-        }
-    }
+    append_decisions(&mut s, i);
+    append_delegation(&mut s, i, true);
     if i.subagent {
         s.push_str("\nYou are a subagent. Your final message is returned verbatim to the parent agent as your result; make it complete and self-contained.\n");
     }
@@ -361,34 +319,107 @@ When the `task` tool is available, SHOULD use it instead of doing everything inl
     s
 }
 
-/// System prompt addendum injected via `_meta.antigravity.systemPrompt.append` (1.0x quota).
-///
-/// Instructs Antigravity to use `mu`'s `mcp_mu_*` tools (Option B) and appends `mu`'s project
-/// context, rules, skills, active mode, plugin context, and workstation metadata.
-pub fn system_prompt_antigravity(i: &PromptInput<'_>) -> String {
-    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let os = OS.get_or_init(os_release);
-    let date = jiff::Zoned::now().strftime("%Y-%m-%d");
-    let examples = if i.shell_arm {
-        "`mcp_mu_read`, `mcp_mu_edit`, `mcp_mu_bash`, `mcp_mu_task`, `mcp_mu_ask`"
-    } else {
-        "`mcp_mu_read`, `mcp_mu_edit`, `mcp_mu_write`, `mcp_mu_bash`, `mcp_mu_grep`, `mcp_mu_find`, `mcp_mu_task`, `mcp_mu_ask`"
-    };
-    let mut s = format!(
-        "# mu Runtime\n\
-You are running inside `mu`. Use only the `mu` MCP server's tools (such as {examples}). With `call_mcp_tool`, use ServerName `mu` and the unprefixed ToolName (e.g. `read` for `mcp_mu_read`). Built-in tools such as `read_file` are denied.\n",
-    );
-    if i.bash {
-        s.push_str(
-            "For passwords, tokens, or API keys, pass `secret: {\"label\": \"...\", \"env\": \"VAR\"}` to `bash` (native masked prompt, redacted from output; prefer it over `pty: true`, e.g. with `sudo -S`).\n",
-        );
-    }
+fn append_decisions(s: &mut String, i: &PromptInput<'_>) {
     if i.ask {
         s.push_str(
             "\n# Decisions\n\
-A decision that belongs to the user (scope, design, trade-offs, anything ambiguous, risky or hard to undo) MUST be asked with `mcp_mu_ask`; NEVER end a turn with a decision question or an option list in prose.\n",
+A decision that belongs to the user (scope, design, trade-offs, anything ambiguous, risky or hard to undo) MUST be asked with `ask`; NEVER end a turn with a decision question or an option list in prose. Informational and rhetorical questions are fine in prose.\n",
         );
     }
+}
+
+fn append_delegation(s: &mut String, i: &PromptInput<'_>, claude_note: bool) {
+    if i.task && !i.subagent {
+        s.push_str(
+            "\n# Delegation\n\
+When the `task` tool is available, SHOULD use it instead of doing everything inline:\n\
+- User says `parallel` or `parallelize` → MUST use `task` subagents; parallel tool calls are not enough.\n\
+- Substantial work that splits into 2+ independent, self-contained slices (multi-file changes, refactors, features, tests, investigations) → fan the slices out in one `tasks[]` batch. Set shared interfaces in `context`; one agent owns any shared edit.\n\
+- Unmapped code spanning several areas → `scout` agents rather than reading file after file yourself.\n\
+- Do it yourself: a single small edit, a slice you already have open, a direct question, a prerequisite the others depend on.\n\
+- Agents start blank: give each full requirements, never rely on conversation history. NEVER spawn then idle, and NEVER serialize independent work.\n",
+        );
+        if claude_note {
+            s.push_str(
+                "- Use `task` for structured `yield` output, worktrees, or non-Claude models; when Claude's native `Agent` tool is enabled, it may be used for lightweight in-session Claude delegates.\n",
+            );
+        }
+        if !i.roles.is_empty() {
+            s.push_str("\n- A task runs on its agent's model. Set its `model` to one of these roles only when the role's description fits that task:\n");
+            for (name, description) in i.roles {
+                s.push_str(&format!("  - `@{name}`: {}\n", description.replace('\n', " ")));
+            }
+        }
+    }
+}
+
+/// Inline tool catalog for Antigravity, which registers MCP tools as lazy and denies `read_file`
+/// on `<appDataDir>/mcp/mu/*.json`.
+fn append_mu_tools(s: &mut String, tools: &[ToolDef]) {
+    if tools.is_empty() {
+        return;
+    }
+    s.push_str(
+        "\n# mu Tools\n\
+Invoke each tool below with `call_mcp_tool` using `ServerName: \"mu\"`, `ToolName: \"<name>\"`, and `Arguments: { ... }`.\n",
+    );
+    for tool in tools {
+        s.push_str(&format!("\n## {}\n", tool.name));
+        let desc = tool.description.trim();
+        if !desc.is_empty() {
+            s.push_str(desc);
+            s.push('\n');
+        }
+        if let Ok(schema) = serde_json::to_string(&tool.schema) {
+            s.push_str(&format!("Parameters: `{schema}`\n"));
+        }
+    }
+}
+
+/// System prompt addendum injected via `_meta.antigravity.systemPrompt.append` (1.0x quota).
+///
+/// Instructs Antigravity to use `mu`'s MCP tools (Option B), inlines `mu`'s core rules and
+/// offered tool definitions (since Antigravity marks MCP tools lazy and `read_file` is denied),
+/// and appends `mu`'s project context, rules, skills, active mode, plugin context, and
+/// workstation metadata.
+pub fn system_prompt_antigravity(i: &PromptInput<'_>, tools: &[ToolDef]) -> String {
+    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let os = OS.get_or_init(os_release);
+    let date = jiff::Zoned::now().strftime("%Y-%m-%d");
+    let bash_wait_rule = if !i.bash {
+        NO_SHELL_RULE
+    } else if i.jobs {
+        BASH_WAIT_RULE
+    } else {
+        BASH_ASYNC_RULE
+    };
+    let (static_base, workstation_tpl) = match SYSTEM.find("<workstation>") {
+        Some(pos) => (&SYSTEM[..pos], &SYSTEM[pos..]),
+        None => (SYSTEM, ""),
+    };
+    let mut s = String::from(
+        "# mu Runtime\n\
+You are running inside `mu`, which provides all tools through the `mu` MCP server.\n\
+- NEVER call Antigravity's built-in tools (`read_file`, `write_file`, `edit_file`, `run_command`, `invoke_subagent`, `ask_question`, `update_steps`, `search_web`, `define_subagent`, `manage_subagents`, `manage_task`, `schedule`, `run_workflow`, `swarm`, etc.) — they are denied.\n\
+- Use ONLY `call_mcp_tool` with `ServerName: \"mu\"` and `ToolName` set to the unprefixed tool name (for example `ToolName: \"read\"`, NOT `\"mcp_mu_read\"`).\n\
+- Follow `mu`'s `<context-files>`, `<dir-context>`, and `<skills>` sections below over Antigravity's built-in `<user_rules>` or `<skills>` sections; open skills with `mu`'s `read` tool using `path: \"skill://<name>\"` (never `read_file`).\n",
+    );
+    if !tools.is_empty() {
+        s.push_str(
+            "- All `mu` tool descriptions and parameter schemas are included inline under `# mu Tools` below; do NOT try to read `<appDataDir>/mcp/mu/*.json`.\n",
+        );
+    }
+    if i.bash {
+        s.push_str(
+            "- For passwords, tokens, or API keys, pass `secret: {\"label\": \"...\", \"env\": \"VAR\"}` to `bash` (native masked prompt, redacted from output; prefer it over `pty: true`, e.g. with `sudo -S`).\n",
+        );
+    }
+    s.push('\n');
+    s.push_str(tool_text(static_base, i).replace("{bash_wait_rule}", bash_wait_rule).trim_end());
+    s.push('\n');
+    append_decisions(&mut s, i);
+    append_delegation(&mut s, i, false);
+    append_mu_tools(&mut s, tools);
     if i.subagent {
         s.push_str("\nYou are a subagent. Your final message is returned verbatim to the parent agent as your result; make it complete and self-contained.\n");
     }
@@ -416,17 +447,17 @@ A decision that belongs to the user (scope, design, trade-offs, anything ambiguo
     }
     let listed: Vec<&Skill> = i.ctx.skills.iter().filter(|k| !k.hidden).collect();
     if !listed.is_empty() {
-        s.push_str("\nIf a skill's description names what the user asked for, read `skill://<name>` before acting.\n<skills>\n");
+        s.push_str("\nIf a skill's description names what the user asked for, read `skill://<name>` before acting. A skill only guides that job: it never changes what the user asked for or what you deliver. A request merely near a description is not a match.\n<skills>\n");
         for k in listed {
             s.push_str(&format!("- {}: {}\n", k.name, k.description));
         }
         s.push_str("</skills>\n");
     }
-    if let Some((_, workstation_tpl)) = SYSTEM.split_once("<workstation>") {
-        let tpl = format!("<workstation>{workstation_tpl}");
+    if !workstation_tpl.is_empty() {
         s.push('\n');
         s.push_str(
-            &tpl.replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
+            &workstation_tpl
+                .replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
                 .replace("{arch}", std::env::consts::ARCH)
                 .replace("{date}", &date.to_string())
                 .replace("{model}", i.model)
@@ -711,36 +742,77 @@ mod tests {
     }
 
     #[test]
-    fn the_antigravity_prompt_names_only_tools_the_arm_offers() {
+    fn the_antigravity_prompt_inlines_mu_instructions_and_offered_tools() {
         let ctx = Context::default();
         let plugins = std::collections::BTreeMap::new();
+        let roles = vec![("review".into(), "Code review".into())];
         let input = |shell_arm| PromptInput {
             model: "m",
             hashline: true,
-            jobs: false,
+            jobs: true,
             bash: true,
             shell_arm,
             cwd: Path::new("/tmp"),
             ctx: &ctx,
             mode: None,
             subagent: false,
-            ask: false,
-            task: false,
+            ask: true,
+            task: true,
             agent_prompt: None,
             plugin_ctx: &plugins,
             mcp_instructions: None,
-            roles: &[],
+            roles: &roles,
         };
-        let control = system_prompt_antigravity(&input(false));
-        assert!(control.contains("`mcp_mu_grep`") && control.contains("`mcp_mu_write`"), "{control}");
-        let shell = system_prompt_antigravity(&input(true));
-        assert!(!shell.contains("`mcp_mu_grep`") && !shell.contains("`mcp_mu_write`"), "{shell}");
-        assert!(shell.contains("`mcp_mu_bash`"), "{shell}");
+        let control_tools = vec![
+            ToolDef {
+                name: "read".into(),
+                description: "Read a file.".into(),
+                schema: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+            },
+            ToolDef {
+                name: "grep".into(),
+                description: "Search contents.".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+            ToolDef {
+                name: "write".into(),
+                description: "Write a file.".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+        ];
+        let control = system_prompt_antigravity(&input(false), &control_tools);
+        assert!(control.contains("# mu Runtime"), "{control}");
+        assert!(
+            control.contains("# Tools") && control.contains("# Working") && control.contains("# Who is speaking"),
+            "{control}"
+        );
+        assert!(control.contains("# Decisions") && control.contains("MUST be asked with `ask`"), "{control}");
+        assert!(control.contains("# Delegation") && control.contains("`@review`: Code review"), "{control}");
+        assert!(control.contains("# mu Tools"), "{control}");
+        assert!(control.contains("## read\nRead a file.\nParameters: `{"), "{control}");
+        assert!(control.contains("## grep\n") && control.contains("## write\n"), "{control}");
+        assert!(control.contains("Search contents with `grep`"), "{control}");
+
+        let shell_tools = vec![ToolDef {
+            name: "bash".into(),
+            description: "Run shell commands.".into(),
+            schema: serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+        }];
+        let shell = system_prompt_antigravity(&input(true), &shell_tools);
+        assert!(!shell.contains("## grep\n") && !shell.contains("## write\n"), "{shell}");
+        assert!(!shell.contains("Search contents with `grep`"), "{shell}");
+        assert!(shell.contains("## bash\nRun shell commands.\n"), "{shell}");
         assert!(shell.contains("`secret: {\"label\": \"...\", \"env\": \"VAR\"}`"), "{shell}");
 
         let mut no_bash = input(true);
         no_bash.bash = false;
-        let without_bash = system_prompt_antigravity(&no_bash);
+        no_bash.ask = false;
+        no_bash.task = false;
+        let without_bash = system_prompt_antigravity(&no_bash, &[]);
         assert!(!without_bash.contains("`secret:"), "{without_bash}");
+        assert!(!without_bash.contains("# Decisions"), "{without_bash}");
+        assert!(!without_bash.contains("# Delegation"), "{without_bash}");
+        assert!(!without_bash.contains("# mu Tools"), "{without_bash}");
+        assert!(without_bash.contains("This run has no shell"), "{without_bash}");
     }
 }
