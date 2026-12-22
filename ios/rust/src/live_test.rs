@@ -286,8 +286,6 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
 
     let document = home.join("example.txt");
     std::fs::write(&document, "text from the remote host").unwrap();
-    let files = client.outline(home.display().to_string()).unwrap();
-    assert!(files.iter().any(|f| f.name == "example.txt"));
     assert_eq!(
         client.read_file(document.display().to_string()).unwrap().text.as_deref(),
         Some("text from the remote host")
@@ -306,6 +304,8 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
     // The real host reads stored history by page, lists its commands and models, and expands nothing unknown.
     let path = client.snapshot().session_path;
     assert!(!path.is_empty(), "the agent says where its session is stored");
+    let files = client.outline(client.snapshot().cwd).unwrap();
+    assert!(files.iter().any(|f| f.name == "example.txt"));
     let page: mu_front::host::history::Page =
         client.host_answer("history_page", json!({"session": path, "upto": null, "budget": 65536})).unwrap();
     assert!(page.earlier.is_none());
@@ -597,7 +597,7 @@ pub(crate) mod real_hosts {
             assert!(t.closed, "the command is over: {t:?}");
             client.terminal_dismiss().unwrap();
         }
-        assert!(client.terminal_state().is_none());
+        wait("the dismissed terminal to disappear", &mut || client.terminal_state().is_none());
 
         client.detach();
         client.stop_agent(id).unwrap();

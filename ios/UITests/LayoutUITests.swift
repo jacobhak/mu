@@ -50,6 +50,9 @@ final class LayoutUITests: XCTestCase {
         app.launchArguments = ["-MuSampleAgent", "history-audit"]
         app.launch()
         let table = app.tables["transcript"]
+        let work = table.buttons["groupHeader"]
+        XCTAssertTrue(work.waitForExistence(timeout: 20))
+        work.tap()
         let timer = table.staticTexts["toolElapsed"]
         XCTAssertTrue(timer.waitForExistence(timeout: 20))
         assertRow([table.buttons["toolHeader"], timer], inside: table.frame)

@@ -39,14 +39,23 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         let transcript = app.tables["transcript"]
         let history = transcript.staticTexts.matching(identifier: "historyTiming")
         let turn = history.matching(NSPredicate(format: "label == 'Turn'")).firstMatch
-        let job = history.matching(NSPredicate(format: "label == 'ExportCheck'")).firstMatch
+        let subagent = history.matching(NSPredicate(format: "label == 'Background job ExportCheck'")).firstMatch
+        let job = history.matching(NSPredicate(format: "label == 'Background job bg_237'")).firstMatch
         let tool = transcript.staticTexts["toolElapsed"]
         XCTAssertTrue(turn.waitForExistence(timeout: 20))
+        let work = group(containing: "1 tool call")
+        XCTAssertTrue(work.exists)
+        XCTAssertFalse(subagent.exists)
+        XCTAssertFalse(job.exists)
+        XCTAssertFalse(tool.exists)
+        shot("history-compact")
+        work.tap()
         XCTAssertTrue(tool.waitForExistence(timeout: 5))
         XCTAssertEqual(turn.label, "Turn")
         XCTAssertEqual(turn.value as? String, "1 minute, 5.2 seconds")
         XCTAssertEqual(tool.value as? String, "3.2 seconds")
-        XCTAssertEqual(job.value as? String, "42.5 seconds")
+        XCTAssertEqual(subagent.value as? String, "42.5 seconds")
+        XCTAssertEqual(job.value as? String, "1 minute, 37.8 seconds")
         XCTAssertFalse(app.staticTexts["turnElapsed"].exists, "Replay must not start a live clock")
         shot("timing-history")
 

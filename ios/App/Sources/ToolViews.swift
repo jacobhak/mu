@@ -3,6 +3,8 @@ import UIKit
 // MARK: what a row says as text
 
 extension Row {
+    var isHistoryTiming: Bool { role == "timing" || role == "jobTiming" }
+
     var workTiming: WorkTiming? {
         WorkTiming(started: tool?.status == .running || role == "job" ? startedMs : nil, duration: durationMs)
     }
@@ -10,7 +12,7 @@ extension Row {
     /// What a row reads as when copied or quoted: the call and its output for a tool, the text for the rest.
     var plainText: String {
         guard let run = tool else {
-            if role == "timing", let time = workTiming?.display(at: Date(), estimated: false) { return "\(text) · \(time.short)" }
+            if isHistoryTiming, let time = workTiming?.display(at: Date(), estimated: false) { return "\(text) · \(time.short)" }
             return text
         }
         var parts = [run.name == "bash" && !run.input.isEmpty ? "$ \(run.input)" : text]

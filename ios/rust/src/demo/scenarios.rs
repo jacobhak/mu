@@ -523,6 +523,7 @@ impl Session {
             permissions: self.permissions,
             title: Some(self.title.clone()).filter(|t| !t.is_empty()),
             session_path: Some(self.path.clone()),
+            local_dir: Some(format!("{HOME}/.mu/local/{}", self.id)),
             context_tokens: Some(self.tokens_in.min(150_000)),
             context_window: 200_000,
             cost: self.cost,
@@ -1859,6 +1860,7 @@ fn history_session() -> Seed {
             AgentEvent::Timing(Timing::Tool { id: "audit".into(), started_ms: now_ms() - 3200, duration_ms: Some(3200) }),
         ], [
             AgentEvent::Timing(Timing::Job { name: "ExportCheck".into(), started_ms: now_ms() - 45_000, duration_ms: 42_500 }),
+            AgentEvent::Timing(Timing::Job { name: "bg_237".into(), started_ms: now_ms() - 100_000, duration_ms: 97_800 }),
         ], [
             AgentEvent::Timing(Timing::Turn { started_ms: now_ms() - 65_200, duration_ms: Some(65_200) }),
         ]],
