@@ -390,7 +390,7 @@ async fn script(
     }
     // The conversation on screen is the tail of a longer one: two older pages wait on the host.
     send(handle, channel, event_line(WireEvent::Event(AgentEvent::Earlier { upto: "e9".into() }))).await?;
-    send(handle, channel, status("Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
+    send(handle, channel, status(AGENT, "Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     send(handle, channel, event_line(WireEvent::Event(AgentEvent::Role { control: true, controller: None }))).await?;
     send(handle, channel, event_line(WireEvent::CaughtUp)).await?;
     session_script(&mut lines, handle, channel).await
@@ -415,7 +415,7 @@ async fn echo_script(
     });
     let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
     send(handle, channel, to_line(&hello)).await?;
-    send(handle, channel, status("Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
+    send(handle, channel, status(name, "Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     send(handle, channel, event_line(WireEvent::Event(AgentEvent::Role { control: true, controller: None }))).await?;
     send(handle, channel, event_line(WireEvent::CaughtUp)).await?;
     while let Some(line) = lines.next().await? {
@@ -474,7 +474,7 @@ async fn resume_script(
     };
     anyhow::ensure!(!take, "a hello must never force control");
     if name == "keep-3" {
-        return legacy_script(lines, handle, channel, role).await;
+        return legacy_script(lines, handle, channel, role, name).await;
     }
     anyhow::ensure!(role == Role::Control, "expected a controlling hello");
     anyhow::ensure!(wire >= SNAPSHOT_WIRE && snapshot && history == History::Recent(0), "expected a snapshot hello");
@@ -500,7 +500,7 @@ async fn resume_script(
     let blocks = history.into_iter().map(|text| vec![AgentEvent::user_prompt(text)]).collect();
     let data = serde_json::to_value(SnapshotPage { blocks, earlier: None, preview: None })?;
     send(handle, channel, to_line(&AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data })).await?;
-    send(handle, channel, status("Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
+    send(handle, channel, status(name, "Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     send(handle, channel, event_line(WireEvent::CaughtUp)).await?;
 
     if name == "keep-2" {
@@ -616,7 +616,13 @@ done"#
 
 /// An agent on a host that admits one controller. A controlling hello gets `Busy`; an observing one gets the live
 /// conversation, read-only, and must never send anything.
-async fn legacy_script(mut lines: Lines, handle: &server::Handle, channel: ChannelId, role: Role) -> Result<()> {
+async fn legacy_script(
+    mut lines: Lines,
+    handle: &server::Handle,
+    channel: ChannelId,
+    role: Role,
+    name: &str,
+) -> Result<()> {
     if role == Role::Control {
         return send(handle, channel, to_line(&AgentLine::Busy { host: "desk".into(), since: 1 })).await;
     }
@@ -626,7 +632,7 @@ async fn legacy_script(mut lines: Lines, handle: &server::Handle, channel: Chann
     });
     let hello = AgentLine::Hello { wire: SNAPSHOT_WIRE - 1, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
     send(handle, channel, to_line(&hello)).await?;
-    send(handle, channel, status("Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
+    send(handle, channel, status(name, "Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     let controller = mu_base::live::ClientInfo { host: "desk".into(), since: 1, client_id: None, observer: false };
     let role = AgentEvent::Role { control: false, controller: Some(controller) };
     send(handle, channel, event_line(WireEvent::Event(role))).await?;
@@ -643,13 +649,17 @@ async fn legacy_script(mut lines: Lines, handle: &server::Handle, channel: Chann
     Ok(())
 }
 
-fn status(name: &str, id: &str, thinking: &str) -> String {
+fn session_path(agent: &str) -> String {
+    format!("/home/smoke/.mu/sessions/{agent}.jsonl")
+}
+
+fn status(agent: &str, name: &str, id: &str, thinking: &str) -> String {
     let status = StatusSnapshot {
         model_id: id.into(),
         model_name: name.into(),
         reasoning: true,
         thinking: thinking.into(),
-        session_path: Some("/home/smoke/.mu/sessions/smoke.jsonl".into()),
+        session_path: Some(session_path(agent)),
         ..Default::default()
     };
     event_line(WireEvent::Event(AgentEvent::Status(status)))
@@ -796,7 +806,7 @@ fn host_call(call: &str, args: &serde_json::Value) -> Result<serde_json::Value> 
             })
         }
         "history_page" => {
-            anyhow::ensure!(args["session"] == "/home/smoke/.mu/sessions/smoke.jsonl", "unexpected session {args}");
+            anyhow::ensure!(args["session"] == session_path(AGENT), "unexpected session {args}");
             let (word, earlier) = match args["upto"].as_str() {
                 Some("e9") => ("Earlier", serde_json::json!("e4")),
                 Some("e4") => ("Oldest", serde_json::Value::Null),
@@ -819,7 +829,7 @@ fn host_call(call: &str, args: &serde_json::Value) -> Result<serde_json::Value> 
             serde_json::json!({"error": null, "entries": [
                 entry("retry", "Resend the last request after a failed or aborted turn", false),
                 entry("model", "Switch this session's model", false),
-                entry("thinking", "Set the thinking level", false),
+                entry("thinking", "Set the smoke agent's thinking level", false),
                 entry("rename", "Rename this session", true),
                 entry("theme", "Pick a colour theme", false),
                 entry("mcp", "Manage MCP servers", false),
@@ -934,12 +944,12 @@ async fn conversation_script(lines: &mut Lines, handle: &server::Handle, channel
         match from_line(&line)? {
             ClientLine::Command(WireCommand::Command(Command::SetThinking(level))) => {
                 thinking = if level == Thinking::Low { "low" } else { "medium" };
-                send(handle, channel, status(model.0, model.1, thinking)).await?;
+                send(handle, channel, status(AGENT, model.0, model.1, thinking)).await?;
             }
             ClientLine::Command(WireCommand::Command(Command::SetModel(id))) => {
                 anyhow::ensure!(id == "local/tiny", "unexpected model {id}");
                 model = ("Tiny", "local/tiny");
-                send(handle, channel, status(model.0, model.1, thinking)).await?;
+                send(handle, channel, status(AGENT, model.0, model.1, thinking)).await?;
                 send(handle, channel, event(AgentEvent::TurnStart)).await?;
                 send(handle, channel, event(AgentEvent::Error("provider overloaded (scripted failure)".into())))
                     .await?;

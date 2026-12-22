@@ -200,7 +200,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     }
     private var leading: NSLayoutConstraint!
     private var trailing: NSLayoutConstraint!
-    private lazy var promptWidth = bubble.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth)
+    private var promptLimit: NSLayoutConstraint!
+    private lazy var promptWidth = bubble.widthAnchor.constraint(equalToConstant: TranscriptLayout.maxWidth)
     private var stackLeading: NSLayoutConstraint!
     private var stackTrailing: NSLayoutConstraint!
     private var bubbleTop: NSLayoutConstraint!
@@ -241,6 +242,10 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         contentView.addSubview(bubble)
         let reading = TranscriptLayout.readingColumn(in: contentView)
         leading = bubble.leadingAnchor.constraint(equalTo: reading.leadingAnchor, constant: TranscriptLayout.margin)
+        promptLimit = bubble.widthAnchor.constraint(lessThanOrEqualTo: reading.widthAnchor,
+                                                    constant: -2 * TranscriptLayout.margin - 48)
+        promptLimit.priority = UILayoutPriority(999)
+        promptWidth.priority = UILayoutPriority(800)
         trailing = bubble.trailingAnchor.constraint(equalTo: reading.trailingAnchor, constant: -TranscriptLayout.margin)
         // The side that does not anchor the bubble gives way, so a wide pane keeps a readable column.
         leading.priority = UILayoutPriority(999)
@@ -339,8 +344,6 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             fill = surface ?? .secondarySystemBackground
             pad = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
             let size = (row.text as NSString).size(withAttributes: [.font: MobileStyle.body])
-            leading.constant = 48 + TranscriptLayout.margin
-            leading.priority = UILayoutPriority(750)
             promptWidth.constant = ceil(size.width) + pad.left + pad.right + 1
             trailing.priority = UILayoutPriority(999)
             radius = 14
@@ -373,14 +376,15 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         stackTrailing.constant = -pad.right
         bubble.layer.cornerRadius = radius
         bubble.backgroundColor = fill
-        promptWidth.priority = UILayoutPriority(800)
-        promptWidth.isActive = row.role == "user" && row.images.isEmpty
+        let prompt = row.role == "user" && row.images.isEmpty
+        promptLimit.isActive = prompt
+        promptWidth.isActive = prompt
         NSLayoutConstraint.deactivate(wideConstraints)
         wideConstraints.removeAll()
         column.alignment = .fill
         centered.isActive = row.role == "notice" || row.role == "woken"
         body.accessibilityLabel = row.role == "user" ? "You" : name
-        body.accessibilityIdentifier = compact ? "transcriptJobOutput" : nil
+        body.accessibilityIdentifier = compact ? "transcriptJobOutput" : row.role == "user" ? "sentPrompt" : nil
         for block in extraBlocks { block.removeFromSuperview() }
         extraBlocks.removeAll()
         var counter = 0
@@ -419,7 +423,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         }
         let wide = !row.images.isEmpty || extraBlocks.contains { $0 is MarkdownGrid }
         proseWidth.isActive = !wide
-        leading.isActive = !wide
+        leading.isActive = !wide && !prompt
         trailing.isActive = !wide
         if wide {
             column.alignment = .center

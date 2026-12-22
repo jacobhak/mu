@@ -37,8 +37,8 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertEqual(last.frame.maxX, table.frame.maxX - 16, accuracy: 1)
         XCTAssertEqual(prose.frame.midX, table.frame.midX, accuracy: 1)
         XCTAssertEqual(prose.frame.width, 640, accuracy: 1)
-        let origin = app.coordinate(withNormalizedOffset: .zero)
-        let edge = origin.withOffset(CGVector(dx: app.frame.width - 60, dy: prose.frame.midY))
+        // The prose can be behind the navigation bar after the pane rotates.
+        let edge = table.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5)).withOffset(CGVector(dx: -60, dy: 0))
         edge.press(forDuration: 0.1, thenDragTo: edge.withOffset(CGVector(dx: 0, dy: 220)))
         XCTAssertTrue(latest.waitForExistence(timeout: 5))
         shot(app, "wide-transcript-scrolled")
@@ -228,6 +228,37 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertTrue(app.buttons["latest"].waitForExistence(timeout: 10), "the reader was returned to the end")
         XCTAssertTrue(prompt.isHittable, "the first prompt was no longer visible after switching back")
         shot(app, "33-switched-back")
+    }
+
+    func testSentUserMessageIsVisibleOnWidePane() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Wide transcript")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let docs = app.cells["agent-release-docs"]
+        XCTAssertTrue(docs.waitForExistence(timeout: 20))
+        docs.tap()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let table = app.tables["transcript"]
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        input.tap()
+        let prompt = "Tell me what you need"
+        input.typeText(prompt)
+        let send = app.buttons["send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        send.tap()
+        let sent = table.textViews.matching(NSPredicate(format: "value == %@", prompt)).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 10))
+        XCTAssertGreaterThan(table.frame.width, 672)
+        XCTAssertGreaterThan(sent.frame.width, 100)
+        app.buttons["toggleAgents"].tap()
+        XCTAssertTrue(docs.waitForNonExistence(timeout: 5))
+        shot(app, "ipad-sent")
+        XCTAssertGreaterThan(sent.frame.width, 100)
+        XCTAssertEqual(sent.frame.maxX, table.frame.midX + 320 - 16, accuracy: 1)
     }
 
     private func shot(_ app: XCUIApplication, _ name: String) {

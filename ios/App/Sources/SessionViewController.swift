@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
@@ -848,20 +849,26 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// UI tests cannot drive the system photo picker: this puts a picture through the same attachment path.
     private func seedAttachment(wide: Bool) {
         let size = wide ? CGSize(width: 1400, height: 600) : CGSize(width: 1200, height: 800)
-        let columns = Int(size.width) / 200
-        let rows = Int(size.height) / 200
+        let large = ProcessInfo.processInfo.arguments.contains("-MuLargeAttachment")
+        let tile = large ? 5 : 200
+        let columns = Int(size.width) / tile
+        let rows = Int(size.height) / tile
         let image = UIGraphicsImageRenderer(size: size).image { context in
             for column in 0..<columns {
                 for row in 0..<rows {
-                    UIColor(hue: CGFloat(column * rows + row) / CGFloat(columns * rows), saturation: 0.6, brightness: 0.9, alpha: 1).setFill()
-                    context.fill(CGRect(x: column * 200, y: row * 200, width: 200, height: 200))
+                    let hue = large ? CGFloat((column * 35 + row * 65) % 97) / 97
+                                    : CGFloat(column * rows + row) / CGFloat(columns * rows)
+                    UIColor(hue: hue, saturation: 0.6, brightness: 0.9, alpha: 1).setFill()
+                    context.fill(CGRect(x: column * tile, y: row * tile, width: tile, height: tile))
+                    if large { continue }
                     ("\(column + 1)-\(row + 1)" as NSString).draw(
-                        at: CGPoint(x: column * 200 + 60, y: row * 200 + 80),
+                        at: CGPoint(x: column * tile + 60, y: row * tile + 80),
                         withAttributes: [.font: UIFont.boldSystemFont(ofSize: 48), .foregroundColor: UIColor.white])
                 }
             }
         }
         guard let item = Attachment.make(image) else { return }
+        if large { assert(item.data.count > 256 << 10) }
         attachments = [item]
         refreshStrip()
     }
@@ -1681,7 +1688,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         strip.set([]) { _ in }
         submissions += 1
         updateActivity()
-        model.run({ try $0.submitMessage(text: text, images: images, steer: steer) }) { [weak self] error in
+        model.run({ [transcriptImages] client in
+            // Large attachments can come back as just a SHA-256 blob name.
+            for data in images {
+                let blob = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                transcriptImages.setObject(data as NSData, forKey: blob as NSString, cost: data.count)
+            }
+            try client.submitMessage(text: text, images: images, steer: steer)
+        }) { [weak self] error in
             guard let self else { return }
             self.submissions -= 1
             self.updateActivity()
@@ -2522,7 +2536,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }()
 
     private func loadImage(_ image: TranscriptImage, into button: TranscriptImageButton) {
-
         let cache = transcriptImages
         model.call({ client -> (Data, UIImage) in
             let key = image.blob as NSString
@@ -2544,8 +2557,17 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             button.configuration?.showsActivityIndicator = false
             switch result {
             case .failure:
-                button.setTitle("Image unavailable", for: .normal)
-                button.accessibilityLabel = "Image unavailable"
+                button.setTitle("Image unavailable · Tap to retry", for: .normal)
+                button.accessibilityLabel = "Retry loading attached image"
+                let retryID = UIAction.Identifier("mu.retryImage")
+                button.addAction(UIAction(identifier: retryID) { [weak self, weak button] _ in
+                    guard let button else { return }
+                    button.removeAction(identifiedBy: retryID, for: .touchUpInside)
+                    button.setTitle(nil, for: .normal)
+                    button.accessibilityLabel = "Loading attached image"
+                    button.configuration?.showsActivityIndicator = true
+                    self?.loadImage(image, into: button)
+                }, for: .touchUpInside)
             case .success(let (data, thumbnail)):
                 if thumbnail.size.width > 0 {
                     let ratio = min(max(thumbnail.size.height / thumbnail.size.width, 0.2), 1.5)
@@ -3339,7 +3361,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         input.text = "/th"
         updateSuggestions()
         let shown = shownSuggestions.map { "\($0.name):\($0.available)" }
-        guard shown == ["thinking:true", "theme:false"], !suggestionList.isHidden else {
+        guard shown.starts(with: ["thinking:true", "theme:false"]),
+              shownSuggestions.first?.desc == "Set the smoke agent's thinking level", !suggestionList.isHidden else {
             SmokeConfig.fail("suggestions \(shown)")
             return
         }
@@ -3430,6 +3453,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 startedMs: nil, durationMs: nil)
         }
         let last = next.rows.count - 1
+        let prompt = "Just close it"
+        next.rows[last - 1].role = "user"
+        next.rows[last - 1].text = prompt
         next.rows[last].text = "Checking"
         apply(next)
         table.scrollToRow(at: IndexPath(row: 30, section: 0), at: .top, animated: false)
@@ -3454,6 +3480,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         apply(next, change: .between(rows, next.rows))
         table.layoutIfNeeded()
         guard shows(cell, " Done.") else { return "visible stream stopped updating" }
+        guard let sent = table.cellForRow(at: IndexPath(row: last - 1, section: 0)),
+              let body = sent.smokeFind("sentPrompt") as? UITextView, body.text == prompt,
+              body.bounds.width >= (prompt as NSString).size(withAttributes: [.font: MobileStyle.body]).width else {
+            return "collapsed prompt after scrolling back to the streaming reply"
+        }
         table.scrollToRow(at: IndexPath(row: 30, section: 0), at: .top, animated: false)
         table.layoutIfNeeded()
         guard let previous = table.cellForRow(at: IndexPath(row: 30, section: 0)),

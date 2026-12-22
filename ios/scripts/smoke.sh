@@ -37,23 +37,20 @@ read -r -t 10 port pin < "$work/endpoint"
 [[ $port =~ ^[0-9]+$ && $pin = SHA256:* ]] || { echo 'invalid test host endpoint' >&2; exit 1; }
 
 journey() {
-    local name=$1 result='' deadline rc line expected requests
+    local name=$1 result='' deadline remaining line expected requests
     shift
     : > "$work/trace"
     deadline=$((SECONDS + ${MU_SMOKE_TIMEOUT:-60}))
     exec 3< <(xcrun simctl launch --console "$udid" "$bundle" "$@" 2>&1)
-    while [[ $SECONDS -lt $deadline ]]; do
-        rc=0
-        IFS= read -r -t 2 line <&3 || rc=$?
-        if [[ $rc = 0 ]]; then
-            echo "app: $line"
-            case $line in MU_SMOKE*) result=$line; break ;; esac
-        elif [[ $rc -le 128 ]]; then
-            break
-        fi
+    # A shorter read timeout can discard the start of a partially received verdict.
+    while (( (remaining = deadline - SECONDS) > 0 )); do
+        IFS= read -r -t "$remaining" line <&3 || break
+        echo "app: $line"
+        case $line in MU_SMOKE*) result=$line; break ;; esac
     done
     # The app keeps polling while simctl captures the screen. End the measurement at the verdict.
-    requests=$(<"$work/trace")
+    # Background state polls can interleave with the list, history and attach requests under test.
+    requests=$(sed '/^workspace poll$/d' "$work/trace")
     xcrun simctl io "$udid" screenshot "build/screenshots/$name.png"
     [[ $result = 'MU_SMOKE OK'* ]] || { echo "smoke failed ($name): ${result:-no result from app}" >&2; exit 1; }
     case $name in

@@ -279,11 +279,8 @@ impl Agent {
         } else if self.run.pin_thinking {
             s.thinking_change(self.model.thinking.as_str());
         }
-        // Stored costs, except turns that were saved unpriced (price table missing the model at the time).
-        for m in &loaded.messages {
-            if let Message::Assistant { usage, provider, model, .. } = m {
-                self.costs.cost.add_stored(provider, model, usage);
-            }
+        for u in &loaded.usage {
+            self.costs.cost.add_stored(&u.provider, &u.model, &u.usage);
         }
         self.settle_prices();
     }
