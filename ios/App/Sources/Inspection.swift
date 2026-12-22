@@ -56,6 +56,9 @@ func showUsage(from presenter: UIViewController, model: SessionModel? = nil) {
     })
     usage.navigationItem.leftBarButtonItem?.accessibilityIdentifier = "closeUsage"
     presentSheet(usage, from: presenter)
+    if presenter.view.window?.traitCollection.horizontalSizeClass == .regular {
+        usage.navigationController?.preferredContentSize = CGSize(width: 760, height: 780)
+    }
 }
 
 private func presentInspection(_ content: InspectionViewController, from presenter: UIViewController) {
