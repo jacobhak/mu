@@ -1,12 +1,20 @@
+import Vision
 import XCTest
 
 final class AgentLifecycleUITests: XCTestCase {
-    func testInstallHostUpdate() {
+    func testInstallHostUpdate() throws {
         let app = sample()
         let updates = app.buttons["hostUpdates"]
         XCTAssertTrue(updates.waitForExistence(timeout: 10))
         let badge = expectation(for: NSPredicate(format: "value == '3 updates available'"), evaluatedWith: updates)
         wait(for: [badge], timeout: 10)
+        func capture(_ name: String) {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        capture("45-entry")
         updates.tap()
         let table = app.tables["softwareUpdates"]
         XCTAssertTrue(table.waitForExistence(timeout: 5))
@@ -16,10 +24,17 @@ final class AgentLifecycleUITests: XCTestCase {
         XCTAssertTrue(table.cells["software-antigravity"].exists)
         let updateAll = app.buttons["updateAllSoftware"]
         XCTAssertTrue(updateAll.waitForExistence(timeout: 5))
-        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        shot.name = "45-host-update"
-        shot.lifetime = .keepAlways
-        add(shot)
+        capture("45-host-update")
+        // UIKit can leave the loading overlay visible but absent from the accessibility tree.
+        func assertResultsVisible() throws {
+            let image = try XCTUnwrap(table.screenshot().image.cgImage)
+            let text = VNRecognizeTextRequest()
+            try VNImageRequestHandler(cgImage: image).perform([text])
+            let labels = (text.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+            XCTAssertTrue(labels.contains("Claude Code"), labels)
+            XCTAssertFalse(labels.localizedCaseInsensitiveContains("Checking for updates"), labels)
+        }
+        try assertResultsVisible()
         updateAll.tap()
         let alert = app.alerts["Install software updates?"]
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
@@ -32,6 +47,8 @@ final class AgentLifecycleUITests: XCTestCase {
             format: "label CONTAINS 'Up to date'"
         )).firstMatch.waitForExistence(timeout: 10))
         XCTAssertFalse(updateAll.exists)
+        capture("45-result")
+        try assertResultsVisible()
     }
 
     func testCompactAgentGroups() {
