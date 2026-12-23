@@ -243,7 +243,8 @@ jobs:
     # iOS Rust target check and simulator parity tests, running in parallel with macos on a second Mac slot.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: mu-ci
-    timeout-minutes: 60
+    # Includes the wait for the Mac's one simulator, which offload jobs also use.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
