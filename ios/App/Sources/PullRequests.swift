@@ -1,7 +1,9 @@
 import UIKit
 
-func makePullRequestsSettings(host: SettingsHost, scope: String, cwd: String?) -> UIViewController {
-    PullRequestsListController(host: host, cwd: cwd)
+let prManagementWire: UInt32 = 49
+
+func makePullRequestsSettings(host: SettingsHost, scope: String, cwd: String?, ask: PrAsk? = nil) -> UIViewController {
+    PullRequestsListController(host: host, cwd: cwd, ask: ask)
 }
 
 /// A piece of a status line: a symbol and words, so a state never rests on colour alone.
@@ -109,6 +111,14 @@ private final class PullRequestsListController: PullRequestFormController, UISea
     }
 
     private let cwd: String?
+    private let ask: PrAsk?
+    /// The pages read so far of the feed `loadedKey` names.
+    private var listing: PullRequestListing?
+    private var loadedKey = ""
+    private var generation = 0
+    private var refreshing = false
+    private var paging = false
+    private var pageProblem: String?
     private var source = Source.reviewRequested
     private var query = ""
     private let segments = UISegmentedControl(items: ["Review requested", "Mine"])
@@ -116,8 +126,18 @@ private final class PullRequestsListController: PullRequestFormController, UISea
 
     private var feedKey: String { "\(source.rawValue):\(query)" }
 
-    init(host: SettingsHost, cwd: String?) {
+    private var feed: PrFeed {
+        switch source {
+        case .reviewRequested: .reviewRequested
+        case .mine: .authored
+        case .repository: .repository(repo: nil)
+        case .search: .search(query: query)
+        }
+    }
+
+    init(host: SettingsHost, cwd: String?, ask: PrAsk?) {
         self.cwd = cwd
+        self.ask = ask
         super.init(host: host, title: "Pull Requests", identifier: "settingsPullRequestsList")
     }
 
@@ -189,18 +209,22 @@ private final class PullRequestsListController: PullRequestFormController, UISea
     }
 
     override func load(done: @escaping (Result<[AccountsFormSection], Error>) -> Void) {
-        let (key, cwd) = (feedKey, cwd)
-        let feed: PrFeed
-        switch source {
-        case .reviewRequested: feed = .reviewRequested
-        case .mine: feed = .authored
-        case .repository: feed = .repository(repo: nil)
-        case .search: feed = .search(query: query)
-        }
+        let (key, cwd, feed) = (feedKey, cwd, feed)
+        // A refresh reads as far as was shown, so the reader keeps their place.
+        let wanted = loadedKey == key ? listing?.list?.rows.count ?? 0 : 0
+        generation += 1
+        refreshing = true
+        paging = false
         host.load({ channel -> PullRequestListing in
             let facts = try channel.githubStatus(cwd: cwd)
             do {
-                return PullRequestListing(facts: facts, list: try channel.githubPullRequests(feed: feed, cwd: cwd, limit: nil), refusal: nil)
+                var list = try channel.githubPullRequests(feed: feed, cwd: cwd, limit: nil)
+                if channel.facts().wire < prManagementWire { list.nextCursor = nil }
+                while list.rows.count < wanted, let cursor = list.nextCursor {
+                    let next = try channel.githubPullRequests(feed: feed, cwd: cwd, limit: nil, cursor: cursor)
+                    Self.append(next, to: &list)
+                }
+                return PullRequestListing(facts: facts, list: list, refusal: nil)
             } catch {
                 if facts.signedIn { throw error }
                 return PullRequestListing(facts: facts, list: nil, refusal: accountsMessage(error))
@@ -211,8 +235,61 @@ private final class PullRequestsListController: PullRequestFormController, UISea
                 load(done: done)
                 return
             }
-            done(result.map { self.contents($0) })
+            refreshing = false
+            done(result.map { found in
+                self.listing = found
+                self.loadedKey = key
+                self.pageProblem = nil
+                return self.contents(found)
+            })
         })
+    }
+
+    private static func append(_ page: PullRequestList, to list: inout PullRequestList) {
+        // A pull request that moved between pages is already listed.
+        let seen = Set(list.rows.map { "\($0.repo)#\($0.number)" })
+        list.rows += page.rows.filter { !seen.contains("\($0.repo)#\($0.number)") }
+        list.nextCursor = page.nextCursor == list.nextCursor ? nil : page.nextCursor
+    }
+
+    private func loadMore() {
+        guard !refreshing, !paging, loadedKey == feedKey, var found = listing, var list = found.list, let cursor = list.nextCursor else { return }
+        paging = true
+        pageProblem = nil
+        let (cwd, feed, asked) = (cwd, feed, generation)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, asked == generation else { return }
+            render(contents(found))
+        }
+        host.load({ try $0.githubPullRequests(feed: feed, cwd: cwd, limit: nil, cursor: cursor) }) { [weak self] result in
+            guard let self, asked == generation else { return }
+            paging = false
+            switch result {
+            case .success(let next):
+                Self.append(next, to: &list)
+                found.list = list
+                listing = found
+            case .failure(let error):
+                pageProblem = accountsMessage(error)
+            }
+            render(contents(found))
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = super.tableView(tableView, cellForRowAt: indexPath)
+        if cell.accessibilityIdentifier == "prLoadingMore" {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.startAnimating()
+            cell.accessibilityLabel = "Loading more pull requests"
+            cell.accessoryView = spinner
+        }
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+        guard indexPath.section == 0, pageProblem == nil, indexPath.row >= (listing?.list?.rows.count ?? 0) - 1 else { return }
+        loadMore()
     }
 
     private func contents(_ listing: PullRequestListing) -> [AccountsFormSection] {
@@ -233,8 +310,16 @@ private final class PullRequestsListController: PullRequestFormController, UISea
             let (repo, number) = (row.repo, row.number)
             return AccountsFormRow(title: row.title, value: value, identifier: id, kind: .disclosure) { [weak self] in
                 guard let self else { return }
-                navigationController?.pushViewController(PullRequestDetailController(host: host, repo: repo, number: number), animated: true)
+                navigationController?.pushViewController(PullRequestDetailController(host: host, repo: repo, number: number, ask: ask), animated: true)
             }
+        }
+        if paging {
+            rows.append(AccountsFormRow(title: "", identifier: "prLoadingMore"))
+        } else if let pageProblem {
+            rows.append(AccountsFormRow(title: "Retry loading more", value: pageProblem, identifier: "prLoadMoreRetry",
+                                        kind: .action) { [weak self] in
+                self?.loadMore()
+            })
         }
         if rows.isEmpty {
             let none = source == .search ? "Nothing matches “\(query)”" : "No pull requests"

@@ -20,6 +20,8 @@ extension UIViewController {
                 alert.addAction(UIAlertAction(title: action, style: destructive ? .destructive : .default) { [weak self] _ in
                     host.load({ try $0.githubWrite(repo: repo, number: number, headSha: headSha, write: write, confirm: true) }) { [weak self] sent in
                         switch sent {
+                        case .success(let result) where result.partial:
+                            self?.showGithubPartial(result.summary) { finished(result) }
                         case .success(let result): finished(result)
                         case .failure(let error): self?.showGithubFailure(error)
                         }
@@ -28,6 +30,13 @@ extension UIViewController {
                 present(alert, animated: true)
             }
         }
+    }
+
+    private func showGithubPartial(_ summary: String, then: @escaping () -> Void) {
+        let alert = UIAlertController(title: "Partly done", message: summary, preferredStyle: .alert)
+        alert.view.accessibilityIdentifier = "githubPartial"
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in then() })
+        present(alert, animated: true)
     }
 
     func showGithubFailure(_ error: Error, title: String = "GitHub") {

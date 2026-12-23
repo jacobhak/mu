@@ -530,6 +530,18 @@ impl Session {
             tokens_in: self.tokens_in,
             tokens_out: self.tokens_out,
             git: Some(GitInfo { branch: Some(self.branch.clone()), staged: 0, dirty, untracked, ahead: 0, behind: 0 }),
+            pr_links: (self.id == "orders-pagination")
+                .then(|| mu_base::prlink::PrLink {
+                    host: "github.com".into(),
+                    owner: "acme".into(),
+                    name: "orders".into(),
+                    number: 318,
+                    url: "https://github.com/acme/orders/pull/318".into(),
+                    source: mu_base::prlink::LinkSource::Created,
+                    linked_at: "2026-12-18T09:12:00.000Z".into(),
+                })
+                .into_iter()
+                .collect(),
             ..Default::default()
         }
     }
@@ -870,21 +882,24 @@ fn apply(s: &mut Session, files: &mut Files, step: Step) {
         }
         Step::Write { path, text } => {
             let abs = format!("{}/{path}", s.cwd);
-            let lines = text.lines().count();
             let name = if files.contains_key(&abs) { "edit" } else { "write" };
+            let diff = unified(files.get(&abs).map_or("", |f| f.text.as_str()), &text).0;
             match files.get_mut(&abs) {
                 Some(f) => f.text = text,
                 None => {
                     files.insert(abs, File { base: None, text });
                 }
             }
-            run_tool(s, name, json!({"path": path}), format!("{path}: {lines} lines"), false);
+            run_tool(s, name, json!({"path": path}), diff, false);
         }
         Step::Replace { path, from, to } => {
+            let mut diff = String::new();
             if let Some(f) = files.get_mut(&format!("{}/{path}", s.cwd)) {
-                f.text = f.text.replacen(from, &to, 1);
+                let next = f.text.replacen(from, &to, 1);
+                diff = unified(&f.text, &next).0;
+                f.text = next;
             }
-            run_tool(s, "edit", json!({"path": path}), format!("{path}: edited"), false);
+            run_tool(s, "edit", json!({"path": path}), diff, false);
         }
         Step::Present => {
             let id = format!("call-{}", s.log.len());
@@ -1111,6 +1126,9 @@ fn answer(s: &Session, files: &Files, prompt: &str, waiting: bool) -> Vec<Step> 
     }
     if has(&t, &["diff", "change", "modified", "edited", "what did you"]) {
         return say(changes_line(&changed));
+    }
+    if t.contains("code sample") {
+        return say(CODE_SAMPLE.into());
     }
     if has(&t, &["file", "show", "open", "read", "look"]) {
         let named = files.keys().find(|p| {
@@ -1826,13 +1844,15 @@ fn docs_session() -> Seed {
             path: "RELEASING.md",
             text: "# Releasing\n\nReleases are cut from `main` by a maintainer.\n\n## Steps\n\n1. Make sure `main` is green.\n2. Run `scripts/release.sh <version>`. It runs `scripts/check.sh`, creates a signed tag `v<version>`, pushes it and creates the GitHub release with generated notes.\n3. Check that the release page lists the tarballs from `dist/`.\n\n## If it fails\n\n- Before the tag is pushed, fix the problem and run the script again.\n- After the tag is pushed, do not move it: publish a new patch version.\n".into(),
         },
-        Step::Replace { path: "README.md", from: "Run `scripts/check.sh` before opening a PR.\n", to: "Run `scripts/check.sh` before opening a PR.\n\nReleases are cut by maintainers; see [RELEASING.md](RELEASING.md).\n".into() },
+        Step::Replace { path: "README.md", from: "Run `scripts/check.sh` before opening a PR.\n", to: "Run `scripts/check.sh` before sending a change.\n\nReleases are cut by maintainers; see [RELEASING.md](RELEASING.md).\n".into() },
         Step::Usage { input: 7300, output: 980 },
         Step::Text("RELEASING.md is written and linked from the README. I did not change the script.".into()),
         Step::End { aborted: false },
     ];
     (s, steps)
 }
+
+const CODE_SAMPLE: &str = "First paragraph of the sample: café, naïve and 🎉 survive.\n\n- a list item\n- another list item\n\n```rust\n// Keep both copies 📝\nfn resolve(local: &Note, remote: &Note) -> Vec<Note> {\n    let title = \"conflicted copy\";\n    vec![remote.clone(), local.renamed(title, 2)]\n}\n```\n\n```bash\nif [ -z \"$VERSION\" ]; then echo \"usage\" >&2; fi # required\n```\n\nLast paragraph of the sample.";
 
 const HISTORY_TOKEN: &str = "snapshot:history-audit:1";
 const AUDIT_PROMPT: &str = "Check whether the latest export contains every archived note.";

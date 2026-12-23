@@ -34,13 +34,13 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 | Fold and expand tool work in the transcript | Supported | Folded tool cards with real input/output, compact JSON and configurable work detail. |
 | Toggle thinking visibility | Supported | Toggle thinking visibility per conversation and in Transcript & Status settings. |
 | Copy and quote transcript blocks | Supported | Multi-block Select, Copy and Quote into the composer draft. |
-| Select fine-grained reply units (sentence/word/code block) | Deferred | Selection is block-level; sentence/word/code-block reply picker and cross-block text selection are not offered. |
+| Select fine-grained reply units (sentence/word/code block) | Supported | Use Select Text… to copy or quote a continuous range across prose and code within one assistant reply using native selection handles. |
 | Find text across the conversation | Supported | Find across conversation blocks (`⌘F` or toolbar). |
 | Inspect child subagent transcripts | Supported | Inspect bounded child subagent transcripts with live model info (plain-text rows). |
-| Render add/remove diff colors in transcript tool cards | Deferred | Edit/write diffs inside transcript tool cards render as single-color monospace (Changes and PR diffs are colored). |
-| Syntax-highlight fenced code and tool output | Deferred | Fenced code blocks and tool output render without syntax highlighting. |
+| Render add/remove diff colors in transcript tool cards | Supported | Expanded change tool cards color added and removed lines and retain their `+` and `-` markers. |
+| Syntax-highlight fenced code and tool output | Supported | Highlight tagged code fences and successful file-read output by extension; unsupported languages and text over 64 KiB stay plain. |
 | Preview prompt images and downloaded host files | Supported | Quick Look for prompt images and downloaded host files (`QLPreviewController`). |
-| Quick Look directly on tool output blocks | Deferred | Quick Look does not open directly from tool output blocks. |
+| Quick Look directly on tool output blocks | Supported | Long-press a tool card for Preview Output (retained text) or Quick Look on its host file (up to 5 MiB). |
 
 ## Approvals, Asks & Plans
 
@@ -92,16 +92,16 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 
 | Capability | Status | Detail |
 | --- | --- | --- |
-| List pull requests and inspect checks, reviews, threads, commits and diffs | Supported | List open, review-requested, repo and search PRs and inspect checks, reviews, threads, commits and diffs. |
-| Comment on PR conversations/diff lines, reply/resolve threads and submit reviews | Supported | Comment on conversations or diff lines, reply/resolve threads and submit reviews with host confirmation. |
-| See and open the branch's linked PR directly from a session | Deferred | No linked PR badge or direct jump from an open session to its branch's PR. |
-| Merge, auto-merge, update branch, or stack-merge/rebase PRs | Deferred | No merge, auto-merge, delete-branch, update-branch, or stack merge/rebase actions. |
-| Close/reopen, toggle draft/ready and edit PR title or body | Deferred | No close/reopen, draft/ready toggle, or PR title/body editing. |
-| Edit or delete posted PR comments | Deferred | No editing or deleting posted PR comments. |
-| Dismiss submitted PR reviews | Deferred | No dismissing submitted PR reviews. |
-| Inspect CI check logs and rerun failed checks | Deferred | No viewing CI check logs or rerunning failed checks. |
-| Find in PR diffs, toggle split/whitespace, mark viewed and jump commits/threads | Deferred | No PR diff find, split/whitespace toggle, viewed-file marks, or per-commit/thread jumping. |
-| Paginate pull request lists beyond the first page | Deferred | PR lists show only the first page with no next-page pagination. |
+| List pull requests and inspect checks, reviews, threads, commits and diffs | Supported | On wire 48 or later, browse PR feeds and search, and inspect checks, reviews, threads, commits and whole-PR diffs. |
+| Comment on PR conversations/diff lines, reply/resolve threads and submit reviews | Supported | On wire 48 or later, comment on conversations or diff lines, reply to or resolve threads, and submit reviews with host confirmation. |
+| See and open the branch's linked PR directly from a session | Supported | Tap the linked GitHub PR number by the session status; touch and hold for other links, if any. |
+| Merge, auto-merge, update branch, or stack-merge/rebase PRs | Supported | On wire 49 or later, merge or enqueue, manage auto-merge and branches, merge stacks bottom first, or ask the session's agent to rebase a stack. |
+| Close/reopen, toggle draft/ready and edit PR title or body | Supported | On wire 49 or later, close or reopen, convert to draft or mark ready, and edit the title and description when permitted. |
+| Edit or delete posted PR comments | Supported | On wire 49 or later, edit or delete eligible conversation comments and your pending line comments. |
+| Dismiss submitted PR reviews | Supported | On wire 49 or later, tap an eligible review, give a reason and confirm dismissal. |
+| Inspect CI check logs and rerun failed checks | Supported | On wire 49 or later, search or copy log tails for failed or cancelled GitHub Actions jobs and re-run failed checks with write access. |
+| Find in PR diffs, toggle split/whitespace, mark viewed and jump commits/threads | Supported | Find across files, jump between threads, hide whitespace and compare side by side on wide iPad; scoped diffs and viewed marks need wire 49. |
+| Paginate pull request lists beyond the first page | Supported | On wire 49 or later, scrolling to the end of a PR feed or search loads the next page when available. |
 
 ## Settings & Notifications
 

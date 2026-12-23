@@ -13,6 +13,6 @@ mod types;
 pub use client::{Client, Error, Result};
 pub use refs::{RefKind, RefRepo, RefSpan, UrlTarget, parse_references};
 pub use repo::{Repo, origin_repo, parse_remote_url};
-pub use stack::{StackEntry, badge_state, current_pr, derive_stacks};
+pub use stack::{StackEntry, badge_state, current_pr, derive_stacks, merge_title, rebase_prompt};
 pub use token::Token;
 pub use types::*;

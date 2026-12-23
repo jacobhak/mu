@@ -57,6 +57,14 @@ final class FileDownloadFlow {
             .start(size: size)
     }
 
+    /// Quick Look on text the app already has, such as a tool's output.
+    static func preview(text: String, from presenter: UIViewController) {
+        guard presenter.presentedViewController == nil else { return }
+        let data = Data(text.utf8)
+        show(DownloadedFile(name: "Tool output.txt", size: UInt64(data.count), mime: "text/plain", data: data),
+             action: .open, anchor: nil, from: presenter)
+    }
+
     private func start(size: UInt64?) {
         guard let presenter else { return }
         let name = path.split(separator: "/").last.map(String.init) ?? path

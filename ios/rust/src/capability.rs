@@ -11,7 +11,7 @@ use mu_front::commands::COMMANDS;
 
 /// Ratchet: the exact count of `Deferred` capabilities below.
 /// Never raise without an explicit decision; lower it whenever a deferred capability ships.
-const MAX_DEFERRED: usize = 23;
+const MAX_DEFERRED: usize = 11;
 
 /// Ratchet: built-in slash commands in `mu_front::commands::COMMANDS` that remain unavailable
 /// as typed slash commands on mobile (because a native control replaces them or the capability
@@ -117,8 +117,9 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             proof: Proof::UiTest("ConversationFlowUITests.testNotesConversation"),
             note: "Multi-block Select, Copy and Quote into the composer draft.",
         },
-        Capability::ReplyPicker => Deferred {
-            gap: "Selection is block-level; sentence/word/code-block reply picker and cross-block text selection are not offered.",
+        Capability::ReplyPicker => Supported {
+            proof: Proof::UiTest("TranscriptContentUITests.testSelectingAReplyInTheSheetQuotesItIntoTheDraft"),
+            note: "Use Select Text… to copy or quote a continuous range across prose and code within one assistant reply using native selection handles.",
         },
         Capability::ConversationFind => Supported {
             proof: Proof::UiTest("SettingsDeviceUITests.testHardwareShortcutCanBeReassignedAndUsedAfterRelaunch"),
@@ -128,18 +129,21 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             proof: Proof::UiTest("SupervisionUITests.testReadsChildTranscriptWithLiveModelChangeAndLongRetainedJobOutput"),
             note: "Inspect bounded child subagent transcripts with live model info (plain-text rows).",
         },
-        Capability::ToolDiffColoring => Deferred {
-            gap: "Edit/write diffs inside transcript tool cards render as single-color monospace (Changes and PR diffs are colored).",
+        Capability::ToolDiffColoring => Supported {
+            proof: Proof::UiTest("TranscriptContentUITests.testEditDiffKeepsItsMarkersInTheToolCard"),
+            note: "Expanded change tool cards color added and removed lines and retain their `+` and `-` markers.",
         },
-        Capability::SyntaxHighlighting => Deferred {
-            gap: "Fenced code blocks and tool output render without syntax highlighting.",
+        Capability::SyntaxHighlighting => Supported {
+            proof: Proof::UiTest("TranscriptContentUITests.testTranscriptContentInLightDarkAndCustom"),
+            note: "Highlight tagged code fences and successful file-read output by extension; unsupported languages and text over 64 KiB stay plain.",
         },
         Capability::PromptImageQuickLook => Supported {
             proof: Proof::UiTest("ConversationFlowUITests.testPromptImageOpensFromTranscript"),
             note: "Quick Look for prompt images and downloaded host files (`QLPreviewController`).",
         },
-        Capability::ToolOutputQuickLook => Deferred {
-            gap: "Quick Look does not open directly from tool output blocks.",
+        Capability::ToolOutputQuickLook => Supported {
+            proof: Proof::UiTest("TranscriptContentUITests.testQuickLookOpensFromAToolCard"),
+            note: "Long-press a tool card for Preview Output (retained text) or Quick Look on its host file (up to 5 MiB).",
         },
 
         // Approvals, Asks & Plans
@@ -250,35 +254,43 @@ fn mobile_status(cap: Capability) -> MobileStatus {
         // GitHub Pull Requests
         Capability::PullRequestListAndInspect => Supported {
             proof: Proof::UiTest("PullRequestsUITests.testDetailShowsTheFailingCheckAndTheThread"),
-            note: "List open, review-requested, repo and search PRs and inspect checks, reviews, threads, commits and diffs.",
+            note: "On wire 48 or later, browse PR feeds and search, and inspect checks, reviews, threads, commits and whole-PR diffs.",
         },
         Capability::PullRequestCommentAndReview => Supported {
             proof: Proof::UiTest("PullRequestsUITests.testReplyToAndResolveAThread"),
-            note: "Comment on conversations or diff lines, reply/resolve threads and submit reviews with host confirmation.",
+            note: "On wire 48 or later, comment on conversations or diff lines, reply to or resolve threads, and submit reviews with host confirmation.",
         },
-        Capability::PullRequestLinkedInSession => Deferred {
-            gap: "No linked PR badge or direct jump from an open session to its branch's PR.",
+        Capability::PullRequestLinkedInSession => Supported {
+            proof: Proof::UiTest("PullRequestsUITests.testTheChipOpensTheSessionsPullRequest"),
+            note: "Tap the linked GitHub PR number by the session status; touch and hold for other links, if any.",
         },
-        Capability::PullRequestMergeAndStack => Deferred {
-            gap: "No merge, auto-merge, delete-branch, update-branch, or stack merge/rebase actions.",
+        Capability::PullRequestMergeAndStack => Supported {
+            proof: Proof::UiTest("PullRequestsUITests.testMergingDeletesTheBranch"),
+            note: "On wire 49 or later, merge or enqueue, manage auto-merge and branches, merge stacks bottom first, or ask the session's agent to rebase a stack.",
         },
-        Capability::PullRequestLifecycleEdit => Deferred {
-            gap: "No close/reopen, draft/ready toggle, or PR title/body editing.",
+        Capability::PullRequestLifecycleEdit => Supported {
+            proof: Proof::UiTest("PullRequestsUITests.testClosingAndReopening"),
+            note: "On wire 49 or later, close or reopen, convert to draft or mark ready, and edit the title and description when permitted.",
         },
-        Capability::PullRequestCommentEditDelete => Deferred {
-            gap: "No editing or deleting posted PR comments.",
+        Capability::PullRequestCommentEditDelete => Supported {
+            proof: Proof::UiTest("PullRequestsUITests.testEditingAndDeletingAComment"),
+            note: "On wire 49 or later, edit or delete eligible conversation comments and your pending line comments.",
         },
-        Capability::PullRequestDismissReview => Deferred {
-            gap: "No dismissing submitted PR reviews.",
+        Capability::PullRequestDismissReview => Supported {
+            proof: Proof::UiTest("PullRequestsUITests.testDismissingAReview"),
+            note: "On wire 49 or later, tap an eligible review, give a reason and confirm dismissal.",
         },
-        Capability::PullRequestCheckLogsAndRerun => Deferred {
-            gap: "No viewing CI check logs or rerunning failed checks.",
+        Capability::PullRequestCheckLogsAndRerun => Supported {
+            proof: Proof::UiTest("PullRequestsUITests.testReadingACheckLogAndRerunning"),
+            note: "On wire 49 or later, search or copy log tails for failed or cancelled GitHub Actions jobs and re-run failed checks with write access.",
         },
-        Capability::PullRequestDiffNavigationAndViewed => Deferred {
-            gap: "No PR diff find, split/whitespace toggle, viewed-file marks, or per-commit/thread jumping.",
+        Capability::PullRequestDiffNavigationAndViewed => Supported {
+            proof: Proof::UiTest("PullRequestDiffUITests.testMarkingAFileViewedCollapsesItAndMovesTheProgress"),
+            note: "Find across files, jump between threads, hide whitespace and compare side by side on wide iPad; scoped diffs and viewed marks need wire 49.",
         },
-        Capability::PullRequestPagination => Deferred {
-            gap: "PR lists show only the first page with no next-page pagination.",
+        Capability::PullRequestPagination => Supported {
+            proof: Proof::UiTest("PullRequestsUITests.testScrollingToTheEndLoadsTheNextPage"),
+            note: "On wire 49 or later, scrolling to the end of a PR feed or search loads the next page when available.",
         },
 
         // Settings & Notifications

@@ -34,7 +34,9 @@ use gpui::{
     AnyElement, AnyWindowHandle, ClipboardItem, Context, EventEmitter, ScrollHandle, StyleRefinement, Task, Window, div,
 };
 use mu_front::github::{PrService, PrState, PrSummary, Repo, SessionPrs};
-use mu_github::{CheckItem, Comment, Error, MergeMethod, PrDetail, ReviewDecision, StackStep};
+use mu_github::{
+    CheckItem, Comment, Error, MergeMethod, PrDetail, ReviewDecision, StackStep, merge_title, rebase_prompt,
+};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -245,14 +247,6 @@ pub(crate) fn method_word(m: MergeMethod) -> &'static str {
     }
 }
 
-pub(crate) fn merge_title(s: &PrSummary, method: MergeMethod) -> Option<String> {
-    match method {
-        MergeMethod::Squash => Some(format!("{} (#{})", s.title, s.number)),
-        MergeMethod::Merge => Some(format!("Merge pull request #{} from {}/{}", s.number, s.repo.owner, s.head_ref)),
-        MergeMethod::Rebase => None,
-    }
-}
-
 /// What to warn of before a merge: failing checks and requested changes.
 pub(crate) fn warning(checks: &[CheckItem], review: ReviewDecision) -> Option<String> {
     let failing = checks.iter().filter(|c| c.conclusion.is_failure()).count();
@@ -298,23 +292,6 @@ pub(crate) fn comment_prompt(pr: &PrSummary, c: &Comment) -> String {
     format!(
         "{} commented{at}{outdated} on pull request #{} ({}):\n\n{}\n\nPull request: {}\nPlease address this comment.",
         c.author, pr.number, pr.title, c.body, pr.url
-    )
-}
-
-/// The ask for the agent that owns the stack's lowest open PR: `live` are the open PRs bottom first, `merged` those
-/// of the chain already merged, `base` where the chain lands.
-pub(crate) fn rebase_prompt(live: &[PrSummary], merged: &[u64], base: &str) -> String {
-    let chain: Vec<String> = live.iter().map(|p| format!("#{}", p.number)).collect();
-    let after = match merged {
-        [] => String::new(),
-        m => format!(" after {} merged", m.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")),
-    };
-    let branches: Vec<&str> = live.iter().map(|p| p.head_ref.as_str()).collect();
-    format!(
-        "Rebase the stack {} onto {base}{after}, force-push with lease each branch, and report. \
-         Branches, bottom first: {}.",
-        chain.join(" › "),
-        branches.join(", ")
     )
 }
 

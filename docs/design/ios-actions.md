@@ -19,7 +19,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | composer.Key | SessionViewController.keyFocus | Route hardware shortcuts to the focused conversation. |
 | composer.Error | excluded | No host path paste or unreadable host image path warning. |
 | composer.Chose chip.Thinking | SessionViewController.setThinking | Choose a thinking level for this session. |
-| composer.PrBadge | excluded | No linked pull request badge in the session bar. |
+| composer.PrBadge | PullRequestsUITests.testTheChipOpensTheSessionsPullRequest | Tap the linked PR number beside the session status; touch and hold for other linked PRs. |
 | composer.FocusConnection | excluded | Tab navigation from a draft to the reconnect buttons is desktop-only. |
 | chat.abort composer.Abort | SessionViewController.interrupt | Interrupt the current turn. |
 | chat.queue | ComposerDecisionsUITests.testQueueSteerAndMultilineEditor | Queue a follow-up during a turn. |
@@ -33,7 +33,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | chat.preview_attachment composer.Preview | ComposerDecisionsUITests.testAttachmentPreviewZoomsAndRemoves | Open an attached image before sending. |
 | chat.toggle_grow | SessionViewController.openEditor | Expand to the full-screen editor. |
 | chat.edit_external | excluded | The mobile editor cannot launch a host terminal editor. |
-| chat.reply chat.browse_transcript | SessionViewController.beginSelecting | Use block selection in the transcript instead of a separate picker. |
+| chat.reply chat.browse_transcript | TranscriptContentUITests.testSelectingAReplyInTheSheetQuotesItIntoTheDraft | Long-press an assistant reply and choose **Select Text…**. Use native selection handles across its blocks, or use **Select Messages** to mark whole rows across the transcript. |
 | chat.jobs | Workspace.keyJobs | Open the session jobs inspector. |
 | chat.job_cancel jobs.kill | SupervisionUITests.testProgressJobOutputAndStopOnAPhone | Stop one running job after confirmation. |
 | chat.job_next chat.job_prev | excluded | The composer has no cursor cycling through jobs. |
@@ -53,22 +53,22 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | text.Cut text.Copy text.Paste text.SelectAll | ConversationViews.ComposerTextView | Native edit menu on the message field. |
 | reply.cancel reply.close reply.clear | SessionViewController.endSelecting | Leaving selection clears the marked blocks. |
 | reply.mark | ConversationFlowUITests.testNotesConversation | Select individual transcript rows. |
-| reply.copy reply.quote | ConversationFlowUITests.testNotesConversation | Copy or quote selected messages. |
+| reply.copy reply.quote | SelectText.SelectTextViewController | **Copy** puts the selected text on the pasteboard; **Quote** closes the sheet and appends it to the draft without sending. **Select Messages** also copies or quotes whole marked rows. |
 | reply.copy_block | excluded | No separate shortcut to copy all descendants of a heading. |
 | reply.top | SessionViewController.scrollTop | Jump to the oldest loaded row. |
 | reply.bottom | SessionViewController.scrollBottom | Return to the latest message. |
 | reply.up reply.down | excluded | Touch scrolling has no persistent keyboard row cursor. |
 | reply.left reply.right | excluded | Tap a heading rather than moving a cursor between parent and child. |
-| reply.extend_up reply.extend_down reply.extend_left reply.extend_right | excluded | Multi-selection marks individual blocks, not keyboard-extended ranges. |
+| reply.extend_up reply.extend_down reply.extend_left reply.extend_right | SelectText.SelectTextViewController | Extend a continuous range within one reply with UIKit's native text selection, not a cursor across transcript rows. |
 | reply.page_up reply.page_down reply.half_up reply.half_down | excluded | Native scrolling lacks fixed page and half-page steps. |
 | reply.extend_page_up reply.extend_page_down | excluded | Selection cannot extend by a page. |
-| reply.extend_top reply.extend_bottom | excluded | No range anchor for selecting through either transcript endpoint. |
+| reply.extend_top reply.extend_bottom | excluded | **Select All** covers one assistant reply, not the transcript from an anchor to either endpoint. |
 | reply.goto_prefix | excluded | Top has a direct shortcut instead of a two-key prefix. |
 | reply.unit_start reply.unit_end | excluded | No transcript cursor for within-unit boundary jumps. |
 | reply.block_prev reply.block_next | excluded | Prompt navigation does not step through every block. |
 | reply.prev_reply reply.next_reply | excluded | Jump targets are prompts, not assistant replies. |
 | reply.open_in_tile view.ToolOutput | excluded | Details expand inline, not in an independent output tile. |
-| reply.quick_look | ConversationFlowUITests.testPromptImageOpensFromTranscript | Tap a sent prompt image to open the zoom viewer. |
+| reply.quick_look | TranscriptContentUITests.testQuickLookOpensFromAToolCard | Long-press a tool card for **Preview Output** or **Quick Look** on its host file. Tap a sent prompt image to zoom. |
 | agents.Open tile.Agents palette.AttachAgent | AgentsViewController.open | Open a session from the agent list. |
 | agents.OpenAs | Workspace.open | Replace the current agent or open beside it on iPad; no tabs. |
 | agents.Close | excluded | The agent list is the workspace entry point, not a closable tile. |
@@ -186,10 +186,11 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.UpdateHost | excluded | No remote updater on a wire mismatch. |
 | session.NewAgent | ComposerFlowUITests.testDraftLaunchStartsCleanlyWithoutRedundantControls | Start an agent in a chosen directory from the list or with `/new`; model, thinking and permissions are changed in the session. |
 | session.OpenView | Inspection.showInspection | Open the inspector for the selected session. |
-| session.TogglePr session.OpenPrRef | excluded | Neither a PR badge nor a linked reference opens a GitHub panel; open the pull request from Settings. |
+| session.TogglePr | SessionViewController.openPullRequest | Tap the session's linked PR number to open its detail sheet above the conversation. |
+| session.OpenPrRef | excluded | The session's linked PR chip opens the sheet, not a PR reference in transcript text. |
 | session.ReloadConfig | excluded | No command reloads desktop configuration on the device. |
 | session.OpenBlock | excluded | A transcript block cannot occupy an independent pane. |
-| session.QuickLook | ConversationFlowUITests.testPromptImageOpensFromTranscript | Preview images attached to prompts, not tool output. |
+| session.QuickLook | TranscriptContentUITests.testQuickLookOpensFromAToolCard | Preview retained tool output as text or open an available host file from the tool card. Sent prompt images still open from the transcript. |
 | session.QuickLookFile | FileDownloadUITests.testQuickLookOpensAndCloses | Preview a host file in Quick Look; presented images also open at full size with Share. |
 | session.HostFileWritten | excluded | The file viewer is read-only and has no write-back event. |
 | session.Remote | excluded | Connect directly instead of listing another host’s session sources. |
@@ -249,7 +250,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | /cd /refresh /reload | ComposerDecisionsUITests.testSessionDetailsAndTypedSessionActions | Change the live working directory, refresh Git and quota status, or reload host config and models. |
 | /session | SessionViewController.showSessionDetails | See the title, directory, file, model, permissions and estimated context usage. |
 | /skills /plugins | ContextInspectionUITests.testSkillsAndPluginsShowHostReportsWithoutRunningThem | Inspect skill descriptions and plugin status without invoking them. |
-| /copy picker.Copy | SessionViewController.beginSelecting | Enter native selection, then copy selected transcript blocks. |
+| /copy picker.Copy | SessionViewController.beginSelecting | Enter **Select Messages**, then copy whole marked blocks. For part of one assistant reply, use **Select Text…** in its menu instead. |
 | /fork | SessionViewController.runSlash | Continue in a host-side copy while leaving the original session available. |
 | /compact | ComposerDecisionsUITests.testSessionDetailsAndTypedSessionActions | Ask the agent to compact context with an optional focus. |
 | /image | SessionViewController.openPhotos | Open the native photo picker without passing a host path. |
@@ -261,54 +262,58 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | /usage | SupervisionUITests.testJobsAndUsageAliasesOpenTheRequestedInspectorTab | Open profile costs and limits directly in the Usage inspector. |
 | window.show_pull_requests view.PullRequests | PullRequests.makePullRequestsSettings | Open the pull request list from Settings, Pull Requests, on the SSH host's GitHub access. |
 | pull_requests.my_prs pull_requests.review_requested | PullRequestsUITests.testListsReviewRequestedAndOwnPullRequests | Switch between the host user's own open pull requests and those waiting for their review. |
-| pull_requests.down pull_requests.up pull_requests.next | excluded | No keyboard cursor, and the list shows at most 30 results with no next page. |
+| pull_requests.down pull_requests.up pull_requests.next | excluded | There is no keyboard row cursor or feed cycling. On wire 49 or later, scrolling to the end loads more results when available. |
 | pull_requests.open | PullRequestsUITests.testDetailShowsTheFailingCheckAndTheThread | Tap a pull request to read its checks, reviews, threads and commits. |
-| pull_requests.browser | excluded | The app never opens GitHub in a browser; the host reads GitHub, the device shows what it returns. |
+| pull_requests.browser | excluded | The pull request list opens details in-app, not in a browser. |
 | pull_requests.refresh | PullRequests.makePullRequestsSettings | Pull to refresh the list; a detail reloads whenever it reappears. |
 | pull_requests.search | PullRequests.makePullRequestsSettings | Search GitHub pull requests from the host with GitHub's own query syntax. |
 | pull_requests.filter | excluded | The list has no agent-style text filter; use the search. |
 | pull_requests.files | PullRequestDiffUITests.testTheDiffShowsAnAddedLineAndItsThreadAndAPendingCommentAfterConfirming | Open Files changed from a pull request's detail. |
-| panel.CheckLog pr.check_log | excluded | Cannot open a GitHub check log. |
-| panel.EditComment panel.DeleteComment pr.edit_comment pr.delete_comment | excluded | Cannot edit or delete posted GitHub comments. |
-| pr_diff.edit_comment pr_diff.file_comment | excluded | Cannot edit a pending review comment or comment on an entire file. |
+| panel.CheckLog pr.check_log | PullRequestsUITests.testReadingACheckLogAndRerunning | Tap a failed or cancelled GitHub Actions job to read, search or copy its log tail (up to 200 lines and 64 KiB). Requires wire 49 or later. |
+| panel.EditComment panel.DeleteComment pr.edit_comment pr.delete_comment | PullRequestsUITests.testEditingAndDeletingAComment | Tap an eligible conversation comment for **Edit** or **Delete** and confirm the host's preview. Requires wire 49 or later. |
+| pr_diff.edit_comment | PullRequestManage.pendingActions | Edit a line comment from **Your pending comments** on PR detail, not in the file diff. Requires wire 49 or later. |
+| pr_diff.file_comment | excluded | Comments target the conversation or lines, not an entire file. |
 | pr_diff.filter | PullRequestDiffUITests.testTheFilterNarrowsTheFileList | Narrow the changed files by name. |
-| pr_diff.find | excluded | No text search inside a GitHub diff. |
-| pr_diff.prev_file pr_diff.next_file | PullRequestDiffUITests.testPreviousAndNextMoveBetweenFiles | Step between changed files with Previous and Next. |
-| pr_diff.split pr_diff.whitespace | excluded | No split GitHub comparison or whitespace toggle. |
-| pr_diff.copy | excluded | Local review excerpts cannot copy a selection from a GitHub diff. |
-| window.show_pr view.Pr | excluded | No linked pull request inspector for sessions. |
-| pr.activate pr.back pr.toggle_passing panel.Activate panel.Back panel.TogglePassing | excluded | No PR inspector cursor, history or check folds. |
-| pr.open pr.copy_url panel.Open panel.CopyUrl github.PinChanged | excluded | No opening, copying or pinning linked GitHub PRs. |
+| pr_diff.find | PullRequestDiffUITests.testFindCountsAndStepsThroughMatchesAcrossFiles | **Find in diff** counts matches and steps between them across files in the loaded scope. |
+| pr_diff.prev_file pr_diff.next_file | PullRequestDiffUITests.testPreviousAndNextMoveBetweenFiles | Step between changed files with **Previous file** and **Next file**, or `⌘[` and `⌘]`. |
+| pr_diff.split | PullRequestDiffUITests.testSideBySideOnAWideScreen | Choose **Side by side** in **Diff options** at regular width (at least 700 pt); otherwise the diff uses one column. |
+| pr_diff.whitespace | PullRequestDiffUITests.testHidingWhitespaceLeavesAnUnchangedLineThatIsStillCommentedOnTheNewSide | Choose **Hide whitespace** in **Diff options**; whitespace-only edits become context, preserving line numbers for comments. |
+| pr_diff.copy | PullRequestFileDiff.tableView | Long-press a line for **Copy line**; there is no multi-line text selection in the diff. |
+| window.show_pr view.Pr | PullRequestsUITests.testTheChipOpensTheSessionsPullRequest | Open the linked PR from its session chip as a sheet, not an inspector tile or separate shortcut. |
+| pr.activate pr.back pr.toggle_passing panel.Activate panel.Back panel.TogglePassing | excluded | Tap rows and use Back to navigate; there is no desktop-style inspector cursor or toggle for passing checks. |
+| pr.open pr.copy_url panel.Open panel.CopyUrl github.PinChanged | excluded | The linked PR opens in-app; there is no PR browser, copy-PR-URL or pin action. |
 | pr.refresh panel.Refresh | PullRequestDetail.PullRequestDetailController | Reload the pull request whenever its screen appears or after a confirmed write. |
-| pr.rerun panel.Rerun | excluded | Cannot rerun GitHub checks. |
-| pr.send pr.send_review panel.Send panel.SendReview github.Send | excluded | Cannot send GitHub annotations or unresolved threads to an agent. |
-| pr.merge pr.merge_options panel.Merge panel.MergeOptions github.MergeOptionsChanged | excluded | Cannot configure or execute a GitHub merge. |
-| pr.method_merge pr.method_rebase pr.method_squash panel.Method | excluded | No GitHub merge strategy selector. |
-| pr.commit_title pr.commit_message panel.CommitTitle panel.CommitMessage | excluded | No merge commit text editor. |
-| pr.auto_merge panel.AutoMerge | excluded | Cannot change GitHub auto-merge state. |
-| pr.delete_after pr.delete_branch panel.DeleteAfter panel.DeleteBranch | excluded | No immediate or post-merge branch deletion controls. |
-| pr.update_branch panel.UpdateBranch | excluded | No GitHub branch update action. |
-| pr.merge_stack pr.rebase_stack panel.MergeStack panel.RebaseStack github.Rebase | excluded | No stack merge or rebase operations. |
-| pr.close pr.reopen panel.Close panel.Reopen | excluded | Cannot change GitHub PR open state. |
-| pr.draft pr.ready panel.Draft panel.Ready | excluded | Cannot change GitHub review readiness. |
-| pr.edit panel.Edit prEdit.Save prEdit.Dismiss | excluded | Cannot edit a PR title or description. |
-| prEdit.Step prEdit.Select prEdit.Move prEdit.Button | excluded | No PR metadata form navigation or selection. |
-| prForm.Step prForm.Activate | excluded | No GitHub review form control navigation or activation. |
+| pr.rerun panel.Rerun | PullRequestsUITests.testReadingACheckLogAndRerunning | **Re-run failed checks** appears for failed or cancelled Actions jobs when the viewer has write access. Requires wire 49 or later. |
+| pr.send pr.send_review panel.Send panel.SendReview github.Send | excluded | Cannot send annotations or unresolved threads to an agent; **Send to Agent** in the rebase prompt only sends the stack rebase request. |
+| pr.merge pr.merge_options panel.Merge panel.MergeOptions github.MergeOptionsChanged | PullRequestForms.PullRequestMergeForm | **Merge…** shows merge options and any reason merging is blocked, or offers **Add to merge queue** if required. Requires wire 49 or later. |
+| pr.method_merge pr.method_rebase pr.method_squash panel.Method | PullRequestForms.prMethodName | Choose **Merge commit**, **Rebase and merge** or **Squash and merge** when the repository allows that method. |
+| pr.commit_title pr.commit_message panel.CommitTitle panel.CommitMessage | PullRequestForms.PullRequestMergeForm | Edit **Commit title** and **Commit message** for merge or squash, not rebase. |
+| pr.auto_merge panel.AutoMerge | PullRequestForms.PullRequestMergeForm | **Enable auto-merge** or **Turn off auto-merge** when offered. |
+| pr.delete_after panel.DeleteAfter | PullRequestForms.PullRequestMergeForm | Turn on **Delete branch after merging** in the merge form when offered. |
+| pr.delete_branch panel.DeleteBranch | PullRequestManage.updateMenu | Choose **Delete branch** in **More actions** when offered. |
+| pr.update_branch panel.UpdateBranch | PullRequestManage.updateMenu | Choose **Update branch** from **More actions** when offered, then confirm. |
+| pr.merge_stack pr.rebase_stack panel.MergeStack panel.RebaseStack github.Rebase | PullRequestsUITests.testAStackRebaseIsSentToTheAgent | **Merge stack…** shows the stack in bottom-first order; **Rebase stack…** asks before sending the request to the session's agent. Requires wire 49 or later. |
+| pr.close pr.reopen panel.Close panel.Reopen | PullRequestsUITests.testClosingAndReopening | Choose **Close pull request** or **Reopen pull request** in **More actions** and confirm. Requires wire 49 or later. |
+| pr.draft pr.ready panel.Draft panel.Ready | PullRequestManage.manageRows | **Convert to draft** is in **More actions**; **Mark ready for review** is on the detail page. |
+| pr.edit panel.Edit prEdit.Save prEdit.Dismiss | PullRequestsUITests.testEditingTheTitle | Choose **Edit title and description** in **More actions**, then **Save** and confirm, or go back without saving. |
+| prEdit.Step prEdit.Select prEdit.Move prEdit.Button | excluded | The metadata form uses native text fields and buttons, not desktop form navigation commands. |
+| prForm.Step prForm.Activate | excluded | Focus or tap native review-form controls instead of stepping a desktop form cursor. |
 | pr.conversation pr.reply pr_write.post pr_write.cancel panel.Conversation panel.Reply panel.WriteReviewText panel.CancelReviewText | PullRequestsUITests.testAddingACommentAsksFirstAndCancelChangesNothing | Comment on the conversation or reply to a thread; the host describes the write, and nothing is sent unless it is confirmed. |
 | pr.resolve panel.Resolve | PullRequestsUITests.testReplyToAndResolveAThread | Resolve or reopen a review thread after confirming. |
-| pr.dismiss_review panel.DismissReview | excluded | Cannot dismiss a submitted review. |
+| pr.dismiss_review panel.DismissReview | PullRequestsUITests.testDismissingAReview | Tap a dismissible review, give a reason and confirm **Dismiss review**. Requires wire 49 or later. |
 | pr.files view.PrDiff panel.Files github.Files | PullRequestDiff.PullRequestDiffViewController | Open the changed files of a pull request, with a split list and diff on a wide iPad. |
 | pr_diff.select pr_diff.focus pr_diff.close | PullRequestDiffUITests.testPreviousAndNextMoveBetweenFiles | Open a file from the list; Back closes it. |
-| pr_diff.up pr_diff.down pr_diff.fold | excluded | Local review navigation does not target GitHub diff rows. |
-| pr_diff.viewed | excluded | No GitHub viewed-file state. |
-| pr_diff.scope pr_diff.prev_commit pr_diff.next_commit | excluded | No per-commit or since-review GitHub comparison. |
-| pr_diff.next_thread pr_diff.prev_thread | excluded | No navigation among inline GitHub threads. |
+| pr_diff.up pr_diff.down | excluded | Scroll with touch instead of moving a diff row cursor. |
+| pr_diff.fold | excluded | Inline threads are not individually foldable; viewed marks collapse whole files. |
+| pr_diff.viewed | PullRequestDiffUITests.testMarkingAFileViewedCollapsesItAndMovesTheProgress | **Mark viewed** collapses a file in **Whole PR**. Tap **Viewed. Show the diff** to reopen it, or tap the **Viewed** button to clear its GitHub mark. Requires wire 49 or later. |
+| pr_diff.scope pr_diff.prev_commit pr_diff.next_commit | PullRequestDiffUITests.testOneCommitAtATimeWithoutCommenting | **Scope** offers **Whole PR**, **Since my last review** when available, or one commit at a time with previous and next commit buttons. Line comments need **Whole PR**. Scoped diffs require wire 49 or later. |
+| pr_diff.next_thread pr_diff.prev_thread | PullRequestDiffUITests.testThreadJumpsCrossFilesAndOpenAViewedOne | Jump between review threads across the loaded files, opening a viewed file if needed. |
 | pr_diff.open | excluded | No browser link for a PR file. |
-| pr_diff.range | PullRequestDiffComposer.PullRequestLineCommentController | Extend a line comment backwards to a range on the same side from the composer's Lines menu. |
+| pr_diff.range | PullRequestDiffComposer.PullRequestLineCommentController | Use **Start the comment at** to extend a line comment backwards, with up to 30 earlier candidates on the same side of the same hunk. |
 | pr_diff.range_up pr_diff.range_down | excluded | The range is chosen from a menu, not stepped by keyboard. |
 | pr_diff.comment | PullRequestDiffUITests.testTheDiffShowsAnAddedLineAndItsThreadAndAPendingCommentAfterConfirming | Add a line comment to the pending review after confirming; the left side takes removed lines. |
 | pr_diff.reply pr_diff.resolve | PullRequestsUITests.testReplyToAndResolveAThread | Reply to or resolve an inline thread from the pull request's thread list. |
-| pr_diff.review pr_diff_write.approve pr_diff_write.request_changes pr_diff_write.review_comment | PullRequestsUITests.testRequestingChangesNeedsANote | Submit the pending review as Approve, Request changes or Comment; the verdicts are unavailable on your own pull request. |
+| pr_diff.review pr_diff_write.approve pr_diff_write.request_changes pr_diff_write.review_comment | PullRequestsUITests.testRequestingChangesNeedsANote | Submit the pending review as **Approve**, **Request changes** (with a note) or **Comment**. On your own PR only **Comment** is available. |
 | pr_diff_write.post pr_diff_write.cancel | PullRequestsUITests.testRequestingChangesNeedsANote | Confirm the host's description of the review or cancel it with nothing sent. |
-| pr_diff.delete_comment | excluded | A single pending comment cannot be removed; discard the whole pending review. |
+| pr_diff.delete_comment | PullRequestManage.pendingActions | Delete one line comment from **Your pending comments** on PR detail and confirm. Requires wire 49 or later. |
 | pr_diff.discard | PullRequestDetail.PullRequestDetailController | Discard your pending review and its unsent comments after confirming. |

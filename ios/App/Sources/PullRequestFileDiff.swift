@@ -1,30 +1,21 @@
 import UIKit
 
-struct PRDiffLine {
-    let position: Int
-    let kind: DiffRowKind
-    let oldLine: UInt32?
-    let newLine: UInt32?
-    let gutter: String
-    let sign: String
-    let text: String
-    let identifier: String
-
-    var commentable: Bool { kind == .added || kind == .removed || kind == .context }
-}
-
-struct PRDiffBlock {
-    let identifier: String
-    let text: NSAttributedString
-    let plain: String
-    let pending: Bool
-}
-
 enum PRDiffItem {
     case header(String, String)
     case notice(String)
+    /// The diff of a viewed file, put away.
+    case collapsed
     case line(PRDiffLine)
+    case pair(PRDiffLine?, PRDiffLine?)
     case block(PRDiffBlock)
+
+    var lines: [PRDiffLine] {
+        switch self {
+        case .line(let line): [line]
+        case .pair(let old, let new): [old, new].compactMap { $0 }
+        default: []
+        }
+    }
 }
 
 struct PRDiffSection {
@@ -36,21 +27,45 @@ struct PRDiffSection {
 /// built when the file or the pull request changes, never while scrolling.
 final class PullRequestFileDiffController: UIViewController, UITableViewDataSource, UITableViewDelegate, PullRequestDiffObserver {
     var onIndexChange: ((Int) -> Void)?
+    /// Set on a pushed screen: the window became wide enough to show this beside the file list.
+    var onWide: (() -> Void)?
+    var sideBySideAvailable = false {
+        didSet { if sideBySideAvailable != oldValue, isViewLoaded { rebuild(keepingPosition: true) } }
+    }
+    var showsFileList = false {
+        didSet { if showsFileList != oldValue, isViewLoaded { refreshStatus() } }
+    }
     private let model: PullRequestDiffModel
-    private var index: Int
+    private(set) var index: Int
+    private var filename: String?
+    private let findBar = FindBar()
+    private let status = UILabel()
+    private let statusBar = UIStackView()
+    private let previousCommit = UIButton(type: .system)
+    private let nextCommit = UIButton(type: .system)
     private let table = UITableView(frame: .zero, style: .plain)
-    private let toolbar = UIToolbar()
-    private let previous = UIBarButtonItem()
-    private let following = UIBarButtonItem()
-    private let wrapItem = UIBarButtonItem()
-    private let reloadItem = UIBarButtonItem()
+    private let previous = UIButton(type: .system)
+    private let following = UIButton(type: .system)
+    private let fileStepLabel = UILabel()
+    private let previousThread = UIButton(type: .system)
+    private let nextThread = UIButton(type: .system)
+    private let findButton = UIButton(type: .system)
+    private let viewedButton = UIButton(type: .system)
+    private let more = UIButton(type: .system)
     private var sections: [PRDiffSection] = []
     private var gutterWidth: CGFloat = 60
+    private var halfGutterWidth: CGFloat = 40
     private var sharedOffset: CGFloat = 0
+    private var currentThread: String?
+    private var anchor: PRDiffAnchor?
+    private var width: CGFloat = 0
+
+    private var splitColumns: Bool { sideBySideAvailable && model.sideBySide }
 
     init(model: PullRequestDiffModel, index: Int) {
         self.model = model
         self.index = index
+        filename = model.files.indices.contains(index) ? model.files[index].filename : nil
         super.init(nibName: nil, bundle: nil)
         model.add(self)
     }
@@ -69,44 +84,126 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         table.sectionHeaderHeight = UITableView.automaticDimension
         table.estimatedSectionHeaderHeight = 40
         table.sectionFooterHeight = UITableView.automaticDimension
-        table.estimatedSectionFooterHeight = 40
+        table.estimatedSectionFooterHeight = 0
         table.sectionHeaderTopPadding = 0
+        table.keyboardDismissMode = .onDrag
         table.register(UITableViewCell.self, forCellReuseIdentifier: "notice")
         table.register(PRDiffBlockCell.self, forCellReuseIdentifier: "block")
-        table.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(table)
-        view.addSubview(toolbar)
+        table.register(PRDiffSplitCell.self, forCellReuseIdentifier: "split")
+
+        findBar.field.accessibilityLabel = "Find in diff"
+        findBar.onQuery = { [weak self] query in self?.model.search(query) }
+        findBar.onStep = { [weak self] step in self?.stepMatch(step) }
+        findBar.onClose = { [weak self] in self?.closeFind() }
+
+        status.font = MobileStyle.secondary
+        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        status.adjustsFontForContentSizeCategory = true
+        status.textColor = .secondaryLabel
+        status.numberOfLines = 0
+        status.accessibilityIdentifier = "prDiffStatus"
+        arm(previousCommit, "arrow.left.circle", "Previous commit", "prDiffPrevCommit") { $0.stepCommit(-1) }
+        arm(nextCommit, "arrow.right.circle", "Next commit", "prDiffNextCommit") { $0.stepCommit(1) }
+        statusBar.addArrangedSubview(previousCommit)
+        statusBar.addArrangedSubview(status)
+        statusBar.addArrangedSubview(nextCommit)
+        statusBar.addArrangedSubview(viewedButton)
+        statusBar.spacing = 8
+        statusBar.alignment = .center
+        statusBar.isLayoutMarginsRelativeArrangement = true
+        statusBar.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)
+        statusBar.backgroundColor = .secondarySystemBackground
+
+        arm(previous, "chevron.left", "Previous file", "prDiffPrev") { $0.step(-1) }
+        arm(following, "chevron.right", "Next file", "prDiffNext") { $0.step(1) }
+        arm(previousThread, "arrow.up.message", "Previous review thread", "prDiffPrevThread") { $0.jump(-1) }
+        arm(nextThread, "arrow.down.message", "Next review thread", "prDiffNextThread") { $0.jump(1) }
+        arm(findButton, "magnifyingglass", "Find in diff", "prDiffFind") { $0.openFind() }
+        arm(viewedButton, "circle", "Mark viewed", "prDiffViewed") { $0.toggleViewed() }
+        viewedButton.setContentHuggingPriority(.required, for: .horizontal)
+        arm(more, "ellipsis.circle", "Diff options", "prDiffOptions", nil)
+        more.showsMenuAsPrimaryAction = true
+        more.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.options() ?? []) }])
+
+        let gaps = [UIView(), UIView()]
+        for gap in gaps { gap.setContentHuggingPriority(.defaultLow, for: .horizontal) }
+        fileStepLabel.text = "File"
+        fileStepLabel.font = MobileStyle.secondary
+        fileStepLabel.adjustsFontForContentSizeCategory = true
+        fileStepLabel.textColor = .secondaryLabel
+        fileStepLabel.isAccessibilityElement = false
+        let bar = UIStackView(arrangedSubviews: [previous, fileStepLabel, following, gaps[0], previousThread, nextThread, gaps[1], findButton, more])
+        bar.alignment = .center
+        bar.isLayoutMarginsRelativeArrangement = true
+        bar.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8)
+        bar.backgroundColor = .secondarySystemBackground
+        gaps[0].widthAnchor.constraint(equalTo: gaps[1].widthAnchor).isActive = true
+
+        let stack = UIStackView(arrangedSubviews: [findBar, statusBar, table, bar])
+        stack.axis = .vertical
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
         NSLayoutConstraint.activate([
-            table.topAnchor.constraint(equalTo: view.topAnchor),
-            table.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            table.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            table.bottomAnchor.constraint(equalTo: toolbar.topAnchor),
-            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            toolbar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
-        previous.accessibilityIdentifier = "prDiffPrev"
-        following.accessibilityIdentifier = "prDiffNext"
-        wrapItem.accessibilityIdentifier = "prDiffWrap"
-        reloadItem.accessibilityIdentifier = "prDiffReload"
-        previous.primaryAction = UIAction(title: "Previous") { [weak self] _ in self?.step(-1) }
-        following.primaryAction = UIAction(title: "Next") { [weak self] _ in self?.step(1) }
-        wrapItem.primaryAction = UIAction(title: "Wrap") { [weak self] _ in
-            guard let self else { return }
-            model.wrap.toggle()
-        }
-        reloadItem.primaryAction = UIAction(title: "Reload") { [weak self] _ in self?.reload() }
-        toolbar.items = [previous, following, UIBarButtonItem.flexibleSpace(), wrapItem, reloadItem]
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
-            self.rebuild()
+            self.rebuild(keepingPosition: true)
+        }
+        if model.findOpen {
+            findBar.field.text = model.query
+            findBar.isHidden = false
         }
         rebuild()
     }
 
+    private func arm(_ button: UIButton, _ symbol: String, _ label: String, _ identifier: String,
+                     _ action: ((PullRequestFileDiffController) -> Void)?) {
+        button.setImage(UIImage(systemName: symbol), for: .normal)
+        button.accessibilityLabel = label
+        button.accessibilityIdentifier = identifier
+        let width = button.widthAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        width.priority = .defaultHigh
+        width.isActive = true
+        let height = button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        height.priority = .defaultHigh
+        height.isActive = true
+        if let action {
+            button.addAction(UIAction { [weak self] _ in if let self { action(self) } }, for: .touchUpInside)
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        becomeFirstResponder()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if let onWide, view.window?.traitCollection.horizontalSizeClass == .regular, view.bounds.width >= 700 {
+            self.onWide = nil
+            DispatchQueue.main.async { onWide() }
+            return
+        }
+        guard table.bounds.width != width else { return }
+        width = table.bounds.width
+        fileStepLabel.isHidden = width < 360 || model.findOpen
+        // Rows reflow with the width; the line being read stays at the top.
+        let target = model.anchor.flatMap { $0.filename == filename ? $0 : nil } ?? anchor
+        model.anchor = nil
+        if let target { scroll(to: target) }
+    }
+
+    func readingAnchor() -> PRDiffAnchor? { anchor }
+
     func show(_ newIndex: Int) {
         index = newIndex
+        filename = model.files.indices.contains(index) ? model.files[index].filename : nil
         sharedOffset = 0
+        currentThread = nil
+        anchor = nil
         rebuild()
         if table.numberOfSections > 0, table.numberOfRows(inSection: 0) > 0 {
             table.scrollToRow(at: IndexPath(row: 0, section: 0), at: .top, animated: false)
@@ -115,7 +212,24 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
 
     func diffModelDidUpdate() {
         guard isViewLoaded else { return }
-        rebuild()
+        let found = model.index(of: filename)
+        let next = found ?? max(0, min(index, model.files.count - 1))
+        if next != index { onIndexChange?(next) }
+        index = next
+        let name = model.files.indices.contains(index) ? model.files[index].filename : nil
+        let same = name == filename
+        filename = name
+        rebuild(keepingPosition: same)
+    }
+
+    func diffModelDidSearch() {
+        guard isViewLoaded else { return }
+        if !findBar.isHidden, model.currentMatch == nil, !model.matches.isEmpty, view.window != nil {
+            reveal(0)
+        } else {
+            updateFindBar()
+            repaintVisible()
+        }
     }
 
     private func step(_ delta: Int) {
@@ -125,21 +239,230 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         onIndexChange?(target)
     }
 
+    private func go(to file: Int) {
+        guard file != index else { return }
+        show(file)
+        onIndexChange?(file)
+    }
+
     private func reload() {
         model.reload { [weak self] result in
             if case .failure(let error) = result { self?.showGithubFailure(error, title: "Could not reload") }
         }
     }
 
+    private func toggleViewed() {
+        guard model.viewedShown, let filename else { return }
+        model.setViewed(filename, model.state(of: filename) != .viewed) { [weak self] error in
+            self?.showGithubFailure(error, title: "Could not save the viewed mark")
+        }
+    }
+
+    // MARK: Scope
+
+    private var commitIndex: Int? {
+        guard case .commit(let sha) = model.scope else { return nil }
+        return model.detail.commits.firstIndex { $0.sha == sha }
+    }
+
+    private func stepCommit(_ delta: Int) {
+        guard let at = commitIndex, model.detail.commits.indices.contains(at + delta) else { return }
+        show(scope: .commit(model.detail.commits[at + delta].sha))
+    }
+
+    private func show(scope: PRDiffScopeChoice) {
+        model.show(scope) { [weak self] result in
+            if case .failure(let error) = result { self?.showGithubFailure(error, title: "Could not show this scope") }
+        }
+    }
+
+    private func options() -> [UIMenuElement] {
+        func toggle(_ title: String, _ on: Bool, attributes: UIMenuElement.Attributes = [], _ action: @escaping () -> Void) -> UIAction {
+            UIAction(title: title, attributes: attributes, state: on ? .on : .off) { _ in action() }
+        }
+        let wrap = toggle("Wrap lines", model.wrap || splitColumns, attributes: splitColumns ? .disabled : []) { [model] in
+            model.wrap.toggle()
+        }
+        var display: [UIMenuElement] = [wrap, toggle("Hide whitespace", model.hideWhitespace) { [model] in model.hideWhitespace.toggle() }]
+        if sideBySideAvailable {
+            display.append(toggle("Side by side", model.sideBySide) { [model] in model.sideBySide.toggle() })
+        }
+
+        let detail = model.detail
+        let reviewed = detail.lastReviewCommit
+        let since = UIAction(title: "Since my last review",
+                             attributes: reviewed == nil || reviewed == detail.summary.headSha ? .disabled : [],
+                             state: model.scope == .sinceReview ? .on : .off) { [weak self] _ in self?.show(scope: .sinceReview) }
+        if reviewed == nil { since.subtitle = "You have not reviewed it" }
+        else if reviewed == detail.summary.headSha { since.subtitle = "No new commits since your review" }
+        let commits = detail.commits.map { commit in
+            UIAction(title: commit.headline, subtitle: String(commit.sha.prefix(7)),
+                     state: model.scope == .commit(commit.sha) ? .on : .off) { [weak self] _ in self?.show(scope: .commit(commit.sha)) }
+        }
+        let scope = UIMenu(title: "Scope", image: UIImage(systemName: "clock.arrow.circlepath"), children: [
+            toggle("Whole PR", model.scope == .whole) { [weak self] in self?.show(scope: .whole) },
+            since,
+            UIMenu(title: "One commit", options: .displayInline, children: commits),
+        ])
+        var elements: [UIMenuElement] = [UIMenu(options: .displayInline, children: display)]
+        if model.canManage { elements.append(scope) }
+        if let why = model.viewedUnavailable {
+            elements.append(UIAction(title: "Viewed marks unavailable", subtitle: why, attributes: .disabled) { _ in })
+        }
+        elements.append(UIAction(title: "Reload", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in self?.reload() })
+        return elements
+    }
+
+    // MARK: Find
+
+    private func openFind() {
+        guard !model.findOpen else { findBar.field.becomeFirstResponder(); return }
+        model.findOpen = true
+        findBar.show(true)
+        refreshStatus()
+        model.search(findBar.field.text ?? "")
+    }
+
+    private func closeFind() {
+        findBar.show(false)
+        findBar.field.text = ""
+        model.closeFind()
+        refreshStatus()
+        becomeFirstResponder()
+    }
+
+    private func updateFindBar() {
+        findBar.update(current: model.currentMatch, total: model.matches.count, query: model.query)
+    }
+
+    private func stepMatch(_ step: Int) {
+        let count = model.matches.count
+        guard count > 0 else { return }
+        reveal(model.currentMatch.map { ($0 + step + count) % count } ?? (step < 0 ? count - 1 : 0))
+    }
+
+    private func reveal(_ matchIndex: Int) {
+        let match = model.matches[matchIndex]
+        guard let file = model.index(of: match.filename) else { return }
+        model.currentMatch = matchIndex
+        model.open(match.filename)
+        go(to: file)
+        updateFindBar()
+        if !model.wrap, !splitColumns, let ranges = model.ranges[match.filename]?[match.row], ranges.indices.contains(match.occurrence) {
+            let text = model.files[file].rows[match.row].text as NSString
+            let prefix = text.substring(to: ranges[match.occurrence].location) as NSString
+            sharedOffset = max(0, prefix.size(withAttributes: [.font: MobileStyle.font(14, monospaced: true)]).width - 40)
+        }
+        repaintVisible()
+        center { $0.lines.contains { $0.position == match.row } }
+    }
+
+    private func repaintVisible() {
+        if let paths = table.indexPathsForVisibleRows {
+            UIView.performWithoutAnimation { table.reloadRows(at: paths, with: .none) }
+        }
+    }
+
+    private func center(_ wanted: (PRDiffItem) -> Bool) {
+        for (section, group) in sections.enumerated() {
+            guard let row = group.items.firstIndex(where: wanted) else { continue }
+            let path = IndexPath(row: row, section: section)
+            table.scrollToRow(at: path, at: .middle, animated: false)
+            // Self-sizing rows above settle only once they are on screen.
+            table.layoutIfNeeded()
+            table.scrollToRow(at: path, at: .middle, animated: false)
+            anchor = currentAnchor()
+            return
+        }
+    }
+
+    // MARK: Threads
+
+    private func jump(_ delta: Int) {
+        let stops = model.threadStops
+        guard !stops.isEmpty else { return }
+        let target: PRDiffThreadStop
+        if let at = stops.firstIndex(where: { $0.thread == currentThread }) {
+            target = stops[(at + delta + stops.count) % stops.count]
+        } else {
+            let here = (index, topRow())
+            target = delta > 0
+                ? stops.first { ($0.file, $0.row) >= here } ?? stops[0]
+                : stops.last { ($0.file, $0.row) < here } ?? stops[stops.count - 1]
+        }
+        model.open(model.files[target.file].filename)
+        go(to: target.file)
+        currentThread = target.thread
+        repaintVisible()
+        center {
+            if case .block(let block) = $0 { return block.thread == target.thread }
+            return false
+        }
+        table.layoutIfNeeded()
+        let cell = table.visibleCells.first { $0.accessibilityValue == "Current thread" }
+        UIAccessibility.post(notification: .layoutChanged, argument: cell)
+    }
+
+    // MARK: Position
+
+    private func topLine() -> PRDiffLine? {
+        let edge = table.contentOffset.y + table.adjustedContentInset.top
+        let visible = (table.indexPathsForVisibleRows ?? []).filter { table.rectForRow(at: $0).maxY > edge + 2 }
+        return visible.lazy.compactMap { self.sections[$0.section].items[$0.row].lines.last }
+            .first { $0.newLine != nil || $0.oldLine != nil }
+    }
+
+    private func topRow() -> Int {
+        table.contentOffset.y <= -table.adjustedContentInset.top + 1 ? 0 : topLine()?.position ?? 0
+    }
+
+    private func currentAnchor() -> PRDiffAnchor? {
+        guard let filename, table.contentOffset.y > -table.adjustedContentInset.top + 1, let line = topLine() else { return nil }
+        return PRDiffAnchor(filename: filename, oldLine: line.oldLine, newLine: line.newLine)
+    }
+
+    private func scroll(to target: PRDiffAnchor) {
+        func matches(_ line: PRDiffLine) -> Bool {
+            if let new = target.newLine { return (line.newLine ?? 0) >= new }
+            if let old = target.oldLine { return (line.oldLine ?? 0) >= old }
+            return false
+        }
+        for (section, group) in sections.enumerated() {
+            guard let row = group.items.firstIndex(where: { $0.lines.contains(where: matches) }) else { continue }
+            let path = IndexPath(row: row, section: section)
+            table.scrollToRow(at: path, at: .top, animated: false)
+            table.layoutIfNeeded()
+            table.scrollToRow(at: path, at: .top, animated: false)
+            anchor = target
+            return
+        }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        // A change of width moves the offset on its own; only the reader's scrolling moves the place.
+        if scrollView === table, table.bounds.width == width, table.isDragging || table.isDecelerating {
+            anchor = currentAnchor()
+        }
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        currentThread = nil
+    }
+
     // MARK: Rows
 
     private var file: DiffFileView? { model.files.indices.contains(index) ? model.files[index] : nil }
 
-    private func rebuild() {
+    private func rebuild(keepingPosition: Bool = false) {
+        let kept = keepingPosition ? currentAnchor() : nil
         previous.isEnabled = index > 0
         following.isEnabled = index + 1 < model.files.count
-        wrapItem.style = model.wrap ? .prominent : .plain
-        wrapItem.accessibilityValue = model.wrap ? "On" : "Off"
+        let threads = !model.threadStops.isEmpty
+        previousThread.isEnabled = threads
+        nextThread.isEnabled = threads
+        refreshViewed()
+        refreshStatus()
+        updateFindBar()
         guard let file else {
             title = "Files changed"
             sections = [PRDiffSection(title: nil, items: [.notice("There is no file to show.")])]
@@ -148,26 +471,73 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         }
         title = (file.filename as NSString).lastPathComponent
         let digits = max(2, String(file.rows.compactMap { max($0.oldLine ?? 0, $0.newLine ?? 0) }.max() ?? 0).count)
-        let sample = String(repeating: "0", count: digits * 2 + 1) as NSString
-        gutterWidth = ceil(sample.size(withAttributes: [.font: MobileStyle.font(12, monospaced: true)]).width) + 20
+        func measure(_ characters: Int) -> CGFloat {
+            let sample = String(repeating: "0", count: characters) as NSString
+            return ceil(sample.size(withAttributes: [.font: MobileStyle.font(12, monospaced: true)]).width)
+        }
+        gutterWidth = measure(digits * 2 + 1) + 20
+        halfGutterWidth = measure(digits) + 16
         sections = build(file, digits: digits)
         table.reloadData()
+        if let kept { scroll(to: kept) }
+    }
+
+    private func refreshViewed() {
+        viewedButton.isHidden = !model.viewedShown || file == nil
+        viewedButton.isEnabled = filename.map { !model.savingViewed($0) } ?? false
+        let viewed = model.state(of: filename ?? "") == .viewed
+        var configuration = UIButton.Configuration.plain()
+        configuration.image = UIImage(systemName: viewed ? "checkmark.circle.fill" : "circle")
+        configuration.imagePadding = 6
+        configuration.title = viewed ? "Viewed" : "Mark viewed"
+        viewedButton.configuration = configuration
+        viewedButton.accessibilityLabel = viewed ? "Mark unviewed" : "Mark viewed"
+        viewedButton.accessibilityValue = viewed ? "Viewed" : "Not viewed"
+    }
+
+    private func refreshStatus() {
+        let at = commitIndex
+        previousCommit.isHidden = at == nil
+        nextCommit.isHidden = at == nil
+        var text: String?
+        switch model.scope {
+        case .whole:
+            text = showsFileList ? nil : model.viewedProgress
+        case .commit:
+            if let at {
+                previousCommit.isEnabled = at > 0
+                nextCommit.isEnabled = at + 1 < model.detail.commits.count
+                text = "Commit \(at + 1) of \(model.detail.commits.count) · \(model.detail.commits[at].headline)"
+            }
+        case .sinceReview:
+            text = "Changes since your last review"
+        }
+        if let refusal = model.commentRefusal { text = [text, refusal].compactMap { $0 }.joined(separator: "\n") }
+        status.text = text
+        statusBar.isHidden = model.scope == .whole && (model.findOpen || (text == nil && viewedButton.isHidden))
+        findButton.isHidden = model.findOpen
+        fileStepLabel.isHidden = width < 360 || model.findOpen
     }
 
     private func build(_ file: DiffFileView, digits: Int) -> [PRDiffSection] {
-        var items: [PRDiffItem] = [.header(file.previousFilename.map { "\($0) → \(file.filename)" } ?? file.filename,
-                                           "+\(file.additions) −\(file.deletions)")]
+        var counts = "+\(file.additions) −\(file.deletions)"
+        if model.state(of: file.filename) == .dismissed { counts += " · Changed since you viewed it" }
+        var items: [PRDiffItem] = [.header(file.previousFilename.map { "\($0) → \(file.filename)" } ?? file.filename, counts)]
+        if model.isCollapsed(file.filename) {
+            items.append(.collapsed)
+            return [PRDiffSection(title: nil, items: items)]
+        }
         if file.noPatch { items.append(.notice("No diff is shown for this file: it is binary or too large.")) }
         if file.truncated { items.append(.notice("This diff was cut short. Open the pull request on GitHub for the rest.")) }
+        if model.onlyWhitespace(file) { items.append(.notice("Only whitespace changed in this file.")) }
 
         var anchored: [String: [PRDiffBlock]] = [:]
         var loose: [PRDiffBlock] = []
         for thread in model.detail.threads where thread.path == file.filename {
-            let block = Self.block(thread)
-            if let line = thread.line { anchored[Self.key(thread.side, line), default: []].append(block) }
+            if let line = thread.line { anchored[Self.key(thread.side, line), default: []].append(Self.block(thread)) }
             else { loose.append(Self.block(thread, placed: "Its line is no longer in the pull request")) }
         }
-        for pending in model.detail.pending where pending.path == file.filename {
+        for pending in model.pending(in: file.filename) {
             anchored[Self.key(pending.side, pending.line), default: []].append(Self.block(pending))
         }
 
@@ -175,7 +545,7 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
             let text = line.map { String($0) } ?? ""
             return String(repeating: " ", count: max(0, digits - text.count)) + text
         }
-        for (position, row) in file.rows.enumerated() {
+        let lines = file.rows.enumerated().map { position, row in
             let old = row.oldLine.map { String($0) } ?? "-"
             let new = row.newLine.map { String($0) } ?? "-"
             let sign: String
@@ -184,18 +554,44 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
             case .removed: sign = "-"
             default: sign = " "
             }
-            let identifier = row.kind == .hunk || row.kind == .note ? "prDiffHunk-\(position)" : "prDiffRow-\(old)-\(new)"
-            let gutter = row.kind == .hunk || row.kind == .note ? "" : pad(row.oldLine) + " " + pad(row.newLine)
-            items.append(.line(PRDiffLine(position: position, kind: row.kind, oldLine: row.oldLine, newLine: row.newLine,
-                                          gutter: gutter, sign: sign, text: row.text, identifier: identifier)))
-            for key in [row.newLine.map { Self.key(.right, $0) }, row.oldLine.map { Self.key(.left, $0) }].compactMap({ $0 }) {
-                if let blocks = anchored.removeValue(forKey: key) { items += blocks.map { PRDiffItem.block($0) } }
+            let note = row.kind == .hunk || row.kind == .note
+            return PRDiffLine(position: position, kind: row.kind, oldLine: row.oldLine, newLine: row.newLine,
+                              gutter: note ? "" : pad(row.oldLine) + " " + pad(row.newLine), sign: sign, text: row.text,
+                              identifier: note ? "prDiffHunk-\(position)" : "prDiffRow-\(old)-\(new)")
+        }
+        func place(_ shown: [PRDiffLine]) {
+            let keys = shown.flatMap { line in
+                [line.newLine.map { Self.key(.right, $0) }, line.oldLine.map { Self.key(.left, $0) }].compactMap { $0 }
+            }
+            for key in keys {
+                if let blocks = anchored.removeValue(forKey: key) { items += blocks.map { .block($0) } }
+            }
+        }
+        if splitColumns {
+            for pair in githubDiffSideBySide(rows: file.rows) {
+                let old = pair.left.map { lines[Int($0)] }
+                let new = pair.right.map { lines[Int($0)] }
+                if let old, old.kind == .hunk || old.kind == .note {
+                    items.append(.line(old))
+                } else {
+                    items.append(.pair(old, new))
+                }
+                // A row's left side only speaks for its old line, its right side for its new one.
+                place([old.map { $0.only(old: true) }, new.map { $0.only(old: false) }].compactMap { $0 })
+            }
+        } else {
+            for line in lines {
+                items.append(.line(line))
+                place([line])
             }
         }
         for (_, blocks) in anchored.sorted(by: { $0.key < $1.key }) { loose += blocks }
         var result = [PRDiffSection(title: nil, items: items)]
         if !loose.isEmpty {
-            result.append(PRDiffSection(title: "Threads not on a visible line", items: loose.map { PRDiffItem.block($0) }))
+            result.append(PRDiffSection(title: "Threads not on a visible line", items: loose.map { .block($0) }))
+        }
+        if model.commentRefusal == nil {
+            result[result.count - 1].items.append(.notice("Tap a line number to comment. Submit the review from the pull request."))
         }
         return result
     }
@@ -225,7 +621,7 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         if thread.omittedComments > 0 {
             add("\n\(thread.omittedComments) more comments not shown", MobileStyle.font(13), .secondaryLabel)
         }
-        return PRDiffBlock(identifier: "prDiffThread-\(thread.id)", text: text, plain: text.string, pending: false)
+        return PRDiffBlock(identifier: "prDiffThread-\(thread.id)", text: text, plain: text.string, pending: false, thread: thread.id)
     }
 
     private static func block(_ pending: PrPendingComment) -> PRDiffBlock {
@@ -242,6 +638,13 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { sections[section].items.count }
 
+    private func marks(_ line: PRDiffLine) -> PRDiffMarks? {
+        guard let filename, let ranges = model.ranges[filename]?[line.position] else { return nil }
+        let current = model.currentMatch.flatMap { model.matches.indices.contains($0) ? model.matches[$0] : nil }
+        return PRDiffMarks(ranges: ranges,
+                           current: current.flatMap { $0.filename == filename && $0.row == line.position ? $0.occurrence : nil })
+    }
+
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         switch sections[indexPath.section].items[indexPath.row] {
         case .header(let name, let counts):
@@ -256,6 +659,7 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
             content.secondaryTextProperties.color = .secondaryLabel
             cell.contentConfiguration = content
             cell.selectionStyle = .none
+            cell.accessibilityTraits = .header
             cell.accessibilityIdentifier = "prDiffTitle"
             return cell
         case .notice(let text):
@@ -267,19 +671,37 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
             content.textProperties.numberOfLines = 0
             cell.contentConfiguration = content
             cell.selectionStyle = .none
+            cell.accessibilityTraits = .staticText
             cell.accessibilityIdentifier = "prDiffNotice"
+            return cell
+        case .collapsed:
+            let cell = tableView.dequeueReusableCell(withIdentifier: "notice", for: indexPath)
+            var content = UIListContentConfiguration.cell()
+            content.text = "Viewed. Show the diff"
+            content.textProperties.font = MobileStyle.body
+            content.textProperties.color = .tintColor
+            content.textProperties.numberOfLines = 0
+            cell.contentConfiguration = content
+            cell.selectionStyle = .default
+            cell.accessibilityIdentifier = "prDiffCollapsed"
+            cell.accessibilityTraits = .button
             return cell
         case .block(let block):
             let cell = tableView.dequeueReusableCell(withIdentifier: "block", for: indexPath) as! PRDiffBlockCell
-            cell.configure(block)
+            cell.configure(block, current: block.thread != nil && block.thread == currentThread)
             return cell
         case .line(let line):
-            let wrap = model.wrap
+            let wrap = model.wrap || splitColumns
             let id = wrap ? "lineWrap" : "lineScroll"
             let cell = (tableView.dequeueReusableCell(withIdentifier: id) as? PRDiffLineCell) ?? PRDiffLineCell(wrap: wrap, reuseIdentifier: id)
-            cell.configure(line, gutterWidth: gutterWidth, offset: sharedOffset)
+            cell.configure(line, gutterWidth: gutterWidth, offset: sharedOffset, marks: marks(line), refusal: model.commentRefusal)
             cell.onComment = { [weak self] in self?.comment(on: line) }
             cell.onScroll = { [weak self] x in self?.scrolled(to: x) }
+            return cell
+        case .pair(let old, let new):
+            let cell = tableView.dequeueReusableCell(withIdentifier: "split", for: indexPath) as! PRDiffSplitCell
+            cell.configure(old, new, gutterWidth: halfGutterWidth, refusal: model.commentRefusal) { marks($0) }
+            cell.onComment = { [weak self] line in self?.comment(on: line) }
             return cell
         }
     }
@@ -297,25 +719,33 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         sections[section].title == nil ? CGFloat.leastNormalMagnitude : UITableView.automaticDimension
     }
 
-    func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
-        guard section == sections.count - 1 else { return nil }
-        let footer = MobileStyle.sectionLabel("Tap a line number to comment. Submit the review from the pull request.", footer: true)
-        footer.accessibilityIdentifier = "prDiffHint"
-        return footer
-    }
-
     func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
-        section == sections.count - 1 ? UITableView.automaticDimension : CGFloat.leastNormalMagnitude
+        CGFloat.leastNormalMagnitude
     }
 
-    func tableView(_ tableView: UITableView, shouldHighlightRowAt indexPath: IndexPath) -> Bool { false }
+    func tableView(_ tableView: UITableView, shouldHighlightRowAt indexPath: IndexPath) -> Bool {
+        if case .collapsed = sections[indexPath.section].items[indexPath.row] { return true }
+        return false
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        guard case .collapsed = sections[indexPath.section].items[indexPath.row], let filename else { return }
+        model.open(filename)
+    }
 
     func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
-        guard case .line(let line) = sections[indexPath.section].items[indexPath.row], line.kind != .note else { return nil }
+        var lines = sections[indexPath.section].items[indexPath.row].lines.filter { $0.kind != .note }
+        // In two columns the menu is about the side under the finger.
+        if lines.count == 2 {
+            lines = [lines[point.x < tableView.bounds.midX ? 0 : 1]]
+        }
+        guard let line = lines.first else { return nil }
+        let refusal = model.commentRefusal
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             var actions: [UIAction] = []
             if line.commentable {
-                actions.append(UIAction(title: "Comment on this line", image: UIImage(systemName: "text.bubble")) { _ in self?.comment(on: line) })
+                actions.append(UIAction(title: "Comment on this line", subtitle: refusal, image: UIImage(systemName: "text.bubble"),
+                                        attributes: refusal == nil ? [] : .disabled) { _ in self?.comment(on: line) })
             }
             actions.append(UIAction(title: "Copy line", image: UIImage(systemName: "doc.on.doc")) { _ in UIPasteboard.general.string = line.text })
             return UIMenu(children: actions)
@@ -325,7 +755,7 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
     // MARK: Commenting
 
     private func comment(on line: PRDiffLine) {
-        guard line.commentable, let file else { return }
+        guard model.commentRefusal == nil, line.commentable, let file, let headSha = model.diff?.headSha else { return }
         let side: PrSide = line.kind == .removed ? .left : .right
         guard let number = side == .left ? line.oldLine : line.newLine else { return }
         var earlier: [PRDiffEarlierLine] = []
@@ -344,7 +774,7 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         let (path, summary, host) = (file.filename, model.detail.summary, model.host)
         composer.onAdd = { [weak self, weak composer] body, start in
             composer?.confirmGithubWrite(
-                host: host, repo: summary.repo, number: summary.number, headSha: summary.headSha,
+                host: host, repo: summary.repo, number: summary.number, headSha: headSha,
                 write: .lineComment(path: path, line: number, side: side, startLine: start, body: body),
                 confirmTitle: "Add to pending review", action: "Add comment"
             ) { _ in
@@ -355,203 +785,40 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         navigation.modalPresentationStyle = .pageSheet
         present(navigation, animated: true)
     }
-}
 
-final class PRDiffLineCell: UITableViewCell, UIScrollViewDelegate {
-    var onComment: (() -> Void)?
-    var onScroll: ((CGFloat) -> Void)?
-    private let gutter = UIButton(type: .system)
-    private let sign = UILabel()
-    private let code = UILabel()
-    private let scroll = UIScrollView()
-    private let wrap: Bool
-    private var gutterWidth: NSLayoutConstraint!
-    private var offset: CGFloat = 0
-    private var applying = false
+    // MARK: Hardware keyboard
 
-    init(wrap: Bool, reuseIdentifier: String?) {
-        self.wrap = wrap
-        super.init(style: .default, reuseIdentifier: reuseIdentifier)
-        selectionStyle = .none
-        backgroundColor = .clear
-        var configuration = UIButton.Configuration.plain()
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
-        configuration.baseForegroundColor = .secondaryLabel
-        configuration.titleLineBreakMode = .byClipping
-        configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-            var attributes = attributes
-            attributes.font = MobileStyle.font(12, monospaced: true)
-            return attributes
-        }
-        gutter.configuration = configuration
-        gutter.addAction(UIAction { [weak self] _ in self?.onComment?() }, for: .touchUpInside)
-        sign.font = MobileStyle.font(14, weight: .semibold, monospaced: true)
-        sign.adjustsFontForContentSizeCategory = true
-        sign.setContentHuggingPriority(.required, for: .horizontal)
-        sign.setContentCompressionResistancePriority(.required, for: .horizontal)
-        code.font = MobileStyle.font(14, monospaced: true)
-        code.adjustsFontForContentSizeCategory = true
-        code.numberOfLines = wrap ? 0 : 1
-        code.lineBreakMode = wrap ? .byCharWrapping : .byClipping
-        for view in [gutter, sign, code] { view.translatesAutoresizingMaskIntoConstraints = false }
-        contentView.addSubview(gutter)
-        contentView.addSubview(sign)
-        gutterWidth = gutter.widthAnchor.constraint(equalToConstant: 60)
-        var constraints = [
-            gutter.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            gutter.topAnchor.constraint(equalTo: contentView.topAnchor),
-            gutter.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-            gutterWidth!,
-            sign.leadingAnchor.constraint(equalTo: gutter.trailingAnchor, constant: 2),
-            sign.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        let routes: [(DeviceShortcut, Selector)] = [
+            (.find, #selector(keyFind)),
+            (.nextMatch, #selector(keyNextMatch)),
+            (.previousMatch, #selector(keyPreviousMatch)),
+            (.interrupt, #selector(keyClose)),
+            (.diffPreviousFile, #selector(keyPreviousFile)),
+            (.diffNextFile, #selector(keyNextFile)),
+            (.diffPreviousThread, #selector(keyPreviousThread)),
+            (.diffNextThread, #selector(keyNextThread)),
+            (.diffViewed, #selector(keyViewed)),
         ]
-        if wrap {
-            contentView.addSubview(code)
-            let bottom = code.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4)
-            bottom.priority = .init(999)
-            constraints += [
-                code.leadingAnchor.constraint(equalTo: sign.trailingAnchor, constant: 2),
-                code.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
-                code.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
-                bottom,
-            ]
-        } else {
-            scroll.translatesAutoresizingMaskIntoConstraints = false
-            scroll.showsHorizontalScrollIndicator = false
-            scroll.bounces = false
-            scroll.isDirectionalLockEnabled = true
-            scroll.delegate = self
-            contentView.addSubview(scroll)
-            scroll.addSubview(code)
-            constraints += [
-                scroll.leadingAnchor.constraint(equalTo: sign.trailingAnchor, constant: 2),
-                scroll.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-                scroll.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
-                scroll.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4),
-                scroll.heightAnchor.constraint(equalTo: code.heightAnchor),
-                code.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-                code.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -8),
-                code.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-                code.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            ]
-        }
-        NSLayoutConstraint.activate(constraints)
+        return routes.compactMap { $0.0.command(action: $0.1) }
     }
 
-    required init?(coder: NSCoder) { fatalError() }
-
-    func configure(_ line: PRDiffLine, gutterWidth width: CGFloat, offset: CGFloat) {
-        gutterWidth.constant = width
-        self.offset = offset
-        accessibilityIdentifier = line.identifier
-        let hunk = line.kind == .hunk || line.kind == .note
-        gutter.configuration?.title = line.gutter
-        gutter.isHidden = hunk
-        gutter.isEnabled = line.commentable
-        gutter.accessibilityIdentifier = line.commentable ? "prDiffComment-" + String(line.identifier.dropFirst("prDiffRow-".count)) : nil
-        gutter.accessibilityLabel = line.commentable ? "Comment on line \(line.newLine ?? line.oldLine ?? 0)" : nil
-        sign.text = hunk ? "" : line.sign
-        code.text = line.text.isEmpty ? " " : line.text
-        switch line.kind {
-        case .added:
-            contentView.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.18)
-            sign.textColor = .systemGreen
-            code.textColor = .label
-            code.font = MobileStyle.font(14, monospaced: true)
-        case .removed:
-            contentView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.18)
-            sign.textColor = .systemRed
-            code.textColor = .label
-            code.font = MobileStyle.font(14, monospaced: true)
-        case .hunk, .note:
-            contentView.backgroundColor = .secondarySystemBackground
-            sign.textColor = .secondaryLabel
-            code.textColor = .secondaryLabel
-            code.font = MobileStyle.font(13, weight: .semibold, monospaced: true)
-        case .context:
-            contentView.backgroundColor = nil
-            sign.textColor = .secondaryLabel
-            code.textColor = .label
-            code.font = MobileStyle.font(14, monospaced: true)
-        }
-        setNeedsLayout()
-    }
-
-    func apply(offset x: CGFloat) {
-        offset = x
-        guard !wrap else { return }
-        let limit = max(0, scroll.contentSize.width - scroll.bounds.width)
-        let target = min(x, limit)
-        guard abs(scroll.contentOffset.x - target) > 0.5 else { return }
-        applying = true
-        scroll.contentOffset.x = target
-        applying = false
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        apply(offset: offset)
-    }
-
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if !applying { onScroll?(scrollView.contentOffset.x) }
-    }
-
-    override func prepareForReuse() {
-        super.prepareForReuse()
-        onComment = nil
-        onScroll = nil
-    }
+    @objc private func keyFind() { openFind() }
+    @objc private func keyNextMatch() { stepMatch(1) }
+    @objc private func keyPreviousMatch() { stepMatch(-1) }
+    @objc private func keyClose() { if !findBar.isHidden { closeFind() } }
+    @objc private func keyPreviousFile() { step(-1) }
+    @objc private func keyNextFile() { step(1) }
+    @objc private func keyPreviousThread() { jump(-1) }
+    @objc private func keyNextThread() { jump(1) }
+    @objc private func keyViewed() { toggleViewed() }
 }
 
-final class PRDiffBlockCell: UITableViewCell {
-    private let box = UIView()
-    private let label = UILabel()
-
-    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
-        super.init(style: style, reuseIdentifier: reuseIdentifier)
-        selectionStyle = .none
-        backgroundColor = .clear
-        box.layer.cornerRadius = 10
-        box.layer.borderWidth = 1
-        label.numberOfLines = 0
-        label.adjustsFontForContentSizeCategory = true
-        box.translatesAutoresizingMaskIntoConstraints = false
-        label.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(box)
-        box.addSubview(label)
-        NSLayoutConstraint.activate([
-            box.leadingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.leadingAnchor, constant: 24),
-            box.trailingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.trailingAnchor),
-            box.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
-            box.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
-            label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
-            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
-            label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
-        ])
-        isAccessibilityElement = true
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    private var pending = false
-
-    func configure(_ block: PRDiffBlock) {
-        label.attributedText = block.text
-        accessibilityIdentifier = block.identifier
-        accessibilityLabel = block.plain
-        pending = block.pending
-        applyColors()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        applyColors()
-    }
-
-    private func applyColors() {
-        box.backgroundColor = pending ? UIColor.systemYellow.withAlphaComponent(0.16) : .tertiarySystemBackground
-        box.layer.borderColor = (pending ? UIColor.systemOrange : UIColor.separator).resolvedColor(with: traitCollection).cgColor
+private extension PRDiffLine {
+    func only(old: Bool) -> PRDiffLine {
+        PRDiffLine(position: position, kind: kind, oldLine: old ? oldLine : nil, newLine: old ? nil : newLine,
+                   gutter: gutter, sign: sign, text: text, identifier: identifier)
     }
 }

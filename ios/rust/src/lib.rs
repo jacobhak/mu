@@ -7,6 +7,7 @@ mod demo;
 mod diagnostics;
 mod download;
 mod github;
+mod highlight;
 mod host_update;
 mod inspect;
 mod lifecycle;
@@ -166,6 +167,8 @@ pub struct Snapshot {
     /// Session spend in US dollars, when reported by the host.
     pub cost: f64,
     pub can_take_queued: bool,
+    /// The pull requests linked to the session, oldest link first.
+    pub pr_links: Vec<PrLinkRow>,
 
     pub restored_drafts: Vec<RestoredDraft>,
     /// Stored conversation exists before the first row; the token for `load_earlier`.
@@ -177,6 +180,14 @@ pub struct Snapshot {
     pub todo: Vec<TodoPhase>,
     /// The terminal of a bash call on a pty, from when the agent offers it until `terminal_dismiss`.
     pub terminal: Option<terminal::TerminalState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PrLinkRow {
+    /// `owner/name`.
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

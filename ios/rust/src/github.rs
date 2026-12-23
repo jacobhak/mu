@@ -2,21 +2,39 @@
 //! split into numbered rows, and the writes a person confirms. The host finds the token and does the writing;
 //! this device holds no GitHub credential and a write goes out only after a call with `confirm` set.
 
+use std::time::Duration;
+
 use mu_front::host::github::model::{
-    CheckConclusion, ChecksRollup, DiffSide as ApiSide, Mergeable, PrDetail, PrState, ReviewDecision, ReviewVerdict,
+    CheckConclusion, ChecksRollup, Comment, DiffSide as ApiSide, MergeMethod, Mergeable, PrDetail, PrState,
+    ReviewDecision, ReviewVerdict, ViewedState,
 };
 use mu_front::host::github::{
-    DiffReply, Feed, GITHUB_PR, GITHUB_PR_DIFF, GITHUB_PRS, GITHUB_STATUS, GITHUB_WRITE, GithubStatus, PrArgs, PrsArgs,
-    PrsReply, Side, StatusArgs, Verdict, WriteAction, WriteArgs, WriteReply,
+    CheckLogArgs, CheckLogReply, DiffArgs, DiffReply, DiffScope, Feed, GITHUB_CHECK_LOG, GITHUB_PR, GITHUB_PR_DIFF,
+    GITHUB_PRS, GITHUB_STACK, GITHUB_STATUS, GITHUB_VIEWED, GITHUB_WRITE, GithubStatus, PrArgs, PrsArgs, PrsReply,
+    Side, StackReply, StackStepArg, StatusArgs, Verdict, ViewedReply, WriteAction, WriteArgs, WriteReply,
 };
 
 use crate::settings::HostChannel;
 use crate::{MobileError, failed};
 
-pub(crate) const CALLS: &[&str] = &[GITHUB_STATUS, GITHUB_PRS, GITHUB_PR, GITHUB_PR_DIFF, GITHUB_WRITE];
+pub(crate) const CALLS: &[&str] = &[
+    GITHUB_STATUS,
+    GITHUB_PRS,
+    GITHUB_PR,
+    GITHUB_PR_DIFF,
+    GITHUB_WRITE,
+    GITHUB_CHECK_LOG,
+    GITHUB_VIEWED,
+    GITHUB_STACK,
+];
 
 const WIRE: u32 = 48;
+/// Paging, check logs, diff scopes, viewed files, stacks and the writes beyond commenting and reviewing.
+const MANAGE_WIRE: u32 = 49;
 const FEATURE: &str = "GitHub pull requests";
+const MANAGE: &str = "Managing pull requests";
+/// A stack merge is several GitHub round trips.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PrStatus {
@@ -111,6 +129,8 @@ pub struct PullRequestRow {
 pub struct PullRequestList {
     pub repo: Option<String>,
     pub rows: Vec<PullRequestRow>,
+    /// Pass back to read the next page; none on the last one.
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -121,6 +141,8 @@ pub struct PrCheckRow {
     pub summary: String,
     pub url: Option<String>,
     pub required: bool,
+    /// The GitHub Actions job whose log `github_check_log` reads; none for other checks.
+    pub job_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -129,6 +151,9 @@ pub struct PrReviewRow {
     pub verdict: PrVerdict,
     pub submitted_at: String,
     pub body: String,
+    /// What `DismissReview` names.
+    pub id: Option<u64>,
+    pub dismissible: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -137,6 +162,102 @@ pub struct PrCommentRow {
     pub author: String,
     pub created_at: String,
     pub body: String,
+    /// What `EditComment` and `DeleteComment` name; conversation comments only.
+    pub database_id: Option<u64>,
+    pub editable: bool,
+    pub deletable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PrMergeMethod {
+    Squash,
+    Merge,
+    Rebase,
+}
+
+/// A method the repository allows, with the commit title and message it gets by default.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PrMergeChoice {
+    pub method: PrMergeMethod,
+    /// Empty for a rebase, which takes neither.
+    pub title: String,
+    pub message: String,
+}
+
+/// What can be done with a pull request and what the viewer may do.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PrActions {
+    pub merge_blocked: Option<String>,
+    pub methods: Vec<PrMergeChoice>,
+    pub default_method: Option<PrMergeMethod>,
+    /// The method auto-merge is on with.
+    pub auto_merge: Option<PrMergeMethod>,
+    pub auto_merge_allowed: bool,
+    /// Merging goes through `Enqueue`.
+    pub requires_queue: bool,
+    pub in_queue: bool,
+    pub can_merge: bool,
+    /// The branch is behind and the viewer may update it.
+    pub can_update_branch: bool,
+    pub can_edit: bool,
+    pub can_close: bool,
+    pub can_reopen: bool,
+    /// The head branch can be deleted along with a merge.
+    pub head_deletable: bool,
+    pub delete_branch_by_default: bool,
+    /// The closed or merged pull request's branch is still there to delete.
+    pub can_delete_branch: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PrCheckLog {
+    pub log: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PrViewedState {
+    Viewed,
+    Unviewed,
+    /// Changed since it was viewed.
+    Dismissed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PrViewedFile {
+    pub path: String,
+    pub state: PrViewedState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PrDiffScope {
+    Whole,
+    Commit { sha: String },
+    Compare { base: String, head: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PrStackMember {
+    pub row: PullRequestRow,
+    pub depth: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PrStack {
+    pub base: String,
+    /// Bottom first; empty when the pull request is in no stack.
+    pub members: Vec<PrStackMember>,
+    pub methods: Vec<PrMergeMethod>,
+    pub default_method: Option<PrMergeMethod>,
+    pub merge_blocked: Option<String>,
+    pub rebase_number: Option<u64>,
+    pub rebase_prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PrStackStep {
+    pub number: u64,
+    pub head_sha: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -192,6 +313,9 @@ pub struct PullRequestDetail {
     pub pending: Vec<PrPendingComment>,
     /// What GitHub or the host left out, as a sentence.
     pub omitted: Option<String>,
+    pub actions: PrActions,
+    /// The commit of the viewer's last submitted review, for a `Compare` diff of what changed since.
+    pub last_review_commit: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -238,6 +362,25 @@ pub enum GithubWrite {
     ResolveThread { thread: String, resolved: bool },
     SubmitReview { event: PrReviewEvent, body: String },
     DiscardPending,
+    Merge { method: PrMergeMethod, title: Option<String>, message: Option<String>, delete_branch: bool },
+    EnableAutoMerge { method: PrMergeMethod, title: Option<String>, message: Option<String> },
+    DisableAutoMerge,
+    Enqueue,
+    UpdateBranch,
+    DeleteBranch,
+    MergeStack { method: PrMergeMethod, base: String, steps: Vec<PrStackStep> },
+    Close,
+    Reopen,
+    MarkReady,
+    ConvertToDraft,
+    Edit { title: String, body: String },
+    EditComment { id: u64, body: String },
+    DeleteComment { id: u64 },
+    EditPendingComment { id: String, body: String },
+    DeletePendingComment { id: String },
+    DismissReview { review: u64, message: String },
+    RerunFailedChecks,
+    SetViewed { path: String, viewed: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -245,6 +388,8 @@ pub struct GithubWriteResult {
     /// False for a preview: nothing changed on GitHub.
     pub done: bool,
     pub summary: String,
+    /// Only some of it happened; `summary` says what did and what did not.
+    pub partial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -322,8 +467,72 @@ fn row(p: mu_front::host::github::model::PrSummary) -> PullRequestRow {
     }
 }
 
-fn comment(c: mu_front::host::github::model::Comment) -> PrCommentRow {
-    PrCommentRow { id: c.id, author: c.author, created_at: c.created_at, body: c.body }
+fn comment(c: Comment) -> PrCommentRow {
+    PrCommentRow {
+        id: c.id,
+        author: c.author,
+        created_at: c.created_at,
+        body: c.body,
+        database_id: c.database_id,
+        editable: c.viewer_can_update && c.database_id.is_some(),
+        deletable: c.viewer_can_delete && c.database_id.is_some(),
+    }
+}
+
+/// A comment in a review thread, which no write edits.
+fn thread_comment(c: Comment) -> PrCommentRow {
+    PrCommentRow { database_id: None, editable: false, deletable: false, ..comment(c) }
+}
+
+fn method(m: MergeMethod) -> PrMergeMethod {
+    match m {
+        MergeMethod::Squash => PrMergeMethod::Squash,
+        MergeMethod::Merge => PrMergeMethod::Merge,
+        MergeMethod::Rebase => PrMergeMethod::Rebase,
+    }
+}
+
+fn api_method(m: PrMergeMethod) -> MergeMethod {
+    match m {
+        PrMergeMethod::Squash => MergeMethod::Squash,
+        PrMergeMethod::Merge => MergeMethod::Merge,
+        PrMergeMethod::Rebase => MergeMethod::Rebase,
+    }
+}
+
+/// `manage` is false on a host too old for these writes, which also says nothing about what the viewer may do.
+fn actions(d: &PrDetail, manage: bool) -> PrActions {
+    let can = d.merge_options.viewer;
+    let state = d.summary.state;
+    let live = state.is_live();
+    PrActions {
+        merge_blocked: if manage {
+            d.merge_blocker()
+        } else {
+            Some(format!("{MANAGE} needs host protocol {MANAGE_WIRE} or later. Update mu on the host."))
+        },
+        methods: d
+            .allowed_merge_methods
+            .iter()
+            .map(|&m| {
+                let (title, message) = d.merge_message(m);
+                PrMergeChoice { method: method(m), title, message }
+            })
+            .collect(),
+        default_method: d.default_merge_method().map(method),
+        auto_merge: d.auto_merge.map(method),
+        auto_merge_allowed: manage && state == PrState::Open && d.merge_options.allow_auto_merge,
+        requires_queue: d.merge_options.requires_queue,
+        in_queue: d.is_in_merge_queue,
+        can_merge: can.merge,
+        can_update_branch: live && d.summary.mergeable == Mergeable::Behind && can.update_branch,
+        can_edit: can.edit,
+        can_close: live && can.close,
+        can_reopen: state == PrState::Closed && can.reopen,
+        head_deletable: d.head_deletable(),
+        delete_branch_by_default: d.head_deletable() && d.merge_options.delete_branch_on_merge,
+        can_delete_branch: manage && !live && d.head_deletable() && can.merge,
+    }
 }
 
 fn omitted(d: &PrDetail) -> Option<String> {
@@ -343,9 +552,12 @@ fn omitted(d: &PrDetail) -> Option<String> {
         .then(|| format!("Not shown: {}. Open the pull request on GitHub for all of it.", parts.join(", ")))
 }
 
-fn detail(d: PrDetail) -> PullRequestDetail {
+fn detail(d: PrDetail, manage: bool) -> PullRequestDetail {
     let omitted = omitted(&d);
+    let actions = actions(&d, manage);
     PullRequestDetail {
+        actions,
+        last_review_commit: d.last_review_commit,
         author: d.author,
         created_at: d.created_at,
         body: d.body,
@@ -360,6 +572,7 @@ fn detail(d: PrDetail) -> PullRequestDetail {
             .checks
             .into_iter()
             .map(|c| PrCheckRow {
+                job_id: c.actions_job_id(),
                 name: c.name,
                 workflow: c.workflow,
                 state: match c.conclusion {
@@ -388,6 +601,8 @@ fn detail(d: PrDetail) -> PullRequestDetail {
                 },
                 submitted_at: r.submitted_at,
                 body: r.body,
+                id: r.database_id,
+                dismissible: r.viewer_can_dismiss && r.database_id.is_some() && r.verdict != ReviewVerdict::Dismissed,
             })
             .collect(),
         comments: d.comments.into_iter().map(comment).collect(),
@@ -401,7 +616,7 @@ fn detail(d: PrDetail) -> PullRequestDetail {
                 side: side(t.side),
                 resolved: t.is_resolved,
                 outdated: t.is_outdated,
-                comments: t.comments.into_iter().map(comment).collect(),
+                comments: t.comments.into_iter().map(thread_comment).collect(),
                 omitted_comments: u32::try_from(t.omitted_comments).unwrap_or(u32::MAX),
             })
             .collect(),
@@ -525,6 +740,58 @@ fn action(w: GithubWrite) -> WriteAction {
             body,
         },
         GithubWrite::DiscardPending => WriteAction::DiscardPending,
+        GithubWrite::Merge { method, title, message, delete_branch } => {
+            WriteAction::Merge { method: api_method(method), title, message, delete_branch }
+        }
+        GithubWrite::EnableAutoMerge { method, title, message } => {
+            WriteAction::EnableAutoMerge { method: api_method(method), title, message }
+        }
+        GithubWrite::DisableAutoMerge => WriteAction::DisableAutoMerge,
+        GithubWrite::Enqueue => WriteAction::Enqueue,
+        GithubWrite::UpdateBranch => WriteAction::UpdateBranch,
+        GithubWrite::DeleteBranch => WriteAction::DeleteBranch,
+        GithubWrite::MergeStack { method, base, steps } => WriteAction::MergeStack {
+            method: api_method(method),
+            base,
+            steps: steps.into_iter().map(|s| StackStepArg { number: s.number, head_sha: s.head_sha }).collect(),
+        },
+        GithubWrite::Close => WriteAction::Close,
+        GithubWrite::Reopen => WriteAction::Reopen,
+        GithubWrite::MarkReady => WriteAction::MarkReady,
+        GithubWrite::ConvertToDraft => WriteAction::ConvertToDraft,
+        GithubWrite::Edit { title, body } => WriteAction::Edit { title, body },
+        GithubWrite::EditComment { id, body } => WriteAction::EditComment { id, body },
+        GithubWrite::DeleteComment { id } => WriteAction::DeleteComment { id },
+        GithubWrite::EditPendingComment { id, body } => WriteAction::EditPendingComment { id, body },
+        GithubWrite::DeletePendingComment { id } => WriteAction::DeletePendingComment { id },
+        GithubWrite::DismissReview { review, message } => WriteAction::DismissReview { review, message },
+        GithubWrite::RerunFailedChecks => WriteAction::RerunFailedChecks,
+        GithubWrite::SetViewed { path, viewed } => WriteAction::SetViewed { path, viewed },
+    }
+}
+
+/// The wire a write needs.
+fn write_wire(w: &GithubWrite) -> u32 {
+    match w {
+        GithubWrite::Comment { .. }
+        | GithubWrite::LineComment { .. }
+        | GithubWrite::ReplyThread { .. }
+        | GithubWrite::ResolveThread { .. }
+        | GithubWrite::SubmitReview { .. }
+        | GithubWrite::DiscardPending => WIRE,
+        _ => MANAGE_WIRE,
+    }
+}
+
+fn stack(s: StackReply) -> PrStack {
+    PrStack {
+        base: s.base,
+        members: s.members.into_iter().map(|m| PrStackMember { row: row(m.pr), depth: m.depth }).collect(),
+        methods: s.methods.into_iter().map(method).collect(),
+        default_method: s.default_method.map(method),
+        merge_blocked: s.merge_blocked,
+        rebase_number: s.rebase_number,
+        rebase_prompt: s.rebase_prompt,
     }
 }
 
@@ -537,34 +804,85 @@ impl HostChannel {
         Ok(GithubFacts { signed_in: s.signed_in, repo: s.repo })
     }
 
+    #[uniffi::method(default(cursor = None))]
     pub fn github_pull_requests(
         &self,
         feed: PrFeed,
         cwd: Option<String>,
         limit: Option<u32>,
+        cursor: Option<String>,
     ) -> Result<PullRequestList, MobileError> {
         self.require_wire(WIRE, FEATURE)?;
+        if cursor.is_some() {
+            self.require_wire(MANAGE_WIRE, "More pages of pull requests")?;
+        }
         let feed = match feed {
             PrFeed::Authored => Feed::Authored,
             PrFeed::ReviewRequested => Feed::ReviewRequested,
             PrFeed::Repository { repo } => Feed::Repo { repo },
             PrFeed::Search { query } => Feed::Search { query },
         };
-        let args = PrsArgs { feed, cwd, limit }.validated().map_err(failed)?;
+        let args = PrsArgs { feed, cwd, limit, cursor }.validated().map_err(failed)?;
         let reply: PrsReply = self.typed(GITHUB_PRS, &args)?;
-        Ok(PullRequestList { repo: reply.repo, rows: reply.prs.into_iter().map(row).collect() })
+        Ok(PullRequestList {
+            repo: reply.repo,
+            rows: reply.prs.into_iter().map(row).collect(),
+            next_cursor: reply.next_cursor,
+        })
     }
 
     pub fn github_pull_request(&self, repo: String, number: u64) -> Result<PullRequestDetail, MobileError> {
         self.require_wire(WIRE, FEATURE)?;
         let args = PrArgs { repo, number }.validated().map_err(failed)?;
-        self.typed::<_, PrDetail>(GITHUB_PR, &args).map(detail)
+        let manage = self.facts().wire >= MANAGE_WIRE;
+        self.typed::<_, PrDetail>(GITHUB_PR, &args).map(|d| detail(d, manage))
     }
 
-    pub fn github_pull_request_diff(&self, repo: String, number: u64) -> Result<PullRequestDiff, MobileError> {
+    /// `scope` none is the whole pull request. `head_sha` of the answer is always the pull request's head.
+    #[uniffi::method(default(scope = None))]
+    pub fn github_pull_request_diff(
+        &self,
+        repo: String,
+        number: u64,
+        scope: Option<PrDiffScope>,
+    ) -> Result<PullRequestDiff, MobileError> {
         self.require_wire(WIRE, FEATURE)?;
-        let args = PrArgs { repo, number }.validated().map_err(failed)?;
+        let scope = match scope {
+            None | Some(PrDiffScope::Whole) => None,
+            Some(PrDiffScope::Commit { sha }) => Some(DiffScope::Commit { sha }),
+            Some(PrDiffScope::Compare { base, head }) => Some(DiffScope::Compare { base, head }),
+        };
+        if scope.is_some() {
+            self.require_wire(MANAGE_WIRE, "A diff of part of a pull request")?;
+        }
+        let args = DiffArgs { repo, number, scope }.validated().map_err(failed)?;
         self.typed::<_, DiffReply>(GITHUB_PR_DIFF, &args).map(diff)
+    }
+
+    /// The tail of an Actions job's log.
+    pub fn github_check_log(&self, repo: String, job_id: u64) -> Result<PrCheckLog, MobileError> {
+        self.require_wire(MANAGE_WIRE, "Check logs")?;
+        let args = CheckLogArgs { repo, job_id }.validated().map_err(failed)?;
+        let reply: CheckLogReply = self.typed(GITHUB_CHECK_LOG, &args)?;
+        Ok(PrCheckLog { log: reply.log, truncated: reply.truncated })
+    }
+
+    pub fn github_viewed_files(&self, repo: String, number: u64) -> Result<Vec<PrViewedFile>, MobileError> {
+        self.require_wire(MANAGE_WIRE, "Viewed files")?;
+        let args = PrArgs { repo, number }.validated().map_err(failed)?;
+        let reply: ViewedReply = self.typed(GITHUB_VIEWED, &args)?;
+        let state = |s| match s {
+            ViewedState::Viewed => PrViewedState::Viewed,
+            ViewedState::Unviewed => PrViewedState::Unviewed,
+            ViewedState::Dismissed => PrViewedState::Dismissed,
+        };
+        Ok(reply.files.into_iter().map(|f| PrViewedFile { path: f.path, state: state(f.state) }).collect())
+    }
+
+    pub fn github_stack(&self, repo: String, number: u64) -> Result<PrStack, MobileError> {
+        self.require_wire(MANAGE_WIRE, "Pull request stacks")?;
+        let args = PrArgs { repo, number }.validated().map_err(failed)?;
+        self.typed::<_, StackReply>(GITHUB_STACK, &args).map(stack)
     }
 
     /// With `confirm` false the host only says what the write would do. Show that, and call again with `confirm`
@@ -577,12 +895,14 @@ impl HostChannel {
         write: GithubWrite,
         confirm: bool,
     ) -> Result<GithubWriteResult, MobileError> {
-        self.require_wire(WIRE, FEATURE)?;
+        self.require_wire(write_wire(&write), MANAGE)?;
         let args = WriteArgs { repo, number, head_sha, action: action(write), confirm }.validated().map_err(failed)?;
-        let reply: WriteReply = self.typed(GITHUB_WRITE, &args)?;
-        Ok(GithubWriteResult { done: reply.done, summary: reply.summary })
+        let reply: WriteReply = self.typed_within(WRITE_TIMEOUT, GITHUB_WRITE, &args)?;
+        Ok(GithubWriteResult { done: reply.done, summary: reply.summary, partial: reply.partial })
     }
 }
+
+mod view;
 
 #[cfg(test)]
 mod tests;

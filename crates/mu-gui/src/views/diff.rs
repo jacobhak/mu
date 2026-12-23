@@ -223,68 +223,35 @@ fn highlight_file_lines(file_lines: &[String], lang: &str) -> Vec<Vec<Piece>> {
     file_lines.iter().map(|l| vec![Piece { text: l.clone(), role: None, changed: false }]).collect()
 }
 
-fn normalize_ws(pieces: &[Piece]) -> String {
-    let mut out = String::new();
-    for piece in pieces {
-        for word in piece.text.split_whitespace() {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(word);
-        }
-    }
-    out
-}
-
 fn collapse_whitespace_hunk(rows: Vec<(Row, diffview::Address)>) -> Vec<(Row, diffview::Address)> {
-    let mut out = Vec::with_capacity(rows.len());
-    let mut i = 0;
-    while i < rows.len() {
-        let del_start = i;
-        while i < rows.len() && matches!(&rows[i].0, Row::Code { kind: Kind::Del, .. }) {
-            i += 1;
-        }
-        let add_start = i;
-        while i < rows.len() && matches!(&rows[i].0, Row::Code { kind: Kind::Add, .. }) {
-            i += 1;
-        }
-        if del_start < add_start && add_start < i {
-            let dels = &rows[del_start..add_start];
-            let adds = &rows[add_start..i];
-            let pairs = dels.len().min(adds.len());
-            let mut matched = vec![false; pairs];
-            for k in 0..pairs {
-                if let (Row::Code { code: dc, .. }, Row::Code { code: ac, .. }) = (&dels[k].0, &adds[k].0)
-                    && normalize_ws(dc) == normalize_ws(ac)
-                {
-                    matched[k] = true;
-                }
+    let lines: Vec<(diffview::Change, String)> = rows
+        .iter()
+        .map(|(r, _)| match r {
+            Row::Code { kind, code, .. } => {
+                let change = match kind {
+                    Kind::Del => diffview::Change::Removed,
+                    Kind::Add => diffview::Change::Added,
+                    Kind::Context => diffview::Change::Other,
+                };
+                (change, code.iter().map(|p| p.text.as_str()).collect())
             }
-            for (k, (r, at)) in dels.iter().enumerate() {
-                if !matched.get(k).copied().unwrap_or(false) {
-                    out.push((r.clone(), *at));
+            Row::Note(_) => (diffview::Change::Other, String::new()),
+        })
+        .collect();
+    diffview::hide_whitespace(&lines)
+        .into_iter()
+        .map(|u| match u {
+            diffview::Unspaced::Row(i) => rows[i].clone(),
+            diffview::Unspaced::Same { removed, added } => {
+                let (mut row, at) = rows[added].clone();
+                if let Row::Code { kind, code, .. } = &mut row {
+                    *kind = Kind::Context;
+                    code.iter_mut().for_each(|p| p.changed = false);
                 }
+                (row, diffview::Address { left: rows[removed].1.left, right: at.right })
             }
-            for (k, (r, at)) in adds.iter().enumerate() {
-                if matched.get(k).copied().unwrap_or(false)
-                    && let Row::Code { code, .. } = r
-                {
-                    let clean: Vec<Piece> =
-                        code.iter().map(|p| Piece { text: p.text.clone(), role: p.role, changed: false }).collect();
-                    let addr = diffview::Address { left: dels[k].1.left, right: at.right };
-                    out.push((Row::Code { kind: Kind::Context, gutter: String::new(), code: clean }, addr));
-                } else {
-                    out.push((r.clone(), *at));
-                }
-            }
-        } else if del_start < i {
-            out.extend_from_slice(&rows[del_start..i]);
-        } else {
-            out.push(rows[i].clone());
-            i += 1;
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
