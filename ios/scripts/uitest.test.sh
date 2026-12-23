@@ -8,6 +8,11 @@ cp "$(dirname "$0")/uitest.sh" "$work/scripts/"
 
 xcrun() {
     case $2 in
+        get)
+            [[ $* == 'xcresulttool get test-results summary --path build/uitest/MuSpikeUITests.xcresult' ]] || return 1
+            [[ $MU_UITEST_REUSE_SIM == 1 ]] || return 1
+            printf '%s\n' '{"testFailures":[{"testIdentifierString":"ActivityTests/testStatus()","failureText":"XCTAssertEqual failed: idle"}]}'
+            ;;
         list) printf '%s\n' '{"devices":{"iOS":[{"name":"mu-ios-uitest-iPhone-17","isAvailable":true,"udid":"saved"}]}}' ;;
         create) printf 'temporary\n' ;;
         boot|shutdown|delete) printf '%s %s\n' "$2" "$3" >>"$work/events" ;;
@@ -24,8 +29,13 @@ for status in 0 65; do
         export MU_UITEST_REUSE_SIM=$reuse
         : >"$work/events"
         rc=0
-        bash "$work/scripts/uitest.sh" iphone || rc=$?
+        output=$(bash "$work/scripts/uitest.sh" iphone 2>&1) || rc=$?
         [[ $rc == "$status" ]]
+        if [[ $status == 65 && $reuse == 1 ]]; then
+            grep -Fq 'ActivityTests/testStatus(): XCTAssertEqual failed: idle' <<<"$output"
+        else
+            [[ $output != *XCTAssertEqual* ]]
+        fi
         expected=$'boot saved\nshutdown saved'
         if [[ $reuse == 0 ]]; then
             expected=$'boot temporary\nshutdown temporary\ndelete temporary'

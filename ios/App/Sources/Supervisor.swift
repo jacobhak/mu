@@ -85,7 +85,7 @@ final class Supervisor {
         var next: [String: String] = [:]
         for agent in found where !attached.contains(agent.id) && next[agent.id] == nil {
             let before = states[agent.id]
-            next[agent.id] = agent.state
+            next[agent.id] = agent.group == .running ? "running" : agent.state
             if agent.state == "waiting", before == "idle" || before == "running" { result.waiting.append(agent) }
             if agent.state == "idle", before == "running" { result.finished.append(agent) }
         }

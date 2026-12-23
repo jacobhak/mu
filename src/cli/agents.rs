@@ -91,6 +91,7 @@ fn mobile_listing(watch_states: bool) -> Value {
                 (true, ..) => "locked",
                 (_, true, _) => "waiting",
                 (_, _, true) => "running",
+                _ if s.running => "background",
                 _ => "idle",
             };
             let started = started(&s);

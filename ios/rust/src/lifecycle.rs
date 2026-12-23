@@ -36,7 +36,7 @@ pub struct AgentStatus {
     pub started: i64,
     /// Session modification time in Unix seconds; 0 on older hosts.
     pub modified: i64,
-    /// `waiting` (a request needs an answer), `running` (a turn runs), `locked` or `idle`.
+    /// `waiting` (a request needs an answer), `running` (a turn runs), `background` (jobs only), `locked` or `idle`.
     pub state: String,
     /// The host name of the connection that controls the agent; empty when none does.
     pub controller: String,

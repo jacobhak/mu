@@ -640,6 +640,14 @@ fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
             true,
             json!({"started":at(3), "running":true, "waiting":true, "locked":true}),
         ),
+        live_record(
+            &home,
+            "jobs",
+            "agent",
+            None,
+            true,
+            json!({"started":at(4), "running":true, "background_only":true}),
+        ),
         live_record(&home, "deaf", "tui", None, false, json!({})),
         live_record(&home, "print", "print", None, true, json!({})),
         live_record(&other, "elsewhere", "tui", None, true, json!({})),
@@ -667,6 +675,7 @@ fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
             row("running", "tui", json!("A title"), 1, "", "running"),
             row("waiting", "tui", json!("first words"), 2, "", "waiting"),
             row("locked", "agent", json!("Sealed"), 3, "", "locked"),
+            row("jobs", "agent", Value::Null, 4, "", "background"),
         ]})
     );
     assert_eq!(
@@ -676,6 +685,7 @@ fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
             {"id":"running", "title":"A title", "cwd":"/work", "state":"running"},
             {"id":"waiting", "title":"first words", "cwd":"/work", "state":"waiting"},
             {"id":"locked", "title":"Sealed", "cwd":"/work", "state":"locked"},
+            {"id":"jobs", "title":null, "cwd":"/work", "state":"background"},
         ]})
     );
     assert!(!ran.exists(), "listing does not run the sources");
@@ -687,5 +697,5 @@ fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
         .collect();
-    assert_eq!(ordinary, [json!("idle"), json!("locked")]);
+    assert_eq!(ordinary, [json!("idle"), json!("locked"), json!("jobs")]);
 }

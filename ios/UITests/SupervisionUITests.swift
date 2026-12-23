@@ -59,7 +59,7 @@ final class SupervisionUITests: XCTestCase {
         shot("43-job-stopped")
     }
 
-    func testBackgroundJobStaysVisibleAfterTheAgentGoesIdle() {
+    func testBackgroundJobKeepsTheAgentWorkingAfterItsTurnEnds() {
         app.launch()
         let sample = app.buttons["sampleWorkspace"]
         XCTAssertTrue(sample.waitForExistence(timeout: 20))
@@ -71,6 +71,7 @@ final class SupervisionUITests: XCTestCase {
         let agent = app.cells["agent-orders-pagination"]
         XCTAssertTrue(agent.waitForExistence(timeout: 20))
         XCTAssertTrue(agent.label.contains("Needs you"), agent.label)
+        shot("45-agent-before-approval")
         agent.tap()
 
         let details = app.buttons["approvalDetails"]
@@ -90,16 +91,16 @@ final class SupervisionUITests: XCTestCase {
             app.navigationBars["Cursor pagination for /orders"].buttons.firstMatch.tap()
         }
         XCTAssertTrue(agent.waitForExistence(timeout: 15))
-        let idle = NSPredicate(format: "label CONTAINS %@", ", Idle,")
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: idle, object: agent)], timeout: 15),
-                       .completed, "The agents list still shows the background-only session as working: \(agent.label)")
-        shot("46-background-job-idle-list")
+        let working = NSPredicate(format: "label CONTAINS %@", ", Working,")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: working, object: agent)], timeout: 15),
+                       .completed, "The agents list does not show the background-only session as working: \(agent.label)")
+        shot("46-background-job-working-list")
 
         if phone { agent.tap() }
         openJobs()
         XCTAssertTrue(app.cells["job-dev-server"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["1 running · 1 finished"].exists)
-        shot("47-idle-with-running-job")
+        shot("47-turn-ended-with-running-job")
     }
 
     func testInspectorShowsLiveAndFinalJobDurations() {
