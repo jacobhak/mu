@@ -649,6 +649,32 @@ fn kill_jobs_is_handled_mid_turn_and_other_commands_queue() {
 }
 
 #[test]
+fn reconnect_replays_quota_failure_before_the_turn_duration() {
+    run(async {
+        let limit = "You've hit your 5-hour limit · resets 3pm";
+        let (mut a, mut rx) = agent(vec![Err(ProviderError::Fatal(limit.into()))]);
+        a.turn(Some("go".into())).await;
+        let live = drain(&mut rx);
+        assert_eq!(errors(&live), [format!("error: {limit}")]);
+        let (history, _) = mu_session::session::format::timed_history_page(
+            &a.session.as_ref().unwrap().path,
+            None,
+            10_000,
+            mu_base::wire::events_size,
+        )
+        .unwrap();
+        let mut catchup = mu_base::catchup::Catchup::new();
+        for event in live {
+            catchup.event(event);
+        }
+        let replay: Vec<_> = catchup.snapshot_blocks(history).into_iter().flatten().collect();
+        assert_eq!(errors(&replay), [format!("error: {limit}")]);
+        assert!(matches!(replay.as_slice(), [.., AgentEvent::Error(_), AgentEvent::Timing(Timing::Turn { .. })]));
+        assert_eq!(a.messages.len(), 1);
+    });
+}
+
+#[test]
 fn a_fatal_error_emits_turn_failed_before_turn_end() {
     run(async {
         let (mut a, mut rx) = agent(vec![Err(ProviderError::Fatal("nope".into()))]);

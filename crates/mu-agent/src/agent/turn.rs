@@ -146,7 +146,10 @@ impl Agent {
             if !self.begin_pass(step, &cancel).await {
                 break;
             }
-            match self.run_loop(&cancel).await {
+            self.pass_error.set(None);
+            let flow = self.run_loop(&cancel).await;
+            let error = self.pass_error.take();
+            match flow {
                 Flow::Aborted => {
                     aborted = true;
                     self.plan.exec_plan = None;
@@ -154,6 +157,10 @@ impl Agent {
                     break;
                 }
                 Flow::Failed => {
+                    if let (Some(session), Some(error)) = (&mut self.session, error) {
+                        let message = secrets::redact(&error, &self.cwd).text;
+                        session.custom("muTurnError", Value::String(message));
+                    }
                     self.emit(AgentEvent::TurnFailed);
                     self.plan.exec_plan = None;
                     break;

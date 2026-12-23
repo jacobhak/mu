@@ -95,6 +95,7 @@ pub struct Agent {
     resumed: bool,
     user_turn: u32,
     turn_msgs: Vec<Value>,
+    pass_error: Cell<Option<String>>,
     tool_clocks: BTreeMap<String, (Clock, Option<u64>)>,
     /// A subagent's soft request budget; `None` on every other run.
     budget: Option<budget::Budget>,
@@ -455,6 +456,7 @@ impl Agent {
             resumed: false,
             user_turn: 0,
             turn_msgs: Vec::new(),
+            pass_error: Cell::default(),
             tool_clocks: BTreeMap::new(),
             budget,
             claude: None,
@@ -502,6 +504,9 @@ impl Agent {
     }
 
     pub fn emit(&self, e: AgentEvent) {
+        if let AgentEvent::Error(message) = &e {
+            self.pass_error.set(Some(message.clone()));
+        }
         let _ = self.ports.events.send(e);
     }
 

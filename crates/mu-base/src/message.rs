@@ -1,5 +1,5 @@
 use crate::ask_nudge;
-use crate::events::{AgentEvent, Timing};
+use crate::events::AgentEvent;
 use crate::models::{Api, ModelSpec, same_origin};
 use crate::tool::ToolOutput;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -504,14 +504,14 @@ pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
     events_of(messages, None, Vec::new())
 }
 
-/// Project a page, with turn marks when entry IDs are available. Timings are ordered by the number of
+/// Project a page, with turn marks when entry IDs are available. Extra events are ordered by the number of
 /// messages before them, not by event index: one message can produce zero or many events.
 pub fn events_of(
     messages: &[Message],
     marks: Option<(&[String], Option<&str>)>,
-    timings: Vec<(usize, Timing)>,
+    extras: Vec<(usize, AgentEvent)>,
 ) -> Vec<AgentEvent> {
-    let mut timings = timings.into_iter().peekable();
+    let mut extras = extras.into_iter().peekable();
     let mut out = Vec::new();
     let mut after_reminder = false;
     // A call is a built-in's unless its stored result says otherwise (older sessions say nothing).
@@ -527,8 +527,8 @@ pub fn events_of(
         })
         .collect();
     for (i, m) in messages.iter().enumerate() {
-        while let Some((_, timing)) = timings.next_if(|(after, _)| *after == i) {
-            out.push(AgentEvent::Timing(timing));
+        while let Some((_, event)) = extras.next_if(|(after, _)| *after == i) {
+            out.push(event);
         }
         let reminded = std::mem::replace(
             &mut after_reminder,
@@ -591,7 +591,7 @@ pub fn events_of(
             }
         }
     }
-    out.extend(timings.map(|(_, timing)| AgentEvent::Timing(timing)));
+    out.extend(extras.map(|(_, event)| event));
     out
 }
 
