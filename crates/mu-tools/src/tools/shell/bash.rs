@@ -707,7 +707,8 @@ impl Tools {
         let limits = Limits::new(a.timeout);
         let secs = limits.secs;
         let env = self.session_env();
-        let pty = match mu_base::pty::spawn(&a.command, &cwd, cols, rows, &env) {
+        let oom = omp_builtins::oom::raise_self;
+        let pty = match mu_base::pty::spawn_hooked(&a.command, &cwd, cols, rows, &env, oom) {
             Ok(p) => p,
             Err(e) => return Some(ToolOutput::err(format!("PTY error: {e}"))),
         };
@@ -1060,6 +1061,7 @@ async fn run_background(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    omp_builtins::oom::prepare(cmd.as_std_mut());
     let mut redactor = None;
     if let Some((name, value)) = command_secret {
         cmd.env(&name, value.expose());
@@ -1406,6 +1408,45 @@ mod tests {
         };
         let (out, _kept) = tokio::join!(call, parked);
         assert!(out.text.contains("pty unavailable"), "{}", out.text);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn commands_are_the_out_of_memory_killers_first_choice_and_mu_is_not() {
+        let own = || std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+        let before = own();
+        let tools = Tools::for_test();
+        let command = "/bin/cat /proc/self/oom_score_adj; /bin/sh -c '/bin/cat /proc/self/oom_score_adj'";
+
+        let out = tools.call("bash", &json!({"command": command}), &ctx()).await;
+        assert!(out.text.starts_with("1000\n1000\n"), "persistent shell: {}", out.text);
+
+        let r = run_background(
+            command.into(),
+            std::env::temp_dir(),
+            std::env::vars().collect(),
+            None,
+            None,
+            CancellationToken::new(),
+            || (0, std::env::temp_dir()),
+            |_, _| {},
+            pgid(),
+        )
+        .await;
+        assert!(r.text.starts_with("1000\n1000\n"), "job: {}", r.text);
+
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ToolCtx { events, ..ctx() };
+        let args = json!({"command": command, "pty": true});
+        let terminal = async {
+            let Some(AgentEvent::PtyOpen { input, reply, .. }) = rx.recv().await else { panic!("no pty request") };
+            let _ = reply.send((80, 24));
+            input
+        };
+        let (out, _input) = tokio::join!(tools.call("bash", &args, &ctx), terminal);
+        assert_eq!(out.text.matches("1000").count(), 2, "pty: {}", out.text);
+
+        assert_eq!(own(), before);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -76,6 +76,9 @@ pub struct Row {
     pub started_ms: Option<i64>,
     /// Final elapsed milliseconds, not a local estimate.
     pub duration_ms: Option<u64>,
+    /// The agent's working directory when this reply was received, if known.
+    #[uniffi(default = None)]
+    pub source_cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
@@ -95,12 +98,14 @@ impl Row {
             images: Vec::new(),
             started_ms: None,
             duration_ms: None,
+            source_cwd: None,
         }
     }
 
     /// Bytes this row holds, for the transcript's bound. Image bytes have their own (`INLINE_IMAGES_MAX`).
     pub(crate) fn weight(&self) -> usize {
         self.text.len()
+            + self.source_cwd.as_ref().map_or(0, String::len)
             + self.tool.as_ref().map_or(0, tools::ToolRun::weight)
             + self.images.iter().map(|i| i.blob.len() + std::mem::size_of::<TranscriptImage>()).sum::<usize>()
     }
@@ -199,10 +204,17 @@ impl From<&mu_base::prlink::PrLink> for PrLinkRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PasteRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct RestoredDraft {
     pub id: u64,
     pub text: String,
     pub images: Vec<TranscriptImage>,
+    pub pasted: Vec<PasteRange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

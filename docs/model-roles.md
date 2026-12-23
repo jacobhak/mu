@@ -2,6 +2,8 @@
 
 A role is a name for a model, set in mu's own `models.toml` (see [below](#models-toml)). Select one with `--model @role`, `/model @role`, or in the `model:` list of a [custom agent](custom-agents.md).
 
+Model and thinking changes apply on the next request. Switching back before then does not discard the live Claude Code, Codex or Antigravity session or change the outgoing prompt cache prefix.
+
 `/roles` (Alt+M in the terminal) edits the saved roles: every role is listed, set or not, with the model it points at and what it is for, and the screen names the active set and the `models.toml` it writes to. Highlighting one shows what uses it, which of your agents list it, and what it is now: its model, or (when unset) the role mu uses instead. `/roles @role` opens that role's editor directly. The same descriptions appear in the `model` option of an [ACP](acp.md) client. `/roles` never changes the current session: `/model` does that.
 
 | Role | Used for | When unset |
@@ -70,7 +72,7 @@ This chain is distinct from the fallback between *roles* when a role is unset. I
 
 The threshold defaults to `30s` and applies across sets and roles. For a classified rate limit, a missing advertised delay or one greater than the threshold advances immediately; a delay at or below it is retried subject to the normal [`[retry]` policy](config.md) and attempt limit. Exhausting attempts advances to the next candidate. The retry policy's own wait limit still applies: if it rejects a delay within the failover threshold, mu advances instead of waiting. A provider instruction not to retry the rate-limited request also advances immediately.
 
-Classification includes HTTP 429 and recognized in-stream rate-limit errors: Anthropic `rate_limit_error` and certain gateway 429 messages, OpenAI Chat Completions rate-limit/too-many codes or types, and OpenAI Responses `rate_limit_exceeded`. Not every quota or provider error is recognized as a rate limit. Authentication errors, context overflow, server overload, other retryable errors and cancellation do not themselves trigger the chain. In particular, a non-rate-limit failure from a candidate stops the attempt rather than trying the rest.
+Rate limits include HTTP 429 and recognized in-stream errors, such as Anthropic `rate_limit_error` and OpenAI Responses `rate_limit_exceeded`. Anthropic's HTTP 400 for a spent credit balance advances immediately, or ends the turn if there is no chain. Authentication errors, context overflow, server overload and cancellation do not trigger failover.
 
 When the primary is `claude-code/*`, a CLI error reporting a five-hour or weekly limit, `rate_limit_error` or `API Error: 429` advances immediately. Antigravity reports an exhausted quota as ordinary reply text with no error code: a reply consisting only of `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in <duration>.` (a duration such as `4h54m1s`) advances immediately too, and the warning is not added to history. Any other wording, or other text around it, is an ordinary reply. In both cases the next provider receives the task and completed mu tool calls and results, not the CLI's private runtime state. Failover targets must use the streaming provider API; `claude-code/*`, Codex CLI and Antigravity runtime models are skipped.
 
@@ -79,6 +81,8 @@ Before trying a candidate, mu skips models it cannot resolve, models without ima
 The TUI leaves any partial response visible as incomplete, announces the candidate, and marks it as trying failover in the status line. The request starts again on that candidate without adding the abandoned partial response to history or executing its tools. Only a successful candidate response changes the session's model; later requests continue from that position in the chain, not back at the primary. A candidate's explicit thinking suffix applies on success. Manually switching to a role constructs a fresh chain; switching directly to a model clears it.
 
 The chain, threshold and progress are saved in the session and restored on resume (or fork/rewind on the active branch), rather than silently adopting later configuration edits. A pinned model on resume takes precedence. To use changed settings in an existing session, switch to the role again. `/modelset new` copies the active set's failover settings; rename moves them and delete removes them. Switching sets selects the new set's session model and policy as described above; editing a saved role alone does not switch the current session.
+
+A relay stream drop (such as `upstream_stream_truncated` or `upstream_http2_stream_error`) advances immediately if nothing streamed. If it showed only reasoning, mu can retry that model once before advancing. With no further model, the normal retry budget applies. If reply text or a tool call was already shown, the turn fails without retrying or advancing.
 
 Role-selected subagents also use their role's chain. A direct model selection has no role chain. This is not a general failover policy for one-shot internal requests such as title generation, compaction or plugin model calls.
 

@@ -1,4 +1,5 @@
 mod ask;
+pub mod cache_fanout;
 pub mod chart;
 pub mod diff;
 pub mod docs;
@@ -87,6 +88,8 @@ pub struct Tools {
     pub permissions: Rc<crate::permissions::Permissions>,
     /// This session's arm of the `[experiment] tools` A/B test; `None` when it is not in it.
     pub tool_arm: std::cell::Cell<Option<mu_base::config::ToolArm>>,
+    /// Orders the first requests of subagents that share a prompt-cache head.
+    fanout: Rc<cache_fanout::PromptCacheFanout>,
     shell: shell::worker::ShellWorker,
     /// Where the persistent shell was after the last foreground bash call; see `pathnote`.
     shell_cwd: std::cell::RefCell<Option<PathBuf>>,
@@ -113,6 +116,8 @@ impl Tools {
     }
 
     pub fn new(cwd: PathBuf, plugins: Rc<PluginHost>) -> Self {
+        // Make Linux prefer shell children over mu when reclaiming memory after an OOM.
+        omp_builtins::oom::enable();
         Self {
             cwd,
             plugins,
@@ -127,6 +132,7 @@ impl Tools {
             repeats: Default::default(),
             permissions: Rc::default(),
             tool_arm: Default::default(),
+            fanout: Default::default(),
             shell: Default::default(),
             shell_cwd: Default::default(),
             shell_cd: Default::default(),
@@ -427,7 +433,7 @@ pub static BUILTINS: &[Builtin] = &[
         def: Some(|| {
             tool_def(
                 "glob",
-                "Find files by glob pattern (e.g. `**/*.rs`), newest first. Respects .gitignore, skips hidden files.",
+                "Find files by glob pattern (e.g. `**/*.rs`), newest first. Respects .gitignore, skips hidden files. Add `;!glob` entries to exclude files and directories (`**/*.rs;!*_test.rs;!vendor`): one without `/` matches at any depth, otherwise it is relative to `path`.",
                 json!({"type":"object","properties":{
                     "pattern":{"type":"string"},"path":{"type":"string","description":"Directory; default ."}},"required":["pattern"]}),
             )

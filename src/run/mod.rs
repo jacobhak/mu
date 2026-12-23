@@ -450,6 +450,7 @@ fn apply_task(run: &mut agent::RunConfig, p: &Value, cfgs: &mu_base::config::Con
     };
     run.cost_cap = p["maxCost"].as_f64().unwrap_or(0.0);
     run.budget_notice = cfgs.mu.task.budget_notice;
+    run.prompt_cache_fanout = cfgs.mu.task.prompt_cache_fanout;
     run.parent_arm = p["toolArm"].as_str().map(mu_base::config::ToolArm::parse);
 }
 

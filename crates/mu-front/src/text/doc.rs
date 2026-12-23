@@ -1,6 +1,8 @@
 //! A markdown document parsed once: the parser's events as owned data that can be stored, sent
 //! and laid out again at any width without parsing. Only what the renderer reads is kept.
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -31,12 +33,22 @@ pub enum Align {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Alert {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Open {
     Paragraph,
     Heading(u8),
     BlockQuote,
-    /// The first word of the info string; empty for an indented block.
+    Alert(Alert),
+    /// The language, with an optional file path for diff fences; empty for an indented block.
     CodeBlock(String),
     List(Option<u64>),
     Item,
@@ -55,6 +67,7 @@ pub enum Open {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Close {
+    Alert(Alert),
     Emphasis,
     Strong,
     Strikethrough,
@@ -107,14 +120,42 @@ impl Ev {
     }
 }
 
+impl From<BlockQuoteKind> for Alert {
+    fn from(kind: BlockQuoteKind) -> Self {
+        match kind {
+            BlockQuoteKind::Note => Self::Note,
+            BlockQuoteKind::Tip => Self::Tip,
+            BlockQuoteKind::Important => Self::Important,
+            BlockQuoteKind::Warning => Self::Warning,
+            BlockQuoteKind::Caution => Self::Caution,
+        }
+    }
+}
+
+impl From<Alert> for BlockQuoteKind {
+    fn from(alert: Alert) -> Self {
+        match alert {
+            Alert::Note => Self::Note,
+            Alert::Tip => Self::Tip,
+            Alert::Important => Self::Important,
+            Alert::Warning => Self::Warning,
+            Alert::Caution => Self::Caution,
+        }
+    }
+}
+
 impl Open {
     fn from_tag(t: Tag) -> Open {
         match t {
             Tag::Paragraph => Open::Paragraph,
             Tag::Heading { level, .. } => Open::Heading(level as u8),
-            Tag::BlockQuote(_) => Open::BlockQuote,
+            Tag::BlockQuote(Some(kind)) => Open::Alert(kind.into()),
+            Tag::BlockQuote(None) => Open::BlockQuote,
             Tag::CodeBlock(kind) => Open::CodeBlock(match kind {
-                CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
+                CodeBlockKind::Fenced(info) => {
+                    let lang = super::markdown::fence_language(&info);
+                    if super::diffview::is_diff_language(lang) { info.trim().to_string() } else { lang.to_string() }
+                }
                 CodeBlockKind::Indented => String::new(),
             }),
             Tag::List(start) => Open::List(start),
@@ -152,6 +193,7 @@ impl Open {
                 attrs: Vec::new(),
             },
             Open::BlockQuote => Tag::BlockQuote(None),
+            Open::Alert(kind) => Tag::BlockQuote(Some((*kind).into())),
             Open::CodeBlock(lang) => Tag::CodeBlock(CodeBlockKind::Fenced(lang.as_str().into())),
             Open::List(start) => Tag::List(*start),
             Open::Item => Tag::Item,
@@ -189,6 +231,7 @@ impl Open {
 impl Close {
     fn from_end(t: TagEnd) -> Close {
         match t {
+            TagEnd::BlockQuote(Some(kind)) => Close::Alert(kind.into()),
             TagEnd::Emphasis => Close::Emphasis,
             TagEnd::Strong => Close::Strong,
             TagEnd::Strikethrough => Close::Strikethrough,
@@ -203,6 +246,7 @@ impl Close {
 
     fn end(self) -> TagEnd {
         match self {
+            Close::Alert(kind) => TagEnd::BlockQuote(Some(kind.into())),
             Close::Emphasis => TagEnd::Emphasis,
             Close::Strong => TagEnd::Strong,
             Close::Strikethrough => TagEnd::Strikethrough,

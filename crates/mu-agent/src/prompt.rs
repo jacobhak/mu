@@ -176,6 +176,7 @@ pub(crate) fn system_prompt(i: &PromptInput) -> String {
         .replace("{bash_wait_rule}", bash_wait_rule)
         .replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
         .replace("{arch}", std::env::consts::ARCH)
+        .replace("{limits}", mu_base::cgroup::workstation_lines())
         .replace("{date}", &date.to_string())
         .replace("{model}", i.model)
         .replace("{cwd}", &i.cwd.display().to_string());
@@ -231,12 +232,21 @@ pub(crate) fn system_prompt(i: &PromptInput) -> String {
 }
 
 /// Marker that tells Claude Code where the cacheable static prefix ends and per-run context starts.
-pub(crate) const CLAUDE_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
+pub(crate) use mu_base::message::SYSTEM_DYNAMIC_BOUNDARY as CLAUDE_DYNAMIC_BOUNDARY;
 
 /// Same content as `system_prompt`, arranged with all session-stable rules/context before
 /// `CLAUDE_DYNAMIC_BOUNDARY` and per-run `<workstation>`, active mode, plugin context, and MCP
 /// instructions after it so Claude Code reuses the prompt cache across sessions.
 pub(crate) fn system_prompt_claude(i: &PromptInput) -> String {
+    arranged(i, true)
+}
+
+/// OpenAI shares the static prefix across checkouts, before project-specific paths and rules.
+pub(crate) fn system_prompt_split(i: &PromptInput) -> String {
+    arranged(i, false)
+}
+
+fn arranged(i: &PromptInput, claude_note: bool) -> String {
     static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let os = OS.get_or_init(os_release);
     let date = jiff::Zoned::now().strftime("%Y-%m-%d");
@@ -253,13 +263,14 @@ pub(crate) fn system_prompt_claude(i: &PromptInput) -> String {
     };
     let mut s = tool_text(static_base, i).replace("{bash_wait_rule}", bash_wait_rule);
     append_decisions(&mut s, i);
-    append_delegation(&mut s, i, true);
+    append_delegation(&mut s, i, claude_note);
     if i.subagent {
         s.push_str("\nYou are a subagent. Your final message is returned verbatim to the parent agent as your result; make it complete and self-contained.\n");
     }
     if let Some(p) = i.agent_prompt {
         s.push_str(&tool_text(p, i));
     }
+    let project_start = s.len();
     if !i.ctx.files.is_empty() {
         s.push_str("\n<context-files>\nMUST follow these context files for all tasks:\n");
         for f in &i.ctx.files {
@@ -286,15 +297,15 @@ pub(crate) fn system_prompt_claude(i: &PromptInput) -> String {
         s.push_str("</skills>\n");
     }
 
-    s.push_str("\n\n");
-    s.push_str(CLAUDE_DYNAMIC_BOUNDARY);
-    s.push_str("\n\n");
+    let boundary = if claude_note { s.len() } else { project_start };
+    s.insert_str(boundary, &format!("\n\n{CLAUDE_DYNAMIC_BOUNDARY}\n\n"));
 
     if !workstation_tpl.is_empty() {
         s.push_str(
             &workstation_tpl
                 .replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
                 .replace("{arch}", std::env::consts::ARCH)
+                .replace("{limits}", mu_base::cgroup::workstation_lines())
                 .replace("{date}", &date.to_string())
                 .replace("{model}", i.model)
                 .replace("{cwd}", &i.cwd.display().to_string()),
@@ -428,6 +439,7 @@ You are running inside `mu`, which provides all tools through the `mu` MCP serve
             &workstation_tpl
                 .replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
                 .replace("{arch}", std::env::consts::ARCH)
+                .replace("{limits}", mu_base::cgroup::workstation_lines())
                 .replace("{date}", &date.to_string())
                 .replace("{model}", i.model)
                 .replace("{cwd}", &i.cwd.display().to_string()),
@@ -567,6 +579,44 @@ mod tests {
         assert!(sp.contains("[path#TAG]`: put all changes") && !sp.contains("{edit_rule}"));
         let find = system_prompt(&input(false));
         assert!(!find.contains("[path#TAG]") && !find.contains("{edit_rule}"));
+    }
+
+    #[test]
+    fn the_part_ahead_of_the_boundary_does_not_change_with_the_run() {
+        let plugins = std::collections::BTreeMap::from([("memory".to_string(), "remembered".to_string())]);
+        let empty = std::collections::BTreeMap::new();
+        let build = |model: &str, cwd: &str, mode: Option<&str>, plugin_ctx, mcp: Option<&str>| {
+            let mut ctx = Context::default();
+            ctx.files.push(mu_tools::context::ContextFile {
+                path: Path::new(cwd).join("AGENTS.md"),
+                content: "project instructions".into(),
+            });
+            system_prompt_split(&PromptInput {
+                model,
+                hashline: true,
+                jobs: true,
+                bash: true,
+                shell_arm: false,
+                cwd: Path::new(cwd),
+                ctx: &ctx,
+                mode,
+                subagent: true,
+                ask: false,
+                task: false,
+                agent_prompt: Some("agent rules"),
+                plugin_ctx,
+                mcp_instructions: mcp,
+                roles: &[],
+            })
+        };
+        let a = build("m-one", "/tmp/a", None, &empty, None);
+        let b = build("m-two", "/tmp/b", Some("mode text"), &plugins, Some("mcp text"));
+        let head = |s: &str| s.split(CLAUDE_DYNAMIC_BOUNDARY).next().unwrap_or_default().to_string();
+        assert_eq!(head(&a), head(&b));
+        assert!(head(&a).contains("agent rules") && a != b);
+        for run in ["/tmp/b/AGENTS.md", "project instructions", "m-two", "mode text", "remembered", "mcp text"] {
+            assert!(b.contains(run) && !head(&b).contains(run), "{run}");
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use super::cache_fanout::PromptCacheFanout;
 use super::subagent::{ArtifactAlloc, ChildControl, preview_result, run_child_controlled};
 use super::{ToolCtx, Tools};
 use crate::jobs::{Resumable, SpawnOpts};
@@ -41,6 +42,19 @@ pub fn soft_request_budget(agent: &str, configured: u32) -> u32 {
 pub struct Args {
     context: Option<String>,
     tasks: Vec<T>,
+    #[serde(default)]
+    wake: Wake,
+}
+
+/// When an interactive session is told of a background task's result.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Wake {
+    /// Notify the session as each task finishes.
+    #[default]
+    Each,
+    /// With the results of the call's other `all` tasks.
+    All,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +80,8 @@ struct T {
     max_requests: Option<u32>,
     #[serde(rename = "maxCost")]
     max_cost: Option<f64>,
+    /// Overrides the call's `wake`.
+    wake: Option<Wake>,
 }
 
 macro_rules! guidance {
@@ -80,7 +96,7 @@ pub const DESCRIPTION: &str = concat!(
 );
 
 pub const ASYNC_WAIT_DESCRIPTION: &str = concat!(
-    "Spawn subagents in the background; job ids return immediately. At most 8 jobs run at once; more wait in a queue, and `after` holds a task until the jobs it names succeed and passes it their results. Results arrive as <system-notice> messages, or inline from `wait`. `job_status` shows progress, `job_send` messages a running subagent, `job_cancel` stops one, and `resume` continues a finished subagent with a follow-up. A task's `cwd` (absolute existing directory, e.g. a git worktree) sets where it runs; the default is this session's directory.",
+    "Spawn subagents in the background; job ids return immediately. At most 8 jobs run at once; more wait in a queue, and `after` holds a task until the jobs it names succeed and passes it their results. Results arrive as <system-notice> messages, or inline from `wait`. With `wake: \"all\"` (call or task) the call's results arrive together, though none waits long for a slow one; use it when you can only act on the set. `job_status` shows progress, `job_send` messages a running subagent, `job_cancel` stops one, and `resume` continues a finished subagent with a follow-up. A task's `cwd` (absolute existing directory, e.g. a git worktree) sets where it runs; the default is this session's directory.",
     guidance!()
 );
 
@@ -116,9 +132,18 @@ pub fn schema(names: &[&str], roles: &[&str], jobs: bool) -> Value {
             "description": "Model role for this task; omit to run on the agent's model. Roles are listed under Delegation in the system prompt."
         });
     }
-    json!({"type":"object","properties":{
+    let mut schema = json!({"type":"object","properties":{
         "context":{"type":"string","description":"shared background prepended to every task"},
-        "tasks":{"type":"array","minItems":1,"maxItems":8,"items":item}},"required":["tasks"]})
+        "tasks":{"type":"array","minItems":1,"maxItems":8,"items":item}},"required":["tasks"]});
+    if jobs {
+        let wake = |what: &str| json!({"type":"string","enum":["each","all"],"description":what});
+        schema["properties"]["wake"] = wake(
+            "\"each\" (default): each result arrives as it lands. \"all\": each is held briefly for the others, then they arrive together",
+        );
+        schema["properties"]["tasks"]["items"]["properties"]["wake"] =
+            wake("Overrides the call's `wake` for this task");
+    }
+    schema
 }
 
 pub fn depth() -> u32 {
@@ -292,21 +317,32 @@ impl Tools {
                 Ok(v) => v,
                 Err(e) => return ToolOutput::err(e),
             };
-            let mut started = Vec::new();
+            let wave = jobs.new_wave();
             for (i, (_, agent, task, cwd, model)) in specs.iter().enumerate() {
-                let id = ids[i].clone();
-                jobs.spawn(
-                    id.clone(),
+                jobs.enqueue_subagent(
+                    ids[i].clone(),
                     agent.clone(),
                     exe.clone(),
                     cwd.clone(),
                     payload(i, agent, task, schemas[i], model.as_deref()),
                     self.permissions.clone(),
                     self.artifact_dir(),
-                    SpawnOpts { after: after[i].clone(), timeout: timeouts[i], call: Some(ctx.call_id.clone()) },
+                    SpawnOpts {
+                        after: after[i].clone(),
+                        timeout: timeouts[i],
+                        call: Some(ctx.call_id.clone()),
+                        wave: (a.tasks[i].wake.unwrap_or(a.wake) == Wake::All).then_some(wave),
+                        fanout: Some(self.fanout.clone()),
+                    },
                 );
-                started.push(format!("{id} ({agent}){}", queued_note(jobs, &id, &after[i])));
             }
+            jobs.pump();
+            let started: Vec<String> = specs
+                .iter()
+                .zip(&ids)
+                .zip(&after)
+                .map(|(((_, agent, ..), id), after)| format!("{id} ({agent}){}", queued_note(jobs, id, after)))
+                .collect();
             let next = "When each finishes, mu automatically starts your next turn with its result; use `wait` to block on results now, `job_status` to look at progress, and `job_send` to redirect a running one. Until then, do other work that does not depend on them.";
             return ToolOutput::ok(format!(
                 "Started {} background job(s): {}\n{next}",
@@ -316,7 +352,7 @@ impl Tools {
             .with_display("");
         }
         let alloc = || self.next_artifact();
-        let how = Starter { exe: &exe, timeouts: &timeouts };
+        let how = Starter { exe: &exe, timeouts: &timeouts, fanout: &self.fanout };
         run_foreground(&specs, &schemas, &how, &payload, &ctx.cancel, &ctx.events, &self.permissions, &self.cwd, &alloc)
             .await
     }
@@ -410,6 +446,7 @@ struct Starter<'a> {
     exe: &'a Path,
     /// Each task's time limit.
     timeouts: &'a [Option<Duration>],
+    fanout: &'a Rc<PromptCacheFanout>,
 }
 
 /// Builds one child's task payload: the task's index, agent, prompt, output schema and model role.
@@ -471,7 +508,7 @@ async fn run_foreground(
                 |_| {},
                 |model| rows.borrow_mut()[i].model = Some(model.to_string()),
                 Some(&|r| perms.forward(events, &label, r)),
-                ChildControl { steer: None, timeout: how.timeouts[i] },
+                ChildControl { steer: None, timeout: how.timeouts[i], fanout: Some(how.fanout.clone()) },
             )
             .await;
             rows.borrow_mut()[i].state = if out.ok { SubagentState::Done } else { SubagentState::Failed };
@@ -829,18 +866,18 @@ mod scheduling_tests {
         }
     }
 
-    fn with_jobs() -> (Tools, Rc<JobsHandle>) {
+    fn with_jobs() -> (Tools, Rc<JobsHandle>, tokio::sync::mpsc::UnboundedReceiver<()>) {
         let mut t = Tools::for_test();
-        let (wake, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         let (events, _erx) = tokio::sync::mpsc::unbounded_channel();
         let jobs = JobsHandle::new(wake, events);
         t.jobs = Some(jobs.clone());
-        (t, jobs)
+        (t, jobs, woken)
     }
 
     #[tokio::test]
     async fn resume_needs_a_finished_local_subagent_and_after_a_known_job() {
-        let (t, jobs) = with_jobs();
+        let (t, jobs, _woken) = with_jobs();
         let out = t.task(args(json!([{"task": "x", "resume": "nope"}])), &ctx()).await;
         assert!(out.is_error && out.text == "task: resume: no job `nope`", "{}", out.text);
         jobs.push_running("run");
@@ -848,6 +885,69 @@ mod scheduling_tests {
         assert!(out.is_error && out.text.contains("is still running"), "{}", out.text);
         let out = t.task(args(json!([{"task": "x", "after": ["ghost"]}])), &ctx()).await;
         assert!(out.is_error && out.text == "task: `after` names unknown job `ghost`", "{}", out.text);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wake_all_holds_a_task_skipped_due_to_an_already_failed_job() {
+        let (t, jobs, mut woken) = with_jobs();
+        jobs.push_running("failed");
+        jobs.finish("failed", false, "error");
+        assert!(jobs.discard_result("failed"));
+        jobs.push_running("running");
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut a = args(json!([
+                    {"name": "skipped", "task": "x", "after": ["failed"]},
+                    {"name": "sibling", "task": "y", "after": ["running"]},
+                ]));
+                a.wake = Wake::All;
+                let out = t.task(a, &ctx()).await;
+                assert!(!out.is_error, "{}", out.text);
+                assert_eq!(jobs.state_of("skipped"), Some(SubagentState::Failed));
+                assert_eq!(jobs.state_of("sibling"), Some(SubagentState::Queued));
+                assert!(woken.try_recv().is_err(), "the skipped task must not wake the session early");
+                assert!(jobs.take_undelivered().is_empty());
+
+                assert_eq!(jobs.kill(Some("sibling")), 1);
+                assert!(woken.try_recv().is_ok() && woken.try_recv().is_err());
+                let ids: Vec<String> = jobs.take_undelivered().into_iter().map(|d| d.id).collect();
+                assert_eq!(ids, ["skipped", "sibling"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wake_all_holds_a_result_for_its_siblings_unless_the_task_opts_out() {
+        let base = std::env::temp_dir().join(format!("mu-task-wake-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let exe = base.join("fake-mu");
+        // A "slow" task runs until something more is written to it.
+        mu_testutil::write_executable(
+            &exe,
+            "#!/bin/sh\nIFS= read -r task\ncase \"$task\" in *slow*) IFS= read -r line;; esac\n\
+             printf '{\"type\":\"result\",\"text\":\"ok\"}\\n'\n",
+        );
+        let (mut t, jobs, _woken) = with_jobs();
+        t.child_exe = Some(exe);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut a = args(json!([
+                    {"name": "held", "task": "x"},
+                    {"name": "alone", "task": "x", "wake": "each"},
+                    {"name": "open", "task": "slow"},
+                ]));
+                a.wake = Wake::All;
+                let out = t.task(a, &ctx()).await;
+                assert!(!out.is_error, "{}", out.text);
+                let done = |id| jobs.state_of(id) == Some(mu_base::events::SubagentState::Done);
+                mu_testutil::wait_until("the quick tasks", || done("held") && done("alone")).await;
+                let ids: Vec<String> = jobs.take_undelivered().into_iter().map(|d| d.id).collect();
+                assert_eq!(ids, ["alone"]);
+                jobs.kill(None);
+            })
+            .await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

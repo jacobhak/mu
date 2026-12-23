@@ -312,13 +312,13 @@ final class TextSheetViewController: UIViewController {
 }
 
 /// The whole message in a full-height editor, for text that outgrows the composer's few lines.
-final class ComposerEditorViewController: UIViewController, UITextViewDelegate {
-    private let editor = UITextView()
-    private let initial: String
-    private let onDone: (String) -> Void
+final class ComposerEditorViewController: UIViewController {
+    private let editor = PromptTextView()
+    private let initial: ComposerDraft
+    private let onDone: (ComposerDraft) -> Void
 
-    init(text: String, onDone: @escaping (String) -> Void) {
-        initial = text
+    init(draft: ComposerDraft, onDone: @escaping (ComposerDraft) -> Void) {
+        initial = draft
         self.onDone = onDone
         super.init(nibName: nil, bundle: nil)
         title = "Message"
@@ -336,7 +336,7 @@ final class ComposerEditorViewController: UIViewController, UITextViewDelegate {
         editor.font = MobileStyle.body
         editor.adjustsFontForContentSizeCategory = true
         editor.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 14, right: 12)
-        editor.text = initial
+        editor.draft = initial
         editor.alwaysBounceVertical = true
         editor.keyboardDismissMode = .interactive
         editor.accessibilityIdentifier = "editorText"
@@ -377,7 +377,7 @@ final class ComposerEditorViewController: UIViewController, UITextViewDelegate {
     private func commit() {
         guard !committed, !cancelled else { return }
         committed = true
-        onDone(editor.text ?? "")
+        onDone(editor.draft)
     }
 
     private func finish() { dismiss(animated: true) }

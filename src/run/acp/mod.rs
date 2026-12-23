@@ -729,7 +729,12 @@ impl Server {
             Parsed::Prompt(text) => {
                 s.v1_prompt = Some(responder);
                 let command = Some(input.text.trim().to_string());
-                let _ = s.cmd.send(Command::Prompt(UserInput { text, images: input.images, command }));
+                let _ = s.cmd.send(Command::Prompt(UserInput {
+                    text,
+                    images: input.images,
+                    command,
+                    ..Default::default()
+                }));
             }
             Parsed::Compact(focus) => {
                 s.v1_prompt = Some(responder);
@@ -1251,7 +1256,7 @@ impl Server {
                     s.v1_prompt.is_some(),
                     sid,
                     acp_v1::schema::NoticeSeverity::Warning,
-                    format!("Rate limit: {from}. Trying failover {attempt}/{total}: {to}"),
+                    format!("{from} unavailable. Trying failover {attempt}/{total}: {to}"),
                 );
             }
             AgentEvent::FailoverEnd { model, success } => {
@@ -1483,7 +1488,7 @@ impl Server {
                     cx,
                     sid,
                     acp_v2::schema::NoticeSeverity::Warning,
-                    format!("Rate limit: {from}. Trying failover {attempt}/{total}: {to}"),
+                    format!("{from} unavailable. Trying failover {attempt}/{total}: {to}"),
                 );
             }
             AgentEvent::FailoverEnd { model, success } => {
@@ -1623,7 +1628,8 @@ fn insert_v2_prompt(
         }
         Parsed::Prompt(text) => {
             let command = Some(input.text.trim().to_string());
-            let _ = s.cmd.send(Command::Prompt(UserInput { text, images: input.images, command }));
+            let _ =
+                s.cmd.send(Command::Prompt(UserInput { text, images: input.images, command, ..Default::default() }));
         }
         Parsed::Compact(focus) => {
             let _ = s.cmd.send(Command::Compact(focus));

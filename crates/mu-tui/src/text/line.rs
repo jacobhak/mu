@@ -2,6 +2,7 @@ use crate::theme::Theme;
 use crossterm::style::{Attribute, Color, ContentStyle, StyledContent};
 pub use mu_front::style::link_ok;
 use mu_front::style::{Attrs, Piece};
+use mu_front::text::location::file_ref_link_ok;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,8 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Span {
     pub text: String,
     pub style: ContentStyle,
-    /// Where the text links to (an OSC 8 hyperlink). Never inline escape bytes in `text`: only a
-    /// `link_ok` URL goes here, and `to_ansi` writes the escapes.
+    /// A web or generated source-location link. `to_ansi` validates it and writes the OSC 8 escapes.
     pub link: Option<Arc<str>>,
 }
 
@@ -143,7 +143,7 @@ pub fn to_ansi_with(l: &Line, hyperlinks: bool) -> String {
     let mut out = String::new();
     let mut open: Option<&str> = None;
     for s in l {
-        let want = s.link.as_deref().filter(|u| hyperlinks && link_ok(u));
+        let want = s.link.as_deref().filter(|u| hyperlinks && (link_ok(u) || file_ref_link_ok(u)));
         if want != open {
             if open.is_some() {
                 out.push_str("\x1b]8;;\x1b\\");
@@ -224,6 +224,21 @@ mod tests {
     fn a_span_that_carries_a_bad_url_is_written_without_a_link() {
         let l = vec![Span { link: Some(Arc::from("https://a.test/\x1b[2J")), ..span("x", ContentStyle::default()) }];
         assert_eq!(to_ansi_with(&l, true), "x");
+    }
+
+    #[test]
+    fn unsafe_file_targets_are_not_written_as_osc_8() {
+        for url in [
+            "file://other/tmp/note.rs",
+            "file:///tmp/note.rs\x1b[2J",
+            "file:///tmp/note%1B.rs",
+            "file:///tmp/run.command",
+            "file:///tmp/note.rs#L1",
+        ] {
+            let l = vec![Span { link: Some(Arc::from(url)), ..span("x", ContentStyle::default()) }];
+            assert_eq!(to_ansi_with(&l, true), "x", "{url:?}");
+        }
+        assert!(!link_ok("file:///tmp/note.rs"), "generic web-link validation remains unchanged");
     }
 
     /// A source that knows `#7` is an open PR of acme/mu.

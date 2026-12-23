@@ -1,12 +1,15 @@
 //! The subagent child protocol: running a `mu --headless` child and reading its result, and the
 //! result of a background command. Jobs and `task` both use it.
+use super::cache_fanout::{Member, PromptCacheFanout};
 use super::task::depth;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::rc::Rc;
 use std::time::Duration;
@@ -81,11 +84,13 @@ fn time_up_text(secs: u64) -> String {
 }
 
 /// What a running child takes from its parent besides the task: lines to write to its stdin (steering,
-/// as JSON) and a time limit.
+/// as JSON), a time limit and its place among the siblings sharing a prompt-cache head.
 #[derive(Default)]
 pub struct ChildControl {
     pub steer: Option<UnboundedReceiver<String>>,
     pub timeout: Option<Duration>,
+    /// `None` answers a child's claim at once.
+    pub fanout: Option<Rc<PromptCacheFanout>>,
 }
 
 /// One line of a child's stdout: a progress event, or the final result.
@@ -110,6 +115,16 @@ enum ChildEvent {
     Approve {
         id: u64,
         request: ApprovalRequest,
+    },
+    /// The child is about to write a shared prompt-cache head; answered with a `cache_go` line.
+    #[serde(rename = "cache_claim")]
+    CacheClaim {
+        key: String,
+    },
+    /// Whether that write produced output.
+    #[serde(rename = "cache_settled")]
+    CacheSettled {
+        written: bool,
     },
     /// Steering lines that reached the child after its last turn, so nobody read them.
     Dropped {
@@ -230,7 +245,10 @@ pub async fn run_child_controlled(
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let key = mu_common::sealed::subagent_key(exe);
     let mut wrx = wrx;
-    let ChildControl { steer, timeout } = control;
+    let ChildControl { steer, timeout, fanout } = control;
+    let member = fanout.map(Member::new);
+    let mut claim: Option<Pin<Box<dyn Future<Output = ()> + '_>>> = None;
+    let go = || json!({"type": "cache_go"}).to_string();
     tokio::task::spawn_local(async move {
         let mut steer = steer;
         if let Some(key) = key
@@ -334,6 +352,17 @@ pub async fn run_child_controlled(
                             }
                         }
                         Ok(ChildEvent::Result(r)) => result = Some(r),
+                        Ok(ChildEvent::CacheClaim { key }) => match &member {
+                            Some(m) => claim = Some(Box::pin(async move { m.claim(&key).await })),
+                            None => {
+                                let _ = wtx.send(go());
+                            }
+                        },
+                        Ok(ChildEvent::CacheSettled { written }) => {
+                            if let Some(m) = &member {
+                                m.settle(written);
+                            }
+                        }
                         Err(_) => {
                             let text = String::from_utf8_lossy(&line);
                             let text = text.trim();
@@ -352,6 +381,15 @@ pub async fn run_child_controlled(
             _ = cancel.cancelled(), if !cancelled => {
                 cancelled = true;
                 stopper.get_or_insert_with(&stop);
+            }
+            () = async {
+                match &mut claim {
+                    Some(c) => c.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                claim = None;
+                let _ = wtx.send(go());
             }
             () = async {
                 match deadline {
@@ -374,6 +412,11 @@ pub async fn run_child_controlled(
         }
     }
     drop(wtx);
+    // Let a sibling take over an unfinished cache write without waiting for child reaping.
+    drop(claim);
+    if let Some(m) = &member {
+        m.settle(false);
+    }
     // A child that ignores everything must not hang the parent: bound the wait, then kill.
     if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
         mu_base::process::kill_group(pid, libc::SIGKILL);
@@ -569,10 +612,25 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_childs_cache_claim_is_answered() {
+        let script = r#"#!/bin/sh
+IFS= read -r task
+echo '{"type":"cache_claim","key":"k"}'
+IFS= read -r go
+echo '{"type":"cache_settled","written":true}'
+printf '{"type":"result","text":"%s"}\n' "$(printf '%s' "$go" | sed 's/\\/\\\\/g;s/"/\\"/g')"
+"#;
+        for fanout in [None, Some(Rc::default())] {
+            let out = run(script, ChildControl { fanout, ..ChildControl::default() }).await;
+            assert!(out.ok && out.text.contains(r#""type":"cache_go""#), "{}", out.text);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_steer_line_written_by_the_parent_reaches_the_child() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(json!({"type": "steer", "text": "look at b.rs", "urgent": false}).to_string()).unwrap();
-        let out = run(ECHO_SECOND_LINE, ChildControl { steer: Some(rx), timeout: None }).await;
+        let out = run(ECHO_SECOND_LINE, ChildControl { steer: Some(rx), ..ChildControl::default() }).await;
         assert!(out.ok, "{}", out.text);
         assert!(out.text.contains(r#""type":"steer""#) && out.text.contains("look at b.rs"), "{}", out.text);
         drop(tx);
@@ -583,7 +641,7 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         drop(tx);
         let script = "#!/bin/sh\nIFS= read -r task\necho '{\"type\":\"result\",\"text\":\"fine\"}'\n";
-        let out = run(script, ChildControl { steer: Some(rx), timeout: None }).await;
+        let out = run(script, ChildControl { steer: Some(rx), ..ChildControl::default() }).await;
         assert!(out.ok && out.text == "fine", "{}", out.text);
     }
 
@@ -604,7 +662,8 @@ printf '{"type":"result","text":"%s"}\n' "$escaped"
     #[tokio::test(flavor = "current_thread")]
     async fn a_time_limit_tells_the_child_to_wrap_up() {
         // The child blocks on its second line, which only the time limit supplies.
-        let out = run(ECHO_SECOND_LINE, ChildControl { steer: None, timeout: Some(Duration::from_secs(1)) }).await;
+        let control = ChildControl { timeout: Some(Duration::from_secs(1)), ..ChildControl::default() };
+        let out = run(ECHO_SECOND_LINE, control).await;
         assert!(out.ok, "{}", out.text);
         assert!(out.text.contains("Time limit reached (1s)") && out.text.contains(r#""urgent":true"#), "{}", out.text);
         assert!(out.text.ends_with("[time limit of 1s reached: the subagent was asked to wrap up]"), "{}", out.text);

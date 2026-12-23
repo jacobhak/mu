@@ -13,6 +13,87 @@ pub(super) enum Reopen {
     Rewind,
 }
 
+fn store_pastes(
+    input: &mut UserInput,
+    threshold: usize,
+    root: &Path,
+    redact: impl Fn(&str) -> String,
+) -> std::io::Result<()> {
+    if !input.valid_paste_ranges() {
+        return Err(std::io::Error::other("invalid paste ranges"));
+    }
+    let mut previous = 0;
+    let mut output = String::new();
+    let mut written = Vec::new();
+    for span in std::mem::take(&mut input.pasted) {
+        let body = &input.text[span.clone()];
+        let lines = body.lines().count();
+        if threshold == 0 || lines <= threshold {
+            continue;
+        }
+        let name = format!("pastes/{}.txt", uuid::Uuid::new_v4());
+        let path = root.join(&name);
+        if let Err(e) = mu_common::fs::write_private(&path, redact(body).as_bytes()) {
+            let _ = std::fs::remove_file(path);
+            for path in written {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e);
+        }
+        written.push(path);
+        output.push_str(&input.text[previous..span.start]);
+        output.push_str(&format!("[Pasted text, {lines} lines: local://{name}]"));
+        previous = span.end;
+    }
+    if previous != 0 {
+        output.push_str(&input.text[previous..]);
+        input.text = output;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_pastes_over_the_threshold_move_to_private_files() {
+        let root = crate::testing::tmp_dir().join("local");
+        let body = "λ\nβ\nsecret\n";
+        let mut input = UserInput::from(format!("keep this\n\nsmall\n\n{body}\n\nand this"));
+        let small = input.text.find("small").unwrap();
+        let start = input.text.find(body).unwrap();
+        input.pasted = vec![small..small + 5, start..start + body.len()];
+        let original = input.clone();
+        store_pastes(&mut input, 0, &root, str::to_owned).unwrap();
+        assert_eq!(input.text, original.text);
+        assert!(!root.exists());
+
+        input = original;
+        store_pastes(&mut input, 2, &root, |s| s.replace("secret", "[redacted]")).unwrap();
+        let directory = root.join("pastes");
+        let path = std::fs::read_dir(&directory).unwrap().next().unwrap().unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            input.text,
+            format!("keep this\n\nsmall\n\n[Pasted text, 3 lines: local://pastes/{name}]\n\nand this")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "λ\nβ\n[redacted]\n");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(directory.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_malformed_byte_range_cannot_write_a_file() {
+        let root = crate::testing::tmp_dir().join("local");
+        let mut input = UserInput::from("λ\nsecond");
+        input.pasted.push(1..input.text.len());
+        assert!(store_pastes(&mut input, 1, &root, str::to_owned).is_err());
+        assert!(!root.exists());
+    }
+}
+
 impl Agent {
     pub fn session_id(&self) -> String {
         self.session.as_ref().map(|s| s.id()).unwrap_or_default()
@@ -42,6 +123,19 @@ impl Agent {
             }
             Err(e) => {
                 self.error(format!("{}: {e}", mu_base::events::SESSION_CREATE_FAILED));
+                false
+            }
+        }
+    }
+
+    /// Saves large pasted blocks on the agent's host, before the prompt reaches history or a model.
+    pub(super) fn prepare_pastes(&mut self, input: &mut UserInput) -> bool {
+        let threshold = self.ports.providers.cfg().mu.paste.auto_file_threshold;
+        let root = self.tools.local_root();
+        match store_pastes(input, threshold, &root, |body| secrets::redact(body, &self.cwd).text) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error(format!("message not sent: cannot save the paste on this host: {e}"));
                 false
             }
         }

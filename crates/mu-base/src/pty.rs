@@ -51,6 +51,18 @@ pub fn spawn(command: &str, cwd: &Path, cols: u16, rows: u16, env: &[(&str, Stri
     spawn_without(command, cwd, cols, rows, env, &[])
 }
 
+/// `spawn` with `hook` run in the child before `exec`; it must make only async-signal-safe calls.
+pub fn spawn_hooked(
+    command: &str,
+    cwd: &Path,
+    cols: u16,
+    rows: u16,
+    env: &[(&str, String)],
+    hook: fn(),
+) -> io::Result<Pty> {
+    spawn_inner(command, cwd, cols, rows, env, &[], hook)
+}
+
 /// `spawn` with the variables in `remove` taken out of the inherited environment first (`env` is set after).
 pub fn spawn_without(
     command: &str,
@@ -59,6 +71,18 @@ pub fn spawn_without(
     rows: u16,
     env: &[(&str, String)],
     remove: &[&str],
+) -> io::Result<Pty> {
+    spawn_inner(command, cwd, cols, rows, env, remove, || {})
+}
+
+fn spawn_inner(
+    command: &str,
+    cwd: &Path,
+    cols: u16,
+    rows: u16,
+    env: &[(&str, String)],
+    remove: &[&str],
+    hook: fn(),
 ) -> io::Result<Pty> {
     let (mut m, mut s) = (-1 as c_int, -1 as c_int);
     let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
@@ -104,9 +128,10 @@ pub fn spawn_without(
     #[cfg(target_os = "macos")]
     let keep_open = slave.try_clone()?;
     drop(slave);
-    // SAFETY: only async-signal-safe calls (setsid, ioctl) between fork and exec.
+    // SAFETY: only async-signal-safe calls (`hook`, setsid, ioctl) between fork and exec.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            hook();
             crate::process::new_session()?;
             if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());

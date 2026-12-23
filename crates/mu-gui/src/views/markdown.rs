@@ -10,8 +10,10 @@ use gpui::{
 };
 use mu_front::github::{RefInfo, RefKind, RefSource, RefState, link_references};
 use mu_front::style::{self, Attrs, Span};
-use mu_front::text::doc::{Align, Close, Ev, Open};
+use mu_front::text::diffview;
+use mu_front::text::doc::{Alert, Align, Close, Ev, Open};
 use mu_front::text::highlight::Syntax;
+use mu_front::text::location::file_references;
 use mu_front::text::markdown::{Markdown, links};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -63,6 +65,7 @@ impl Refs {
             para: 0,
             select: None,
             image: None,
+            file: None,
         };
         let mut spans = Vec::new();
         while cur.pos < cur.ev.len() {
@@ -157,6 +160,7 @@ pub struct TextSelect {
 }
 
 pub type OpenImage = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+pub type OpenFile = Rc<dyn Fn(&str, u32, &mut Window, &mut App)>;
 
 /// The word (or punctuation/whitespace run) containing `offset` in `s`.
 pub fn word_range(s: &str, offset: usize) -> Range<usize> {
@@ -383,6 +387,7 @@ pub fn selected_text(md: &Markdown, linked: bool, refs: Option<&Refs>, range: Te
         para: 0,
         select: None,
         image: None,
+        file: None,
     };
     let mut spans = Vec::new();
     while cur.pos < cur.ev.len() {
@@ -419,7 +424,7 @@ pub fn view(t: &Theme, md: &Markdown, style: Style) -> AnyElement {
 /// A document that is not the transcript's, such as an artifact the agent named: only web pages are clickable, since a
 /// `file:` link would name a file of the agent's machine and open one here.
 pub fn view_web_only(t: &Theme, md: &Markdown) -> AnyElement {
-    build(t, md, Style { linked: true, muted: false, refs: None }, None, None, true)
+    build(t, md, Style { linked: true, muted: false, refs: None }, None, None, None, true)
 }
 
 pub fn view_selectable(
@@ -429,7 +434,18 @@ pub fn view_selectable(
     select: Option<TextSelect>,
     image: Option<OpenImage>,
 ) -> AnyElement {
-    build(t, md, style, select, image, false)
+    build(t, md, style, select, image, None, false)
+}
+
+pub fn view_reply(
+    t: &Theme,
+    md: &Markdown,
+    style: Style,
+    select: Option<TextSelect>,
+    image: Option<OpenImage>,
+    file: Option<OpenFile>,
+) -> AnyElement {
+    build(t, md, style, select, image, file, false)
 }
 
 fn build(
@@ -438,6 +454,7 @@ fn build(
     style: Style,
     select: Option<TextSelect>,
     image: Option<OpenImage>,
+    file: Option<OpenFile>,
     web_only: bool,
 ) -> AnyElement {
     let mut cur = Cur {
@@ -452,6 +469,7 @@ fn build(
         para: 0,
         select,
         image,
+        file,
     };
     let mut blocks = Vec::new();
     while cur.pos < cur.ev.len() {
@@ -481,6 +499,7 @@ struct Cur<'a> {
     /// Optional character/word selection state and pointer hook for this block.
     select: Option<TextSelect>,
     image: Option<OpenImage>,
+    file: Option<OpenFile>,
 }
 
 /// How a run of text looks in its block: its colour, its weight, the weight its bold runs take, and whether it is
@@ -517,6 +536,8 @@ struct Sty {
     url: u32,
     /// A reference drawn as a chip: 1 + an index into `Inline::chips`, 0 for none.
     chip: u32,
+    /// A file position: 1 + an index into `Inline::files`, 0 for none.
+    file: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -533,6 +554,12 @@ struct Chip {
     display: Option<String>,
 }
 
+struct FileLink {
+    path: String,
+    line: u32,
+    label: String,
+}
+
 /// A paragraph's text as one string, its runs of one style each, the URLs its clickable runs open, and the
 /// references drawn as chips.
 #[derive(Default)]
@@ -541,6 +568,7 @@ struct Inline {
     segs: Vec<Seg>,
     urls: Vec<Arc<str>>,
     chips: Vec<Chip>,
+    files: Vec<FileLink>,
 }
 
 impl Inline {
@@ -596,7 +624,39 @@ impl Inline {
         }
     }
 
-    /// The text of `r` as it reads on screen: a chip says its label (`#214`), not the URL written for it.
+    fn link_files(&mut self) {
+        let mut marks = Vec::new();
+        for location in file_references(&self.text) {
+            if !self.can_link_file(&location.range) {
+                continue;
+            }
+            let leaf = location.path.rsplit('/').next().unwrap_or(location.path);
+            let start = location.range.start + location.path.len() - leaf.len();
+            let label = self.text[start..location.range.end].to_string();
+            self.files.push(FileLink { path: location.path.to_string(), line: location.line, label });
+            marks.push((location.range, self.files.len() as u32));
+        }
+        if !marks.is_empty() {
+            self.segs = split(&self.segs, &marks, |_, file| Sty { file, ..Sty::default() });
+        }
+    }
+
+    fn can_link_file(&self, range: &Range<usize>) -> bool {
+        let mut at = 0;
+        for s in &self.segs {
+            let end = at + s.len;
+            if at < range.end
+                && range.start < end
+                && (s.sty.link || s.sty.chip != 0 || (s.sty.code && (at != range.start || end != range.end)))
+            {
+                return false;
+            }
+            at = end;
+        }
+        true
+    }
+
+    /// Copies a reference chip as its visible label, not its URL.
     fn visible(&self, r: Range<usize>) -> String {
         if self.chips.is_empty() {
             return self.text[r].to_string();
@@ -720,14 +780,17 @@ impl<'a> Cur<'a> {
                     self.close();
                     out.extend(self.heading(*level, p));
                 }
-                Ev::Start(Open::BlockQuote) => {
+                Ev::Start(open @ (Open::BlockQuote | Open::Alert(_))) => {
                     self.pos += 1;
                     let saved = self.look;
-                    self.look = Look::quote(self.t);
+                    let alert = if let Open::Alert(kind) = open { Some(*kind) } else { None };
+                    if alert.is_none() {
+                        self.look = Look::quote(self.t);
+                    }
                     let inner = self.blocks();
                     self.look = saved;
                     self.close();
-                    out.push(quote(self.t, inner));
+                    out.push(quote(self.t, alert, inner));
                 }
                 Ev::Start(Open::CodeBlock(lang)) => {
                     self.pos += 1;
@@ -814,6 +877,9 @@ impl<'a> Cur<'a> {
                 out.link_refs(&refs);
             }
             out.link_bare();
+            if self.file.is_some() {
+                out.link_files();
+            }
         }
         out
     }
@@ -854,7 +920,7 @@ impl<'a> Cur<'a> {
         if p.text.is_empty() {
             return div().min_w_0().child(StyledText::new(" ")).into_any_element();
         }
-        if !p.chips.is_empty() {
+        if !p.chips.is_empty() || !p.files.is_empty() {
             return self.chip_text(&p, look);
         }
         let t = self.t;
@@ -900,17 +966,21 @@ impl<'a> Cur<'a> {
             let text = &p.text[at..at + seg.len];
             let seg_at = at;
             at += seg.len;
-            if seg.sty.chip != 0 {
+            if seg.sty.chip != 0 || seg.sty.file != 0 {
                 n += 1;
                 let id = crate::ux::press::child_id(base.clone(), n.to_string());
                 let lit = item_selection(selected.as_ref(), &(seg_at..at)).is_some();
-                let on_pr = self.refs.as_ref().and_then(|r| r.on_pr.clone());
-                let chip = chip_el(t, id, &p.chips[seg.sty.chip as usize - 1], text, lit, on_pr);
+                let chip = if let Some(open) = self.file.clone().filter(|_| seg.sty.file != 0) {
+                    file_chip(t, id, &p.files[seg.sty.file as usize - 1], text, lit, open)
+                } else {
+                    let on_pr = self.refs.as_ref().and_then(|r| r.on_pr.clone());
+                    chip_el(t, id, &p.chips[seg.sty.chip as usize - 1], text, lit, on_pr)
+                };
                 // A chip has no characters to point at: a press lands before it, a drag over it after it.
                 let seg_end = at;
                 let at_chip: OffsetAt = Rc::new(move |_, down| if down { seg_at } else { seg_end });
                 flow = flow.child(attach_text_select(
-                    div().flex_none().child(chip),
+                    div().flex_none().max_w_full().child(chip),
                     span,
                     whole.clone(),
                     at_chip,
@@ -969,7 +1039,7 @@ impl<'a> Cur<'a> {
                         out.push((self.para, p));
                     }
                 }
-                Ev::Start(Open::BlockQuote) | Ev::Start(Open::Container) => {
+                Ev::Start(Open::BlockQuote | Open::Alert(_) | Open::Container) => {
                     self.pos += 1;
                     self.collect_spans(out, code);
                     self.close();
@@ -981,8 +1051,8 @@ impl<'a> Cur<'a> {
                         continue;
                     }
                     self.para += 1; // matches the code block id increment in `blocks`
-                    let lines = highlighted(lang, &body);
-                    for line in lines.iter() {
+                    let sections = highlighted(lang, &body);
+                    for line in sections.iter().flat_map(|section| &section.lines) {
                         let full: String = line.iter().map(|s| s.text.as_str()).collect();
                         self.para += 1;
                         out.push((self.para, Inline { text: full, ..Inline::default() }));
@@ -1051,10 +1121,22 @@ impl<'a> Cur<'a> {
     /// A code block: a bordered two-part card with a compact language header and a recessed code well, highlighted when
     /// the language is known.
     fn code_block(&mut self, id: ElementId, lang: &str, body: &str) -> AnyElement {
+        let sections = highlighted(lang, body);
+        let cards = sections
+            .iter()
+            .enumerate()
+            .map(|(i, section)| {
+                let id = crate::ux::press::child_id(id.clone(), i.to_string());
+                self.code_card(id, section)
+            })
+            .collect();
+        stack(cards, metrics::STACK).into_any_element()
+    }
+
+    fn code_card(&mut self, id: ElementId, section: &CodeSection) -> AnyElement {
         let t = self.t;
-        let lines = highlighted(lang, body);
         let mut code = mono(t).flex().flex_col();
-        for (i, line) in lines.iter().enumerate() {
+        for (i, line) in section.lines.iter().enumerate() {
             let full: String = line.iter().map(|s| s.text.as_str()).collect();
             self.para += 1;
             let span = self.para;
@@ -1063,7 +1145,13 @@ impl<'a> Cur<'a> {
             let layout = styled.layout().clone();
             let raw_text: Rc<str> = Rc::from(full.as_str());
             let at: OffsetAt = Rc::new(move |pos, _| index_in(&layout, pos));
-            let row = attach_text_select(div().flex_none().child(styled), span, raw_text, at, self.select.as_ref());
+            let band = match line.first().and_then(|s| s.fg) {
+                Some(style::Role::Added) => Some(t.add_line),
+                Some(style::Role::Removed) => Some(t.del_line),
+                _ => None,
+            };
+            let row = div().flex_none().when_some(band, |row, color| row.bg(color)).child(styled);
+            let row = attach_text_select(row, span, raw_text, at, self.select.as_ref());
             code = code.child(crate::ux::press::truncated(
                 crate::ux::press::child_id(id.clone(), i.to_string()),
                 row,
@@ -1072,11 +1160,12 @@ impl<'a> Cur<'a> {
         }
         let well = div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(10.0)).child(code);
         let mut out = card(t).w_full().min_w_0().overflow_hidden();
-        if !lang.is_empty() {
+        if !section.label.is_empty() {
+            let label = &section.label;
+            let header =
+                small(t).text_color(t.tertiary).px(pt(metrics::PAD)).py(pt(metrics::GRID)).child(label.clone());
             out = out
-                .child(
-                    small(t).text_color(t.tertiary).px(pt(metrics::PAD)).py(pt(metrics::GRID)).child(lang.to_string()),
-                )
+                .child(crate::ux::press::truncated(crate::ux::press::child_id(id, "label"), header, label.to_owned()))
                 .child(separator(t));
         }
         out.child(well).into_any_element()
@@ -1282,7 +1371,10 @@ fn chip_tip(c: &Chip) -> String {
 /// A reference in prose: its glyph and its label in the state's colour, no pill, underlined under the pointer. A
 /// click opens the reference; the tooltip says what it is.
 fn chip_el(t: &Theme, id: ElementId, c: &Chip, written: &str, selected: bool, on_pr: Option<OpenPr>) -> AnyElement {
-    let label = c.display.clone().unwrap_or_else(|| written.to_string());
+    let label = c.display.clone().unwrap_or_else(|| match c.info.kind {
+        RefKind::Commit => written.chars().take(7).collect(),
+        _ => written.to_string(),
+    });
     let mut el = div()
         .when(selected, |d| d.bg(t.text_selection))
         .flex()
@@ -1313,6 +1405,20 @@ fn chip_el(t: &Theme, id: ElementId, c: &Chip, written: &str, selected: bool, on
         },
     );
     crate::ux::press::tip(chip, chip_tip(c)).into_any_element()
+}
+
+fn file_chip(t: &Theme, id: ElementId, link: &FileLink, written: &str, selected: bool, open: OpenFile) -> AnyElement {
+    use crate::ux::press::{KeyRoute, child_id, pressable_link, truncated};
+    let label = div().text_color(t.accent).font_family(mono_family()).child(link.label.clone());
+    let el = div().when(selected, |d| d.bg(t.text_selection)).child(truncated(
+        child_id(id.clone(), "location"),
+        label,
+        written.to_owned(),
+    ));
+    let (path, line) = (link.path.clone(), link.line);
+    pressable_link(id, el, KeyRoute::Command("/open"), move |_, w, cx| open(&path, line, w, cx))
+        .debug_selector(|| "markdown-file-reference".into())
+        .into_any_element()
 }
 
 fn chip_target(kind: RefKind, url: &str, mods: &gpui::Modifiers, mac: bool) -> Option<mu_base::prlink::PrTarget> {
@@ -1346,14 +1452,34 @@ fn run(t: &Theme, look: Look, sty: Sty, len: usize) -> TextRun {
     }
 }
 
-/// A quote: a subtle vertical rail down its left edge, its blocks in the secondary tone.
-fn quote(t: &Theme, inner: Vec<AnyElement>) -> AnyElement {
+fn quote(t: &Theme, alert: Option<Alert>, mut inner: Vec<AnyElement>) -> AnyElement {
+    let color = if let Some(kind) = alert {
+        let (label, glyph, color) = match kind {
+            Alert::Note => ("Note", Icon::Info, t.accent),
+            Alert::Tip => ("Tip", Icon::Sparkles, t.ok),
+            Alert::Important => ("Important", Icon::CircleAlert, t.merged),
+            Alert::Warning => ("Warning", Icon::TriangleAlert, t.warn),
+            Alert::Caution => ("Caution", Icon::CircleX, t.err),
+        };
+        let heading = text(t, ty::HEADLINE)
+            .flex()
+            .items_center()
+            .gap(pt(metrics::GRID))
+            .text_color(color)
+            .child(icon(glyph, ty::HEADLINE, color))
+            .child(label)
+            .debug_selector(|| "markdown-callout".into());
+        inner.insert(0, heading.into_any_element());
+        color
+    } else {
+        t.border
+    };
     div()
         .flex()
         .w_full()
         .min_w_0()
         .gap(pt(metrics::PAD))
-        .child(div().flex_none().w(pt(2.0)).rounded(pt(1.0)).bg(t.border))
+        .child(div().flex_none().w(pt(2.0)).rounded(pt(1.0)).bg(color))
         .child(div().flex_1().min_w_0().child(stack(inner, metrics::STACK)))
         .into_any_element()
 }
@@ -1398,17 +1524,30 @@ fn attach_text_select(el: Div, span: u64, text: Rc<str>, at: OffsetAt, select: O
     })
 }
 
-thread_local! {
-    static HIGHLIGHTED: memo::Memo<Vec<Vec<Span>>> = memo::Memo::default();
+struct CodeSection {
+    label: String,
+    lines: Vec<Vec<Span>>,
 }
 
-/// The lines of `body` as spans, highlighted when `lang` is known. Highlighting is the costly part of a code block,
-/// and a frame draws the same blocks again, so the lines are kept (`memo`).
-fn highlighted(lang: &str, body: &str) -> Rc<Vec<Vec<Span>>> {
+thread_local! {
+    static HIGHLIGHTED: memo::Memo<Vec<CodeSection>> = memo::Memo::default();
+}
+
+fn highlighted(lang: &str, body: &str) -> Rc<Vec<CodeSection>> {
     HIGHLIGHTED.with(|m| {
         m.get(memo::key(&[&lang, &body]), body.len(), || {
+            if diffview::is_diff_language(lang.split_whitespace().next().unwrap_or("")) {
+                return diffview::fence_sections(lang, body)
+                    .into_iter()
+                    .map(|section| CodeSection {
+                        label: section.path.unwrap_or("diff").to_owned(),
+                        lines: section.lines,
+                    })
+                    .collect();
+            }
             let found = if lang.is_empty() { None } else { syntax().highlight(body, lang) };
-            found.unwrap_or_else(|| body.lines().map(|l| vec![Span::new(l)]).collect())
+            let lines = found.unwrap_or_else(|| body.lines().map(|l| vec![Span::new(l)]).collect());
+            vec![CodeSection { label: lang.to_owned(), lines }]
         })
     })
 }
@@ -1529,6 +1668,7 @@ mod tests {
             para: 0,
             select: None,
             image: None,
+            file: None,
         };
         cur.inline()
     }
@@ -1634,6 +1774,30 @@ mod tests {
         assert_eq!(&s[word_range(s, 8)], "world_42");
         assert_eq!(&s[word_range(s, 14)], ",");
         assert_eq!(&s[word_range(s, 5)], " ");
+    }
+
+    #[test]
+    fn selecting_across_an_alert_and_a_diff_copies_the_body_and_the_raw_patch() {
+        let patch = "--- a/src/file.rs\n+++ b/src/file.rs\n@@ -1 +1 @@\n-old()\n+new()";
+        let md = Markdown::new(format!("> [!WARNING]\n> Keep the **backup**.\n\n```diff\n{patch}\n```\n\nAfter."));
+        let range = TextRange::ordered(TextPos { span: 1, offset: 0 }, TextPos { span: 8, offset: 6 });
+        assert_eq!(selected_text(&md, true, None, range), format!("Keep the backup.\n{patch}\nAfter."));
+        let sections = highlighted("diff", patch);
+        assert_eq!(sections[0].label, "src/file.rs");
+        assert_eq!(sections[0].lines[3][0].fg, Some(style::Role::Removed));
+        assert_eq!(sections[0].lines[4][0].fg, Some(style::Role::Added));
+    }
+
+    #[test]
+    fn a_file_chip_displays_a_compact_label_but_keeps_its_full_text_and_target() {
+        let mut p = inline_of(
+            "See `src/file.rs:12:3` or docs/readme.md:4, not `cat src/file.rs:5` or [log.rs:6](https://example.com).",
+            true,
+        );
+        p.link_files();
+        let files = p.files.iter().map(|f| (f.label.as_str(), f.path.as_str(), f.line)).collect::<Vec<_>>();
+        assert_eq!(files, [("file.rs:12:3", "src/file.rs", 12), ("readme.md:4", "docs/readme.md", 4)]);
+        assert_eq!(p.visible(4..20), "src/file.rs:12:3");
     }
 
     #[test]

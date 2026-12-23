@@ -19,9 +19,42 @@ pub(crate) fn retryable_status(status: u16) -> bool {
 }
 
 /// Whether `text` says the request overflowed the context window.
-pub(crate) fn overflows(text: &str) -> bool {
+pub fn overflows(text: &str) -> bool {
     let lower = text.to_lowercase();
     OVERFLOW.iter().any(|p| lower.contains(p))
+}
+
+/// An in-band error that stands in for a cut upstream stream, as relays word it. `kind` is the
+/// error's code or type.
+pub(crate) fn stream_drop(kind: &str, msg: &str) -> bool {
+    const DROPS: [&str; 3] =
+        ["upstream_http2_stream_error", "upstream http/2 stream failed", "upstream_stream_truncated"];
+    let text = format!("{kind} {msg}").to_lowercase();
+    DROPS.iter().any(|p| text.contains(p))
+}
+
+/// Preserves the relay's stream-drop code if the client cannot classify the message text alone.
+pub(crate) fn name_drop(kind: &str, msg: &str) -> String {
+    if stream_drop(kind, msg) && !stream_drop("", msg) { format!("{kind}: {msg}") } else { msg.into() }
+}
+
+/// Anthropic's spent prepaid balance, which it answers with a 400: a usage limit of the account.
+pub(crate) fn spent_credit(status: u16, body: &str) -> bool {
+    status == 400 && body.to_lowercase().contains("credit balance is too low")
+}
+
+/// OpenAI's usage-policy refusal of the prompt is refused again on every replay, whatever status a
+/// relay gives it.
+pub(crate) fn refusal_is_final(e: ProviderError) -> ProviderError {
+    const REFUSAL: &str = "your prompt was flagged as potentially violating our usage policy";
+    match e {
+        ProviderError::Retryable { msg, .. } | ProviderError::RateLimit { msg, .. }
+            if msg.to_lowercase().contains(REFUSAL) =>
+        {
+            ProviderError::Fatal(msg)
+        }
+        e => e,
+    }
 }
 
 /// The one place a class becomes an error. Each wire decides `retryable` and `overflow` from what
@@ -174,6 +207,7 @@ pub(crate) fn append(e: ProviderError, tail: &str) -> ProviderError {
         ProviderError::RateLimit { msg, retry_after } => ProviderError::RateLimit { msg: msg + tail, retry_after },
         ProviderError::Overflow(m) => ProviderError::Overflow(m + tail),
         ProviderError::Fatal(m) => ProviderError::Fatal(m + tail),
+        ProviderError::Dropped(m) => ProviderError::Dropped(m + tail),
         ProviderError::Aborted => ProviderError::Aborted,
     }
 }
@@ -335,6 +369,32 @@ mod tests {
         assert!(matches!(chatgpt_error(400, None, r#"{"error":{"message":"bad"}}"#, None), ProviderError::Fatal(_)));
         let v = classify_http(401, None, "x", Some(chatgpt::LABEL)).to_string();
         assert!(v.contains("sign-in was not accepted") && !v.contains("gateway"), "{v}");
+    }
+
+    #[test]
+    fn a_usage_policy_refusal_is_final_whatever_the_status() {
+        let body = r#"{"error":{"message":"Your prompt was flagged as potentially violating our usage policy."}}"#;
+        for status in [429, 500, 502, 503] {
+            let e = refusal_is_final(gw(status, body));
+            assert!(matches!(e, ProviderError::Fatal(_)), "{status}: {e:?}");
+        }
+        assert!(matches!(refusal_is_final(gw(503, "busy")), ProviderError::Retryable { .. }));
+    }
+
+    #[test]
+    fn relayed_stream_drops_are_recognised() {
+        assert!(stream_drop("upstream_http2_stream_error", ""));
+        assert!(stream_drop("api_error", "Upstream HTTP/2 stream failed"));
+        assert!(stream_drop("upstream_stream_truncated", "cut"));
+        assert!(!stream_drop("invalid_request_error", "bad field"));
+    }
+
+    #[test]
+    fn only_a_400_about_the_credit_balance_is_spent_credit() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#;
+        assert!(spent_credit(400, body));
+        assert!(!spent_credit(500, body));
+        assert!(!spent_credit(400, "bad field"));
     }
 
     #[test]

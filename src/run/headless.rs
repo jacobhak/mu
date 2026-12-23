@@ -151,7 +151,7 @@ pub async fn print_mode(
             }
             AgentEvent::Compacted { before, after } => eprintln!("── compacted {before}→{after} tokens"),
             AgentEvent::Failover { from, to, attempt, total } => {
-                eprintln!("Rate limit: {from}. Partial response abandoned; trying failover {attempt}/{total}: {to}");
+                eprintln!("{from} unavailable. Partial response abandoned; trying failover {attempt}/{total}: {to}");
             }
             AgentEvent::FailoverEnd { model, success } => {
                 if success {
@@ -288,6 +288,7 @@ async fn run_subagent(
     let mut pending: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<ApprovalDecision>> =
         Default::default();
     let mut next_id: u64 = 0;
+    let mut cache_go: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut stdin_open = true;
     // False once the final turn has ended: a later `steer` line has nobody to read it.
     let mut turn_live = true;
@@ -299,7 +300,7 @@ async fn run_subagent(
             },
             line = lines.recv(), if stdin_open => match line {
                 Some(l) => {
-                    // `{"type":"steer","text":…,"urgent":bool}` and
+                    // `{"type":"steer","text":…,"urgent":bool}`, `{"type":"cache_go"}` and
                     // `{"type":"approval","id":N,"decision":{…}}`; anything else is ignored.
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l)
                         && v["type"] == "steer"
@@ -313,6 +314,12 @@ async fn run_subagent(
                             let _ = cmd.send(Command::Steer(input));
                         }
                     } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l)
+                        && v["type"] == "cache_go"
+                    {
+                        if let Some(tx) = cache_go.take() {
+                            let _ = tx.send(());
+                        }
+                    } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l)
                         && v["type"] == "approval"
                         && let Some(id) = v["id"].as_u64()
                         && let Some(tx) = pending.remove(&id)
@@ -324,6 +331,7 @@ async fn run_subagent(
                 }
                 None => {
                     stdin_open = false;
+                    cache_go = None;
                     for (_, tx) in pending.drain() {
                         let _ = tx.send(ApprovalDecision::Unavailable);
                     }
@@ -346,6 +354,14 @@ async fn run_subagent(
                     let _ = reply.send(ApprovalDecision::Unavailable);
                 }
             }
+            AgentEvent::ClaimCacheHead { key, reply } => {
+                // Dropping `reply` lets the request proceed when stdin cannot carry a response.
+                if stdin_open {
+                    cache_go = Some(reply);
+                    out(json!({"type": "cache_claim", "key": key}));
+                }
+            }
+            AgentEvent::CacheHeadSettled { written } => out(json!({"type": "cache_settled", "written": written})),
             AgentEvent::ToolEnd { name, output, .. } if name == "yield" && !output.is_error => {
                 match output.details.as_ref().map(|d| (d["status"].as_str(), d)) {
                     Some((Some("success"), d)) => data = d.get("data").cloned(),
@@ -363,7 +379,7 @@ async fn run_subagent(
                 eprintln!("{}", retry_notice(attempt, max_attempts, delay, &reason))
             }
             AgentEvent::Failover { from, to, attempt, total } => {
-                eprintln!("Rate limit: {from}. Partial response abandoned; trying failover {attempt}/{total}: {to}");
+                eprintln!("{from} unavailable. Partial response abandoned; trying failover {attempt}/{total}: {to}");
                 model.report(to, &out);
             }
             AgentEvent::FailoverEnd { model: id, success } => {
@@ -447,7 +463,7 @@ mod tests {
     use mu_agent::plans;
     use mu_agent::testing::{agent, agent_in, agent_run, assistant, git_repo, results, save_plan_in, yield_call};
     use mu_base::config::Configs;
-    use mu_base::message::StopReason;
+    use mu_base::message::{Block, StopReason};
     use mu_provider::provider::types::ProviderError;
     use mu_testutil::block_on_local as block;
     use serde_json::json;
@@ -577,6 +593,54 @@ mod tests {
         let parked = AgentEvent::PlanParked { id: "t".into(), path: "/p/t.md".into() };
         assert_eq!(run(vec![parked, AgentEvent::Exit], true), 0);
         assert_eq!(run(vec![AgentEvent::Exit], false), 0);
+    }
+
+    #[test]
+    fn a_fanned_out_child_sends_its_first_request_on_the_parents_word() {
+        block(async {
+            let replies =
+                ["first", "second"].map(|t| Ok(assistant(vec![Block::Text { text: t.into() }], StopReason::Stop)));
+            let run = RunConfig { subagent: true, prompt_cache_fanout: true, ..Default::default() };
+            let (mut a, ev) = agent_run(replies.into(), Configs::default(), run);
+            *a.providers().scripted_head_key.borrow_mut() = Some("head-1".into());
+            let (cmd_tx, mut crx) = unbounded_channel();
+            let (line_tx, lines) = unbounded_channel();
+            let lines_out = std::cell::RefCell::new(Vec::new());
+            let out = |v: serde_json::Value| {
+                if v["type"] == "cache_claim" {
+                    line_tx.send(json!({"type": "cache_go"}).to_string()).unwrap();
+                }
+                lines_out.borrow_mut().push(v);
+            };
+            let agent_side = async {
+                while let Some(c) = crx.recv().await {
+                    match c {
+                        Command::Prompt(t) => {
+                            a.turn(Some(t)).await;
+                            a.turn(Some("again".into())).await;
+                        }
+                        Command::Exit => {
+                            a.emit(AgentEvent::Exit);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            let run = run_subagent("go".into(), false, initial_model(), cmd_tx, ev, lines, out);
+            let ((), (result, code)) = tokio::join!(agent_side, run);
+            assert_eq!((code, result["text"].as_str()), (0, Some("second")), "{result}");
+            let seen: Vec<_> = lines_out
+                .borrow()
+                .iter()
+                .filter(|v| v["type"].as_str().is_some_and(|t| t.starts_with("cache_")))
+                .cloned()
+                .collect();
+            assert_eq!(
+                seen,
+                [json!({"type": "cache_claim", "key": "head-1"}), json!({"type": "cache_settled", "written": true})]
+            );
+        });
     }
 
     #[test]

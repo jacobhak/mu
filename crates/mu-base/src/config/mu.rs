@@ -37,6 +37,9 @@ pub struct MuConfig {
     pub codex: MuCodex,
     pub gui: MuGui,
     pub autocompact: MuAutocompact,
+    pub images: MuImages,
+    pub paste: MuPaste,
+    pub providers: MuProviders,
     pub experiment: MuExperiment,
     /// `[remote.NAME]`: the SSH hosts `mu remote` reaches. Read from the profile's own config files only, never a
     /// project's: listing a host here is what trusts it.
@@ -357,6 +360,55 @@ pub(super) fn check_autocompact(a: &MuAutocompact, warn: &mut Vec<String>) {
              compaction of idle sessions is off"
         ));
     }
+}
+
+/// `[images]`: what happens when a conversation holds more images than a request may carry.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MuImages {
+    /// The oldest images are dropped in steps of this percent of the provider's limit; 0 drops only
+    /// the excess.
+    pub eviction_step: u32,
+}
+
+impl Default for MuImages {
+    fn default() -> Self {
+        Self { eviction_step: 25 }
+    }
+}
+
+/// `[paste]`: what happens to a large block pasted into a prompt.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MuPaste {
+    /// A pasted block of more lines than this is saved in the session's private storage and the
+    /// prompt names the file instead; 0 keeps every paste inline.
+    pub auto_file_threshold: usize,
+}
+
+impl Default for MuPaste {
+    fn default() -> Self {
+        Self { auto_file_threshold: 2000 }
+    }
+}
+
+/// `[providers]`: request options forwarded to the providers that take them.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MuProviders {
+    pub cache_retention: CacheRetention,
+}
+
+/// How long the provider is asked to keep the shared prompt-cache head (the tools and the static
+/// system prompt). The conversation always keeps the provider's default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheRetention {
+    /// 30 minutes.
+    #[default]
+    Short,
+    /// 12 hours, on OpenAI GPT-5.6+ with an API key.
+    Long,
 }
 
 /// `[claude]`: local Claude Code CLI runtime (`claude-code/<alias-or-id>` models).
@@ -718,11 +770,14 @@ impl Default for MuAsk {
 pub struct MuTask {
     pub soft_request_budget: u32,
     pub budget_notice: bool,
+    /// Subagents started together write a shared prompt-cache head once: the first sends, its
+    /// siblings wait for its first output.
+    pub prompt_cache_fanout: bool,
 }
 
 impl Default for MuTask {
     fn default() -> Self {
-        Self { soft_request_budget: 200, budget_notice: true }
+        Self { soft_request_budget: 200, budget_notice: true, prompt_cache_fanout: false }
     }
 }
 

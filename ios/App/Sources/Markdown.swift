@@ -42,12 +42,14 @@ enum Markdown {
         }
     }
 
-    static func parts(_ text: String, palette: DeviceAppearance.Palette? = nil) -> [Part] {
+    static func parts(_ text: String, palette: DeviceAppearance.Palette? = nil, hostReferences: Bool = false) -> [Part] {
         guard Thread.isMainThread, text.utf8.count <= 32 << 10 else {
-            return renderParts(text, palette: palette)
+            return renderParts(text, palette: palette, hostReferences: hostReferences)
         }
         // String equality folds canonically equivalent spellings; rendered text preserves them.
-        let key = Data(text.utf8) as NSData
+        var bytes = Data([hostReferences ? 1 : 0])
+        bytes.append(contentsOf: text.utf8)
+        let key = bytes as NSData
         let traits = UITraitCollection.current
         // Font metrics can fall back to the app setting outside a view's trait environment.
         let appContentSize = MainActor.assumeIsolated { UIApplication.shared.preferredContentSizeCategory }
@@ -56,7 +58,7 @@ enum Markdown {
            cached.textSize == textSize, cached.palette == palette {
             return cached.parts
         }
-        let parts = renderParts(text, palette: palette)
+        let parts = renderParts(text, palette: palette, hostReferences: hostReferences)
         let cached = CachedParts(traits: traits, appContentSize: appContentSize, textSize: textSize, palette: palette, parts: parts)
         partsCache.setObject(cached, forKey: key, cost: key.length)
         return parts
@@ -66,11 +68,16 @@ enum Markdown {
         let body: UIColor
         let secondary: UIColor
         let codeFill: UIColor
+        let chipFill: UIColor
+        let hostReferences: Bool
     }
 
-    private static func renderParts(_ text: String, palette: DeviceAppearance.Palette?) -> [Part] {
+    private static func renderParts(_ text: String, palette: DeviceAppearance.Palette?, hostReferences: Bool) -> [Part] {
         let color = palette?.text.color
-        let ink = Ink(body: color ?? .label, secondary: color ?? .secondaryLabel, codeFill: palette?.surface.color ?? .tertiarySystemFill)
+        let ink = Ink(body: color ?? .label, secondary: color ?? .secondaryLabel,
+                      codeFill: palette?.surface.color ?? .tertiarySystemFill,
+                      chipFill: palette?.accent.color.withAlphaComponent(0.16) ?? .secondarySystemFill,
+                      hostReferences: hostReferences)
         var parts: [Part] = []
         var out = NSMutableAttributedString()
         var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
@@ -97,8 +104,9 @@ enum Markdown {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if let opening = fence(trimmed) {
                 flushParagraph()
-                let language = opening.rest.split(whereSeparator: \.isWhitespace).first.map(String.init)
-                if let language { out.append(codeHeader(language, color: ink.secondary)) }
+                let info = opening.rest.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                let language = info.first.map(String.init)
+                let diff = language?.lowercased() == "diff" || language?.lowercased() == "patch"
                 i += 1
                 let start = i
                 while i < lines.count {
@@ -106,15 +114,41 @@ enum Markdown {
                        closing.marker == opening.marker, closing.count >= opening.count, closing.rest.isEmpty { break }
                     i += 1
                 }
+                let patch = diff ? diffStyle(lines[start..<i], ink: ink) : nil
+                if let language {
+                    let path = diff ? (info.dropFirst().first.map(String.init) ?? patch?.path) : nil
+                    out.append(codeHeader(path.map { "\(language) · \($0)" } ?? language, color: ink.secondary))
+                }
                 let code = out.length
                 for j in start..<i {
-                    out.append(codeLine(lines[j], color: ink.body, edge: (j == start && language == nil, j == i - 1)))
+                    out.append(codeLine(lines[j], color: patch?.colors[j - start] ?? ink.body,
+                                        edge: (j == start && language == nil, j == i - 1)))
                 }
-                // An unclosed fence is still streaming: it stays plain until it is whole.
-                if let language, i < lines.count, i > start {
+                // Highlight only closed fences to avoid recoloring partial code while it streams.
+                if let language, !diff, i < lines.count, i > start {
                     out.addAttribute(.codeLanguage, value: CodeLanguage(language),
                                      range: NSRange(location: code, length: out.length - code - 1))
                 }
+            } else if let alert = Alert(marker: trimmed) {
+                flushParagraph()
+                var end = i + 1
+                let start = out.length
+                let style = NSMutableParagraphStyle()
+                style.firstLineHeadIndent = 12
+                style.headIndent = 12
+                style.paragraphSpacingBefore = 4
+                style.paragraphSpacing = end < lines.count && quoteBody(lines[end]) != nil ? 4 : 12
+                out.append(NSAttributedString(string: alert.rawValue + "\n", attributes: [
+                    .font: bold(MobileStyle.body), .foregroundColor: alert.color, .paragraphStyle: style,
+                ]))
+                while end < lines.count, let body = quoteBody(lines[end]), Alert(marker: lines[end]) == nil {
+                    let last = end + 1 == lines.count || quoteBody(lines[end + 1]) == nil || Alert(marker: lines[end + 1]) != nil
+                    out.append(block("> " + body, ink: ink, last: last, isAlert: true))
+                    end += 1
+                }
+                out.addAttribute(.markdownBlock, value: alert.rawValue, range: NSRange(location: start, length: out.length - start))
+                i = end
+                continue
             } else if trimmed.isEmpty {
                 flushParagraph()
             } else if heading(trimmed) != nil || listItem(trimmed) != nil || trimmed.hasPrefix(">") {
@@ -141,6 +175,87 @@ enum Markdown {
         return parts
     }
 
+    enum Alert: String {
+        case note = "Note", tip = "Tip", important = "Important", warning = "Warning", caution = "Caution"
+
+        init?(marker: String) {
+            guard let body = Markdown.quoteBody(marker), body.hasPrefix("[!"), body.hasSuffix("]") else { return nil }
+            self.init(rawValue: body.dropFirst(2).dropLast().lowercased().capitalized)
+        }
+
+        var color: UIColor {
+            switch self {
+            case .note: .systemBlue
+            case .tip: .systemGreen
+            case .important: .systemPurple
+            case .warning: .systemOrange
+            case .caution: .systemRed
+            }
+        }
+    }
+
+    private static func quoteBody(_ line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix(">") else { return nil }
+        return trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func diffStyle(_ lines: ArraySlice<String>, ink: Ink) -> (path: String?, colors: [UIColor]) {
+        func headerPath(_ line: String, prefix: String) -> String? {
+            let name = line.dropFirst(4).prefix(while: { $0 != "\t" })
+            guard !name.isEmpty, name != "/dev/null", !name.hasPrefix("\"") else { return nil }
+            return String(name.hasPrefix(prefix) ? name.dropFirst(prefix.count) : name)
+        }
+        var oldPath: String?
+        var newPath: String?
+        var remaining = (old: UInt(0), new: UInt(0))
+        let colors: [UIColor] = lines.enumerated().map { index, line in
+            if line.hasPrefix("@@") {
+                remaining = hunkCounts(line) ?? (0, 0)
+                return .systemBlue
+            }
+            if line.hasPrefix("diff --git ") { remaining = (0, 0) }
+            if remaining.old == 0 && remaining.new == 0 {
+                if line.hasPrefix("+++ ") {
+                    if index < 32, newPath == nil { newPath = headerPath(line, prefix: "b/") }
+                    return ink.secondary
+                }
+                if line.hasPrefix("--- ") {
+                    if index < 32, oldPath == nil { oldPath = headerPath(line, prefix: "a/") }
+                    return ink.secondary
+                }
+            }
+            switch line.utf8.first {
+            case UInt8(ascii: "+"):
+                if remaining.new > 0 { remaining.new -= 1 }
+                return .systemGreen
+            case UInt8(ascii: "-"):
+                if remaining.old > 0 { remaining.old -= 1 }
+                return .systemRed
+            case UInt8(ascii: " "):
+                if remaining.old > 0 { remaining.old -= 1 }
+                if remaining.new > 0 { remaining.new -= 1 }
+            default:
+                if line.hasPrefix("diff ") || line.hasPrefix("index ") { return ink.secondary }
+            }
+            return ink.body
+        }
+        return (newPath ?? oldPath, colors)
+    }
+
+    private static func hunkCounts(_ line: String) -> (old: UInt, new: UInt)? {
+        guard line.hasPrefix("@@ ") else { return nil }
+        let fields = line.dropFirst(3).split(whereSeparator: \.isWhitespace)
+        func count(_ field: Substring, sign: Character) -> UInt? {
+            guard field.first == sign else { return nil }
+            let coordinate = field.dropFirst().split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+            return coordinate.count == 2 ? UInt(coordinate[1]) : 1
+        }
+        guard fields.count >= 3, fields[2] == "@@",
+              let old = count(fields[0], sign: "-"), let new = count(fields[1], sign: "+") else { return nil }
+        return (old, new)
+    }
+
     private static func table(_ lines: [String], at start: Int, ink: Ink) -> (rows: [[NSAttributedString]], end: Int)? {
         guard start + 1 < lines.count, let header = cells(lines[start]), let delimiter = cells(lines[start + 1]),
               header.count == delimiter.count else { return nil }
@@ -158,7 +273,7 @@ enum Markdown {
                 let style = NSMutableParagraphStyle()
                 style.alignment = alignments[column]
                 style.lineSpacing = 3
-                let value = inline(column < values.count ? values[column] : "", base: font, color: ink.body, codeFill: ink.codeFill, style: style)
+                let value = inline(column < values.count ? values[column] : "", base: font, color: ink.body, ink: ink, style: style)
                 return NSAttributedString(attributedString: value)
             }
         }
@@ -237,7 +352,7 @@ enum Markdown {
         ])
     }
 
-    private static func block(_ raw: String, ink: Ink, last: Bool) -> NSAttributedString {
+    private static func block(_ raw: String, ink: Ink, last: Bool, isAlert: Bool = false) -> NSAttributedString {
         var text = raw.trimmingCharacters(in: .whitespaces)
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 4
@@ -260,14 +375,14 @@ enum Markdown {
             style.tabStops = [NSTextTab(textAlignment: .left, location: lead + width)]
         } else if text.hasPrefix(">") {
             text = String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
-            color = ink.secondary
+            color = isAlert ? ink.body : ink.secondary
             style.firstLineHeadIndent = 12
             style.headIndent = 12
         }
         let out = NSMutableAttributedString(string: marker, attributes: [.font: base, .foregroundColor: color, .paragraphStyle: style])
-        out.append(inline(text, base: base, color: color, codeFill: ink.codeFill, style: style))
+        out.append(inline(text, base: base, color: color, ink: ink, style: style))
         out.append(NSAttributedString(string: "\n", attributes: [.font: base, .paragraphStyle: style]))
-        if raw.trimmingCharacters(in: .whitespaces).hasPrefix(">") {
+        if !isAlert, raw.trimmingCharacters(in: .whitespaces).hasPrefix(">") {
             out.addAttribute(.markdownBlock, value: "quote", range: NSRange(location: 0, length: out.length))
         }
         return out
@@ -298,7 +413,7 @@ enum Markdown {
         font.fontDescriptor.withSymbolicTraits(.traitBold).map { UIFont(descriptor: $0, size: font.pointSize) } ?? font
     }
 
-    private static func inline(_ text: String, base: UIFont, color: UIColor, codeFill: UIColor, style: NSParagraphStyle) -> NSAttributedString {
+    private static func inline(_ text: String, base: UIFont, color: UIColor, ink: Ink, style: NSParagraphStyle) -> NSAttributedString {
         var options = AttributedString.MarkdownParsingOptions()
         options.interpretedSyntax = .inlineOnlyPreservingWhitespace
         options.failurePolicy = .returnPartiallyParsedIfPossible
@@ -313,7 +428,7 @@ enum Markdown {
             var font = base
             if intent.contains(.code) {
                 font = MobileStyle.code
-                attrs[.backgroundColor] = codeFill
+                attrs[.backgroundColor] = ink.codeFill
             } else {
                 var traits: UIFontDescriptor.SymbolicTraits = []
                 if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
@@ -327,9 +442,64 @@ enum Markdown {
                 attrs[.link] = link
             }
             attrs[.font] = font
-            out.append(NSAttributedString(string: piece, attributes: attrs))
+            let rendered = NSMutableAttributedString(string: piece, attributes: attrs)
+            if run.link == nil { decorateReferences(rendered, code: intent.contains(.code), ink: ink) }
+            out.append(rendered)
         }
         return out
+    }
+
+    private static let filePattern = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}_./:@~+-])((?:/|\.{1,2}/)?(?:[\p{L}\p{N}_.+-]+/)*[\p{L}\p{N}_][\p{L}\p{N}_.+-]*):([1-9][0-9]{0,8})(?![\p{L}\p{N}_/:])"#)
+    private static let commitPattern = try! NSRegularExpression(pattern: #"(?<![\w/.:@-])(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})(?![\w/.:@-])"#)
+    private static let shortCommit = try! NSRegularExpression(pattern: #"\A[a-fA-F0-9]{7,64}\z"#)
+
+    struct FileReference {
+        let path: String
+        let line: Int
+        private static let scheme = "mu-file-reference"
+
+        init(path: String, line: Int) { self.path = path; self.line = line }
+
+        init?(_ url: URL) {
+            guard url.scheme == Self.scheme,
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let items = components.queryItems, items.count == 2,
+                  let path = items.first(where: { $0.name == "path" })?.value,
+                  let number = items.first(where: { $0.name == "line" })?.value,
+                  let line = Int(number), line > 0 else { return nil }
+            self.init(path: path, line: line)
+        }
+
+        var url: URL? {
+            var components = URLComponents()
+            components.scheme = Self.scheme
+            components.queryItems = [URLQueryItem(name: "path", value: path), URLQueryItem(name: "line", value: String(line))]
+            return components.url
+        }
+    }
+
+    private static func decorateReferences(_ value: NSMutableAttributedString, code: Bool, ink: Ink) {
+        let source = value.string as NSString
+        let all = NSRange(location: 0, length: source.length)
+        let chip: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedSystemFont(ofSize: MobileStyle.code.pointSize, weight: .semibold),
+            .backgroundColor: ink.chipFill,
+        ]
+        for match in filePattern.matches(in: value.string, range: all) {
+            let path = source.substring(with: match.range(at: 1))
+            guard path.contains("/") || path.contains(".") || (code && match.range == all),
+                  let line = Int(source.substring(with: match.range(at: 2))) else { continue }
+            value.addAttributes(chip, range: match.range)
+            if ink.hostReferences, let url = FileReference(path: path, line: line).url {
+                value.addAttribute(.link, value: url, range: match.range)
+            }
+        }
+        let commits = (code ? shortCommit : commitPattern).matches(in: value.string, range: all)
+        for match in commits where source.substring(with: match.range).contains(where: \.isNumber) {
+            value.addAttributes(chip, range: match.range)
+            value.addAttribute(.foregroundColor, value: ink.secondary, range: match.range)
+        }
     }
 }
 

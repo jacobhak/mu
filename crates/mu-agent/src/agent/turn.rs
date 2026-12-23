@@ -211,8 +211,14 @@ impl Agent {
     }
 
     /// Readies one pass: the session, the prompt or wake-up messages, and compaction. `false` ends the turn.
-    async fn begin_pass(&mut self, step: Step, cancel: &CancellationToken) -> bool {
+    async fn begin_pass(&mut self, mut step: Step, cancel: &CancellationToken) -> bool {
         if !self.ensure_session().await {
+            return false;
+        }
+        if let Step::Prompt { input, synthetic: false } = &mut step
+            && !input.pasted.is_empty()
+            && !self.prepare_pastes(input)
+        {
             return false;
         }
         let extra = match &step {
@@ -304,6 +310,7 @@ impl Agent {
         let mut st = LoopState::default();
         loop {
             self.apply_pending_model();
+            self.retire_runtimes();
             let runtime_limit = if self.model.model.is_claude_code() {
                 Some(self.run_claude_loop(cancel).await)
             } else if self.model.model.is_antigravity() {
@@ -454,7 +461,10 @@ impl Agent {
             let threshold = chain.as_ref().map(|c| std::time::Duration::from_millis(c.threshold_ms));
             let result = match runtime_limit.take() {
                 Some(msg) => (Err(ProviderError::RateLimit { msg, retry_after: None }), false),
-                None => self.stream_reply(cancel, answering_reminder, &candidate, threshold).await,
+                None => {
+                    let next_model = chain.as_ref().is_some_and(|c| index + 1 < c.models.len());
+                    self.stream_reply(cancel, answering_reminder, &candidate, threshold, next_model).await
+                }
             };
             if cancel.is_cancelled() {
                 if let Some((old, level)) = override_level
@@ -489,6 +499,7 @@ impl Agent {
             }
             if result.0.is_ok() && switched {
                 self.model.model = candidate;
+                self.retire_runtimes();
                 if let Some(c) = self.model.chain.as_mut() {
                     c.index = index;
                 }
@@ -511,7 +522,8 @@ impl Agent {
             {
                 self.model.live_thinking.set(old);
             }
-            if !matches!(result.0, Err(ProviderError::RateLimit { .. })) || chain.is_none() {
+            if !matches!(result.0, Err(ProviderError::RateLimit { .. } | ProviderError::Dropped(_))) || chain.is_none()
+            {
                 if switched {
                     self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
                     // An overflow from an uncommitted candidate must not compact the original
@@ -522,7 +534,10 @@ impl Agent {
                 }
                 return result;
             }
-            let c = chain.as_ref().expect("rate-limit failover requires a chain");
+            let c = chain.as_ref().expect("failover requires a chain");
+            if let Err(ProviderError::Dropped(why)) = &result.0 {
+                self.notice(why.clone());
+            }
             let mut found = None;
             while index + 1 < c.models.len() {
                 if cancel.is_cancelled() {
@@ -581,18 +596,23 @@ impl Agent {
         answering_reminder: bool,
         model: &ModelSpec,
         threshold: Option<std::time::Duration>,
+        next_model: bool,
     ) -> (Result<Message, ProviderError>, bool) {
-        let system = self.system();
+        let system = self.system_for(model);
         let sid = self.session_id();
-        let wire = self.wire_messages();
-        // Every tool call in the history has its result and vice versa (`to_wire` also repairs).
-        debug_assert!(mu_base::message::check_tool_pairs(&wire).is_ok(), "unpaired tool calls in the request");
         let defs = self.tool_defs();
         self.memo.sent_prefix = if model.id == self.model.model.id { Some(self.prefix_key(&defs)) } else { None };
+        // System text and tools count against the same body limit as images.
+        let head_bytes =
+            system.len() + defs.iter().map(|d| d.description.len() + d.schema.to_string().len()).sum::<usize>();
+        let wire = self.request_messages(model, head_bytes);
+        debug_assert!(mu_base::message::check_tool_pairs(&wire).is_ok(), "unpaired tool calls in the request");
         let mut held = Vec::new();
         let mut failed = Vec::new();
         // How long each stretch of thinking took, for the reply's thinking blocks.
         let mut thinking = (None::<std::time::Instant>, Vec::<u64>::new());
+        // Coordinate only the subagent's first request.
+        let fanout = std::mem::take(&mut self.run.prompt_cache_fanout);
         let reply = {
             let req = Request {
                 model,
@@ -603,9 +623,16 @@ impl Agent {
                 max_tokens: None,
                 session_id: Some(&sid),
             };
+            let mut claimed = fanout && self.claim_cache_head(&req, cancel).await;
             let tx = self.ports.events.clone();
             let tools = &self.tools;
             let mut ev = |e: StreamEvent| {
+                if claimed
+                    && matches!(e, StreamEvent::Text(_) | StreamEvent::Thinking(_) | StreamEvent::ToolCallStart { .. })
+                {
+                    claimed = false;
+                    let _ = tx.send(AgentEvent::CacheHeadSettled { written: true });
+                }
                 match (&e, thinking.0) {
                     (StreamEvent::Thinking(_), None) => thinking.0 = Some(std::time::Instant::now()),
                     (StreamEvent::Thinking(_), Some(_)) => {}
@@ -641,10 +668,16 @@ impl Agent {
                     let _ = tx.send(e);
                 }
             };
-            match threshold {
-                Some(limit) => self.ports.providers.stream_with_rate_limit(&req, cancel, &mut ev, limit).await,
+            let reply = match threshold {
+                Some(limit) => {
+                    self.ports.providers.stream_with_rate_limit(&req, cancel, &mut ev, limit, next_model).await
+                }
                 None => self.ports.providers.stream(&req, cancel, &mut ev).await,
+            };
+            if claimed {
+                let _ = tx.send(AgentEvent::CacheHeadSettled { written: reply.is_ok() });
             }
+            reply
         };
         if let Some(began) = thinking.0 {
             thinking.1.push(began.elapsed().as_secs());
@@ -666,6 +699,18 @@ impl Agent {
             }
         }
         (reply, dismissed)
+    }
+
+    /// Waits for the parent when siblings share a cache prefix. Returns whether to report the outcome.
+    async fn claim_cache_head(&self, req: &Request<'_>, cancel: &CancellationToken) -> bool {
+        let Some(key) = self.ports.providers.prompt_cache_head_key(req).await else { return false };
+        let (reply, go) = tokio::sync::oneshot::channel();
+        self.emit(AgentEvent::ClaimCacheHead { key, reply });
+        tokio::select! {
+            _ = go => {}
+            _ = cancel.cancelled() => {}
+        }
+        true
     }
 
     /// Stores an assistant reply and refreshes the status line. Context, cost and quota move with

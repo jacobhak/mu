@@ -194,7 +194,7 @@ pub(super) fn flatten_blocks(blocks: &[s::ContentBlock]) -> UserInput {
             _ => {}
         }
     }
-    UserInput { text: parts.join("\n\n"), images, command: None }
+    UserInput { text: parts.join("\n\n"), images, ..Default::default() }
 }
 
 /// A prompt received while foreground work is active, held in FIFO order until the turn ends.

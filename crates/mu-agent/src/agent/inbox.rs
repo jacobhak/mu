@@ -18,11 +18,16 @@ impl Agent {
         if !steer.is_empty() {
             publish(&self.ports.inbox, &self.ports.events);
         }
-        for s in &steer {
-            self.emit(AgentEvent::prompt_of(s));
-            self.push(Message::user_input(s));
+        let mut delivered = false;
+        for mut input in steer {
+            if !input.pasted.is_empty() && !self.prepare_pastes(&mut input) {
+                continue;
+            }
+            self.emit(AgentEvent::prompt_of(&input));
+            self.push(Message::user_input(&input));
+            delivered = true;
         }
-        !steer.is_empty()
+        delivered
     }
 
     /// Hands finished background jobs to the model as one `<system-notice>` user message.

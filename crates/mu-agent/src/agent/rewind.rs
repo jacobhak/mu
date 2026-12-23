@@ -13,7 +13,7 @@ fn prompt_of(m: &Message) -> Option<UserInput> {
         return None;
     }
     let images = content.iter().filter_map(|b| if let Block::Image(i) = b { Some(i.clone()) } else { None }).collect();
-    Some(UserInput { text, images, command: command.clone() })
+    Some(UserInput { text, images, command: command.clone(), ..Default::default() })
 }
 
 /// The text of an assistant message that ends a turn (no tool calls, no error), or `None`.

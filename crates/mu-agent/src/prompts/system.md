@@ -25,7 +25,7 @@ A `<mu-notify from="NAME" …>` message is not harness text: NAME is a process o
 
 <workstation>
 - OS: {os}
-- Arch: {arch}
+- Arch: {arch}{limits}
 - Model: {model}
 - Date: {date}
 - Working directory: {cwd}

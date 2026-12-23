@@ -67,8 +67,9 @@ pub fn stream_error(kind: &str, msg: &str) -> ProviderError {
         return ProviderError::RateLimit { msg: msg.into(), retry_after: retry::hint(msg) };
     }
     let retryable = !permanent(kind, msg)
-        && matches!(kind, "overloaded_error" | "rate_limit_error" | "api_error" | "upstream_error");
-    retry::classify(msg.into(), None, retryable, false)
+        && (matches!(kind, "overloaded_error" | "rate_limit_error" | "api_error" | "upstream_error")
+            || retry::stream_drop(kind, msg));
+    retry::classify(retry::name_drop(kind, msg), None, retryable, false)
 }
 
 /// The thinking budget must leave room for the answer: at most `max_tokens - 1024`, and
@@ -499,7 +500,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 ..Default::default()
             }],
-            command: None,
+            ..Default::default()
         };
         let w = to_wire(&[Message::user_input(&input)], &gw());
         let c = w[0]["content"].as_array().unwrap();
@@ -567,6 +568,9 @@ mod tests {
         assert!(matches!(e, ProviderError::Fatal(_)));
         assert!(matches!(stream_error("api_error", "upstream disconnected"), ProviderError::Retryable { .. }));
         assert!(matches!(stream_error("overloaded_error", "busy"), ProviderError::Retryable { .. }));
+        assert!(matches!(stream_error("upstream_http2_stream_error", "cut"), ProviderError::Retryable { .. }));
+        assert!(matches!(stream_error("", "Upstream HTTP/2 stream failed"), ProviderError::Retryable { .. }));
+        assert!(matches!(stream_error("upstream_stream_truncated", "cut"), ProviderError::Retryable { .. }));
         assert!(matches!(stream_error("invalid_request_error", "not supported"), ProviderError::Fatal(_)));
     }
 }
@@ -634,7 +638,7 @@ mod redacted_tests {
                 mime_type: "image/png".into(),
                 ..Default::default()
             }],
-            command: None,
+            ..Default::default()
         };
         let w = to_wire(&[Message::user_input(&img)], &model);
         assert_eq!(w[0]["content"].as_array().unwrap().len(), 1);

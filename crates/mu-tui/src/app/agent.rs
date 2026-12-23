@@ -25,6 +25,7 @@ use std::time::{Instant, SystemTime};
 pub(super) struct Agent {
     view: AgentView,
     pub(super) tr: Transcript,
+    show_images: bool,
     /// A thinking chunk was printed and its block may go on: the blank row after it waits for what follows.
     thinking_open: bool,
 }
@@ -45,7 +46,12 @@ impl DerefMut for Agent {
 
 impl Agent {
     pub(super) fn new(view: AgentView) -> Self {
-        Self { view, tr: Transcript::default(), thinking_open: false }
+        Self { view, tr: Transcript::default(), show_images: false, thinking_open: false }
+    }
+
+    pub(super) fn with_images(mut self, enabled: bool) -> Self {
+        self.show_images = enabled;
+        self
     }
 
     /// Applies one agent event; what it commits is laid out at `w` columns.
@@ -90,6 +96,11 @@ impl Agent {
                 self.tr.commit(vec![Line::new()]);
             }
             self.tr.commit(blocks::entry_lines(e, w, home.as_deref()));
+            if self.show_images
+                && let Block::UserPrompt { images, .. } | Block::Result { images, .. } = &e.block
+            {
+                self.tr.commit_images(images);
+            }
             if kind_gaps.1 {
                 self.tr.commit(vec![Line::new()]);
             }
@@ -294,7 +305,8 @@ impl App {
                     let _ = self.screen.renderer.clear_all();
                 }
             }
-            // The terminal draws no pictures, so it never asks for the bytes of one.
+            // Committed media can use the bytes already held by this client; old uncached history
+            // keeps its text label rather than fetching every image on attach.
             Effect::ImageBytes { .. } => {}
             Effect::Cwd(p) => self.on_cwd(p),
             Effect::Ask { questions, reply } => self.start_ask(questions, reply),

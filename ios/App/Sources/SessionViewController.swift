@@ -89,9 +89,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var attachments: [Attachment] = [] {
         didSet { updateSendButtons() }
     }
-    private var history: [String] = []
+    private var history: [ComposerDraft] = []
     private var historyIndex: Int?
-    private var historyDraft = ""
+    private var historyDraft = ComposerDraft()
 
     private var conversationEdge: NSLayoutConstraint!
 
@@ -204,7 +204,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var draftKey: SessionKey { SessionKey(scope: model.key.scope, id: liveAgent.id) }
     private var restoredThrough: UInt64 = 0
     private var openingRestoredDraft = false
-    private func saveDraft(_ text: String) { drafts[draftKey] = text; drafts.attachments[draftKey] = attachments }
+    private func saveDraft() { drafts[draftKey] = input.draft; drafts.attachments[draftKey] = attachments }
     private let reading: ReadingAnchor?
     private let saveReading: (ReadingAnchor) -> Void
     private var restoredReading = false
@@ -227,7 +227,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         self.smoke = smoke
         super.init(nibName: nil, bundle: nil)
         title = agent.title.isEmpty ? agent.id : agent.title
-        input.text = drafts[model.key]
+        input.draft = drafts[model.key]
         attachments = drafts.attachments[model.key] ?? []
     }
 
@@ -924,7 +924,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     /// Ends this session's attachment and keeps its unsent text; the workspace calls it when the pane goes away.
     func close() {
-        saveDraft(input.text ?? "")
+        saveDraft()
         if let anchor = readingAnchor() { saveReading(anchor) }
         if !rows.isEmpty {
             drafts.saveTranscript(displayedTranscript, for: draftKey)
@@ -1098,11 +1098,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let previousKey = draftKey
         if !s.sessionId.isEmpty, s.sessionId != attachID {
             attachedID = s.sessionId
-            drafts[previousKey] = ""
+            drafts[previousKey] = ComposerDraft()
             drafts.attachments[previousKey] = nil
             let recovered = drafts.recovered.removeValue(forKey: previousKey) ?? []
             drafts.recovered[draftKey, default: []].append(contentsOf: recovered)
-            saveDraft(input.text ?? "")
+            saveDraft()
         }
         snap = s
         if cwd != previousDir { invalidateSuggestions() }
@@ -1558,6 +1558,18 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         present(sheet, animated: true)
     }
 
+    private func openFileReference(_ reference: Markdown.FileReference, sourceCwd: String?) {
+        guard !selecting, presentedViewController == nil,
+              let path = previewPath(file: reference.path, cwd: sourceCwd ?? cwd) else { return }
+        let file = InspectionFileController(path: path, model: model, line: reference.line)
+        file.title = (path as NSString).lastPathComponent
+        file.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak file] _ in
+            file?.dismiss(animated: true)
+        })
+        view.endEditing(true)
+        presentSheet(file, from: self)
+    }
+
     private var askAgent: PrAsk {
         { [weak self] text, done in
             guard let self, controlling else {
@@ -1727,7 +1739,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         input.refresh()
         updateSendButtons()
         updateSuggestions()
-        saveDraft(input.text ?? "")
+        saveDraft()
     }
 
     private var followOnKeyboard = false
@@ -1757,9 +1769,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func submit(afterTurn: Bool = false) {
-        let text = (input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard controlling, !text.isEmpty || !attachments.isEmpty else { return }
-        if let name = slashName(line: text), suggestions.contains(where: { $0.name == name }) {
+        let original = input.draft
+        var draft = original.pasted.isEmpty ? original.trimmed : original
+        draft.literal = draft.literal || original.text.contains(where: \.isNewline)
+        let text = draft.text
+        guard controlling, !original.trimmed.text.isEmpty || !draft.pasted.isEmpty || !attachments.isEmpty else { return }
+        if draft.pasted.isEmpty, let name = slashName(line: text), suggestions.contains(where: { $0.name == name }) {
             guard attachments.isEmpty else {
                 showNote("Remove attachments before running a slash command")
                 return
@@ -1767,7 +1782,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             runSlash(text, fromComposer: true)
             return
         }
-        if attachments.isEmpty, slashName(line: text) != nil {
+        if draft.pasted.isEmpty, attachments.isEmpty, slashName(line: text) != nil {
             if !suggestionsFetched {
                 holdSubmit(text, afterTurn: afterTurn)
                 return
@@ -1779,11 +1794,16 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let sent = attachments
         let images = sent.map(\.data)
         let steer = !afterTurn
-        if !text.isEmpty, history.last != text { history.append(text) }
+        if draft.pasted.isEmpty, !text.isEmpty, history.last?.text != text || history.last?.literal != draft.literal {
+            history.append(draft)
+        }
         historyIndex = nil
-        input.text = ""
+        input.draft = ComposerDraft()
         attachments = []
         strip.set([]) { _ in }
+        saveDraft()
+        let pasted = draft.pasteBytes
+        let literal = draft.literal
         submissions += 1
         updateActivity()
         model.run({ [transcriptImages] client in
@@ -1792,14 +1812,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 let blob = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
                 transcriptImages.setObject(data as NSData, forKey: blob as NSString, cost: data.count)
             }
-            try client.submitMessage(text: text, images: images, steer: steer)
+            try client.submitDraft(text: text, images: images, pasted: pasted, literal: literal, steer: steer)
         }) { [weak self] error in
             guard let self else { return }
             self.submissions -= 1
             self.updateActivity()
             guard let error else { return }
-            if self.input.text?.isEmpty == true { self.input.text = text }
+            if self.input.text?.isEmpty == true { self.input.draft = original }
             if self.attachments.isEmpty { self.attachments = sent; self.refreshStrip() }
+            self.saveDraft()
             presentError(error, from: self, title: afterTurn ? "Queue failed" : "Send failed")
         }
     }
@@ -1824,16 +1845,16 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func browseHistory(_ step: Int) {
         guard !history.isEmpty else { return }
         if step < 0 {
-            if historyIndex == nil { historyDraft = input.text ?? ""; historyIndex = history.count }
+            if historyIndex == nil { historyDraft = input.draft; historyIndex = history.count }
             historyIndex = max(0, historyIndex! - 1)
-            input.text = history[historyIndex!]
+            input.draft = history[historyIndex!]
         } else if let i = historyIndex {
             if i + 1 < history.count {
                 historyIndex = i + 1
-                input.text = history[i + 1]
+                input.draft = history[i + 1]
             } else {
                 historyIndex = nil
-                input.text = historyDraft
+                input.draft = historyDraft
             }
         }
         input.selectedRange = NSRange(location: (input.text as NSString).length, length: 0)
@@ -1847,8 +1868,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             block.split(separator: "\n", omittingEmptySubsequences: false).map { $0.isEmpty ? ">" : "> \($0)" }
                 .joined(separator: "\n")
         }.joined(separator: "\n>\n")
-        let existing = input.text ?? ""
-        input.text = (existing.isEmpty ? "" : existing + "\n") + quoted + "\n\n"
+        let gap = input.draft.text.isEmpty ? "" : "\n"
+        input.draft.text += gap + quoted + "\n\n"
         input.becomeFirstResponder()
     }
 
@@ -1856,7 +1877,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func addFeedback(_ text: String) {
         let existing = input.text ?? ""
         let gap = existing.isEmpty || existing.hasSuffix("\n\n") ? "" : existing.hasSuffix("\n") ? "\n" : "\n\n"
-        input.text = existing + gap + text + "\n\n"
+        var draft = input.draft
+        draft.text += gap + text + "\n\n"
+        draft.literal = true
+        input.draft = draft
         textViewDidChange(input)
         input.selectedRange = NSRange(location: (input.text as NSString).length, length: 0)
     }
@@ -2245,11 +2269,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             showNote("Use Changes to inspect the worktree. Plan review opens when the agent asks.")
             return
         }
-        if history.last != line { history.append(line) }
+        if history.last?.text != line { history.append(ComposerDraft(text: line)) }
         historyIndex = nil
         if fromComposer {
-            input.text = ""
-            saveDraft("")
+            input.draft = ComposerDraft()
+            saveDraft()
             updateSuggestions()
         }
         if local {
@@ -2271,7 +2295,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
             if case .failure(let error) = result {
                 if fromComposer {
-                    self.addRecovered([RestoredDraft(id: 0, text: line, images: [])])
+                    self.addRecovered([RestoredDraft(id: 0, text: line, images: [], pasted: [])])
                 }
                 presentError(error, from: self, title: "Command failed")
             }
@@ -2417,8 +2441,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 ) { [weak self] item in self?.runSlash("/\(name) \(item.id)") }
                 presentSheet(picker, from: self, medium: true)
             } else if command.needsArg {
-                input.text = "/\(name) " + (input.text ?? "")
-                saveDraft(input.text)
+                let prefix = "/\(name) "
+                var draft = input.draft
+                draft.text = prefix + draft.text
+                draft.pasted = draft.pasted.map { NSRange(location: $0.location + prefix.utf16.count, length: $0.length) }
+                input.draft = draft
+                saveDraft()
                 updateSuggestions()
                 input.selectedRange = NSRange(location: (input.text as NSString).length, length: 0)
                 input.becomeFirstResponder()
@@ -2437,10 +2465,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func openEditor() {
         guard controlling || input.isEditable, presentedViewController == nil else { return }
-        let editor = ComposerEditorViewController(text: input.text ?? "") { [weak self] text in
+        let editor = ComposerEditorViewController(draft: input.draft) { [weak self] draft in
             guard let self else { return }
-            self.input.text = text
-            self.saveDraft(text)
+            self.input.draft = draft
+            self.saveDraft()
             self.updateSuggestions()
         }
         presentSheet(editor, from: self)
@@ -2540,9 +2568,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         drafts.recovered[key]?.remove(at: index)
         if input.text?.isEmpty == false || !attachments.isEmpty {
             let saved = attachments.map { TranscriptImage(blob: "", data: $0.data) }
-            drafts.recovered[key, default: []].append(RestoredDraft(id: 0, text: input.text ?? "", images: saved))
+            let existing = input.draft
+            drafts.recovered[key, default: []].append(RestoredDraft(id: 0, text: existing.text, images: saved, pasted: existing.pasteBytes))
         }
-        input.text = draft.text
+        input.draft = ComposerDraft(restored: draft)
         attachments = images
         refreshStrip()
         textViewDidChange(input)
@@ -3132,6 +3161,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 break
             }
             plain.onTableScroll = { [weak self] index, x in self?.tableOffsets[key, default: [:]][index] = x }
+            plain.onFileReference = { [weak self, sourceCwd = row.sourceCwd] reference in
+                self?.openFileReference(reference, sourceCwd: sourceCwd)
+            }
             plain.configure(row, clock: model.elapsedClock, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle,
                             jobCost: jobCost, tableOffsets: tableOffsets[key] ?? [:])
             plain.configureImages(row.images, load: loadImage)

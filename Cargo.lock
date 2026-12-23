@@ -7247,6 +7247,7 @@ dependencies = [
  "mu-provider",
  "mu-session",
  "mu-testutil",
+ "omp-builtins",
  "omp-diff",
  "omp-edit",
  "omp-shell",
@@ -7269,6 +7270,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
+ "image",
  "jiff 0.2.46",
  "libc",
  "mu-antigravity",

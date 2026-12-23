@@ -75,10 +75,11 @@ use tokio::sync::{mpsc, oneshot};
 /// host calls, `cursor` and `next_cursor` on `github_prs`, `scope` on `github_pr_diff`, more `github_write` actions
 /// and its `partial` reply.
 /// 50: the `github_pr_summaries` host call.
+/// 51: `pasted` on a user input, the byte ranges the host may move to a file.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 50;
+pub const WIRE: u32 = 51;
 
 pub const TIMING_WIRE: u32 = 42;
 
@@ -1524,7 +1525,7 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         let client_img = image::from_bytes(png.clone()).unwrap();
         assert!(image::blob_hash(&client_img.data).is_some(), "stored as a reference");
-        let input = UserInput { text: "see".into(), images: vec![client_img.clone()], command: None };
+        let input = UserInput { text: "see".into(), images: vec![client_img.clone()], ..Default::default() };
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let line = to_line(&ClientAdapter::new(tx).command(Command::Prompt(input)));

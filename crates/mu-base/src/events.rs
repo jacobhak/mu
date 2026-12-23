@@ -814,6 +814,18 @@ pub enum AgentEvent {
         request: ApprovalRequest,
         reply: oneshot::Sender<ApprovalDecision>,
     },
+    /// A subagent is about to write the prompt-cache head `key` names. Its parent replies when the
+    /// request may be sent; a dropped `reply` means now.
+    #[serde(skip)]
+    ClaimCacheHead {
+        key: String,
+        reply: oneshot::Sender<()>,
+    },
+    /// The request behind `ClaimCacheHead` produced output (`written`) or failed before any.
+    #[serde(skip)]
+    CacheHeadSettled {
+        written: bool,
+    },
     /// `web_search` was called and no backend is set up: the front end runs the setup wizard and
     /// replies whether web search is now ready. A dropped `reply` means no.
     #[serde(skip)]

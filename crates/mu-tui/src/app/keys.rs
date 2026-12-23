@@ -897,6 +897,42 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(hist.parent().unwrap());
     }
 
+    #[test]
+    fn prompt_media_is_committed_before_the_next_composer_frame() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::io::Cursor;
+
+        let dir = mu_testutil::tmp();
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(320, 160).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = STANDARD.encode(png.into_inner());
+        let prompt = || AgentEvent::UserPrompt {
+            text: "image prompt".into(),
+            images: vec![mu_base::message::Image {
+                data: data.clone(),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            }],
+            command: None,
+        };
+        for cols in [80, 14] {
+            let mut app = test_app(dir.path().join("history.jsonl"));
+            app.agent = app.agent.with_images(true);
+            let sink = Sink::default();
+            app.screen.renderer = Renderer::fixed_with_direct_images(sink.clone(), (cols, 12));
+            app.prompt.composer.set_text("draft");
+            app.on_agent(prompt());
+            app.draw().unwrap();
+            let out = String::from_utf8(std::mem::take(&mut *sink.0.lock().unwrap())).unwrap();
+            let graphic = out.find("\x1b_Ga=T,f=100,q=2,C=1,").unwrap();
+            assert!(out[..graphic].contains("image 1"));
+            assert!(out[graphic..].contains("draft"), "{out:?}");
+            assert!(out[graphic..].contains(",t=d,m="));
+            app.draw().unwrap();
+            assert!(!sink.0.lock().unwrap().windows(3).any(|s| s == b"\x1b_G"));
+        }
+    }
+
     pub(in crate::app) fn press(code: KeyCode, mods: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new(code, mods))
     }

@@ -43,6 +43,15 @@ err_tokens = 500000
 # after_idle = "4m"            # pick less than the provider's prompt cache lifetime, so the summary is made while the cache is warm; a deadline missed by more than a minute (the machine slept) is skipped, never made up at the next request
 # min_tokens = 200000          # only a context of more than this many tokens is compacted; smaller ones are left to expire
 
+# [paste]              # set on the agent's host
+# auto_file_threshold = 2000   # replace pastes above this line count with a private session file reference on send; 0 keeps all pastes inline
+
+# [providers]
+# cache_retention = "long"  # OpenAI GPT-5.6+ with an API key: request 12 h for the shared tools and static system prompt; default "short" uses the provider's 30 min. Conversation retention is unchanged
+
+# [images]             # leave old images out of requests as needed, but keep them in history. Omissions last until compaction or cache expiry, per model
+# eviction_step = 25   # omit images in steps of this percent of the limit to preserve the cached prefix. 0 omits only the excess. Applies to provider API requests, not external runtimes
+
 [permissions]
 mode = "yolo"          # ask | edits | yolo (see permissions.md); --permissions overrides it for one run
 readonly_bash = true   # the built-in read-only command set counts as reading; false makes every bash call ask unless a rule allows it
@@ -117,6 +126,7 @@ lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"
 [task]                # a subagent's soft request budget: cross it and it is told to wrap up, at 1.5x it is stopped and asked for what it has, and five requests later the run ends; 0 turns the guard off
 soft_request_budget = 200  # a scout is capped at 100 however high this is
 budget_notice = true       # the wrap-up notice at the budget
+prompt_cache_fanout = false  # OpenAI GPT-5.6+ with an API key: subagents with a matching cache prefix wait for the first request to produce output before sending theirs
 
 # [agent]                # `mu agent` with no client attached (see remote.md#when-nobody-is-attached)
 # notify_command = "notify-send \"mu $1\" \"$2\""  # run under sh -c when a question or approval starts waiting; $1 is the session id, $2 a one-line summary

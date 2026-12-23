@@ -1354,11 +1354,20 @@ fn switching_from_an_empty_draft_tile_does_not_park_it(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn switching_from_a_live_session_saves_unsent_composer_text(cx: &mut TestAppContext) {
+fn switching_from_a_live_session_preserves_unsent_text_and_a_paste(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     let a = session_tab(&shell, vcx);
     session_of(&shell, vcx, a).update(vcx, |v, _| v.set_agent_id("agent-a".into()));
-    session_of(&shell, vcx, a).update_in(vcx, |v, window, cx| v.draft("half-typed prompt", window, cx));
+    let view = session_of(&shell, vcx, a);
+    view.update_in(vcx, |v, window, cx| v.draft("half-typed prompt ", window, cx));
+    shell.update_in(vcx, |s, w, cx| s.focus_default(w, cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let paste = "a pasted line\n".repeat(20);
+    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(paste.clone())));
+    vcx.simulate_keystrokes("ctrl-v");
+    let label = view.read_with(vcx, |v, cx| v.composer_text(cx));
+    assert!(label.starts_with("half-typed prompt [Paste #"));
+    let expanded = format!("half-typed prompt {paste}");
     // Replacing the tile with another session detaches `a` and saves its unsent composer text.
     shell.update_in(vcx, |s, window, cx| {
         let b = s.new_session(window, cx);
@@ -1368,13 +1377,18 @@ fn switching_from_a_live_session_saves_unsent_composer_text(cx: &mut TestAppCont
     });
     shell.read_with(vcx, |s, _| {
         assert!(!s.sessions.contains_key(&a), "live session detached when no tile shows it");
-        assert_eq!(s.composer_drafts.get("agent-a").map(String::as_str), Some("half-typed prompt"));
+        assert_eq!(s.composer_drafts.get("agent-a").map(|draft| draft.text.as_str()), Some(expanded.as_str()));
     });
     // Restoring it on a newly attached session puts the text back in its composer.
     shell.update_in(vcx, |s, window, cx| {
         let reopened = s.new_session(window, cx);
         s.restore_composer_draft(reopened, "agent-a", window, cx);
-        assert_eq!(s.sessions[&reopened].read(cx).composer_text(cx), "half-typed prompt");
+        let reopened = s.sessions[&reopened].read(cx);
+        assert_eq!(reopened.composer_text(cx), label);
+        let draft = reopened.composer_draft(cx);
+        assert_eq!(draft.text, expanded);
+        assert_eq!(draft.pasted.len(), 1);
+        assert_eq!(&draft.text[draft.pasted[0].clone()], paste);
         assert!(!s.composer_drafts.contains_key("agent-a"));
     });
 }

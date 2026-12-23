@@ -1,7 +1,7 @@
 //! Role-fallback completion: the one-shot text internal calls such as titles and summaries use.
 
 use super::client::Providers;
-use super::types::{ProviderError, Request, StreamEvent};
+use super::types::{ProviderError, Request};
 use anyhow::{Result, anyhow};
 use mu_base::message::{Block, Message};
 use mu_base::models::{self, Thinking};
@@ -31,6 +31,7 @@ impl std::error::Error for NoModel {}
 impl Providers {
     /// One-shot completion without tools or thinking. `role_or_model` is a model id, or a role
     /// (optionally `@`-prefixed) whose fallback chain is tried until one model answers.
+    /// A failed request's error downcasts to its `ProviderError`.
     pub async fn complete(
         &self,
         role_or_model: &str,
@@ -72,8 +73,7 @@ impl Providers {
                 max_tokens: Some(max_tokens.min(spec.max_output)),
                 session_id: None,
             };
-            let mut sink = |_: StreamEvent| {};
-            let attempt = tokio::time::timeout(limit, self.stream(&req, cancel, &mut sink));
+            let attempt = tokio::time::timeout(limit, self.stream_unwatched(&req, cancel));
             let attempt = attempt.await.unwrap_or_else(|_| {
                 Err(ProviderError::Retryable {
                     msg: format!("timed out after {}s", limit.as_secs()),
@@ -92,7 +92,17 @@ impl Providers {
                 }
                 Ok(_) => {}
                 Err(ProviderError::Aborted) => return Err(anyhow!("aborted")),
-                Err(e) => last = anyhow!("{sel}: {e}"),
+                Err(mut e) => {
+                    if let ProviderError::Retryable { msg, .. }
+                    | ProviderError::RateLimit { msg, .. }
+                    | ProviderError::Overflow(msg)
+                    | ProviderError::Fatal(msg)
+                    | ProviderError::Dropped(msg) = &mut e
+                    {
+                        *msg = format!("{sel}: {msg}");
+                    }
+                    last = e.into();
+                }
             }
         }
         Err(last)

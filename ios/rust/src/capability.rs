@@ -11,7 +11,7 @@ use mu_front::commands::COMMANDS;
 
 /// Ratchet: the exact count of `Deferred` capabilities below.
 /// Never raise without an explicit decision; lower it whenever a deferred capability ships.
-const MAX_DEFERRED: usize = 11;
+const MAX_DEFERRED: usize = 10;
 
 /// Ratchet: built-in slash commands in `mu_front::commands::COMMANDS` that remain unavailable
 /// as typed slash commands on mobile (because a native control replaces them or the capability
@@ -91,15 +91,16 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             proof: Proof::UiTest("ContextInspectionUITests.testSkillsAndPluginsShowHostReportsWithoutRunningThem"),
             note: "Inspect host skills and plugins and invoke custom prompts via slash commands.",
         },
-        Capability::RunHostShell => Deferred {
-            gap: "No `!cmd` / `!!cmd` direct host shell execution from the composer.",
+        Capability::RunHostShell => Supported {
+            proof: Proof::UiTest("TranscriptContentUITests.testTypedBangRunsOnTheHost"),
+            note: "Typed single-line `!cmd` includes shell output; `!!cmd` leaves it out. Pasted commands are messages.",
         },
         Capability::ReviewModelHandoff => Deferred {
             gap: "Plan review sends `model: None` and omits the handoff model picker and context-fill warning.",
         },
-        Capability::PlanEntryModelChoice => Deferred {
-            gap: "Entering plan mode does not offer per-role model overrides (`entry_models`).",
-        },
+        Capability::PlanEntryModelChoice => {
+            Deferred { gap: "Entering plan mode does not offer per-role model overrides (`entry_models`)." }
+        }
         Capability::DraftAndHistoryPersistence => Deferred {
             gap: "Unsent drafts, attachments and prompt history stay in memory and do not survive app termination.",
         },
@@ -110,7 +111,9 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             note: "Folded tool cards with real input/output, compact JSON and configurable work detail.",
         },
         Capability::ThinkingVisibility => Supported {
-            proof: Proof::UiTest("SettingsDeviceUITests.testTranscriptDefaultsUpdateAnOpenConversationAndSurviveRelaunch"),
+            proof: Proof::UiTest(
+                "SettingsDeviceUITests.testTranscriptDefaultsUpdateAnOpenConversationAndSurviveRelaunch",
+            ),
             note: "Toggle thinking visibility per conversation and in Transcript & Status settings.",
         },
         Capability::CopyAndQuote => Supported {
@@ -126,7 +129,9 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             note: "Find across conversation blocks (`⌘F` or toolbar).",
         },
         Capability::SubagentTranscript => Supported {
-            proof: Proof::UiTest("SupervisionUITests.testReadsChildTranscriptWithLiveModelChangeAndLongRetainedJobOutput"),
+            proof: Proof::UiTest(
+                "SupervisionUITests.testReadsChildTranscriptWithLiveModelChangeAndLongRetainedJobOutput",
+            ),
             note: "Inspect bounded child subagent transcripts with live model info (plain-text rows).",
         },
         Capability::ToolDiffColoring => Supported {
@@ -158,9 +163,9 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             proof: Proof::UiTest("ComposerDecisionsUITests.testSeveralQuestionsAreAnsweredInTheirOwnSheet"),
             note: "Answer structured single and multi-question asks in-line or in a sheet.",
         },
-        Capability::AskStepBack => Deferred {
-            gap: "No step-back control to revisit an earlier question in a sequential ask.",
-        },
+        Capability::AskStepBack => {
+            Deferred { gap: "No step-back control to revisit an earlier question in a sequential ask." }
+        }
         Capability::PlanReviewAndApprove => Supported {
             proof: Proof::UiTest("ComposerDecisionsUITests.testPlanReviewOpensInFullAndApproves"),
             note: "Open full plan reviews and approve, refine, park or reject.",
@@ -169,18 +174,14 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             proof: Proof::UiTest("PlansUITests.testParkedPlanCanBeRefinedSavedReopenedAndApproved"),
             note: "Browse, refine and approve parked plans and run `/deliver` with confirmation.",
         },
-        Capability::ProjectMcpTrustOffer => Deferred {
-            gap: "No project MCP trust-on-connect prompt.",
-        },
+        Capability::ProjectMcpTrustOffer => Deferred { gap: "No project MCP trust-on-connect prompt." },
 
         // Supervision, Jobs & Terminal
         Capability::BackgroundJobsInspectAndStop => Supported {
             proof: Proof::UiTest("SupervisionUITests.testProgressJobOutputAndStopOnAPhone"),
             note: "Compact job disclosure, live durations, retained output and stopping a job.",
         },
-        Capability::KillAllJobs => Deferred {
-            gap: "Jobs must be stopped individually; no stop-all-jobs action.",
-        },
+        Capability::KillAllJobs => Deferred { gap: "Jobs must be stopped individually; no stop-all-jobs action." },
         Capability::TodoProgress => Supported {
             proof: Proof::UiTest("SupervisionUITests.testProgressJobOutputAndStopOnAPhone"),
             note: "Inspect live todo progress from the conversation progress sheet.",
@@ -189,9 +190,7 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             proof: Proof::UiTest("TerminalUITests.testTypedAndAccessoryKeysReachTheCommandAndItFinishes"),
             note: "Native PTY screen with accessory key row, hardware keys, resize and confirmed close.",
         },
-        Capability::PtyScrollback => Deferred {
-            gap: "Interactive PTY view has no scrollback or mouse input.",
-        },
+        Capability::PtyScrollback => Deferred { gap: "Interactive PTY view has no scrollback or mouse input." },
         Capability::UsageInspection => Supported {
             proof: Proof::UiTest("ReviewFeedbackUITests.testUsageAndFilePreview"),
             note: "Inspect profile costs, tokens and provider limits via `/usage` or the inspector.",
@@ -230,9 +229,9 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             proof: Proof::UiTest("AgentLifecycleUITests.testInstallHostUpdate"),
             note: "Check and install `mu` and CLI runtime (Claude Code, Codex, Antigravity) updates on the connected host from Agents.",
         },
-        Capability::ForceTakeover => Deferred {
-            gap: "No forced takeover (`jobs.take`) of a session controlled by another client.",
-        },
+        Capability::ForceTakeover => {
+            Deferred { gap: "No forced takeover (`jobs.take`) of a session controlled by another client." }
+        }
         Capability::SecondHopRemoteAgents => PlatformDifferent {
             reason: "Mobile connects directly over SSH to saved hosts; Settings > Remotes edits `[remote.NAME]` config without second-hop agent listing.",
         },
@@ -315,11 +314,15 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             note: "Edit memory files and profile settings, inspect patches and revert commits.",
         },
         Capability::PermissionsConfig => Supported {
-            proof: Proof::UiTest("SettingsPermissionsUITests.testTheOpenSessionsModeIsSetFromSettingsAndFromTheSlashCommand"),
+            proof: Proof::UiTest(
+                "SettingsPermissionsUITests.testTheOpenSessionsModeIsSetFromSettingsAndFromTheSlashCommand",
+            ),
             note: "Configure defaults, rules, grants and current session permission mode.",
         },
         Capability::DependenciesAndAgentDefaults => Supported {
-            proof: Proof::UiTest("SettingsAgentUITests.testFindsAgentDefaultsAndEditsTheHostProfileWithoutAConversation"),
+            proof: Proof::UiTest(
+                "SettingsAgentUITests.testFindsAgentDefaultsAndEditsTheHostProfileWithoutAConversation",
+            ),
             note: "Manage host dependencies and agent defaults (idle stop, approval timeout, compaction).",
         },
         Capability::DiagnosticsAndConfigView => Supported {
@@ -406,8 +409,8 @@ fn classify_wire_command(cmd: &Command) -> &'static str {
         | Command::AcceptQueuedDraft(_)
         | Command::Cancel
         | Command::Stop
+        | Command::Bash { .. }
         | Command::From { .. } => "supported",
-        Command::Bash { .. } => "deferred: RunHostShell",
         Command::Review(_) => "adapted: Changes inspector + plan review",
         Command::KillJobs(Some(_)) => "supported",
         Command::KillJobs(None) => "deferred: KillAllJobs",
@@ -557,10 +560,7 @@ fn all_mu_front_builtin_commands_are_accounted_for() {
 fn parity_doc_matches_capability_contract() {
     let expected = rendered_parity_doc();
     let actual = include_str!("../../../docs/design/ios-parity.md");
-    assert_eq!(
-        actual, expected,
-        "docs/design/ios-parity.md is out of sync with ios/rust/src/capability.rs"
-    );
+    assert_eq!(actual, expected, "docs/design/ios-parity.md is out of sync with ios/rust/src/capability.rs");
 }
 
 #[test]

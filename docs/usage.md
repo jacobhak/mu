@@ -41,7 +41,13 @@ Ctrl+C only exits: the first press says so and changes nothing else, and the sec
 
 Shift+Enter inserts a newline only in terminals with the kitty keyboard protocol. In tmux and other terminals, use Ctrl+J or Alt+Enter.
 
+Type `!command` to run a shell command and share its output with the agent, or `!!command` to leave its output out of context. Pasted commands are messages. Multiline pastes appear as a single marker. A paste over 2,000 lines is saved in a private session file on the **agent's host** when you send, and the prompt gets a file reference. Older hosts keep the text inline. Set `[paste] auto_file_threshold` in the [host config](config.md) to change the limit (`0` disables it).
+
+Assistant replies format GitHub callouts, diff fences, and source and commit references. Terminal file links open local files. For a remote file, use `/open <file:line>` to open a copy; desktop and mobile can open at the referenced line.
+
 The shortcuts named here and elsewhere are defaults: every one can be rebound in `[keys]` of `config.toml` (see [Key bindings](keys.md)).
+
+On Linux, `bash` subprocesses and their descendants get an `oom_score_adj` of 1000 so the kernel prefers them over mu when it runs out of memory. Builtins run inside mu and are not covered. The system prompt includes detected cgroup memory and CPU limits below the system totals.
 
 File tools (`read`, `write`, `edit`, `grep`, `glob`) resolve relative paths against the session's directory, not against wherever a `cd` in `bash` has moved the shell. When the shell is elsewhere and a call used a relative path, the result ends with a note naming both directories, so a mistaken edit shows on the first call. In `edit`'s `sloppy` mode, a line that starts with `@@:` but is not a header, such as `@@:replace` or `@@:find all`, is refused instead of being written into the file. An `@@:before` or `@@:after` whose body repeats its `@@:find` lines (the find is only the anchor) is refused too, unless the anchor is under 8 characters. The persistent shell keeps `export`s between `bash` calls, so a call that sets or changes an exported variable ends with a reminder naming it (never its value).
 
@@ -74,6 +80,8 @@ Use **l**, **c**, **t**, or **Tab** to switch tabs, **1–4** to select 24h, 7d,
 `/copy` opens a picker of recent replies, code blocks and bash commands; `/copy code`, `/copy cmd` and `/copy link` copy the latest one directly. `/copy local` copies the path of the session's `local://` directory (creating it first, so you can `cd` there before anything is written); `/session` prints that path too. Under tmux the text goes through `tmux load-buffer -w`; otherwise via OSC 52, plus `wl-copy`/`xclip` when a local display exists.
 
 `/memory` opens the memory picker: the user's memory file, this repository's, each note, and the history. Enter on a file opens it in `$VISUAL` or `$EDITOR`. Enter on the history lists the last 50 commits; Enter on one shows its message and diff in the transcript, and `r` reverts it. The history is only there when git is installed and memory has been written. `/memory` waits for a running turn to finish.
+
+Kitty-compatible terminals can show inline prompt images and tool results. Set `PI_NO_KITTY_FILES=1` to send the image directly to the terminal instead of using a private temporary file on the same machine.
 
 Images: paste an image file path, run `/image <path>`, press Ctrl+V (reads `wl-paste`/`xclip`), or paste an image from the terminal clipboard when it supports kitty's OSC 5522 (not inside tmux, which implements none of that protocol: mu leaves the mode off there and a paste arrives as ordinary text, so use Ctrl+V or `/image <path>`). PNG, JPEG, GIF and WebP up to 5 MB; no resizing.
 

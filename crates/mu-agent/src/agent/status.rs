@@ -397,15 +397,6 @@ impl Agent {
                     s.model_change(&spec.id);
                     s.custom("model_chain", json!(self.model.chain));
                 }
-                if !spec.is_claude_code() {
-                    self.drop_claude();
-                }
-                if !spec.is_antigravity() {
-                    self.drop_antigravity();
-                }
-                if !spec.is_codex() {
-                    self.drop_codex();
-                }
                 self.model.model = spec;
                 self.sync_model_state();
                 if let Some(l) = level {
@@ -414,6 +405,20 @@ impl Agent {
                 self.emit_status();
             }
             Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    /// Drops the live runtimes the current model cannot use. Called as a request goes out rather than
+    /// on `/model`, so switching away and back before sending keeps them.
+    pub(super) fn retire_runtimes(&mut self) {
+        if !self.model.model.is_claude_code() {
+            self.drop_claude();
+        }
+        if !self.model.model.is_antigravity() {
+            self.drop_antigravity();
+        }
+        if !self.model.model.is_codex() {
+            self.drop_codex();
         }
     }
 

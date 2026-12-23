@@ -1450,12 +1450,20 @@ impl SessionView {
         self.composer.update(cx, |c, cx| c.set_text(text, window, cx));
     }
 
+    pub(super) fn restore_draft(&mut self, draft: UserInput, window: &mut Window, cx: &mut Context<Self>) {
+        if draft.pasted.is_empty() {
+            self.draft(&draft.text, window, cx);
+        } else {
+            self.restore(vec![draft], window, cx);
+        }
+    }
+
     // ------------------------------------------------------------------ programs the window runs
 
     /// The composer's external editor: the text goes to a private file, and the editor's result comes back as the
     /// composer's text.
     fn edit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer.read(cx).text(cx);
+        let text = self.composer.read(cx).display_text(cx);
         // The private file is written in the background; the editor starts once it is there.
         let file = guard::spawn(cx.background_executor(), move || child::private_file(&text));
         cx.spawn_in(window, async move |this, cx| {
@@ -1519,6 +1527,10 @@ impl SessionView {
     /// Runs `run` for the agent: `$VISUAL` on its own while the dock waits (Cancel kills it), `$EDITOR` in a terminal
     /// on this tile, or the default app (Done ends the wait). `mu --attach` is a native session, not a program.
     fn run_program(&mut self, run: RunChild, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_program_at_line(run, None, window, cx);
+    }
+
+    fn run_program_at_line(&mut self, run: RunChild, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
         if self.child.is_some() {
             return self.notice("Another program already has the window");
         }
@@ -1530,7 +1542,11 @@ impl SessionView {
             return cx.emit(SessionEvent::Attach(command));
         }
         let size = self.size(window);
-        match child::run(&self.home, run, &self.editors, size) {
+        let started = match line {
+            Some(line) => child::run_at_line(&self.home, run, &self.editors, size, Some(line)),
+            None => child::run(&self.home, run, &self.editors, size),
+        };
+        match started {
             // A session taken over is a native tile: the agent list takes it (`t`) and attaches the tile.
             Started::Native => cx.emit(SessionEvent::OpenView("agents")),
             Started::Failed(fx) => self.child_effects(fx, window, cx),
@@ -1772,7 +1788,7 @@ impl SessionView {
             ux::gone::update(&this, cx, |this, cx| {
                 match reply.and_then(|v| serde_json::from_value::<Expanded>(v).map_err(|e| e.to_string())) {
                     Ok(Expanded::Prompt(text)) => {
-                        let input = UserInput { text, images: Vec::new(), command: Some(shown) };
+                        let input = UserInput { text, command: Some(shown), ..Default::default() };
                         if this.agent.running {
                             this.send(Command::Steer(input));
                         } else if this.send(Command::Prompt(input)) {
@@ -2567,9 +2583,13 @@ impl SessionView {
         blocks.join("\n")
     }
 
-    /// What the composer holds.
+    /// Visible draft text, with paste markers left unexpanded.
     pub(crate) fn composer_text(&self, cx: &App) -> String {
-        self.composer.read(cx).text(cx)
+        self.composer.read(cx).display_text(cx)
+    }
+
+    pub(super) fn composer_draft(&self, cx: &App) -> UserInput {
+        self.composer.read(cx).draft_snapshot(cx)
     }
 
     /// How many pictures the composer has attached.

@@ -344,6 +344,8 @@ pub async fn run(init: AppInit) -> RunOutcome {
     };
     #[cfg(test)]
     let (services, ctx, plugins) = test_handles();
+    let mut renderer = Renderer::new();
+    renderer.enable_images();
     let mut app = App {
         agent: Agent::new(
             AgentView::new(!hide_thinking, smooth_streaming)
@@ -354,7 +356,8 @@ pub async fn run(init: AppInit) -> RunOutcome {
                 .with_notify(switches)
                 .with_retention(mu_front::agent_view::Retention::Open)
                 .with_home(crate::host::host_home(host.info())),
-        ),
+        )
+        .with_images(renderer.images_enabled()),
         host,
         #[cfg(test)]
         services,
@@ -367,7 +370,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
         cwd: cwd.clone(),
         keys,
         screen: Screen {
-            renderer: Renderer::new(),
+            renderer,
             last_draw: Instant::now() - FRAME,
             dirty: true,
             child_busy: false,
@@ -685,6 +688,7 @@ impl App {
         let w = self.width();
         self.agent.tick(Instant::now(), w);
         self.agent.refresh_call_args();
+        self.github.sync(&self.agent.status, (!self.host.is_remote()).then_some(&self.cwd));
         let (w, rows) = self.screen.renderer.size();
         let mut vp: Vec<Line> = Vec::new();
         let (live, pty_cursor) = self.agent.live_lines(w, self.spin(), &self.keys);
@@ -692,7 +696,6 @@ impl App {
         vp.extend(self.agent.todo_hud(w));
         vp.extend(self.queue_bar(w));
         vp.extend(self.schedule_bar(w));
-        self.github.sync(&self.agent.status, &self.cwd);
         let mut env = status::StatusEnv::new(&self.cwd, self.host.info());
         env.prs = self.github.prs();
         env.expanded = self.agent.default_fold.expanded();
@@ -721,13 +724,14 @@ impl App {
         }
         vp.extend(status_lines);
         let committed = std::mem::take(&mut self.agent.tr.pending);
-        if let Err(e) = self.screen.renderer.draw(&committed, &vp, cursor) {
+        if let Err(e) = self.screen.renderer.draw(&committed, &self.agent.tr.images, &vp, cursor) {
             // Nothing reached the terminal: keep the lines for the next try, and wait a frame
             // before it so a persistent failure cannot spin the loop.
             self.agent.tr.pending = committed;
             self.screen.last_draw = Instant::now();
             return Err(e);
         }
+        self.agent.tr.images.clear();
         self.screen.last_draw = Instant::now();
         self.screen.dirty = self.agent.revealing();
         Ok(())

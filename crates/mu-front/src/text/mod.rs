@@ -2,4 +2,5 @@
 pub mod diffview;
 pub mod doc;
 pub mod highlight;
+pub mod location;
 pub mod markdown;

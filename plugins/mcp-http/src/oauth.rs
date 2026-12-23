@@ -354,9 +354,12 @@ pub async fn login(cfg: &OAuthCfg, rpc: &CoreRpc, paste: &mut UnboundedReceiver<
         req = req.with_scopes(s.split_whitespace());
     }
     let session = AuthorizationSession::new(m, req).await.map_err(|(_, e)| e.to_string())?;
-    let state = Url::parse(&session.auth_url)
-        .ok()
-        .and_then(|u| u.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()));
+    // Do not let a server choose a non-web application for the front end to open.
+    let auth = Url::parse(&session.auth_url).map_err(|_| "the server's authorization URL is not a URL".to_string())?;
+    if !matches!(auth.scheme(), "http" | "https") {
+        return Err(format!("the server's authorization URL must use http or https, not {}:", auth.scheme()));
+    }
+    let state = auth.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned());
     rpc.notify("login/url", json!({"url": session.auth_url}));
 
     let (tx, mut hits) = unbounded_channel();

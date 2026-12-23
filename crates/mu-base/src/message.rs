@@ -2,6 +2,10 @@ use crate::ask_nudge;
 use crate::events::AgentEvent;
 use crate::models::{Api, ModelSpec, same_origin};
 use crate::tool::ToolOutput;
+/// Divides a system prompt into the part every session of a project shares and the part that varies
+/// per run (date, directory, mode), so a wire can cache the first on its own.
+pub const SYSTEM_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -157,6 +161,24 @@ pub struct UserInput {
     pub images: Vec<Image>,
     /// The slash command `text` was expanded from, as typed; see `Message::User::command`.
     pub command: Option<String>,
+    /// Byte ranges of `text` that were pasted as blocks. The agent may move a large one to a file
+    /// (`[paste] auto_file_threshold`); a peer that ignores this keeps it inline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<std::ops::Range<usize>>,
+    /// The client must treat this draft as text, even if it starts with `!`.
+    #[serde(skip)]
+    pub literal: bool,
+}
+
+impl UserInput {
+    pub fn valid_paste_ranges(&self) -> bool {
+        let mut end = 0;
+        self.pasted.iter().all(|span| {
+            let ok = span.start >= end && span.start < span.end && self.text.get(span.clone()).is_some();
+            end = span.end;
+            ok
+        })
+    }
 }
 
 impl From<String> for UserInput {

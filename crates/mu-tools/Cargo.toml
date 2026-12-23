@@ -16,6 +16,7 @@ mu-provider.workspace = true
 mu-session.workspace = true
 omp-edit.workspace = true
 omp-shell.workspace = true
+omp-builtins.workspace = true
 omp-diff.workspace = true
 omp-xfs.workspace = true
 grep-regex.workspace = true
@@ -40,6 +41,7 @@ jiff.workspace = true
 image.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 mu-testutil.workspace = true
 mu-provider = { workspace = true, features = ["test-support"] }
 

@@ -87,6 +87,11 @@ pub enum Touch {
     Image(BlockId, usize),
     PresentImage(BlockId, presentations::Picture),
     OpenImagePath(std::path::PathBuf),
+    OpenFileAt {
+        block: Option<BlockId>,
+        path: String,
+        line: u32,
+    },
     /// The pointer hit an outline row (including synthetic headings).
     Row(RowId),
 }
@@ -981,7 +986,10 @@ fn prose(cx: &Cx<'_>, id: Option<BlockId>, md: &Markdown, linked: bool) -> AnyEl
     let image = cx.st.pointer.clone().map(|p| -> markdown::OpenImage {
         Rc::new(move |path, window, app| p(Touch::OpenImagePath(path), window, app))
     });
-    let el = markdown::view_selectable(cx.t, md, Style { linked, muted: false, refs: refs.clone() }, select, image);
+    let file = cx.st.pointer.clone().map(|p| -> markdown::OpenFile {
+        Rc::new(move |path, line, window, app| p(Touch::OpenFileAt { block: id, path: path.into(), line }, window, app))
+    });
+    let el = markdown::view_reply(cx.t, md, Style { linked, muted: false, refs: refs.clone() }, select, image, file);
     if let Some(refs) = refs {
         let waiting = refs.take_waiting();
         if let Some(id) = id {

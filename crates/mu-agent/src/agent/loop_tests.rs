@@ -22,7 +22,7 @@ fn candidate_compatibility_checks_images_and_context() {
             bytes: 0,
             blob: String::new(),
         }],
-        command: None,
+        ..Default::default()
     };
     let messages = vec![Message::user_input(&input)];
     model.images = false;
@@ -47,6 +47,26 @@ fn invalid_fallback_is_skipped_and_thinking_is_committed_on_success() {
         assert_eq!(a.model.model.id, "example/fallback");
         assert_eq!(a.model.thinking, Thinking::High);
         assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Failover { attempt: 2, total: 2, .. })));
+    });
+}
+
+#[test]
+fn a_cut_stream_moves_to_the_next_model_of_the_chain() {
+    run(async {
+        let (mut a, mut rx) = agent(vec![
+            Err(ProviderError::Dropped("upstream_stream_truncated".into())),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ]);
+        a.model.chain = Some(ModelChain {
+            models: vec![a.model.model.id.clone(), "example/fallback".into()],
+            index: 0,
+            threshold_ms: 30_000,
+        });
+        a.turn(Some("go".into())).await;
+        assert_eq!(a.model.model.id, "example/fallback");
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Failover { .. })));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice(n) if n == "upstream_stream_truncated")));
     });
 }
 
@@ -1230,6 +1250,29 @@ fn a_dismissed_reminder_is_not_sent_to_the_model() {
 }
 
 #[test]
+fn images_over_the_limit_are_left_out_of_requests_and_kept_in_history() {
+    run(async {
+        let (mut a, _rx) = agent(vec![]);
+        let model = ModelSpec::gateway("umans/m", 200_000, 32_000);
+        for n in 0..11 {
+            let img = mu_base::message::Image {
+                data: format!("img{n}"),
+                mime_type: "image/png".into(),
+                ..Default::default()
+            };
+            a.messages.push(
+                Message::User { content: vec![Block::Image(img)], timestamp: n, synthetic: false, command: None },
+                None,
+                false,
+            );
+        }
+        let count = |wire: &[Message]| wire.iter().map(|m| m.image_stats().0).sum::<u64>();
+        assert_eq!(count(&a.request_messages(&model, 0)), 9);
+        assert_eq!(count(&a.wire_messages()), 11, "the history is untouched");
+    });
+}
+
+#[test]
 fn a_dismissal_is_not_rendered_on_resume() {
     run(async {
         let (mut a, mut rx) = agent(vec![]);
@@ -2212,6 +2255,112 @@ fn overflow_compacts_once_and_the_request_is_retried() {
         assert_eq!(a.messages.len(), 2, "the prompt and the reply survive the cut");
         assert!(a.ports.providers.scripted.borrow().is_empty());
         assert_matches_session(&a);
+    });
+}
+
+/// Uses assistant text to exceed the summary budget without hitting per-message caps first.
+async fn long_reply_history(script: Vec<Result<Message, ProviderError>>) -> Agent {
+    let mut s = vec![summary_reply("hello")];
+    s.extend(script);
+    let (mut a, _rx) = agent_with(s, Configs::default());
+    a.turn(Some("hi".to_string().into())).await;
+    for _ in 0..3 {
+        a.push(assistant(vec![Block::text("x".repeat(100_000))], StopReason::Stop));
+    }
+    a.push(Message::user("tail"));
+    a
+}
+
+fn overflow() -> Result<Message, ProviderError> {
+    Err(ProviderError::Overflow("prompt is too long".into()))
+}
+
+#[test]
+fn an_overflowing_summary_request_is_retried_with_smaller_chunks() {
+    run(async {
+        let script = vec![overflow(), summary_reply("FIRST"), summary_reply("SECOND"), summary_reply("THIRD")];
+        let mut a = long_reply_history(script).await;
+        assert!(matches!(a.compact(None, &CancellationToken::new()).await, Outcome::Done));
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("THIRD"));
+        assert!(a.ports.providers.scripted.borrow().is_empty(), "the history took three smaller requests");
+        assert_eq!(a.messages.len(), 1);
+    });
+}
+
+#[test]
+fn retrying_an_overflowing_summary_preserves_the_middle_of_an_oversized_reply() {
+    use mu_provider::provider::custom::{AuthMode, CustomModel, CustomProvider};
+    use mu_provider::provider::endpoint::GatewaySource;
+    use mu_testutil::{Reply, fake_server};
+
+    run(async {
+        let summary = |text: &str| {
+            let frame = json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]});
+            Reply::new(200, &format!("data: {frame}\n\ndata: [DONE]\n\n")).header("content-type", "text/event-stream")
+        };
+        let (base, seen) = fake_server(vec![
+            Reply::new(400, "prompt is too long"),
+            summary("partial summary"),
+            summary("complete summary"),
+        ])
+        .await;
+        let dir = mu_testutil::tmp();
+        let (mut a, _rx) = agent(vec![]);
+        a.ports.providers = Rc::new(Providers::for_tests_with_auth(
+            a.ports.providers.cfg(),
+            GatewaySource::new(a.ports.plugins.gateway_start()),
+            dir.path().join("auth.json"),
+        ));
+        let mut provider = CustomProvider::new(&format!("{base}/v1"));
+        provider.auth = AuthMode::None;
+        provider.discover = false;
+        provider.models.insert("m".into(), CustomModel { context_window: Some(10_000), ..Default::default() });
+        a.ports.providers.custom_registry().add("agent-compact", provider).unwrap();
+        a.set_model("agent-compact/m");
+
+        let text = format!("{}middle clue{}", "é".repeat(8000), "界".repeat(8000));
+        a.push(assistant(vec![Block::text(&text)], StopReason::Stop));
+        a.push(Message::user("tail"));
+        let outcome = a.compact(None, &CancellationToken::new()).await;
+        match outcome {
+            Outcome::Done => {}
+            Outcome::Failed(e) => panic!("compaction failed: {e}"),
+            Outcome::Skipped(why) => panic!("compaction skipped: {why}"),
+        }
+
+        let chunks: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let body: Value = serde_json::from_str(body).unwrap();
+                let prompt = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+                let conversation = prompt.strip_prefix("<conversation>\n").unwrap();
+                conversation.split_once("\n</conversation>").unwrap().0.to_owned()
+            })
+            .collect();
+        let (rejected, accepted) = chunks.split_first().unwrap();
+        assert!(accepted.iter().any(|chunk| chunk.contains("middle clue")), "the middle reached a successful request");
+        assert!(accepted.iter().all(|chunk| chunk.chars().count() <= rejected.chars().count() / 2));
+        let serialized = format!("[Assistant]: {text}");
+        assert!(rejected == &serialized && accepted.concat() == serialized, "every character was sent in order");
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("complete summary"));
+    });
+}
+
+#[test]
+fn a_summary_request_that_keeps_overflowing_fails() {
+    run(async {
+        let mut a = long_reply_history((0..20).map(|_| overflow()).collect()).await;
+        let before = a.messages.len();
+        let Outcome::Failed(e) = a.compact(None, &CancellationToken::new()).await else {
+            panic!("compaction cannot succeed")
+        };
+        assert!(e.contains("still overflows at the smallest input") && e.contains("prompt is too long"), "{e}");
+        assert!(!a.ports.providers.scripted.borrow().is_empty(), "shrinking stops");
+        assert_eq!(a.messages.len(), before);
+        assert!(a.compaction.state.is_none());
     });
 }
 

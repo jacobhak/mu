@@ -602,17 +602,21 @@ mod tests {
     }
 
     #[test]
-    fn paste_normalizes_and_marks_large_pastes() {
+    fn paste_normalizes_and_marks_pasted_blocks() {
         let mut c = Composer::new(None);
         c.on_paste("a\r\nb\rc\td\u{7}e", &[]).unwrap();
-        assert_eq!(c.text(), "a\nb\nc   de");
+        assert_eq!(c.text(), "[Paste #1, +2 lines]");
+        assert_eq!(c.take_for_submit().text, "a\nb\nc   de");
 
         let mut c = Composer::new(None);
         let body: Vec<String> = (0..12).map(|i| format!("line {i}")).collect();
         let original = body.join("\n");
         c.on_paste(&original, &[]).unwrap();
         assert_eq!(c.text(), "[Paste #1, +11 lines]");
-        assert_eq!(press(&mut c, KeyCode::Enter, KeyModifiers::NONE), Action::Submit(original.into()));
+        assert_eq!(
+            press(&mut c, KeyCode::Enter, KeyModifiers::NONE),
+            Action::Submit(UserInput { pasted: std::iter::once(0..original.len()).collect(), ..original.into() }),
+        );
 
         let mut c = Composer::new(None);
         c.on_paste(&"x".repeat(1500), &[]).unwrap();
