@@ -202,7 +202,7 @@ final class JobOutputViewController: UIViewController {
         if let s, s.ready { lastJob = s.jobDetails.first { $0.name == name && $0.startedMs == started } }
         openTranscript.isEnabled = lastJob != nil && started != nil && s?.ready == true
         transcript?.update(s)
-        elapsed.configure(lastJob?.workTiming, clock: model.elapsedClock, label: "Elapsed time for \(name)")
+        elapsed.configure(lastJob?.workTiming, clock: model.elapsedClock, label: "Elapsed time for \(name)", detail: lastJob?.formattedCost)
         guard let job = lastJob else {
             stateIcon.image = nil
             header.text = "This job is no longer listed."
@@ -239,6 +239,10 @@ final class JobOutputViewController: UIViewController {
 extension JobDetail {
     var isActive: Bool { state == "running" || state == "queued" }
     var workTiming: WorkTiming? { WorkTiming(started: isActive ? startedMs : nil, duration: durationMs) }
+    var formattedCost: String? {
+        guard let cost, cost > 0 else { return nil }
+        return formatCost(cost)
+    }
 }
 
 func jobStatusSymbol(_ job: JobDetail) -> (name: String, color: UIColor) {

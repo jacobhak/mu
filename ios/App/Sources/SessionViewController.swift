@@ -67,6 +67,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
     private var rowRevision = 0
     private var liveJobs: [JobDetail] = []
+    private var outlineActivity: String?
     private var snap: Snapshot?
     private var detached = false
     /// The agent channel is detached while the app is in the background.
@@ -1110,7 +1111,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if cached != nil {
             if s.ready { loadEarlier() }
         } else if s.ready || !s.rows.isEmpty {
-            updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), following: follow)
+            let activity: String? = s.compacting ? "Compacting" : s.running ? "Thinking" : nil
+            updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), activity: activity, following: follow)
         }
         if s.status.lowercased().hasPrefix("disconnected") || s.status.hasPrefix("Detached") {
             #if DEBUG
@@ -1271,7 +1273,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         var visible = folds
         for key in matchPath { visible[key] = true }
         outline = OutlineBuilder.build(
-            rows: rows, depth: depth, showThinking: showThinking, folds: visible, pinned: selecting ? selected : [])
+            rows: rows, depth: depth, showThinking: showThinking, folds: visible, pinned: selecting ? selected : [],
+            activeActivity: outlineActivity)
         outline.updateJobs(liveJobs, depth: depth, folds: folds)
     }
 
@@ -1353,8 +1356,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if selecting { selectionBar.update(count: selected.count) }
     }
 
-    private func updateRows(_ new: [Row], change: TranscriptChange, jobs: [JobDetail], following: Bool) {
-        if jobs == liveJobs {
+    private func updateRows(_ new: [Row], change: TranscriptChange, jobs: [JobDetail], activity: String? = nil, following: Bool) {
+        if jobs == liveJobs && activity == outlineActivity {
             if change == .unchanged { return }
             if case .assistantTail(let key) = change, let last = new.last, let at = outline.owner[new.count - 1] {
                 rows = new
@@ -1376,8 +1379,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let old = items
         let port = following ? nil : viewport()
         let historyCount = outline.historyCount
+        let activityChanged = activity != outlineActivity
         liveJobs = jobs
-        if change == .unchanged {
+        outlineActivity = activity
+        if change == .unchanged && !activityChanged {
             outline.updateJobs(liveJobs, depth: depth, folds: folds)
             applyItems(from: old, streamingAfter: historyCount, unchangedThrough: historyCount, keeping: port)
         } else {
@@ -1934,9 +1939,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             scope: model.key.scope, client: model.client, session: model, agent: liveAgent, ask: askAgent), destination: destination)
     }
 
+    private func totalSessionCost(_ snapshot: Snapshot) -> Double {
+        max(0, snapshot.cost) + max(0, snapshot.subagentCost)
+    }
+
     private func sessionCost(_ snapshot: Snapshot) -> String? {
-        guard snapshot.cost > 0 else { return nil }
-        return String(format: "$%.2f", snapshot.cost)
+        let total = totalSessionCost(snapshot)
+        guard total > 0 else { return nil }
+        return formatCost(total)
     }
 
     private func sessionContext(_ snapshot: Snapshot, compact: Bool) -> String? {
@@ -1967,17 +1977,34 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard presentedViewController == nil else { return }
         let snapshot = snap
         let path = snapshot?.sessionPath ?? ""
-        var fields = [
+        var fields: [PickerItem] = []
+        if let snapshot, let cost = sessionCost(snapshot) {
+            let subtitle: String
+            if snapshot.subagentCost > 0 {
+                subtitle = "\(cost) (session \(formatCost(max(0, snapshot.cost))) · subagents \(formatCost(snapshot.subagentCost)))"
+            } else {
+                subtitle = cost
+            }
+            fields.append(PickerItem(id: "session-cost", title: "Session Cost", subtitle: subtitle))
+            let pricedSubagents = snapshot.jobDetails.filter { $0.isSubagent && ($0.cost ?? 0) > 0 }
+            if !pricedSubagents.isEmpty {
+                var parts = pricedSubagents.map { "\($0.name) \(formatCost($0.cost ?? 0))" }
+                let listed = pricedSubagents.reduce(0.0) { $0 + ($1.cost ?? 0) }
+                let remainder = snapshot.subagentCost - listed
+                if remainder >= 0.01 {
+                    parts.append("other \(formatCost(remainder))")
+                }
+                fields.append(PickerItem(id: "session-subagent-costs", title: "Subagents", subtitle: parts.joined(separator: " · ")))
+            }
+        }
+        fields.append(contentsOf: [
+            PickerItem(id: "session-context", title: "Estimated Context Usage", subtitle: snapshot.flatMap { sessionContext($0, compact: false) } ?? "Not reported by the host"),
             PickerItem(id: "session-title", title: "Title", subtitle: title ?? "Untitled"),
             PickerItem(id: "session-directory", title: "Working Directory", subtitle: cwd),
             PickerItem(id: "session-file", title: "Session File", subtitle: path.isEmpty ? "Not saved yet" : path),
             PickerItem(id: "session-model", title: "Model", subtitle: snapshot?.modelId ?? ""),
             PickerItem(id: "session-permissions", title: "Permissions", subtitle: snapshot?.permissions ?? ""),
-            PickerItem(id: "session-context", title: "Estimated Context Usage", subtitle: snapshot.flatMap { sessionContext($0, compact: false) } ?? "Not reported by the host"),
-        ]
-        if let cost = snapshot.flatMap({ sessionCost($0) }) {
-            fields.append(PickerItem(id: "session-cost", title: "Session Cost", subtitle: cost))
-        }
+        ])
 
         let picker = PickerViewController(title: "Session Details", noun: "details", items: fields,
                                           searchable: false, selectable: false) { _ in }
@@ -3080,11 +3107,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             var row = item.rows.first ?? Row(role: "notice", text: "", tool: nil, images: [], startedMs: nil, durationMs: nil)
             var disclosure: Disclosure?
             var jobTitle: String?
+            var jobCost: Double?
             switch item.kind {
             case .backgroundJobs(let title):
                 row.role = "job"
                 disclosure = Disclosure(title: title, open: item.open == true, identifier: "backgroundJobsToggle", compact: true)
-            case .liveJob(let title):
+            case .liveJob(let title, let cost):
+                jobCost = cost
                 if let open = item.open {
                     disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle", compact: !item.ancestors.isEmpty)
                 } else if row.text != title {
@@ -3101,7 +3130,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
             plain.onTableScroll = { [weak self] index, x in self?.tableOffsets[key, default: [:]][index] = x }
             plain.configure(row, clock: model.elapsedClock, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle,
-                            tableOffsets: tableOffsets[key] ?? [:])
+                            jobCost: jobCost, tableOffsets: tableOffsets[key] ?? [:])
             plain.configureImages(row.images, load: loadImage)
             plain.onToggle = { [weak self] in self?.toggleFold(key) }
             plain.onQuote = { [weak self] text in self?.quote(text) }
@@ -3334,7 +3363,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         items.filter { selected.contains($0.key) }.map { item in
             if case .group(let heading) = item.kind { return heading.summary }
             switch item.kind {
-            case .backgroundJobs(let title), .liveJob(let title): return title
+            case .backgroundJobs(let title), .liveJob(let title, _): return title
             default: break
             }
             let text = item.rows.map(\.plainText).joined(separator: "\n\n")
@@ -3718,7 +3747,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             JobDetail(
                 name: "bg_\(n)", kind: "bash", isSubagent: false, state: n == 1 ? "queued" : "running", task: "make \(n)",
                 output: "", note: "", model: "",
-                ports: [], tools: 0, started: Int64(n), startedMs: nil, durationMs: nil, tail: ["step 1"], result: "")
+                ports: [], tools: 0, started: Int64(n), startedMs: nil, durationMs: nil, cost: nil, tail: ["step 1"], result: "")
         }
         func cells() -> [String: UITableViewCell] {
             table.layoutIfNeeded()
@@ -3761,6 +3790,31 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
               let opened = outline.index[first], items[opened].rows.first?.text.hasSuffix("step 2") == true,
               items[opened].open == true, let closed = outline.index[second], items[closed].open == false else {
             return "Job streaming changed the reader's folds"
+        }
+        let workRows = [
+            Row(role: "tool", text: "", tool: ToolRun(
+                id: "w1", name: "read", title: "a.swift", input: "", detail: false, output: "ok", status: .done,
+                label: "Read", facts: "", activity: "read", job: nil, liveJob: nil, liveJobStartedMs: nil,
+                warning: false, barrier: false, rich: nil, file: nil),
+                images: [], startedMs: nil, durationMs: 100),
+            Row(role: "tool", text: "", tool: ToolRun(
+                id: "w2", name: "edit", title: "a.swift", input: "", detail: false, output: "ok", status: .done,
+                label: "Edit", facts: "", activity: "edit", job: nil, liveJob: nil, liveJobStartedMs: nil,
+                warning: false, barrier: false, rich: nil, file: nil),
+                images: [], startedMs: nil, durationMs: 100),
+            Row(role: "thinking", text: "Checking next step", tool: nil, images: [], startedMs: nil, durationMs: nil),
+        ]
+        let activeOutline = OutlineBuilder.build(
+            rows: workRows, depth: .compact, showThinking: false, folds: [:], activeActivity: "Thinking")
+        guard case .group(let activeHeading) = activeOutline.items.last?.kind,
+              activeHeading.running, activeHeading.facts == "Thinking" else {
+            return "Trailing folded work group did not show Thinking while busy"
+        }
+        let idleOutline = OutlineBuilder.build(
+            rows: workRows, depth: .compact, showThinking: false, folds: [:], activeActivity: nil)
+        guard case .group(let idleHeading) = idleOutline.items.last?.kind,
+              !idleHeading.running, idleHeading.facts.isEmpty else {
+            return "Trailing folded work group kept Thinking after turn ended"
         }
         return nil
     }

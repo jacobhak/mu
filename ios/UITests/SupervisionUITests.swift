@@ -263,6 +263,29 @@ final class SupervisionUITests: XCTestCase {
         shot("50-long-retained-job-output")
     }
 
+    func testSubagentWrapsWithInlineCostAndComposerIncludesSubagentSpend() {
+        app.launchArguments = ["-MuSampleAgent", "work-inspection"]
+        app.launch()
+        let context = app.buttons["contextUsage"]
+        XCTAssertTrue(context.waitForExistence(timeout: 20))
+        let total = NSPredicate(format: "label CONTAINS %@", "$1.95")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: total, object: context)], timeout: 15),
+                       .completed, "Composer did not include subagent spend: \(context.label)")
+        let elapsed = app.staticTexts.matching(NSPredicate(format: "identifier == 'liveJobElapsed' AND value CONTAINS '$0.22'")).firstMatch
+        XCTAssertTrue(elapsed.waitForExistence(timeout: 10), "Subagent time and cost were not shown on the same line")
+        let value = elapsed.value as? String ?? ""
+        XCTAssertTrue(value.contains("minute"), "Expected time and cost on one line: \(value)")
+        shot("51-subagent-wrap-and-composer-cost")
+
+        context.tap()
+        XCTAssertTrue(app.navigationBars["Session Details"].waitForExistence(timeout: 10))
+        let costRow = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "$1.95 (session $1.31 · subagents $0.64)")).firstMatch
+        XCTAssertTrue(costRow.waitForExistence(timeout: 5), "Session Details did not show cost breakdown")
+        let subagentsRow = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "ClientPhase $0.22")).firstMatch
+        XCTAssertTrue(subagentsRow.exists, "Session Details did not list per-subagent cost")
+        shot("52-session-cost-breakdown")
+    }
+
     private func openJobs() {
         let changes = app.buttons["review"]
         XCTAssertTrue(changes.waitForExistence(timeout: 15))
