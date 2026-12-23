@@ -14,9 +14,9 @@ final class PullRequestLineCommentController: UIViewController, UITextViewDelega
     private let side: PrSide
     private let earlier: [PRDiffEarlierLine]
     private var start: UInt32?
-    private let heading = UILabel()
+    private let heading = UILabel.themed()
     private let range = UIButton(type: .system)
-    private let text = UITextView()
+    private let text = UITextView.themed()
     private var addItem: UIBarButtonItem!
 
     init(path: String, line: UInt32, side: PrSide, earlier: [PRDiffEarlierLine]) {
@@ -33,7 +33,7 @@ final class PullRequestLineCommentController: UIViewController, UITextViewDelega
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in
             self?.dismiss(animated: true)
         })
@@ -65,7 +65,7 @@ final class PullRequestLineCommentController: UIViewController, UITextViewDelega
         text.autocapitalizationType = .sentences
         text.accessibilityIdentifier = "prLineCommentBody"
         text.layer.cornerRadius = 10
-        text.backgroundColor = .secondarySystemBackground
+        text.backgroundColor = .themeSurface
         text.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
 
         let top = UIStackView(arrangedSubviews: [heading, range])

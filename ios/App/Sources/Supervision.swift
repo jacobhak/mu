@@ -16,16 +16,16 @@ extension Snapshot {
 
 private func taskSymbol(_ status: String) -> (name: String, color: UIColor) {
     switch status {
-    case "completed": return ("checkmark.circle.fill", .systemGreen)
+    case "completed": return ("checkmark.circle.fill", .themeGreen)
     case "in_progress": return ("circle.dotted.circle", .tintColor)
-    case "blocked": return ("exclamationmark.circle", .systemRed)
-    case "abandoned": return ("slash.circle", .tertiaryLabel)
-    default: return ("circle.dashed", .tertiaryLabel)
+    case "blocked": return ("exclamationmark.circle", .themeRed)
+    case "abandoned": return ("slash.circle", .themeTertiaryLabel)
+    default: return ("circle.dashed", .themeTertiaryLabel)
     }
 }
 
 /// The agent's todo list, read-only, following the session while it is open.
-final class TodoViewController: UITableViewController {
+final class TodoViewController: ThemedTableViewController {
     private var phases: [TodoPhase] = []
     private var counts = (done: 0, total: 0)
 
@@ -65,10 +65,10 @@ final class TodoViewController: UITableViewController {
         let task = phases[indexPath.section].tasks[indexPath.row]
         let cell = tableView.dequeueReusableCell(withIdentifier: "todoTask")
             ?? UITableViewCell(style: .subtitle, reuseIdentifier: "todoTask")
-        var content = cell.defaultContentConfiguration()
+        var content = cell.defaultContentConfiguration().themed()
         content.text = task.content
         content.textProperties.numberOfLines = 0
-        content.textProperties.color = task.status == "in_progress" ? .label : .secondaryLabel
+        content.textProperties.color = task.status == "in_progress" ? .themeLabel : .themeSecondaryLabel
         content.textProperties.font = task.status == "in_progress" ? MobileStyle.emphasis : MobileStyle.body
         if !task.blocker.isEmpty { content.secondaryText = "Blocked: " + task.blocker }
         content.secondaryTextProperties.font = MobileStyle.summary
@@ -97,9 +97,9 @@ final class JobOutputViewController: UIViewController {
     private var lastJob: JobDetail?
     private weak var transcript: SubagentTranscriptViewController?
     private let openTranscript = UIButton(type: .system)
-    private let header = UILabel()
+    private let header = UILabel.themed()
     private let stateIcon = UIImageView()
-    private let output = UITextView()
+    private let output = UITextView.themed()
     private let elapsed = ElapsedLabel()
     private let stopSpinner = UIActivityIndicatorView(style: .medium)
     private var stopItems: [UIBarButtonItem] = []
@@ -118,11 +118,11 @@ final class JobOutputViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         header.numberOfLines = 0
         header.font = MobileStyle.summary
         header.adjustsFontForContentSizeCategory = true
-        header.textColor = .secondaryLabel
+        header.textColor = .themeSecondaryLabel
         header.accessibilityIdentifier = "jobHeader"
         stateIcon.contentMode = .center
         stateIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .body)
@@ -134,7 +134,7 @@ final class JobOutputViewController: UIViewController {
         let summary = UIStackView(arrangedSubviews: [stateIcon, facts])
         summary.alignment = .top
         summary.spacing = 10
-        let outputLabel = UILabel()
+        let outputLabel = UILabel.themed()
         outputLabel.text = lastJob?.isSubagent == true ? "Result" : "Output"
         outputLabel.font = MobileStyle.heading
         outputLabel.adjustsFontForContentSizeCategory = true
@@ -143,7 +143,7 @@ final class JobOutputViewController: UIViewController {
         output.font = MobileStyle.code
         output.adjustsFontForContentSizeCategory = true
         output.alwaysBounceVertical = true
-        output.backgroundColor = .secondarySystemBackground
+        output.backgroundColor = .themeSurface
         output.layer.cornerRadius = 10
         output.textContainerInset = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
         output.accessibilityIdentifier = "jobOutput"
@@ -181,7 +181,7 @@ final class JobOutputViewController: UIViewController {
             guard let self else { return }
             confirmStopJob(name, model: model, stops: stops, from: self)
         })
-        stop.tintColor = .systemRed
+        stop.tintColor = .themeRed
         stop.accessibilityIdentifier = "stopJob"
         stopSpinner.hidesWhenStopped = true
         stopSpinner.isAccessibilityElement = true
@@ -247,11 +247,11 @@ extension JobDetail {
 
 func jobStatusSymbol(_ job: JobDetail) -> (name: String, color: UIColor) {
     switch job.state {
-    case "queued": return ("clock", .tertiaryLabel)
+    case "queued": return ("clock", .themeTertiaryLabel)
     case "running": return ("circle.dotted.circle", .tintColor)
-    case "done": return ("checkmark.circle", .systemGreen)
-    case "failed": return ("xmark.circle", .systemRed)
-    default: return ("circle", .secondaryLabel)
+    case "done": return ("checkmark.circle", .themeGreen)
+    case "failed": return ("xmark.circle", .themeRed)
+    default: return ("circle", .themeSecondaryLabel)
     }
 }
 

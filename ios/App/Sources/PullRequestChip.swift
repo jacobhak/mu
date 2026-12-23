@@ -22,7 +22,7 @@ struct LinkedPrBadge {
 
     var title: String { "#\(link.number)" }
     var symbol: String { state?.symbol ?? "arrow.triangle.pull" }
-    var color: UIColor { state?.color ?? .secondaryLabel }
+    var color: UIColor { state?.color ?? .themeSecondaryLabel }
     var label: String { "Pull request \(link.number), \(state?.text.lowercased() ?? "status unknown")" }
 }
 
@@ -125,13 +125,13 @@ final class PullRequestChip: UIButton {
     private func draw() {
         guard let link = links.last else { return }
         let badge = LinkedPrBadge(link: link, state: prState)
-        var configuration = UIButton.Configuration.gray()
+        var configuration = UIButton.Configuration.themedGray()
         configuration.title = badge.title
         configuration.image = UIImage(systemName: badge.symbol)
         configuration.imagePadding = 4
         configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(font: MobileStyle.summary)
         configuration.imageColorTransformer = UIConfigurationColorTransformer { _ in badge.color }
-        configuration.baseForegroundColor = .label
+        configuration.baseForegroundColor = .themeLabel
         configuration.cornerStyle = .capsule
         configuration.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
         configuration.titleLineBreakMode = .byClipping

@@ -331,7 +331,7 @@ fn mobile_status(cap: Capability) -> MobileStatus {
         },
         Capability::AppearanceAndTextSize => Supported {
             proof: Proof::UiTest("SettingsDeviceUITests.testAppearanceChoicesAreAccessibleAndPersist"),
-            note: "System/Light/Dark/Custom appearance and 3 text-size steps saved on device.",
+            note: "System/Light/Dark/Tokyo Night/Custom appearance and 3 text-size steps saved on device.",
         },
         Capability::HardwareShortcuts => Supported {
             proof: Proof::UiTest("SettingsDeviceUITests.testHardwareShortcutCanBeReassignedAndUsedAfterRelaunch"),

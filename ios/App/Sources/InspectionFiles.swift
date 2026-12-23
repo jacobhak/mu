@@ -76,12 +76,12 @@ final class InspectionFilesController: InspectionTableController {
         let entry = entries[indexPath.row]
         let cell = tableView.dequeueReusableCell(withIdentifier: "outlineEntry")
             ?? UITableViewCell(style: .default, reuseIdentifier: "outlineEntry")
-        var content = cell.defaultContentConfiguration()
+        var content = cell.defaultContentConfiguration().themed()
         content.text = entry.name
         content.textProperties.font = MobileStyle.body
         content.textProperties.numberOfLines = 0
         content.image = UIImage(systemName: entry.dir ? "folder" : "doc")
-        content.imageProperties.tintColor = .secondaryLabel
+        content.imageProperties.tintColor = .themeSecondaryLabel
         content.imageProperties.reservedLayoutSize = CGSize(width: 22, height: 22)
         content.directionalLayoutMargins = .init(top: 14, leading: 16, bottom: 14, trailing: 16)
         cell.contentConfiguration = content
@@ -106,9 +106,9 @@ final class InspectionFileController: UIViewController {
     private let path: String
     private let model: SessionModel
     private let line: Int?
-    private let textView = UITextView()
+    private let textView = UITextView.themed()
     private let preview = UIImageView()
-    private let status = UILabel()
+    private let status = UILabel.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let retry = UIButton(type: .system)
     private var knownSize: UInt64?
@@ -124,7 +124,7 @@ final class InspectionFileController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         navigationItem.rightBarButtonItems = [
             downloadItem("square.and.arrow.up", "Share", "fileShareButton", #selector(shareFile(_:))),
             downloadItem("eye", "Open in Quick Look", "fileOpenButton", #selector(openFile(_:))),
@@ -143,7 +143,7 @@ final class InspectionFileController: UIViewController {
         status.font = MobileStyle.body
         status.adjustsFontForContentSizeCategory = true
         status.textAlignment = .center
-        status.textColor = .secondaryLabel
+        status.textColor = .themeSecondaryLabel
         status.accessibilityIdentifier = "inspectionFileStatus"
         retry.setTitle("Retry", for: .normal)
         retry.titleLabel?.font = MobileStyle.emphasis

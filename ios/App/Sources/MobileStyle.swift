@@ -8,14 +8,14 @@ enum MobileStyle {
     static var secondary: UIFont { font(15) }
     static var code: UIFont { font(16, monospaced: true) }
 
-    static var transcriptBackground: UIColor { DeviceAppearance.customPalette?.background.color ?? .systemBackground }
+    static var transcriptBackground: UIColor { DeviceAppearance.customPalette?.background.color ?? .themeBackground }
 
     static func sectionLabel(_ text: String, footer: Bool = false) -> UITableViewHeaderFooterView {
         let view = UITableViewHeaderFooterView(reuseIdentifier: nil)
-        let label = UILabel()
+        let label = UILabel.themed()
         label.text = text
         label.font = footer ? secondary : emphasis
-        label.textColor = .secondaryLabel
+        label.textColor = .themeSecondaryLabel
         label.adjustsFontForContentSizeCategory = true
         label.numberOfLines = 0
         if !footer { label.accessibilityTraits.insert(.header) }
@@ -152,7 +152,7 @@ final class ElapsedLabel: UILabel {
         super.init(frame: frame)
         refreshFont()
         adjustsFontForContentSizeCategory = true
-        textColor = .secondaryLabel
+        textColor = .themeSecondaryLabel
         numberOfLines = 0
         isAccessibilityElement = true
         isHidden = true

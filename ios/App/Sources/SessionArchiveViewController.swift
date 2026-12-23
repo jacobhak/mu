@@ -1,6 +1,6 @@
 import UIKit
 
-final class SessionArchiveViewController: UITableViewController, UISearchResultsUpdating {
+final class SessionArchiveViewController: ThemedTableViewController, UISearchResultsUpdating {
     private var query: String
     private let loadRecent: (@escaping (Result<Overview, Error>) -> Void) -> Void
     private let onOpen: (Agent) -> Void
@@ -182,7 +182,7 @@ final class SessionArchiveViewController: UITableViewController, UISearchResults
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "archiveRow", for: indexPath)
-        var content = cell.defaultContentConfiguration()
+        var content = cell.defaultContentConfiguration().themed()
         content.textProperties.font = MobileStyle.heading
         content.secondaryTextProperties.font = MobileStyle.secondary
         let progress: String?

@@ -20,7 +20,7 @@ final class InspectionReviewController: InspectionTableController {
     private let previousButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
     private let quoteButton = UIButton(type: .system)
-    private let summary = UILabel()
+    private let summary = UILabel.themed()
 
     init(agent: Agent, model: SessionModel, feedback: ((String) -> Void)?) {
         self.agent = agent
@@ -77,7 +77,7 @@ final class InspectionReviewController: InspectionTableController {
         bar.addArrangedSubview(previousButton)
         bar.addArrangedSubview(nextButton)
         if feedback != nil { bar.addArrangedSubview(quoteButton) }
-        bar.backgroundColor = .secondarySystemBackground
+        bar.backgroundColor = .themeSurface
         bar.layer.cornerRadius = 10
         bar.layer.zPosition = 10
         bar.isHidden = true
@@ -135,13 +135,13 @@ final class InspectionReviewController: InspectionTableController {
     }
 
     private func counts(_ plus: UInt64, _ minus: UInt64) -> NSAttributedString {
-        let text = NSMutableAttributedString(string: "+\(plus)", attributes: [.foregroundColor: UIColor.systemGreen])
-        text.append(NSAttributedString(string: "  −\(minus)", attributes: [.foregroundColor: UIColor.systemRed]))
+        let text = NSMutableAttributedString(string: "+\(plus)", attributes: [.foregroundColor: UIColor.themeGreen])
+        text.append(NSAttributedString(string: "  −\(minus)", attributes: [.foregroundColor: UIColor.themeRed]))
         return text
     }
 
     private func showSummary(_ review: Review) {
-        let text = NSMutableAttributedString(string: review.scope + "  ", attributes: [.foregroundColor: UIColor.secondaryLabel])
+        let text = NSMutableAttributedString(string: review.scope + "  ", attributes: [.foregroundColor: UIColor.themeSecondaryLabel])
         text.append(counts(review.files.reduce(0) { $0 + $1.plus }, review.files.reduce(0) { $0 + $1.minus }))
         summary.attributedText = text
         layoutSummary()
@@ -197,18 +197,18 @@ final class InspectionReviewController: InspectionTableController {
         let open = unfolded[file.path] != nil
         let icon = UIImageView(image: UIImage(systemName: open ? "chevron.down" : "chevron.right"))
         icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .subheadline, scale: .small)
-        icon.tintColor = .secondaryLabel
+        icon.tintColor = .themeSecondaryLabel
         icon.contentMode = .center
-        let path = UILabel()
+        let path = UILabel.themed()
         path.font = inspectionCodeFont()
         path.adjustsFontForContentSizeCategory = true
         path.lineBreakMode = .byTruncatingHead
         path.text = file.path
         path.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let totals = UILabel()
+        let totals = UILabel.themed()
         totals.font = MobileStyle.secondary
         totals.adjustsFontForContentSizeCategory = true
-        totals.textColor = .secondaryLabel
+        totals.textColor = .themeSecondaryLabel
         if file.binary { totals.text = "Binary" } else { totals.attributedText = counts(file.plus, file.minus) }
         let name = UIStackView(arrangedSubviews: [icon, path])
         name.alignment = .center
@@ -228,7 +228,7 @@ final class InspectionReviewController: InspectionTableController {
             row.trailingAnchor.constraint(equalTo: button.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             row.centerYAnchor.constraint(equalTo: button.centerYAnchor),
         ])
-        button.backgroundColor = open ? .secondarySystemBackground : .systemBackground
+        button.backgroundColor = open ? .themeSurface : .themeBackground
         button.accessibilityIdentifier = "reviewFile.\(file.path)"
         button.accessibilityLabel = file.path
         button.accessibilityValue = "\(open ? "Expanded" : "Collapsed"), \(file.binary ? "binary" : "\(file.plus) additions, \(file.minus) deletions")"
@@ -364,8 +364,8 @@ final class InspectionReviewController: InspectionTableController {
 
 private final class DiffCell: UITableViewCell {
     static let reuse = "diff"
-    private let number = UILabel()
-    private let label = UILabel()
+    private let number = UILabel.themed()
+    private let label = UILabel.themed()
     private lazy var touchHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
     private lazy var gutterWidth = number.widthAnchor.constraint(equalToConstant: 0)
 
@@ -409,18 +409,18 @@ private final class DiffCell: UITableViewCell {
     func configure(_ line: DiffLine, picked: Bool) {
         let marker: String
         switch line.kind {
-        case .add: marker = "+"; contentView.backgroundColor = .systemGreen.withAlphaComponent(0.18)
-        case .del: marker = "−"; contentView.backgroundColor = .systemRed.withAlphaComponent(0.18)
-        case .hunk: marker = ""; contentView.backgroundColor = .systemBlue.withAlphaComponent(0.12)
+        case .add: marker = "+"; contentView.backgroundColor = .themeGreen.withAlphaComponent(0.18)
+        case .del: marker = "−"; contentView.backgroundColor = .themeRed.withAlphaComponent(0.18)
+        case .hunk: marker = ""; contentView.backgroundColor = .themeBlue.withAlphaComponent(0.12)
         case .meta, .note: marker = ""; contentView.backgroundColor = nil
         case .context: marker = " "; contentView.backgroundColor = nil
         }
         let shown = line.newLine ?? line.oldLine
         touchHeight.isActive = shown != nil
         number.text = shown.map { marker.trimmingCharacters(in: .whitespaces) + String($0) }
-        number.textColor = line.kind == .add ? .systemGreen : line.kind == .del ? .systemRed : .secondaryLabel
+        number.textColor = line.kind == .add ? .themeGreen : line.kind == .del ? .themeRed : .themeSecondaryLabel
         label.text = line.text
-        label.textColor = line.kind == .meta || line.kind == .note || line.kind == .hunk ? .secondaryLabel : .label
+        label.textColor = line.kind == .meta || line.kind == .note || line.kind == .hunk ? .themeSecondaryLabel : .themeLabel
         if picked { contentView.backgroundColor = .tintColor.withAlphaComponent(0.25) }
         isAccessibilityElement = true
         accessibilityIdentifier = "diffLine"

@@ -52,14 +52,14 @@ private struct PRDiffTone {
         let plain = MobileStyle.font(14, monospaced: true)
         switch kind {
         case .added:
-            self.init(UIColor.systemGreen.withAlphaComponent(0.18), .systemGreen, .label, plain)
+            self.init(UIColor.themeGreen.withAlphaComponent(0.18), .themeGreen, .themeLabel, plain)
         case .removed:
-            self.init(UIColor.systemRed.withAlphaComponent(0.18), .systemRed, .label, plain)
+            self.init(UIColor.themeRed.withAlphaComponent(0.18), .themeRed, .themeLabel, plain)
         case .hunk, .note:
-            self.init(.secondarySystemBackground, .secondaryLabel, .secondaryLabel,
+            self.init(.themeSurface, .themeSecondaryLabel, .themeSecondaryLabel,
                       MobileStyle.font(13, weight: .semibold, monospaced: true))
         case .context:
-            self.init(nil, .secondaryLabel, .label, plain)
+            self.init(nil, .themeSecondaryLabel, .themeLabel, plain)
         }
     }
 
@@ -75,7 +75,7 @@ private func gutterButton() -> UIButton {
     let button = UIButton(type: .system)
     var configuration = UIButton.Configuration.plain()
     configuration.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
-    configuration.baseForegroundColor = .secondaryLabel
+    configuration.baseForegroundColor = .themeSecondaryLabel
     configuration.titleLineBreakMode = .byClipping
     configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
         var attributes = attributes
@@ -87,7 +87,7 @@ private func gutterButton() -> UIButton {
 }
 
 private func signLabel() -> UILabel {
-    let sign = UILabel()
+    let sign = UILabel.themed()
     sign.font = MobileStyle.font(14, weight: .semibold, monospaced: true)
     sign.adjustsFontForContentSizeCategory = true
     sign.setContentHuggingPriority(.required, for: .horizontal)
@@ -96,7 +96,7 @@ private func signLabel() -> UILabel {
 }
 
 private func codeLabel(wrap: Bool) -> UILabel {
-    let code = UILabel()
+    let code = UILabel.themed()
     code.adjustsFontForContentSizeCategory = true
     code.numberOfLines = wrap ? 0 : 1
     code.lineBreakMode = wrap ? .byCharWrapping : .byClipping
@@ -264,7 +264,7 @@ private final class PRDiffHalf: UIView {
         guard let line else {
             code.attributedText = nil
             sign.text = nil
-            backgroundColor = .secondarySystemBackground
+            backgroundColor = .themeSurface
             return
         }
         let tone = PRDiffTone(line.kind)
@@ -286,7 +286,7 @@ final class PRDiffSplitCell: UITableViewCell {
         selectionStyle = .none
         backgroundColor = .clear
         let divider = UIView()
-        divider.backgroundColor = .separator
+        divider.backgroundColor = .themeSeparator
         for view in [left, divider, right] {
             view.translatesAutoresizingMaskIntoConstraints = false
             contentView.addSubview(view)
@@ -327,7 +327,7 @@ final class PRDiffSplitCell: UITableViewCell {
 
 final class PRDiffBlockCell: UITableViewCell {
     private let box = UIView()
-    private let label = UILabel()
+    private let label = UILabel.themed()
     private var pending = false
     private var current = false
 
@@ -373,8 +373,8 @@ final class PRDiffBlockCell: UITableViewCell {
     }
 
     private func applyColors() {
-        box.backgroundColor = pending ? UIColor.systemYellow.withAlphaComponent(0.16) : .tertiarySystemBackground
-        let border: UIColor = current ? tintColor : pending ? .systemOrange : .separator
+        box.backgroundColor = pending ? UIColor.themeYellow.withAlphaComponent(0.16) : .themeInset
+        let border: UIColor = current ? tintColor : pending ? .themeOrange : .themeSeparator
         box.layer.borderWidth = current ? 3 : 1
         box.layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
     }

@@ -88,7 +88,7 @@ private final class MoveProgressViewController: UIViewController {
         view.backgroundColor = UIColor.black.withAlphaComponent(0.35)
         let spinner = UIActivityIndicatorView(style: .large)
         spinner.startAnimating()
-        let label = UILabel()
+        let label = UILabel.themed()
         label.text = text
         label.font = MobileStyle.emphasis
         label.adjustsFontForContentSizeCategory = true
@@ -101,7 +101,7 @@ private final class MoveProgressViewController: UIViewController {
         stack.alignment = .center
         stack.layoutMargins = UIEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
         stack.isLayoutMarginsRelativeArrangement = true
-        stack.backgroundColor = .secondarySystemBackground
+        stack.backgroundColor = .themeSurface
         stack.layer.cornerRadius = 16
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)

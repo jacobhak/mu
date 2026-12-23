@@ -70,7 +70,7 @@ final class PullRequestDetailController: PullRequestFormController {
         if !found.labels.isEmpty { overview.append([PrPart("Labels: " + found.labels.joined(separator: ", "))]) }
         if !found.assignees.isEmpty { overview.append([PrPart("Assigned: " + found.assignees.joined(separator: ", "))]) }
         if (!canManage || found.actions.mergeBlocked == nil), let merge = Self.mergeText(summary.mergeable) {
-            overview.append([PrPart(merge, symbol: "exclamationmark.triangle", color: .systemOrange)])
+            overview.append([PrPart(merge, symbol: "exclamationmark.triangle", color: .themeOrange)])
         }
         decorations["prTitle"] = PrDecor(lines: overview)
         var top = [AccountsFormRow(title: summary.title, value: prPlain(overview), identifier: "prTitle")]
@@ -152,8 +152,8 @@ final class PullRequestDetailController: PullRequestFormController {
                 if thread.omittedComments > 0 { lines.append("\(thread.omittedComments) more comments not shown") }
                 lines += thread.comments.map { "\($0.author): \($0.body)" }
                 decorations[id] = thread.resolved
-                    ? PrDecor(symbol: "checkmark.circle", color: .systemGreen)
-                    : PrDecor(symbol: "bubble.left.and.bubble.right", color: .systemOrange)
+                    ? PrDecor(symbol: "checkmark.circle", color: .themeGreen)
+                    : PrDecor(symbol: "bubble.left.and.bubble.right", color: .themeOrange)
                 let title = thread.line.map { "\(thread.path):\($0)" } ?? thread.path
                 return AccountsFormRow(title: title, value: lines.joined(separator: "\n"), identifier: id, kind: .disclosure) { [weak self] in
                     self?.threadActions(thread)
@@ -227,10 +227,10 @@ final class PullRequestDetailController: PullRequestFormController {
 
     private static func checkPart(_ state: PrCheckState) -> PrPart {
         switch state {
-        case .failure: PrPart("Failed", symbol: "xmark.circle.fill", color: .systemRed)
-        case .cancelled: PrPart("Cancelled", symbol: "slash.circle", color: .systemOrange)
-        case .pending: PrPart("Running", symbol: "clock", color: .systemOrange)
-        case .success: PrPart("Passed", symbol: "checkmark.circle.fill", color: .systemGreen)
+        case .failure: PrPart("Failed", symbol: "xmark.circle.fill", color: .themeRed)
+        case .cancelled: PrPart("Cancelled", symbol: "slash.circle", color: .themeOrange)
+        case .pending: PrPart("Running", symbol: "clock", color: .themeOrange)
+        case .success: PrPart("Passed", symbol: "checkmark.circle.fill", color: .themeGreen)
         case .neutral: PrPart("Neutral", symbol: "minus.circle")
         case .skipped: PrPart("Skipped", symbol: "arrowshape.turn.up.right.circle")
         }
@@ -238,8 +238,8 @@ final class PullRequestDetailController: PullRequestFormController {
 
     private static func verdictPart(_ verdict: PrVerdict) -> PrPart {
         switch verdict {
-        case .approved: PrPart("Approved", symbol: "checkmark.seal.fill", color: .systemGreen)
-        case .changesRequested: PrPart("Changes requested", symbol: "exclamationmark.bubble.fill", color: .systemRed)
+        case .approved: PrPart("Approved", symbol: "checkmark.seal.fill", color: .themeGreen)
+        case .changesRequested: PrPart("Changes requested", symbol: "exclamationmark.bubble.fill", color: .themeRed)
         case .commented: PrPart("Commented", symbol: "text.bubble")
         case .dismissed: PrPart("Dismissed", symbol: "xmark.circle")
         }
@@ -318,8 +318,8 @@ final class PullRequestDetailController: PullRequestFormController {
 final class PullRequestReviewController: UIViewController {
     private let host: SettingsHost
     private let detail: PullRequestDetail
-    private let note = UITextView()
-    private let problem = UILabel()
+    private let note = UITextView.themed()
+    private let problem = UILabel.themed()
 
     init(host: SettingsHost, detail: PullRequestDetail) {
         self.host = host
@@ -332,9 +332,9 @@ final class PullRequestReviewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = .themeGroupedBackground
 
-        let explanation = label(MobileStyle.body, color: .label)
+        let explanation = label(MobileStyle.body, color: .themeLabel)
         explanation.accessibilityIdentifier = "prReviewExplanation"
         var text = detail.viewerIsAuthor
             ? "You cannot approve or request changes on your own pull request. You can still submit a comment review."
@@ -344,7 +344,7 @@ final class PullRequestReviewController: UIViewController {
             : " Your \(detail.pending.count) pending comment\(detail.pending.count == 1 ? "" : "s") will be submitted with it."
         explanation.text = text
 
-        let noteTitle = label(MobileStyle.emphasis, color: .secondaryLabel)
+        let noteTitle = label(MobileStyle.emphasis, color: .themeSecondaryLabel)
         noteTitle.text = "Note"
         noteTitle.accessibilityTraits.insert(.header)
 
@@ -352,7 +352,7 @@ final class PullRequestReviewController: UIViewController {
         note.adjustsFontForContentSizeCategory = true
         note.isScrollEnabled = false
         note.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
-        note.backgroundColor = .secondarySystemGroupedBackground
+        note.backgroundColor = .themeGroupedSurface
         note.layer.cornerRadius = 10
         note.accessibilityIdentifier = "prReviewNote"
         note.accessibilityLabel = "Review note"
@@ -360,7 +360,7 @@ final class PullRequestReviewController: UIViewController {
 
         problem.font = MobileStyle.summary
         problem.adjustsFontForContentSizeCategory = true
-        problem.textColor = .systemRed
+        problem.textColor = .themeRed
         problem.numberOfLines = 0
         problem.isHidden = true
         problem.accessibilityIdentifier = "prReviewProblem"
@@ -408,7 +408,7 @@ final class PullRequestReviewController: UIViewController {
     }
 
     private func label(_ font: UIFont, color: UIColor) -> UILabel {
-        let label = UILabel()
+        let label = UILabel.themed()
         label.font = font
         label.textColor = color
         label.adjustsFontForContentSizeCategory = true
@@ -417,7 +417,7 @@ final class PullRequestReviewController: UIViewController {
     }
 
     private func button(_ title: String, _ symbol: String, _ id: String, enabled: Bool, _ go: @escaping () -> Void) -> UIButton {
-        var configuration = UIButton.Configuration.filled()
+        var configuration = UIButton.Configuration.themedFilled()
         configuration.title = title
         configuration.image = UIImage(systemName: symbol)
         configuration.imagePadding = 8

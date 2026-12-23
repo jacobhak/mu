@@ -29,8 +29,8 @@ final class TerminalEntry {
         var config = needsInput ? UIButton.Configuration.tinted() : UIButton.Configuration.plain()
         config.image = UIImage(systemName: "terminal")
         config.imagePadding = 8
-        config.baseForegroundColor = needsInput ? .systemOrange : .secondaryLabel
-        config.baseBackgroundColor = needsInput ? .systemOrange : nil
+        config.baseForegroundColor = needsInput ? .themeOrange : .themeSecondaryLabel
+        config.baseBackgroundColor = needsInput ? .themeOrange : nil
         config.title = t.closed ? "Terminal ended" : needsInput ? "Terminal needs input" : "Terminal"
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
             var attrs = attrs
@@ -59,14 +59,14 @@ final class TerminalEntry {
 
 /// The program's screen as a monospaced grid, with the keys a terminal needs beside the system keyboard.
 final class TerminalViewController: UIViewController {
-    private static let background = UIColor(white: 0.07, alpha: 1)
-    private static let foreground = UIColor(white: 0.9, alpha: 1)
+    private static let background = UIColor.themeTerminal
+    private static let foreground = UIColor.themeTerminalText
 
     private let model: SessionModel
-    private let screen = UITextView()
+    private let screen = UITextView.themed()
     private let input = TerminalInputView()
-    private let status = UILabel()
-    private let sizeLabel = UILabel()
+    private let status = UILabel.themed()
+    private let sizeLabel = UILabel.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let keys = TerminalKeyBar()
     private var state: TerminalState?
@@ -109,13 +109,13 @@ final class TerminalViewController: UIViewController {
         spinner.accessibilityIdentifier = "terminalActivity"
         status.font = MobileStyle.secondary
         status.adjustsFontForContentSizeCategory = true
-        status.textColor = .secondaryLabel
+        status.textColor = .themeSecondaryLabel
         status.numberOfLines = 2
         status.accessibilityIdentifier = "terminalStatus"
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         sizeLabel.font = MobileStyle.secondary
         sizeLabel.adjustsFontForContentSizeCategory = true
-        sizeLabel.textColor = .tertiaryLabel
+        sizeLabel.textColor = .themeTertiaryLabel
         sizeLabel.accessibilityIdentifier = "terminalSize"
         sizeLabel.setContentHuggingPriority(.required, for: .horizontal)
         sizeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -250,7 +250,7 @@ final class TerminalViewController: UIViewController {
         if t.closing || offline { spinner.startAnimating() } else { spinner.stopAnimating() }
         let message = notice ?? (t.status.isEmpty ? (t.waiting ? "Waiting for your input" : "") : t.status)
         status.text = message
-        status.textColor = notice == nil ? .secondaryLabel : .systemOrange
+        status.textColor = notice == nil ? .themeSecondaryLabel : .themeOrange
         let text = Self.text(t, font: font, lineHeight: lineHeight)
         if screen.attributedText != text { screen.attributedText = text }
         screen.accessibilityValue = t.screen
@@ -469,7 +469,7 @@ final class TerminalKeyBar: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor(white: 0.13, alpha: 1)
+        backgroundColor = .themeTerminalBar
         let stack = UIStackView()
         stack.spacing = 6
         stack.isLayoutMarginsRelativeArrangement = true
@@ -494,7 +494,7 @@ final class TerminalKeyBar: UIView {
         ]
         for (title, label, id, action) in entries {
             let button = id == "terminalKeyCtrl" ? control : UIButton(type: .system)
-            var config = UIButton.Configuration.gray()
+            var config = UIButton.Configuration.themedGray()
             if id == "terminalKeyKeyboard" {
                 config.image = UIImage(systemName: "keyboard.chevron.compact.down")
             } else {

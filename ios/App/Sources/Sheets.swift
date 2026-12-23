@@ -12,7 +12,7 @@ struct PickerItem {
 
 /// A searchable list in a native sheet: models, commands and queued messages. It shows what the host listed, all of
 /// it; typing narrows it, and Return in the search field picks the first match.
-final class PickerViewController: UITableViewController, UISearchBarDelegate, UISearchResultsUpdating {
+final class PickerViewController: ThemedTableViewController, UISearchBarDelegate, UISearchResultsUpdating {
     private var all: [PickerItem]
     private var shown: [PickerItem]
     private var query = ""
@@ -67,7 +67,6 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         tableView.cellLayoutMarginsFollowReadableWidth = true
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 52
-        tableView.separatorColor = .separator
         navigationItem.largeTitleDisplayMode = .never
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "Close", primaryAction: UIAction { [weak self] _ in self?.close() })
@@ -134,11 +133,11 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
             tableView.backgroundView = spinner
             return
         }
-        let label = UILabel()
+        let label = UILabel.themed()
         label.text = message ?? (shown.isEmpty ? (query.isEmpty ? emptyText : "No \(noun) match “\(query)”") : nil)
         label.numberOfLines = 0
         label.textAlignment = .natural
-        label.textColor = .secondaryLabel
+        label.textColor = .themeSecondaryLabel
         label.font = MobileStyle.body
         label.adjustsFontForContentSizeCategory = true
         label.accessibilityIdentifier = "pickerEmpty"
@@ -181,7 +180,7 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let item = shown[indexPath.row]
         let cell = tableView.dequeueReusableCell(withIdentifier: "item", for: indexPath)
-        var content = cell.defaultContentConfiguration()
+        var content = cell.defaultContentConfiguration().themed()
         content.text = item.title
         content.secondaryText = item.subtitle.isEmpty ? nil : item.subtitle
         content.textProperties.font = MobileStyle.body
@@ -190,19 +189,17 @@ final class PickerViewController: UITableViewController, UISearchBarDelegate, UI
         content.secondaryTextProperties.font = MobileStyle.secondary
         content.secondaryTextProperties.adjustsFontForContentSizeCategory = true
         content.secondaryTextProperties.numberOfLines = 0
-        content.secondaryTextProperties.color = .secondaryLabel
-        content.textProperties.color = item.enabled ? .label : .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
+        content.textProperties.color = item.enabled ? .themeLabel : .themeSecondaryLabel
         content.directionalLayoutMargins = .init(top: 15, leading: 18, bottom: 15, trailing: 18)
         content.textToSecondaryTextVerticalPadding = 4
-        content.imageProperties.tintColor = .secondaryLabel
+        content.imageProperties.tintColor = .themeSecondaryLabel
         if let symbol = item.symbol { content.image = UIImage(systemName: symbol) }
         let canPick = selectable && item.enabled
-        var background = UIBackgroundConfiguration.listCell()
-        background.backgroundColor = item.selected ? .tertiarySystemFill : .clear
         cell.contentConfiguration = content
-        cell.backgroundConfiguration = background
+        cell.applyThemeBackground(item.selected ? .themeFill : .clear)
         cell.accessoryType = item.selected ? .checkmark : .none
-        cell.tintColor = .secondaryLabel
+        cell.tintColor = .themeSecondaryLabel
         cell.selectionStyle = canPick ? .default : .none
         cell.accessibilityIdentifier = "pick-\(item.id)"
         cell.accessibilityTraits = canPick ? .button : (selectable ? [.button, .notEnabled] : .staticText)
@@ -271,12 +268,12 @@ final class TextSheetViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         view.directionalLayoutMargins = .init(top: 0, leading: 18, bottom: 0, trailing: 18)
-        let body = UITextView()
+        let body = UITextView.themed()
         body.isEditable = false
         body.alwaysBounceVertical = true
-        body.backgroundColor = .secondarySystemBackground
+        body.backgroundColor = .themeSurface
         body.layer.cornerRadius = 12
         body.layer.cornerCurve = .continuous
         body.font = MobileStyle.code
@@ -301,7 +298,7 @@ final class TextSheetViewController: UIViewController {
             })
             item.isEnabled = action.enabled
             item.accessibilityIdentifier = action.identifier
-            if action.destructive { item.tintColor = .systemRed }
+            if action.destructive { item.tintColor = .themeRed }
             return item
         }
         if let primary = items.first {
@@ -328,9 +325,10 @@ final class ComposerEditorViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         view.directionalLayoutMargins = .init(top: 0, leading: 18, bottom: 0, trailing: 18)
-        editor.backgroundColor = .secondarySystemBackground
+        editor.backgroundColor = .themeSurface
+        editor.textColor = .themeLabel
         editor.layer.cornerRadius = 12
         editor.layer.cornerCurve = .continuous
         editor.font = MobileStyle.body
@@ -414,7 +412,7 @@ final class QuestionSheetViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         view.accessibilityIdentifier = "questionSheet"
         dock.removeFromSuperview()
         dock.setExpanded(true)

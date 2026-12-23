@@ -105,7 +105,7 @@ private final class JobInspectionCell: UITableViewCell {
     required init?(coder: NSCoder) { fatalError() }
 
     func configure(_ job: JobDetail, clock: ElapsedClock, stopping: Bool, stopFailure: String?) {
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = job.name
         content.textProperties.font = MobileStyle.heading
         content.textProperties.numberOfLines = 0
@@ -113,7 +113,7 @@ private final class JobInspectionCell: UITableViewCell {
         content.secondaryText = [facts, stopFailure].compactMap { $0 }.joined(separator: "\n")
         content.secondaryTextProperties.font = MobileStyle.summary
         content.secondaryTextProperties.numberOfLines = 0
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         content.textToSecondaryTextVerticalPadding = 4
         content.directionalLayoutMargins = .zero
         let symbol = jobStatusSymbol(job)
@@ -130,7 +130,7 @@ private final class JobInspectionCell: UITableViewCell {
         } else {
             let symbolSize = UIImage.SymbolConfiguration(textStyle: .footnote, scale: .small)
             let chevron = UIImageView(image: UIImage(systemName: "chevron.forward", withConfiguration: symbolSize))
-            chevron.tintColor = .tertiaryLabel
+            chevron.tintColor = .themeTertiaryLabel
             chevron.contentMode = .center
             accessory = chevron
         }

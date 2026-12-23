@@ -28,7 +28,7 @@ private extension ScheduledPrompt {
     }
 }
 
-private final class ScheduleViewController: UITableViewController {
+private final class ScheduleViewController: ThemedTableViewController {
     private let client: MobileClient
     private let canMutate: () -> Bool
     private var rows: [ScheduledPrompt] = []
@@ -121,7 +121,7 @@ private final class ScheduleViewController: UITableViewController {
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         if rows.indices.contains(indexPath.row) {
             let row = rows[indexPath.row]
             content.text = row.prompt
@@ -145,13 +145,13 @@ private final class ScheduleViewController: UITableViewController {
     }
 }
 
-private final class ScheduleEditorController: UITableViewController, UITextFieldDelegate {
+private final class ScheduleEditorController: ThemedTableViewController, UITextFieldDelegate {
     private let client: MobileClient
     private let row: ScheduledPrompt?
     private let canMutate: () -> Bool
     private let saved: ([ScheduledPrompt]) -> Void
     private let delay = UITextField()
-    private let prompt = UITextView()
+    private let prompt = UITextView.themed()
     private var saving = false
     private let editable: Bool
 
@@ -235,9 +235,9 @@ private final class ScheduleEditorController: UITableViewController, UITextField
             ])
         } else {
             let pause = indexPath.row == 0
-            var content = cell.defaultContentConfiguration()
+            var content = cell.defaultContentConfiguration().themed()
             content.text = pause ? (row?.status == .paused ? "Resume" : "Pause") : "Remove Scheduled Prompt"
-            content.textProperties.color = pause ? view.tintColor : .systemRed
+            content.textProperties.color = pause ? view.tintColor : .themeRed
             cell.contentConfiguration = content
             cell.accessibilityIdentifier = pause ? "schedulePause" : "scheduleRemove"
             cell.accessibilityTraits.insert(.button)

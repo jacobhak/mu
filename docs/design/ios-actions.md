@@ -236,7 +236,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | /roles /modelset | SettingsUITests.testSettingsAliasesOpenTheirOwnScreens | Open separate model roles and model sets pages directly. |
 | settings.Models | SettingsModels.makeModelsSettings | Manage the profile's roles, fallbacks and model sets without opening a session. |
 | /theme | excluded | Open Appearance from Settings rather than invoking a slash command. |
-| settings.Appearance | SettingsDeviceUITests.testAppearanceChoicesAreAccessibleAndPersist | Choose system, light, dark or a custom transcript palette, and a text size that follows Dynamic Type. |
+| settings.Appearance | SettingsDeviceUITests.testAppearanceChoicesAreAccessibleAndPersist | Choose system, light, dark, Tokyo Night or a custom transcript palette, and a text size that follows Dynamic Type. |
 | /memory | SessionViewController.openAlias | Open Memory directly in host Settings. |
 | settings.Transcript | SettingsDeviceUITests.testTranscriptDefaultsUpdateAnOpenConversationAndSurviveRelaunch | Save work detail and thinking defaults on the device. |
 | settings.Notifications | SettingsDeviceUITests.testNotificationPreferencesPersistWithoutHidingDecisions | Configure foreground banners and haptics for waiting and finished turns. No background delivery. |

@@ -57,7 +57,8 @@ private struct PresentedChartView: View {
             }
         }
         .padding(12)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+        .background(Color(uiColor: .themeSurface), in: RoundedRectangle(cornerRadius: 14))
+        .themed()
     }
 
     private var height: CGFloat { min(280, max(125, CGFloat(chart.height) * 13)) }
@@ -134,7 +135,7 @@ private struct PresentedChartView: View {
     private var bars: some View {
         Chart(chart.bars.indices, id: \.self) { i in
             BarMark(x: .value("Value", chart.bars[i].value), y: .value("Category", String(i)))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Color(uiColor: .themeBlue))
                 .accessibilityLabel(chart.bars[i].label)
                 .accessibilityValue(chart.bars[i].value.formatted())
         }

@@ -189,13 +189,13 @@ private final class DownloadProgressViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         let spinner = UIActivityIndicatorView(style: .large)
         spinner.startAnimating()
         spinner.isAccessibilityElement = true
         spinner.accessibilityLabel = "Downloading file"
         spinner.accessibilityIdentifier = "fileDownloading"
-        let label = UILabel()
+        let label = UILabel.themed()
         label.text = detail
         label.font = MobileStyle.body
         label.adjustsFontForContentSizeCategory = true

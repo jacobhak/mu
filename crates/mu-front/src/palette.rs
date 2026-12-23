@@ -201,6 +201,10 @@ impl Palette {
         Self::bundled("tokyo-night").and_then(Result::ok).unwrap_or_default()
     }
 
+    pub fn color(&self, key: &str) -> Option<Rgb> {
+        self.rgb.get(key).copied()
+    }
+
     pub fn has(&self, key: &str) -> bool {
         self.rgb.contains_key(key)
     }

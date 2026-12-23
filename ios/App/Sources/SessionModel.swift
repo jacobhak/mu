@@ -185,10 +185,10 @@ struct PaneState: Equatable {
 
     var color: UIColor {
         switch kind {
-        case .waiting: return .systemOrange
-        case .running: return .systemBlue
-        case .idle: return .systemGreen
-        case .observing, .connecting, .detached: return .secondaryLabel
+        case .waiting: return .themeOrange
+        case .running: return .themeBlue
+        case .idle: return .themeGreen
+        case .observing, .connecting, .detached: return .themeSecondaryLabel
         }
     }
 }
@@ -237,10 +237,10 @@ extension AgentStatus {
     /// Color for the agent's listed state.
     var stateColor: UIColor {
         switch state {
-        case "waiting": return .systemOrange
-        case "running", "background": return .systemBlue
-        case "locked": return .systemRed
-        default: return .secondaryLabel
+        case "waiting": return .themeOrange
+        case "running", "background": return .themeBlue
+        case "locked": return .themeRed
+        default: return .themeSecondaryLabel
         }
     }
 }

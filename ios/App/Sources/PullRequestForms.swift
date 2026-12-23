@@ -24,7 +24,7 @@ class PullRequestScrollForm: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = .themeGroupedBackground
         stack.axis = .vertical
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -46,8 +46,8 @@ class PullRequestScrollForm: UIViewController {
         ])
     }
 
-    func label(_ text: String, font: UIFont = MobileStyle.body, color: UIColor = .label, identifier: String? = nil) -> UILabel {
-        let label = UILabel()
+    func label(_ text: String, font: UIFont = MobileStyle.body, color: UIColor = .themeLabel, identifier: String? = nil) -> UILabel {
+        let label = UILabel.themed()
         label.text = text
         label.font = font
         label.textColor = color
@@ -58,7 +58,7 @@ class PullRequestScrollForm: UIViewController {
     }
 
     func heading(_ text: String) -> UILabel {
-        let label = label(text, font: MobileStyle.emphasis, color: .secondaryLabel)
+        let label = label(text, font: MobileStyle.emphasis, color: .themeSecondaryLabel)
         label.accessibilityTraits.insert(.header)
         return label
     }
@@ -68,8 +68,8 @@ class PullRequestScrollForm: UIViewController {
         field.text = text
         field.font = MobileStyle.body
         field.adjustsFontForContentSizeCategory = true
-        field.borderStyle = .roundedRect
-        field.backgroundColor = .secondarySystemGroupedBackground
+        field.applyThemedBorder()
+        field.backgroundColor = .themeGroupedSurface
         field.accessibilityLabel = label
         field.accessibilityIdentifier = identifier
         field.smartQuotesType = .no
@@ -79,13 +79,13 @@ class PullRequestScrollForm: UIViewController {
     }
 
     func textView(_ text: String, label: String, identifier: String) -> UITextView {
-        let view = UITextView()
+        let view = UITextView.themed()
         view.text = text
         view.font = MobileStyle.body
         view.adjustsFontForContentSizeCategory = true
         view.isScrollEnabled = false
         view.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
-        view.backgroundColor = .secondarySystemGroupedBackground
+        view.backgroundColor = .themeGroupedSurface
         view.layer.cornerRadius = 10
         view.smartQuotesType = .no
         view.smartDashesType = .no
@@ -96,7 +96,7 @@ class PullRequestScrollForm: UIViewController {
     }
 
     func button(_ title: String, identifier: String, prominent: Bool = true, _ go: @escaping () -> Void) -> UIButton {
-        var configuration = prominent ? UIButton.Configuration.filled() : .tinted()
+        var configuration = prominent ? UIButton.Configuration.themedFilled() : .tinted()
         configuration.title = title
         configuration.buttonSize = .large
         configuration.titleLineBreakMode = .byWordWrapping
@@ -177,9 +177,9 @@ final class PullRequestMergeForm: PullRequestScrollForm {
         super.viewDidLoad()
         let actions = detail.actions
         let summary = detail.summary
-        stack.addArrangedSubview(label("\(summary.headRef) → \(summary.baseRef)", color: .secondaryLabel))
+        stack.addArrangedSubview(label("\(summary.headRef) → \(summary.baseRef)", color: .themeSecondaryLabel))
         if let why = actions.mergeBlocked {
-            stack.addArrangedSubview(label(why, font: MobileStyle.emphasis, color: .systemOrange, identifier: "prMergeBlocked"))
+            stack.addArrangedSubview(label(why, font: MobileStyle.emphasis, color: .themeOrange, identifier: "prMergeBlocked"))
         }
         if let method = actions.autoMerge {
             stack.addArrangedSubview(label("Auto-merge is on: \(prMethodName(method).lowercased())."))
@@ -249,7 +249,7 @@ final class PullRequestMergeForm: PullRequestScrollForm {
     }
 
     private func showMessage() {
-        var configuration = UIButton.Configuration.gray()
+        var configuration = UIButton.Configuration.themedGray()
         configuration.title = prMethodName(method)
         configuration.buttonSize = .large
         configuration.image = UIImage(systemName: "chevron.up.chevron.down")

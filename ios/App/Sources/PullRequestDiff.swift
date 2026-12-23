@@ -6,7 +6,7 @@ final class PullRequestDiffViewController: UIViewController, PullRequestDiffObse
     private let startFilename: String?
     private let files: PullRequestDiffFilesController
     private let spinner = UIActivityIndicatorView(style: .large)
-    private let failure = UILabel()
+    private let failure = UILabel.themed()
     private let retry = UIButton(type: .system)
     private let divider = UIView()
     private var pane: PullRequestFileDiffController?
@@ -67,14 +67,14 @@ final class PullRequestDiffViewController: UIViewController, PullRequestDiffObse
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         view.accessibilityIdentifier = "prDiff"
         spinner.translatesAutoresizingMaskIntoConstraints = false
         spinner.hidesWhenStopped = true
         spinner.accessibilityIdentifier = "prDiffLoading"
         failure.font = MobileStyle.body
         failure.adjustsFontForContentSizeCategory = true
-        failure.textColor = .secondaryLabel
+        failure.textColor = .themeSecondaryLabel
         failure.numberOfLines = 0
         failure.textAlignment = .center
         failure.accessibilityIdentifier = "prDiffError"
@@ -89,7 +89,7 @@ final class PullRequestDiffViewController: UIViewController, PullRequestDiffObse
         stack.isHidden = true
         stack.tag = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
-        divider.backgroundColor = .separator
+        divider.backgroundColor = .themeSeparator
         divider.isHidden = true
         view.addSubview(stack)
         view.addSubview(spinner)
@@ -257,6 +257,8 @@ final class PullRequestDiffFilesController: UIViewController, UITableViewDataSou
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        table.backgroundColor = .themeBackground
+        table.separatorColor = .themeSeparator
         table.dataSource = self
         table.delegate = self
         table.accessibilityIdentifier = "prDiffFiles"
@@ -338,7 +340,7 @@ final class PullRequestDiffFilesController: UIViewController, UITableViewDataSou
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let file = model.files[shown[indexPath.row]]
         let cell = tableView.dequeueReusableCell(withIdentifier: "file", for: indexPath)
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = file.previousFilename.map { "\($0) → \(file.filename)" } ?? file.filename
         content.textProperties.font = MobileStyle.font(16, weight: .semibold, monospaced: true)
         content.textProperties.numberOfLines = 0
@@ -346,10 +348,11 @@ final class PullRequestDiffFilesController: UIViewController, UITableViewDataSou
         content.textProperties.adjustsFontForContentSizeCategory = true
         content.secondaryText = summary(of: file)
         content.secondaryTextProperties.font = MobileStyle.secondary
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         content.secondaryTextProperties.numberOfLines = 0
         content.secondaryTextProperties.adjustsFontForContentSizeCategory = true
         cell.contentConfiguration = content
+        cell.applyThemeBackground()
         cell.accessoryType = .disclosureIndicator
         cell.accessibilityIdentifier = "prDiffFile-\(file.filename)"
         return cell

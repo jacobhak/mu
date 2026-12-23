@@ -6,8 +6,8 @@ final class PullRequestLogController: UIViewController {
     private let repo: String
     private let job: UInt64
     private let link: String?
-    private let notice = UILabel()
-    private let text = UITextView()
+    private let notice = UILabel.themed()
+    private let text = UITextView.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let retry = UIButton(type: .system)
     private var scrollPending = false
@@ -25,10 +25,10 @@ final class PullRequestLogController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         notice.font = MobileStyle.summary
         notice.adjustsFontForContentSizeCategory = true
-        notice.textColor = .secondaryLabel
+        notice.textColor = .themeSecondaryLabel
         notice.numberOfLines = 0
         notice.isHidden = true
         text.isEditable = false

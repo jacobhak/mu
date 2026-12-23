@@ -29,7 +29,7 @@ struct Disclosure: Equatable {
 }
 
 func messageTextView() -> UITextView {
-    let view = UITextView()
+    let view = UITextView.themed()
     view.isEditable = false
     view.isSelectable = true
     view.isScrollEnabled = false
@@ -55,7 +55,7 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
         let grid = UIStackView()
         grid.axis = .vertical
         grid.spacing = 1
-        grid.backgroundColor = .separator
+        grid.backgroundColor = .themeSeparator
         grid.translatesAutoresizingMaskIntoConstraints = false
         addSubview(grid)
         NSLayoutConstraint.activate([
@@ -81,7 +81,7 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
                 let cell = makeCell(value)
                 cell.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
                 cell.backgroundColor = if let palette { (index == 0 ? palette.surface : palette.background).color }
-                    else { index == 0 ? .secondarySystemBackground : .systemBackground }
+                    else { index == 0 ? .themeSurface : .themeBackground }
                 line.addArrangedSubview(cell)
                 if column < widths.count - 1 {
                     let share = widths[column] / total
@@ -159,7 +159,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     private let column = UIStackView()
     private let foldLine = UIStackView()
     private let foldButton = UIButton(type: .system)
-    private let roleLabel = UILabel()
+    private let roleLabel = UILabel.themed()
     private let elapsed = ElapsedLabel()
     private let bubble = UIView()
     private let body = messageTextView()
@@ -207,7 +207,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             fill.frame = body.convert(rect, to: bubble)
             fill.backgroundColor = if let alert { alert.color }
                 else if let palette { (bar ? palette.accent : palette.surface).color }
-                else { bar ? .separator : .tertiarySystemFill }
+                else { bar ? .themeSeparator : .themeFill }
             fill.layer.cornerRadius = bar ? 1.5 : 6
             used += 1
         }
@@ -235,7 +235,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         backgroundColor = .clear
         roleLabel.font = MobileStyle.font(15, weight: .semibold)
         roleLabel.adjustsFontForContentSizeCategory = true
-        roleLabel.textColor = .secondaryLabel
+        roleLabel.textColor = .themeSecondaryLabel
         roleLabel.numberOfLines = 0
         roleLabel.lineBreakMode = .byWordWrapping
         roleLabel.isAccessibilityElement = false
@@ -308,7 +308,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         self.palette = palette
         let foreground = palette?.text.color
         let surface = palette?.surface.color
-        let secondary = foreground ?? .secondaryLabel
+        let secondary = foreground ?? .themeSecondaryLabel
         roleLabel.font = MobileStyle.font(15, weight: .semibold)
         elapsed.refreshFont()
         elapsed.textColor = secondary
@@ -343,7 +343,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             let rest = parts.dropFirst(2).joined(separator: " · ")
             let styled = NSMutableAttributedString(string: lead, attributes: [
                 .font: MobileStyle.font(15, weight: .semibold),
-                .foregroundColor: foreground ?? UIColor.label,
+                .foregroundColor: foreground ?? UIColor.themeLabel,
             ])
             if !rest.isEmpty {
                 styled.append(NSAttributedString(string: " · " + rest, attributes: [
@@ -355,11 +355,11 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         } else {
             roleLabel.attributedText = nil
             roleLabel.text = name
-            roleLabel.textColor = foreground ?? (row.role == "error" ? .systemRed : .secondaryLabel)
+            roleLabel.textColor = foreground ?? (row.role == "error" ? .themeRed : .themeSecondaryLabel)
         }
         roleLabel.isHidden = name == nil || row.role == "assistant" || (disclosure != nil && row.role == "thinking")
         var fill = UIColor.clear
-        var color = foreground ?? .label
+        var color = foreground ?? .themeLabel
         var mono = false
         var small = false
         var pad = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
@@ -375,14 +375,14 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         body.linkTextAttributes = linkAttributes
         switch row.role {
         case "user":
-            fill = surface ?? .secondarySystemBackground
+            fill = surface ?? .themeSurface
             pad = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
             let size = (row.text as NSString).size(withAttributes: [.font: MobileStyle.body])
             promptWidth.constant = ceil(size.width) + pad.left + pad.right + 1
             trailing.priority = UILayoutPriority(999)
             radius = 14
         case "tool", "job":
-            fill = surface ?? .quaternarySystemFill
+            fill = surface ?? .themeFaintFill
             color = secondary
             mono = true
             radius = 10
@@ -396,7 +396,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             leading.constant = 32
             trailing.constant = -32
         case "error":
-            fill = surface ?? UIColor.systemRed.withAlphaComponent(0.14)
+            fill = surface ?? UIColor.themeRed.withAlphaComponent(0.14)
             radius = 12
             pad = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
         default:
@@ -434,7 +434,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         }
         let parts: [Markdown.Part] = if compact && row.text.isEmpty { [] }
             else if row.role == "assistant" { Markdown.parts(row.text, palette: palette, hostReferences: onFileReference != nil) }
-            else { [.text(Self.styled(row.text, color: color, mono: mono, small: small, codeFill: surface ?? .tertiarySystemFill))] }
+            else { [.text(Self.styled(row.text, color: color, mono: mono, small: small, codeFill: surface ?? .themeFill))] }
         body.isHidden = true
         for (index, part) in parts.enumerated() {
             let block: UIView
@@ -565,7 +565,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     }
 
     static func styled(_ text: String, color: UIColor, mono: Bool, small: Bool = false,
-                       codeFill: UIColor = .tertiarySystemFill) -> NSAttributedString {
+                       codeFill: UIColor = .themeFill) -> NSAttributedString {
         let code = MobileStyle.code
         let base = mono ? code : small ? MobileStyle.summary : MobileStyle.body
         let style = NSMutableParagraphStyle()
@@ -640,8 +640,8 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
 
     private let header = UIControl()
     private let icon = UIImageView()
-    private let titleLabel = UILabel()
-    private let metaLabel = UILabel()
+    private let titleLabel = UILabel.themed()
+    private let metaLabel = UILabel.themed()
     private let elapsed = ElapsedLabel()
     private let chevron = UIImageView()
     private var leadingEdge: NSLayoutConstraint!
@@ -663,7 +663,7 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         metaLabel.adjustsFontForContentSizeCategory = true
         metaLabel.lineBreakMode = .byTruncatingTail
         metaLabel.textAlignment = .right
-        chevron.tintColor = .secondaryLabel
+        chevron.tintColor = .themeSecondaryLabel
         chevron.contentMode = .scaleAspectFit
         chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
         chevron.setContentHuggingPriority(.required, for: .horizontal)
@@ -711,11 +711,11 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         let palette = DeviceAppearance.customPalette
         let foreground = palette?.text.color
         titleLabel.font = MobileStyle.emphasis
-        titleLabel.textColor = foreground ?? .label
+        titleLabel.textColor = foreground ?? .themeLabel
         metaLabel.font = MobileStyle.secondary
         elapsed.refreshFont()
-        elapsed.textColor = foreground ?? .secondaryLabel
-        chevron.tintColor = foreground ?? .secondaryLabel
+        elapsed.textColor = foreground ?? .themeSecondaryLabel
+        chevron.tintColor = foreground ?? .themeSecondaryLabel
         leadingEdge.constant = TranscriptLayout.margin + CGFloat(indent) * 14
         elapsed.configure(open ? nil : heading.timing, clock: clock, label: "Current tool elapsed time")
         let symbol = switch heading.kind {
@@ -726,9 +726,9 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         default: "clock"
         }
         let tint: UIColor = switch heading.severity {
-        case .error: .systemRed
-        case .warn: .systemOrange
-        case .ok: heading.running ? (palette?.accent.color ?? .tintColor) : (foreground ?? .secondaryLabel)
+        case .error: .themeRed
+        case .warn: .themeOrange
+        case .ok: heading.running ? (palette?.accent.color ?? .tintColor) : (foreground ?? .themeSecondaryLabel)
         }
         icon.image = UIImage(systemName: symbol)
         icon.tintColor = tint
@@ -924,7 +924,7 @@ final class ComposerTextView: PromptTextView {
     var onSuggestionTab: (() -> Void)?
     var onSuggestionStep: ((Int) -> Void)?
 
-    private let placeholderLabel = UILabel()
+    private let placeholderLabel = UILabel.themed()
     private var placeholderTop: NSLayoutConstraint?
     private var lastWidth: CGFloat = 0
 
@@ -939,14 +939,15 @@ final class ComposerTextView: PromptTextView {
         adjustsFontForContentSizeCategory = true
         layer.cornerRadius = 24
         layer.cornerCurve = .continuous
-        backgroundColor = .secondarySystemBackground
+        backgroundColor = .themeSurface
+        textColor = .themeLabel
         // No leading inset: the paperclip button beside the view already leaves the gap.
         textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 12)
         returnKeyType = .default
         placeholderLabel.text = "Message"
         placeholderLabel.font = MobileStyle.body
         placeholderLabel.adjustsFontForContentSizeCategory = true
-        placeholderLabel.textColor = .placeholderText
+        placeholderLabel.textColor = .themePlaceholder
         placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
         placeholderLabel.isUserInteractionEnabled = false
         addSubview(placeholderLabel)
@@ -1167,7 +1168,7 @@ final class RequestDock: UIView {
         super.init(frame: frame)
         layer.cornerCurve = .continuous
         layer.masksToBounds = true
-        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (self: Self, _) in
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self, ThemeTrait.self]) { (self: Self, _) in
             self.updateSurface()
         }
         updateSurface()
@@ -1183,8 +1184,8 @@ final class RequestDock: UIView {
                                                name: UIResponder.keyboardDidShowNotification, object: nil)
         var submit = UIButton.Configuration.filled()
         submit.title = "Submit"
-        submit.baseBackgroundColor = .label
-        submit.baseForegroundColor = .systemBackground
+        submit.baseBackgroundColor = .themeLabel
+        submit.baseForegroundColor = .themeBackground
         submit.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
             var attrs = attrs
             attrs.font = MobileStyle.emphasis
@@ -1234,10 +1235,10 @@ final class RequestDock: UIView {
     }
 
     private func updateSurface() {
-        backgroundColor = expanded ? .systemBackground : .secondarySystemBackground
+        backgroundColor = expanded ? .themeBackground : .themeSurface
         layer.cornerRadius = expanded ? 0 : 16
         layer.borderWidth = expanded ? 0 : 1 / max(1, traitCollection.displayScale)
-        layer.borderColor = UIColor.separator.resolvedColor(with: traitCollection).cgColor
+        layer.borderColor = UIColor.themeSeparator.resolvedColor(with: traitCollection).cgColor
     }
 
     func configure(_ request: Request) {
@@ -1247,17 +1248,17 @@ final class RequestDock: UIView {
         optionButtons = []
         fields = []
         content.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let title = UILabel()
+        let title = UILabel.themed()
         title.text = request.title
         title.accessibilityIdentifier = "requestTitle"
         let document = Self.showsDocument(request)
         title.font = document ? MobileStyle.heading : MobileStyle.summary
-        title.textColor = document ? .label : .secondaryLabel
+        title.textColor = document ? .themeLabel : .themeSecondaryLabel
         title.adjustsFontForContentSizeCategory = true
         title.numberOfLines = 0
         title.accessibilityTraits.insert(.header)
         let minimize = UIButton(type: .system)
-        minimize.tintColor = .secondaryLabel
+        minimize.tintColor = .themeSecondaryLabel
         minimize.setImage(UIImage(systemName: "chevron.down"), for: .normal)
         minimize.accessibilityLabel = "Minimize question"
         minimize.accessibilityIdentifier = "minimizeQuestion"
@@ -1270,7 +1271,7 @@ final class RequestDock: UIView {
         var headerViews: [UIView] = [title]
         if Self.wantsRoom(request) {
             let expand = UIButton(type: .system)
-            expand.tintColor = .secondaryLabel
+            expand.tintColor = .themeSecondaryLabel
             expand.setImage(UIImage(systemName: "arrow.up.left.and.arrow.down.right"), for: .normal)
             expand.accessibilityLabel = request.questions.count > 1
                 ? "Answer \(request.questions.count) questions in full screen" : "Read in full screen"
@@ -1290,10 +1291,10 @@ final class RequestDock: UIView {
         content.addArrangedSubview(header)
         for (q, question) in request.questions.enumerated() {
             if request.questions.count > 1 {
-                let caption = UILabel()
+                let caption = UILabel.themed()
                 caption.text = "Question \(q + 1) of \(request.questions.count)"
                 caption.font = MobileStyle.secondary
-                caption.textColor = .secondaryLabel
+                caption.textColor = .themeSecondaryLabel
                 caption.adjustsFontForContentSizeCategory = true
                 content.addArrangedSubview(caption)
                 if q > 0 { content.setCustomSpacing(20, after: content.arrangedSubviews[content.arrangedSubviews.count - 2]) }
@@ -1317,7 +1318,7 @@ final class RequestDock: UIView {
                 config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                     var attrs = attrs
                     attrs.font = MobileStyle.secondary
-                    attrs.foregroundColor = .secondaryLabel
+                    attrs.foregroundColor = .themeSecondaryLabel
                     return attrs
                 }
                 config.titleAlignment = .leading
@@ -1325,7 +1326,7 @@ final class RequestDock: UIView {
                 config.image = UIImage(systemName: question.multi ? "square" : "circle")
                 config.imagePadding = 10
                 config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
-                config.baseForegroundColor = .label
+                config.baseForegroundColor = .themeLabel
                 config.background.cornerRadius = 8
                 let button = UIButton(configuration: config)
                 button.contentHorizontalAlignment = .leading
@@ -1346,7 +1347,7 @@ final class RequestDock: UIView {
             }
             optionButtons.append(buttons)
             let field = UITextField()
-            field.borderStyle = .roundedRect
+            field.applyThemedBorder()
             field.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
             field.placeholder = question.options.isEmpty ? "Answer" : "Other or note"
             field.font = MobileStyle.body
@@ -1394,7 +1395,7 @@ final class RequestDock: UIView {
         guard document else { return card }
         card.isLayoutMarginsRelativeArrangement = true
         card.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
-        card.backgroundColor = .tertiarySystemFill
+        card.backgroundColor = .themeFill
         card.layer.cornerCurve = .continuous
         card.layer.cornerRadius = 10
         return card
@@ -1460,7 +1461,7 @@ final class RequestDock: UIView {
         var config = button.configuration
         config?.image = UIImage(systemName: on ? (multi ? "checkmark.square.fill" : "largecircle.fill.circle")
                                                : (multi ? "square" : "circle"))
-        config?.background.backgroundColor = on ? .secondarySystemFill : .clear
+        config?.background.backgroundColor = on ? .themeStrongFill : .clear
         button.configuration = config
         button.accessibilityTraits = on ? [.button, .selected] : .button
     }
@@ -1511,7 +1512,7 @@ final class SuggestionList: UIView {
         rows.isLayoutMarginsRelativeArrangement = true
         rows.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
         rows.translatesAutoresizingMaskIntoConstraints = false
-        scroll.backgroundColor = .secondarySystemBackground
+        scroll.backgroundColor = .themeSurface
         scroll.layer.cornerRadius = 12
         scroll.layer.cornerCurve = .continuous
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -1559,7 +1560,7 @@ final class SuggestionList: UIView {
             config.titleAlignment = .leading
             config.titleLineBreakMode = .byWordWrapping
             config.subtitleLineBreakMode = .byWordWrapping
-            config.baseForegroundColor = item.available ? .label : .secondaryLabel
+            config.baseForegroundColor = item.available ? .themeLabel : .themeSecondaryLabel
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
                 attrs.font = MobileStyle.emphasis
@@ -1568,12 +1569,12 @@ final class SuggestionList: UIView {
             config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var attrs = attrs
                 attrs.font = MobileStyle.secondary
-                attrs.foregroundColor = UIColor.secondaryLabel
+                attrs.foregroundColor = UIColor.themeSecondaryLabel
                 return attrs
             }
             config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
             config.background.cornerRadius = 8
-            config.background.backgroundColor = i == selected ? .secondarySystemFill : .clear
+            config.background.backgroundColor = i == selected ? .themeStrongFill : .clear
             let button = UIButton(configuration: config)
             button.contentHorizontalAlignment = .leading
             button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
@@ -1614,7 +1615,7 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         view.accessibilityIdentifier = "artifactViewer"
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: "Close", primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
@@ -1623,7 +1624,7 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
             let remove = UIBarButtonItem(title: "Remove", primaryAction: UIAction { [weak self] _ in
                 self?.dismiss(animated: true) { onRemove() }
             })
-            remove.tintColor = .systemRed
+            remove.tintColor = .themeRed
             remove.accessibilityIdentifier = "removeFromPreview"
             navigationItem.leftBarButtonItem = remove
         }
@@ -1668,7 +1669,7 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
                 zoomView.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
             ])
         } else {
-            let text = UITextView()
+            let text = UITextView.themed()
             text.isEditable = false
             text.alwaysBounceVertical = true
             text.font = MobileStyle.code

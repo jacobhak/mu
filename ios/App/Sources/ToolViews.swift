@@ -57,17 +57,17 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     private(set) var run: ToolRun?
     private let header = UIControl()
     private let statusIcon = UIImageView()
-    private let titleLabel = UILabel()
-    private let metaLabel = UILabel()
+    private let titleLabel = UILabel.themed()
+    private let metaLabel = UILabel.themed()
     private let elapsed = ElapsedLabel()
 
     private let chevron = UIImageView()
     private let body = UIStackView()
     private let detail = UIStackView()
     private var leadingEdge: NSLayoutConstraint!
-    private let inputCaption = UILabel()
-    private let inputText = UITextView()
-    private let outputCaption = UILabel()
+    private let inputCaption = UILabel.themed()
+    private let inputText = UITextView.themed()
+    private let outputCaption = UILabel.themed()
     private let outputText = ToolTextView()
     var currentMatchRect: CGRect {
         FindMark.rect(in: inputText, relativeTo: self) ?? FindMark.rect(in: outputText, relativeTo: self)
@@ -75,7 +75,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     }
     private let moreButton = UIButton(type: .system)
     private let copyButton = UIButton(type: .system)
-    private let empty = UILabel()
+    private let empty = UILabel.themed()
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -90,13 +90,13 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         statusIcon.setContentHuggingPriority(.required, for: .horizontal)
         titleLabel.numberOfLines = 2
         titleLabel.lineBreakMode = .byTruncatingTail
-        metaLabel.textColor = .secondaryLabel
+        metaLabel.textColor = .themeSecondaryLabel
         metaLabel.setContentHuggingPriority(.required, for: .horizontal)
         metaLabel.numberOfLines = 2
         metaLabel.textAlignment = .natural
         metaLabel.lineBreakMode = .byTruncatingTail
         metaLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        chevron.tintColor = .secondaryLabel
+        chevron.tintColor = .themeSecondaryLabel
         chevron.contentMode = .scaleAspectFit
         chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
         chevron.setContentHuggingPriority(.required, for: .horizontal)
@@ -127,7 +127,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         for caption in [inputCaption, outputCaption] {
             caption.font = MobileStyle.font(15, weight: .semibold)
             caption.adjustsFontForContentSizeCategory = true
-            caption.textColor = .secondaryLabel
+            caption.textColor = .themeSecondaryLabel
             caption.isAccessibilityElement = false
         }
         inputCaption.text = "INPUT"
@@ -146,7 +146,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         empty.text = "No output"
         empty.font = MobileStyle.summary
         empty.adjustsFontForContentSizeCategory = true
-        empty.textColor = .secondaryLabel
+        empty.textColor = .themeSecondaryLabel
         let actionText = UIConfigurationTextAttributesTransformer { attrs in
             var attrs = attrs
             attrs.font = MobileStyle.summary
@@ -154,7 +154,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         }
         var more = UIButton.Configuration.plain()
         more.contentInsets = .zero
-        more.baseForegroundColor = .label
+        more.baseForegroundColor = .themeLabel
         more.titleTextAttributesTransformer = actionText
         moreButton.configuration = more
         moreButton.contentHorizontalAlignment = .leading
@@ -165,7 +165,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         copy.image = UIImage(systemName: "doc.on.doc")
         copy.title = "Copy"
         copy.imagePadding = 6
-        copy.baseForegroundColor = .secondaryLabel
+        copy.baseForegroundColor = .themeSecondaryLabel
         copy.titleTextAttributesTransformer = actionText
         copyButton.configuration = copy
         copyButton.contentHorizontalAlignment = .leading
@@ -179,7 +179,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         body.spacing = 6
         body.isLayoutMarginsRelativeArrangement = true
         body.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 4, trailing: 12)
-        body.backgroundColor = .tertiarySystemFill
+        body.backgroundColor = .themeFill
         body.layer.cornerRadius = 8
         body.layer.cornerCurve = .continuous
         for view in [inputCaption, inputText, outputCaption, outputText, empty, moreButton, copyButton] {
@@ -251,12 +251,12 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
                    expanded: Bool, all: Bool, find: FindHighlight?, indent: Int = 0) {
         self.run = run
         let palette = DeviceAppearance.customPalette
-        let textColor = palette?.text.color ?? .label
-        let secondary = palette?.text.color ?? .secondaryLabel
+        let textColor = palette?.text.color ?? .themeLabel
+        let secondary = palette?.text.color ?? .themeSecondaryLabel
         elapsed.refreshFont()
         elapsed.textColor = secondary
         chevron.tintColor = secondary
-        body.backgroundColor = palette?.surface.color ?? .tertiarySystemFill
+        body.backgroundColor = palette?.surface.color ?? .themeFill
         for caption in [inputCaption, outputCaption] {
             caption.font = MobileStyle.font(15, weight: .semibold)
             caption.textColor = secondary
@@ -282,8 +282,8 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
             }
         }
         let tint: UIColor = switch severity {
-        case .error: .systemRed
-        case .warn: .systemOrange
+        case .error: .themeRed
+        case .warn: .themeOrange
         case .ok: run.status == .running ? (palette?.accent.color ?? .tintColor) : secondary
         }
         statusIcon.image = UIImage(systemName: symbol)
@@ -411,7 +411,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
 
 final class FindBar: UIStackView, UITextFieldDelegate {
     let field = UITextField()
-    private let count = UILabel()
+    private let count = UILabel.themed()
     private let previous = UIButton(type: .system)
     private let nextMatch = UIButton(type: .system)
     private let done = UIButton(type: .system)
@@ -425,13 +425,13 @@ final class FindBar: UIStackView, UITextFieldDelegate {
         alignment = .center
         isLayoutMarginsRelativeArrangement = true
         directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16)
-        backgroundColor = .secondarySystemBackground
-        tintColor = .label
+        backgroundColor = .themeSurface
+        tintColor = .themeLabel
         isHidden = true
         accessibilityIdentifier = "findBar"
         field.placeholder = "Find"
         field.accessibilityLabel = "Find in conversation"
-        field.borderStyle = .roundedRect
+        field.applyThemedBorder()
         field.font = MobileStyle.body
         field.adjustsFontForContentSizeCategory = true
         field.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
@@ -440,7 +440,7 @@ final class FindBar: UIStackView, UITextFieldDelegate {
         fieldWidth.priority = UILayoutPriority(751)
         fieldWidth.isActive = true
         let lens = UIImageView(image: UIImage(systemName: "magnifyingglass"))
-        lens.tintColor = .secondaryLabel
+        lens.tintColor = .themeSecondaryLabel
         lens.contentMode = .center
         lens.frame.size = CGSize(width: 30, height: 24)
         field.leftView = lens
@@ -455,7 +455,7 @@ final class FindBar: UIStackView, UITextFieldDelegate {
         field.addAction(UIAction { [weak self] _ in self.map { $0.onQuery?($0.field.text ?? "") } }, for: .editingChanged)
         count.font = UIFontMetrics.default.scaledFont(for: .monospacedDigitSystemFont(ofSize: 15, weight: .regular))
         count.adjustsFontForContentSizeCategory = true
-        count.textColor = .secondaryLabel
+        count.textColor = .themeSecondaryLabel
         count.accessibilityIdentifier = "findCount"
         count.setContentHuggingPriority(.required, for: .horizontal)
         count.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
@@ -513,7 +513,7 @@ final class FindBar: UIStackView, UITextFieldDelegate {
 
 final class SelectionBar: UIStackView {
     private let cancel = UIButton(type: .system)
-    private let summary = UILabel()
+    private let summary = UILabel.themed()
     private let all = UIButton(type: .system)
     private let copy = UIButton(type: .system)
     private let quote = UIButton(type: .system)
@@ -528,13 +528,13 @@ final class SelectionBar: UIStackView {
         alignment = .center
         isLayoutMarginsRelativeArrangement = true
         directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16)
-        backgroundColor = .secondarySystemBackground
-        tintColor = .label
+        backgroundColor = .themeSurface
+        tintColor = .themeLabel
         isHidden = true
         accessibilityIdentifier = "selectionBar"
         summary.font = MobileStyle.summary
         summary.adjustsFontForContentSizeCategory = true
-        summary.textColor = .secondaryLabel
+        summary.textColor = .themeSecondaryLabel
         summary.numberOfLines = 0
         summary.accessibilityIdentifier = "selectionCount"
         summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

@@ -10,10 +10,10 @@ private extension Array {
 
 private final class AgentListCell: UITableViewCell {
     static let reuse = "agentListRow"
-    private let title = UILabel()
-    private let location = UILabel()
-    private let pullRequest = UILabel()
-    private let status = UILabel()
+    private let title = UILabel.themed()
+    private let location = UILabel.themed()
+    private let pullRequest = UILabel.themed()
+    private let status = UILabel.themed()
     var detail: String? { status.text }
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let metadata = UIStackView()
@@ -23,13 +23,13 @@ private final class AgentListCell: UITableViewCell {
         title.font = MobileStyle.heading
         for label in [location, status] { label.font = MobileStyle.secondary }
         for label in [title, location, status] { label.adjustsFontForContentSizeCategory = true }
-        location.textColor = .secondaryLabel
+        location.textColor = .themeSecondaryLabel
         location.lineBreakMode = .byTruncatingHead
         status.setContentHuggingPriority(.required, for: .horizontal)
         status.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let folder = UIImageView(image: UIImage(systemName: "folder", withConfiguration: UIImage.SymbolConfiguration(textStyle: .subheadline)))
-        folder.tintColor = .tertiaryLabel
+        folder.tintColor = .themeTertiaryLabel
         folder.adjustsImageSizeForAccessibilityContentSizeCategory = true
         folder.setContentHuggingPriority(.required, for: .horizontal)
         folder.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -73,7 +73,7 @@ private final class AgentListCell: UITableViewCell {
     func configure(id: String, name: String, cwd: String, project: String, detail: String, spokenDetail: String,
                    color: UIColor, muted: Bool, progress: String?, pr: LinkedPrBadge? = nil) {
         title.text = name
-        title.textColor = muted ? .secondaryLabel : .label
+        title.textColor = muted ? .themeSecondaryLabel : .themeLabel
         location.text = project
         status.text = detail
         status.isHidden = detail.isEmpty
@@ -100,7 +100,7 @@ private final class AgentListCell: UITableViewCell {
 private final class RecentSectionHeader: UITableViewHeaderFooterView {
     static let reuse = "recentHeader"
     private let button = UIButton(type: .system)
-    private let title = UILabel()
+    private let title = UILabel.themed()
     private let chevron = UIImageView()
     private var onToggle: (() -> Void)?
 
@@ -108,9 +108,9 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
         super.init(reuseIdentifier: reuseIdentifier)
         title.font = MobileStyle.summary
         title.adjustsFontForContentSizeCategory = true
-        title.textColor = .secondaryLabel
+        title.textColor = .themeSecondaryLabel
         chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
-        chevron.tintColor = .secondaryLabel
+        chevron.tintColor = .themeSecondaryLabel
         chevron.contentMode = .center
 
         let row = UIStackView(arrangedSubviews: [title, chevron])
@@ -152,7 +152,7 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
     }
 }
 
-private final class HostUpdates: UITableViewController {
+private final class HostUpdates: ThemedTableViewController {
     private struct Row {
         let name: String
         let runtime: String?
@@ -367,9 +367,9 @@ private final class HostUpdates: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         if indexPath.section == 1 {
             let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-            var config = cell.defaultContentConfiguration()
+            var config = cell.defaultContentConfiguration().themed()
             config.text = "Check Again"
-            config.textProperties.color = busy ? .tertiaryLabel : view.tintColor
+            config.textProperties.color = busy ? .themeTertiaryLabel : view.tintColor
             config.textProperties.alignment = .center
             cell.contentConfiguration = config
             cell.selectionStyle = busy ? .none : .default
@@ -379,10 +379,10 @@ private final class HostUpdates: UITableViewController {
         }
         let row = rows[indexPath.row]
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
-        var config = cell.defaultContentConfiguration()
+        var config = cell.defaultContentConfiguration().themed()
         config.text = row.name
         config.secondaryText = row.detail
-        config.secondaryTextProperties.color = .secondaryLabel
+        config.secondaryTextProperties.color = .themeSecondaryLabel
         config.secondaryTextProperties.numberOfLines = 0
         cell.contentConfiguration = config
         cell.selectionStyle = .none
@@ -413,7 +413,7 @@ private final class HostUpdates: UITableViewController {
     }
 }
 
-final class AgentsViewController: UITableViewController, UISearchResultsUpdating {
+final class AgentsViewController: ThemedTableViewController, UISearchResultsUpdating {
     private var firstAppearance = true
     weak var tablet: TabletWorkspace? {
         didSet {
@@ -439,7 +439,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     private func highlight(_ cell: UITableViewCell, at path: IndexPath) {
         let active = selection != nil && agent(at: path)?.id == selection
-        cell.backgroundColor = active ? view.tintColor.withAlphaComponent(0.18) : .secondarySystemGroupedBackground
+        cell.applyThemeBackground(active ? view.tintColor.withAlphaComponent(0.18) : nil)
         if active { cell.accessibilityTraits.insert(.selected) } else { cell.accessibilityTraits.remove(.selected) }
     }
 
@@ -981,22 +981,22 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             tableView.backgroundView = nil
             return
         }
-        let label = UILabel()
+        let label = UILabel.themed()
         label.numberOfLines = 0
         label.textAlignment = .center
         label.adjustsFontForContentSizeCategory = true
         let text = NSMutableAttributedString(
-            string: headline ?? "", attributes: [.font: MobileStyle.heading, .foregroundColor: UIColor.label])
+            string: headline ?? "", attributes: [.font: MobileStyle.heading, .foregroundColor: UIColor.themeLabel])
         if let detail {
             text.append(NSAttributedString(
                 string: (headline == nil ? "" : "\n") + detail,
-                attributes: [.font: MobileStyle.summary, .foregroundColor: UIColor.secondaryLabel]))
+                attributes: [.font: MobileStyle.summary, .foregroundColor: UIColor.themeSecondaryLabel]))
         }
         label.attributedText = text
         label.accessibilityIdentifier = "agentsEmpty"
         var content: [UIView] = [label]
         if offersStart {
-            var config = UIButton.Configuration.borderedProminent()
+            var config = UIButton.Configuration.themedFilled()
             config.title = "Start an Agent"
             config.image = UIImage(systemName: "plus")
             config.imagePadding = 6
@@ -1097,7 +1097,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             let project = session.cwd.split(separator: "/").last.map(String.init) ?? session.cwd
             cell.configure(id: session.listRowID, name: session.listTitle, cwd: session.cwd,
                            project: project.nilIfEmpty ?? "—", detail: when ?? "Ended",
-                           spokenDetail: when.map { "Ended, updated \($0)" } ?? "Ended", color: .secondaryLabel,
+                           spokenDetail: when.map { "Ended, updated \($0)" } ?? "Ended", color: .themeSecondaryLabel,
                            muted: false, progress: pendingRows[session.listRowID])
         }
         if tablet != nil { highlight(cell, at: indexPath) }
@@ -1131,7 +1131,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                 self?.handle(action, a)
                 done(false)
             }
-            item.backgroundColor = action == .stop ? .systemRed : action == .restart ? .systemIndigo : .systemOrange
+            item.backgroundColor = action == .stop ? .themeRed : action == .restart ? .themeIndigo : .themeOrange
             return item
         }
         guard !swipes.isEmpty else { return nil }

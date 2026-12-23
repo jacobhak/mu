@@ -104,7 +104,7 @@ struct SyntaxTheme {
         }
         let lightColor = DeviceAppearance.RGB(light), darkColor = DeviceAppearance.RGB(dark)
         guard let palette else {
-            return UIColor { $0.userInterfaceStyle == .dark ? darkColor.color : lightColor.color }
+            return .themeSyntax(role, system: UIColor { $0.userInterfaceStyle == .dark ? darkColor.color : lightColor.color })
         }
         let value = palette.background.prefersDarkInterface ? darkColor : lightColor
         return value.contrasts(with: palette.background) && value.contrasts(with: palette.surface)
@@ -146,6 +146,7 @@ final class ToolTextView: UITextView {
 enum DiffText {
     static func paint(_ text: NSMutableAttributedString) -> [(range: NSRange, color: UIColor)] {
         let theme = SyntaxTheme()
+        let addedFill = UIColor.themeGreen.withAlphaComponent(0.18), removedFill = UIColor.themeRed.withAlphaComponent(0.18)
         let string = text.string as NSString
         var fills: [(range: NSRange, color: UIColor)] = []
         var at = 0
@@ -158,7 +159,7 @@ enum DiffText {
             let range = NSRange(location: line.location, length: (value as NSString).length)
             text.addAttribute(.foregroundColor, value: theme.color(added ? .added : .removed),
                               range: NSRange(location: line.location, length: 1))
-            let fill = (added ? UIColor.systemGreen : .systemRed).withAlphaComponent(0.18)
+            let fill = added ? addedFill : removedFill
             // A run of lines is one block, without seams between them.
             if let last = fills.last, last.color == fill, NSMaxRange(last.range) + 1 == line.location {
                 fills[fills.count - 1].range.length = NSMaxRange(range) - last.range.location

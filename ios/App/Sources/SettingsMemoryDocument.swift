@@ -8,7 +8,7 @@ final class MemoryDocumentController: UIViewController, UITextViewDelegate {
 
     private let host: SettingsHost
     private let document: Document
-    private let textView = UITextView()
+    private let textView = UITextView.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var original: String?
     private var busy = false
@@ -24,7 +24,7 @@ final class MemoryDocumentController: UIViewController, UITextViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         textView.font = MobileStyle.code
         textView.adjustsFontForContentSizeCategory = true
         textView.textContainerInset = UIEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)

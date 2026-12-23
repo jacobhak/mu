@@ -179,6 +179,49 @@ fn progress_uses_indicators_not_changing_labels() {
     assert!(violations.is_empty(), "Keep labels stable and use a spinner:\n{}", violations.join("\n"));
 }
 
+#[test]
+fn views_use_themed_colors() {
+    const SYSTEM: &[&str] =
+        &["label", "secondaryLabel", "tertiaryLabel", "placeholderText", "separator", "accentColor"];
+    const UNTHEMED: &[&str] = &[
+        "UILabel()",
+        "UITextView()",
+        ": UITableViewController",
+        ".borderedProminent()",
+        "Configuration.gray()",
+        ".roundedRect",
+    ];
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../App/Sources");
+    let mut violations = Vec::new();
+    for entry in fs::read_dir(sources).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "swift") || path.ends_with("Theme.swift") {
+            continue;
+        }
+        for (index, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+            let system = line.match_indices('.').any(|(at, _)| {
+                let word: String = line[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                let member = line[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || ")]?_".contains(c));
+                let color = !member || line[..at].ends_with("UIColor") || line[..at].ends_with("Color");
+                let background = word.ends_with("Background") || word.ends_with("Fill");
+                let named = ["Red", "Green", "Orange", "Yellow", "Blue", "Purple", "Teal", "Indigo", "Gray"]
+                    .iter()
+                    .any(|hue| word.strip_prefix("system").is_some_and(|rest| rest.starts_with(hue)));
+                color
+                    && (SYSTEM.contains(&word.as_str())
+                        || named
+                        || word.to_lowercase().contains("system") && background)
+            });
+            let content = (line.contains("ContentConfiguration()") || line.contains("UIListContentConfiguration."))
+                && !line.contains(".themed()");
+            if system || content || UNTHEMED.iter().any(|token| line.contains(token)) {
+                violations.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "Use the roles and helpers in Theme.swift:\n{}", violations.join("\n"));
+}
+
 const MATRIX: &str = include_str!("../../../docs/design/ios-actions.md");
 
 #[test]

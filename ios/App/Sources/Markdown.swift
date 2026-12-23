@@ -74,9 +74,9 @@ enum Markdown {
 
     private static func renderParts(_ text: String, palette: DeviceAppearance.Palette?, hostReferences: Bool) -> [Part] {
         let color = palette?.text.color
-        let ink = Ink(body: color ?? .label, secondary: color ?? .secondaryLabel,
-                      codeFill: palette?.surface.color ?? .tertiarySystemFill,
-                      chipFill: palette?.accent.color.withAlphaComponent(0.16) ?? .secondarySystemFill,
+        let ink = Ink(body: color ?? .themeLabel, secondary: color ?? .themeSecondaryLabel,
+                      codeFill: palette?.surface.color ?? .themeFill,
+                      chipFill: palette?.accent.color.withAlphaComponent(0.16) ?? .themeStrongFill,
                       hostReferences: hostReferences)
         var parts: [Part] = []
         var out = NSMutableAttributedString()
@@ -185,11 +185,11 @@ enum Markdown {
 
         var color: UIColor {
             switch self {
-            case .note: .systemBlue
-            case .tip: .systemGreen
-            case .important: .systemPurple
-            case .warning: .systemOrange
-            case .caution: .systemRed
+            case .note: .themeBlue
+            case .tip: .themeGreen
+            case .important: .themePurple
+            case .warning: .themeOrange
+            case .caution: .themeRed
             }
         }
     }
@@ -212,7 +212,7 @@ enum Markdown {
         let colors: [UIColor] = lines.enumerated().map { index, line in
             if line.hasPrefix("@@") {
                 remaining = hunkCounts(line) ?? (0, 0)
-                return .systemBlue
+                return .themeBlue
             }
             if line.hasPrefix("diff --git ") { remaining = (0, 0) }
             if remaining.old == 0 && remaining.new == 0 {
@@ -228,10 +228,10 @@ enum Markdown {
             switch line.utf8.first {
             case UInt8(ascii: "+"):
                 if remaining.new > 0 { remaining.new -= 1 }
-                return .systemGreen
+                return .themeGreen
             case UInt8(ascii: "-"):
                 if remaining.old > 0 { remaining.old -= 1 }
-                return .systemRed
+                return .themeRed
             case UInt8(ascii: " "):
                 if remaining.old > 0 { remaining.old -= 1 }
                 if remaining.new > 0 { remaining.new -= 1 }
@@ -509,8 +509,8 @@ extension NSAttributedString.Key {
 
 /// Search matches painted into displayed text.
 enum FindMark {
-    static let matchColor = UIColor.systemYellow.withAlphaComponent(0.45)
-    static let currentColor = UIColor.systemOrange.withAlphaComponent(0.85)
+    static let matchColor = UIColor.themeYellow.withAlphaComponent(0.45)
+    static let currentColor = UIColor.themeOrange.withAlphaComponent(0.85)
     static let currentMatch = NSAttributedString.Key("mu.currentMatch")
 
     static func rect(in text: UITextView, relativeTo view: UIView) -> CGRect? {
