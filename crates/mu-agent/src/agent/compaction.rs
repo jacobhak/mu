@@ -523,7 +523,7 @@ impl Agent {
         if let Some(c) = &self.compaction.state {
             v.push(context_message(&c.summary));
         }
-        let entries = self.messages.entries();
+        let entries = self.messages.request_entries();
         let mut i = 0;
         while i < entries.len() {
             if entries[i].reminder && entries.get(i + 1).is_some_and(|n| is_dismissal(&n.msg)) {

@@ -171,14 +171,13 @@ fn user_message_to_codex_inputs(msg: &Message, local_root: &Path) -> Vec<UserInp
 }
 
 /// Build a compact transcript handoff when entering Codex mid-session after another provider.
-fn handoff_prompt(messages: &[Message], local_root: &Path) -> Option<String> {
-    if messages.len() <= 1 {
+fn handoff_prompt(prior: Vec<&Message>, local_root: &Path) -> Option<String> {
+    if prior.is_empty() {
         return None;
     }
-    let prior = &messages[..messages.len() - 1];
     let mut lines = Vec::new();
     let mut total = 0usize;
-    for m in prior.iter().rev() {
+    for m in prior.into_iter().rev() {
         let (who, text) = match m {
             Message::User { content, .. } => {
                 let t = content
@@ -582,8 +581,9 @@ impl Agent {
         };
 
         let local_root = self.tools.local_root();
-        let mut inputs = self.messages.last().map(|m| user_message_to_codex_inputs(m, &local_root)).unwrap_or_default();
-        if fresh_thread && let Some(handoff) = handoff_prompt(&self.messages.to_vec(), &local_root) {
+        let mut inputs =
+            self.messages.runtime_prompt().map(|m| user_message_to_codex_inputs(m, &local_root)).unwrap_or_default();
+        if fresh_thread && let Some(handoff) = handoff_prompt(self.messages.runtime_prior(), &local_root) {
             inputs.insert(0, UserInput::Text(handoff));
         }
         if inputs.is_empty() {
@@ -924,7 +924,7 @@ mod tests {
             assert_eq!(user_message_to_codex_inputs(&msg, &root), vec![UserInput::Text(expected.clone())]);
             assert!(matches!(&msg, Message::User { content, .. } if text_of(content) == input.text));
             assert_eq!(
-                handoff_prompt(&[msg, Message::user("continue")], &root).unwrap(),
+                handoff_prompt(vec![&msg], &root).unwrap(),
                 format!("<prior-conversation-context>\nUser: {expected}\n</prior-conversation-context>")
             );
         });

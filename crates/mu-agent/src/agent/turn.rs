@@ -97,7 +97,7 @@ impl Agent {
 
     /// Whether the last turn has a request to resend: the model has not answered the newest message.
     fn retry_due(&self) -> bool {
-        self.messages.last().is_some_and(|m| !matches!(m, Message::Assistant { .. }))
+        self.messages.request_entries().last().is_some_and(|e| !matches!(e.msg, Message::Assistant { .. }))
     }
 
     pub(super) async fn turn_from(&mut self, start: Start) {
