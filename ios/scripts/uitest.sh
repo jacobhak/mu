@@ -79,6 +79,11 @@ xcodebuild test-without-building -project MuSpike.xcodeproj -scheme MuSpikeUITes
         esac
     done || rc=$?
 
+if ((rc != 0)); then
+    xcrun xcresulttool get test-results summary --path "$out/MuSpikeUITests.xcresult" |
+        jq -r '.testFailures[] | "\(.testIdentifierString): \(.failureText)"' || true
+fi
+
 if [[ ${MU_UITEST_SKIP_SHOTS:-0} != 1 ]]; then
     xcrun xcresulttool export attachments --path "$out/MuSpikeUITests.xcresult" --output-path "$out/attachments" >/dev/null || true
     if [[ -f $out/attachments/manifest.json ]]; then

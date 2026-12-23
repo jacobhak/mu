@@ -682,7 +682,7 @@ fn tool_model_replies(reply: impl Fn(&str) -> String + Send + Sync + 'static) ->
 }
 
 #[test]
-fn a_background_job_is_idle_on_mobile_until_a_turn_waits_for_it() {
+fn mobile_distinguishes_a_background_job_from_a_turn_waiting_for_it() {
     let home = home_with_key(&tool_model_replies(|req| {
         if req.contains("wait for the job") && !req.contains("wait-job") {
             tool_use_body("wait-job", "wait", &json!({}))
@@ -720,7 +720,7 @@ fn a_background_job_is_idle_on_mobile_until_a_turn_waits_for_it() {
         }),
         "the job is still running: {caught:?}"
     );
-    let idle = (state(false), state(true));
+    let jobs_only = (state(false), state(true));
 
     let (code, rows) = restart_json(&home, &cwd, &[&agent.session, "--wait", "0"]);
     assert_eq!(code, Some(1), "{rows:?}");
@@ -737,7 +737,7 @@ fn a_background_job_is_idle_on_mobile_until_a_turn_waits_for_it() {
     c.command(AgentCommand::Exit);
     phone.until(|v| event_is(v, "Exit"));
     assert!(agent.wait_exit().success());
-    assert_eq!(idle, (json!("idle"), json!("idle")), "only the background job is running");
+    assert_eq!(jobs_only, (json!("background"), json!("background")));
 }
 
 #[test]

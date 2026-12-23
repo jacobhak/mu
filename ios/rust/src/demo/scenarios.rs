@@ -1973,7 +1973,15 @@ impl Workspace {
             .map(|s| {
                 let mut row = json!({
                     "id": s.id, "title": s.title, "cwd": s.cwd, "modified": s.modified,
-                    "state": if !s.pending.is_empty() { "waiting" } else if s.running { "running" } else { "idle" },
+                    "state": if !s.pending.is_empty() {
+                        "waiting"
+                    } else if s.running {
+                        "running"
+                    } else if s.jobs.iter().any(|j| j.state.is_active()) {
+                        "background"
+                    } else {
+                        "idle"
+                    },
                 });
                 if !watch {
                     row["kind"] = json!("agent");

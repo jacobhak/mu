@@ -384,6 +384,38 @@ mod tests {
     }
 
     #[test]
+    fn a_running_subagent_keeps_its_parent_working_between_turns() {
+        let root = MobileClient::sample_workspace().unwrap();
+        let session = root.session_client().unwrap();
+        session.attach("work-inspection".into(), false).unwrap();
+        let snapshot = until(&session, |s| s.ready && !s.job_details.is_empty());
+        assert!(!snapshot.running);
+        assert!(snapshot.job_details.iter().any(|j| j.is_subagent && j.state == "running"));
+        let parent = root.workspace_agents().unwrap().into_iter().find(|a| a.id == "work-inspection").unwrap();
+        assert_eq!(parent.state, "background");
+    }
+
+    #[test]
+    fn sample_tracks_a_background_job_that_outlives_its_turn() {
+        let root = MobileClient::sample_workspace().unwrap();
+        let session = root.session_client().unwrap();
+        session.attach("orders-pagination".into(), false).unwrap();
+        let state =
+            || root.workspace_agents().unwrap().into_iter().find(|a| a.id == "orders-pagination").unwrap().state;
+        assert_eq!(state(), "waiting");
+        let approval = until(&session, |s| s.ready && s.approval.is_some()).approval.unwrap();
+        session.approve(approval.id, true).unwrap();
+        until(&session, |s| !s.running && s.rows.iter().any(|r| r.text.contains("Both tests pass")));
+        assert_eq!(state(), "background");
+        let agent = root.agent_overview().unwrap().agents.into_iter().find(|a| a.id == "orders-pagination").unwrap();
+        assert_eq!(agent.state, "background");
+        assert_eq!(agent.actions, ["restart", "stop"]);
+        session.stop_job("dev-server".into()).unwrap();
+        until(&session, |s| s.job_details.iter().any(|j| j.name == "dev-server" && j.state == "failed"));
+        assert_eq!(state(), "idle");
+    }
+
+    #[test]
     fn answering_changes_the_shared_review_but_not_a_fresh_sample() {
         let root = MobileClient::sample_workspace().unwrap();
         let list = root.agent_overview().unwrap().agents;

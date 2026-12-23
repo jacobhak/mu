@@ -219,7 +219,7 @@ extension AgentStatus {
     var group: AgentGroup {
         switch state {
         case "waiting": return .waiting
-        case "running": return .running
+        case "running", "background": return .running
         default: return .other
         }
     }
@@ -228,7 +228,7 @@ extension AgentStatus {
     var stateSymbol: String {
         switch state {
         case "waiting": return "bell.badge.fill"
-        case "running": return "circle.dotted"
+        case "running", "background": return "circle.dotted"
         case "locked": return "lock.fill"
         default: return "pause.circle"
         }
@@ -238,7 +238,7 @@ extension AgentStatus {
     var stateColor: UIColor {
         switch state {
         case "waiting": return .systemOrange
-        case "running": return .systemBlue
+        case "running", "background": return .systemBlue
         case "locked": return .systemRed
         default: return .secondaryLabel
         }
