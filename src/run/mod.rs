@@ -297,7 +297,12 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
                 } else {
                     (handle.cmd.clone(), ui_ev)
                 };
-                (tui(&host, ui, cmd, ev, notice_rx, (handle.cmd, handle.ev, ui_tx)).await, None)
+                let agent_cmd = handle.cmd.clone();
+                let outcome = tui(&host, ui, cmd, ev, notice_rx, (handle.cmd, handle.ev, ui_tx)).await;
+                // The UI can end without asking the agent to: the terminal closed, or it never opened.
+                let _ = agent_cmd.send(events::Command::Cancel);
+                let _ = agent_cmd.send(events::Command::Exit);
+                (outcome, None)
             }
             Armed::Agent { resumed } => {
                 signals::cancel_turn_on_sigusr1(handle.cmd.clone());
