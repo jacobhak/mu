@@ -104,7 +104,7 @@ extension AgentStatus {
     init(_ agent: Agent) {
         self.init(
             id: agent.id, title: agent.title, cwd: agent.cwd, started: 0, modified: 0, state: "idle", controller: "",
-            actions: [])
+            actions: [], prLinks: [])
     }
 }
 

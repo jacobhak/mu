@@ -4,7 +4,6 @@
 use super::*;
 use gpui::{Context, IntoElement, Render, TestAppContext, VisualTestContext};
 use std::cell::Cell;
-use std::path::Path;
 
 struct Blank;
 
@@ -15,13 +14,11 @@ impl Render for Blank {
 }
 
 /// A `mu` that lists `rows` (one JSON object a line) and writes the id of each agent it is told to stop to `stops`.
-/// An id in `ignoring` does not stop: its `mu agent stop` runs on, as one does for an agent that ignores SIGTERM.
-fn fake_mu(dir: &Path, rows: &str, ignoring: &[&str]) -> PathBuf {
+fn fake_mu(dir: &Path, rows: &str) -> PathBuf {
     let mu = dir.join("mu");
     let script = format!(
-        "#!/bin/sh\ncase \"$2\" in\n  list) cat <<'ROWS'\n{rows}\nROWS\n  ;;\n  stop) echo \"$3\" >> \"{d}/stops\"; case \" {ignoring} \" in *\" $3 \"*) sleep 30 ;; esac ;;\nesac\n",
+        "#!/bin/sh\ncase \"$2\" in\n  list) cat <<'ROWS'\n{rows}\nROWS\n  ;;\n  stop) echo \"$3\" >> \"{d}/stops\" ;;\nesac\n",
         d = dir.display(),
-        ignoring = ignoring.join(" "),
     );
     mu_testutil::write_executable(&mu, script);
     mu
@@ -52,10 +49,19 @@ fn window(cx: &mut TestAppContext) -> &mut VisualTestContext {
     vcx
 }
 
-const WAIT: Duration = Duration::from_millis(300);
+fn finish_stops(mu: &launch::Mu, started: &Path, ids: &[String]) -> Vec<String> {
+    quit::stop_all_for_test(mu, started, ids, None)
+}
 
 /// Runs the quit with `mu` and the agents in `started`; returns how often the app was told to end.
-fn quit_with_mu(vcx: &mut VisualTestContext, dir: &Path, mu: PathBuf, started: &[&str], answer: Option<&str>) -> usize {
+fn quit_with_mu(
+    vcx: &mut VisualTestContext,
+    dir: &Path,
+    mu: PathBuf,
+    started: &[&str],
+    stop: StopAgents,
+    answer: Option<&str>,
+) -> usize {
     let file = dir.join("started.json");
     for id in started {
         Started::add(&file, id).unwrap();
@@ -65,7 +71,7 @@ fn quit_with_mu(vcx: &mut VisualTestContext, dir: &Path, mu: PathBuf, started: &
     vcx.executor().allow_parking();
     let mu = launch::Mu::with_bin(mu, &Home::from_env());
     vcx.update(|_, cx| {
-        quit_with(cx, vec![Target { mu, path: file }], WAIT, Rc::new(move |_| count.set(count.get() + 1)))
+        quit_with(cx, vec![Target { mu, path: file }], stop, Rc::new(move |_| count.set(count.get() + 1)))
     });
     vcx.run_until_parked();
     if let Some(button) = answer {
@@ -80,7 +86,7 @@ fn quit_with_mu(vcx: &mut VisualTestContext, dir: &Path, mu: PathBuf, started: &
 
 /// Runs the quit over `rows` with the agents in `started`.
 fn quit(vcx: &mut VisualTestContext, dir: &Path, rows: &str, started: &[&str], answer: Option<&str>) -> usize {
-    quit_with_mu(vcx, dir, fake_mu(dir, rows, &[]), started, answer)
+    quit_with_mu(vcx, dir, fake_mu(dir, rows), started, finish_stops, answer)
 }
 
 fn started_ids(dir: &Path) -> Vec<String> {
@@ -126,9 +132,13 @@ fn a_listing_that_fails_stops_and_forgets_nothing_and_the_alert_says_so(cx: &mut
     let vcx = window(cx);
     let dir = mu_testutil::tmp();
     let mu = failing_mu(dir.path());
-    assert_eq!(quit_with_mu(vcx, dir.path(), mu.clone(), &["mine"], Some("Cancel")), 0, "Cancel keeps the app open");
+    assert_eq!(
+        quit_with_mu(vcx, dir.path(), mu.clone(), &["mine"], finish_stops, Some("Cancel")),
+        0,
+        "Cancel keeps the app open"
+    );
     assert_eq!(started_ids(dir.path()), ["mine"]);
-    assert_eq!(quit_with_mu(vcx, dir.path(), mu, &[], Some("Quit Anyway")), 1);
+    assert_eq!(quit_with_mu(vcx, dir.path(), mu, &[], finish_stops, Some("Quit Anyway")), 1);
     assert_eq!(started_ids(dir.path()), ["mine"], "still listed for the next start");
     assert!(stops(dir.path()).is_empty());
 }
@@ -138,8 +148,9 @@ fn an_agent_that_ignores_the_stop_stays_listed_when_the_app_ends(cx: &mut TestAp
     let vcx = window(cx);
     let dir = mu_testutil::tmp();
     let rows = format!("{}\n{}", row("stubborn", false), row("polite", false));
-    let mu = fake_mu(dir.path(), &rows, &["stubborn"]);
-    assert_eq!(quit_with_mu(vcx, dir.path(), mu, &["stubborn", "polite"], None), 1);
+    let mu = fake_mu(dir.path(), &rows);
+    let stop = |mu: &launch::Mu, path: &Path, ids: &[String]| quit::stop_all_for_test(mu, path, ids, Some("stubborn"));
+    assert_eq!(quit_with_mu(vcx, dir.path(), mu, &["stubborn", "polite"], stop, None), 1);
     assert_eq!(started_ids(dir.path()), ["stubborn"]);
 }
 
@@ -148,7 +159,7 @@ fn an_agent_that_ignores_the_stop_stays_listed_when_the_app_ends(cx: &mut TestAp
 fn writes_around_a_quit(vcx: &mut VisualTestContext, done: impl Fn(&mut App) + 'static) -> (Option<bool>, bool) {
     let dir = mu_testutil::tmp();
     let file = dir.path().join("started.json");
-    let mu = launch::Mu::with_bin(fake_mu(dir.path(), "", &[]), &Home::from_env());
+    let mu = launch::Mu::with_bin(fake_mu(dir.path(), ""), &Home::from_env());
     let during = Rc::new(Cell::new(None));
     let record = during.clone();
     vcx.executor().allow_parking();
@@ -159,7 +170,7 @@ fn writes_around_a_quit(vcx: &mut VisualTestContext, done: impl Fn(&mut App) + '
             record.set(Some(windows::writing(cx)));
             done(cx);
         });
-        stop_and_quit(cx, vec![(Target { mu, path: file }, plan)], WAIT, done);
+        stop_and_quit(cx, vec![(Target { mu, path: file }, plan)], finish_stops, done);
         assert!(!windows::writing(cx), "nothing is written while the agents stop");
     });
     vcx.run_until_parked();

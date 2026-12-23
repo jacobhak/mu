@@ -2,20 +2,23 @@
 //! split into numbered rows, and the writes a person confirms. The host finds the token and does the writing;
 //! this device holds no GitHub credential and a write goes out only after a call with `confirm` set.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
+use mu_base::prlink::{MAX_LINKS_PER_SESSION, parse_pr_url};
 use mu_front::host::github::model::{
-    CheckConclusion, ChecksRollup, Comment, DiffSide as ApiSide, MergeMethod, Mergeable, PrDetail, PrState,
+    CheckConclusion, ChecksRollup, Comment, DiffSide as ApiSide, MergeMethod, Mergeable, PrDetail, PrState, PrSummary,
     ReviewDecision, ReviewVerdict, ViewedState,
 };
 use mu_front::host::github::{
     CheckLogArgs, CheckLogReply, DiffArgs, DiffReply, DiffScope, Feed, GITHUB_CHECK_LOG, GITHUB_PR, GITHUB_PR_DIFF,
-    GITHUB_PRS, GITHUB_STACK, GITHUB_STATUS, GITHUB_VIEWED, GITHUB_WRITE, GithubStatus, PrArgs, PrsArgs, PrsReply,
-    Side, StackReply, StackStepArg, StatusArgs, Verdict, ViewedReply, WriteAction, WriteArgs, WriteReply,
+    GITHUB_PR_SUMMARIES, GITHUB_PR_SUMMARIES_WIRE, GITHUB_PRS, GITHUB_STACK, GITHUB_STATUS, GITHUB_VIEWED,
+    GITHUB_WRITE, GithubStatus, PrArgs, PrSummariesArgs, PrsArgs, PrsReply, Side, StackReply, StackStepArg, StatusArgs,
+    Verdict, ViewedReply, WriteAction, WriteArgs, WriteReply,
 };
 
 use crate::settings::HostChannel;
-use crate::{MobileError, failed};
+use crate::{MobileError, PrLinkRow, failed};
 
 pub(crate) const CALLS: &[&str] = &[
     GITHUB_STATUS,
@@ -26,6 +29,7 @@ pub(crate) const CALLS: &[&str] = &[
     GITHUB_CHECK_LOG,
     GITHUB_VIEWED,
     GITHUB_STACK,
+    GITHUB_PR_SUMMARIES,
 ];
 
 const WIRE: u32 = 48;
@@ -450,7 +454,7 @@ fn side(s: ApiSide) -> PrSide {
     }
 }
 
-fn row(p: mu_front::host::github::model::PrSummary) -> PullRequestRow {
+fn row(p: PrSummary) -> PullRequestRow {
     PullRequestRow {
         repo: p.repo.slug(),
         number: p.number,
@@ -829,6 +833,37 @@ impl HostChannel {
             rows: reply.prs.into_iter().map(row).collect(),
             next_cursor: reply.next_cursor,
         })
+    }
+
+    /// Reads summaries in link order, skipping repeated, invalid, unavailable and non-github.com links.
+    pub fn github_pull_request_summaries(&self, links: Vec<PrLinkRow>) -> Result<Vec<PullRequestRow>, MobileError> {
+        let mut seen = HashSet::new();
+        let targets: Vec<_> = links
+            .into_iter()
+            .filter_map(|link| {
+                let target = parse_pr_url(&link.url)?;
+                if target.host != "github.com" || target.number != link.number {
+                    return None;
+                }
+                let repo = format!("{}/{}", target.owner, target.name);
+                if !link.repo.eq_ignore_ascii_case(&repo) {
+                    return None;
+                }
+                let args = PrArgs { repo: link.repo, number: link.number };
+                args.validate_summary().ok()?;
+                seen.insert((args.repo.to_ascii_lowercase(), args.number)).then_some(args)
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.require_wire(GITHUB_PR_SUMMARIES_WIRE, "Linked pull request summaries")?;
+        let mut rows = Vec::new();
+        for links in targets.chunks(MAX_LINKS_PER_SESSION) {
+            let prs: Vec<PrSummary> = self.typed(GITHUB_PR_SUMMARIES, &PrSummariesArgs { links: links.to_vec() })?;
+            rows.extend(prs.into_iter().map(row));
+        }
+        Ok(rows)
     }
 
     pub fn github_pull_request(&self, repo: String, number: u64) -> Result<PullRequestDetail, MobileError> {

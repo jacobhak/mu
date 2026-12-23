@@ -41,6 +41,42 @@ fn feeds_list_the_viewers_pull_requests_and_the_ones_waiting_for_them() {
     assert!(h.github_pull_requests(PrFeed::Search { query: "a\nb".into() }, None, None, None).is_err());
 }
 
+fn link(host: &str, repo: &str, number: u64) -> PrLinkRow {
+    PrLinkRow { repo: repo.into(), number, url: format!("https://{host}/{repo}/pull/{number}") }
+}
+
+#[test]
+fn linked_pull_requests_batch_valid_links_and_return_summaries_in_link_order() {
+    let h = host();
+    let orders = |number| link("github.com", REPO, number);
+    let mut links = vec![orders(318)];
+    links.extend((1000..).take(MAX_LINKS_PER_SESSION).map(orders));
+    links.extend([
+        link("github.com", "ACME/Orders", 318),
+        link("enterprise.example", REPO, 321),
+        PrLinkRow { number: 322, ..orders(318) },
+        PrLinkRow { url: "not a PR link".into(), ..orders(322) },
+        orders(i32::MAX as u64 + 1),
+        orders(305),
+    ]);
+    let rows = h.github_pull_request_summaries(links).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| (r.number, r.checks)).collect::<Vec<_>>(),
+        [(318, PrChecks::Failing), (305, PrChecks::Passing)]
+    );
+    assert_eq!(rows[0], h.github_pull_request(REPO.into(), 318).unwrap().summary);
+}
+
+#[test]
+fn reading_linked_summaries_does_not_send_unknown_calls_to_older_hosts() {
+    let mut h = host();
+    std::sync::Arc::get_mut(&mut h).unwrap().claim_wire(GITHUB_PR_SUMMARIES_WIRE - 1);
+    assert!(h.github_pull_request_summaries(vec![]).unwrap().is_empty());
+    let err = h.github_pull_request_summaries(vec![link("github.com", REPO, 318)]).unwrap_err();
+    assert!(err.to_string().contains("Update mu on the host"), "{err}");
+    assert_eq!(h.github_pull_request(REPO.into(), 318).unwrap().summary.number, 318);
+}
+
 #[test]
 fn a_pull_request_shows_its_checks_reviews_threads_and_commits() {
     let h = host();

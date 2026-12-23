@@ -400,7 +400,7 @@ pub(crate) fn mu(profile: &str) -> Result<String> {
 }
 
 pub(crate) fn list_command(profile: &str) -> Result<String> {
-    Ok(format!("env MU_MOBILE_ACTIVITY=1 {} agent list --json --mobile", mu(profile)?))
+    Ok(format!("env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 {} agent list --json --mobile", mu(profile)?))
 }
 
 pub(crate) fn attach_command(profile: &str, id: &str) -> Result<String> {
@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(list_command("").unwrap(), LIST);
         assert_eq!(
             list_command("it's").unwrap(),
-            r"env MU_MOBILE_ACTIVITY=1 mu --profile 'it'\''s' agent list --json --mobile"
+            r"env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu --profile 'it'\''s' agent list --json --mobile"
         );
         assert_eq!(attach_command("", "ab-1.x").unwrap(), "mu attach --stdio 'ab-1.x'");
         assert_eq!(attach_command("w", "a1").unwrap(), "mu --profile 'w' attach --stdio 'a1'");
@@ -676,7 +676,7 @@ mod tests {
     const AVAILABLE: &str = r#"{"version":"0.1.0 (b3b60b0b80c0) oh-my-pi crates 19.8.1","update":{"status":"available","tag":"mu-20261215-92f9e2cce42cac5abcecd9f85e6b5403e2f68b30"},"runtimes":{"claude":{"version":"2.1.353","latest":"2.1.355","status":"available"},"codex":{"version":"0.177.4","latest":"0.179.0","status":"available"},"antigravity":{"version":"1.6.2","latest":"1.6.2","status":"up_to_date"}}}"#;
     const CHECK_UPDATE: &str = "mu update --check --json";
     const RESTART_STALE: &str = "mu agent restart --stale --wait 0 --json";
-    const LIST: &str = "env MU_MOBILE_ACTIVITY=1 mu agent list --json --mobile";
+    const LIST: &str = "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu agent list --json --mobile";
 
     fn connect_client(client: &MobileClient, profile: &str) -> Arc<Mutex<Seen>> {
         let (port, pin, seen) = client.runtime.block_on(start());

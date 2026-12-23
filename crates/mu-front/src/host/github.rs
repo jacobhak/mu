@@ -7,6 +7,7 @@ use mu_github::{
     ReviewEvent, ReviewLine, ReviewVerdict, StackStep, ViewedState,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 pub const GITHUB_STATUS: &str = "github_status";
@@ -17,6 +18,8 @@ pub const GITHUB_WRITE: &str = "github_write";
 pub const GITHUB_CHECK_LOG: &str = "github_check_log";
 pub const GITHUB_VIEWED: &str = "github_viewed";
 pub const GITHUB_STACK: &str = "github_stack";
+pub const GITHUB_PR_SUMMARIES: &str = "github_pr_summaries";
+pub const GITHUB_PR_SUMMARIES_WIRE: u32 = 50;
 
 pub const STACK_MAX: usize = 20;
 pub const TITLE_MAX: usize = 256;
@@ -155,6 +158,11 @@ pub struct PrArgs {
     /// `owner/name`.
     pub repo: String,
     pub number: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrSummariesArgs {
+    pub links: Vec<PrArgs>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +408,29 @@ impl PrArgs {
         if self.number == 0 {
             return Err("A pull request number is positive".into());
         }
+        Ok(self)
+    }
+
+    pub fn validate_summary(&self) -> Result<(), String> {
+        parse_slug(&self.repo)?;
+        if !(1..=i32::MAX as u64).contains(&self.number) {
+            return Err(format!("A pull request number must be between 1 and {}", i32::MAX));
+        }
+        Ok(())
+    }
+}
+
+impl PrSummariesArgs {
+    pub fn validated(mut self) -> Result<Self, String> {
+        let max = mu_base::prlink::MAX_LINKS_PER_SESSION;
+        if self.links.len() > max {
+            return Err(format!("At most {max} pull request links can be read at a time"));
+        }
+        for link in &self.links {
+            link.validate_summary()?;
+        }
+        let mut seen = HashSet::new();
+        self.links.retain(|link| seen.insert((link.repo.to_ascii_lowercase(), link.number)));
         Ok(self)
     }
 }
@@ -853,6 +884,29 @@ pub async fn prs(client: &Client, a: PrsArgs) -> Result<PrsReply, String> {
     let (mut prs, next_cursor) = client.search_prs_page(&query, limit, a.cursor.as_deref()).await.map_err(failure)?;
     prs.truncate(limit as usize);
     Ok(PrsReply { repo: repo_slug, prs, next_cursor })
+}
+
+/// Distinct summaries in link order; a link GitHub cannot find leaves no row.
+pub async fn summaries(client: &Client, a: PrSummariesArgs) -> Result<Vec<PrSummary>, String> {
+    let links = a.validated()?.links;
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (i, link) in links.iter().enumerate() {
+        groups.entry(link.repo.to_ascii_lowercase()).or_default().push((i, link.number));
+    }
+    let mut rows = vec![None; links.len()];
+    for group in groups.values() {
+        let repo = parse_slug(&links[group[0].0].repo)?;
+        let numbers: Vec<_> = group.iter().map(|&(_, number)| number).collect();
+        let found = match client.prs(&repo, &numbers).await {
+            Ok(found) => found,
+            Err(mu_github::Error::NotFound) => continue,
+            Err(e) => return Err(failure(e)),
+        };
+        for (&(i, _), pr) in group.iter().zip(found) {
+            rows[i] = pr;
+        }
+    }
+    Ok(rows.into_iter().flatten().collect())
 }
 
 pub async fn detail(client: &Client, a: PrArgs) -> Result<PrDetail, String> {

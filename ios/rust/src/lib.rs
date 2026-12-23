@@ -184,12 +184,18 @@ pub struct Snapshot {
     pub terminal: Option<terminal::TerminalState>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize, uniffi::Record)]
 pub struct PrLinkRow {
     /// `owner/name`.
     pub repo: String,
     pub number: u64,
     pub url: String,
+}
+
+impl From<&mu_base::prlink::PrLink> for PrLinkRow {
+    fn from(link: &mu_base::prlink::PrLink) -> Self {
+        Self { repo: format!("{}/{}", link.owner, link.name), number: link.number, url: link.url.clone() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

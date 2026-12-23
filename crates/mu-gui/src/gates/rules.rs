@@ -846,13 +846,18 @@ fn journeys_wait_for_state_not_wall_time() {
     let mut files = Vec::new();
     super::walk(&root.join("src/e2e"), &mut files, false);
     assert!(!files.is_empty());
+    files.push(root.join("src/app/tests.rs"));
     let mut violations = Vec::new();
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         let src = Source::parse(path.strip_prefix(root).unwrap().to_str().unwrap(), &text);
         for (i, line) in src.code.lines().enumerate() {
             let code: String = line.split_whitespace().collect();
-            if ["sleep(", "sleep_until(", "Instant::now()+", ".elapsed()"].iter().any(|s| code.contains(s)) {
+            let shell_sleep =
+                src.raw[i].split_once("sleep ").is_some_and(|(_, arg)| arg.starts_with(|c: char| c.is_ascii_digit()));
+            if shell_sleep
+                || ["sleep(", "sleep_until(", "Instant::now()+", ".elapsed()"].iter().any(|s| code.contains(s))
+            {
                 violations.push(format!("{}:{}: {}", src.path, i + 1, src.raw[i].trim()));
             }
         }

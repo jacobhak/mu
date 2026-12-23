@@ -196,6 +196,7 @@ final class WorkspaceViewController: UIViewController {
             guard let self, let pane, let index = self.panes.firstIndex(where: { $0 === pane }) else { return }
             self.focus(index, fromTouch: true)
         }
+        session.onPrSummary = { [weak self] row in self?.agentsList?.updatePullRequest(row) }
         session.onWorkspaceCommand = { [weak self] alias, presenter in
             guard let self else { return }
             switch alias {
@@ -391,7 +392,8 @@ final class WorkspaceViewController: UIViewController {
         }
         for other in panes where other !== pane && needsAnswer(other) && !listed.contains(where: { $0.id == other.agent.id }) {
             result.append(AgentStatus(id: other.agent.id, title: other.session.title ?? other.agent.title,
-                                      cwd: other.agent.cwd, started: 0, modified: 0, state: "waiting", controller: "", actions: []))
+                                      cwd: other.agent.cwd, started: 0, modified: 0, state: "waiting", controller: "",
+                                      actions: [], prLinks: []))
         }
         return result
     }

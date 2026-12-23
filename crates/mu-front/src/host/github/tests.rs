@@ -176,6 +176,60 @@ fn node(number: u64, head: &str, base: &str, sha: &str, w: World) -> serde_json:
     })
 }
 
+#[tokio::test]
+async fn linked_pull_request_summaries_batch_by_repo_and_keep_link_order() {
+    let fake = Fake::start(|req| {
+        let repo = match req.json()["variables"]["n"].as_str() {
+            Some("widget") => json!({
+                "p0": {"number": 7, "state": "MERGED"},
+                "p1": null,
+                "p2": {"number": 8, "state": "OPEN", "isDraft": true}
+            }),
+            Some("other") => json!({"p0": {"number": 7, "state": "CLOSED"}}),
+            _ => serde_json::Value::Null,
+        };
+        Resp::ok(&json!({"data": {"repository": repo}}).to_string())
+    })
+    .await;
+    let link = |repo: &str, number| PrArgs { repo: repo.into(), number };
+    let links = vec![
+        link("acme/widget", 7),
+        link("acme/other", 7),
+        link("ACME/WIDGET", 7),
+        link("acme/widget", 99),
+        link("acme/gone", 7),
+        link("acme/widget", 8),
+    ];
+    let rows = summaries(&client(&fake), PrSummariesArgs { links }).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|pr| (pr.repo.name.as_str(), pr.number, pr.state)).collect::<Vec<_>>(),
+        [("widget", 7, PrState::Merged), ("other", 7, PrState::Closed), ("widget", 8, PrState::Draft)]
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3, "one query per repo");
+    let bodies: Vec<_> = requests.iter().map(|req| req.json()).collect();
+    let widget = bodies.iter().find(|body| body["variables"]["n"] == "widget").unwrap();
+    assert_eq!(widget["variables"], json!({"o": "acme", "n": "widget", "k0": 7, "k1": 99, "k2": 8}));
+    assert!(bodies.iter().all(|body| body["query"].as_str().unwrap().contains("p0:pullRequest(number:")));
+}
+
+#[tokio::test]
+async fn linked_pull_request_summaries_validate_the_batch_before_querying_github() {
+    let fake = Fake::start(|_| Resp::new(500, "unexpected request")).await;
+    let c = client(&fake);
+    let link = PrArgs { repo: "acme/widget".into(), number: 7 };
+    for links in [
+        vec![link.clone(), PrArgs { number: 0, ..link.clone() }],
+        vec![PrArgs { number: i32::MAX as u64 + 1, ..link.clone() }],
+        vec![PrArgs { repo: "https://github.com/acme/widget".into(), ..link.clone() }],
+        vec![link; mu_base::prlink::MAX_LINKS_PER_SESSION + 1],
+    ] {
+        assert!(summaries(&c, PrSummariesArgs { links }).await.is_err());
+    }
+    assert!(summaries(&c, PrSummariesArgs { links: Vec::new() }).await.unwrap().is_empty());
+    assert!(fake.requests().is_empty());
+}
+
 fn detail_reply(number: u64, w: World) -> Resp {
     let (head, base, sha) = match number {
         8 => ("b", "a", "bb"),

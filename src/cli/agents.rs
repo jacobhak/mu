@@ -75,11 +75,11 @@ fn modified(path: &std::path::Path) -> i64 {
 }
 
 /// What `mu agent list --json --mobile` prints: the agents and the terminal sessions with a socket to attach to,
-/// oldest first. With `watch_states`, each row has only the id, title, cwd and state. `MU_MOBILE_ACTIVITY=1` adds
-/// `modified` to every row; strict older parsers deny unknown fields, so it is opt-in.
+/// oldest first. Optional fields are gated because older parsers deny unknown fields.
 fn mobile_listing(watch_states: bool) -> Value {
     use std::os::unix::fs::FileTypeExt;
     let activity = std::env::var_os("MU_MOBILE_ACTIVITY").is_some_and(|v| v == "1");
+    let prs = !watch_states && std::env::var_os("MU_MOBILE_PRS").is_some_and(|v| v == "1");
     let mut found: Vec<(i64, Value)> = owner::live_sessions_with_turn_state()
         .filter_map(|(s, turn_running)| {
             let terminal = match s.kind.as_deref()? {
@@ -108,6 +108,13 @@ fn mobile_listing(watch_states: bool) -> Value {
                 row["kind"] = json!(s.kind);
                 row["started"] = json!(started);
                 row["controller"] = json!(s.client.as_ref().map_or("", |c| c.host.as_str()));
+            }
+            if prs {
+                row["pr_links"] = mu_session::session::prs::read(&s.path)
+                    .links
+                    .into_iter()
+                    .map(|l| json!({"repo": format!("{}/{}", l.owner, l.name), "number": l.number, "url": l.url}))
+                    .collect();
             }
             Some((started, row))
         })
