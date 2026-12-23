@@ -10,6 +10,7 @@ final class SettingsDeviceUITests: XCTestCase {
 
     func testNotificationPreferencesPersistWithoutHidingDecisions() {
         launch(opening: "notes-sync")
+        minimizeQuestion()
         let banner = app.buttons["waitingBanner"]
         XCTAssertTrue(banner.waitForExistence(timeout: 20), "Waiting alerts are on by default")
         openConversationSettings()
@@ -25,9 +26,11 @@ final class SettingsDeviceUITests: XCTestCase {
 
         app.terminate()
         launch(opening: "notes-sync")
+        minimizeQuestion()
+        XCTAssertFalse(banner.exists)
+        app.buttons["showPending"].tap()
         let choice = app.buttons["option-0-0"]
         XCTAssertTrue(choice.waitForExistence(timeout: 20), "The sample's decision should still be there")
-        XCTAssertFalse(banner.exists)
         choice.tap()
         let submit = app.buttons["submitRequest"]
         XCTAssertTrue(submit.wait(for: \.isEnabled, toEqual: true, timeout: 10), "The decision is still answerable")
@@ -185,10 +188,14 @@ final class SettingsDeviceUITests: XCTestCase {
         shot("device-shortcuts-find-after-relaunch")
     }
 
-    private func showStartOfNotes() {
+    private func minimizeQuestion() {
         let minimize = app.buttons["minimizeQuestion"]
         XCTAssertTrue(minimize.waitForExistence(timeout: 20))
         minimize.tap()
+    }
+
+    private func showStartOfNotes() {
+        minimizeQuestion()
         chooseConversationAction("Top of Transcript")
     }
 

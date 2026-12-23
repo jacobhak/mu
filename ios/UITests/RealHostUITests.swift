@@ -12,12 +12,17 @@ final class RealHostUITests: XCTestCase {
         app.launchEnvironment["MU_SIM_IDENTITY"] = try XCTUnwrap(env["MU_SIM_IDENTITY"])
         let model = app.buttons["model"]
         let transcript = app.tables["transcript"]
-        func connect() {
+        func connect(question: Bool = false) {
             app.launch()
             app.buttons["connect"].tap()
             let row = app.cells["agent-\(agent)"]
             XCTAssertTrue(row.waitForExistence(timeout: 30), "The host's agent was not listed")
             row.tap()
+            if question {
+                let minimize = app.buttons["minimizeQuestion"]
+                XCTAssertTrue(minimize.waitForExistence(timeout: 20))
+                minimize.tap()
+            }
             XCTAssertTrue(model.wait(for: \.isEnabled, toEqual: true, timeout: 20))
         }
         func reply(_ turn: String) -> XCUIElement {
@@ -60,9 +65,7 @@ final class RealHostUITests: XCTestCase {
         XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 15), "Sent image: \(image.label)")
         app.terminate()
         app.launchArguments = []
-        connect()
-        XCTAssertTrue(minimize.waitForExistence(timeout: 20))
-        minimize.tap()
+        connect(question: true)
         XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 15), "Mid-turn image: \(image.label)")
         if env["MU_SKIP_SHOTS"] != "1" {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())

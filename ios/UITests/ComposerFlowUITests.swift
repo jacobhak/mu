@@ -53,7 +53,7 @@ final class ComposerFlowUITests: XCTestCase {
         XCTAssertTrue(app.tables["inspectionReview"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.segmentedControls["inspectionSegments"].buttons["Changes"].isSelected)
         swipeBackFromLeftEdge()
-        XCTAssertTrue(app.textViews["input"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["minimizeQuestion"].waitForExistence(timeout: 5))
         swipeBackFromLeftEdge()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
     }
@@ -107,15 +107,28 @@ final class ComposerFlowUITests: XCTestCase {
         shot("08-sent")
     }
 
-    /// The composer and the dock's answer field both take the keyboard; tapping the transcript dismisses it.
+    private func tapAboveQuestion() {
+        let table = app.tables["transcript"]
+        let top = app.otherElements["request"].frame.minY
+        XCTAssertGreaterThanOrEqual(top - table.frame.minY, 44)
+        table.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: table.frame.width / 2, dy: top - table.frame.minY - 44)).tap()
+    }
+
     func testDockAnswerFieldAndComposerShareTheKeyboard() {
         openAgent("notes-sync")
         let dockField = app.textFields["answer-0"]
         XCTAssertTrue(dockField.waitForExistence(timeout: 20), "Conflict handling dock has no answer field")
         let input = app.textViews["input"]
-        XCTAssertTrue(input.exists, "composer is missing while the dock is showing")
+        XCTAssertFalse(input.exists)
+        XCTAssertFalse(app.buttons["todoProgress"].exists)
+        XCTAssertFalse(app.buttons["waitingBanner"].exists)
+        XCTAssertTrue(app.buttons["option-0-2"].isHittable)
         shot("10-dock")
 
+        tapAboveQuestion()
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["showPending"].exists)
+        shot("10-minimized")
         input.tap()
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "keyboard did not appear for the composer")
@@ -125,22 +138,43 @@ final class ComposerFlowUITests: XCTestCase {
         app.buttons["showPending"].tap()
         XCTAssertTrue(dockField.waitForExistence(timeout: 5))
         dockField.tap()
+        let screen = app.frame
+        let onscreen = NSPredicate { _, _ in keyboard.exists && screen.intersects(keyboard.frame) }
+        let visible = XCTNSPredicateExpectation(predicate: onscreen, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed)
         dockField.typeText("dock note")
         XCTAssertEqual(dockField.value as? String, "dock note", "dock answer field did not take typed text")
         XCTAssertTrue(dockField.isHittable, "typing left the answer outside the scroll viewport")
-        XCTAssertEqual(input.value as? String, "composer text", "composer text changed when typing in the dock")
+        XCTAssertFalse(input.exists)
         let submit = app.buttons["submitRequest"]
         XCTAssertTrue(submit.isHittable, "Submit is covered while the keyboard is up")
         if keyboard.exists, submit.exists {
             XCTAssertLessThanOrEqual(submit.frame.maxY, keyboard.frame.minY + 1, "Submit sits under the keyboard")
         }
         shot("12-dock-keyboard")
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let request = app.otherElements["request"]
+            request.swipeDown()
+            XCTAssertTrue(app.buttons["minimizeQuestion"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertTrue(submit.isHittable && screen.intersects(keyboard.frame))
+            shot("12-review-choices")
+            let start = request.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+            let end = request.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            XCTAssertTrue(dockField.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
 
-        app.tables["transcript"].tap()
+        tapAboveQuestion()
         XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "tapping the transcript did not dismiss the keyboard")
         XCTAssertEqual(input.value as? String, "composer text", "composer text lost on dismiss")
-        XCTAssertEqual(dockField.value as? String, "dock note", "dock text lost on dismiss")
         shot("13-dismissed")
+        app.buttons["showPending"].tap()
+        XCTAssertEqual(dockField.value as? String, "dock note", "dock text lost on dismiss")
+        submit.tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        XCTAssertEqual(input.value as? String, "composer text")
+        XCTAssertTrue(submit.waitForNonExistence(timeout: 10))
+        shot("14-answered")
     }
 
     @discardableResult
