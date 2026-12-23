@@ -1,5 +1,5 @@
 //! Pure derivations over PR lists: stacks, the badge state and the PR a session is "about".
-use crate::types::{PrState, PrSummary};
+use crate::types::{MergeMethod, PrState, PrSummary};
 
 /// A PR in a stack: its index in the input slice and its distance from the stack's root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,32 @@ pub fn derive_stacks(prs: &[PrSummary]) -> Vec<Vec<StackEntry>> {
         out.push(chain);
     }
     out
+}
+
+/// The commit title a merge gets unless the person writes one. A rebase takes none.
+pub fn merge_title(s: &PrSummary, method: MergeMethod) -> Option<String> {
+    match method {
+        MergeMethod::Squash => Some(format!("{} (#{})", s.title, s.number)),
+        MergeMethod::Merge => Some(format!("Merge pull request #{} from {}/{}", s.number, s.repo.owner, s.head_ref)),
+        MergeMethod::Rebase => None,
+    }
+}
+
+/// The ask for the agent that owns the stack's lowest open PR: `live` are the open PRs bottom first, `merged` those
+/// of the chain already merged, `base` where the chain lands.
+pub fn rebase_prompt(live: &[PrSummary], merged: &[u64], base: &str) -> String {
+    let chain: Vec<String> = live.iter().map(|p| format!("#{}", p.number)).collect();
+    let after = match merged {
+        [] => String::new(),
+        m => format!(" after {} merged", m.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")),
+    };
+    let branches: Vec<&str> = live.iter().map(|p| p.head_ref.as_str()).collect();
+    format!(
+        "Rebase the stack {} onto {base}{after}, force-push with lease each branch, and report. \
+         Branches, bottom first: {}.",
+        chain.join(" › "),
+        branches.join(", ")
+    )
 }
 
 /// The PR whose head branch is `prs[i]`'s base: live ones first, then the most recently updated.

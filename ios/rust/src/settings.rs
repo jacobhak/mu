@@ -224,9 +224,24 @@ impl HostChannel {
         name: &str,
         args: &A,
     ) -> Result<R, MobileError> {
+        self.typed_within(CALL_TIMEOUT, name, args)
+    }
+
+    pub(crate) fn typed_within<A: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        limit: Duration,
+        name: &str,
+        args: &A,
+    ) -> Result<R, MobileError> {
         let args = serde_json::to_string(args).map_err(|_| failed("The call's arguments could not be encoded"))?;
-        let answer = self.call(name.to_owned(), args)?;
+        let answer = self.call_within(limit, name.to_owned(), args)?;
         serde_json::from_str(&answer).map_err(|e| failed(format!("unexpected answer to {name}: {e}")))
+    }
+
+    /// Stands in for an older host.
+    #[cfg(test)]
+    pub(crate) fn claim_wire(&mut self, wire: u32) {
+        self.facts.wire = wire;
     }
 
     pub(crate) fn require_wire(&self, wire: u32, feature: &str) -> Result<(), MobileError> {
@@ -239,11 +254,15 @@ impl HostChannel {
     /// One call on the channel's stream. `args_json` is the call's arguments as JSON (`null` for none); the answer
     /// is JSON text. A failed stream closes the channel; a refusal by the host does not.
     pub(crate) fn call(&self, name: String, args_json: String) -> Result<String, MobileError> {
+        self.call_within(CALL_TIMEOUT, name, args_json)
+    }
+
+    fn call_within(&self, limit: Duration, name: String, args_json: String) -> Result<String, MobileError> {
         let args = check_call(&name, &args_json)?;
         let answer = self.runtime.block_on(async {
             let mut slot = self.link.lock().await;
             let link = slot.as_mut().ok_or_else(|| failed("The host channel is closed. Open Settings again."))?;
-            let result = timeout(CALL_TIMEOUT, link.call(&name, args)).await;
+            let result = timeout(limit, link.call(&name, args)).await;
             if result.is_err() || link.broken {
                 *slot = None;
             }

@@ -5,10 +5,17 @@ final class PullRequestDetailController: PullRequestFormController {
     private let repo: String
     private let number: UInt64
     private var detail: PullRequestDetail?
+    private var stack: PrStack?
+    private var stackProblem: String?
+    private var canManage = false
+    private var loadID = 0
+    let ask: PrAsk?
 
-    init(host: SettingsHost, repo: String, number: UInt64) {
+    /// `ask` is set when the screen was opened from a session.
+    init(host: SettingsHost, repo: String, number: UInt64, ask: PrAsk? = nil) {
         self.repo = repo
         self.number = number
+        self.ask = ask
         super.init(host: host, title: "#\(number)", identifier: "pullRequestDetail")
     }
 
@@ -16,13 +23,36 @@ final class PullRequestDetailController: PullRequestFormController {
 
     override func load(done: @escaping (Result<[AccountsFormSection], Error>) -> Void) {
         let (repo, number) = (repo, number)
-        host.load({ try $0.githubPullRequest(repo: repo, number: number) }, done: { [weak self] result in
+        loadID += 1
+        let requested = loadID
+        host.load({ channel in
+            (try channel.githubPullRequest(repo: repo, number: number), channel.facts().wire >= prManagementWire)
+        }, done: { [weak self] result in
             guard let self else { return }
-            done(result.map { found in
+            done(result.map { found, canManage in
                 self.detail = found
+                self.canManage = canManage
+                self.stackProblem = nil
+                if canManage { self.loadStack(requested) }
+                else { self.stack = nil }
+                self.updateMenu(found, canManage: canManage)
                 return self.contents(found)
             })
         })
+    }
+
+    private func loadStack(_ requested: Int) {
+        let (repo, number) = (repo, number)
+        host.load({ try $0.githubStack(repo: repo, number: number) }) { [weak self] result in
+            guard let self, loadID == requested, let detail else { return }
+            stack = try? result.get()
+            if case .failure(let error) = result { stackProblem = accountsMessage(error) }
+            render(contents(detail))
+        }
+    }
+
+    func open(repo: String, number: UInt64) {
+        navigationController?.pushViewController(PullRequestDetailController(host: host, repo: repo, number: number, ask: ask), animated: true)
     }
 
     private func contents(_ found: PullRequestDetail) -> [AccountsFormSection] {
@@ -39,7 +69,9 @@ final class PullRequestDetailController: PullRequestFormController {
         ]
         if !found.labels.isEmpty { overview.append([PrPart("Labels: " + found.labels.joined(separator: ", "))]) }
         if !found.assignees.isEmpty { overview.append([PrPart("Assigned: " + found.assignees.joined(separator: ", "))]) }
-        if let merge = Self.mergeText(summary.mergeable) { overview.append([PrPart(merge, symbol: "exclamationmark.triangle", color: .systemOrange)]) }
+        if (!canManage || found.actions.mergeBlocked == nil), let merge = Self.mergeText(summary.mergeable) {
+            overview.append([PrPart(merge, symbol: "exclamationmark.triangle", color: .systemOrange)])
+        }
         decorations["prTitle"] = PrDecor(lines: overview)
         var top = [AccountsFormRow(title: summary.title, value: prPlain(overview), identifier: "prTitle")]
         if !found.requestedReviewers.isEmpty {
@@ -55,6 +87,7 @@ final class PullRequestDetailController: PullRequestFormController {
             AccountsFormRow(title: "Files changed (\(found.changedFiles))", identifier: "prFiles", kind: .disclosure) { [weak self] in
                 self?.openFiles()
             },
+        ] + (canManage ? manageRows(found) : []) + [
             AccountsFormRow(title: "Add comment", identifier: "prAddComment", kind: .action) { [weak self] in
                 self?.addComment()
             },
@@ -62,13 +95,20 @@ final class PullRequestDetailController: PullRequestFormController {
                 self?.submitReview()
             },
         ]))
+        if let stack, let section = stackSection(found, stack, decorations: &decorations) {
+            sections.append(section)
+        } else if let stackProblem {
+            sections.append(AccountsFormSection(title: "Stack", rows: [
+                AccountsFormRow(title: "Stack not available", value: stackProblem, identifier: "prStackProblem", warning: true),
+            ]))
+        }
 
         if !found.checks.isEmpty {
             let ordered = found.checks.enumerated().sorted { left, right in
                 let (a, b) = (Self.rank(left.element), Self.rank(right.element))
                 return a == b ? left.offset < right.offset : a < b
             }.map(\.element)
-            sections.append(AccountsFormSection(title: "Checks", rows: ordered.map { check in
+            var checkRows = ordered.map { check in
                 let id = "prCheck-\(check.name)"
                 var head = [Self.checkPart(check.state)]
                 if check.required { head.append(PrPart("Required")) }
@@ -76,6 +116,13 @@ final class PullRequestDetailController: PullRequestFormController {
                 var lines = [head]
                 if !check.summary.isEmpty { lines.append([PrPart(check.summary)]) }
                 decorations[id] = PrDecor(lines: lines)
+                if canManage, check.state == .failure || check.state == .cancelled, let job = check.jobId {
+                    return AccountsFormRow(title: check.name, value: prPlain(lines), identifier: id, kind: .disclosure) { [weak self] in
+                        guard let self else { return }
+                        navigationController?.pushViewController(PullRequestLogController(
+                            host: host, repo: found.summary.repo, job: job, name: check.name, link: check.url), animated: true)
+                    }
+                }
                 var copy: (() -> Void)?
                 if let link = check.url {
                     copy = { [weak self] in
@@ -83,7 +130,16 @@ final class PullRequestDetailController: PullRequestFormController {
                     }
                 }
                 return AccountsFormRow(title: check.name, value: prPlain(lines), identifier: id, kind: .info, select: copy)
-            }))
+            }
+            // Re-running takes write access, as merging does.
+            if canManage, found.actions.canMerge, found.checks.contains(where: {
+                $0.jobId != nil && ($0.state == .failure || $0.state == .cancelled)
+            }) {
+                checkRows.append(AccountsFormRow(title: "Re-run failed checks", identifier: "prRerun", kind: .action) { [weak self] in
+                    self?.write(.rerunFailedChecks, title: "Re-run failed checks?", action: "Re-run")
+                })
+            }
+            sections.append(AccountsFormSection(title: "Checks", rows: checkRows))
         }
 
         if !found.threads.isEmpty {
@@ -114,13 +170,19 @@ final class PullRequestDetailController: PullRequestFormController {
                 var lines = [[Self.verdictPart(review.verdict), PrPart(prRelative(review.submittedAt))]]
                 if !review.body.isEmpty { lines.append([PrPart(review.body)]) }
                 decorations[id] = PrDecor(lines: lines)
-                return AccountsFormRow(title: review.author, value: prPlain(lines), identifier: id)
-            }))
+                var dismiss: (() -> Void)?
+                if canManage, review.dismissible { dismiss = { [weak self] in self?.dismissReview(found, review) } }
+                return AccountsFormRow(title: review.author, value: prPlain(lines), identifier: id,
+                                       kind: dismiss == nil ? .info : .disclosure, select: dismiss)
+            }, footer: canManage && found.reviews.contains(where: \.dismissible) ? "Tap a review to dismiss it." : nil))
         }
 
         if !found.pending.isEmpty {
             var rows = found.pending.map { comment in
-                AccountsFormRow(title: "\(comment.path):\(comment.line)", value: comment.body, identifier: "prPending-\(comment.id)")
+                AccountsFormRow(title: "\(comment.path):\(comment.line)", value: comment.body, identifier: "prPending-\(comment.id)",
+                                kind: canManage ? .disclosure : .info, select: canManage ? { [weak self] in
+                    self?.pendingActions(found, comment)
+                } : nil)
             }
             rows.append(AccountsFormRow(title: "Discard pending review", identifier: "prDiscardPending", kind: .destructive) { [weak self] in
                 self?.discardPending()
@@ -131,7 +193,9 @@ final class PullRequestDetailController: PullRequestFormController {
 
         if !found.comments.isEmpty {
             sections.append(AccountsFormSection(title: "Conversation", rows: found.comments.map { comment in
-                AccountsFormRow(title: "\(comment.author) · \(prRelative(comment.createdAt))", value: comment.body, identifier: "prComment-\(comment.id)")
+                let select = canManage ? commentSelect(found, comment) : nil
+                return AccountsFormRow(title: "\(comment.author) · \(prRelative(comment.createdAt))", value: comment.body,
+                                       identifier: "prComment-\(comment.id)", kind: select == nil ? .info : .disclosure, select: select)
             }))
         }
 
@@ -196,7 +260,7 @@ final class PullRequestDetailController: PullRequestFormController {
         navigationController?.pushViewController(PullRequestDiffViewController(host: host, detail: detail, filename: nil), animated: true)
     }
 
-    private func write(_ write: GithubWrite, title: String, action: String, destructive: Bool = false) {
+    func write(_ write: GithubWrite, title: String, action: String, destructive: Bool = false) {
         guard let detail else { return }
         confirmGithubWrite(host: host, repo: detail.summary.repo, number: detail.summary.number, headSha: detail.summary.headSha,
                            write: write, confirmTitle: title, action: action, destructive: destructive) { [weak self] _ in

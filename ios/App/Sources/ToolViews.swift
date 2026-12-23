@@ -46,6 +46,13 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     var onSelect: (() -> Void)?
     /// Set while the call's terminal is open on the agent.
     var onTerminal: (() -> Void)?
+    /// Set when the call's file can be fetched for Quick Look.
+    var filePreview: (name: String, open: () -> Void)? {
+        didSet { updateActions() }
+    }
+    var onPreviewOutput: (() -> Void)? {
+        didSet { updateActions() }
+    }
 
     private(set) var run: ToolRun?
     private let header = UIControl()
@@ -61,7 +68,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     private let inputCaption = UILabel()
     private let inputText = UITextView()
     private let outputCaption = UILabel()
-    private let outputText = UITextView()
+    private let outputText = ToolTextView()
     var currentMatchRect: CGRect {
         FindMark.rect(in: inputText, relativeTo: self) ?? FindMark.rect(in: outputText, relativeTo: self)
             ?? header.convert(header.bounds, to: self)
@@ -125,7 +132,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         }
         inputCaption.text = "INPUT"
         outputCaption.text = "OUTPUT"
-        for (view, id) in [(inputText, "toolInput"), (outputText, "toolOutput")] {
+        for (view, id) in [(inputText, "toolInput"), (outputText as UITextView, "toolOutput")] {
             view.isEditable = false
             view.isSelectable = true
             view.isScrollEnabled = false
@@ -321,11 +328,24 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         outputCaption.isHidden = !expanded || !hasOutput || input.isEmpty || command
         outputText.isHidden = !expanded || !hasOutput
         empty.isHidden = !expanded || hasOutput || run.status == .running || command
+        var lineFills: [(range: NSRange, color: UIColor)] = []
         if !outputText.isHidden {
             let prose = run.activity == "delegate" || run.activity == "wait" || severity == .error && !command
             let font = prose ? MobileStyle.summary : codeFont
-            outputText.attributedText = marked(shown.text, font: font, color: secondary, detail: true)
+            let diff = run.activity == "change" && run.status == .done
+            let out = NSMutableAttributedString(string: shown.text, attributes: [
+                .font: font, .foregroundColor: diff ? textColor : secondary, .paragraphStyle: detailStyle,
+            ])
+            if diff { lineFills = DiffText.paint(out) }
+            if let query = find?.query { FindMark.paint(out, query: query, counter: &counter, current: current) }
+            outputText.attributedText = out
+            if run.name == "read", run.status == .done, let file = run.file {
+                SyntaxHighlighter.highlight(outputText, range: NSRange(location: 0, length: out.length), source: .file(file))
+            }
         }
+        outputText.lineFills = lineFills
+        filePreview = nil
+        onPreviewOutput = nil
         moreButton.isHidden = !expanded || shown.hidden == 0
         moreButton.configuration?.title = "Show all \(Self.previewLines + shown.hidden) lines"
         copyButton.isHidden = !expanded || (!hasOutput && input.isEmpty)
@@ -336,6 +356,23 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         header.accessibilityLabel = label
         header.accessibilityValue = run.detail ? (expanded ? "expanded" : "collapsed") : nil
         header.accessibilityHint = run.detail ? (expanded ? "Folds the output" : "Shows the input and output") : nil
+    }
+
+    /// The menu's preview items, offered to VoiceOver on the header too.
+    private func previewActions() -> [(title: String, symbol: String, run: () -> Void)] {
+        var actions: [(title: String, symbol: String, run: () -> Void)] = []
+        if let filePreview { actions.append(("Quick Look \(filePreview.name)", "eye", filePreview.open)) }
+        if let onPreviewOutput { actions.append(("Preview Output", "doc.text.magnifyingglass", onPreviewOutput)) }
+        return actions
+    }
+
+    private func updateActions() {
+        header.accessibilityCustomActions = previewActions().map { action in
+            UIAccessibilityCustomAction(name: action.title) { _ in
+                action.run()
+                return true
+            }
+        }
     }
 
     func textView(
@@ -352,7 +389,9 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     ) -> UIContextMenuConfiguration? {
         guard let run else { return nil }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            var items: [UIMenuElement] = []
+            var items: [UIMenuElement] = (self?.previewActions() ?? []).map { action in
+                UIAction(title: action.title, image: UIImage(systemName: action.symbol)) { _ in action.run() }
+            }
             if !run.input.isEmpty {
                 items.append(UIAction(title: "Copy Input", image: UIImage(systemName: "doc.on.doc")) { _ in self?.onCopy?(run.input) })
             }

@@ -140,12 +140,274 @@ final class PullRequestsUITests: XCTestCase {
         shot("pr-review-own")
     }
 
+    func testTheChipOpensTheSessionsPullRequest() {
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
+        app.launch()
+        let chip = app.buttons["sessionPrChip"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 20))
+        let labelled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Pull request 318, checks failing"), object: chip)
+        XCTAssertEqual(XCTWaiter.wait(for: [labelled], timeout: 10), .completed, chip.label)
+        XCTAssertGreaterThanOrEqual(chip.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(chip.frame.width, 44)
+        shot("pr-chip")
+        chip.tap()
+        let detail = app.tables["pullRequestDetail"]
+        XCTAssertTrue(detail.cells["prTitle"].waitForExistence(timeout: 10))
+        XCTAssertEqual(detail.cells["prTitle"].label, "Cursor pagination for /orders")
+        shot("pr-detail-sheet")
+        app.buttons["prDone"].tap()
+        XCTAssertTrue(detail.waitForNonExistence(timeout: 10))
+    }
+
+    func testMergingDeletesTheBranch() {
+        let detail = openOwn(305)
+        reveal(detail.cells["prMerge"], in: detail).tap()
+        let merge = app.buttons["prMergeNow"]
+        XCTAssertTrue(merge.waitForExistence(timeout: 10))
+        XCTAssertEqual(app.switches["prMergeDeleteBranch"].value as? String, "1")
+        XCTAssertTrue(app.textFields["prMergeTitle"].exists)
+        shot("pr-merge-form")
+        merge.tap()
+        let confirm = app.alerts["githubConfirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        XCTAssertTrue(says(confirm, "head branch is then deleted"))
+        shot("pr-merge-confirm")
+        confirm.buttons["Merge"].tap()
+        waitForValue("Merged", on: detail.cells["prTitle"])
+        XCTAssertFalse(detail.cells["prMerge"].exists)
+        app.buttons["prMore"].tap()
+        XCTAssertFalse(app.buttons["Delete branch"].exists)
+    }
+
+    func testABlockedMergeSaysWhy() {
+        let detail = openDetail(318)
+        let row = reveal(detail.cells["prMerge"], in: detail)
+        XCTAssertTrue((row.value as? String ?? "").contains("required reviews or checks"))
+        row.tap()
+        let why = app.staticTexts["prMergeBlocked"]
+        XCTAssertTrue(why.waitForExistence(timeout: 10))
+        XCTAssertTrue(why.label.contains("required reviews or checks"))
+        XCTAssertFalse(app.buttons["prMergeNow"].exists)
+        XCTAssertTrue(app.buttons["prAutoMergeOn"].exists)
+        shot("pr-merge-blocked")
+    }
+
+    func testAStackRebaseIsSentToTheAgent() {
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
+        app.launch()
+        XCTAssertTrue(app.buttons["sessionPrChip"].waitForExistence(timeout: 20))
+        let input = app.textViews["input"]
+        input.tap()
+        input.typeText("/settings")
+        app.buttons["send"].tap()
+        let list = searchPullRequests()
+        app.buttons["Mine"].tap()
+        XCTAssertTrue(list.cells["pr-322"].waitForExistence(timeout: 10))
+        list.cells["pr-322"].tap()
+        let detail = app.tables["pullRequestDetail"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+
+        let bottom = reveal(detail.cells["prStack-321"], in: detail)
+        XCTAssertTrue((detail.cells["prStack-322"].value as? String ?? "").contains("This pull request"))
+        _ = reveal(detail.cells["prRebaseStack"], in: detail)
+        shot("pr-stack")
+        reveal(detail.cells["prMergeStack"], in: detail).tap()
+        let methods = app.alerts["prStackMethods"]
+        XCTAssertTrue(methods.waitForExistence(timeout: 10))
+        XCTAssertTrue(says(methods, "#321 Add an outbox table"))
+        methods.buttons["Squash and merge"].tap()
+        let confirm = app.alerts["githubConfirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        XCTAssertTrue(says(confirm, "#321, #322"))
+        confirm.buttons["Cancel"].tap()
+
+        reveal(bottom, in: detail).tap()
+        XCTAssertTrue(app.navigationBars["#321"].waitForExistence(timeout: 10))
+        app.navigationBars["#321"].buttons.element(boundBy: 0).tap()
+
+        reveal(detail.cells["prRebaseStack"], in: detail).tap()
+        let prompt = app.alerts["prRebaseConfirm"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 10))
+        XCTAssertTrue(says(prompt, "Rebase the stack #321 › #322"))
+        prompt.buttons["Send to Agent"].tap()
+        XCTAssertTrue(detail.waitForNonExistence(timeout: 10))
+        let queued = app.buttons.matching(NSPredicate(format: "identifier == 'queue' AND label CONTAINS %@", "Rebase the stack #321")).firstMatch
+        XCTAssertTrue(queued.waitForExistence(timeout: 10))
+        let allow = app.buttons["allow"]
+        if !allow.exists {
+            app.buttons["showPending"].tap()
+        }
+        XCTAssertTrue(allow.waitForExistence(timeout: 10))
+        allow.tap()
+        let transcript = app.tables["transcript"]
+        let sent = transcript.textViews.matching(NSPredicate(format: "identifier == 'sentPrompt' AND value CONTAINS %@", "Rebase the stack #321")).firstMatch
+        _ = reveal(sent, in: transcript)
+    }
+
+    func testLargeTextKeepsTheChipAndStopReachable() {
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination", "-UIPreferredContentSizeCategoryName",
+                               "UICTContentSizeCategoryAccessibilityL"]
+        app.launch()
+        let chip = app.buttons["sessionPrChip"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 20))
+        XCTAssertTrue(chip.isHittable)
+        XCTAssertTrue(app.buttons["interrupt"].isHittable)
+        shot("pr-chip-large-text")
+        chip.tap()
+        XCTAssertTrue(app.tables["pullRequestDetail"].cells["prTitle"].waitForExistence(timeout: 10))
+        app.buttons["prDone"].tap()
+        app.buttons["approvalDetails"].tap()
+        let request = app.textViews["detailText"]
+        XCTAssertTrue(request.waitForExistence(timeout: 10))
+        XCTAssertTrue((request.value as? String)?.contains("cargo test --test pagination") == true)
+        XCTAssertTrue(app.buttons["allowDetail"].isHittable)
+        shot("pr-chip-approval-details")
+    }
+
+    func testClosingAndReopening() {
+        let detail = openDetail(318)
+        choose("Close pull request", then: "Close")
+        waitForValue("Closed", on: detail.cells["prTitle"])
+        choose("Reopen pull request", then: "Reopen")
+        waitForValue("Open", on: detail.cells["prTitle"])
+    }
+
+    func testEditingTheTitle() {
+        let detail = openDetail(318)
+        XCTAssertTrue(app.buttons["prMore"].waitForExistence(timeout: 10))
+        app.buttons["prMore"].tap()
+        app.buttons["Edit title and description"].tap()
+        let title = app.textFields["prEditTitle"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        replaceText(in: title, with: " ")
+        app.buttons["prFormSubmit"].tap()
+        let refusal = app.alerts["githubFailure"]
+        XCTAssertTrue(refusal.waitForExistence(timeout: 10))
+        refusal.buttons["OK"].tap()
+        XCTAssertEqual(title.value as? String, " ")
+        replaceText(in: title, with: "Cursor paging for /orders")
+        app.buttons["prFormSubmit"].tap()
+        let confirm = app.alerts["githubConfirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        confirm.buttons["Save"].tap()
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+        let renamed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Cursor paging for /orders"),
+                                                object: detail.cells["prTitle"])
+        XCTAssertEqual(XCTWaiter.wait(for: [renamed], timeout: 10), .completed)
+    }
+
+    func testEditingAndDeletingAComment() {
+        let detail = openOwn(305)
+        let actions = app.alerts["prCommentActions"]
+        let confirm = app.alerts["githubConfirm"]
+        reveal(detail.cells["prComment-IC_2"], in: detail).tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 10))
+        actions.buttons["Edit"].tap()
+        let body = app.textViews["prFormText"]
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        replaceText(in: body, with: "Backoff doubles each time.")
+        app.buttons["prFormSubmit"].tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        confirm.buttons["Save"].tap()
+        waitForValue("Backoff doubles", on: detail.cells["prComment-IC_2"])
+
+        reveal(detail.cells["prComment-IC_2"], in: detail).tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 10))
+        actions.buttons["Delete"].tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        confirm.buttons["Delete"].tap()
+        XCTAssertTrue(detail.cells["prComment-IC_2"].waitForNonExistence(timeout: 10))
+    }
+
+    func testDismissingAReview() {
+        let detail = openOwn(305)
+        reveal(detail.cells["prReview-mira"], in: detail).tap()
+        let why = app.textViews["prFormText"]
+        XCTAssertTrue(why.waitForExistence(timeout: 10))
+        why.tap()
+        why.typeText("The retry limit changed since.")
+        app.buttons["prFormSubmit"].tap()
+        let confirm = app.alerts["githubConfirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        confirm.buttons["Dismiss"].tap()
+        waitForValue("Dismissed", on: detail.cells["prReview-mira"])
+    }
+
+    func testReadingACheckLogAndRerunning() {
+        let detail = openDetail(318)
+        reveal(detail.cells["prCheck-test"], in: detail).tap()
+        let log = app.textViews["prLog"]
+        XCTAssertTrue(log.waitForExistence(timeout: 10))
+        let read = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS 'page_after_insert ... FAILED'"), object: log)
+        XCTAssertEqual(XCTWaiter.wait(for: [read], timeout: 10), .completed)
+        XCTAssertTrue(app.staticTexts["prLogTruncated"].exists)
+        XCTAssertTrue(app.buttons["prLogSearch"].exists)
+        XCTAssertTrue(app.buttons["prLogCopy"].exists)
+        shot("pr-log")
+        app.navigationBars["test"].buttons.element(boundBy: 0).tap()
+
+        reveal(detail.cells["prRerun"], in: detail).tap()
+        let confirm = app.alerts["githubConfirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        confirm.buttons["Re-run"].tap()
+        XCTAssertTrue(detail.cells["prRerun"].waitForNonExistence(timeout: 10))
+        waitForValue("Running", on: reveal(detail.cells["prCheck-test"], in: detail))
+    }
+
+    func testScrollingToTheEndLoadsTheNextPage() {
+        let list = openList()
+        let search = app.searchFields["prSearch"]
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        search.tap()
+        search.typeText("o\n")
+        XCTAssertTrue(list.cells["pr-305"].waitForExistence(timeout: 10))
+        _ = reveal(list.cells["pr-322"], in: list)
+        shot("pr-list-second-page")
+    }
+
+    private func openOwn(_ number: Int) -> XCUIElement {
+        let list = openList()
+        app.buttons["Mine"].tap()
+        XCTAssertTrue(list.cells["pr-\(number)"].waitForExistence(timeout: 10))
+        list.cells["pr-\(number)"].tap()
+        let detail = app.tables["pullRequestDetail"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+        return detail
+    }
+
+    private func choose(_ item: String, then action: String) {
+        XCTAssertTrue(app.buttons["prMore"].waitForExistence(timeout: 10))
+        app.buttons["prMore"].tap()
+        XCTAssertTrue(app.buttons[item].waitForExistence(timeout: 10))
+        app.buttons[item].tap()
+        let confirm = app.alerts["githubConfirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        confirm.buttons[action].tap()
+        XCTAssertTrue(confirm.waitForNonExistence(timeout: 10))
+    }
+
+    private func says(_ alert: XCUIElement, _ text: String) -> Bool {
+        alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch.exists
+    }
+
+    /// Taps after the last character, then deletes back over all of them.
+    private func replaceText(in element: XCUIElement, with text: String) {
+        element.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: element.elementType == .textView ? 0.9 : 0.5)).tap()
+        let old = element.value as? String ?? ""
+        element.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count) + text)
+        XCTAssertEqual(element.value as? String, text)
+    }
+
     private func openList() -> XCUIElement {
         app.launch()
         XCTAssertTrue(app.buttons["sampleWorkspace"].waitForExistence(timeout: 20))
         app.buttons["sampleWorkspace"].tap()
         XCTAssertTrue(app.buttons["agentsSettings"].waitForExistence(timeout: 20))
         app.buttons["agentsSettings"].tap()
+        return searchPullRequests()
+    }
+
+    private func searchPullRequests() -> XCUIElement {
         let search = app.searchFields["settingsSearch"]
         XCTAssertTrue(search.waitForExistence(timeout: 10))
         search.tap()

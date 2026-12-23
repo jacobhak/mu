@@ -74,6 +74,9 @@ impl CheckItem {
     pub fn actions_job_id(&self) -> Option<u64> {
         let url = self.url.as_deref()?;
         let path = url.split(['?', '#']).next()?;
+        if !path.contains("/actions/runs/") {
+            return None;
+        }
         let mut parts = path.rsplit('/');
         let id = parts.next()?.parse::<u64>().ok()?;
         let seg = parts.next()?;
@@ -301,6 +304,18 @@ pub struct MergeOptions {
     pub squash_merge_commit_message: String,
     /// Headline and body of each commit, oldest first (all commits for COMMIT_MESSAGES).
     pub commit_messages: Vec<(String, String)>,
+    #[serde(default)]
+    pub viewer: ViewerCan,
+}
+
+/// What GitHub says the viewer may do; branch rules are still checked on write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerCan {
+    pub merge: bool,
+    pub update_branch: bool,
+    pub edit: bool,
+    pub close: bool,
+    pub reopen: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -472,6 +487,32 @@ impl PrDetail {
 
     pub fn default_merge_method(&self) -> Option<MergeMethod> {
         MergeMethod::preferred(&self.allowed_merge_methods)
+    }
+
+    /// The head branch exists in the same repository. Deletion also checks its tip and open dependents.
+    pub fn head_deletable(&self) -> bool {
+        self.merge_options.head_in_same_repo && self.merge_options.head_exists
+    }
+
+    /// Why this pull request cannot be merged now, as far as GitHub has said. Behind is not a reason: GitHub
+    /// refuses it only where the branch rules ask for an up-to-date branch.
+    pub fn merge_blocker(&self) -> Option<String> {
+        let why = match self.summary.state {
+            PrState::Draft => "A draft cannot be merged: mark it ready for review first",
+            PrState::Merged => "The pull request is already merged",
+            PrState::Closed => "The pull request is closed",
+            PrState::Open if self.is_in_merge_queue => "The pull request is already in the merge queue",
+            PrState::Open if !self.merge_options.viewer.merge => "You do not have permission to merge here",
+            PrState::Open if self.allowed_merge_methods.is_empty() && !self.merge_options.requires_queue => {
+                "The repository allows no way to merge"
+            }
+            PrState::Open => match self.summary.mergeable {
+                Mergeable::Conflicts => return Some(format!("Conflicts with {}", self.summary.base_ref)),
+                Mergeable::Blocked => "Blocked: required reviews or checks",
+                _ => return None,
+            },
+        };
+        Some(why.into())
     }
 }
 

@@ -55,6 +55,8 @@ pub struct ToolRun {
     /// The call waits on the person (`ask`, a terminal), so it ends a group of calls.
     pub barrier: bool,
     pub rich: Option<RichResult>,
+    /// The file a finished `read`, `write` or `edit` was about, as the host names it.
+    pub file: Option<String>,
 }
 
 /// A call as it started, kept until its result arrives.
@@ -135,6 +137,7 @@ impl ToolRun {
             warning: false,
             barrier: call.barrier(),
             rich: None,
+            file: None,
         };
         run.present(&block);
         run
@@ -170,6 +173,7 @@ impl ToolRun {
             + self.activity.len()
             + self.job.as_ref().map_or(0, String::len)
             + self.rich.as_ref().map_or(0, RichResult::weight)
+            + self.file.as_ref().map_or(0, String::len)
     }
 
     pub(crate) fn skipped(&mut self) {
@@ -220,6 +224,9 @@ impl ToolRun {
             out.push_str(&format!("[{images} image(s) not shown here]"));
         }
         self.output = out;
+        if call.builtin && call.name == "read" {
+            self.detail |= !self.output.is_empty();
+        }
         self.status = if result.is_error || severity != Severity::Ok { ToolStatus::Failed } else { ToolStatus::Done };
         self.rich = match (self.status, call.builtin, call.name.as_str()) {
             (ToolStatus::Done, true, "present") => result.presented().and_then(RichResult::presentation),
@@ -228,6 +235,16 @@ impl ToolRun {
                 .clone()
                 .or_else(|| mu_base::chart::parse(args).ok().map(NativeChart::from))
                 .map(|value| RichResult::Chart { value }),
+            _ => None,
+        };
+        self.file = match &result.meta {
+            Some(mu_base::tool::ToolMeta::File(meta))
+                if self.status == ToolStatus::Done
+                    && call.builtin
+                    && matches!(call.name.as_str(), "read" | "write" | "edit") =>
+            {
+                Some(meta.path.clone())
+            }
             _ => None,
         };
     }
@@ -511,14 +528,15 @@ mod tests {
     }
 
     #[test]
-    fn count_only_results_do_not_offer_an_empty_disclosure() {
-        let r = run("read", json!({"path":"main.rs"}), ToolOutput::ok("[main.rs#AB12]\n1:fn main() {}"));
-        assert!(!r.detail);
+    fn a_read_with_output_has_a_disclosure_but_an_empty_read_does_not() {
+        let args = json!({"path":"main.rs"});
+        let r = run("read", args.clone(), ToolOutput::ok("[main.rs#AB12]\n1:fn main() {}"));
+        assert!(r.detail);
         assert_eq!(r.facts, "1 line");
         assert_eq!(r.output, "1:fn main() {}");
-        let r = run("wait", json!({"ids":["bg_8"], "timeout":120}), ToolOutput::ok("Finished"));
-        assert_eq!(r.line(), "Wait bg_8");
-        assert!(r.input.is_empty());
+        let r = run("read", args, ToolOutput::ok(""));
+        assert!(!r.detail);
+        assert!(r.output.is_empty());
     }
 
     #[test]
@@ -655,6 +673,19 @@ mod tests {
         r.finish(&call, &ToolOutput::err(""));
         assert_eq!(r.output, "ok\npart");
         assert_eq!(r.status, ToolStatus::Failed);
+    }
+
+    #[test]
+    fn only_a_finished_file_tool_offers_its_file() {
+        let done = |name: &str, out: ToolOutput| {
+            let mut out = out;
+            out.meta = Some(ToolMeta::File(mu_base::tool::FileMeta { path: "src/a.rs".into(), ..Default::default() }));
+            run(name, json!({"path": "src/a.rs:1-9"}), out).file
+        };
+        assert_eq!(done("read", ToolOutput::ok("1:x")).as_deref(), Some("src/a.rs"));
+        assert_eq!(done("edit", ToolOutput::ok("-1|a\n+1|b")).as_deref(), Some("src/a.rs"));
+        assert_eq!(done("read", ToolOutput::err("no such file")), None);
+        assert_eq!(done("grep", ToolOutput::ok("x")), None);
     }
 
     #[test]

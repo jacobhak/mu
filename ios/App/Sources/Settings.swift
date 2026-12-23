@@ -6,6 +6,8 @@ struct SettingsContext {
     let client: MobileClient
     let session: SessionModel?
     let agent: Agent?
+    /// Sends a message to the open session's agent.
+    var ask: PrAsk? = nil
 }
 
 enum SettingsDestination {
@@ -320,8 +322,8 @@ final class SettingsHomeViewController: UITableViewController, UISearchResultsUp
             profileEntry("MCP Servers", "Tools, connections and sign-in", "point.3.connected.trianglepath.dotted", "settingsMcp", makeMcpSettings),
             profileEntry("Memory", "Files, configuration and history", "book", "settingsMemory", makeMemorySettings),
             profileEntry("Remotes", "SSH hosts for mu remote, kept on the host", "network", "settingsRemotes", makeRemotesSettings),
-            profileEntry("Pull Requests", "Review GitHub pull requests through the host", "arrow.triangle.pull", "settingsPullRequests") { [cwd = context.agent?.cwd] host, scope in
-                makePullRequestsSettings(host: host, scope: scope, cwd: cwd)
+            profileEntry("Pull Requests", "Review GitHub pull requests through the host", "arrow.triangle.pull", "settingsPullRequests") { [cwd = context.agent?.cwd, ask = context.ask] host, scope in
+                makePullRequestsSettings(host: host, scope: scope, cwd: cwd, ask: ask)
             },
             profileEntry("Diagnostics", "Host version, findings and GitHub reach", "stethoscope", "settingsDiagnostics") { [cwd = context.agent?.cwd] host, scope in
                 makeDiagnosticsSettings(host: host, scope: scope, cwd: cwd)

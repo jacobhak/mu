@@ -143,6 +143,17 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     var onSelect: (() -> Void)?
     var onToggle: (() -> Void)?
     var onTableScroll: ((Int, CGFloat) -> Void)?
+    /// Set for a reply: opens its whole text for selection.
+    var onSelectText: (() -> Void)? {
+        didSet {
+            body.accessibilityCustomActions = onSelectText == nil ? nil : [
+                UIAccessibilityCustomAction(name: "Select Text") { [weak self] _ in
+                    self?.onSelectText?()
+                    return true
+                },
+            ]
+        }
+    }
 
     private let column = UIStackView()
     private let foldLine = UIStackView()
@@ -394,6 +405,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             if row.role == "thinking" { Self.italicize(text) }
             if let find { FindMark.paint(text, query: find.query, counter: &counter, current: find.current) }
             view.attributedText = text
+            SyntaxHighlighter.highlightCodeBlocks(in: view)
             if palette != nil { view.linkTextAttributes = linkAttributes }
             view.delegate = self
             return view
@@ -537,7 +549,13 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         let select = UIAction(title: "Select Messages", image: UIImage(systemName: "checkmark.circle")) { [weak self] _ in
             self?.onSelect?()
         }
-        return UIMenu(children: suggestedActions + [quote, select])
+        var whole: [UIMenuElement] = []
+        if onSelectText != nil {
+            whole.append(UIAction(title: "Select Text…", image: UIImage(systemName: "selection.pin.in.out")) { [weak self] _ in
+                self?.onSelectText?()
+            })
+        }
+        return UIMenu(children: suggestedActions + [quote] + whole + [select])
     }
 }
 

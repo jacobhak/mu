@@ -101,11 +101,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let recoveredButton = UIButton(type: .system)
     private let activitySpinner = UIActivityIndicatorView(style: .medium)
     private let activity = UIStackView()
+    private let prChipRow = UIStackView(arrangedSubviews: [UIView()])
 
     private var interrupting = false
     private var submissions = 0
     private var commands = 0
     private let progressButton = UIButton(type: .system)
+    private let prChip = PullRequestChip()
     private lazy var terminalEntry = TerminalEntry(model: model) { [weak self] in self }
     private weak var todoSheet: TodoViewController?
     private let emptyLabel = UILabel()
@@ -397,7 +399,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         activitySpinner.hidesWhenStopped = true
         let activitySpacer = UIView()
         activitySpacer.isUserInteractionEnabled = false
-        for subview in [sessionStatus, reconnectButton, retryButton, activitySpacer, progressButton] {
+        prChip.open = { [weak self] link in self?.openPullRequest(link) }
+        for subview in [sessionStatus, reconnectButton, retryButton, activitySpacer, prChip, progressButton] {
             activity.addArrangedSubview(subview)
         }
         activity.spacing = 8
@@ -405,6 +408,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         activity.isLayoutMarginsRelativeArrangement = true
         activity.layoutMargins = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
         activity.isHidden = true
+        prChipRow.alignment = .center
+        prChipRow.isLayoutMarginsRelativeArrangement = true
+        prChipRow.layoutMargins = activity.layoutMargins
+        prChipRow.isHidden = true
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
 
@@ -752,13 +759,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         topStack.axis = .vertical
         topStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topStack)
-        for subview in [activity, terminalEntry.button, queueBox, recoveredButton, pending, showPending, suggestionList, selectionBar, dockArea] {
+        for subview in [activity, prChipRow, terminalEntry.button, queueBox, recoveredButton, pending, showPending, suggestionList, selectionBar, dockArea] {
             bottomStack.addArrangedSubview(subview)
         }
         bottomStack.axis = .vertical
         bottomStack.accessibilityIdentifier = "sessionDock"
         bottomStack.translatesAutoresizingMaskIntoConstraints = false
-        bottomStack.passThroughViews = [activity, dockArea]
+        bottomStack.passThroughViews = [activity, prChipRow, dockArea]
         bottomStack.onLayout = { [weak self] in self?.updateTranscriptInsets() }
         let bottomEdge = UIScrollEdgeElementContainerInteraction()
         bottomEdge.scrollView = table
@@ -900,6 +907,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        updateActivityBarVisibility()
         updateTranscriptInsets()
         if table.tableHeaderView != nil { sizeHistoryHeader() }
     }
@@ -1523,7 +1531,39 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         contextButton.configuration?.title = context
         contextButton.accessibilityLabel = context.map { "Context \($0)" } ?? "Context"
         updateRecoveredButton()
+        prChip.update(links: snap?.prLinks ?? [], running: snap?.running ?? false,
+                      client: !detached && snap?.ready == true ? model.client : nil, scope: model.key.scope)
         updateActivityBarVisibility()
+    }
+
+    private func openPullRequest(_ link: PrLinkRow) {
+        let detail = PullRequestDetailController(host: SettingsHost(client: model.client, scope: model.key.scope),
+                                                 repo: link.repo, number: link.number, ask: askAgent)
+        detail.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak detail] _ in
+            detail?.dismiss(animated: true)
+        })
+        detail.navigationItem.leftBarButtonItem?.accessibilityIdentifier = "prDone"
+        let sheet = PullRequestSheet(rootViewController: detail)
+        sheet.modalPresentationStyle = .formSheet
+        sheet.closed = { [weak self] in self?.prChip.read() }
+        view.endEditing(true)
+        present(sheet, animated: true)
+    }
+
+    private var askAgent: PrAsk {
+        { [weak self] text, done in
+            guard let self, controlling else {
+                done(AccountsMessage(text: "This conversation cannot send right now. Reconnect, then try again."))
+                return
+            }
+            submissions += 1
+            updateActivity()
+            model.run({ try $0.submitMessage(text: text, images: [], steer: false) }) { [weak self] error in
+                self?.submissions -= 1
+                self?.updateActivity()
+                done(error)
+            }
+        }
     }
 
 
@@ -1595,8 +1635,19 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func updateActivityBarVisibility() {
-        activity.isHidden = statusLabel.isHidden && modeLabel.isHidden && reconnectButton.isHidden
-            && retryButton.isHidden && progressButton.isHidden
+        let hasStatus = !statusLabel.isHidden || !modeLabel.isHidden || !reconnectButton.isHidden || !retryButton.isHidden
+        // The linked PR can take its own line rather than squeezing the status and its recovery controls.
+        let compact = bottomStack.bounds.width < 350 || traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+        let separate = !prChip.isHidden && compact && hasStatus
+        if separate && prChip.superview !== prChipRow {
+            prChip.removeFromSuperview()
+            prChipRow.addArrangedSubview(prChip)
+        } else if !separate && prChip.superview !== activity {
+            prChip.removeFromSuperview()
+            activity.insertArrangedSubview(prChip, at: activity.arrangedSubviews.count - 1)
+        }
+        prChipRow.isHidden = !separate
+        activity.isHidden = !hasStatus && progressButton.isHidden && (prChip.isHidden || separate)
     }
 
     private func updateActivity() {
@@ -1880,7 +1931,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func openSettings(_ destination: SettingsDestination = .home) {
         presentSettings(from: self, context: SettingsContext(
-            scope: model.key.scope, client: model.client, session: model, agent: liveAgent), destination: destination)
+            scope: model.key.scope, client: model.client, session: model, agent: liveAgent, ask: askAgent), destination: destination)
     }
 
     private func sessionCost(_ snapshot: Snapshot) -> String? {
@@ -3010,6 +3061,18 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 tool.onCopy = { [weak self] text in self?.copy(text, note: "Copied") }
                 tool.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
                 tool.onTerminal = snap?.terminal?.tool == run.id ? { [weak self] in self?.terminalEntry.open() } : nil
+                if let path = run.file.flatMap({ previewPath(file: $0, cwd: snap?.cwd ?? "") }) {
+                    tool.filePreview = ((path as NSString).lastPathComponent, { [weak self] in
+                        guard let self else { return }
+                        FileDownloadFlow.present(from: self, path: path, model: self.model, action: .open)
+                    })
+                }
+                if !run.output.isEmpty {
+                    tool.onPreviewOutput = { [weak self] in
+                        guard let self else { return }
+                        FileDownloadFlow.preview(text: run.output, from: self)
+                    }
+                }
                 cell = tool
             }
         default:
@@ -3043,6 +3106,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             plain.onToggle = { [weak self] in self?.toggleFold(key) }
             plain.onQuote = { [weak self] text in self?.quote(text) }
             plain.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
+            plain.onSelectText = row.role == "assistant" && !row.text.isEmpty
+                ? { [weak self, text = row.text] in self?.selectText(text) } : nil
             cell = plain
         }
         cell.accessibilityIdentifier = "row-\(indexPath.row)"
@@ -3054,6 +3119,34 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if selecting, selected.contains(items[indexPath.row].key), !cell.isSelected {
             tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
         }
+    }
+
+    /// The long-press menu of a reply, outside its text (which keeps the system's selection).
+    func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath,
+                   point: CGPoint) -> UIContextMenuConfiguration? {
+        guard !selecting, items.indices.contains(indexPath.row) else { return nil }
+        let item = items[indexPath.row]
+        guard let row = item.rows.first, row.role == "assistant", !row.text.isEmpty else { return nil }
+        let key = item.key, text = row.text
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            UIMenu(children: [
+                UIAction(title: "Select Text…", image: UIImage(systemName: "selection.pin.in.out")) { _ in
+                    self?.selectText(text)
+                },
+                UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in self?.copy(text, note: "Copied") },
+                UIAction(title: "Quote", image: UIImage(systemName: "text.quote")) { _ in self?.quote(text) },
+                UIAction(title: "Select Messages", image: UIImage(systemName: "checkmark.circle")) { _ in
+                    self?.beginSelecting(preselect: key)
+                },
+            ])
+        }
+    }
+
+    private func selectText(_ reply: String) {
+        view.endEditing(true)
+        SelectTextViewController.present(reply, from: self,
+            onCopy: { [weak self] text in self?.copy(text, note: "Copied") },
+            onQuote: { [weak self] text in self?.quote(text) })
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {

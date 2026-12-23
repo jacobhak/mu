@@ -1,62 +1,7 @@
 import UIKit
 
-protocol PullRequestDiffObserver: AnyObject {
-    func diffModelDidUpdate()
-}
-
-/// One pull request's diff and detail, shared by the file list and every diff screen that shows it.
-final class PullRequestDiffModel {
-    let host: SettingsHost
-    private(set) var detail: PullRequestDetail
-    private(set) var diff: PullRequestDiff?
-    var wrap = true {
-        didSet { if wrap != oldValue { notify() } }
-    }
-    private let observers = NSHashTable<AnyObject>.weakObjects()
-
-    init(host: SettingsHost, detail: PullRequestDetail) {
-        self.host = host
-        self.detail = detail
-    }
-
-    var files: [DiffFileView] { diff?.files ?? [] }
-
-    func add(_ observer: PullRequestDiffObserver) { observers.add(observer) }
-
-    func index(of filename: String?) -> Int? {
-        guard let filename else { return nil }
-        return files.firstIndex { $0.filename == filename }
-    }
-
-    func threadCount(in file: DiffFileView) -> Int { detail.threads.filter { $0.path == file.filename }.count }
-
-    func pendingCount(in file: DiffFileView) -> Int { detail.pending.filter { $0.path == file.filename }.count }
-
-    /// Reads the detail and the diff again; a refused write against an old head is cured by this.
-    func reload(done: @escaping (Result<Void, Error>) -> Void) {
-        let (repo, number) = (detail.summary.repo, detail.summary.number)
-        host.load({ channel in
-            (try channel.githubPullRequest(repo: repo, number: number),
-             try channel.githubPullRequestDiff(repo: repo, number: number))
-        }) { [weak self] result in
-            switch result {
-            case .success(let (detail, diff)):
-                self?.detail = detail
-                self?.diff = diff
-                self?.notify()
-                done(.success(()))
-            case .failure(let error): done(.failure(error))
-            }
-        }
-    }
-
-    private func notify() {
-        for case let observer as PullRequestDiffObserver in observers.allObjects { observer.diffModelDidUpdate() }
-    }
-}
-
 /// Files changed: a file list, with the chosen file's diff beside it on a wide screen and pushed on a narrow one.
-final class PullRequestDiffViewController: UIViewController {
+final class PullRequestDiffViewController: UIViewController, PullRequestDiffObserver {
     private let model: PullRequestDiffModel
     private let startFilename: String?
     private let files: PullRequestDiffFilesController
@@ -68,6 +13,11 @@ final class PullRequestDiffViewController: UIViewController {
     private var loaded = false
     private var split = false
     private var selected: Int?
+    /// The reader's choice to show or hide the list beside the diff; nil follows the room there is.
+    private var listChosen: Bool?
+    private var sideBySide = false
+    private var sheetSize: CGSize?
+    private var windowSize: CGSize?
 
     init(host: SettingsHost, detail: PullRequestDetail, filename: String?) {
         model = PullRequestDiffModel(host: host, detail: detail)
@@ -76,6 +26,41 @@ final class PullRequestDiffViewController: UIViewController {
         super.init(nibName: nil, bundle: nil)
         title = "Files changed"
         files.onSelect = { [weak self] index in self?.open(index) }
+        model.add(self)
+    }
+
+    func diffModelDidUpdate() {
+        if model.sideBySide != sideBySide {
+            sideBySide = model.sideBySide
+            listChosen = nil
+        }
+        viewIfLoaded?.setNeedsLayout()
+    }
+
+    // A form sheet is too narrow for a list and a diff, so it takes the window's width while the diff is open.
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        resizeSheet()
+    }
+
+    private func resizeSheet() {
+        guard let navigationController, navigationController.modalPresentationStyle == .formSheet,
+              let window = navigationController.view.window, window.traitCollection.horizontalSizeClass == .regular,
+              window.bounds.size != windowSize else { return }
+        if sheetSize == nil { sheetSize = navigationController.preferredContentSize }
+        windowSize = window.bounds.size
+        navigationController.preferredContentSize = CGSize(width: window.bounds.width - 40, height: window.bounds.height - 40)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        guard isMovingFromParent, let sheetSize else { return }
+        navigationController?.preferredContentSize = sheetSize
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in self?.resizeSheet() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -157,17 +142,46 @@ final class PullRequestDiffViewController: UIViewController {
         updateLayoutMode()
         let bounds = view.bounds
         if split {
-            let width = min(360, (bounds.width * 0.4).rounded())
+            let width = model.sideBySide ? min(260, (bounds.width * 0.28).rounded()) : min(360, (bounds.width * 0.4).rounded())
+            let shown = listShown
+            files.view.isHidden = !shown
+            divider.isHidden = !shown
             files.view.frame = CGRect(x: 0, y: 0, width: width, height: bounds.height)
             divider.frame = CGRect(x: width, y: 0, width: 1 / max(1, traitCollection.displayScale), height: bounds.height)
-            pane?.view.frame = CGRect(x: width + divider.frame.width, y: 0, width: bounds.width - width - divider.frame.width, height: bounds.height)
+            let start = shown ? width + divider.frame.width : 0
+            pane?.view.frame = CGRect(x: start, y: 0, width: bounds.width - start, height: bounds.height)
+            pane?.showsFileList = shown
         } else {
+            files.view.isHidden = false
             files.view.frame = bounds
         }
+        updateListButton()
+    }
+
+    /// Two columns of code need the list's room when the screen is not wide.
+    private var listShown: Bool {
+        listChosen ?? !model.sideBySide
+    }
+
+    private func updateListButton() {
+        guard split else {
+            navigationItem.rightBarButtonItem = nil
+            return
+        }
+        if navigationItem.rightBarButtonItem == nil {
+            let item = UIBarButtonItem(image: UIImage(systemName: "sidebar.left"), primaryAction: UIAction { [weak self] _ in
+                guard let self else { return }
+                listChosen = !listShown
+                view.setNeedsLayout()
+            })
+            item.accessibilityIdentifier = "prDiffToggleFiles"
+            navigationItem.rightBarButtonItem = item
+        }
+        navigationItem.rightBarButtonItem?.accessibilityLabel = listShown ? "Hide file list" : "Show file list"
     }
 
     private func updateLayoutMode() {
-        let wide = traitCollection.horizontalSizeClass == .regular && view.bounds.width >= 700
+        let wide = view.window?.traitCollection.horizontalSizeClass == .regular && view.bounds.width >= 700
         guard wide != split else { return }
         split = wide
         divider.isHidden = !wide
@@ -177,16 +191,24 @@ final class PullRequestDiffViewController: UIViewController {
             }
             let pane = PullRequestFileDiffController(model: model, index: selected ?? 0)
             pane.onIndexChange = { [weak self] index in self?.select(index) }
+            pane.sideBySideAvailable = true
             self.pane = pane
             addChild(pane)
             view.insertSubview(pane.view, belowSubview: divider)
             pane.didMove(toParent: self)
             if selected == nil, !model.files.isEmpty { select(0) }
         } else if let pane {
+            // The window narrowed while reading: keep reading the same line, on a screen of its own.
+            model.anchor = pane.readingAnchor()
+            let index = pane.index
             pane.willMove(toParent: nil)
             pane.view.removeFromSuperview()
             pane.removeFromParent()
             self.pane = nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !split, navigationController?.topViewController === self else { return }
+                open(index, animated: false)
+            }
         }
     }
 
@@ -203,6 +225,13 @@ final class PullRequestDiffViewController: UIViewController {
         } else {
             let diff = PullRequestFileDiffController(model: model, index: index)
             diff.onIndexChange = { [weak self] index in self?.select(index) }
+            diff.onWide = { [weak self, weak diff] in
+                guard let self, let diff else { return }
+                model.anchor = diff.readingAnchor()
+                selected = diff.index
+                navigationController?.popToViewController(self, animated: false)
+                view.setNeedsLayout()
+            }
             navigationController?.pushViewController(diff, animated: animated)
         }
     }
@@ -287,6 +316,25 @@ final class PullRequestDiffFilesController: UIViewController, UITableViewDataSou
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { shown.count }
 
+    private var heading: String? {
+        switch model.scope {
+        case .whole: model.viewedProgress
+        case .commit(let sha): "Commit \(sha.prefix(7))"
+        case .sinceReview: "Since your last review"
+        }
+    }
+
+    func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        guard let heading else { return nil }
+        let header = MobileStyle.sectionLabel(heading)
+        header.accessibilityIdentifier = "prDiffProgress"
+        return header
+    }
+
+    func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        heading == nil ? CGFloat.leastNormalMagnitude : UITableView.automaticDimension
+    }
+
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let file = model.files[shown[indexPath.row]]
         let cell = tableView.dequeueReusableCell(withIdentifier: "file", for: indexPath)
@@ -309,6 +357,12 @@ final class PullRequestDiffFilesController: UIViewController, UITableViewDataSou
 
     private func summary(of file: DiffFileView) -> String {
         var parts = ["+\(file.additions) −\(file.deletions)"]
+        switch model.state(of: file.filename) {
+        case .viewed: parts.insert("✓ Viewed", at: 0)
+        case .dismissed: parts.insert("Changed since viewed", at: 0)
+        case .unviewed, nil: break
+        }
+        if model.onlyWhitespace(file) { parts.append("Only whitespace") }
         let threads = model.threadCount(in: file)
         let pending = model.pendingCount(in: file)
         if threads > 0 { parts.append(threads == 1 ? "1 thread" : "\(threads) threads") }
@@ -325,10 +379,10 @@ final class PullRequestDiffFilesController: UIViewController, UITableViewDataSou
 
     func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
         var notes: [String] = []
-        if model.files.isEmpty { notes.append("This pull request changes no files.") }
+        if model.files.isEmpty { notes.append("No files changed in this scope.") }
         else if shown.isEmpty { notes.append("No files match the filter.") }
         if model.diff?.truncated == true {
-            notes.append("This pull request has more files than were loaded. Open it on GitHub to see the rest.")
+            notes.append("This diff is incomplete. Open the pull request on GitHub to see the full diff.")
         }
         guard !notes.isEmpty else { return nil }
         let footer = MobileStyle.sectionLabel(notes.joined(separator: "\n"), footer: true)

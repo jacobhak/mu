@@ -106,8 +106,14 @@ enum Markdown {
                        closing.marker == opening.marker, closing.count >= opening.count, closing.rest.isEmpty { break }
                     i += 1
                 }
+                let code = out.length
                 for j in start..<i {
                     out.append(codeLine(lines[j], color: ink.body, edge: (j == start && language == nil, j == i - 1)))
+                }
+                // An unclosed fence is still streaming: it stays plain until it is whole.
+                if let language, i < lines.count, i > start {
+                    out.addAttribute(.codeLanguage, value: CodeLanguage(language),
+                                     range: NSRange(location: code, length: out.length - code - 1))
                 }
             } else if trimmed.isEmpty {
                 flushParagraph()
@@ -335,7 +341,7 @@ extension NSAttributedString.Key {
 enum FindMark {
     static let matchColor = UIColor.systemYellow.withAlphaComponent(0.45)
     static let currentColor = UIColor.systemOrange.withAlphaComponent(0.85)
-    private static let currentMatch = NSAttributedString.Key("mu.currentMatch")
+    static let currentMatch = NSAttributedString.Key("mu.currentMatch")
 
     static func rect(in text: UITextView, relativeTo view: UIView) -> CGRect? {
         guard !text.isHidden, let value = text.attributedText else { return nil }

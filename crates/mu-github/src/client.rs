@@ -94,6 +94,8 @@ pub struct Client {
 struct Reply {
     body: Vec<u8>,
     has_next: bool,
+    /// Where a redirect points; redirects are not followed.
+    location: Option<String>,
 }
 
 impl Reply {
@@ -204,7 +206,8 @@ impl Client {
                 .filter_map(|part| part.split_once('>'))
                 .any(|(_, params)| params.split(';').any(|p| matches!(p.trim(), "rel=\"next\"" | "rel=next")))
         });
-        let reply = Reply { body: bytes.to_vec(), has_next };
+        let location = (300..400).contains(&status).then(|| header("location")).flatten();
+        let reply = Reply { body: bytes.to_vec(), has_next, location };
         if use_etag && let Some(etag) = header("etag") {
             let mut st = self.inner.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.etags.len() >= MAX_ETAGS && !st.etags.contains_key(url) {
@@ -271,7 +274,30 @@ impl Client {
         }))
     }
 
+    pub async fn viewer_login(&self) -> Result<String> {
+        let viewer = self.graphql("{viewer{login}}".into(), Map::new()).await?;
+        viewer["viewer"]["login"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| Error::Parse("missing viewer login".into()))
+    }
+
+    pub async fn default_branch(&self, repo: &Repo) -> Result<String> {
+        let v = self.rest(Method::GET, &format!("/repos/{repo}"), None).await?;
+        v["default_branch"].as_str().map(str::to_string).ok_or_else(|| Error::Parse("missing default branch".into()))
+    }
+
     pub async fn search_prs(&self, query: &str, limit: u32) -> Result<Vec<PrSummary>> {
+        Ok(self.search_prs_page(query, limit, None).await?.0)
+    }
+
+    /// One page of a search, and the cursor of the next one when there is one.
+    pub async fn search_prs_page(
+        &self,
+        query: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<PrSummary>, Option<String>)> {
         let trimmed = query.trim();
         let lower = trimmed.to_ascii_lowercase();
         let q = if lower.contains("is:pr") || lower.contains("type:pr") {
@@ -281,15 +307,25 @@ impl Client {
         } else {
             format!("is:pr {trimmed} sort:updated-desc")
         };
-        let vars = Map::from_iter([("q".into(), json!(q)), ("limit".into(), json!(limit.clamp(1, 100)))]);
-        let fields = format!("nodes{{... on PullRequest{{repository{{name owner{{login}}}} {PR_FIELDS}}}}}");
+        let vars = Map::from_iter([
+            ("q".into(), json!(q)),
+            ("limit".into(), json!(limit.clamp(1, 100))),
+            ("cursor".into(), json!(cursor)),
+        ]);
+        let fields = format!(
+            "pageInfo{{hasNextPage endCursor}} nodes{{... on PullRequest{{repository{{name owner{{login}}}} {PR_FIELDS}}}}}"
+        );
         let data = self
             .graphql(
-                format!("query($q:String!,$limit:Int!){{search(query:$q,type:ISSUE,first:$limit){{{fields}}}}}"),
+                format!(
+                    "query($q:String!,$limit:Int!,$cursor:String){{search(query:$q,type:ISSUE,first:$limit,after:$cursor){{{fields}}}}}"
+                ),
                 vars,
             )
             .await?;
-        Ok(data["search"]["nodes"]
+        let page = &data["search"]["pageInfo"];
+        let next = (page["hasNextPage"] == true).then(|| page["endCursor"].as_str().map(str::to_string)).flatten();
+        let prs = data["search"]["nodes"]
             .as_array()
             .into_iter()
             .flatten()
@@ -297,7 +333,8 @@ impl Client {
                 let repo = Repo::github(n["repository"]["owner"]["login"].as_str()?, n["repository"]["name"].as_str()?);
                 parse_pr(&repo, n)
             })
-            .collect())
+            .collect();
+        Ok((prs, next))
     }
 
     /// For each branch, the PRs whose head it is (newest first, open and closed alike). A PR from a fork whose
@@ -416,21 +453,39 @@ impl Client {
 
     /// Tail of a GitHub Actions job log, capped to the last lines so large logs stay bounded.
     pub async fn check_run_log(&self, repo: &Repo, job_id: u64) -> Result<String> {
+        Ok(self.check_run_log_tail(repo, job_id).await?.0)
+    }
+
+    /// The log's tail, and whether anything before it was left out.
+    pub async fn check_run_log_tail(&self, repo: &Repo, job_id: u64) -> Result<(String, bool)> {
         let id = job_id.to_string();
         let url = self.files_url(repo, &["actions", "jobs", &id, "logs"])?;
-        let reply = self.send_with_accept(Method::GET, url.as_str(), None, false, "text/plain").await?;
+        let mut reply = self.send_with_accept(Method::GET, url.as_str(), None, false, "text/plain").await?;
+        if let Some(location) = reply.location.take() {
+            // GitHub redirects to a signed URL on another host, which must not get the token.
+            let transport = |e: reqwest::Error| Error::Transport(e.without_url().to_string());
+            let resp = self.inner.http.get(location).send().await.map_err(transport)?;
+            let status = resp.status().as_u16();
+            let bytes = resp.bytes().await.map_err(transport)?;
+            if status >= 300 {
+                return Err(Error::Http { status, message: "could not download the log".into() });
+            }
+            reply.body = bytes.to_vec();
+        }
         let text = String::from_utf8_lossy(&reply.body);
         let lines: Vec<&str> = text.lines().collect();
         let start = lines.len().saturating_sub(MAX_LOG_LINES);
         let mut tail = lines[start..].join("\n");
+        let mut truncated = start > 0;
         if tail.len() > MAX_LOG_BYTES {
             let mut cut = tail.len() - MAX_LOG_BYTES;
             while cut < tail.len() && !tail.is_char_boundary(cut) {
                 cut += 1;
             }
             tail = tail[cut..].to_string();
+            truncated = true;
         }
-        Ok(tail)
+        Ok((tail, truncated))
     }
 
     fn files_url(&self, repo: &Repo, suffix: &[&str]) -> Result<reqwest::Url> {
@@ -632,7 +687,15 @@ impl Client {
         };
         let pending_review = self.pending_review(node, latest).await?;
         let can_dismiss = matches!(r["viewerPermission"].as_str(), Some("ADMIN" | "MAINTAIN" | "WRITE"));
+        let may = |field: &str| node[field].as_bool().unwrap_or_default();
         let merge_options = MergeOptions {
+            viewer: ViewerCan {
+                merge: can_dismiss,
+                update_branch: may("viewerCanUpdateBranch"),
+                edit: may("viewerCanUpdate"),
+                close: may("viewerCanClose"),
+                reopen: may("viewerCanReopen"),
+            },
             allow_auto_merge: r["autoMergeAllowed"].as_bool() == Some(true)
                 && node["viewerCanEnableAutoMerge"].as_bool() != Some(false),
             requires_queue: !node["mergeQueue"].is_null() || !node["mergeQueueEntry"].is_null(),
@@ -1195,9 +1258,10 @@ impl Client {
         let id = data["repository"]["pullRequest"]["id"].as_str().ok_or(Error::NotFound)?.to_string();
         let mut vars = Map::new();
         vars.insert("id".into(), json!(id));
-        self.graphql(
+        self.graphql_data(
             "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id}}}".into(),
             vars,
+            false,
         )
         .await
         .map(|_| ())
@@ -1229,6 +1293,12 @@ impl Client {
 
     /// Re-runs the failed jobs of each workflow's latest run for `head_sha`. Returns how many runs it restarted.
     pub async fn rerun_failed_checks(&self, repo: &Repo, head_sha: &str) -> Result<usize> {
+        let (restarted, failed) = self.rerun_failed_runs(repo, head_sha).await?;
+        failed.map_or(Ok(restarted), Err)
+    }
+
+    /// Returns the number of restarted runs and the first restart error, if any.
+    pub async fn rerun_failed_runs(&self, repo: &Repo, head_sha: &str) -> Result<(usize, Option<Error>)> {
         if head_sha.is_empty() || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Refused("not a commit sha".into()));
         }
@@ -1247,11 +1317,13 @@ impl Client {
             .filter_map(|r| r["id"].as_u64())
             .collect();
         ids.sort_unstable();
-        for id in &ids {
+        for (done, id) in ids.iter().enumerate() {
             let p = format!("/repos/{}/{}/actions/runs/{id}/rerun-failed-jobs", repo.owner, repo.name);
-            self.rest(Method::POST, &p, None).await?;
+            if let Err(e) = self.rest(Method::POST, &p, None).await {
+                return Ok((done, Some(e)));
+            }
         }
-        Ok(ids.len())
+        Ok((ids.len(), None))
     }
 }
 
@@ -1318,6 +1390,7 @@ const PR_DETAIL_FIELDS: &str = "
     labels(first:100){nodes{name color}} assignees(first:100){nodes{login}} milestone{title}
     closingIssuesReferences(first:100){nodes{number title state stateReason url}}
     headRepository{nameWithOwner} headRef{id} viewerCanEnableAutoMerge
+    viewerCanUpdate viewerCanUpdateBranch viewerCanClose viewerCanReopen
     autoMergeRequest{mergeMethod} mergeQueue{id} mergeQueueEntry{id}
     checks:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){totalCount nodes{
         __typename

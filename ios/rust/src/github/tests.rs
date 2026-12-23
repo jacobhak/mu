@@ -22,18 +22,23 @@ fn feeds_list_the_viewers_pull_requests_and_the_ones_waiting_for_them() {
     let h = host();
     let status = h.github_status(None).unwrap();
     assert!(status.signed_in);
-    let list = |feed| h.github_pull_requests(feed, None, None).unwrap().rows;
+    let list = |feed| h.github_pull_requests(feed, None, None, None).unwrap().rows;
     let mine = list(PrFeed::Authored);
-    assert_eq!(mine.iter().map(|r| r.number).collect::<Vec<_>>(), [305]);
+    assert_eq!(mine.iter().map(|r| r.number).collect::<Vec<_>>(), [305, 321, 322]);
     let waiting = list(PrFeed::ReviewRequested);
     assert_eq!(
         (waiting[0].number, waiting[0].checks, waiting[0].review),
         (318, PrChecks::Failing, PrReviewState::ReviewRequired)
     );
-    let repo = h.github_pull_requests(PrFeed::Repository { repo: None }, Some("/work/orders".into()), None).unwrap();
-    assert_eq!((repo.repo.as_deref(), repo.rows.len()), (Some(REPO), 2));
+    let page = |cursor| {
+        h.github_pull_requests(PrFeed::Repository { repo: None }, Some("/work/orders".into()), None, cursor).unwrap()
+    };
+    let first = page(None);
+    assert_eq!((first.repo.as_deref(), first.rows.len()), (Some(REPO), 3));
+    let second = page(first.next_cursor);
+    assert_eq!((second.rows.iter().map(|r| r.number).collect::<Vec<_>>(), second.next_cursor), (vec![322], None));
     assert_eq!(list(PrFeed::Search { query: "webhook".into() })[0].number, 305);
-    assert!(h.github_pull_requests(PrFeed::Search { query: "a\nb".into() }, None, None).is_err());
+    assert!(h.github_pull_requests(PrFeed::Search { query: "a\nb".into() }, None, None, None).is_err());
 }
 
 #[test]
@@ -55,7 +60,7 @@ fn a_pull_request_shows_its_checks_reviews_threads_and_commits() {
 
 #[test]
 fn a_diff_gives_each_row_the_line_numbers_a_comment_needs() {
-    let diff = host().github_pull_request_diff(REPO.into(), 318).unwrap();
+    let diff = host().github_pull_request_diff(REPO.into(), 318, None).unwrap();
     let list = &diff.files[0];
     assert_eq!(list.filename, "src/orders/list.rs");
     let added: Vec<_> =
@@ -115,9 +120,106 @@ fn a_write_changes_nothing_until_it_is_confirmed_and_then_only_the_sample_state(
     assert!(submitted.done && submitted.summary.contains("request changes"));
     let after = h.github_pull_request(REPO.into(), 318).unwrap();
     assert!(after.pending.is_empty());
-    assert_eq!(after.threads.len(), 2);
+    assert_eq!(after.threads.len(), 3);
     assert_eq!(after.reviews.last().unwrap().verdict, PrVerdict::ChangesRequested);
-    assert_eq!(h.github_pull_request(REPO.into(), 305).unwrap().comments.len(), 0, "another pull request is untouched");
+    assert_eq!(h.github_pull_request(REPO.into(), 305).unwrap().comments.len(), 1, "another pull request is untouched");
+}
+
+#[test]
+fn management_needs_a_newer_host_than_reading_does() {
+    let mut h = host();
+    std::sync::Arc::get_mut(&mut h).unwrap().claim_wire(48);
+    let d = h.github_pull_request(REPO.into(), 305).unwrap();
+    assert!(d.actions.merge_blocked.unwrap().contains("Update mu"));
+    let needs_update = |r: Result<(), MobileError>| assert!(r.unwrap_err().to_string().contains("Update mu"));
+    needs_update(h.github_stack(REPO.into(), 321).map(drop));
+    needs_update(h.github_check_log(REPO.into(), 9001).map(drop));
+    needs_update(h.github_viewed_files(REPO.into(), 318).map(drop));
+    needs_update(h.github_pull_requests(PrFeed::Authored, None, None, Some("3".into())).map(drop));
+    needs_update(
+        h.github_pull_request_diff(REPO.into(), 318, Some(PrDiffScope::Commit { sha: "ab".into() })).map(drop),
+    );
+    needs_update(write(&h, 305, None, GithubWrite::Close, false).map(drop));
+    h.github_pull_requests(PrFeed::Authored, None, None, None).unwrap();
+    h.github_pull_request_diff(REPO.into(), 318, None).unwrap();
+    write(&h, 305, None, GithubWrite::Comment { body: "x".into() }, false).unwrap();
+}
+
+#[test]
+fn a_pull_request_says_what_can_be_done_with_it() {
+    let h = host();
+    let ready = h.github_pull_request(REPO.into(), 305).unwrap();
+    assert_eq!(
+        (ready.actions.merge_blocked.as_deref(), ready.actions.default_method),
+        (None, Some(PrMergeMethod::Squash))
+    );
+    assert_eq!(ready.actions.methods[0].title, "Retry flaky webhook delivery (#305)");
+    assert!(ready.reviews[0].dismissible && ready.comments[0].editable && ready.comments[0].deletable);
+    let blocked = h.github_pull_request(REPO.into(), 318).unwrap();
+    assert_eq!(blocked.actions.merge_blocked.as_deref(), Some("Blocked: required reviews or checks"));
+    assert_eq!(blocked.checks[0].job_id, Some(9001));
+    assert_eq!(blocked.checks[1].job_id, None);
+    assert!(h.github_check_log(REPO.into(), 9001).unwrap().log.contains("page_after_insert"));
+}
+
+#[test]
+fn a_diff_can_be_scoped_and_files_marked_viewed() {
+    let h = host();
+    let names = |scope| {
+        let diff = h.github_pull_request_diff(REPO.into(), 318, scope).unwrap();
+        diff.files.into_iter().map(|f| f.filename).collect::<Vec<_>>()
+    };
+    assert_eq!(names(Some(PrDiffScope::Commit { sha: "a1b2c3d4e5f6".into() })), ["tests/orders_page.rs"]);
+    assert_eq!(names(None).len(), 3);
+    let viewed = |path: &str| {
+        let files = h.github_viewed_files(REPO.into(), 318).unwrap();
+        files.into_iter().find(|f| f.path == path).unwrap().state
+    };
+    assert_eq!(viewed("tests/orders_page.rs"), PrViewedState::Viewed);
+    let write_viewed = GithubWrite::SetViewed { path: "src/orders/list.rs".into(), viewed: true };
+    write(&h, 318, None, write_viewed, true).unwrap();
+    assert_eq!(viewed("src/orders/list.rs"), PrViewedState::Viewed);
+}
+
+#[test]
+fn managing_writes_show_after_a_refresh() {
+    let h = host();
+    let head = |n| h.github_pull_request(REPO.into(), n).unwrap().summary.head_sha;
+    let act = |n, w| write(&h, n, Some(&head(n)), w, true).unwrap();
+    act(305, GithubWrite::Edit { title: "Retry webhooks".into(), body: "b".into() });
+    act(305, GithubWrite::DeleteComment { id: 2 });
+    act(305, GithubWrite::DismissReview { review: 501, message: "outdated".into() });
+    act(318, GithubWrite::RerunFailedChecks);
+    let d = h.github_pull_request(REPO.into(), 305).unwrap();
+    assert_eq!(
+        (d.summary.title.as_str(), d.comments.len(), d.reviews[0].verdict),
+        ("Retry webhooks", 0, PrVerdict::Dismissed)
+    );
+    assert_eq!(h.github_pull_request(REPO.into(), 318).unwrap().summary.checks, PrChecks::Pending);
+
+    let merge = GithubWrite::Merge { method: PrMergeMethod::Squash, title: None, message: None, delete_branch: true };
+    assert!(write(&h, 318, Some(&head(318)), merge.clone(), true).unwrap_err().to_string().contains("Blocked"));
+    act(305, merge);
+    let merged = h.github_pull_request(REPO.into(), 305).unwrap();
+    assert_eq!(merged.summary.status, PrStatus::Merged);
+    assert!(!merged.actions.can_delete_branch);
+}
+
+#[test]
+fn a_stack_merges_together() {
+    let h = host();
+    let stack = h.github_stack(REPO.into(), 322).unwrap();
+    assert_eq!(stack.members.iter().map(|m| m.row.number).collect::<Vec<_>>(), [321, 322]);
+    assert_eq!(stack.rebase_number, Some(321));
+    let steps: Vec<_> =
+        stack.members.iter().map(|m| PrStackStep { number: m.row.number, head_sha: m.row.head_sha.clone() }).collect();
+    let head = steps[1].head_sha.clone();
+    let merge = GithubWrite::MergeStack { method: PrMergeMethod::Squash, base: stack.base, steps };
+    assert!(write(&h, 322, Some(&head), merge.clone(), false).unwrap().summary.contains("#321, #322"));
+    assert!(write(&h, 322, Some(&head), merge, true).unwrap().done);
+    for n in [321, 322] {
+        assert_eq!(h.github_pull_request(REPO.into(), n).unwrap().summary.status, PrStatus::Merged);
+    }
 }
 
 #[test]

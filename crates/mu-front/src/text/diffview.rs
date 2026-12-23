@@ -41,6 +41,58 @@ fn numbered(rest: &str) -> Option<(usize, &str)> {
     Some((n, &rest[bar + 1..]))
 }
 
+/// A patch row as hiding whitespace sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Removed,
+    Added,
+    Other,
+}
+
+/// A row once whitespace-only edits are hidden, as indices into the rows given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unspaced {
+    Row(usize),
+    /// A removed and an added line that differ only in whitespace: one unchanged line.
+    Same {
+        removed: usize,
+        added: usize,
+    },
+}
+
+/// Pairs the k-th removed line of a run with the k-th added line after it, and merges the pairs that differ only
+/// in whitespace. Rows that are not changes end a run.
+pub fn hide_whitespace<T: AsRef<str>>(rows: &[(Change, T)]) -> Vec<Unspaced> {
+    let run_end = |mut i: usize, kind: Change| {
+        while i < rows.len() && rows[i].0 == kind {
+            i += 1;
+        }
+        i
+    };
+    let words = |i: usize| rows[i].1.as_ref().split_whitespace();
+    let mut out = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let added = run_end(i, Change::Removed);
+        let end = run_end(added, Change::Added);
+        if end == i {
+            out.push(Unspaced::Row(i));
+            i += 1;
+            continue;
+        }
+        let pairs = (added - i).min(end - added);
+        let same: Vec<bool> = (0..pairs).map(|k| words(i + k).eq(words(added + k))).collect();
+        let matched = |k: usize| same.get(k).copied().unwrap_or(false);
+        out.extend((i..added).filter(|&at| !matched(at - i)).map(Unspaced::Row));
+        out.extend((added..end).map(|at| {
+            let k = at - added;
+            if matched(k) { Unspaced::Same { removed: i + k, added: at } } else { Unspaced::Row(at) }
+        }));
+        i = end;
+    }
+    out
+}
+
 /// `@@ -a,b +c,d @@` → `(a, c)`.
 fn hunk_start(l: &str) -> Option<(usize, usize)> {
     let mut parts = l.split_whitespace().skip(1);

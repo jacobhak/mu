@@ -14,7 +14,7 @@ struct DeviceShortcut {
     private let scope: Scope
     private let takesPriority: Bool
 
-    private enum Scope { case workspace, preview, inspector }
+    private enum Scope { case workspace, preview, inspector, diff }
 
     private init(_ id: String, _ title: String, _ input: String, _ modifiers: UIKeyModifierFlags,
                  optionIndex: Int? = nil, scope: Scope = .workspace, takesPriority: Bool = true) {
@@ -51,6 +51,12 @@ struct DeviceShortcut {
     static let nextPrompt = Self("next-prompt", "Next Prompt", UIKeyCommand.inputDownArrow, [.command, .alternate])
     static let top = Self("top", "Top of Transcript", UIKeyCommand.inputUpArrow, [.command, .control])
     static let bottom = Self("bottom", "Latest", UIKeyCommand.inputDownArrow, [.command, .control])
+
+    static let diffPreviousFile = Self("diff-previous-file", "Previous File", "[", .command, scope: .diff)
+    static let diffNextFile = Self("diff-next-file", "Next File", "]", .command, scope: .diff)
+    static let diffPreviousThread = Self("diff-previous-thread", "Previous Review Thread", "[", [.command, .alternate], scope: .diff)
+    static let diffNextThread = Self("diff-next-thread", "Next Review Thread", "]", [.command, .alternate], scope: .diff)
+    static let diffViewed = Self("diff-viewed", "Mark File Viewed", "v", [.command, .shift], scope: .diff)
 
     static let chooseOptions = (1...9).map { number in
         DeviceShortcut("choose-option-\(number)", "Choose Option \(number)", "\(number)", .command, optionIndex: number - 1)
@@ -89,6 +95,7 @@ struct DeviceShortcut {
         ("Options", zip(chooseOptions, inspectOptions).flatMap { [$0.0, $0.1] }),
         ("Workspace", [nextAgent, previousAgent, waiting, closePane, beside, jobs, usage, nextPane, previousPane]),
         ("Agents", [refreshAgents, newAgent]),
+        ("Pull Request Diff", [diffPreviousFile, diffNextFile, diffPreviousThread, diffNextThread, diffViewed]),
         ("Preview", [closePreview, zoomIn, zoomOut, actualFit]),
         ("Inspector", inspectorTabs),
     ]

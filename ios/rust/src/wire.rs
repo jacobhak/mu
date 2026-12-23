@@ -743,6 +743,15 @@ impl Model {
             context_tokens: status.and_then(|s| s.context_tokens),
             context_window: status.map_or(0, |s| s.context_window),
             cost: status.map_or(0.0, |s| s.cost),
+            pr_links: status
+                .into_iter()
+                .flat_map(|s| &s.pr_links)
+                .map(|l| crate::PrLinkRow {
+                    repo: format!("{}/{}", l.owner, l.name),
+                    number: l.number,
+                    url: l.url.clone(),
+                })
+                .collect(),
             can_take_queued: self.ready
                 && self.control
                 && self.wire >= 45

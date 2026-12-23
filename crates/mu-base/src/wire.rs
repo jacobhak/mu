@@ -71,11 +71,13 @@ use tokio::sync::{mpsc, oneshot};
 /// 45: the full session archive, typed mobile launch options, rewind snapshots and mobile queue take-back.
 /// 47: the `remotes`, `remote_set`, `remote_remove` and `remote_check` host calls.
 /// 48: the `github_status`, `github_prs`, `github_pr`, `github_pr_diff` and `github_write` host calls, and the
-/// `diagnostics` and `config_inspect` host calls.
+/// `diagnostics` and `config_inspect` host calls; 49: the `github_check_log`, `github_viewed` and `github_stack`
+/// host calls, `cursor` and `next_cursor` on `github_prs`, `scope` on `github_pr_diff`, more `github_write` actions
+/// and its `partial` reply.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 48;
+pub const WIRE: u32 = 49;
 
 pub const TIMING_WIRE: u32 = 42;
 
