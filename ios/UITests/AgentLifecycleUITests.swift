@@ -51,7 +51,7 @@ final class AgentLifecycleUITests: XCTestCase {
         try assertResultsVisible()
     }
 
-    func testCompactAgentGroups() {
+    func testCompactAgentGroups() throws {
         let app = sample()
         let idle = app.cells["agent-release-docs"]
         XCTAssertTrue(idle.waitForExistence(timeout: 10))
@@ -68,6 +68,20 @@ final class AgentLifecycleUITests: XCTestCase {
         XCTAssertLessThan(idle.frame.minY - last.maxY, first.height)
         XCTAssertGreaterThanOrEqual(first.height, 44)
         XCTAssertTrue(idle.label.contains("Last active 1h ago"), idle.label)
+        // A cell is one accessibility element, so what it shows is read from its pixels.
+        func shown(_ cell: XCUIElement) throws -> String {
+            let image = try XCTUnwrap(cell.screenshot().image.cgImage)
+            let text = VNRecognizeTextRequest()
+            try VNImageRequestHandler(cgImage: image).perform([text])
+            return (text.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+        }
+        let notes = app.cells["agent-notes-sync"]
+        let waitingText = try shown(notes)
+        XCTAssertTrue(waitingText.contains("Fix offline sync"), waitingText)
+        XCTAssertFalse(waitingText.contains("Needs you"), "The row repeats its heading: \(waitingText)")
+        XCTAssertTrue(notes.label.contains("Needs you"), notes.label)
+        let idleText = try shown(idle)
+        XCTAssertTrue(idleText.contains("ago"), "The age is not shown: \(idleText)")
         idle.tap()
         let title = app.navigationBars.buttons.matching(NSPredicate(
             format: "label BEGINSWITH 'Document the release process' AND label ENDSWITH 'Actions Menu'")).firstMatch
@@ -76,6 +90,21 @@ final class AgentLifecycleUITests: XCTestCase {
         session.name = "44-session"
         session.lifetime = .keepAlways
         add(session)
+        title.tap()
+        let grouped = app.descendants(matching: .any).matching(identifier: "switch-notes-sync").firstMatch
+        XCTAssertTrue(grouped.waitForExistence(timeout: 5))
+        XCTAssertTrue(grouped.label.contains("Fix offline sync conflicts"), grouped.label)
+        XCTAssertFalse(grouped.label.contains("Needs you"), "The menu item repeats its heading: \(grouped.label)")
+        let open = app.descendants(matching: .any).matching(identifier: "switch-release-docs").firstMatch
+        XCTAssertTrue(open.label.contains("Idle"), "An open pane should still show its state: \(open.label)")
+        let menu = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        menu.name = "44-switcher"
+        menu.lifetime = .keepAlways
+        add(menu)
+        grouped.tap()
+        let switched = app.navigationBars.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH 'Fix offline sync conflicts' AND label ENDSWITH 'Actions Menu'")).firstMatch
+        XCTAssertTrue(switched.waitForExistence(timeout: 10))
     }
 
     func testRestartRefusalKeepsTheAgentAndAnErrorInTheList() {

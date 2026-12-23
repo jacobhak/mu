@@ -73,6 +73,7 @@ private final class AgentListCell: UITableViewCell {
         title.textColor = muted ? .secondaryLabel : .label
         location.text = project
         status.text = detail
+        status.isHidden = detail.isEmpty
         status.textColor = color
         accessibilityIdentifier = id
         accessibilityLabel = [name, cwd, spokenDetail].filter { !$0.isEmpty }.joined(separator: ", ")
@@ -1020,7 +1021,9 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             let badge = a.badge
             let idle = a.state == "idle"
             let when = age(since: idle ? a.modified : a.started)
-            let detail = idle ? when ?? badge.text : badge.text
+            // The group's heading already says the state; VoiceOver still reads it per row.
+            let state = badge.text == a.group.title ? "" : badge.text
+            let detail = idle ? when ?? state : state
             let timing = when.map { idle ? "Last active \($0)" : "Started \($0)" }
             let spoken = [badge.text, timing, a.controller.nilIfEmpty.map { "Attached: \($0)" }]
                 .compactMap { $0 }.joined(separator: ", ")

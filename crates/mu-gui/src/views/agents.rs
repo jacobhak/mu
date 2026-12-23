@@ -1031,7 +1031,7 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
             .gap(pt(metrics::GRID))
             .child(title_line().flex_1())
             .child(pill())
-            .child(status(t, r, on))
+            .children(status(t, r, listing.shape.group, on))
             .children(number);
     }
     let top = small(t)
@@ -1048,22 +1048,34 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
             listing.label(&r.project).to_string(),
         ))
         .child(div().flex_1())
-        .child(status(t, r, on));
+        .children(status(t, r, listing.shape.group, on));
     let bottom =
         div().flex().items_center().gap(pt(metrics::GRID)).min_w_0().child(title_line().flex_1()).children(number);
     card.flex_col().items_stretch().gap(pt(0.)).child(top).child(bottom)
 }
 
 /// The end of a card's first line: a running agent works, one that needs the user says so, the rest give their age
-/// and spend.
-fn status(t: &Theme, r: &Row, on_selection: bool) -> Div {
+/// and spend. Nothing where the section heading over the card already says it.
+fn status(t: &Theme, r: &Row, group: AgentGroup, on_selection: bool) -> Option<Div> {
     use super::AgentState::*;
+    let text = status_text(r, group)?;
     let slot = small(t).flex().flex_none().items_center().gap(pt(metrics::GRID)).whitespace_nowrap();
     let ink = |c: Hsla| if on_selection { t.on_selection } else { c };
+    Some(match r.state {
+        Running => slot.text_color(ink(t.accent)).child(text),
+        NeedsYou => slot.text_color(ink(t.warn)).child(text),
+        _ => tabular(slot.text_color(ink(t.secondary)).child(text)),
+    })
+}
+
+fn status_text(r: &Row, group: AgentGroup) -> Option<String> {
+    use super::AgentState::*;
+    let headed = group == AgentGroup::State && !r.recent;
     match r.state {
-        Running => slot.text_color(ink(t.accent)).child("Working"),
-        NeedsYou => slot.text_color(ink(t.warn)).child("Needs you"),
-        _ => tabular(slot.text_color(ink(t.secondary)).child(facts(&r.ran, &r.cost))),
+        Running | NeedsYou if headed => None,
+        Running => Some("Working".into()),
+        NeedsYou => Some("Needs you".into()),
+        _ => Some(facts(&r.ran, &r.cost)),
     }
 }
 
@@ -1420,6 +1432,21 @@ mod tests {
         assert!(tip.contains("Stack of 3: #212, #214, #215"), "{tip}");
         let bare = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &without, false, None)));
         assert!(bare.iter().all(|s| !s.contains("Stack of")), "{bare:?}");
+    }
+
+    #[test]
+    fn a_card_leaves_out_only_the_status_its_section_heading_says() {
+        let status = |state, group| status_text(&row("a", "/p", state, 1), group);
+        for group in [AgentGroup::State, AgentGroup::Project, AgentGroup::None] {
+            let headed = group == AgentGroup::State;
+            assert_eq!(status(AgentState::Running, group), (!headed).then(|| "Working".into()), "{group:?}");
+            assert_eq!(status(AgentState::NeedsYou, group), (!headed).then(|| "Needs you".into()), "{group:?}");
+            assert_eq!(status(AgentState::Idle, group), Some("4m".into()), "{group:?}");
+        }
+        let mut ended = row("a", "/p", AgentState::Idle, 1);
+        ended.recent = true;
+        ended.cost = "$0.41".into();
+        assert_eq!(status_text(&ended, AgentGroup::State), Some("4m · $0.41".into()));
     }
 
     #[test]
