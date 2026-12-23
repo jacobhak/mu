@@ -8,8 +8,8 @@ use super::*;
 use mu_base::events::{ProviderUsage, QuotaWindow};
 use mu_base::message::Usage;
 use mu_claude::{
-    Client, ClientHandle, HostReply, HostRequest, HostRequestKind, Inbound, PromptPriority, SpawnOpts, StreamFrame,
-    UserMessage, classify_auth_error, resolve_command, usage,
+    Client, ClientHandle, HostReply, HostRequest, HostRequestKind, Inbound, SpawnOpts, StreamFrame, UserMessage,
+    classify_auth_error, resolve_command, usage,
 };
 use mu_provider::gateway::quota::LocalFn as LocalQuotaFn;
 use mu_provider::model::claude_models;
@@ -99,6 +99,28 @@ pub(super) struct ClaudeRuntime {
     last_usage: CumulativeUsage,
     /// Native subagent tasks currently tracked in this epoch.
     native_tasks: HashSet<String>,
+}
+
+#[derive(Default)]
+struct ClaudeReply {
+    blocks: Vec<Block>,
+    text: String,
+    thinking: String,
+}
+
+impl ClaudeReply {
+    // Structured frames repeat the streamed deltas. Consume both at each tool boundary.
+    fn take(&mut self, fallback: String) -> Vec<Block> {
+        let Self { mut blocks, text, thinking } = std::mem::take(self);
+        let text = if blocks.is_empty() && text.is_empty() { fallback } else { text };
+        if !thinking.is_empty() {
+            blocks.push(Block::Thinking { thinking, thinking_signature: None, secs: None });
+        }
+        if !text.is_empty() {
+            blocks.push(Block::Text { text });
+        }
+        blocks
+    }
 }
 
 impl ClaudeRuntime {
@@ -342,9 +364,8 @@ impl Agent {
     /// Build a bounded, redacted context handoff from prior mu messages when starting a fresh CLI
     /// session without an exact resumable checkpoint.
     fn build_claude_handoff(&self) -> Option<String> {
-        // Everything before the final (unanswered) user message.
-        let total = self.messages.len();
-        if total <= 1 && self.compaction.state.is_none() {
+        let prior = self.messages.runtime_prior();
+        if prior.is_empty() && self.compaction.state.is_none() {
             return None;
         }
         let mut buf = String::from(
@@ -355,11 +376,10 @@ impl Agent {
             buf.push_str(c.summary.trim());
             buf.push('\n');
         }
-        let prior = &self.messages.to_vec()[..total.saturating_sub(1)];
         let mut snippets: Vec<String> = Vec::new();
         let mut used = buf.len();
         let mut truncated = false;
-        for m in prior.iter().rev() {
+        for m in prior.into_iter().rev() {
             let line = match m {
                 Message::User { content, .. } => format!("User: {}", text_of(content)),
                 Message::Assistant { content, .. } => {
@@ -591,8 +611,8 @@ impl Agent {
             }
         };
 
-        let last_msg = match self.messages.last() {
-            Some(m) => m.clone(),
+        let last_msg = match self.messages.runtime_prompt() {
+            Some(m) => m,
             None => {
                 self.error("error: no user prompt to send to Claude Code");
                 return Ok(Flow::Failed);
@@ -600,7 +620,7 @@ impl Agent {
         };
 
         let session_id = self.claude.as_ref().and_then(|r| r.session_id.clone());
-        let mut wire_msg = user_message_to_claude(&last_msg, session_id.as_deref());
+        let mut wire_msg = user_message_to_claude(last_msg, session_id.as_deref());
         if need_handoff && let Some(handoff) = self.build_claude_handoff() {
             self.notice("Continuing in a new Claude Code session with context from this transcript.");
             wire_msg = prepend_handoff(wire_msg, &handoff);
@@ -616,37 +636,19 @@ impl Agent {
             return Ok(Flow::Failed);
         }
 
+        let mut query_started = false;
         let mut interrupt_sent = false;
-        let mut urgent_tok = self.call_token(cancel);
+        let mut interrupt = std::pin::pin!(handle.interrupt());
+        let mut acknowledged = false;
         let steer_notify = self.ports.inbox.borrow().steer_notify.clone();
-        let mut assistant_blocks: Vec<Block> = Vec::new();
+        let mut reply = ClaudeReply::default();
         let mut seen_tool_ids: HashSet<String> = HashSet::new();
-        let mut streamed_text = String::new();
-        let mut streamed_thinking = String::new();
         let mut emitted_any_delta = false;
 
         loop {
-            // Deliver any queued mid-turn steering messages immediately on stdin.
-            let (steers, urgent): (std::collections::VecDeque<super::state::Queued>, bool) = {
-                let mut ib = self.ports.inbox.borrow_mut();
-                let u = std::mem::take(&mut ib.urgent);
-                (std::mem::take(&mut ib.steer), u)
-            };
-            if !steers.is_empty() {
-                super::inbox::publish(&self.ports.inbox, &self.ports.events);
-            }
-            let priority = if urgent { PromptPriority::Now } else { PromptPriority::Next };
-            for mut s in steers.into_iter().map(|q| q.input) {
-                if !s.pasted.is_empty() && !self.prepare_pastes(&mut s) {
-                    continue;
-                }
-                self.emit(AgentEvent::prompt_of(&s));
-                let msg = Message::user_input(&s);
-                self.push(msg.clone());
-                let sid = self.claude.as_ref().and_then(|r| r.session_id.clone());
-                let wire = user_message_to_claude(&msg, sid.as_deref()).with_priority(priority);
-                let _ = handle.send_user(&wire).await;
-            }
+            // The control lane can overtake stdin. Wait for query activity before interrupting
+            // for steering, and keep the new prompt queued until the old result arrives.
+            interrupt_sent |= cancel.is_cancelled() || (query_started && !self.ports.inbox.borrow().steer.is_empty());
 
             let next_ev = {
                 let Some(rt) = self.claude.as_mut() else {
@@ -654,21 +656,19 @@ impl Agent {
                 };
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled(), if !interrupt_sent => {
-                        interrupt_sent = true;
-                        let h = rt.handle.clone();
-                        tokio::spawn(async move {
-                            let _ = h.interrupt().await;
-                        });
+                    // Keep draining stdout while waiting for the control response.
+                    result = &mut interrupt, if interrupt_sent && !acknowledged => {
+                        if let Err(e) = result {
+                            let detail = secrets::redact(&e.to_string(), &self.cwd).text;
+                            self.error(format!("error: failed to interrupt Claude Code: {detail}"));
+                            self.shutdown_claude().await;
+                            return Ok(if cancel.is_cancelled() { Flow::Aborted } else { Flow::Failed });
+                        }
+                        acknowledged = true;
                         continue;
                     }
-                    _ = urgent_tok.cancelled(), if !interrupt_sent => {
-                        urgent_tok = self.call_token(cancel);
-                        continue;
-                    }
-                    _ = steer_notify.notified(), if !interrupt_sent => {
-                        continue;
-                    }
+                    _ = cancel.cancelled(), if !interrupt_sent => continue,
+                    _ = steer_notify.notified(), if !interrupt_sent => continue,
                     ev = rt.client.recv() => ev,
                 }
             };
@@ -681,6 +681,7 @@ impl Agent {
 
             match ev {
                 Inbound::Event(StreamFrame::SystemInit(init)) => {
+                    query_started = true;
                     let mu_connected = init.mcp_servers.iter().any(|m| m.name == "mu" && m.status == "connected");
                     if let Some(rt) = self.claude.as_mut() {
                         if !init.session_id.is_empty() {
@@ -695,20 +696,21 @@ impl Agent {
                     }
                 }
                 Inbound::Event(StreamFrame::StreamEvent { event, parent_tool_use_id: None }) => {
+                    query_started = true;
                     match event.get("type").and_then(Value::as_str) {
                         Some("content_block_delta") => {
                             let delta = &event["delta"];
                             match delta.get("type").and_then(Value::as_str) {
                                 Some("text_delta") => {
                                     if let Some(t) = delta.get("text").and_then(Value::as_str) {
-                                        streamed_text.push_str(t);
+                                        reply.text.push_str(t);
                                         emitted_any_delta = true;
                                         self.emit(AgentEvent::Text(t.to_string()));
                                     }
                                 }
                                 Some("thinking_delta") => {
                                     if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
-                                        streamed_thinking.push_str(t);
+                                        reply.thinking.push_str(t);
                                         emitted_any_delta = true;
                                         self.emit(AgentEvent::Thinking(t.to_string()));
                                     }
@@ -731,14 +733,16 @@ impl Agent {
                                     if let Some(t) = b.get("text").and_then(Value::as_str)
                                         && !t.is_empty()
                                     {
-                                        assistant_blocks.push(Block::Text { text: t.to_string() });
+                                        reply.text.clear();
+                                        reply.blocks.push(Block::Text { text: t.to_string() });
                                     }
                                 }
                                 Some("thinking") => {
                                     if let Some(t) = b.get("thinking").and_then(Value::as_str)
                                         && !t.is_empty()
                                     {
-                                        assistant_blocks.push(Block::Thinking {
+                                        reply.thinking.clear();
+                                        reply.blocks.push(Block::Thinking {
                                             thinking: t.to_string(),
                                             thinking_signature: b
                                                 .get("signature")
@@ -758,7 +762,7 @@ impl Agent {
                                     let name = raw_name.to_string();
                                     let arguments = b.get("input").cloned().unwrap_or_else(|| json!({}));
                                     if !id.is_empty() && seen_tool_ids.insert(id.clone()) {
-                                        assistant_blocks.push(Block::ToolCall { id, name, arguments });
+                                        reply.blocks.push(Block::ToolCall { id, name, arguments });
                                     }
                                 }
                                 _ => {}
@@ -788,8 +792,18 @@ impl Agent {
                     self.notice("Claude Code compacted its internal context window.");
                 }
                 Inbound::HostRequest(req) => {
+                    if matches!(&req.kind, HostRequestKind::McpMessage { message, .. } if message["method"] == "tools/call")
+                    {
+                        if interrupt_sent {
+                            let _ = handle.reply(&req.request_id, HostReply::Error("interrupted".into())).await;
+                            continue;
+                        }
+                        let blocks = reply.take(String::new());
+                        if !blocks.is_empty() {
+                            self.push(self.claude_message(blocks, Usage::default(), StopReason::ToolUse));
+                        }
+                    }
                     self.handle_claude_host_request(req, &handle, cancel).await;
-                    urgent_tok = self.call_token(cancel);
                 }
                 Inbound::HostCancel { request_id, .. } => {
                     if let Some(rt) = self.claude.as_mut()
@@ -802,9 +816,10 @@ impl Agent {
                     if emitted_any_delta {
                         self.emit(AgentEvent::BlockEnd);
                     }
+                    let interrupted = interrupt_sent && res.subtype == "error_during_execution";
                     let result_text = res.result_text.clone().unwrap_or_default();
                     let is_auth_err = classify_auth_error(&result_text);
-                    if res.is_error || is_auth_err {
+                    if (res.is_error && !interrupted) || is_auth_err {
                         let detail = if !result_text.is_empty() {
                             result_text
                         } else if !res.errors.is_empty() {
@@ -813,7 +828,7 @@ impl Agent {
                             format!("Claude Code returned error ({})", res.subtype)
                         };
                         let redacted = secrets::redact(&detail, &self.cwd).text;
-                        if cancel.is_cancelled() || res.subtype == "error_during_execution" && interrupt_sent {
+                        if cancel.is_cancelled() {
                             return Ok(Flow::Aborted);
                         }
                         if !is_auth_err && self.model.chain.is_some() && claude_rate_limit(&detail) {
@@ -824,19 +839,7 @@ impl Agent {
                         return Ok(Flow::Failed);
                     }
 
-                    // Build canonical assistant message if we didn't get structured blocks.
-                    let mut reply_blocks = std::mem::take(&mut assistant_blocks);
-                    let thinking = std::mem::take(&mut streamed_thinking);
-                    let text_buf = std::mem::take(&mut streamed_text);
-                    if reply_blocks.is_empty() {
-                        if !thinking.is_empty() {
-                            reply_blocks.push(Block::Thinking { thinking, thinking_signature: None, secs: None });
-                        }
-                        let text = if !text_buf.is_empty() { text_buf } else { result_text };
-                        if !text.is_empty() {
-                            reply_blocks.push(Block::Text { text });
-                        }
-                    }
+                    let reply_blocks = reply.take(if interrupted { String::new() } else { result_text });
 
                     // Compute incremental usage delta from epoch cumulative snapshot.
                     let totals = extract_usage_totals(&res);
@@ -850,13 +853,21 @@ impl Agent {
                             ..Usage::default()
                         };
                         delta.cost.total = (totals.cost_usd - prev.cost_usd).max(0.0);
-                        rt.last_usage = totals;
+                        // Interrupted queries can omit some or all cumulative counters.
+                        rt.last_usage = CumulativeUsage {
+                            input: totals.input.max(prev.input),
+                            output: totals.output.max(prev.output),
+                            cache_read: totals.cache_read.max(prev.cache_read),
+                            cache_write: totals.cache_write.max(prev.cache_write),
+                            cost_usd: totals.cost_usd.max(prev.cost_usd),
+                        };
                         delta
                     } else {
                         Usage::default()
                     };
 
-                    let stop = if cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Stop };
+                    let stop =
+                        if interrupted || cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Stop };
                     if !reply_blocks.is_empty() || usage_delta.cost.total > 0.0 {
                         let msg = self.claude_message(reply_blocks, usage_delta, stop);
                         self.record_reply(msg, stop);
@@ -910,7 +921,10 @@ impl Agent {
                         }
                         seen_tool_ids.clear();
                         emitted_any_delta = false;
-                        urgent_tok = self.call_token(cancel);
+                        query_started = false;
+                        interrupt_sent = false;
+                        interrupt.set(handle.interrupt());
+                        acknowledged = false;
                         continue;
                     }
                     return Ok(Flow::Done);
@@ -1486,6 +1500,101 @@ done
     }
 
     #[test]
+    fn claude_turn_persists_assistant_text_between_tool_calls_in_order() {
+        run(async {
+            let dir = tmp_dir();
+            std::fs::write(dir.join("sample.txt"), "hello\n").expect("write sample");
+            let fake_bin = dir.join("fake-claude");
+            let script = r#"#!/bin/sh
+delta() {
+  printf '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"%s"}}}\n' "$1"
+  printf '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop"}}\n'
+}
+say() {
+  delta "$1"
+  printf '{"type":"assistant","parent_tool_use_id":null,"session_id":"cli-order","message":{"role":"assistant","content":[{"type":"text","text":"%s"}]}}\n' "$1"
+}
+read_call() {
+  printf '{"type":"assistant","parent_tool_use_id":null,"session_id":"cli-order","message":{"role":"assistant","content":[{"type":"tool_use","id":"%s","name":"mcp__mu__read","input":{"path":"sample.txt"}}]}}\n' "$1"
+  printf '{"type":"control_request","request_id":"call_%s","request":{"subtype":"mcp_message","server_name":"mu","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.txt"},"_meta":{"claudecode/toolUseId":"%s"}}}}}\n' "$1" "$1"
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      # Title requests run in their own process and carry no uuid.
+      case "$line" in *'"uuid"'*) ;; *) continue ;; esac
+      printf '{"type":"system","subtype":"init","session_id":"cli-order","model":"claude-haiku","tools":["mcp__mu__read"],"mcp_servers":[{"name":"mu","status":"connected","source":"sdk"}]}\n'
+      read_call tu_1
+      ;;
+    *'"request_id":"call_tu_1"'*)
+      say "between calls"
+      read_call tu_2
+      ;;
+    *'"request_id":"call_tu_2"'*)
+      say "final answer"
+      printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.01,"session_id":"cli-order","result":"final answer"}\n'
+      ;;
+  esac
+done
+"#;
+            mu_testutil::write_executable(&fake_bin, script);
+
+            let mut cfg = Configs::default();
+            cfg.mu.claude.enabled = true;
+            cfg.mu.claude.command = Some(fake_bin.display().to_string());
+
+            let (mut a, _rx) = agent_with(vec![], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.model.model = ModelSpec::claude_code("haiku");
+            a.turn(Some("read twice".into())).await;
+
+            let file = std::fs::read_to_string(&a.session.as_ref().unwrap().path).unwrap();
+            let saved: Vec<String> = file
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|entry| entry["type"] == "message")
+                .flat_map(|entry| {
+                    let message = &entry["message"];
+                    match message["role"].as_str().unwrap() {
+                        "assistant" => message["content"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|b| match b["type"].as_str().unwrap() {
+                                "text" => format!("text:{}", b["text"].as_str().unwrap()),
+                                "toolCall" => format!("call:{}", b["id"].as_str().unwrap()),
+                                other => other.to_string(),
+                            })
+                            .collect(),
+                        "toolResult" => vec![format!("result:{}", message["toolCallId"].as_str().unwrap())],
+                        role => vec![role.to_string()],
+                    }
+                })
+                .collect();
+            assert_eq!(
+                saved,
+                [
+                    "user",
+                    "call:tu_1",
+                    "result:tu_1",
+                    "text:between calls",
+                    "call:tu_2",
+                    "result:tu_2",
+                    "text:final answer",
+                ]
+            );
+
+            a.shutdown_claude().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
     fn claude_runtime_survives_switching_back_and_ends_when_another_model_is_sent_to() {
         run(async {
             let dir = tmp_dir();
@@ -1547,7 +1656,7 @@ done
     }
 
     #[test]
-    fn claude_mid_turn_steer_wakes_clears_queue_and_emits_prompt() {
+    fn claude_mid_turn_steer_interrupts_before_sending_the_next_prompt() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
@@ -1565,12 +1674,28 @@ while IFS= read -r line; do
     *'"type":"user"'*)
       TURN=$((TURN + 1))
       if [ "$TURN" -eq 1 ]; then
+        printf '{"type":"result","subtype":"success","total_cost_usd":0.005,"session_id":"cli-steer-1","result":"ready"}\n'
+      elif [ "$TURN" -eq 2 ] || [ "$TURN" -eq 4 ]; then
         printf '{"type":"system","subtype":"init","session_id":"cli-steer-1","model":"claude-haiku","tools":[],"mcp_servers":[{"name":"mu","status":"connected","source":"sdk"}]}\n'
+        printf '{"type":"assistant","parent_tool_use_id":null,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"planning"}]}}\n'
         printf '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"working"}}}\n'
       else
+        [ "$INTERRUPTED" = yes ] || exit 1
+        if [ "$TURN" -eq 5 ]; then
+          case "$line" in *'"content":"cancel me"'*) ;; *) exit 1 ;; esac
+        fi
         printf '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"steered"}}}\n'
         printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.01,"session_id":"cli-steer-1","result":"steered"}\n'
       fi
+      ;;
+    *'"subtype":"interrupt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_request","request_id":"stale","request":{"subtype":"mcp_message","server_name":"mu","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.txt"}}}}}\n'
+      ;;
+    *'"request_id":"stale"'*)
+      case "$line" in *'"subtype":"error"'*) INTERRUPTED=yes ;; *) exit 1 ;; esac
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"session_id":"cli-steer-1"}\n'
       ;;
   esac
 done
@@ -1588,6 +1713,8 @@ done
 
             let inbox = a.ports.inbox.clone();
             let events = a.ports.events.clone();
+            a.turn(Some("prepare".into())).await;
+            drain(&mut rx);
             let (tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
             let turn_fut = a.turn(Some("start".into()));
             let feeder = async {
@@ -1619,6 +1746,13 @@ done
                 evs.push(ev);
             }
 
+            assert!(evs.iter().any(|ev| matches!(ev, AgentEvent::Text(t) if t == "steered")));
+            let transcript: Vec<_> = a.messages.iter().filter_map(|m| match m {
+                Message::User { content, .. } | Message::Assistant { content, .. } => Some(text_of(content)),
+                _ => None,
+            }).collect();
+            assert_eq!(transcript, ["prepare", "ready", "start", "working", "feel free to clone it in this dir", "steered"]);
+            assert!((a.costs.cost.total - 0.01).abs() < 1e-9);
             let queues: Vec<_> = evs
                 .iter()
                 .filter_map(|e| match e {
@@ -1636,6 +1770,19 @@ done
                     .any(|e| matches!(e, AgentEvent::UserPrompt { text, .. } if text == "feel free to clone it in this dir")),
                 "mid-turn steer must emit UserPrompt for the transcript"
             );
+
+            let cancel = async {
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, AgentEvent::Text(t) if t == "working") {
+                        let _ = super::inbox::inbox_cmd(Command::Cancel, None, &inbox, &events);
+                        break;
+                    }
+                }
+            };
+            tokio::join!(a.turn(Some("cancel me".into())), cancel);
+            assert!(matches!(a.messages.last(), Some(Message::Assistant { stop_reason: StopReason::Aborted, .. })));
+            a.retry().await;
+            assert!(matches!(a.messages.last(), Some(Message::Assistant { content, .. }) if text_of(content) == "steered"));
 
             a.shutdown_claude().await;
             let _ = std::fs::remove_dir_all(&dir);

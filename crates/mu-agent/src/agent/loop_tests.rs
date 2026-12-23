@@ -752,6 +752,54 @@ fn retry_with_nothing_unanswered_starts_nothing() {
 }
 
 #[test]
+fn retry_is_not_blocked_by_a_saved_partial_reply() {
+    run(async {
+        let result = Message::ToolResult {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: vec![Block::text("contents")],
+            is_error: false,
+            timestamp: 0,
+            details: None,
+        };
+        let asked = vec![Message::user("go")];
+        let ran = vec![Message::user("go"), assistant(vec![call("c1", "read")], StopReason::ToolUse), result];
+        for stop in [StopReason::Aborted, StopReason::Error] {
+            for request in [&asked, &ran] {
+                let (mut a, mut rx) = agent(vec![Ok(assistant(vec![Block::text("done")], StopReason::Stop))]);
+                assert!(a.ensure_session().await);
+                for m in request {
+                    a.push(m.clone());
+                }
+                a.push(assistant(vec![Block::text("partial")], stop));
+                assert_eq!(json!(a.wire_messages()), json!(request), "{stop:?}");
+                assert_eq!(a.messages.runtime_prompt().and_then(user_text).as_deref(), Some("go"));
+                assert_eq!(json!(a.messages.runtime_prior()), json!(request[1..]));
+
+                a.retry().await;
+                assert!(!is_nothing_to_retry(&drain(&mut rx)), "{stop:?}");
+                assert!(a.ports.providers.scripted.borrow().is_empty(), "the request is resent");
+                let kept: Vec<&Message> = a.messages.iter().collect();
+                assert_eq!(kept.len(), request.len() + 2, "{kept:?}");
+                assert_eq!(json!(kept[..request.len()]), json!(request), "the prompt is not duplicated");
+                let replies: Vec<String> = kept[request.len()..]
+                    .iter()
+                    .filter_map(|m| match m {
+                        Message::Assistant { content, .. } => Some(text_of(content)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(replies, ["partial", "done"]);
+                assert_matches_session(&a);
+
+                a.retry().await;
+                assert!(is_nothing_to_retry(&drain(&mut rx)), "a completed reply is not retried");
+            }
+        }
+    });
+}
+
+#[test]
 fn a_turn_with_no_model_chosen_sends_nothing_and_keeps_no_message() {
     run(async {
         let (mut a, mut rx) = agent(vec![]);

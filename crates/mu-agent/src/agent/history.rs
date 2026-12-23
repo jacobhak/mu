@@ -1,5 +1,5 @@
 use mu_base::ask_nudge;
-use mu_base::message::{Message, text_of};
+use mu_base::message::{Message, StopReason, text_of};
 use std::ops::Index;
 
 /// One message of the conversation with the session entry that stores it.
@@ -55,6 +55,29 @@ impl History {
 
     pub fn entries(&self) -> &[Entry] {
         &self.0
+    }
+
+    /// Incomplete replies stay in the transcript but are not answers to the pending request.
+    pub fn request_entries(&self) -> &[Entry] {
+        let mut entries = self.entries();
+        while let Some((last, rest)) = entries.split_last() {
+            if !matches!(last.msg, Message::Assistant { stop_reason: StopReason::Aborted | StopReason::Error, .. }) {
+                break;
+            }
+            entries = rest;
+        }
+        entries
+    }
+
+    /// CLI runtimes take a user prompt, even when a retry follows tool results.
+    pub fn runtime_prompt(&self) -> Option<&Message> {
+        self.iter().rev().find(|m| matches!(m, Message::User { .. }))
+    }
+
+    pub fn runtime_prior(&self) -> Vec<&Message> {
+        let entries = self.request_entries();
+        let prompt = entries.iter().rposition(|e| matches!(e.msg, Message::User { .. }));
+        entries.iter().enumerate().filter_map(|(i, e)| (Some(i) != prompt).then_some(&e.msg)).collect()
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Message> + ExactSizeIterator {

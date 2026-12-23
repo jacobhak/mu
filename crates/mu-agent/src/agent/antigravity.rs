@@ -454,8 +454,8 @@ impl Agent {
     /// Build a bounded text handoff of prior `self.messages` (excluding the latest user prompt)
     /// when starting a fresh ACP session in an existing conversation.
     fn build_antigravity_handoff(&self) -> Option<String> {
-        let count = self.messages.len().saturating_sub(1);
-        if count == 0 {
+        let prior = self.messages.runtime_prior();
+        if prior.is_empty() {
             return None;
         }
         let mut out = String::from("<prior-conversation>\n");
@@ -465,11 +465,10 @@ impl Agent {
             out.push('\n');
         }
         // Newest first, so what fits is the end of the conversation, which is what the next prompt continues.
-        let prior = &self.messages.to_vec()[..count];
         let mut kept: Vec<String> = Vec::new();
         let mut used = out.len();
         let mut omitted = false;
-        for m in prior.iter().rev() {
+        for m in prior.into_iter().rev() {
             let line = match m {
                 Message::User { content, .. } => format!("User: {}\n", clip(&text_of(content), HANDOFF_MSG_CHARS)),
                 Message::Assistant { content, .. } => {
@@ -674,10 +673,10 @@ impl Agent {
             }
         };
 
-        let Some(last_msg) = self.messages.last().cloned() else {
+        let Some(last_msg) = self.messages.runtime_prompt() else {
             return Ok(Flow::Done);
         };
-        let mut prompt_blocks = user_message_to_acp_blocks(&last_msg);
+        let mut prompt_blocks = user_message_to_acp_blocks(last_msg);
         if fresh_session && let Some(handoff) = self.build_antigravity_handoff() {
             prompt_blocks = prepend_handoff(prompt_blocks, &handoff);
         }
