@@ -88,6 +88,7 @@ run_agent() {
   (
     cd "$cwd" || exit 1
     unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK
+    export MU_DISABLE_TASK_MODEL_OVERRIDE=1
     export MAINT_GH_CONFIG="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}" GH_CONFIG_DIR="$RUN/no-gh"
     export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=remote.origin.pushurl GIT_CONFIG_VALUE_0=/dev/null
     export GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1=''

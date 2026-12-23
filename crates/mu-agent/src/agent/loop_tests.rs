@@ -868,6 +868,12 @@ fn delegated_roles_reach_the_top_level_prompt_and_task_schema_only() {
         assert!(!sub.system().contains("- `@w`:"));
         assert_eq!(task_model(&sub), None);
 
+        let (pinned, _rx) =
+            agent_run(vec![], cfg(), RunConfig { disable_task_model_override: true, ..Default::default() });
+        assert!(!pinned.system().contains("- `@w`:"));
+        assert_eq!(task_model(&pinned), None);
+        assert!(pinned.tools.delegated.borrow().is_empty());
+
         let no_delegate = Configs::from_models_toml(
             "[sets.main]\ndefault = \"a/b\"\nw = \"a/c\"\n[roles.w]\ndescription = \"Docs\"\n",
         );

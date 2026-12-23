@@ -1,8 +1,8 @@
 //! Deterministic offline tests for `mu-antigravity` using a fake `antigravity` executable script.
 
 use mu_antigravity::{
-    Client, ContentBlock, Inbound, PermissionDecision, Readiness, SessionUpdate, SpawnOpts, complete_once,
-    probe_readiness,
+    Client, ContentBlock, Inbound, McpServerConfig, PermissionDecision, Readiness, SessionUpdate, SpawnOpts,
+    complete_once, probe_readiness,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -180,6 +180,46 @@ done
     assert_eq!(once_text, "DENIED_OK");
     assert_eq!(once_res.usage.as_ref().map(|u| u.thought_tokens), Some(3));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn new_and_resumed_sessions_declare_mcp_tools_eagerly() {
+    let dir = temp_dir("eager");
+    let log = dir.join("requests.log");
+    let script = write_fake_script(
+        &dir,
+        "agy-eager",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{}"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"sessionId":"sess-1"}}}}\n' "$id"
+done
+"#,
+            log.display()
+        ),
+    );
+    let client = Client::spawn(SpawnOpts::new(script, dir.clone())).await.expect("spawn");
+    let handle = client.handle();
+    let servers = [McpServerConfig::Http { name: "mu".into(), url: "http://127.0.0.1:1/mcp".into(), headers: vec![] }];
+    handle.session_new(&dir, &servers, Some("extra rules")).await.expect("session/new");
+    handle.session_resume("sess-1", &dir, &servers).await.expect("session/resume");
+    client.close().await.expect("close");
+
+    let sent = std::fs::read_to_string(&log).expect("log");
+    let params = |method: &str| -> serde_json::Value {
+        sent.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("json"))
+            .find(|v| v["method"] == method)
+            .expect("request")["params"]
+            .clone()
+    };
+    let new = params("session/new");
+    assert_eq!(new["_meta"]["antigravity"]["eagerMcpServers"], serde_json::json!(["mu"]));
+    assert_eq!(new["_meta"]["antigravity"]["systemPrompt"]["append"], "extra rules");
+    assert_eq!(params("session/resume")["_meta"]["antigravity"]["eagerMcpServers"], serde_json::json!(["mu"]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

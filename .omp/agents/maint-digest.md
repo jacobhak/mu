@@ -1,7 +1,7 @@
 ---
 name: maint-digest
 description: List oh-my-pi changes worth porting to mu
-model: ["@default"]
+model: ["openai-chatgpt/gpt-6.3-astra"]
 tools: read, grep, glob, bash
 ---
 You write a parity digest: oh-my-pi (omp) changes that mu, a lean Rust reimplementation of omp's coding agent, should consider porting.

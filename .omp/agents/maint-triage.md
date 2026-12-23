@@ -1,7 +1,7 @@
 ---
 name: maint-triage
 description: Classify an oh-my-pi upgrade's impact on mu
-model: ["@smol", "@default"]
+model: ["openai-chatgpt/gpt-6-luna"]
 tools: read, grep, glob
 output:
   properties:

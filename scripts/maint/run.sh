@@ -79,8 +79,7 @@ publish_bump() {
   test -z "$(git -C "$wt" status --porcelain)"
   git -C "$wt" diff --quiet "$BASE" HEAD -- .github
   if [ "$action" = auto ] && [ "$(cat "$RUN/bump/status")" = 0 ] && [ "$status" = 0 ] &&
-      { [ "$checked" = "$RUN/bump" ] || [ -f "$checked/test-only" ]; } &&
-      [ ! -e "$RUN/baseline/reduced" ] && [ ! -e "$RUN/bump/reduced" ] && [ ! -e "$checked/reduced" ] && triage_cleared; then
+      { [ "$checked" = "$RUN/bump" ] || [ -f "$checked/test-only" ]; } && triage_cleared; then
     labels+=(maint:auto)
   else
     action=review
@@ -133,7 +132,7 @@ if [ "$rc" = 10 ]; then exit 10; fi
 if [ "$rc" != 0 ] || ! jq -es 'length == 1 and (.[0].report | type == "string" and test("\\S")) and
     (.[0].action | IN("auto", "review", "blocked", "regression", "digest", "nothing"))' "$out" >/dev/null; then
   reason="Coordinator failed or returned an invalid decision (exit $rc)."
-  if grep -qi 'unknown model' "$out.err"; then reason='The provider rejected the coordinator model. Check the default role and provider login.'; fi
+  if grep -qi 'unknown model' "$out.err"; then reason='ChatGPT rejected the pinned coordinator model. Check that the signed-in plan has access to it.'; fi
   echo "$reason See $(basename "$RUN")/decision.json.err on the bot host." > "$body"
   action=blocked
 else

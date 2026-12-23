@@ -52,9 +52,9 @@ SH
 cat > "$tmp/scripts/check.sh" <<'SH'
 #!/bin/bash
 case "$CASE:${2##*/}" in
-  smoke:baseline) echo 'smoke FAILED' > "$2/check.txt"; echo 'HTTP 404: Unknown model: anthropic/claude-haiku-5-5' > "$2/smoke.log"; exit 1 ;;
+  smoke:baseline) echo 'smoke infrastructure failure' > "$2/check.txt"; echo 'HTTP 404: Unknown model: openai-chatgpt/gpt-6-luna' > "$2/smoke.log"; exit 75 ;;
   regression:baseline) echo 'test FAILED' > "$2/check.txt"; exit 1 ;;
-  reduced:bump) touch "$2/reduced" ;;
+  smoke-bump:bump) echo 'smoke FAILED' > "$2/check.txt"; exit 1 ;;
 esac
 echo 'test ok' > "$2/check.txt"
 SH
@@ -62,6 +62,7 @@ cat > "$MU" <<'SH'
 #!/bin/bash
 set -eu
 [ "$3 $4 $5" = '--agent maint --max-cost' ]
+[ "$MU_DISABLE_TASK_MODEL_OVERRIDE" = 1 ]
 [ "$(git remote get-url --push origin)" = /dev/null ]
 [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]
 step=${2#*Step command: }; step=${step%% *}
@@ -73,7 +74,7 @@ case "$CASE" in
   digest) "$step" digest; action=digest ;;
   smoke) "$step" baseline || :; action=blocked ;;
   regression) "$step" baseline || :; touch fix.rs; "$step" verify; action=regression ;;
-  *) "$step" baseline; "$step" bump || [ "$CASE" = pin ]
+  *) "$step" baseline; "$step" bump || [[ $CASE = pin || $CASE = smoke-bump ]]
      if [ "$CASE" != missing ]; then
        echo "session: $RUN/session.jsonl" >&2
        echo '{"message":{"role":"toolResult","toolName":"task","details":{"subagents":[{"agent":"maint-triage","data":{"behaviour_change":false}}]}}}' > "$RUN/session.jsonl"
@@ -94,7 +95,7 @@ run() {
 if [ -n "${MU_MAINT_LIVE_BIN:-}" ]; then
   export MU="$MU_MAINT_LIVE_BIN" MU_MAINT_DRY_RUN=1
   run smoke 75
-  grep -Eiq 'unknown model|404|haiku' "$MAINT"/runs/*/report.md || { cat "$MAINT"/runs/*/report.md; exit 1; }
+  grep -Eiq 'unknown model|404|luna' "$MAINT"/runs/*/report.md || { cat "$MAINT"/runs/*/report.md; exit 1; }
   grep -q 'maint:bot-error' "$MAINT"/logs/*
   run green 0
   grep -q 'pr merge .*--match-head-commit' "$MAINT"/logs/* || { cat "$MAINT"/runs/*/report.md; exit 1; }
@@ -114,7 +115,7 @@ grep -q 'maint:s0' "$MAINT/gh"
 grep -q '^pr create .*maint:needs-review' "$MAINT/gh"
 run green 0
 grep -q '^pr merge .*--match-head-commit' "$MAINT/gh"
-for c in code reduced missing pin; do
+for c in code smoke-bump missing pin; do
   run "$c" 0
   grep -q '^pr create .*maint:needs-review' "$MAINT/gh"
   if grep -q '^pr merge' "$MAINT/gh"; then exit 1; fi

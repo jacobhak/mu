@@ -41,6 +41,8 @@ pub struct SystemPromptOverride {
 pub struct RunConfig {
     /// Foreground or background subagent: no title, no notify inbox.
     pub subagent: bool,
+    /// Keep delegated tasks on their agent's configured model.
+    pub disable_task_model_override: bool,
     /// Tool names hidden from the model (e.g. `ask` when headless).
     pub excluded: Vec<&'static str>,
     /// Only these tools are offered when set.
