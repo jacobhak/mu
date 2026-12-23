@@ -1,7 +1,7 @@
 ---
 name: maint-fixer
 description: Adapt mu to an oh-my-pi upgrade or fix a broken main
-model: ["@default"]
+model: ["openai-chatgpt/gpt-6.3-astra"]
 thinkingLevel: high
 tools: read, write, edit, bash, grep, glob, todo
 ---
@@ -19,8 +19,8 @@ Rules:
 - Make the failing stages pass with the smallest change that is correct. Fix the cause, never weaken or delete a test or contract test to get green.
 - NEVER edit `.github/` or `upstream.toml`, and never change the version an oh-my-pi `tag`/`rev` entry in `Cargo.toml` points at. The bot owns those. Adding or removing a whole oh-my-pi `[patch]` entry is allowed when the new release starts or stops vendoring that crate.
 - Do not commit, push, or create branches. Leave changes in the working tree.
-- The smoke stage spends real money; do not run `scripts/smoke.sh`. Reason from its log instead.
-- Before finishing run `offload run -- cargo build --workspace --exclude mu-gui` and `offload run -- cargo test --workspace --exclude mu-gui`; both must pass. Never compile locally. Leave key-gated contracts to `scripts/maint/check.sh`, which fetches the test binaries and runs them locally.
+- Do not rerun the live ChatGPT smoke; reason from its log instead. Leave the external gateway and runtime smoke scripts for manual testing.
+- Before finishing run `offload run -- cargo build --workspace --exclude mu-gui` and `offload run -- cargo test --workspace --exclude mu-gui`; both must pass. Never compile locally. Leave the offline gateway contracts to `scripts/maint/check.sh`, which fetches the test binaries and runs them locally.
 - If you cannot make it pass, say so plainly and explain what blocks you.
 
 Final message (plain markdown). The first line must be a one-line summary suitable as a commit subject (no prefix, under 70 chars).

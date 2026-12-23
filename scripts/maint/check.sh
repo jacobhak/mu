@@ -68,17 +68,15 @@ cmd_contract() {
     && MU_GATEWAY_PI="$pi" timeout "$stage_secs" node --test plugins/gateway-pi/test/*.test.mjs
 }
 cmd_smoke() {
-  local script rc
-  for script in scripts/smoke.sh scripts/smoke-runtimes.sh; do
-    timeout 900 "$script" "$wt/target/release/mu" || {
-      rc=$?
-      if [ "$rc" = 124 ]; then echo "$script timed out"; return 75; fi
-      return "$rc"
-    }
-  done
+  local rc
+  timeout 900 bash scripts/smoke-chatgpt.sh "$wt/target/release/mu" || {
+    rc=$?
+    if [ "$rc" = 124 ]; then echo 'ChatGPT smoke timed out'; return 75; fi
+    return "$rc"
+  }
 }
 
-rm -f "$out"/*.retried "$out/reduced"
+rm -f "$out"/*.retried
 : > "$out/check.txt"
 failed=0
 for s in build test contract smoke; do
@@ -106,9 +104,5 @@ for s in build test contract smoke; do
     fi
   fi
 done
-if ! grep -q '^smoke skipped' "$out/check.txt" && grep -q 'live @smol and native TUI instead' "$out/smoke.log" 2>/dev/null; then
-  touch "$out/reduced"
-  echo 'Reduced coverage: live @smol and native TUI; gateway unavailable' >> "$out/check.txt"
-fi
 cat "$out/check.txt"
 exit "$failed"

@@ -195,48 +195,30 @@ impl ClientHandle {
     }
 
     /// Create a new ACP session. Uses `_meta.antigravity.systemPrompt.append` (1.0x quota).
+    /// `mcp_servers` are eager: `agy` 1.5.26+ otherwise shows the model only their tool names.
     pub async fn session_new(
         &self,
         cwd: &Path,
         mcp_servers: &[McpServerConfig],
         system_prompt_append: Option<&str>,
     ) -> std::result::Result<SessionNewResult, RpcCallError> {
-        let servers: Vec<Value> = mcp_servers.iter().map(McpServerConfig::to_wire).collect();
-        let mut params = json!({
-            "cwd": cwd.display().to_string(),
-            "mcpServers": servers,
-        });
-        if let Some(append) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(obj) = params.as_object_mut()
-        {
-            obj.insert(
-                "_meta".to_string(),
-                json!({
-                    "antigravity": {
-                        "systemPrompt": {
-                            "append": append,
-                        }
-                    }
-                }),
-            );
+        let mut params = session_params(cwd, mcp_servers);
+        if let Some(append) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
+            params["_meta"]["antigravity"]["systemPrompt"] = json!({ "append": append });
         }
         let v = self.request("session/new", params).await?;
         Ok(parse_session_new_result(&v))
     }
 
-    /// Resume an existing ACP session by ID.
+    /// Resume an existing ACP session by ID. `mcp_servers` are eager, as in [`Self::session_new`].
     pub async fn session_resume(
         &self,
         session_id: &str,
         cwd: &Path,
         mcp_servers: &[McpServerConfig],
     ) -> std::result::Result<SessionNewResult, RpcCallError> {
-        let servers: Vec<Value> = mcp_servers.iter().map(McpServerConfig::to_wire).collect();
-        let params = json!({
-            "sessionId": session_id,
-            "cwd": cwd.display().to_string(),
-            "mcpServers": servers,
-        });
+        let mut params = session_params(cwd, mcp_servers);
+        params["sessionId"] = json!(session_id);
         let v = self.request("session/resume", params).await?;
         Ok(parse_session_new_result(&v))
     }
@@ -509,6 +491,16 @@ impl Drop for Client {
             t.abort();
         }
     }
+}
+
+fn session_params(cwd: &Path, servers: &[McpServerConfig]) -> Value {
+    let servers: Vec<_> = servers.iter().map(McpServerConfig::to_wire).collect();
+    let mut params = json!({ "cwd": cwd.display().to_string(), "mcpServers": servers });
+    if !servers.is_empty() {
+        let names: Vec<_> = servers.iter().map(|s| &s["name"]).collect();
+        params["_meta"]["antigravity"]["eagerMcpServers"] = json!(names);
+    }
+    params
 }
 
 async fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<Child> {

@@ -218,6 +218,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
         model_selector: crate::cli::select::selector_provenance(&cfgs, role_sel.as_deref()),
         pin_thinking: cli_thinking.is_some() && resume.is_some(),
         permission_mode: permissions,
+        disable_task_model_override: std::env::var_os("MU_DISABLE_TASK_MODEL_OVERRIDE").is_some(),
         ..Default::default()
     };
     if let Some(p) = &task {

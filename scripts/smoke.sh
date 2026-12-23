@@ -6,7 +6,6 @@
 set -uo pipefail
 mu="$(readlink -f "${1:-target/release/mu}")"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-live_home=${MU_HOME:-$HOME/.mu}
 MU_HOME="$(mktemp -d)"
 export MU_HOME
 profile="${MU_PROFILE:-${OMP_PROFILE:-${PI_PROFILE:-}}}"
@@ -69,11 +68,8 @@ cd "$work" || exit 1
 # The imported roles come from omp's settings and may name models the gateway has no login for.
 model="$("$root/scripts/smoke-model.sh" "${MU_GATEWAY_OMP:-omp}")" || exit 75
 if [ -z "$model" ]; then
-  echo 'smoke: no configured gateway smoke model available; live @smol and native TUI instead'
-  out=$(MU_HOME="$live_home" "$mu" -p 'Run bash: seq 1 40000. Then read artifact://1:-3 and reply with only the numbers, comma separated.' --model @smol) || exit 75
-  check 'live @smol artifact spill + read selector' test "$(echo "$out" | tr -d ' \n')" = '39998,39999,40000'
-  "$root/scripts/smoke-native.sh" "$mu" || fail=1
-  exit "$fail"
+  echo 'smoke: no configured gateway smoke model available (set MU_SMOKE_MODEL or MU_SMOKE_MODELS)'
+  exit 75
 fi
 printf '[sets.main]\nsmol = "%s"\n' "$model" > "$state/models.toml"
 

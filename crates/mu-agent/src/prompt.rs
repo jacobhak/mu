@@ -1,7 +1,6 @@
 //! The system prompt: mu's built-in rules and workstation facts, then the context files, rules,
 //! skills and per-run blocks that a `Context` and the run supply. Builds on the `context` types;
 //! `context` never imports this module.
-use mu_base::tool::ToolDef;
 use mu_tools::context::{Context, Skill};
 use std::path::Path;
 
@@ -353,36 +352,12 @@ When the `task` tool is available, SHOULD use it instead of doing everything inl
     }
 }
 
-/// Inline tool catalog for Antigravity, which registers MCP tools as lazy and denies `read_file`
-/// on `<appDataDir>/mcp/mu/*.json`.
-fn append_mu_tools(s: &mut String, tools: &[ToolDef]) {
-    if tools.is_empty() {
-        return;
-    }
-    s.push_str(
-        "\n# mu Tools\n\
-Invoke each tool below with `call_mcp_tool` using `ServerName: \"mu\"`, `ToolName: \"<name>\"`, and `Arguments: { ... }`.\n",
-    );
-    for tool in tools {
-        s.push_str(&format!("\n## {}\n", tool.name));
-        let desc = tool.description.trim();
-        if !desc.is_empty() {
-            s.push_str(desc);
-            s.push('\n');
-        }
-        if let Ok(schema) = serde_json::to_string(&tool.schema) {
-            s.push_str(&format!("Parameters: `{schema}`\n"));
-        }
-    }
-}
-
 /// System prompt addendum injected via `_meta.antigravity.systemPrompt.append` (1.0x quota).
 ///
-/// Instructs Antigravity to use `mu`'s MCP tools (Option B), inlines `mu`'s core rules and
-/// offered tool definitions (since Antigravity marks MCP tools lazy and `read_file` is denied),
-/// and appends `mu`'s project context, rules, skills, active mode, plugin context, and
-/// workstation metadata.
-pub fn system_prompt_antigravity(i: &PromptInput<'_>, tools: &[ToolDef]) -> String {
+/// Instructs Antigravity to use `mu`'s MCP tools (Option B), inlines `mu`'s core rules, and appends
+/// `mu`'s project context, rules, skills, active mode, plugin context, and workstation metadata.
+/// Keep tool descriptions in eager MCP declarations: the hashline rules in this field trigger a 429.
+pub fn system_prompt_antigravity(i: &PromptInput<'_>) -> String {
     static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let os = OS.get_or_init(os_release);
     let date = jiff::Zoned::now().strftime("%Y-%m-%d");
@@ -401,14 +376,9 @@ pub fn system_prompt_antigravity(i: &PromptInput<'_>, tools: &[ToolDef]) -> Stri
         "# mu Runtime\n\
 You are running inside `mu`, which provides all tools through the `mu` MCP server.\n\
 - NEVER call Antigravity's built-in tools (`read_file`, `write_file`, `edit_file`, `run_command`, `invoke_subagent`, `ask_question`, `update_steps`, `search_web`, `define_subagent`, `manage_subagents`, `manage_task`, `schedule`, `run_workflow`, `swarm`, etc.) — they are denied.\n\
-- Use ONLY `call_mcp_tool` with `ServerName: \"mu\"` and `ToolName` set to the unprefixed tool name (for example `ToolName: \"read\"`, NOT `\"mcp_mu_read\"`).\n\
+- Use ONLY the tools declared with the `mcp_mu_` prefix. The instructions below name them without it: `read` is `mcp_mu_read`.\n\
 - Follow `mu`'s `<context-files>`, `<dir-context>`, and `<skills>` sections below over Antigravity's built-in `<user_rules>` or `<skills>` sections; open skills with `mu`'s `read` tool using `path: \"skill://<name>\"` (never `read_file`).\n",
     );
-    if !tools.is_empty() {
-        s.push_str(
-            "- All `mu` tool descriptions and parameter schemas are included inline under `# mu Tools` below; do NOT try to read `<appDataDir>/mcp/mu/*.json`.\n",
-        );
-    }
     if i.bash {
         s.push_str(
             "- For passwords, tokens, or API keys, pass `secret: {\"label\": \"...\", \"env\": \"VAR\"}` to `bash` (native masked prompt, redacted from output; prefer it over `pty: true`, e.g. with `sudo -S`).\n",
@@ -419,7 +389,6 @@ You are running inside `mu`, which provides all tools through the `mu` MCP serve
     s.push('\n');
     append_decisions(&mut s, i);
     append_delegation(&mut s, i, false);
-    append_mu_tools(&mut s, tools);
     if i.subagent {
         s.push_str("\nYou are a subagent. Your final message is returned verbatim to the parent agent as your result; make it complete and self-contained.\n");
     }
@@ -742,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn the_antigravity_prompt_inlines_mu_instructions_and_offered_tools() {
+    fn the_antigravity_prompt_inlines_mu_instructions() {
         let ctx = Context::default();
         let plugins = std::collections::BTreeMap::new();
         let roles = vec![("review".into(), "Code review".into())];
@@ -763,24 +732,7 @@ mod tests {
             mcp_instructions: None,
             roles: &roles,
         };
-        let control_tools = vec![
-            ToolDef {
-                name: "read".into(),
-                description: "Read a file.".into(),
-                schema: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-            },
-            ToolDef {
-                name: "grep".into(),
-                description: "Search contents.".into(),
-                schema: serde_json::json!({"type": "object"}),
-            },
-            ToolDef {
-                name: "write".into(),
-                description: "Write a file.".into(),
-                schema: serde_json::json!({"type": "object"}),
-            },
-        ];
-        let control = system_prompt_antigravity(&input(false), &control_tools);
+        let control = system_prompt_antigravity(&input(false));
         assert!(control.contains("# mu Runtime"), "{control}");
         assert!(
             control.contains("# Tools") && control.contains("# Working") && control.contains("# Who is speaking"),
@@ -788,31 +740,20 @@ mod tests {
         );
         assert!(control.contains("# Decisions") && control.contains("MUST be asked with `ask`"), "{control}");
         assert!(control.contains("# Delegation") && control.contains("`@review`: Code review"), "{control}");
-        assert!(control.contains("# mu Tools"), "{control}");
-        assert!(control.contains("## read\nRead a file.\nParameters: `{"), "{control}");
-        assert!(control.contains("## grep\n") && control.contains("## write\n"), "{control}");
         assert!(control.contains("Search contents with `grep`"), "{control}");
 
-        let shell_tools = vec![ToolDef {
-            name: "bash".into(),
-            description: "Run shell commands.".into(),
-            schema: serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}}),
-        }];
-        let shell = system_prompt_antigravity(&input(true), &shell_tools);
-        assert!(!shell.contains("## grep\n") && !shell.contains("## write\n"), "{shell}");
+        let shell = system_prompt_antigravity(&input(true));
         assert!(!shell.contains("Search contents with `grep`"), "{shell}");
-        assert!(shell.contains("## bash\nRun shell commands.\n"), "{shell}");
         assert!(shell.contains("`secret: {\"label\": \"...\", \"env\": \"VAR\"}`"), "{shell}");
 
         let mut no_bash = input(true);
         no_bash.bash = false;
         no_bash.ask = false;
         no_bash.task = false;
-        let without_bash = system_prompt_antigravity(&no_bash, &[]);
+        let without_bash = system_prompt_antigravity(&no_bash);
         assert!(!without_bash.contains("`secret:"), "{without_bash}");
         assert!(!without_bash.contains("# Decisions"), "{without_bash}");
         assert!(!without_bash.contains("# Delegation"), "{without_bash}");
-        assert!(!without_bash.contains("# mu Tools"), "{without_bash}");
         assert!(without_bash.contains("This run has no shell"), "{without_bash}");
     }
 }

@@ -28,7 +28,11 @@ fn elapsed_text(secs: u64) -> String {
 impl Agent {
     /// Only the top-level session can choose a model role for a task.
     pub(super) fn delegated_roles(&self) -> Vec<(String, String)> {
-        if self.run.subagent { Vec::new() } else { mu_base::roles::delegated(&self.ports.providers.cfg()) }
+        if self.run.subagent || self.run.disable_task_model_override {
+            Vec::new()
+        } else {
+            mu_base::roles::delegated(&self.ports.providers.cfg())
+        }
     }
 
     pub fn tool_defs(&self) -> Vec<ToolDef> {
