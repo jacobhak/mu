@@ -94,10 +94,10 @@ extension AgentStatus {
 
     var badge: (text: String, color: UIColor, symbol: String) {
         switch state {
-        case "waiting": return ("Needs you", .systemOrange, "flag.fill")
+        case "waiting": return ("Needs you", .themeOrange, "flag.fill")
         case "running", "background": return ("Working", .tintColor, "circle.dotted")
-        case "locked": return ("Locked", .systemRed, "lock.fill")
-        default: return ("Idle", .secondaryLabel, "circle")
+        case "locked": return ("Locked", .themeRed, "lock.fill")
+        default: return ("Idle", .themeSecondaryLabel, "circle")
         }
     }
 

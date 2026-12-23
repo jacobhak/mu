@@ -29,6 +29,7 @@ mod settings_web;
 mod ssh;
 mod supervision;
 mod terminal;
+mod theme;
 mod tools;
 mod unlock;
 mod upload;

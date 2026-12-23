@@ -220,7 +220,7 @@ fileprivate struct ShortcutChord: Equatable {
 @MainActor
 private func shortcutCell(_ title: String, value: String? = nil, id: String) -> UITableViewCell {
     let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-    var content = UIListContentConfiguration.subtitleCell()
+    var content = UIListContentConfiguration.subtitleCell().themed()
     content.text = title
     content.textProperties.font = MobileStyle.body
     content.textProperties.adjustsFontForContentSizeCategory = true
@@ -228,7 +228,7 @@ private func shortcutCell(_ title: String, value: String? = nil, id: String) -> 
     content.secondaryText = value
     content.secondaryTextProperties.font = MobileStyle.summary
     content.secondaryTextProperties.adjustsFontForContentSizeCategory = true
-    content.secondaryTextProperties.color = .secondaryLabel
+    content.secondaryTextProperties.color = .themeSecondaryLabel
     content.secondaryTextProperties.numberOfLines = 0
     cell.contentConfiguration = content
     cell.accessibilityIdentifier = id
@@ -238,7 +238,7 @@ private func shortcutCell(_ title: String, value: String? = nil, id: String) -> 
     return cell
 }
 
-private final class ShortcutSettingsController: UITableViewController {
+private final class ShortcutSettingsController: ThemedTableViewController {
     init() {
         super.init(style: .insetGrouped)
         title = "Hardware Shortcuts"
@@ -295,7 +295,7 @@ private final class ShortcutSettingsController: UITableViewController {
     }
 }
 
-private final class ShortcutEditorController: UITableViewController {
+private final class ShortcutEditorController: ThemedTableViewController {
     private let shortcut: DeviceShortcut
     private var draft: ShortcutChord
 

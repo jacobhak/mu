@@ -115,7 +115,7 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 | Configure permission mode and rules | Supported | Configure defaults, rules, grants and current session permission mode. |
 | Manage host dependencies and agent defaults | Supported | Manage host dependencies and agent defaults (idle stop, approval timeout, compaction). |
 | Inspect host diagnostics and effective config.toml | Supported | Inspect host diagnostics, suggested fixes, GitHub reachability and redacted `config.toml`. |
-| Customize appearance and text size | Supported | System/Light/Dark/Custom appearance and 3 text-size steps saved on device. |
+| Customize appearance and text size | Supported | System/Light/Dark/Tokyo Night/Custom appearance and 3 text-size steps saved on device. |
 | Use and rebind hardware keyboard shortcuts | Supported | Hardware keyboard shortcuts with collision-checked rebinding and reset. |
 | Show in-app alerts and haptics when agents wait or finish | Supported | In-app banners and haptics when agents wait or finish a turn. |
 | Deliver OS push notifications while the app is backgrounded | Deferred | No OS push notifications while backgrounded, and no toggles for turn-failed, job-done or sealed-agent-locked. |

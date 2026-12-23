@@ -30,7 +30,7 @@ private enum NotificationSetting: String {
 @MainActor
 func makeNotificationSettings() -> UIViewController { NotificationSettingsController() }
 
-private final class NotificationSettingsController: UITableViewController {
+private final class NotificationSettingsController: ThemedTableViewController {
     private let sections: [[NotificationSetting]] = [[.waitingAlerts, .finishedAlerts], [.waitingHaptics, .finishedHaptics]]
 
     init() {
@@ -68,7 +68,7 @@ private final class NotificationSettingsController: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
         let setting = sections[path.section][path.row]
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.cell()
+        var content = UIListContentConfiguration.cell().themed()
         content.text = setting.title
         content.textProperties.font = MobileStyle.body
         content.textProperties.numberOfLines = 0
@@ -114,8 +114,8 @@ final class AgentAlertBanner: UIView {
     init() {
         super.init(frame: .zero)
         isHidden = true
-        var config = UIButton.Configuration.gray()
-        config.baseForegroundColor = .label
+        var config = UIButton.Configuration.themedGray()
+        config.baseForegroundColor = .themeLabel
         config.cornerStyle = .medium
         config.imagePadding = 8
         config.titleLineBreakMode = .byWordWrapping
@@ -157,7 +157,7 @@ final class AgentAlertBanner: UIView {
             button.configuration?.image = UIImage(systemName: kind == .waiting ? "flag.fill" : "checkmark.circle",
                                                    withConfiguration: UIImage.SymbolConfiguration(textStyle: .footnote))
             button.configuration?.imageColorTransformer = UIConfigurationColorTransformer { _ in
-                kind == .waiting ? .systemOrange : .secondaryLabel
+                kind == .waiting ? .themeOrange : .themeSecondaryLabel
             }
             button.accessibilityIdentifier = kind == .waiting ? "waitingBanner" : "finishedBanner"
             button.accessibilityLabel = title

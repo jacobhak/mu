@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
-    private let offlineBanner = UILabel()
+    private let offlineBanner = UILabel.themed()
     private let saved = UIStackView()
     private let sample = UIButton(type: .system)
     private let showKey = UIButton(type: .system)
@@ -41,9 +41,9 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
     private let user = UITextField()
     private let pin = UITextField()
     private let profile = UITextField()
-    private let keyView = UITextView()
+    private let keyView = UITextView.themed()
     private let connectButton = UIButton(type: .system)
-    private let status = UILabel()
+    private let status = UILabel.themed()
     private let scroll = UIScrollView()
     private weak var fieldToReveal: UITextField?
     private weak var invalidField: UITextField?
@@ -54,7 +54,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         super.viewDidLoad()
         title = "mu"
         navigationItem.backButtonTitle = "Connect"
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         progress.isAccessibilityElement = false
         progress.isUserInteractionEnabled = false
 
@@ -69,18 +69,18 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         }
         monitor.start(queue: .global(qos: .utility))
 
-        let keyTitle = UILabel()
+        let keyTitle = UILabel.themed()
         keyTitle.text = AppModel.shared.isEphemeral
             ? "Ephemeral public key (authorize on the server; lost on quit)"
             : "Device key (kept in this device's Keychain). Authorize this public key on the server."
         keyTitle.font = MobileStyle.secondary
         keyTitle.adjustsFontForContentSizeCategory = true
-        keyTitle.textColor = .secondaryLabel
+        keyTitle.textColor = .themeSecondaryLabel
         keyTitle.numberOfLines = 0
         keyView.isEditable = false
         keyView.font = MobileStyle.code
         keyView.adjustsFontForContentSizeCategory = true
-        keyView.backgroundColor = .secondarySystemBackground
+        keyView.backgroundColor = .themeSurface
         keyView.accessibilityIdentifier = "publicKey"
         keyView.textContainerInset = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         keyView.heightAnchor.constraint(equalToConstant: 108).isActive = true
@@ -106,7 +106,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         }, for: .touchUpInside)
 
         offlineBanner.text = "Offline · No network connection"
-        offlineBanner.textColor = .systemRed
+        offlineBanner.textColor = .themeRed
         offlineBanner.font = MobileStyle.secondary
         offlineBanner.adjustsFontForContentSizeCategory = true
         offlineBanner.numberOfLines = 0
@@ -118,7 +118,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         saved.accessibilityIdentifier = "saved"
         refreshSaved()
 
-        connectButton.configuration = .borderedProminent()
+        connectButton.configuration = .themedFilled()
         connectButton.configuration?.title = "Connect"
         connectButton.configuration?.titleLineBreakMode = .byWordWrapping
         connectButton.configuration?.titleTextAttributesTransformer = buttonText { MobileStyle.emphasis }
@@ -131,7 +131,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
 
         status.font = MobileStyle.secondary
         status.adjustsFontForContentSizeCategory = true
-        status.textColor = .secondaryLabel
+        status.textColor = .themeSecondaryLabel
         status.numberOfLines = 0
         status.accessibilityIdentifier = "status"
 
@@ -170,7 +170,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         }
         let pinHelp = UIButton(type: .system)
         pinHelp.setImage(UIImage(systemName: "info.circle"), for: .normal)
-        pinHelp.tintColor = .secondaryLabel
+        pinHelp.tintColor = .themeSecondaryLabel
         pinHelp.widthAnchor.constraint(equalToConstant: 48).isActive = true
         pinHelp.accessibilityIdentifier = "fingerprintHelp"
         pinHelp.accessibilityLabel = "How to verify the server fingerprint"
@@ -179,7 +179,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         let stack = UIStackView(arrangedSubviews: [offlineBanner, saved])
         stack.setCustomSpacing(18, after: saved)
         #if DEBUG
-        var config = UIButton.Configuration.gray()
+        var config = UIButton.Configuration.themedGray()
         config.title = "Explore sample workspace"
         config.subtitle = "Try mu offline"
         config.image = UIImage(systemName: "rectangle.stack")
@@ -189,7 +189,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         config.subtitleLineBreakMode = .byWordWrapping
         config.titleTextAttributesTransformer = buttonText { MobileStyle.emphasis }
         config.subtitleTextAttributesTransformer = buttonText { MobileStyle.secondary }
-        config.baseForegroundColor = .label
+        config.baseForegroundColor = .themeLabel
         config.contentInsets = .init(top: 10, leading: 14, bottom: 10, trailing: 14)
         config.cornerStyle = .medium
         sample.configuration = config
@@ -252,8 +252,8 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             config.titleLineBreakMode = .byWordWrapping
             config.subtitleLineBreakMode = .byWordWrapping
             config.titleTextAttributesTransformer = buttonText { MobileStyle.emphasis }
-            config.subtitleTextAttributesTransformer = buttonText(color: .secondaryLabel) { MobileStyle.secondary }
-            config.baseForegroundColor = .label
+            config.subtitleTextAttributesTransformer = buttonText(color: .themeSecondaryLabel) { MobileStyle.secondary }
+            config.baseForegroundColor = .themeLabel
             config.contentInsets = .init(top: 10, leading: 14, bottom: 10, trailing: 0)
             let open = UIButton(configuration: config)
             open.titleLabel?.adjustsFontForContentSizeCategory = true
@@ -268,7 +268,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             open.accessibilityHint = "Connect with the saved host key"
             let more = UIButton(type: .system)
             more.setImage(UIImage(systemName: "ellipsis"), for: .normal)
-            more.tintColor = .secondaryLabel
+            more.tintColor = .themeSecondaryLabel
             more.accessibilityLabel = "Options for \(connection.name)"
             more.widthAnchor.constraint(equalToConstant: 48).isActive = true
             more.showsMenuAsPrimaryAction = true
@@ -284,7 +284,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                 },
             ])
             let row = UIStackView(arrangedSubviews: [open, more])
-            row.backgroundColor = .secondarySystemBackground
+            row.backgroundColor = .themeSurface
             row.layer.cornerRadius = 8
             saved.addArrangedSubview(row)
         }
@@ -440,7 +440,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func label(_ text: String, font: UIFont) -> UILabel {
-        let label = UILabel()
+        let label = UILabel.themed()
         label.text = text
         label.font = font
         label.adjustsFontForContentSizeCategory = true
@@ -450,7 +450,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
 
     private func labeledField(_ field: UITextField, accessory: UIButton? = nil) -> UIStackView {
         let caption = label(field.accessibilityLabel ?? "", font: MobileStyle.secondary)
-        caption.textColor = .secondaryLabel
+        caption.textColor = .themeSecondaryLabel
         caption.isAccessibilityElement = false
         let input: UIView
         if let accessory {
@@ -473,7 +473,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         config.imagePadding = 10
         config.titleLineBreakMode = .byWordWrapping
         config.titleTextAttributesTransformer = buttonText { MobileStyle.body }
-        config.baseForegroundColor = .secondaryLabel
+        config.baseForegroundColor = .themeSecondaryLabel
         config.contentInsets = .init(top: 8, leading: 0, bottom: 8, trailing: 8)
         button.configuration = config
         button.titleLabel?.adjustsFontForContentSizeCategory = true
@@ -510,7 +510,7 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         f.accessibilityLabel = name
         f.font = MobileStyle.body
         f.adjustsFontForContentSizeCategory = true
-        f.borderStyle = .roundedRect
+        f.applyThemedBorder()
         f.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         f.keyboardType = keyboard
         f.autocapitalizationType = .none

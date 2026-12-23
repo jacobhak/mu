@@ -84,7 +84,7 @@ private final class ConfigSettingsController: AccountsFormController, UISearchRe
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = super.tableView(tableView, cellForRowAt: indexPath)
-        if hiddenRows.contains(cell.accessibilityIdentifier ?? "") { addRowSymbol(cell, name: "lock.fill", color: .secondaryLabel) }
+        if hiddenRows.contains(cell.accessibilityIdentifier ?? "") { addRowSymbol(cell, name: "lock.fill", color: .themeSecondaryLabel) }
         return cell
     }
 }

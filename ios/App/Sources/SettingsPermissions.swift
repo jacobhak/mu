@@ -6,7 +6,7 @@ func makePermissionsSettings(host: SettingsHost, context: SettingsContext) -> UI
     PermissionsSettingsViewController(host: host, context: context)
 }
 
-final class PermissionsSettingsViewController: UITableViewController {
+final class PermissionsSettingsViewController: ThemedTableViewController {
     private enum Line {
         case sessionMode
         case defaultMode
@@ -33,7 +33,7 @@ final class PermissionsSettingsViewController: UITableViewController {
     private var projectDir: String
     private var blocks: [Block] = []
     private var loading = false
-    private let status = UILabel()
+    private let status = UILabel.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
 
     init(host: SettingsHost, context: SettingsContext) {
@@ -51,7 +51,7 @@ final class PermissionsSettingsViewController: UITableViewController {
         tableView.accessibilityIdentifier = "settingsPermissionsList"
         status.font = MobileStyle.body
         status.adjustsFontForContentSizeCategory = true
-        status.textColor = .secondaryLabel
+        status.textColor = .themeSecondaryLabel
         status.numberOfLines = 0
         status.textAlignment = .center
         status.accessibilityIdentifier = "settingsPermissionsStatus"
@@ -177,11 +177,11 @@ final class PermissionsSettingsViewController: UITableViewController {
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.textProperties.font = MobileStyle.body
         content.textProperties.numberOfLines = 0
         content.secondaryTextProperties.font = MobileStyle.summary
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         content.secondaryTextProperties.numberOfLines = 0
         var identifier = ""
         var value = ""
@@ -192,7 +192,7 @@ final class PermissionsSettingsViewController: UITableViewController {
             content.text = "This session: mode"
             value = mode.isEmpty ? "Not reported yet" : mode
             content.secondaryText = value
-            if mode == "yolo" { content.secondaryTextProperties.color = .systemOrange }
+            if mode == "yolo" { content.secondaryTextProperties.color = .themeOrange }
             identifier = "settingsPermissionsSessionMode"
             cell.accessoryType = .disclosureIndicator
         case .defaultMode:
@@ -201,9 +201,9 @@ final class PermissionsSettingsViewController: UITableViewController {
             value = mode
             content.secondaryText = "\(mode.capitalized): \(describe(mode))"
             if modeInfo(mode)?.unrestricted == true {
-                content.secondaryTextProperties.color = .systemOrange
+                content.secondaryTextProperties.color = .themeOrange
                 content.image = UIImage(systemName: "exclamationmark.triangle")
-                content.imageProperties.tintColor = .systemOrange
+                content.imageProperties.tintColor = .themeOrange
             }
             identifier = "settingsPermissionsDefaultMode"
             cell.accessoryType = .disclosureIndicator
@@ -227,7 +227,7 @@ final class PermissionsSettingsViewController: UITableViewController {
         case .rule(let rule):
             content.text = ruleTitle(rule)
             content.secondaryText = rule.action.capitalized
-            if rule.action == "deny" { content.secondaryTextProperties.color = .systemRed }
+            if rule.action == "deny" { content.secondaryTextProperties.color = .themeRed }
             value = rule.action
             identifier = "settingsPermissionsRule-\(rule.tool)-\(rule.pattern)"
         case .addRule:
@@ -259,12 +259,12 @@ final class PermissionsSettingsViewController: UITableViewController {
             identifier = "settingsPermissionsGrant-\(rule.tool)-\(rule.pattern)"
         case .noGrants:
             content.text = "No stored grants"
-            content.textProperties.color = .secondaryLabel
+            content.textProperties.color = .themeSecondaryLabel
             identifier = "settingsPermissionsNoGrants"
             cell.selectionStyle = .none
         case .warning(let index, let text):
             content.text = "Warning"
-            content.textProperties.color = .systemOrange
+            content.textProperties.color = .themeOrange
             content.secondaryText = text
             value = text
             identifier = "settingsPermissionsWarning\(index)"

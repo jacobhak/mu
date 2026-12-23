@@ -146,9 +146,9 @@ enum SampleSmoke {
             return "unexpected diff fence labels: \(text.string)"
         }
         let expected: [(String, UIColor)] = [
-            ("--- fake-old.txt", .systemRed), ("+++ fake-new.txt", .systemGreen),
-            ("--- old setting", .systemRed), ("+++ new setting", .systemGreen),
-            ("--- a/next.txt", .secondaryLabel), ("+++ b/next.txt", .secondaryLabel),
+            ("--- fake-old.txt", .themeRed), ("+++ fake-new.txt", .themeGreen),
+            ("--- old setting", .themeRed), ("+++ new setting", .themeGreen),
+            ("--- a/next.txt", .themeSecondaryLabel), ("+++ b/next.txt", .themeSecondaryLabel),
         ]
         for (line, color) in expected {
             let range = (text.string as NSString).range(of: line)

@@ -234,7 +234,7 @@ private final class ModelsRoleEditor {
 }
 
 /// The host's model list, searchable, for assigning a role or adding a failover alternative.
-final class ModelsPickerViewController: UITableViewController, UISearchResultsUpdating {
+final class ModelsPickerViewController: ThemedTableViewController, UISearchResultsUpdating {
     private let host: SettingsHost
     private let current: String?
     private let excluding: [String]
@@ -324,13 +324,13 @@ final class ModelsPickerViewController: UITableViewController, UISearchResultsUp
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let entry = shown[indexPath.row]
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = entry.id
         content.textProperties.font = MobileStyle.body
         content.textProperties.numberOfLines = 0
         content.secondaryText = entry.detail.isEmpty ? nil : entry.detail
         content.secondaryTextProperties.font = MobileStyle.secondary
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         cell.contentConfiguration = content
         if entry.id == current {
             cell.accessoryType = .checkmark

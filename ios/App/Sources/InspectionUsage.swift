@@ -51,7 +51,7 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
     private let rangeControl = UISegmentedControl(items: ranges.map(\.1))
     private let headerStack = UIStackView()
     private let statusView = UIView()
-    private let statusLabel = UILabel()
+    private let statusLabel = UILabel.themed()
     private let statusSpinner = UIActivityIndicatorView(style: .medium)
     private let retryButton = UIButton(type: .system)
     private lazy var refreshButton = UIBarButtonItem(
@@ -102,7 +102,7 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = .themeGroupedBackground
         navigationItem.largeTitleDisplayMode = .never
         refreshButton.accessibilityLabel = "Refresh"
         refreshButton.accessibilityIdentifier = "usageRefresh"
@@ -124,17 +124,18 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
         headerStack.addArrangedSubview(rangeControl)
 
         let headerBar = UIView()
-        headerBar.backgroundColor = .systemGroupedBackground
+        headerBar.backgroundColor = .themeGroupedBackground
         headerBar.translatesAutoresizingMaskIntoConstraints = false
         headerBar.addSubview(headerStack)
 
         let separator = UIView()
-        separator.backgroundColor = .separator
+        separator.backgroundColor = .themeSeparator
         separator.translatesAutoresizingMaskIntoConstraints = false
         headerBar.addSubview(separator)
 
         tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.accessibilityIdentifier = "inspectionUsage"
+        tableView.backgroundColor = .themeGroupedBackground
         tableView.allowsSelection = false
         tableView.dataSource = self
         tableView.delegate = self
@@ -189,7 +190,7 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
         statusSpinner.hidesWhenStopped = true
         statusSpinner.accessibilityIdentifier = "inspectionLoading"
         statusLabel.font = MobileStyle.body
-        statusLabel.textColor = .secondaryLabel
+        statusLabel.textColor = .themeSecondaryLabel
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
         statusLabel.adjustsFontForContentSizeCategory = true
@@ -401,17 +402,17 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
 
         switch row {
         case .notice(let text):
-            cell.backgroundColor = .secondarySystemGroupedBackground
+            cell.backgroundColor = .themeGroupedSurface
             cell.contentConfiguration = UIHostingConfiguration {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "info.circle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color(uiColor: .themeOrange))
                     Text(text)
                         .font(.subheadline)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                }
+                }.themed()
             }.margins(.all, 14)
 
         case .limitsHeader(let fetchedAt, let host):
@@ -434,46 +435,47 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                }
+                }.themed()
             }.margins(.horizontal, 4).margins(.vertical, 4)
 
         case .account(let account):
             cell.backgroundColor = .clear
             cell.contentConfiguration = UIHostingConfiguration {
-                UsageAccountView(account: account, nowMs: nowMs)
+                UsageAccountView(account: account, nowMs: nowMs).themed()
             }.margins(.horizontal, 4).margins(.vertical, 10)
 
         case .empty(let message):
-            cell.backgroundColor = .secondarySystemGroupedBackground
+            cell.backgroundColor = .themeGroupedSurface
             cell.contentConfiguration = UIHostingConfiguration {
                 Text(message)
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .themed()
             }.margins(.all, 16)
 
         case .costSummary(let u):
-            cell.backgroundColor = .secondarySystemGroupedBackground
+            cell.backgroundColor = .themeGroupedSurface
             cell.contentConfiguration = UIHostingConfiguration {
-                UsageCostSummaryView(summary: u)
+                UsageCostSummaryView(summary: u).themed()
             }.margins(.all, 16)
 
         case .tokenSummary(let u):
-            cell.backgroundColor = .secondarySystemGroupedBackground
+            cell.backgroundColor = .themeGroupedSurface
             cell.contentConfiguration = UIHostingConfiguration {
-                UsageTokenSummaryView(summary: u)
+                UsageTokenSummaryView(summary: u).themed()
             }.margins(.all, 16)
 
         case .chart(let u, let metric):
-            cell.backgroundColor = .secondarySystemGroupedBackground
+            cell.backgroundColor = .themeGroupedSurface
             cell.contentConfiguration = UIHostingConfiguration {
-                UsageTrendChartView(summary: u, metric: metric)
+                UsageTrendChartView(summary: u, metric: metric).themed()
             }.margins(.all, 16)
 
         case .modelTable(let u, let metric):
-            cell.backgroundColor = .secondarySystemGroupedBackground
+            cell.backgroundColor = .themeGroupedSurface
             cell.contentConfiguration = UIHostingConfiguration {
-                UsageModelTableView(summary: u, metric: metric, regular: regular)
+                UsageModelTableView(summary: u, metric: metric, regular: regular).themed()
             }.margins(.all, 16)
         }
         return cell
@@ -537,10 +539,10 @@ private struct UsageQuotaView: View {
     }
 
     private var barColor: Color {
-        guard let fraction else { return .accentColor }
-        if fraction >= 0.8 { return .red }
-        if fraction >= 0.5 { return .orange }
-        return .accentColor
+        guard let fraction else { return Color(uiColor: .themeBlue) }
+        if fraction >= 0.8 { return Color(uiColor: .themeRed) }
+        if fraction >= 0.5 { return Color(uiColor: .themeOrange) }
+        return Color(uiColor: .themeBlue)
     }
 
     private var resetText: String? {
@@ -561,7 +563,7 @@ private struct UsageQuotaView: View {
     private var bar: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Capsule().fill(Color(uiColor: .tertiarySystemFill))
+                Capsule().fill(Color(uiColor: .themeFill))
                 if let fraction {
                     Capsule()
                         .fill(barColor)
@@ -721,7 +723,7 @@ private struct UsageTrendChartView: View {
     }
 
     private var tint: Color {
-        metric == .cost ? .accentColor : .teal
+        Color(uiColor: metric == .cost ? .themeBlue : .themeTeal)
     }
 
     private func value(for point: UsagePoint) -> Double {

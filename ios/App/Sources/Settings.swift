@@ -160,11 +160,11 @@ enum SettingsSections {
 }
 
 /// A settings screen: its sections come from `reload`, which may wait on the host.
-final class SettingsListViewController: UITableViewController {
+final class SettingsListViewController: ThemedTableViewController {
     private let identifier: String
     private let loader: (@escaping (Result<[SettingsSection], Error>) -> Void) -> Void
     private var sections: [SettingsSection] = []
-    private let status = UILabel()
+    private let status = UILabel.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var loading = false
 
@@ -185,7 +185,7 @@ final class SettingsListViewController: UITableViewController {
         tableView.refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
         status.font = MobileStyle.body
         status.adjustsFontForContentSizeCategory = true
-        status.textColor = .secondaryLabel
+        status.textColor = .themeSecondaryLabel
         status.numberOfLines = 0
         status.textAlignment = .center
         status.accessibilityIdentifier = "settingsStatus"
@@ -250,13 +250,13 @@ final class SettingsListViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let row = sections[indexPath.section].rows[indexPath.row]
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = row.title
         content.textProperties.font = MobileStyle.body
-        content.textProperties.color = row.warning ? .systemOrange : .label
+        content.textProperties.color = row.warning ? .themeOrange : .themeLabel
         content.secondaryText = row.value.isEmpty ? nil : row.value
         content.secondaryTextProperties.font = row.monospaced ? MobileStyle.code : MobileStyle.summary
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         content.secondaryTextProperties.numberOfLines = 0
         content.textProperties.numberOfLines = 0
         cell.contentConfiguration = content
@@ -279,7 +279,7 @@ final class SettingsListViewController: UITableViewController {
 }
 
 /// The entry screen: the scopes Settings has, each independent of whether a conversation is open.
-final class SettingsHomeViewController: UITableViewController, UISearchResultsUpdating {
+final class SettingsHomeViewController: ThemedTableViewController, UISearchResultsUpdating {
     private struct Entry {
         let title: String
         let detail: String
@@ -429,12 +429,12 @@ final class SettingsHomeViewController: UITableViewController, UISearchResultsUp
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let entry = shown[indexPath.row]
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = entry.title
         content.textProperties.font = MobileStyle.emphasis
         content.secondaryText = entry.detail
         content.secondaryTextProperties.font = MobileStyle.secondary
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         content.image = UIImage(systemName: entry.symbol)
         cell.contentConfiguration = content
         cell.accessoryType = .disclosureIndicator

@@ -79,7 +79,7 @@ final class WorkspaceViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         banner.onOpen = { [weak self] agent in self?.open(agent, beside: false) }
         banner.onDismiss = { [weak self] in
             self?.finishedAlert = nil
@@ -89,7 +89,7 @@ final class WorkspaceViewController: UIViewController {
         row.axis = .horizontal
         row.distribution = .fillEqually
         row.spacing = 1
-        row.backgroundColor = .separator
+        row.backgroundColor = .themeSeparator
         row.accessibilityIdentifier = "panes"
 
         stack.axis = .vertical
@@ -235,7 +235,7 @@ final class WorkspaceViewController: UIViewController {
             pane.root.view.trailingAnchor.constraint(equalTo: pane.container.trailingAnchor),
             pane.root.view.bottomAnchor.constraint(equalTo: pane.container.bottomAnchor),
         ])
-        pane.container.backgroundColor = .systemBackground
+        pane.container.backgroundColor = .themeBackground
         pane.container.accessibilityIdentifier = "pane-\(agent.id)"
         return pane
     }

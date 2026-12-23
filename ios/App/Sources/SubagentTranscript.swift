@@ -116,11 +116,11 @@ final class SubagentTranscriptViewController: InspectionTableController {
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "childLine")
             ?? UITableViewCell(style: .subtitle, reuseIdentifier: "childLine")
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.textProperties.font = MobileStyle.summary
-        content.textProperties.color = .secondaryLabel
+        content.textProperties.color = .themeSecondaryLabel
         content.secondaryTextProperties.font = MobileStyle.body
-        content.secondaryTextProperties.color = .label
+        content.secondaryTextProperties.color = .themeLabel
         content.secondaryTextProperties.numberOfLines = 0
         content.textToSecondaryTextVerticalPadding = 5
         if indexPath.section == 0 {

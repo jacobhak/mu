@@ -26,7 +26,7 @@ private final class AgentMessageComposer: UIViewController, UITextViewDelegate {
     private let recipient: PickerItem
     private let model: SessionModel
     private let onSent: (String) -> Void
-    private let editor = UITextView()
+    private let editor = UITextView.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var send: UIBarButtonItem!
     private var cancel: UIBarButtonItem!
@@ -43,8 +43,8 @@ private final class AgentMessageComposer: UIViewController, UITextViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-        let to = UILabel()
+        view.backgroundColor = .themeBackground
+        let to = UILabel.themed()
         to.text = "To: \(recipient.title)"
         to.font = MobileStyle.emphasis
         to.adjustsFontForContentSizeCategory = true
@@ -53,7 +53,7 @@ private final class AgentMessageComposer: UIViewController, UITextViewDelegate {
         editor.accessibilityLabel = "Message to \(recipient.title)"
         editor.font = MobileStyle.body
         editor.adjustsFontForContentSizeCategory = true
-        editor.backgroundColor = .secondarySystemBackground
+        editor.backgroundColor = .themeSurface
         editor.layer.cornerRadius = 12
         editor.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 14, right: 12)
         editor.keyboardDismissMode = .interactive

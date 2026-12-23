@@ -30,7 +30,7 @@ private final class CompactConversation: UIViewController {
 final class TabletWorkspace: UIViewController {
     let agents: AgentsViewController
     private let sidebar: UINavigationController
-    private let placeholder = UILabel()
+    private let placeholder = UILabel.themed()
     private(set) var detail: WorkspaceViewController?
     private var collapsed = false
     private var restorePending = true
@@ -48,17 +48,17 @@ final class TabletWorkspace: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .separator
+        view.backgroundColor = .themeSeparator
         addChild(sidebar)
         view.addSubview(sidebar.view)
         sidebar.didMove(toParent: self)
-        placeholder.backgroundColor = .systemBackground
+        placeholder.backgroundColor = .themeBackground
         placeholder.text = "Select an agent"
         placeholder.font = MobileStyle.heading
         placeholder.adjustsFontForContentSizeCategory = true
         placeholder.numberOfLines = 0
         placeholder.textAlignment = .center
-        placeholder.textColor = .secondaryLabel
+        placeholder.textColor = .themeSecondaryLabel
         view.addSubview(placeholder)
     }
 

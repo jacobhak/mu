@@ -2,13 +2,15 @@ import UIKit
 
 enum DeviceAppearance {
     enum Theme: String, CaseIterable {
-        case system = "System", light = "Light", dark = "Dark", custom = "Custom"
+        case system = "System", light = "Light", dark = "Dark", tokyoNight = "Tokyo Night", custom = "Custom"
+
+        var colors: ThemeColors? { self == .tokyoNight ? .tokyoNight : nil }
 
         @MainActor var interfaceStyle: UIUserInterfaceStyle {
             switch self {
             case .system: .unspecified
             case .light: .light
-            case .dark: .dark
+            case .dark, .tokyoNight: .dark
             case .custom: DeviceAppearance.palette.background.prefersDarkInterface ? .dark : .light
             }
         }
@@ -119,7 +121,7 @@ enum DeviceAppearance {
 
 @MainActor func makeAppearanceSettings() -> UIViewController { AppearanceSettingsViewController() }
 
-private final class AppearanceSettingsViewController: UITableViewController, UIColorPickerViewControllerDelegate {
+private final class AppearanceSettingsViewController: ThemedTableViewController, UIColorPickerViewControllerDelegate {
     private var colorSlot: DeviceAppearance.ColorSlot?
 
     init() {
@@ -159,7 +161,7 @@ private final class AppearanceSettingsViewController: UITableViewController, UIC
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         if indexPath.section == previewSection { return previewCell() }
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.valueCell()
+        var content = UIListContentConfiguration.valueCell().themed()
         content.textProperties.font = MobileStyle.body
         content.secondaryTextProperties.font = MobileStyle.summary
         content.textProperties.numberOfLines = 0
@@ -188,18 +190,16 @@ private final class AppearanceSettingsViewController: UITableViewController, UIC
     private func previewCell() -> UITableViewCell {
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
         let palette = DeviceAppearance.customPalette
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = "The assistant’s reply"
         content.secondaryText = "Example link"
         content.textProperties.font = MobileStyle.body
         content.secondaryTextProperties.font = MobileStyle.summary
         content.textProperties.numberOfLines = 0
-        content.textProperties.color = palette?.text.color ?? .label
+        content.textProperties.color = palette?.text.color ?? .themeLabel
         content.secondaryTextProperties.color = palette?.accent.color ?? .tintColor
         cell.contentConfiguration = content
-        var background = UIBackgroundConfiguration.listCell()
-        background.backgroundColor = palette?.background.color ?? .systemBackground
-        cell.backgroundConfiguration = background
+        cell.applyThemeBackground(palette?.background.color ?? .themeBackground)
         cell.selectionStyle = .none
         cell.accessibilityIdentifier = "deviceAppearancePreview"
         return cell
@@ -258,7 +258,7 @@ private final class AppearanceSettingsViewController: UITableViewController, UIC
     }
 }
 
-private final class AppearanceChoiceViewController: UITableViewController {
+private final class AppearanceChoiceViewController: ThemedTableViewController {
     private let options: [String]
     private let current: String
     private let onPick: @MainActor (String) -> Void
@@ -278,7 +278,7 @@ private final class AppearanceChoiceViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let option = options[indexPath.row]
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = cell.defaultContentConfiguration()
+        var content = cell.defaultContentConfiguration().themed()
         content.text = option
         content.textProperties.font = MobileStyle.body
         cell.contentConfiguration = content

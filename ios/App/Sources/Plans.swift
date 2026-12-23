@@ -76,7 +76,7 @@ private final class ParkedPlansViewController: InspectionTableController {
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let plan = rows[indexPath.row]
         let cell = tableView.dequeueReusableCell(withIdentifier: "parkedPlan") ?? UITableViewCell(style: .default, reuseIdentifier: "parkedPlan")
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = plan.title
         content.secondaryText = "\(plan.id) · \(plan.mode) · \(plan.updated.prefix(10))"
         content.image = UIImage(systemName: "doc.text")
@@ -102,7 +102,7 @@ private final class ParkedPlanViewController: UIViewController {
     private let canMutate: Bool
     private let delivery: Bool
     private let activity = UIActivityIndicatorView(style: .medium)
-    private let body = UITextView()
+    private let body = UITextView.themed()
     private let actions = UIStackView()
     private var document: ParkedPlanDocument?
     private var busy = false
@@ -121,7 +121,7 @@ private final class ParkedPlanViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         body.isEditable = false
         body.alwaysBounceVertical = true
         body.font = MobileStyle.body
@@ -168,7 +168,7 @@ private final class ParkedPlanViewController: UIViewController {
     }
 
     private func addButton(_ title: String, id: String, prominent: Bool = false, handler: @escaping () -> Void) {
-        var config: UIButton.Configuration = prominent ? .filled() : .tinted()
+        var config: UIButton.Configuration = prominent ? .themedFilled() : .tinted()
         config.title = title
         config.titleTextAttributesTransformer = .init { attrs in
             var attributes = attrs
@@ -210,9 +210,9 @@ private final class ParkedPlanViewController: UIViewController {
     }
 
     private func addNote(_ text: String) {
-        let label = UILabel()
+        let label = UILabel.themed()
         label.text = text
-        label.textColor = .secondaryLabel
+        label.textColor = .themeSecondaryLabel
         label.font = MobileStyle.secondary
         label.adjustsFontForContentSizeCategory = true
         label.numberOfLines = 0

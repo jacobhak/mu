@@ -13,9 +13,9 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     private let onStarted: (Agent) -> Void
     private let field = UITextField()
     private let table = UITableView(frame: .zero, style: .plain)
-    private let status = UILabel()
+    private let status = UILabel.themed()
     private let progress = UIActivityIndicatorView(style: .medium)
-    private let matches = UILabel()
+    private let matches = UILabel.themed()
     private var suggestions: [String] = []
     private var generation = 0
     private var starting = false
@@ -33,7 +33,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         view.directionalLayoutMargins = .init(top: 0, leading: 18, bottom: 0, trailing: 18)
         // Closing the sheet does not cancel a start already sent to the host.
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Close", primaryAction: UIAction { [weak self] _ in
@@ -45,16 +45,16 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         start.accessibilityIdentifier = "startAgent"
         navigationItem.rightBarButtonItem = start
 
-        let folder = UILabel()
+        let folder = UILabel.themed()
         folder.text = "Folder"
         folder.font = MobileStyle.heading
         folder.adjustsFontForContentSizeCategory = true
         folder.accessibilityTraits.insert(.header)
-        let host = UILabel()
+        let host = UILabel.themed()
         host.text = AppModel.shared.isDemo ? "Sample workspace" : "Connected host"
         host.font = MobileStyle.summary
         host.adjustsFontForContentSizeCategory = true
-        host.textColor = .secondaryLabel
+        host.textColor = .themeSecondaryLabel
         host.numberOfLines = 0
         folder.setContentHuggingPriority(.required, for: .horizontal)
         let place = UIStackView(arrangedSubviews: [folder, progress, host])
@@ -64,7 +64,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
 
         field.placeholder = "/path/to/folder"
         field.text = recents.all.first ?? "~/"
-        field.borderStyle = .roundedRect
+        field.applyThemedBorder()
         field.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         field.accessibilityLabel = "Folder on this host"
         field.font = MobileStyle.body
@@ -82,7 +82,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         matches.font = MobileStyle.emphasis
         for label in [status, matches] {
             label.adjustsFontForContentSizeCategory = true
-            label.textColor = .secondaryLabel
+            label.textColor = .themeSecondaryLabel
             label.numberOfLines = 0
         }
         status.accessibilityIdentifier = "draftStatus"
@@ -94,6 +94,8 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         progress.alpha = 0
         matches.accessibilityTraits.insert(.header)
 
+        table.backgroundColor = .themeBackground
+        table.separatorColor = .themeSeparator
         table.dataSource = self
         table.delegate = self
         table.keyboardDismissMode = .interactive
@@ -244,17 +246,18 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "folder", for: indexPath)
         let folder = suggestions[indexPath.row]
-        var content = cell.defaultContentConfiguration()
+        var content = cell.defaultContentConfiguration().themed()
         content.text = folder
         content.textProperties.font = MobileStyle.body
         content.textProperties.adjustsFontForContentSizeCategory = true
         content.textProperties.lineBreakMode = .byTruncatingMiddle
         content.textProperties.numberOfLines = 1
         content.image = UIImage(systemName: "folder")
-        content.imageProperties.tintColor = .secondaryLabel
+        content.imageProperties.tintColor = .themeSecondaryLabel
         content.directionalLayoutMargins = .init(top: 15, leading: 0, bottom: 15, trailing: 8)
         cell.contentConfiguration = content
-        cell.tintColor = .secondaryLabel
+        cell.applyThemeBackground()
+        cell.tintColor = .themeSecondaryLabel
         cell.accessoryType = folder == typed ? .checkmark : .none
         if folder == typed {
             cell.accessibilityTraits.insert(.selected)

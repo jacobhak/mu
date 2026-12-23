@@ -99,8 +99,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         conversationEdge.constant = -width
     }
 
-    private let statusLabel = UILabel()
-    private let modeLabel = UILabel()
+    private let statusLabel = UILabel.themed()
+    private let modeLabel = UILabel.themed()
     private let contextButton = UIButton(type: .system)
     private let recoveredButton = UIButton(type: .system)
     private let activitySpinner = UIActivityIndicatorView(style: .medium)
@@ -114,7 +114,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let prChip = PullRequestChip()
     private lazy var terminalEntry = TerminalEntry(model: model) { [weak self] in self }
     private weak var todoSheet: TodoViewController?
-    private let emptyLabel = UILabel()
+    private let emptyLabel = UILabel.themed()
     private let table = TranscriptTable(frame: .zero, style: .plain)
     private let latest = UIButton(type: .system)
     private let pending = UIStackView()
@@ -130,15 +130,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let strip = AttachmentStrip()
     private let reconnectButton = UIButton(type: .system)
     private let queueBox = UIStackView()
-    private let queueLabel = UILabel()
+    private let queueLabel = UILabel.themed()
     private let clearQueueButton = UIButton(type: .system)
     private let approvalBox = UIStackView()
     private let approvalScroll = UIScrollView()
-    private let approvalTitle = UILabel()
-    private let approvalText = UITextView()
+    private let approvalTitle = UILabel.themed()
+    private let approvalText = UITextView.themed()
     private let allowButton = UIButton(type: .system)
     private let denyButton = UIButton(type: .system)
-    private let secretNote = UILabel()
+    private let secretNote = UILabel.themed()
     private let secretField = UITextField()
     private let dock = RequestDock()
     private let detailsButton = UIButton(type: .system)
@@ -146,15 +146,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let retryButton = UIButton(type: .system)
     private let historyHeader = UIView()
     private let historyStack = UIStackView()
-    private let historyPreview = UILabel()
+    private let historyPreview = UILabel.themed()
 
-    private let historyStatus = UILabel()
+    private let historyStatus = UILabel.themed()
     private let historySpinner = UIActivityIndicatorView(style: .medium)
     private var pagingStart: CGFloat?
     private let suggestionList = SuggestionList()
     private let findBar = FindBar()
     private let selectionBar = SelectionBar()
-    private let toast = UILabel()
+    private let toast = UILabel.themed()
     private let composerBar = UIStackView()
     private let bottomStack = FloatingDock()
     private var emptyCenterY: NSLayoutConstraint!
@@ -245,7 +245,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         reviewButton.setImage(UIImage(systemName: "doc.text.magnifyingglass"), for: .normal)
         reviewButton.addAction(UIAction { [weak self] _ in self?.review() }, for: .touchUpInside)
         reviewButton.accessibilityLabel = "Changes"
@@ -297,7 +297,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         // A single item keeps long titles from folding both actions into a second More menu.
         let actions = UIStackView(arrangedSubviews: [reviewButton, more])
         for button in [reviewButton, more] {
-            button.tintColor = .label
+            button.tintColor = .themeLabel
             button.widthAnchor.constraint(equalToConstant: 44).isActive = true
             button.heightAnchor.constraint(equalToConstant: 44).isActive = true
         }
@@ -345,13 +345,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             return attrs
         }
         statusLabel.font = MobileStyle.summary
-        statusLabel.textColor = .secondaryLabel
+        statusLabel.textColor = .themeSecondaryLabel
         statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.numberOfLines = 0
         statusLabel.accessibilityIdentifier = "sessionStatus"
         modeLabel.font = MobileStyle.summary
         modeLabel.adjustsFontForContentSizeCategory = true
-        modeLabel.textColor = .secondaryLabel
+        modeLabel.textColor = .themeSecondaryLabel
         modeLabel.numberOfLines = 0
         statusLabel.isHidden = true
         modeLabel.isHidden = true
@@ -364,7 +364,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             attributes.font = MobileStyle.secondary
             return attributes
         }
-        contextConfig.baseForegroundColor = .secondaryLabel
+        contextConfig.baseForegroundColor = .themeSecondaryLabel
         contextButton.configuration = contextConfig
         contextButton.accessibilityIdentifier = "contextUsage"
         contextButton.accessibilityHint = "Shows session details"
@@ -444,7 +444,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         emptyLabel.text = "No messages yet\nSend a message to start."
         emptyLabel.numberOfLines = 0
         emptyLabel.textAlignment = .center
-        emptyLabel.textColor = appearancePalette?.text.color ?? .secondaryLabel
+        emptyLabel.textColor = appearancePalette?.text.color ?? .themeSecondaryLabel
         emptyLabel.font = MobileStyle.body
         emptyLabel.adjustsFontForContentSizeCategory = true
         emptyLabel.accessibilityIdentifier = "emptyTranscript"
@@ -489,7 +489,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         queueBox.alignment = .center
         queueBox.isLayoutMarginsRelativeArrangement = true
         queueBox.layoutMargins = UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 16)
-        queueBox.backgroundColor = .secondarySystemBackground
+        queueBox.backgroundColor = .themeSurface
         queueBox.isHidden = true
 
         approvalTitle.text = "Approval requested"
@@ -499,7 +499,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         approvalText.isEditable = false
         approvalText.font = MobileStyle.code
         approvalText.adjustsFontForContentSizeCategory = true
-        approvalText.backgroundColor = .tertiarySystemBackground
+        approvalText.backgroundColor = .themeInset
         approvalText.layer.cornerRadius = 10
         approvalText.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
         approvalText.accessibilityIdentifier = "approvalText"
@@ -508,7 +508,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         allowButton.accessibilityIdentifier = "allow"
         allowButton.addAction(UIAction { [weak self] _ in self?.answer(allow: true) }, for: .touchUpInside)
         denyButton.setTitle("Deny", for: .normal)
-        denyButton.setTitleColor(.systemRed, for: .normal)
+        denyButton.setTitleColor(.themeRed, for: .normal)
         denyButton.accessibilityIdentifier = "deny"
         denyButton.addAction(UIAction { [weak self] _ in self?.answer(allow: false) }, for: .touchUpInside)
         let buttons = UIStackView(arrangedSubviews: [UIView(), denyButton, allowButton])
@@ -520,8 +520,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             button.titleLabel?.adjustsFontForContentSizeCategory = true
         }
         var allowStyle = UIButton.Configuration.filled()
-        allowStyle.baseBackgroundColor = .label
-        allowStyle.baseForegroundColor = .systemBackground
+        allowStyle.baseBackgroundColor = .themeLabel
+        allowStyle.baseForegroundColor = .themeBackground
         allowStyle.cornerStyle = .medium
         allowStyle.titleTextAttributesTransformer = summaryText
         allowButton.configuration = allowStyle
@@ -546,7 +546,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         secretNote.accessibilityIdentifier = "secretNote"
         secretNote.isHidden = true
         secretField.placeholder = "Secret (sent once, never saved)"
-        secretField.borderStyle = .roundedRect
+        secretField.applyThemedBorder()
         secretField.font = MobileStyle.body
         secretField.adjustsFontForContentSizeCategory = true
         let secretHeight = secretField.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
@@ -571,7 +571,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         approvalBox.addArrangedSubview(approvalScroll)
         approvalBox.addArrangedSubview(secretField)
         approvalBox.addArrangedSubview(buttons)
-        approvalBox.backgroundColor = .secondarySystemBackground
+        approvalBox.backgroundColor = .themeSurface
         approvalBox.layer.cornerRadius = 16
         approvalBox.layer.cornerCurve = .continuous
         approvalBox.isHidden = true
@@ -614,7 +614,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         for label in [historyPreview, historyStatus] {
             label.font = MobileStyle.summary
             label.adjustsFontForContentSizeCategory = true
-            label.textColor = .secondaryLabel
+            label.textColor = .themeSecondaryLabel
             historyStack.addArrangedSubview(label)
         }
         historyStack.addArrangedSubview(historySpinner)
@@ -639,7 +639,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         input.onHistory = { [weak self] step in self?.browseHistory(step) }
         input.canHistoryDown = { [weak self] in self?.historyIndex != nil }
         input.onPasteImages = { [weak self] images in self?.add(images: images) }
-        var sendConfig = UIButton.Configuration.filled()
+        var sendConfig = UIButton.Configuration.themedFilled()
         sendConfig.image = UIImage(systemName: "arrow.up")
         sendConfig.cornerStyle = .capsule
         sendConfig.contentInsets = .zero
@@ -652,7 +652,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         stopConfig.image = UIImage(systemName: "stop.circle.fill")
         stopConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .title3)
         stopConfig.contentInsets = .zero
-        stopConfig.baseForegroundColor = .systemRed
+        stopConfig.baseForegroundColor = .themeRed
         interruptButton.configuration = stopConfig
         interruptButton.isHidden = true
         interruptButton.accessibilityLabel = "Interrupt"
@@ -698,7 +698,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 attributes.font = MobileStyle.secondary
                 return attributes
             }
-            config.baseForegroundColor = .secondaryLabel
+            config.baseForegroundColor = .themeSecondaryLabel
             button.configuration = config
             button.accessibilityIdentifier = id
             let width = button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
@@ -1451,7 +1451,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             appearanceSize = size
             appearancePalette = palette
             table.backgroundColor = MobileStyle.transcriptBackground
-            emptyLabel.textColor = palette?.text.color ?? .secondaryLabel
+            emptyLabel.textColor = palette?.text.color ?? .themeSecondaryLabel
             emptyLabel.font = MobileStyle.body
             statusLabel.font = MobileStyle.summary
             modeLabel.font = MobileStyle.summary
@@ -1711,7 +1711,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         sendButton.accessibilityLabel = running ? "Steer" : "Send"
         sendButton.configuration?.image = UIImage(systemName: "arrow.up")
         updateSendButtons()
-        statusLabel.textColor = running ? .tintColor : .secondaryLabel
+        statusLabel.textColor = running ? .tintColor : .themeSecondaryLabel
         emptyLabel.isHidden = !(items.isEmpty && !detached && (snap?.ready ?? false))
         table.backgroundView?.isHidden = emptyLabel.isHidden
         updatePending()
@@ -1931,7 +1931,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if counts.total > 0 {
             var config = UIButton.Configuration.plain()
             config.image = UIImage(systemName: "checklist")
-            config.baseForegroundColor = .secondaryLabel
+            config.baseForegroundColor = .themeSecondaryLabel
             config.buttonSize = .small
             config.title = "\(counts.done)/\(counts.total)"
             config.imagePadding = 6
@@ -2484,7 +2484,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let clear = UIBarButtonItem(title: "Clear All", primaryAction: UIAction { [weak self, weak picker] _ in
             picker?.dismiss(animated: true) { self?.clearQueue() }
         })
-        clear.tintColor = .systemRed
+        clear.tintColor = .themeRed
         clear.accessibilityIdentifier = "clearQueueSheet"
         if controlling {
             let take = UIBarButtonItem(title: "Take Back Newest", primaryAction: UIAction { [weak self, weak picker] _ in
@@ -3453,7 +3453,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             guard input.text == "hello from smoke test" else { SmokeConfig.fail("lost draft"); return }
             smokeStage = 1
             let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).image { context in
-                UIColor.systemBlue.setFill()
+                UIColor.themeBlue.setFill()
                 context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
             }
             guard let item = Attachment.make(image) else { SmokeConfig.fail("JPEG conversion"); return }

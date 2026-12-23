@@ -60,7 +60,7 @@ enum TranscriptSetting: String, CaseIterable {
 @MainActor
 func makeTranscriptSettings() -> UIViewController { TranscriptSettingsController() }
 
-private final class TranscriptSettingsController: UITableViewController {
+private final class TranscriptSettingsController: ThemedTableViewController {
     init() {
         super.init(style: .insetGrouped)
         title = "Transcript & Status"
@@ -91,7 +91,7 @@ private final class TranscriptSettingsController: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
         if path.section == 0 && path.row == 0 {
-            var content = UIListContentConfiguration.valueCell()
+            var content = UIListContentConfiguration.valueCell().themed()
             content.text = "Work detail"
             content.secondaryText = TranscriptDefaults.depth.title
             content.textProperties.font = MobileStyle.body
@@ -104,7 +104,7 @@ private final class TranscriptSettingsController: UITableViewController {
             return cell
         }
         let setting = TranscriptSetting.allCases[path.section == 0 ? 0 : path.row + 1]
-        var content = cell.defaultContentConfiguration()
+        var content = cell.defaultContentConfiguration().themed()
         content.text = setting.title
         content.textProperties.font = MobileStyle.body
         content.textProperties.numberOfLines = 0

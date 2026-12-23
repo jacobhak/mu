@@ -7,12 +7,12 @@ final class KeyEntryController: UIViewController {
     private let target: KeyTargetFacts
     private let kind = UISegmentedControl(items: ["Key", "Variable", "Command"])
     private let field = UITextField()
-    private let hint = UILabel()
+    private let hint = UILabel.themed()
     private let chatChoice = UISegmentedControl(items: ["Gateway", "API key"])
-    private let chatLabel = UILabel()
-    private let chatNote = UILabel()
-    private let result = UILabel()
-    private let save = UIButton(configuration: .filled())
+    private let chatLabel = UILabel.themed()
+    private let chatNote = UILabel.themed()
+    private let result = UILabel.themed()
+    private let save = UIButton(configuration: .themedFilled())
     private let check = UIButton(configuration: .tinted())
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var working = false
@@ -28,7 +28,7 @@ final class KeyEntryController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = .themeGroupedBackground
         view.accessibilityIdentifier = "settingsKeyEntry"
         let scroll = UIScrollView()
         scroll.keyboardDismissMode = .interactive
@@ -39,7 +39,7 @@ final class KeyEntryController: UIViewController {
         kind.accessibilityIdentifier = "settingsKeyKind"
         kind.addAction(UIAction { [weak self] _ in self?.kindChanged() }, for: .valueChanged)
 
-        field.borderStyle = .roundedRect
+        field.applyThemedBorder()
         field.font = MobileStyle.body
         field.adjustsFontForContentSizeCategory = true
         field.autocorrectionType = .no
@@ -55,11 +55,11 @@ final class KeyEntryController: UIViewController {
         for label in [hint, chatNote, result] {
             label.font = MobileStyle.secondary
             label.adjustsFontForContentSizeCategory = true
-            label.textColor = .secondaryLabel
+            label.textColor = .themeSecondaryLabel
             label.numberOfLines = 0
         }
         result.font = MobileStyle.summary
-        result.textColor = .label
+        result.textColor = .themeLabel
         result.accessibilityIdentifier = "settingsKeyResult"
         hint.accessibilityIdentifier = "settingsKeyHint"
 

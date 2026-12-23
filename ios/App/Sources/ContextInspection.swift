@@ -148,14 +148,14 @@ private final class ContextInspectionController: InspectionTableController {
         let row = sections[indexPath.section].rows[indexPath.row]
         let cell = tableView.dequeueReusableCell(withIdentifier: "inspectionRow")
             ?? UITableViewCell(style: .subtitle, reuseIdentifier: "inspectionRow")
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = row.title
         content.textProperties.font = MobileStyle.heading
         content.textProperties.numberOfLines = 0
         content.textProperties.lineBreakMode = .byCharWrapping
         content.secondaryText = row.detail
         content.secondaryTextProperties.font = MobileStyle.summary
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         content.secondaryTextProperties.numberOfLines = 0
         content.secondaryTextProperties.lineBreakMode = .byCharWrapping
         content.image = row.symbol.flatMap { UIImage(systemName: $0) }

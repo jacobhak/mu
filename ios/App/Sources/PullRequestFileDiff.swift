@@ -39,14 +39,14 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
     private(set) var index: Int
     private var filename: String?
     private let findBar = FindBar()
-    private let status = UILabel()
+    private let status = UILabel.themed()
     private let statusBar = UIStackView()
     private let previousCommit = UIButton(type: .system)
     private let nextCommit = UIButton(type: .system)
     private let table = UITableView(frame: .zero, style: .plain)
     private let previous = UIButton(type: .system)
     private let following = UIButton(type: .system)
-    private let fileStepLabel = UILabel()
+    private let fileStepLabel = UILabel.themed()
     private let previousThread = UIButton(type: .system)
     private let nextThread = UIButton(type: .system)
     private let findButton = UIButton(type: .system)
@@ -74,7 +74,9 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
+        table.backgroundColor = .themeBackground
+        table.separatorColor = .themeSeparator
         table.dataSource = self
         table.delegate = self
         table.accessibilityIdentifier = "prDiffLines"
@@ -99,7 +101,7 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         status.font = MobileStyle.secondary
         status.setContentHuggingPriority(.defaultLow, for: .horizontal)
         status.adjustsFontForContentSizeCategory = true
-        status.textColor = .secondaryLabel
+        status.textColor = .themeSecondaryLabel
         status.numberOfLines = 0
         status.accessibilityIdentifier = "prDiffStatus"
         arm(previousCommit, "arrow.left.circle", "Previous commit", "prDiffPrevCommit") { $0.stepCommit(-1) }
@@ -112,7 +114,7 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         statusBar.alignment = .center
         statusBar.isLayoutMarginsRelativeArrangement = true
         statusBar.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)
-        statusBar.backgroundColor = .secondarySystemBackground
+        statusBar.backgroundColor = .themeSurface
 
         arm(previous, "chevron.left", "Previous file", "prDiffPrev") { $0.step(-1) }
         arm(following, "chevron.right", "Next file", "prDiffNext") { $0.step(1) }
@@ -130,13 +132,13 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         fileStepLabel.text = "File"
         fileStepLabel.font = MobileStyle.secondary
         fileStepLabel.adjustsFontForContentSizeCategory = true
-        fileStepLabel.textColor = .secondaryLabel
+        fileStepLabel.textColor = .themeSecondaryLabel
         fileStepLabel.isAccessibilityElement = false
         let bar = UIStackView(arrangedSubviews: [previous, fileStepLabel, following, gaps[0], previousThread, nextThread, gaps[1], findButton, more])
         bar.alignment = .center
         bar.isLayoutMarginsRelativeArrangement = true
         bar.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8)
-        bar.backgroundColor = .secondarySystemBackground
+        bar.backgroundColor = .themeSurface
         gaps[0].widthAnchor.constraint(equalTo: gaps[1].widthAnchor).isActive = true
 
         let stack = UIStackView(arrangedSubviews: [findBar, statusBar, table, bar])
@@ -605,21 +607,21 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
 
     private static func block(_ thread: PrThreadRow, placed note: String? = nil) -> PRDiffBlock {
         let text = NSMutableAttributedString()
-        func add(_ string: String, _ font: UIFont, _ color: UIColor = .label) {
+        func add(_ string: String, _ font: UIFont, _ color: UIColor = .themeLabel) {
             text.append(NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: color]))
         }
         var badges: [String] = []
         if thread.resolved { badges.append("Resolved") }
         if thread.outdated { badges.append("Outdated") }
         let heading = ([note ?? self.place(thread.side, thread.line)].filter { !$0.isEmpty } + badges).joined(separator: " · ")
-        if !heading.isEmpty { add(heading + "\n", MobileStyle.font(13, weight: .semibold), .secondaryLabel) }
+        if !heading.isEmpty { add(heading + "\n", MobileStyle.font(13, weight: .semibold), .themeSecondaryLabel) }
         for (offset, comment) in thread.comments.enumerated() {
             if offset > 0 { add("\n", MobileStyle.secondary) }
             add(comment.author + "\n", MobileStyle.font(14, weight: .semibold))
             add(comment.body, MobileStyle.font(15))
         }
         if thread.omittedComments > 0 {
-            add("\n\(thread.omittedComments) more comments not shown", MobileStyle.font(13), .secondaryLabel)
+            add("\n\(thread.omittedComments) more comments not shown", MobileStyle.font(13), .themeSecondaryLabel)
         }
         return PRDiffBlock(identifier: "prDiffThread-\(thread.id)", text: text, plain: text.string, pending: false, thread: thread.id)
     }
@@ -627,8 +629,8 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
     private static func block(_ pending: PrPendingComment) -> PRDiffBlock {
         let text = NSMutableAttributedString()
         text.append(NSAttributedString(string: "Pending - not yet sent\n",
-                                       attributes: [.font: MobileStyle.font(13, weight: .semibold), .foregroundColor: UIColor.systemOrange]))
-        text.append(NSAttributedString(string: pending.body, attributes: [.font: MobileStyle.font(15), .foregroundColor: UIColor.label]))
+                                       attributes: [.font: MobileStyle.font(13, weight: .semibold), .foregroundColor: UIColor.themeOrange]))
+        text.append(NSAttributedString(string: pending.body, attributes: [.font: MobileStyle.font(15), .foregroundColor: UIColor.themeLabel]))
         return PRDiffBlock(identifier: "prDiffPending-\(pending.id)", text: text, plain: text.string, pending: true)
     }
 
@@ -649,39 +651,42 @@ final class PullRequestFileDiffController: UIViewController, UITableViewDataSour
         switch sections[indexPath.section].items[indexPath.row] {
         case .header(let name, let counts):
             let cell = tableView.dequeueReusableCell(withIdentifier: "notice", for: indexPath)
-            var content = UIListContentConfiguration.subtitleCell()
+            var content = UIListContentConfiguration.subtitleCell().themed()
             content.text = name
             content.textProperties.font = MobileStyle.font(15, weight: .semibold, monospaced: true)
             content.textProperties.numberOfLines = 0
             content.textProperties.lineBreakMode = .byCharWrapping
             content.secondaryText = counts
             content.secondaryTextProperties.font = MobileStyle.secondary
-            content.secondaryTextProperties.color = .secondaryLabel
+            content.secondaryTextProperties.color = .themeSecondaryLabel
             cell.contentConfiguration = content
+            cell.applyThemeBackground()
             cell.selectionStyle = .none
             cell.accessibilityTraits = .header
             cell.accessibilityIdentifier = "prDiffTitle"
             return cell
         case .notice(let text):
             let cell = tableView.dequeueReusableCell(withIdentifier: "notice", for: indexPath)
-            var content = UIListContentConfiguration.cell()
+            var content = UIListContentConfiguration.cell().themed()
             content.text = text
             content.textProperties.font = MobileStyle.summary
-            content.textProperties.color = .secondaryLabel
+            content.textProperties.color = .themeSecondaryLabel
             content.textProperties.numberOfLines = 0
             cell.contentConfiguration = content
+            cell.applyThemeBackground()
             cell.selectionStyle = .none
             cell.accessibilityTraits = .staticText
             cell.accessibilityIdentifier = "prDiffNotice"
             return cell
         case .collapsed:
             let cell = tableView.dequeueReusableCell(withIdentifier: "notice", for: indexPath)
-            var content = UIListContentConfiguration.cell()
+            var content = UIListContentConfiguration.cell().themed()
             content.text = "Viewed. Show the diff"
             content.textProperties.font = MobileStyle.body
             content.textProperties.color = .tintColor
             content.textProperties.numberOfLines = 0
             cell.contentConfiguration = content
+            cell.applyThemeBackground()
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "prDiffCollapsed"
             cell.accessibilityTraits = .button

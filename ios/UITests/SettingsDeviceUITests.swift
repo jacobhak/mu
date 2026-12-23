@@ -160,6 +160,55 @@ final class SettingsDeviceUITests: XCTestCase {
         XCTAssertTrue(palette.waitForNonExistence(timeout: 10))
     }
 
+    func testTokyoNightAppliesAtOnceAndAfterRelaunch() throws {
+        launch(opening: "release-docs")
+        openConversationSettings()
+        openSetting("settingsAppearance", searching: "Appearance")
+        selectAppearance("Tokyo Night", on: "deviceTheme", picker: "Theme")
+        let row = preference("deviceTheme")
+        try expectColor(0x24283B, of: row, "The settings row is drawn before the theme changed")
+        shot("device-appearance-tokyo-night")
+        closeSettings(page: "Appearance")
+        try expectColor(0x1A1B26, of: app.tables["transcript"], "The conversation was open while the theme changed")
+        shot("device-appearance-tokyo-night-conversation")
+
+        app.terminate()
+        launch(opening: "release-docs")
+        XCTAssertTrue(app.tables["transcript"].waitForExistence(timeout: 20))
+        try expectColor(0x1A1B26, of: app.tables["transcript"], "The saved theme did not return")
+
+        app.buttons["review"].tap()
+        app.segmentedControls["inspectionSegments"].buttons["Files"].tap()
+        let readme = app.tables["inspectionFiles"].staticTexts["README.md"]
+        XCTAssertTrue(readme.waitForExistence(timeout: 10))
+        shot("device-appearance-tokyo-night-files")
+        readme.tap()
+        let preview = app.textViews["inspectionFileText"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        try expectColor(0x1A1B26, of: preview, "The file preview kept the system background")
+        shot("device-appearance-tokyo-night-file")
+    }
+
+    /// Reads the pixel just inside the element's leading edge, where no text is drawn.
+    private func expectColor(_ hex: Int, of element: XCUIElement, _ message: String) throws {
+        var seen = -1
+        let ready = NSPredicate { _, _ in
+            let shot = XCUIScreen.main.screenshot().image
+            guard let image = shot.cgImage, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+            let scale = CGFloat(image.width) / self.app.frame.width
+            let point = CGPoint(x: (element.frame.minX + 4) * scale, y: element.frame.midY * scale)
+            guard let pixel = image.cropping(to: CGRect(origin: point, size: CGSize(width: 1, height: 1))) else { return false }
+            var bytes = [UInt8](repeating: 0, count: 4)
+            CGContext(data: &bytes, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: space,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+                .draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            seen = Int(bytes[0]) << 16 | Int(bytes[1]) << 8 | Int(bytes[2])
+            return [16, 8, 0].allSatisfy { abs((seen >> $0) & 255 - (hex >> $0) & 255) <= 3 }
+        }
+        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: ready, object: nil)], timeout: 10)
+        XCTAssertEqual(result, .completed, "\(message): \(String(format: "#%06X, not #%06X", seen, hex))")
+    }
+
     func testHardwareShortcutCanBeReassignedAndUsedAfterRelaunch() {
         launch(opening: "release-docs")
         openConversationSettings()

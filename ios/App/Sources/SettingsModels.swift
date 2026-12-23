@@ -217,13 +217,13 @@ enum ModelsHome {
 
 /// A table of sections that come from `loader`, which may wait on the host. It reloads whenever it appears, so a
 /// screen that pushed an edit shows what the host holds afterwards.
-final class ModelsTableViewController: UITableViewController, UITableViewDragDelegate {
+final class ModelsTableViewController: ThemedTableViewController, UITableViewDragDelegate {
     typealias Loader = (ModelsTableViewController, @escaping (Result<[ModelsSection], Error>) -> Void) -> Void
 
     private let identifier: String
     private let loader: Loader
     private var sections: [ModelsSection] = []
-    private let status = UILabel()
+    private let status = UILabel.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var loading = false
 
@@ -243,7 +243,7 @@ final class ModelsTableViewController: UITableViewController, UITableViewDragDel
         tableView.refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
         status.font = MobileStyle.body
         status.adjustsFontForContentSizeCategory = true
-        status.textColor = .secondaryLabel
+        status.textColor = .themeSecondaryLabel
         status.numberOfLines = 0
         status.textAlignment = .center
         status.accessibilityIdentifier = "settingsStatus"
@@ -310,14 +310,14 @@ final class ModelsTableViewController: UITableViewController, UITableViewDragDel
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let row = sections[indexPath.section].rows[indexPath.row]
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = row.title
         content.textProperties.font = MobileStyle.body
-        content.textProperties.color = row.destructive ? .systemRed : .label
+        content.textProperties.color = row.destructive ? .themeRed : .themeLabel
         content.textProperties.numberOfLines = 0
         content.secondaryText = row.detail.isEmpty ? nil : row.detail
         content.secondaryTextProperties.font = row.monospaced ? MobileStyle.code : MobileStyle.summary
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         content.secondaryTextProperties.numberOfLines = 0
         cell.contentConfiguration = content
         cell.accessibilityIdentifier = row.identifier
@@ -325,7 +325,7 @@ final class ModelsTableViewController: UITableViewController, UITableViewDragDel
         cell.accessibilityValue = row.detail
         if let items = orderedItems(at: indexPath), items.count > 1 {
             let handle = UIImageView(image: UIImage(systemName: "line.3.horizontal"))
-            handle.tintColor = .secondaryLabel
+            handle.tintColor = .themeSecondaryLabel
             cell.accessoryView = handle
             cell.selectionStyle = .none
             let index = indexPath.row

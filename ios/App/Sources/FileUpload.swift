@@ -214,9 +214,9 @@ final class UploadSheetController: UIViewController, UIAdaptivePresentationContr
     private var item: UploadItem?
     private var keepBoth = false
 
-    private let heading = UILabel()
-    private let target = UILabel()
-    private let result = UILabel()
+    private let heading = UILabel.themed()
+    private let target = UILabel.themed()
+    private let result = UILabel.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let confirm = UIButton(type: .system)
     private let keepBothButton = UIButton(type: .system)
@@ -249,7 +249,7 @@ final class UploadSheetController: UIViewController, UIAdaptivePresentationContr
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         view.accessibilityIdentifier = "uploadSheet"
         heading.text = "Upload file"
         heading.font = MobileStyle.emphasis
@@ -290,7 +290,7 @@ final class UploadSheetController: UIViewController, UIAdaptivePresentationContr
     }
 
     private func setup(_ button: UIButton, _ title: String, id: String, primary: Bool, action: @escaping () -> Void) {
-        var config = primary ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
+        var config = primary ? UIButton.Configuration.themedFilled() : UIButton.Configuration.themedGray()
         config.title = title
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { [font = MobileStyle.emphasis] in
             var attrs = $0

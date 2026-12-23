@@ -9,10 +9,10 @@ func makePullRequestsSettings(host: SettingsHost, scope: String, cwd: String?, a
 /// A piece of a status line: a symbol and words, so a state never rests on colour alone.
 struct PrPart {
     var symbol: String?
-    var color: UIColor = .secondaryLabel
+    var color: UIColor = .themeSecondaryLabel
     var text: String
 
-    init(_ text: String, symbol: String? = nil, color: UIColor = .secondaryLabel) {
+    init(_ text: String, symbol: String? = nil, color: UIColor = .themeSecondaryLabel) {
         self.text = text
         self.symbol = symbol
         self.color = color
@@ -21,7 +21,7 @@ struct PrPart {
 
 struct PrDecor {
     var symbol: String?
-    var color: UIColor = .secondaryLabel
+    var color: UIColor = .themeSecondaryLabel
     var lines: [[PrPart]]?
 }
 
@@ -56,27 +56,27 @@ func prRelative(_ iso: String) -> String {
 
 func prStatusPart(_ status: PrStatus) -> PrPart {
     switch status {
-    case .open: PrPart("Open", symbol: "arrow.triangle.pull", color: .systemGreen)
+    case .open: PrPart("Open", symbol: "arrow.triangle.pull", color: .themeGreen)
     case .draft: PrPart("Draft", symbol: "circle.dashed")
-    case .merged: PrPart("Merged", symbol: "arrow.triangle.merge", color: .systemPurple)
-    case .closed: PrPart("Closed", symbol: "xmark.circle", color: .systemRed)
+    case .merged: PrPart("Merged", symbol: "arrow.triangle.merge", color: .themePurple)
+    case .closed: PrPart("Closed", symbol: "xmark.circle", color: .themeRed)
     }
 }
 
 func prChecksPart(_ checks: PrChecks) -> PrPart {
     switch checks {
-    case .failing: PrPart("Checks failing", symbol: "xmark.circle.fill", color: .systemRed)
-    case .pending: PrPart("Checks running", symbol: "clock", color: .systemOrange)
-    case .passing: PrPart("Checks passing", symbol: "checkmark.circle.fill", color: .systemGreen)
+    case .failing: PrPart("Checks failing", symbol: "xmark.circle.fill", color: .themeRed)
+    case .pending: PrPart("Checks running", symbol: "clock", color: .themeOrange)
+    case .passing: PrPart("Checks passing", symbol: "checkmark.circle.fill", color: .themeGreen)
     case .none: PrPart("No checks", symbol: "minus.circle")
     }
 }
 
 func prReviewPart(_ review: PrReviewState) -> PrPart {
     switch review {
-    case .approved: PrPart("Approved", symbol: "checkmark.seal.fill", color: .systemGreen)
-    case .changesRequested: PrPart("Changes requested", symbol: "exclamationmark.bubble.fill", color: .systemRed)
-    case .reviewRequired: PrPart("Review required", symbol: "eye", color: .systemOrange)
+    case .approved: PrPart("Approved", symbol: "checkmark.seal.fill", color: .themeGreen)
+    case .changesRequested: PrPart("Changes requested", symbol: "exclamationmark.bubble.fill", color: .themeRed)
+    case .reviewRequired: PrPart("Review required", symbol: "eye", color: .themeOrange)
     case .none: PrPart("No review", symbol: "minus.circle")
     }
 }
@@ -288,6 +288,7 @@ private final class PullRequestsListController: PullRequestFormController, UISea
     }
 
     override func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+        super.tableView(tableView, willDisplay: cell, forRowAt: indexPath)
         guard indexPath.section == 0, pageProblem == nil, indexPath.row >= (listing?.list?.rows.count ?? 0) - 1 else { return }
         loadMore()
     }

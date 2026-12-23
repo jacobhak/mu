@@ -5,7 +5,7 @@ final class SelectTextViewController: UIViewController, UITextViewDelegate {
     private let reply: String
     private let onCopy: (String) -> Void
     private let onQuote: (String) -> Void
-    private let text = UITextView()
+    private let text = UITextView.themed()
     private lazy var copyButton = UIBarButtonItem(title: "Copy", primaryAction: UIAction { [weak self] _ in
         guard let self, let selected = self.selection else { return }
         self.onCopy(selected)
@@ -87,7 +87,7 @@ final class SelectTextViewController: UIViewController, UITextViewDelegate {
                     for (column, cell) in row.enumerated() {
                         if column > 0 {
                             out.append(NSAttributedString(string: " | ", attributes: [
-                                .font: MobileStyle.body, .foregroundColor: UIColor.secondaryLabel,
+                                .font: MobileStyle.body, .foregroundColor: UIColor.themeSecondaryLabel,
                             ]))
                         }
                         out.append(cell)

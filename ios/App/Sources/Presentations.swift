@@ -5,8 +5,8 @@ struct PresentedImageAccess {
     var open: (PresentedPicture, UIViewController?) -> Void
 }
 
-private func presentationLabel(_ text: String, style: UIFont.TextStyle, color: UIColor = .label) -> UILabel {
-    let label = UILabel()
+private func presentationLabel(_ text: String, style: UIFont.TextStyle, color: UIColor = .themeLabel) -> UILabel {
+    let label = UILabel.themed()
     label.font = .preferredFont(forTextStyle: style)
     label.adjustsFontForContentSizeCategory = true
     label.textColor = color
@@ -60,7 +60,7 @@ private final class PresentedImageButton: UIButton {
         var config = UIButton.Configuration.plain()
         config.image = UIImage(systemName: "photo")
         configuration = config
-        backgroundColor = .tertiarySystemFill
+        backgroundColor = .themeFill
         clipsToBounds = true
         layer.cornerRadius = 9
         accessibilityIdentifier = "presentedImage"
@@ -180,7 +180,7 @@ private final class PresentationGallery: UIStackView, UIScrollViewDelegate {
             heading.setContentHuggingPriority(.required, for: .vertical)
             tile.addArrangedSubview(heading)
             if !caption.isEmpty {
-                let detail = presentationLabel(caption, style: .subheadline, color: .secondaryLabel)
+                let detail = presentationLabel(caption, style: .subheadline, color: .themeSecondaryLabel)
                 detail.numberOfLines = 2
                 detail.setContentHuggingPriority(.required, for: .vertical)
                 tile.addArrangedSubview(detail)
@@ -191,8 +191,8 @@ private final class PresentationGallery: UIStackView, UIScrollViewDelegate {
         if items.count > 1 {
             dots.numberOfPages = items.count
             dots.currentPage = initial
-            dots.pageIndicatorTintColor = .tertiaryLabel
-            dots.currentPageIndicatorTintColor = .label
+            dots.pageIndicatorTintColor = .themeTertiaryLabel
+            dots.currentPageIndicatorTintColor = .themeLabel
             dots.allowsContinuousInteraction = false
             dots.accessibilityIdentifier = "presentationPages"
             dots.addAction(UIAction { [weak self] _ in
@@ -276,7 +276,7 @@ private final class PresentedReportBody: UIStackView {
                     images.append(image)
                 }
                 if !alt.isEmpty {
-                    addArrangedSubview(prose(presentationLabel(alt, style: .footnote, color: .secondaryLabel)))
+                    addArrangedSubview(prose(presentationLabel(alt, style: .footnote, color: .themeSecondaryLabel)))
                 }
             }
         }
@@ -302,7 +302,7 @@ final class PresentationCell: UITableViewCell {
         separatorInset = UIEdgeInsets(top: 0, left: 10000, bottom: 0, right: 0)
         stack.axis = .vertical
         stack.spacing = 12
-        stack.backgroundColor = .secondarySystemBackground
+        stack.backgroundColor = .themeSurface
         stack.layer.cornerRadius = 14
         stack.isLayoutMarginsRelativeArrangement = true
         stack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
@@ -348,7 +348,7 @@ final class PresentationCell: UITableViewCell {
                 stack.addArrangedSubview(ReadableColumn(spinner))
             case .failure(let error):
                 stack.addArrangedSubview(ReadableColumn(
-                    presentationLabel(error.localizedDescription, style: .body, color: .secondaryLabel)))
+                    presentationLabel(error.localizedDescription, style: .body, color: .themeSecondaryLabel)))
             case .success(let parts):
                 let reportBody = PresentedReportBody(parts, preview: true, access: access)
                 self.reportBody = reportBody
@@ -360,10 +360,10 @@ final class PresentationCell: UITableViewCell {
             }
         }
         for note in notes {
-            stack.addArrangedSubview(ReadableColumn(presentationLabel(note, style: .footnote, color: .secondaryLabel)))
+            stack.addArrangedSubview(ReadableColumn(presentationLabel(note, style: .footnote, color: .themeSecondaryLabel)))
         }
         if let time = timing?.display(at: Date(), estimated: false) {
-            let elapsed = presentationLabel(time.short, style: .footnote, color: .secondaryLabel)
+            let elapsed = presentationLabel(time.short, style: .footnote, color: .themeSecondaryLabel)
             elapsed.accessibilityLabel = time.spoken
             stack.addArrangedSubview(ReadableColumn(elapsed))
         }
@@ -400,7 +400,7 @@ final class PresentedReportViewController: UIViewController, UIScrollViewDelegat
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Close", primaryAction: UIAction { [weak self] _ in
             self?.dismiss(animated: true)
         })

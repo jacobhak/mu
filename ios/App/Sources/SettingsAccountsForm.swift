@@ -36,11 +36,11 @@ struct AccountsFormSection {
 }
 
 /// A settings form over the host: `load` reads, `perform` writes, and every write reads again afterwards.
-class AccountsFormController: UITableViewController {
+class AccountsFormController: ThemedTableViewController {
     let host: SettingsHost
     private let identifier: String
     private(set) var sections: [AccountsFormSection] = []
-    private let status = UILabel()
+    private let status = UILabel.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var loading = false
     private var busy = false
@@ -66,7 +66,7 @@ class AccountsFormController: UITableViewController {
         tableView.refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
         status.font = MobileStyle.body
         status.adjustsFontForContentSizeCategory = true
-        status.textColor = .secondaryLabel
+        status.textColor = .themeSecondaryLabel
         status.numberOfLines = 0
         status.textAlignment = .center
         status.accessibilityIdentifier = "settingsAccountsStatus"
@@ -206,18 +206,18 @@ class AccountsFormController: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let row = sections[indexPath.section].rows[indexPath.row]
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
-        var content = UIListContentConfiguration.subtitleCell()
+        var content = UIListContentConfiguration.subtitleCell().themed()
         content.text = row.title
         content.textProperties.font = MobileStyle.body
         content.textProperties.numberOfLines = 0
         switch row.kind {
         case .action: content.textProperties.color = tableView.tintColor
-        case .destructive: content.textProperties.color = .systemRed
-        default: content.textProperties.color = row.warning ? .systemOrange : .label
+        case .destructive: content.textProperties.color = .themeRed
+        default: content.textProperties.color = row.warning ? .themeOrange : .themeLabel
         }
         content.secondaryText = row.value.isEmpty ? nil : row.value
         content.secondaryTextProperties.font = row.monospaced ? MobileStyle.code : MobileStyle.summary
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = .themeSecondaryLabel
         content.secondaryTextProperties.numberOfLines = 0
         cell.contentConfiguration = content
         cell.accessibilityIdentifier = row.identifier

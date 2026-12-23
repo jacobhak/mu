@@ -52,9 +52,9 @@ private final class DiagnosticsSettingsController: AccountsFormController {
 
     private func severitySymbol(_ severity: FindingSeverity) -> (name: String, color: UIColor) {
         switch severity {
-        case .error: return ("xmark.octagon.fill", .systemRed)
-        case .warning: return ("exclamationmark.triangle.fill", .systemOrange)
-        case .info: return ("info.circle.fill", .systemBlue)
+        case .error: return ("xmark.octagon.fill", .themeRed)
+        case .warning: return ("exclamationmark.triangle.fill", .themeOrange)
+        case .info: return ("info.circle.fill", .themeBlue)
         }
     }
 
@@ -98,7 +98,7 @@ private final class DiagnosticsSettingsController: AccountsFormController {
 
     private func findingRows(_ found: DiagnosticsFacts) -> [AccountsFormRow] {
         if found.findings.isEmpty {
-            symbols["diagNone"] = ("checkmark.circle.fill", .systemGreen)
+            symbols["diagNone"] = ("checkmark.circle.fill", .themeGreen)
             return [AccountsFormRow(title: "No problems", identifier: "diagNone")]
         }
         var rows: [AccountsFormRow] = []

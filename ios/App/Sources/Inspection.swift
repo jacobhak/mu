@@ -94,8 +94,8 @@ func inspectionLoad<T>(_ work: @escaping (MobileClient) throws -> T, done: @esca
 }
 
 /// A table that shows a loading, empty or failed state in place of rows and retries on request.
-class InspectionTableController: UITableViewController {
-    private let statusLabel = UILabel()
+class InspectionTableController: ThemedTableViewController {
+    private let statusLabel = UILabel.themed()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let retryButton = UIButton(type: .system)
     private var loading = false
@@ -107,7 +107,7 @@ class InspectionTableController: UITableViewController {
         super.viewDidLoad()
         statusLabel.font = MobileStyle.body
         statusLabel.adjustsFontForContentSizeCategory = true
-        statusLabel.textColor = .secondaryLabel
+        statusLabel.textColor = .themeSecondaryLabel
         statusLabel.numberOfLines = 0
         statusLabel.textAlignment = .center
         retryButton.setTitle("Retry", for: .normal)
@@ -221,7 +221,7 @@ final class InspectionViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .themeBackground
         segments.selectedSegmentIndex = initialTab.rawValue
         segments.accessibilityIdentifier = "inspectionSegments"
         segments.addAction(UIAction { [weak self] _ in
@@ -232,7 +232,7 @@ final class InspectionViewController: UIViewController {
         let tabs = UIScrollView()
         tabs.showsHorizontalScrollIndicator = false
         let divider = UIView()
-        divider.backgroundColor = .separator
+        divider.backgroundColor = .themeSeparator
         for child in [tabs, divider, contentView] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
@@ -355,7 +355,7 @@ final class InspectionPanel: UIViewController {
         view.addSubview(nav.view)
         nav.didMove(toParent: self)
         let edge = UIView()
-        edge.backgroundColor = .separator
+        edge.backgroundColor = .themeSeparator
         edge.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(edge)
         NSLayoutConstraint.activate([
