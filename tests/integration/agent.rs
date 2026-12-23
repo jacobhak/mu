@@ -1116,6 +1116,70 @@ fn an_agent_started_with_sigterm_blocked_stops_within_a_second() {
     assert!(exited(pid.0), "the agent is gone");
 }
 
+/// `mu` in a terminal of its own, up to the first prompt.
+async fn in_a_terminal(home: &Path, cwd: &Path) -> (mu_base::pty::Pty, Pid) {
+    let path = |p: &Path| p.to_str().unwrap().to_string();
+    let env = [("MU_TEST_HOME", path(home)), ("MU_HOME", path(home)), ("HOME", path(home))];
+    let command = format!("exec '{}' --model {MODEL}", env!("CARGO_BIN_EXE_mu"));
+    let unset = ["MU_PROFILE", "OMP_PROFILE", "MU_GATEWAY_URL", "ANTHROPIC_API_KEY", "TMUX"];
+    let pty = mu_base::pty::spawn_without(&command, cwd, 100, 30, &env, &unset).unwrap();
+    let pid = Pid(pty.pid());
+    shows(&pty, "type here").await;
+    (pty, pid)
+}
+
+async fn shows(pty: &mu_base::pty::Pty, text: &str) {
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 8192];
+    let found = tokio::time::timeout(Duration::from_secs(60), async {
+        while !String::from_utf8_lossy(&seen).contains(text) {
+            match pty.read(&mut buf).await.unwrap() {
+                0 => return false,
+                n => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        true
+    });
+    let found = found.await;
+    assert_eq!(found, Ok(true), "no {text:?} on the terminal: {:?}", String::from_utf8_lossy(&seen));
+}
+
+async fn ends_when_its_terminal_closes(pty: mu_base::pty::Pty, pid: Pid) {
+    let mu_base::pty::Pty { io, mut child } = pty;
+    drop(io);
+    tokio::time::timeout(Duration::from_secs(20), child.wait()).await.expect("mu outlived its terminal").unwrap();
+    // Reaped: the pid may belong to another process by now.
+    std::mem::forget(pid);
+}
+
+#[test]
+fn an_idle_mu_ends_when_its_terminal_closes() {
+    let (home, cwd) = fixture();
+    block_on(async {
+        let (pty, pid) = in_a_terminal(&home, &cwd).await;
+        ends_when_its_terminal_closes(pty, pid).await;
+    });
+}
+
+#[test]
+fn a_mu_in_the_middle_of_a_turn_ends_when_its_terminal_closes() {
+    block_on(async {
+        // Takes the request and never answers it.
+        let model = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let home = home_with_key(&format!("http://{}", model.local_addr().unwrap()));
+        let cwd = mu_testutil::tmp();
+        let (pty, pid) = in_a_terminal(&home, &cwd).await;
+        pty.write_some(b"hello").await.unwrap();
+        shows(&pty, "hello").await;
+        pty.write_some(b"\r").await.unwrap();
+        let _request = tokio::select! {
+            request = model.accept() => request.unwrap(),
+            () = shows(&pty, "never on the screen") => unreachable!(),
+        };
+        ends_when_its_terminal_closes(pty, pid).await;
+    });
+}
+
 #[test]
 fn an_agent_stays_listed_and_reachable_after_new_gives_it_a_fresh_session() {
     let (home, cwd) = fixture();
