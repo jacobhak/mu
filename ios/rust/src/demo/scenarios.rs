@@ -1863,6 +1863,8 @@ fn history_session() -> Seed {
             AgentEvent::Timing(Timing::Job { name: "ExportCheck".into(), started_ms: now_ms() - 45_000, duration_ms: 42_500 }),
             AgentEvent::Timing(Timing::Job { name: "bg_237".into(), started_ms: now_ms() - 100_000, duration_ms: 97_800 }),
         ], [
+            AgentEvent::Error("error: You've hit your 5-hour limit · resets 3pm".into()),
+        ], [
             AgentEvent::Timing(Timing::Turn { started_ms: now_ms() - 65_200, duration_ms: Some(65_200) }),
         ]],
         "earlier": HISTORY_TOKEN,

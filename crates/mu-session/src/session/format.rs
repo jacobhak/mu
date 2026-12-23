@@ -159,7 +159,7 @@ struct Index {
     cwd_change: bool,
     model_chain: bool,
     tool_arm: bool,
-    timing: bool,
+    transcript_extra: bool,
     usage: Option<Box<StoredUsage>>,
 }
 
@@ -325,7 +325,7 @@ impl Scan {
                 (custom("claude_runtime_v1"), custom("antigravity_runtime_v1"), custom("codex_runtime_v1"));
             let (cwd_change, model_chain) = (custom(super::file::CWD_CHANGE), custom("model_chain"));
             let tool_arm = custom(super::file::TOOL_ARM);
-            let timing = custom("muTiming");
+            let transcript_extra = custom("muTiming") || custom("muTurnError");
             self.by_id.insert(id.clone(), self.index.len());
             self.last = Some(self.index.len());
             self.index.push(Index {
@@ -342,7 +342,7 @@ impl Scan {
                 cwd_change,
                 model_chain,
                 tool_arm,
-                timing,
+                transcript_extra,
                 usage,
             });
         }
@@ -483,7 +483,7 @@ pub fn history_page(
     read_page(path, upto, budget, size, false)
 }
 
-/// The same page as `history_page`, with completed timings from the stored active chain.
+/// The same page as `history_page`, with completed timings and turn errors from the stored active chain.
 pub fn timed_history_page(
     path: &Path,
     upto: Option<&str>,
@@ -535,13 +535,13 @@ fn read_page(
             if lo == 0 || from > 0 {
                 let earlier = mu_base::message::entry_before(&ids, from);
                 let (messages, ids) = (&messages[from..], &ids[from..]);
-                let timings = if timings {
+                let extras = if timings {
                     let begin = earlier.as_deref().map_or(0, |id| page_end(&scan.index, chain, id, true));
-                    read_timings(&mut rd, &scan.index, &chain[begin..through], messages, ids)
+                    read_transcript_extras(&mut rd, &scan.index, &chain[begin..through], messages, ids)
                 } else {
                     Vec::new()
                 };
-                let events = mu_base::message::events_of(messages, Some((ids, earlier.as_deref())), timings);
+                let events = mu_base::message::events_of(messages, Some((ids, earlier.as_deref())), extras);
                 return Ok((events, earlier));
             }
             want = want.saturating_mul(2);
@@ -549,15 +549,15 @@ fn read_page(
     })
 }
 
-fn read_timings(
+fn read_transcript_extras(
     rd: &mut std::io::BufReader<File>,
     index: &[Index],
     chain: &[usize],
     messages: &[Message],
     ids: &[String],
-) -> Vec<(usize, Timing)> {
+) -> Vec<(usize, AgentEvent)> {
     let mut anchors = ids.iter().enumerate().filter(|(_, id)| !id.is_empty()).peekable();
-    let (mut after, mut result, mut timings) = (0, None, Vec::new());
+    let (mut after, mut result, mut extras) = (0, None, Vec::new());
     for &i in chain {
         let e = &index[i];
         if e.is_message() {
@@ -572,10 +572,15 @@ fn read_timings(
                 anchors.next();
             }
         }
-        if e.timing
-            && let Some(v) = read_at(rd, e.offset)
-            && let Ok(timing) = serde_json::from_value::<Timing>(v["data"].clone())
-        {
+        if !e.transcript_extra {
+            continue;
+        }
+        let Some(v) = read_at(rd, e.offset) else { continue };
+        if v["customType"] == "muTurnError" {
+            if let Some(message) = v["data"].as_str() {
+                extras.push((after, AgentEvent::Error(message.to_owned())));
+            }
+        } else if let Ok(timing) = serde_json::from_value::<Timing>(v["data"].clone()) {
             // Tool IDs can repeat; the preceding result identifies the call.
             let completed = match &timing {
                 Timing::Tool { id, duration_ms, .. } => duration_ms.is_some() && result == Some(id),
@@ -583,13 +588,13 @@ fn read_timings(
                 Timing::Job { .. } => true,
             };
             if completed {
-                timings.push((after, timing));
+                extras.push((after, AgentEvent::Timing(timing)));
             }
         }
     }
     // Keep tool timing adjacent to its ToolEnd, even if a standalone timing was recorded in the same gap.
-    timings.sort_by_key(|(after, timing)| (*after, !matches!(timing, Timing::Tool { .. })));
-    timings
+    extras.sort_by_key(|(after, event)| (*after, !matches!(event, AgentEvent::Timing(Timing::Tool { .. }))));
+    extras
 }
 
 /// The messages of the entries `at`, as `parse` loads them: a `system` message and one that does not parse are

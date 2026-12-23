@@ -82,6 +82,11 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertFalse(subagent.exists)
         XCTAssertFalse(job.exists)
         XCTAssertFalse(tool.exists)
+        let failure = transcript.textViews.matching(NSPredicate(
+            format: "value CONTAINS %@", "You've hit your 5-hour limit · resets 3pm"
+        )).firstMatch
+        XCTAssertTrue(failure.exists)
+        XCTAssertLessThan(failure.frame.maxY, turn.frame.minY)
         shot("history-compact")
         work.tap()
         XCTAssertTrue(tool.waitForExistence(timeout: 5))
