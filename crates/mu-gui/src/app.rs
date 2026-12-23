@@ -29,9 +29,8 @@ use gpui_component::Root;
 use mu_base::config::{Configs, DisplayFold};
 use mu_common::paths::Home;
 use mu_front::block::Fold;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 /// What a window reads from the file system before it opens: the UI thread asks it for nothing after that.
@@ -537,7 +536,7 @@ pub fn request_quit(cx: &mut App) {
     quit_with(
         cx,
         targets,
-        quit::STOP_WAIT,
+        quit::stop_all,
         Rc::new(|cx| {
             windows::quitting(cx);
             cx.quit()
@@ -547,8 +546,9 @@ pub fn request_quit(cx: &mut App) {
 
 /// What ends the app once the agents are dealt with.
 type Done = Rc<dyn Fn(&mut App)>;
+type StopAgents = fn(&launch::Mu, &Path, &[String]) -> Vec<String>;
 
-fn quit_with(cx: &mut App, targets: Vec<Target>, wait: Duration, done: Done) {
+fn quit_with(cx: &mut App, targets: Vec<Target>, stop: StopAgents, done: Done) {
     // The listings and the agents this app started are read together, off the UI thread.
     let listed = guard::spawn(cx.background_executor(), move || {
         targets
@@ -560,7 +560,7 @@ fn quit_with(cx: &mut App, targets: Vec<Target>, wait: Duration, done: Done) {
             .collect::<Result<Vec<_>, String>>()
     });
     cx.spawn(async move |cx| match listed.await {
-        Ok(read) => cx.update(|cx| decide_quit(cx, read, wait, done)),
+        Ok(read) => cx.update(|cx| decide_quit(cx, read, stop, done)),
         Err(why) => cx.update(|cx| quit_unlisted(cx, &why, done)),
     })
     .detach();
@@ -581,12 +581,12 @@ fn quit_unlisted(cx: &mut App, why: &str, done: Done) {
 }
 
 /// The quit once the agents are known: at once when none is busy, else after the alert.
-fn decide_quit(cx: &mut App, read: Vec<(Started, Target, Vec<AgentRow>)>, wait: Duration, done: Done) {
+fn decide_quit(cx: &mut App, read: Vec<(Started, Target, Vec<AgentRow>)>, stop: StopAgents, done: Done) {
     let plans: Vec<(Target, quit::Plan)> =
         read.into_iter().map(|(started, target, live)| (target, quit::plan(&started, &live))).collect();
     let busy: usize = plans.iter().map(|(_, p)| p.busy).sum();
     if busy == 0 {
-        return stop_and_quit(cx, plans, wait, done);
+        return stop_and_quit(cx, plans, stop, done);
     }
     let Some(first) = windows::active(cx)
         .map(|e| e.handle)
@@ -601,15 +601,15 @@ fn decide_quit(cx: &mut App, read: Vec<(Started, Target, Vec<AgentRow>)>, wait: 
         cx.update(|cx| match choice {
             Choice::Cancel => {}
             Choice::LeaveRunning => done(cx),
-            Choice::StopAndQuit => stop_and_quit(cx, plans, wait, done),
+            Choice::StopAndQuit => stop_and_quit(cx, plans, stop, done),
         })
     })
     .detach();
 }
 
-/// Stops the agents of every profile in the background, each under its own, waiting up to `wait` for them, prints
-/// what did not stop, and quits. Only an agent that is gone leaves its `started.json`.
-fn stop_and_quit(cx: &mut App, plans: Vec<(Target, quit::Plan)>, wait: Duration, done: Done) {
+/// Stops the agents of every profile in the background, each under its own, prints what did not stop, and quits.
+/// Only an agent that is gone leaves its `started.json`.
+fn stop_and_quit(cx: &mut App, plans: Vec<(Target, quit::Plan)>, stop: StopAgents, done: Done) {
     // What the windows hold now is what the next start restores: stopping the agents empties the tiles, and that
     // must not be written over it. When the quit does not end the app, the files follow the windows again.
     windows::stopping(cx);
@@ -624,7 +624,7 @@ fn stop_and_quit(cx: &mut App, plans: Vec<(Target, quit::Plan)>, wait: Duration,
                             // gate: allow(destructive-without-confirmed) forgets ids of agents that are already gone; no agent is touched
                             ux::best_effort(Started::remove(&target.path, id));
                         }
-                        quit::stop_all(&target.mu, &target.path, &plan.stop, wait)
+                        stop(&target.mu, &target.path, &plan.stop)
                     })
                 })
                 .collect();

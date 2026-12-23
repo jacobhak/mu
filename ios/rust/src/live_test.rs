@@ -68,7 +68,7 @@ impl Env {
     }
 
     fn args(&self, command: &str) -> Option<Vec<String>> {
-        let list = "env MU_MOBILE_ACTIVITY=1 mu agent list --json --mobile";
+        let list = "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu agent list --json --mobile";
         let attach = format!("mu attach --stdio '{}'", self.agent);
         let args = if command == list {
             vec!["agent", "list", "--json", "--mobile"]
@@ -80,7 +80,7 @@ impl Env {
             return Some(vec!["agent".into(), "stop".into(), id.clone()]);
         } else if command == format!("mu agent stop '{}'", self.agent) {
             vec!["agent", "stop", &self.agent]
-        } else if command == "env MU_MOBILE_ACTIVITY=1 mu agent list --json --mobile --watch-states" {
+        } else if command == "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu agent list --json --mobile --watch-states" {
             vec!["agent", "list", "--json", "--mobile", "--watch-states"]
         } else if command == "mu host --stdio"
             || command == format!("cd -- '{}' && mu host --stdio", self.home.display())
@@ -153,8 +153,8 @@ impl server::Handler for Conn {
         };
         let started = std::time::Instant::now();
         let mut process = self.env.process();
-        if command.starts_with("env MU_MOBILE_ACTIVITY=1 ") {
-            process.env("MU_MOBILE_ACTIVITY", "1");
+        if command.starts_with("env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 ") {
+            process.env("MU_MOBILE_ACTIVITY", "1").env("MU_MOBILE_PRS", "1");
         }
         let mut child = process
             .args(args)

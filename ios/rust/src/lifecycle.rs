@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
-use crate::{Agent, Host, MobileClient, MobileError, failed, ssh};
+use crate::{Agent, Host, MobileClient, MobileError, PrLinkRow, failed, ssh};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -42,6 +42,8 @@ pub struct AgentStatus {
     pub controller: String,
     /// Actions the host offers for this agent, from `cancel`, `restart` and `stop`.
     pub actions: Vec<String>,
+    /// Linked pull requests, oldest first; empty for workspace state polls and on older hosts.
+    pub pr_links: Vec<PrLinkRow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -85,6 +87,8 @@ struct ListRow {
     state: String,
     #[serde(default)]
     controller: String,
+    #[serde(default)]
+    pr_links: Vec<PrLinkRow>,
 }
 
 pub(crate) fn parse_agents(text: &str) -> Result<Overview> {
@@ -107,6 +111,7 @@ pub(crate) fn parse_agents(text: &str) -> Result<Overview> {
                 modified: r.modified,
                 state: r.state,
                 controller: r.controller,
+                pr_links: r.pr_links,
             }
         })
         .collect();
@@ -481,6 +486,7 @@ impl MobileClient {
                 started: 0,
                 modified: r.modified,
                 controller: String::new(),
+                pr_links: Vec::new(),
             })
             .collect())
     }
@@ -581,7 +587,8 @@ mod tests {
     #[test]
     fn mobile_listing_is_limited_to_fields_used_by_the_screen() {
         let mut data = json!({"sources":true,"agents":[
-            {"id":"a","kind":"agent","cwd":"/a","state":"running","controller":"laptop","started":123,"modified":456},
+            {"id":"a","kind":"agent","cwd":"/a","state":"running","controller":"laptop","started":123,"modified":456,
+                "pr_links":[{"repo":"acme/orders","number":318,"url":"https://github.com/acme/orders/pull/318"}]},
             {"id":"b","kind":"tui","cwd":"/b","state":"waiting","started":123}
         ]});
         let rows = parse_agents(&data.to_string()).unwrap().agents;
@@ -589,8 +596,17 @@ mod tests {
         assert_eq!(rows[1].modified, 0);
         assert_eq!(rows[0].controller, "laptop");
         assert_eq!(rows[0].actions, ["cancel", "restart", "stop"]);
+        assert_eq!(
+            rows[0].pr_links,
+            [PrLinkRow {
+                repo: "acme/orders".into(),
+                number: 318,
+                url: "https://github.com/acme/orders/pull/318".into()
+            }]
+        );
         assert_eq!(rows[1].state, "waiting");
         assert!(rows[1].actions.is_empty());
+        assert!(rows[1].pr_links.is_empty());
         for field in ["clients", "repo", "prs", "version", "owner"] {
             data["agents"][0][field] = json!([]);
             assert!(parse_agents(&data.to_string()).is_err(), "unexpected data: {field}");

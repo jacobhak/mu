@@ -8,8 +8,9 @@ use mu_front::host::github::model::{
 };
 use mu_front::host::github::{
     CheckLogArgs, CheckLogReply, DiffArgs, DiffFile, DiffReply, DiffScope, Feed, GITHUB_CHECK_LOG, GITHUB_PR,
-    GITHUB_PR_DIFF, GITHUB_PRS, GITHUB_STACK, GITHUB_STATUS, GITHUB_VIEWED, GITHUB_WRITE, GithubStatus, PrArgs,
-    PrsArgs, PrsReply, StatusArgs, Verdict, ViewedFile, ViewedReply, WriteAction, WriteArgs, WriteReply, stack_reply,
+    GITHUB_PR_DIFF, GITHUB_PR_SUMMARIES, GITHUB_PRS, GITHUB_STACK, GITHUB_STATUS, GITHUB_VIEWED, GITHUB_WRITE,
+    GithubStatus, PrArgs, PrSummariesArgs, PrsArgs, PrsReply, StatusArgs, Verdict, ViewedFile, ViewedReply,
+    WriteAction, WriteArgs, WriteReply, stack_reply,
 };
 use serde_json::{Value, json};
 
@@ -233,6 +234,15 @@ impl Sample {
             GITHUB_PR => decode::<PrArgs>(args)
                 .and_then(PrArgs::validated)
                 .and_then(|a| Ok(json!(self.pr(&a.repo, a.number)?.clone()))),
+            GITHUB_PR_SUMMARIES => decode::<PrSummariesArgs>(args).and_then(PrSummariesArgs::validated).map(|a| {
+                let rows: Vec<_> = a
+                    .links
+                    .into_iter()
+                    .filter(|link| link.repo.eq_ignore_ascii_case(REPO))
+                    .filter_map(|link| self.prs.get(&link.number).map(|d| &d.summary))
+                    .collect();
+                json!(rows)
+            }),
             GITHUB_PR_DIFF => decode::<DiffArgs>(args).and_then(DiffArgs::validated).and_then(|a| self.diff(a)),
             GITHUB_CHECK_LOG => decode::<CheckLogArgs>(args).and_then(CheckLogArgs::validated).and_then(|a| {
                 if a.repo != REPO || a.job_id != FAILED_JOB {

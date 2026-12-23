@@ -3,8 +3,9 @@
 use super::local::Registry;
 use super::pending;
 use mu_front::host::github::{
-    self, CheckLogArgs, DiffArgs, GITHUB_CHECK_LOG, GITHUB_PR, GITHUB_PR_DIFF, GITHUB_PRS, GITHUB_STACK, GITHUB_STATUS,
-    GITHUB_VIEWED, GITHUB_WRITE, NOT_SIGNED_IN, PrArgs, PrsArgs, StatusArgs, WriteArgs,
+    self, CheckLogArgs, DiffArgs, GITHUB_CHECK_LOG, GITHUB_PR, GITHUB_PR_DIFF, GITHUB_PR_SUMMARIES, GITHUB_PRS,
+    GITHUB_STACK, GITHUB_STATUS, GITHUB_VIEWED, GITHUB_WRITE, NOT_SIGNED_IN, PrArgs, PrSummariesArgs, PrsArgs,
+    StatusArgs, WriteArgs,
 };
 use mu_github::{Client, Token};
 use std::path::Path;
@@ -15,6 +16,14 @@ pub(super) fn register(r: &mut Registry) {
     });
     r.add(GITHUB_PRS, |_, args| pending(args, |a: PrsArgs| async move { github::prs(&client().await?, a).await }));
     r.add(GITHUB_PR, |_, args| pending(args, |a: PrArgs| async move { github::detail(&client().await?, a).await }));
+    r.add(GITHUB_PR_SUMMARIES, |_, args| {
+        pending(args, |a: PrSummariesArgs| async move {
+            if a.links.is_empty() {
+                return Ok(Vec::new());
+            }
+            github::summaries(&client().await?, a).await
+        })
+    });
     r.add(GITHUB_PR_DIFF, |_, args| {
         pending(args, |a: DiffArgs| async move { github::diff(&client().await?, a).await })
     });

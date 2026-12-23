@@ -140,6 +140,39 @@ final class PullRequestsUITests: XCTestCase {
         shot("pr-review-own")
     }
 
+    func testAgentShowsLinkedPullRequest() {
+        app.launch()
+        let sample = app.buttons["sampleWorkspace"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 20))
+        sample.tap()
+        let row = app.cells["agent-orders-pagination"]
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        waitForLabel("Pull request 318, checks failing", on: row)
+        XCTAssertFalse(app.cells["agent-notes-sync"].label.contains("Pull request"))
+        shot("01-agents")
+        row.tap()
+        let chip = app.buttons["sessionPrChip"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 20))
+        waitForLabel("Pull request 318, checks failing", on: chip)
+        shot("02-session")
+    }
+
+    func testClosedChipOverridesFailingChecks() {
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
+        app.launch()
+        let chip = app.buttons["sessionPrChip"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 20))
+        chip.tap()
+        let title = app.tables["pullRequestDetail"].cells["prTitle"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        choose("Close pull request", then: "Close")
+        waitForValue("Closed", on: title)
+        shot("03-detail")
+        app.buttons["prDone"].tap()
+        waitForLabel("Pull request 318, closed", on: chip)
+        shot("04-session")
+    }
+
     func testTheChipOpensTheSessionsPullRequest() {
         app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
         app.launch()
@@ -159,8 +192,41 @@ final class PullRequestsUITests: XCTestCase {
         XCTAssertTrue(detail.waitForNonExistence(timeout: 10))
     }
 
+    func testMergedChipAndAgentOverridePassingChecks() {
+        app.launch()
+        let sample = app.buttons["sampleWorkspace"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 20))
+        sample.tap()
+        let row = app.cells["agent-release-docs"]
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        waitForLabel("Pull request 305, checks passing", on: row)
+        row.tap()
+        let chip = app.buttons["sessionPrChip"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 20))
+        waitForLabel("Pull request 305, checks passing", on: chip)
+        shot("05-session")
+        chip.tap()
+        let detail = app.tables["pullRequestDetail"]
+        XCTAssertTrue(detail.cells["prTitle"].waitForExistence(timeout: 10))
+        mergePullRequest(in: detail)
+        app.buttons["prDone"].tap()
+        waitForLabel("Pull request 305, merged", on: chip)
+        shot("06-session")
+        if UIDevice.current.userInterfaceIdiom == .phone { app.navigationBars.buttons.element(boundBy: 0).tap() }
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        waitForLabel("Pull request 305, merged", on: row)
+        shot("07-agents")
+    }
+
     func testMergingDeletesTheBranch() {
         let detail = openOwn(305)
+        mergePullRequest(in: detail)
+        XCTAssertFalse(detail.cells["prMerge"].exists)
+        app.buttons["prMore"].tap()
+        XCTAssertFalse(app.buttons["Delete branch"].exists)
+    }
+
+    private func mergePullRequest(in detail: XCUIElement) {
         reveal(detail.cells["prMerge"], in: detail).tap()
         let merge = app.buttons["prMergeNow"]
         XCTAssertTrue(merge.waitForExistence(timeout: 10))
@@ -174,9 +240,6 @@ final class PullRequestsUITests: XCTestCase {
         shot("pr-merge-confirm")
         confirm.buttons["Merge"].tap()
         waitForValue("Merged", on: detail.cells["prTitle"])
-        XCTAssertFalse(detail.cells["prMerge"].exists)
-        app.buttons["prMore"].tap()
-        XCTAssertFalse(app.buttons["Delete branch"].exists)
     }
 
     func testABlockedMergeSaysWhy() {
@@ -252,6 +315,10 @@ final class PullRequestsUITests: XCTestCase {
         XCTAssertTrue(chip.waitForExistence(timeout: 20))
         XCTAssertTrue(chip.isHittable)
         XCTAssertTrue(app.buttons["interrupt"].isHittable)
+        for action in [app.buttons["deny"], app.buttons["allow"]] {
+            XCTAssertTrue(action.isHittable)
+            XCTAssertLessThanOrEqual(action.frame.maxY, app.textViews["input"].frame.minY)
+        }
         shot("pr-chip-large-text")
         chip.tap()
         XCTAssertTrue(app.tables["pullRequestDetail"].cells["prTitle"].waitForExistence(timeout: 10))
@@ -452,6 +519,11 @@ final class PullRequestsUITests: XCTestCase {
         }
         XCTAssertTrue(element.exists && element.isHittable, "\(element)")
         return element
+    }
+
+    private func waitForLabel(_ text: String, on element: XCUIElement) {
+        let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", text), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: 10), .completed, element.label)
     }
 
     private func waitForValue(_ value: String, on element: XCUIElement) {

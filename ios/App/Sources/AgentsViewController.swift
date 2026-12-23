@@ -12,6 +12,7 @@ private final class AgentListCell: UITableViewCell {
     static let reuse = "agentListRow"
     private let title = UILabel()
     private let location = UILabel()
+    private let pullRequest = UILabel()
     private let status = UILabel()
     var detail: String? { status.text }
     private let spinner = UIActivityIndicatorView(style: .medium)
@@ -35,7 +36,9 @@ private final class AgentListCell: UITableViewCell {
         let project = UIStackView(arrangedSubviews: [folder, location])
         project.alignment = .center
         project.spacing = 4
-        [project, status].forEach(metadata.addArrangedSubview)
+        pullRequest.setContentHuggingPriority(.required, for: .horizontal)
+        pullRequest.setContentCompressionResistancePriority(.required, for: .horizontal)
+        [project, pullRequest, status].forEach(metadata.addArrangedSubview)
         metadata.alignment = .center
         metadata.spacing = 8
         let column = UIStackView(arrangedSubviews: [metadata, title])
@@ -68,7 +71,7 @@ private final class AgentListCell: UITableViewCell {
     }
 
     func configure(id: String, name: String, cwd: String, project: String, detail: String, spokenDetail: String,
-                   color: UIColor, muted: Bool, progress: String?) {
+                   color: UIColor, muted: Bool, progress: String?, pr: LinkedPrBadge? = nil) {
         title.text = name
         title.textColor = muted ? .secondaryLabel : .label
         location.text = project
@@ -76,7 +79,11 @@ private final class AgentListCell: UITableViewCell {
         status.isHidden = detail.isEmpty
         status.textColor = color
         accessibilityIdentifier = id
-        accessibilityLabel = [name, cwd, spokenDetail].filter { !$0.isEmpty }.joined(separator: ", ")
+        pullRequest.isHidden = pr == nil
+        pullRequest.attributedText = pr.map {
+            prAttributed([[PrPart($0.title, symbol: $0.symbol, color: $0.color)]], font: MobileStyle.secondary)
+        }
+        accessibilityLabel = [name, cwd, spokenDetail, pr?.label].compactMap { $0?.nilIfEmpty }.joined(separator: ", ")
         spinner.accessibilityIdentifier = "\(id)-progress"
         updateProgress(progress)
     }
@@ -442,6 +449,49 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         open(row.agent, smoke: false)
     }
 
+    private var prStates: [String: (time: TimeInterval, state: PrPart)] = [:]
+    private var prRequest = 0
+    private var prLinks: [PrLinkRow] = []
+    private let prRefresh = PrRefresh()
+
+    func updatePullRequest(_ row: PullRequestRow) {
+        prStates[row.badgeKey] = (ProcessInfo.processInfo.systemUptime, row.badge)
+        reconfigurePullRequests()
+    }
+
+    private func reconfigurePullRequests() {
+        let paths = (tableView.indexPathsForVisibleRows ?? []).filter { agent(at: $0)?.prLinks.isEmpty == false }
+        if !paths.isEmpty { tableView.reconfigureRows(at: paths) }
+    }
+
+    private func refreshPullRequests(force: Bool) {
+        let links = full.agents.compactMap { $0.prLinks.last(where: \.isGitHub) }
+        guard !links.isEmpty || !prLinks.isEmpty else { return }
+        let changed = links != prLinks
+        prLinks = links
+        prRefresh.schedule(immediately: force || changed) { [weak self] in self?.loadPullRequests(links) }
+    }
+
+    private func loadPullRequests(_ links: [PrLinkRow]) {
+        let now = ProcessInfo.processInfo.systemUptime
+        prRequest += 1
+        let request = prRequest
+        guard !links.isEmpty, let client = try? AppModel.shared.makeClient() else {
+            prStates = [:]
+            return
+        }
+        SettingsHost(client: client, scope: scope).load({ try $0.githubPullRequestSummaries(links: links) }) {
+            [weak self] result in
+            guard let self, request == prRequest else { return }
+            // A conversation in the iPad detail pane may have refreshed its chip during the batch.
+            prStates = prStates.filter { $0.value.time > now }
+            for row in (try? result.get()) ?? [] where prStates[row.badgeKey] == nil {
+                prStates[row.badgeKey] = (now, row.badge)
+            }
+            reconfigurePullRequests()
+        }
+    }
+
     private var watch: Supervisor?
     private weak var observedWorkspace: WorkspaceViewController?
     private let alertBanner = AgentAlertBanner()
@@ -545,7 +595,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             return old.state != row.state || old.title != row.title || old.cwd != row.cwd
                 || (row.state == "idle" && old.modified != row.modified)
         }) {
-            reload()
+            reload(refreshPRs: false)
             return
         }
         let stale = (tableView.indexPathsForVisibleRows ?? []).filter { path in
@@ -703,7 +753,12 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
         navigationController?.setToolbarHidden(false, animated: animated)
         guard !smokeRun else { return }
         startWatch()
-        if firstAppearance { updates.check(item: updateItem) } else { reload() }
+        if firstAppearance {
+            updates.check(item: updateItem)
+            refreshPullRequests(force: true)
+        } else {
+            reload()
+        }
         firstAppearance = false
     }
 
@@ -753,7 +808,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
 
     // MARK: data
 
-    private func reload() {
+    private func reload(refreshPRs: Bool = true) {
         guard !loading else { return }
         loading = true
         history = .unloaded
@@ -770,6 +825,7 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
             switch result {
             case .success(let overview):
                 self.adopt(overview)
+                self.refreshPullRequests(force: refreshPRs)
                 if self.settlingRows.isEmpty { self.loadHistoryIfNeeded() }
                 self.hasOverview = true
                 self.listFailed = false
@@ -1029,9 +1085,12 @@ final class AgentsViewController: UITableViewController, UISearchResultsUpdating
                 .compactMap { $0 }.joined(separator: ", ")
             let project = a.agent.projectName
             let location = [project.nilIfEmpty, a.controller.nilIfEmpty].compactMap { $0 }.joined(separator: " · ")
+            let pr = a.prLinks.last(where: \.isGitHub).map { link in
+                LinkedPrBadge(link: link, state: prStates[link.badgeKey]?.state)
+            }
             cell.configure(id: a.listRowID, name: a.listTitle, cwd: a.cwd, project: location.nilIfEmpty ?? "—",
                            detail: detail, spokenDetail: spoken, color: badge.color,
-                           muted: a.listTitle == Agent.firstMessageTitle, progress: pendingRows[a.listRowID])
+                           muted: a.listTitle == Agent.firstMessageTitle, progress: pendingRows[a.listRowID], pr: pr)
         } else {
             let session = shown.ended[indexPath.row]
             let when = age(since: session.modified)

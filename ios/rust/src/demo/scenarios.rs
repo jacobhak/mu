@@ -13,6 +13,7 @@ use mu_base::events::{
 };
 use mu_base::message::{UserInput, now_ms};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, Grant, PermissionMode};
+use mu_base::prlink::{LinkSource, PrLink, PrTarget};
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
 use mu_base::wire::{
     AgentLine, ClientLine, MIN_WIRE, Role, SNAPSHOT_PAGE, SnapshotPage, WIRE, WireCommand, WireEvent, event_line,
@@ -134,7 +135,7 @@ impl Lines {
 // ---------------------------------------------------------------- commands
 
 enum Cmd {
-    List { watch: bool },
+    List { watch: bool, prs: bool },
     Host,
     Attach(String),
     Start(Option<String>),
@@ -200,7 +201,12 @@ fn tokens(command: &str) -> Result<Vec<Tok>> {
 
 /// The directory a `cd` prefix names and the command after it.
 fn parse(command: &str) -> Result<(Option<String>, Cmd)> {
-    let toks = tokens(command.strip_prefix("env MU_MOBILE_ACTIVITY=1 ").unwrap_or(command))?;
+    let (command, prs) = if let Some(command) = command.strip_prefix("env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 ") {
+        (command, true)
+    } else {
+        (command.strip_prefix("env MU_MOBILE_ACTIVITY=1 ").unwrap_or(command), false)
+    };
+    let toks = tokens(command)?;
     let mut words: Vec<&str> = Vec::new();
     let mut cwd = None;
     let mut rest = &toks[..];
@@ -227,8 +233,8 @@ fn parse(command: &str) -> Result<(Option<String>, Cmd)> {
         bail!("only `mu --profile 'demo'` commands are available")
     };
     let cmd = match args {
-        ["agent", "list", "--json", "--mobile"] => Cmd::List { watch: false },
-        ["agent", "list", "--json", "--mobile", "--watch-states"] => Cmd::List { watch: true },
+        ["agent", "list", "--json", "--mobile"] => Cmd::List { watch: false, prs },
+        ["agent", "list", "--json", "--mobile", "--watch-states"] => Cmd::List { watch: true, prs },
         ["host", "--stdio"] => Cmd::Host,
         ["attach", "--stdio", id] => Cmd::Attach((*id).into()),
         ["agent", "--detach", "--mobile", "--owner", "ios"] => Cmd::Start(None),
@@ -508,6 +514,16 @@ impl Session {
         self.next_request
     }
 
+    fn pr_links(&self) -> Vec<PrLink> {
+        let (number, linked_at) = match self.id.as_str() {
+            "orders-pagination" => (318, "2026-12-18T09:12:00.000Z"),
+            "release-docs" => (305, "2026-12-17T14:00:00.000Z"),
+            _ => return Vec::new(),
+        };
+        let target = PrTarget { host: "github.com".into(), owner: "acme".into(), name: "orders".into(), number };
+        vec![target.link(LinkSource::Created, linked_at.into())]
+    }
+
     fn status(&self, files: &Files) -> StatusSnapshot {
         let (name, id) = model_at(self.model);
         let prefix = format!("{}/", self.cwd);
@@ -530,18 +546,7 @@ impl Session {
             tokens_in: self.tokens_in,
             tokens_out: self.tokens_out,
             git: Some(GitInfo { branch: Some(self.branch.clone()), staged: 0, dirty, untracked, ahead: 0, behind: 0 }),
-            pr_links: (self.id == "orders-pagination")
-                .then(|| mu_base::prlink::PrLink {
-                    host: "github.com".into(),
-                    owner: "acme".into(),
-                    name: "orders".into(),
-                    number: 318,
-                    url: "https://github.com/acme/orders/pull/318".into(),
-                    source: mu_base::prlink::LinkSource::Created,
-                    linked_at: "2026-12-18T09:12:00.000Z".into(),
-                })
-                .into_iter()
-                .collect(),
+            pr_links: self.pr_links(),
             ..Default::default()
         }
     }
@@ -1962,7 +1967,7 @@ impl Workspace {
         let out = Out(output);
         let mut lines = Lines { rx: input, buf: Vec::new() };
         let done = match cmd {
-            Cmd::List { watch } => self.list(&out, watch).await,
+            Cmd::List { watch, prs } => self.list(&out, watch, prs).await,
             Cmd::Host => self.host_stream(&mut lines, &out, cwd.as_deref().unwrap_or(HOME)).await,
             Cmd::Attach(id) => self.attach(&id, &mut lines, &out).await,
             Cmd::Start(resume) => self.start(cwd, resume, &out).await,
@@ -1988,7 +1993,7 @@ impl Workspace {
         }
     }
 
-    async fn list(&self, out: &Out, watch: bool) -> Result<()> {
+    async fn list(&self, out: &Out, watch: bool, prs: bool) -> Result<()> {
         let rows: Vec<Value> = self
             .state()
             .sessions
@@ -2010,6 +2015,10 @@ impl Workspace {
                     row["kind"] = json!("agent");
                     row["started"] = json!(s.started);
                     row["controller"] = json!(s.controller.as_ref().map_or("", |c| c.host.as_str()));
+                    if prs {
+                        let links: Vec<_> = s.pr_links().iter().map(crate::PrLinkRow::from).collect();
+                        row["pr_links"] = json!(links);
+                    }
                 }
                 row
             })

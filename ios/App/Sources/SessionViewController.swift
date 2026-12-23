@@ -52,6 +52,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// Set by the workspace: this pane was touched, and what it shows changed.
     var onFocus: (() -> Void)?
     var onState: ((PaneState) -> Void)?
+    var onPrSummary: ((PullRequestRow) -> Void)? {
+        didSet { prChip.onSummary = onPrSummary }
+    }
     var onWorkspaceCommand: ((SessionNativeAlias, UIViewController) -> Void)?
     private var lastState = PaneState.connecting
     /// An unfocused or hidden pane polls less often.

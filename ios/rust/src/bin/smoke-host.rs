@@ -29,7 +29,7 @@ const APPROVAL_ID: u64 = 42;
 const ARTIFACT_ASK_ID: u64 = 44;
 const MAX_LINE: usize = 1 << 20;
 /// Two agents of the `split` profile that answer every prompt with their own name, for the side-by-side journey.
-const SPLIT_LIST: &str = "env MU_MOBILE_ACTIVITY=1 mu --profile 'split' agent list --json --mobile";
+const SPLIT_LIST: &str = "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu --profile 'split' agent list --json --mobile";
 const SPLIT_HOST: &str = "mu --profile 'split' host --stdio";
 const SPLIT_AGENTS: [(&str, &str); 2] = [
     ("echo-a", "mu --profile 'split' attach --stdio 'echo-a'"),
@@ -37,7 +37,7 @@ const SPLIT_AGENTS: [(&str, &str); 2] = [
 ];
 /// Three agents of the `resume` profile: one whose link drops after unreceipted messages, one that asks for a secret
 /// and one on an older host that refuses a second controller with `Busy` and admits an observer.
-const RESUME_LIST: &str = "env MU_MOBILE_ACTIVITY=1 mu --profile 'resume' agent list --json --mobile";
+const RESUME_LIST: &str = "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu --profile 'resume' agent list --json --mobile";
 const RESUME_HOST: &str = "mu --profile 'resume' host --stdio";
 const RESUME_AGENTS: [(&str, &str); 3] = [
     ("keep-1", "mu --profile 'resume' attach --stdio 'keep-1'"),
@@ -179,7 +179,8 @@ impl server::Handler for Conn {
             return Ok(());
         }
         trace(match command {
-            "env MU_MOBILE_ACTIVITY=1 mu --profile 'terminals' agent list --json --mobile" | RESUME_LIST => "list",
+            "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu --profile 'terminals' agent list --json --mobile"
+            | RESUME_LIST => "list",
             "mu --profile 'terminals' host --stdio" => "host",
             cmd if RESUME_AGENTS.iter().any(|(_, attach)| *attach == cmd) => "attach",
             cmd if cmd.ends_with(" --watch-states") => "workspace poll",
@@ -189,8 +190,8 @@ impl server::Handler for Conn {
         let watch = command.ends_with(" --watch-states");
         let command = command.strip_suffix(" --watch-states").unwrap_or(command);
         match command {
-            cmd @ ("env MU_MOBILE_ACTIVITY=1 mu agent list --json --mobile"
-            | "env MU_MOBILE_ACTIVITY=1 mu --profile 'terminals' agent list --json --mobile"
+            cmd @ ("env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu agent list --json --mobile"
+            | "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu --profile 'terminals' agent list --json --mobile"
             | SPLIT_LIST
             | RESUME_LIST) => {
                 session.channel_success(channel)?;
@@ -199,7 +200,7 @@ impl server::Handler for Conn {
                     RESUME_LIST => {
                         vec![("keep-1", "Resume", "idle"), ("keep-2", "Secret", "idle"), ("keep-3", "Legacy", "idle")]
                     }
-                    "env MU_MOBILE_ACTIVITY=1 mu agent list --json --mobile" => Vec::new(),
+                    "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu agent list --json --mobile" => Vec::new(),
                     _ => vec![("test1", "Review deployment logs", "waiting")],
                 };
                 let agents: Vec<_> = rows

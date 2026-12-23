@@ -616,6 +616,60 @@ fn the_mobile_agent_list_reports_session_activity_only_when_asked() {
 }
 
 #[test]
+fn an_empty_linked_pr_list_needs_no_github_login() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let mut host = HostProc::start(&home, &cwd);
+    host.hello(true);
+    let result = host.call(1, "github_pr_summaries", json!({"links": []}));
+    assert_eq!(result["Ok"], json!([]), "{result}");
+}
+
+#[test]
+fn only_the_opted_in_full_mobile_listing_includes_pr_links() {
+    use mu_base::prlink::{LinkSource, parse_pr_target};
+
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let _records = [
+        live_record(&home, "linked", "agent", None, true, json!({})),
+        live_record(&home, "unlinked", "agent", None, true, json!({})),
+    ];
+    let session = home.join("2026-11-30T10-00-00_linked.jsonl");
+    for number in [318, 305] {
+        let pr = parse_pr_target(&format!("acme/orders#{number}")).unwrap();
+        mu_session::session::prs::add_link(&session, pr.link(LinkSource::Created, "2026-11-30T10:00:00Z".into()))
+            .unwrap();
+    }
+    let list = |opt_in: Option<&str>, watch: bool| {
+        let mut cmd = mu(&home, &cwd);
+        cmd.env_remove("MU_MOBILE_PRS").args(["agent", "list", "--json", "--mobile"]);
+        if let Some(value) = opt_in {
+            cmd.env("MU_MOBILE_PRS", value);
+        }
+        if watch {
+            cmd.arg("--watch-states");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["agents"].as_array().unwrap().clone()
+    };
+    for (opt_in, watch) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+        let rows = list(opt_in, watch);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.get("pr_links").is_none()), "{rows:?}");
+    }
+    let rows = list(Some("1"), false);
+    let links = |id: &str| &rows.iter().find(|r| r["id"] == id).unwrap()["pr_links"];
+    assert_eq!(
+        links("linked"),
+        &json!([
+            {"repo":"acme/orders", "number":318, "url":"https://github.com/acme/orders/pull/318"},
+            {"repo":"acme/orders", "number":305, "url":"https://github.com/acme/orders/pull/305"},
+        ])
+    );
+    assert_eq!(links("unlinked"), &json!([]));
+}
+
+#[test]
 fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
     let (home, cwd) = (home(), mu_testutil::tmp());
     let at = |minute: u8| format!("2026-11-30T10:0{minute}:00Z");

@@ -1,18 +1,64 @@
 import UIKit
 
-/// The session's linked pull request on the status row, with its check state. Long press offers the other linked
-/// ones. The state is read when the link changes, after a turn and after the pull request sheet closes, so
-/// nothing polls GitHub.
+extension PrLinkRow {
+    var isGitHub: Bool { URL(string: url)?.host?.lowercased() == "github.com" }
+    var badgeKey: String { "\(repo.lowercased())#\(number)" }
+}
+
+extension PullRequestRow {
+    var badgeKey: String { "\(repo.lowercased())#\(number)" }
+
+    var badge: PrPart {
+        switch status {
+        case .merged, .closed: prStatusPart(status)
+        case .open, .draft: prChecksPart(checks)
+        }
+    }
+}
+
+struct LinkedPrBadge {
+    let link: PrLinkRow
+    let state: PrPart?
+
+    var title: String { "#\(link.number)" }
+    var symbol: String { state?.symbol ?? "arrow.triangle.pull" }
+    var color: UIColor { state?.color ?? .secondaryLabel }
+    var label: String { "Pull request \(link.number), \(state?.text.lowercased() ?? "status unknown")" }
+}
+
+/// Coalesce rapid turn completions without losing the last refresh.
+@MainActor
+final class PrRefresh {
+    private var nextRead: DispatchTime = .now()
+    private var pending: DispatchWorkItem?
+
+    func schedule(immediately: Bool, _ read: @escaping () -> Void) {
+        pending?.cancel()
+        let refresh = DispatchWorkItem { [weak self] in
+            self?.pending = nil
+            self?.nextRead = .now() + 60
+            read()
+        }
+        if immediately || nextRead <= .now() {
+            refresh.perform()
+        } else {
+            pending = refresh
+            DispatchQueue.main.asyncAfter(deadline: nextRead, execute: refresh)
+        }
+    }
+}
+
+/// Long press offers the other linked pull requests.
 final class PullRequestChip: UIButton {
     var open: ((PrLinkRow) -> Void)?
+    var onSummary: ((PullRequestRow) -> Void)?
     private var links: [PrLinkRow] = []
-    private var checks: PrChecks?
-    private var readAt: TimeInterval?
+    private var prState: PrPart?
+    private let refresh = PrRefresh()
+    private var needsRead = true
     private var running = false
     private var request = 0
     private var source: (client: MobileClient, scope: String)?
-    /// A turn can end many times a minute.
-    private static let fresh: TimeInterval = 60
 
     init() {
         super.init(frame: .zero)
@@ -35,13 +81,13 @@ final class PullRequestChip: UIButton {
     /// The newest link is the current one. `client` is nil while the session cannot reach its host.
     func update(links: [PrLinkRow], running now: Bool, client: MobileClient?, scope: String) {
         source = client.map { ($0, scope) }
-        let found = links.filter { URL(string: $0.url)?.host?.lowercased() == "github.com" }
+        let found = links.filter(\.isGitHub)
         let turnEnded = running && !now
         running = now
         if found != self.links {
             if found.last != self.links.last {
-                checks = nil
-                readAt = nil
+                prState = nil
+                needsRead = true
                 request += 1
             }
             self.links = found
@@ -51,33 +97,40 @@ final class PullRequestChip: UIButton {
             }) : nil
             draw()
         }
-        if readAt.map({ turnEnded && ProcessInfo.processInfo.systemUptime - $0 > Self.fresh }) ?? true { read() }
+        if needsRead || turnEnded { read(immediately: needsRead) }
     }
 
-    func read() {
+    func read(immediately: Bool = true) {
+        guard !links.isEmpty else { return }
+        refresh.schedule(immediately: immediately) { [weak self] in self?.loadSummary() }
+    }
+
+    private func loadSummary() {
+        needsRead = source == nil
         guard let link = links.last, let source else { return }
-        readAt = ProcessInfo.processInfo.systemUptime
         request += 1
         let asked = request
         let (repo, number) = (link.repo, link.number)
         SettingsHost(client: source.client, scope: source.scope).load({
-            try $0.githubPullRequest(repo: repo, number: number).summary.checks
+            try $0.githubPullRequest(repo: repo, number: number).summary
         }) { [weak self] result in
             guard let self, asked == request else { return }
-            checks = try? result.get()
+            let summary = try? result.get()
+            prState = summary?.badge
+            if let summary { onSummary?(summary) }
             draw()
         }
     }
 
     private func draw() {
         guard let link = links.last else { return }
-        let state = checks.map(prChecksPart)
+        let badge = LinkedPrBadge(link: link, state: prState)
         var configuration = UIButton.Configuration.gray()
-        configuration.title = "#\(link.number)"
-        configuration.image = UIImage(systemName: state?.symbol ?? "arrow.triangle.pull")
+        configuration.title = badge.title
+        configuration.image = UIImage(systemName: badge.symbol)
         configuration.imagePadding = 4
         configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(font: MobileStyle.summary)
-        configuration.imageColorTransformer = UIConfigurationColorTransformer { _ in state?.color ?? .secondaryLabel }
+        configuration.imageColorTransformer = UIConfigurationColorTransformer { _ in badge.color }
         configuration.baseForegroundColor = .label
         configuration.cornerStyle = .capsule
         configuration.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
@@ -88,7 +141,7 @@ final class PullRequestChip: UIButton {
             return attributes
         }
         self.configuration = configuration
-        accessibilityLabel = "Pull request \(link.number), \(state?.text.lowercased() ?? "check state unknown")"
+        accessibilityLabel = badge.label
         accessibilityHint = links.count > 1 ? "Opens it. Touch and hold for the other linked pull requests." : "Opens it"
     }
 }

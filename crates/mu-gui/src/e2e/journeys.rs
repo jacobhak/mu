@@ -258,10 +258,15 @@ fn the_agent_list_filters_and_terminates(cx: &mut TestAppContext) {
     let view = app.session();
     send(&mut app, "hi");
     app.wait_for("the tile to attach to its agent", |app| app.vcx.read_entity(&view, |v, _| v.ready()));
-    // a second agent, started as the app starts one
-    env.start_agent(&launch::AgentStart::default());
+    let first = app.vcx.read_entity(&view, |v, _| v.agent_id().map(str::to_string)).expect("the attached agent's id");
+    let second = env.start_agent(&launch::AgentStart::default());
     let list = list_of_all(&mut app);
-    app.wait_for("both agents in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown().len() == 2));
+    app.wait_for("both live agents in the list", |app| {
+        app.vcx.read_entity(&list, |l, _| {
+            let shown = l.agents_shown();
+            shown.len() == 2 && shown.contains(&first) && shown.contains(&second)
+        })
+    });
 
     // the list takes the keys: Ctrl+X Left moves the focus from the session to the bar on its left
     app.press("ctrl-x left");
@@ -1205,10 +1210,7 @@ fn a_click_on_an_agent_row_opens_that_agent(cx: &mut TestAppContext) {
     let mut app = App::launch(cx);
     // an agent the app has no tile for
     let id = env.start_agent(&launch::AgentStart::default());
-    let list = list_of_all(&mut app);
-    app.wait_for("the agent in the list", |app| app.vcx.read_entity(&list, |l, _| l.agents_shown() == [id.clone()]));
-    app.wait_for("its row to be laid out", |app| app.bounds("agent-row-0").is_some());
-    app.click("agent-row-0");
+    click_only_agent(&mut app, &id);
     app.wait_for("a tile to show the agent", |app| {
         let views = app.shell.read_with(&app.vcx, |s, _| s.session_views());
         views.iter().any(|v| app.vcx.read_entity(v, |v, _| v.agent_id() == Some(id.as_str())))
@@ -1711,15 +1713,14 @@ fn a_remote_tile_is_restored_after_a_restart(cx: &mut TestAppContext) {
     assert_eq!(env.agents()[0].id, id);
 }
 
-/// A model that explains each step: it thinks, says what it is about to do and then calls `bash`. The first call
-/// takes two seconds; the answer to the next request is such a message again, then the end.
+/// A model that explains each step before calling `bash`.
 fn explaining_model() -> Say {
     Arc::new(|body: &str| {
         let results = body.matches("\"type\":\"tool_result\"").count();
         if is_title_request(body) {
             text_reply("A title")
         } else if results == 0 {
-            let call = json!({"command": "sleep 2; echo first"});
+            let call = json!({"command": "/bin/cat gate; echo first"});
             thought_text_and_tool_reply("start it", "I will start the job.", "t1", "bash", &call)
         } else if results == 1 {
             let call = json!({"command": "echo second"});
@@ -1752,19 +1753,31 @@ fn spoken(view: &Entity<SessionView>, app: &mut App) -> Vec<String> {
 /// the tool runs and is taken in before the next message.
 #[gpui::test]
 fn what_a_reply_says_before_its_tool_call_stays_when_a_prompt_arrives_while_the_call_runs(cx: &mut TestAppContext) {
-    let _env = Env::new("[permissions]\nmode = \"yolo\"\n", explaining_model());
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let env = Env::new("[permissions]\nmode = \"yolo\"\n", explaining_model());
+    let gate = env.work.join("gate");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
     let mut app = App::launch(cx);
     let view = app.session();
     send(&mut app, "start it");
-    app.wait_for("the first call to run", |app| app.vcx.read_entity(&view, |v, _| !v.agent().open_calls().is_empty()));
-    send(&mut app, "what are you running now?");
+    let mut writer = None;
+    app.wait_for("the first call to open the pipe", |_| {
+        writer = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&gate).ok();
+        writer.is_some()
+    });
+    let question = "what are you running now?";
+    send(&mut app, question);
+    app.wait_for("the agent to receive the question", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.agent().queued.steer.is_empty() || v.transcript_text().contains(question))
+    });
+    drop(writer);
     app.wait_for("the end", |app| app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("all done")));
     let heard = spoken(&view, &mut app);
     let place = |what: &str| {
         heard.iter().position(|s| s.contains(what)).unwrap_or_else(|| panic!("{what:?} is not in {heard:?}"))
     };
-    let (first, asked, second) =
-        (place("I will start the job."), place("what are you running now?"), place("A loop is running."));
+    let (first, asked, second) = (place("I will start the job."), place(question), place("A loop is running."));
     assert!(first < asked && asked < second, "in the order said: {heard:?}");
     // What a message says comes before the calls it makes.
     let first_call = heard.iter().position(|s| s.starts_with("call:") || s == "result").expect("a call");
@@ -2328,6 +2341,16 @@ fn list_of_all(app: &mut App) -> Entity<crate::tile_views::TileView> {
     list
 }
 
+fn click_only_agent(app: &mut App, id: &str) {
+    let list = list_of_all(app);
+    // Until the live watch catches up, All can show the same conversation under a Recent key.
+    app.wait_for("the sole live agent's row to be laid out", |app| {
+        app.vcx.read_entity(&list, |l, _| matches!(l.agents_shown().as_slice(), [key] if key == id))
+            && app.bounds("agent-row-0").is_some()
+    });
+    app.click("agent-row-0");
+}
+
 /// A second launch hands its request to the running app over the socket in the `MU_HOME`: a profile with no window
 /// gets one, and one that has a window gets it brought forward, with no second window.
 #[gpui::test]
@@ -2450,26 +2473,22 @@ fn closing_software_updates_leaves_the_main_window_open(cx: &mut TestAppContext)
 /// that window forward on its tile.
 #[gpui::test]
 fn opening_an_agent_shown_in_another_window_brings_that_window_forward(cx: &mut TestAppContext) {
-    let env = env();
+    let _env = env();
     let mut app = App::launch(cx);
     let view = app.session();
-    send(&mut app, "hi");
-    app.wait_for("the reply", |app| {
-        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("hello from the fake"))
-    });
-    let id = env.agents().remove(0).id;
+    send_first_turn(&mut app, &view);
+    let id = app.vcx.read_entity(&view, |v, _| v.agent_id().map(str::to_string)).expect("the attached agent's id");
     let mut second = app.open_window(cx, None);
-    list_of_all(&mut second);
-    second.wait_for("the agent's row in the second window", |second| second.bounds("agent-row-0").is_some());
-    second.click("agent-row-0");
+    second.vcx.update(|window, _| window.activate_window());
+    second.wait_for("the second window to come forward", |second| {
+        second.vcx.update(|window, _| window.is_window_active())
+    });
+    assert!(!app.vcx.update(|window, _| window.is_window_active()), "the first window starts in the background");
+    click_only_agent(&mut second, &id);
     second.drain();
-    let shown = second.shell.read_with(&second.vcx, |s, _| s.session_views());
-    assert!(
-        shown.iter().all(|v| second.vcx.read_entity(v, |v, _| v.agent_id() != Some(id.as_str()))),
-        "the second window attached nothing"
-    );
+    assert!(shown_agents(&mut second).is_empty(), "the second window attached nothing");
     let at_first = app.shell.read_with(&app.vcx, |s, _| s.session_views());
-    assert_eq!(at_first.len(), 1, "the first window still shows the one tile");
+    assert_eq!(at_first, [view], "the first window still shows the same tile");
     app.wait_for("the first window to come forward", |app| app.vcx.update(|window, _| window.is_window_active()));
 }
 
