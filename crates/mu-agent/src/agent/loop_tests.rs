@@ -827,6 +827,26 @@ fn a_wait_with_no_job_running_runs() {
 }
 
 #[test]
+fn review_is_offered_in_the_prompt_and_task_schema_when_its_chain_resolves() {
+    run(async {
+        for (set, offered) in [
+            ("review = 'a/r'\ndefault = 'a/d'", true),
+            ("plan = 'a/p'\ntask = 'a/t'", true),
+            ("default = 'a/d'\ntask = 'a/t'", true),
+            ("task = 'a/t'", false),
+        ] {
+            let cfg = format!("set = 'main'\n[sets.main]\n{set}\n[sets.other]\nreview = 'c/d'\n");
+            let (a, _rx) = agent_with(vec![], Configs::from_models_toml(&cfg));
+            assert_eq!(a.system().contains("  - `@review`: "), offered, "{set}");
+            let defs = a.tool_defs();
+            let task = defs.iter().find(|d| d.name == "task").unwrap();
+            let model = &task.schema["properties"]["tasks"]["items"]["properties"]["model"]["enum"];
+            assert_eq!(*model, if offered { json!(["@review"]) } else { json!(null) }, "{set}");
+        }
+    });
+}
+
+#[test]
 fn delegated_roles_reach_the_top_level_prompt_and_task_schema_only() {
     run(async {
         let cfg = || {
@@ -841,8 +861,8 @@ fn delegated_roles_reach_the_top_level_prompt_and_task_schema_only() {
         };
         let (parent, _rx) = agent_with(vec![], cfg());
         assert!(parent.system().contains("  - `@w`: Docs\n"), "{}", parent.system());
-        assert_eq!(task_model(&parent), Some(vec![json!("@w")]));
-        assert_eq!(*parent.tools.delegated.borrow(), ["@w"]);
+        assert_eq!(task_model(&parent), Some(vec![json!("@review"), json!("@w")]));
+        assert_eq!(*parent.tools.delegated.borrow(), ["@review", "@w"]);
 
         let (sub, _rx) = agent_run(vec![], cfg(), RunConfig { subagent: true, ..Default::default() });
         assert!(!sub.system().contains("- `@w`:"));
@@ -853,7 +873,7 @@ fn delegated_roles_reach_the_top_level_prompt_and_task_schema_only() {
         );
         let (plain, _rx) = agent_with(vec![], no_delegate);
         assert!(!plain.system().contains("- `@w`:"));
-        assert_eq!(task_model(&plain), None);
+        assert_eq!(task_model(&plain), Some(vec![json!("@review")]));
     });
 }
 
