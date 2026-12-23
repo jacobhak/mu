@@ -182,6 +182,7 @@ impl SessionView {
 
     fn connected(&mut self, info: HostInfo, window: &mut Window, cx: &mut Context<Self>) {
         self.agent.set_home(Some(info.home.display().to_string()));
+        self.agent.set_source_cwd(&info.cwd);
         self.composer.update(cx, |c, _| c.set_cwd(&info.cwd));
         self.cwd = info.cwd;
         self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });

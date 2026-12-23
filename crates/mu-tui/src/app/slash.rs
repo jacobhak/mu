@@ -127,7 +127,7 @@ impl App {
             &(name.clone(), arg),
             move |app, r: Result<Expanded, String>| match r {
                 Ok(Expanded::Prompt(text)) => {
-                    app.send_prompt(UserInput { text, images: Vec::new(), command: Some(format!("/{shown}")) }, false)
+                    app.send_prompt(UserInput { text, command: Some(format!("/{shown}")), ..Default::default() }, false)
                 }
                 Ok(Expanded::Mode { name, prompt }) => {
                     if app.agent.running {

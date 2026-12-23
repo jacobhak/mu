@@ -67,6 +67,102 @@ final class TranscriptContentUITests: XCTestCase {
         }
     }
 
+    func testRichMarkdownOpensAFileAtItsLine() {
+        let table = open()
+        shot("transcript-before-question")
+        send("show a release note example")
+        let rendered = reply(containing: "scripts/check.sh:6", in: table)
+        table.coordinate(withNormalizedOffset: CGVector(dx: 0.015, dy: 0.25)).tap()
+        reveal(rendered, in: table)
+        let shown = rendered.value as? String ?? ""
+        XCTAssertTrue(shown.hasPrefix("Important\nRun the checks"), shown)
+        XCTAssertTrue(shown.contains("diff · scripts/check.sh\n@@ -6 +6 @@\n-cargo test\n+cargo test --locked"), shown)
+        XCTAssertTrue(shown.contains("a13cd42"), shown)
+        shot("transcript-rich-markdown")
+
+        let link = rendered.links["scripts/check.sh:6"]
+        if link.exists {
+            link.tap()
+        } else {
+            // UIKit may expose its text view as one accessibility element instead of one per link.
+            rendered.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 1))
+                .withOffset(CGVector(dx: 36, dy: -10)).tap()
+        }
+        let file = app.textViews["inspectionFileText"]
+        XCTAssertTrue(file.waitForExistence(timeout: 10), "the host file did not open")
+        XCTAssertTrue((file.value as? String ?? "").contains("cargo test"))
+        XCTAssertTrue(app.staticTexts["Line 6"].waitForExistence(timeout: 5), app.navigationBars.debugDescription)
+        shot("transcript-host-file-line")
+    }
+
+    func testClipboardBangStaysAMessageInComposer() { verifyClipboardBang(useEditor: false) }
+
+    func testClipboardBangStaysAMessageInEditor() { verifyClipboardBang(useEditor: true) }
+
+    private func verifyClipboardBang(useEditor: Bool) {
+        let table = open()
+        send("show a literal shell example")
+        let sample = reply(containing: "!printf café", in: table)
+        table.coordinate(withNormalizedOffset: CGVector(dx: 0.015, dy: 0.25)).tap()
+        reveal(sample, in: table)
+        openSheet(on: sample)
+        app.buttons["selectTextAll"].tap()
+        app.buttons["selectTextCopy"].tap()
+        app.buttons["selectTextDone"].tap()
+
+        let input = app.textViews["input"]
+        let sent = table.textViews.matching(NSPredicate(format: "identifier == 'sentPrompt' AND value == %@", "!printf café"))
+        let editor: XCUIElement
+        if useEditor {
+            app.buttons["attach"].tap()
+            app.buttons["Full-Screen Editor"].tap()
+            editor = app.textViews["editorText"]
+            XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        } else {
+            editor = input
+            editor.tap()
+        }
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Paste")).firstMatch
+        if !paste.exists { editor.tap() }
+        XCTAssertTrue(paste.waitForExistence(timeout: 5), "the edit menu did not offer Paste")
+        paste.tap()
+        let pasted = NSPredicate(format: "value == %@", "!printf café")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: pasted, object: editor)], timeout: 5),
+                       .completed, "the clipboard text did not reach the editor")
+        if useEditor {
+            shot("composer-pasted-editor")
+            app.buttons["doneEditor"].tap()
+            XCTAssertTrue(editor.waitForNonExistence(timeout: 10))
+        }
+        XCTAssertEqual(input.value as? String, "!printf café")
+        XCTAssertFalse(sent.firstMatch.exists, "pasting or closing the editor sent the draft")
+        if !useEditor { shot("composer-pasted-draft") }
+        app.buttons["send"].tap()
+        _ = reply(containing: "The pasted example arrived as a message.", in: table)
+    }
+
+    func testTypedBangRunsOnTheHost() {
+        let table = open()
+        send("!printf first")
+        _ = reply(containing: "Sample shell · include output: printf first", in: table)
+        send("!!printf second")
+        _ = reply(containing: "Sample shell · keep output out: printf second", in: table)
+    }
+
+    private func send(_ text: String) {
+        let input = app.textViews["input"]
+        input.tap()
+        input.typeText(text)
+        app.buttons["send"].tap()
+    }
+
+    private func reply(containing text: String, in table: XCUIElement) -> XCUIElement {
+        let view = table.textViews.matching(NSPredicate(format: "value CONTAINS %@ AND identifier != 'sentPrompt'", text)).firstMatch
+        XCTAssertTrue(view.waitForExistence(timeout: 20), "no transcript reply containing \(text)")
+        return view
+    }
+
     /// `depth` is how open the work starts: 0 compact, 1 outline, 2 expanded.
     private func open(depth: Int = 0, _ arguments: [String] = []) -> XCUIElement {
         app.launchArguments = ["-MuSampleAgent", "release-docs", "-mu.device.foldDepth", "\(depth)"] + arguments

@@ -47,17 +47,17 @@ pub enum Plan {
 }
 
 /// The strategy for `then` run with `argv`, or `None` for a session (Take, Attach) or an empty `argv`.
-pub fn plan(then: &ChildThen, argv: &[OsString], editors: &Editors, macos: bool) -> Option<Plan> {
+fn plan(then: &ChildThen, argv: &[OsString], editors: &Editors, macos: bool, line: Option<u32>) -> Option<Plan> {
     match then {
         ChildThen::Take | ChildThen::Attach => None,
         ChildThen::ComposerEdit(_) | ChildThen::DocEdit(_) | ChildThen::MemoryEdit(_) | ChildThen::OpenCopy(_) => {
             // `RunChild::editor` puts the file last.
             let file = PathBuf::from(argv.last()?);
             if let Some(visual) = &editors.visual {
-                return Some(Plan::Visual { program: program_of(visual), argv: editor_argv(visual, &file) });
+                return Some(Plan::Visual { program: program_of(visual), argv: editor_argv(visual, &file, line) });
             }
             if let Some(editor) = &editors.editor {
-                return Some(Plan::Terminal { program: program_of(editor), argv: editor_argv(editor, &file) });
+                return Some(Plan::Terminal { program: program_of(editor), argv: editor_argv(editor, &file, line) });
             }
             Some(default_app(&file, macos))
         }
@@ -76,9 +76,13 @@ pub fn private_file(text: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// The command `RunChild::editor` builds for `editor` on `file`.
-fn editor_argv(editor: &str, file: &Path) -> Vec<OsString> {
-    vec!["sh".into(), "-c".into(), format!("{editor} \"$1\"").into(), "sh".into(), file.into()]
+fn editor_argv(editor: &str, file: &Path, line: Option<u32>) -> Vec<OsString> {
+    let target = match (line, program_of(editor).as_str()) {
+        (Some(n), "vi" | "vim" | "nvim" | "gvim" | "nano" | "emacs" | "emacsclient") => format!("+{n} \"$1\""),
+        (Some(n), "code" | "code-insiders" | "codium") => format!("--goto \"$1:{n}\""),
+        _ => "\"$1\"".to_owned(),
+    };
+    vec!["sh".into(), "-c".into(), format!("{editor} {target}").into(), "sh".into(), file.into()]
 }
 
 fn default_app(file: &Path, macos: bool) -> Plan {
@@ -153,11 +157,15 @@ impl Running {
 
 /// Starts `run` for a window of `area` cells (width, height). A program that cannot start is reported as `Failed`.
 pub fn run(home: &Home, run: RunChild, editors: &Editors, area: (usize, usize)) -> Started {
+    run_at_line(home, run, editors, area, None)
+}
+
+pub fn run_at_line(home: &Home, run: RunChild, editors: &Editors, area: (usize, usize), line: Option<u32>) -> Started {
     let RunChild { argv, env, cwd, then } = run;
     if matches!(then, ChildThen::Take | ChildThen::Attach) {
         return Started::Native;
     }
-    let Some(plan) = plan(&then, &argv, editors, cfg!(target_os = "macos")) else {
+    let Some(plan) = plan(&then, &argv, editors, cfg!(target_os = "macos"), line) else {
         let why = then.no_program().to_string();
         return Started::Failed(child_done(then, Err(why)));
     };
@@ -423,7 +431,7 @@ mod tests {
     fn visual_wins_over_editor_and_names_the_program() {
         let file = Path::new("/tmp/draft.md");
         let argv = RunChild::editor("nano", file, composer(file)).argv;
-        let p = plan(&composer(file), &argv, &editors(Some("/usr/bin/vim -f"), Some("nano")), false);
+        let p = plan(&composer(file), &argv, &editors(Some("/usr/bin/vim -f"), Some("nano")), false, None);
         assert_eq!(
             p,
             Some(Plan::Visual {
@@ -434,10 +442,22 @@ mod tests {
     }
 
     #[test]
+    fn file_locations_jump_to_the_line_in_supported_editors() {
+        let path = Path::new("/tmp/a file.rs");
+        for (editor, command) in
+            [("nvim", "nvim +42 \"$1\""), ("code --wait", "code --wait --goto \"$1:42\""), ("custom", "custom \"$1\"")]
+        {
+            let argv = editor_argv(editor, path, Some(42));
+            assert_eq!(argv[2], command);
+            assert_eq!(argv[4], path.as_os_str());
+        }
+    }
+
+    #[test]
     fn with_no_editor_the_default_app_opens_the_file() {
         let file = Path::new("/tmp/draft.md");
         let argv = RunChild::editor("vi", file, composer(file)).argv;
-        let mac = plan(&composer(file), &argv, &editors(None, None), true);
+        let mac = plan(&composer(file), &argv, &editors(None, None), true, None);
         assert_eq!(
             mac,
             Some(Plan::Default {
@@ -445,7 +465,7 @@ mod tests {
                 waits: true,
             })
         );
-        let linux = plan(&composer(file), &argv, &editors(None, None), false);
+        let linux = plan(&composer(file), &argv, &editors(None, None), false, None);
         assert_eq!(linux, Some(Plan::Default { argv: vec!["xdg-open".into(), file.into()], waits: false }));
     }
 
@@ -454,9 +474,13 @@ mod tests {
         assert_eq!(some_text(Some("  ".into())), None);
         assert_eq!(some_text(Some("vi".into())), Some("vi".into()));
         let file = Path::new("/tmp/x");
-        assert_eq!(plan(&ChildThen::Take, &[], &Editors::default(), false), None);
+        assert_eq!(plan(&ChildThen::Take, &[], &Editors::default(), false, None), None);
         let argv = RunChild::editor("vi", file, composer(file)).argv;
-        assert_eq!(plan(&composer(file), &argv[..0], &Editors::default(), false), None, "an empty argv runs nothing");
+        assert_eq!(
+            plan(&composer(file), &argv[..0], &Editors::default(), false, None),
+            None,
+            "an empty argv runs nothing"
+        );
     }
 
     #[test]

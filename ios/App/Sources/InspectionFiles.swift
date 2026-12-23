@@ -105,6 +105,7 @@ final class InspectionFilesController: InspectionTableController {
 final class InspectionFileController: UIViewController {
     private let path: String
     private let model: SessionModel
+    private let line: Int?
     private let textView = UITextView()
     private let preview = UIImageView()
     private let status = UILabel()
@@ -112,9 +113,10 @@ final class InspectionFileController: UIViewController {
     private let retry = UIButton(type: .system)
     private var knownSize: UInt64?
 
-    init(path: String, model: SessionModel) {
+    init(path: String, model: SessionModel, line: Int? = nil) {
         self.path = path
         self.model = model
+        self.line = line
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -241,9 +243,29 @@ final class InspectionFileController: UIViewController {
                 }
                 textView.text = text
                 notify(nil)
+                if let line { reveal(line: line, in: text) }
             case .failure(let error):
                 notify(inspectionMessage(error), retryable: true)
             }
         }
+    }
+
+    private func reveal(line: Int, in text: String) {
+        let source = text as NSString
+        var target = NSRange(location: 0, length: 0)
+        var current = 1
+        while current < line && target.location < source.length {
+            target.location = NSMaxRange(source.lineRange(for: target))
+            current += 1
+        }
+        guard current == line, target.location < source.length else {
+            navigationItem.subtitle = "Line \(line) is not in this file"
+            return
+        }
+        target = source.lineRange(for: target)
+        navigationItem.subtitle = "Line \(line)"
+        textView.textStorage.addAttribute(.backgroundColor, value: FindMark.matchColor, range: target)
+        view.layoutIfNeeded()
+        textView.scrollRangeToVisible(target)
     }
 }

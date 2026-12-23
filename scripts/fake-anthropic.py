@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loopback fake of the Anthropic Messages API for the memory measurements.
 
-usage: [FAKE_TOOL=1] [FAKE_ASK=FILE] fake-anthropic.py PORT_FILE HOLD_SECONDS LOG_FILE [STREAM_SECONDS]
+usage: [FAKE_TOOL=1] [FAKE_ASK=FILE] [FAKE_REPLY=FILE] fake-anthropic.py PORT_FILE HOLD_SECONDS LOG_FILE [STREAM_SECONDS]
 
 With FAKE_ASK set to a file that exists, a request that does not answer a tool calls `ask` with that file's JSON
 as its input (the file is read on each request, so a drive can change the question between prompts).
@@ -16,6 +16,7 @@ PORT_FILE, HOLD, LOG = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 STREAM = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
 TOOL = bool(os.environ.get("FAKE_TOOL"))
 ASK = os.environ.get("FAKE_ASK", "")
+REPLY = os.environ.get("FAKE_REPLY")
 WORDS = "the quick brown fox jumps over the lazy dog while streaming steady text "
 
 
@@ -98,8 +99,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             chunk(sse("message_stop", {"type": "message_stop"}))
             self.wfile.write(b"0\r\n\r\n")
             return
+        reply = "pong"
+        if REPLY:
+            with open(REPLY, encoding="utf-8") as f:
+                reply = f.read()
         chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 0,
-                                          "delta": {"type": "text_delta", "text": "pong"}}))
+                                          "delta": {"type": "text_delta", "text": reply}}))
         end = time.monotonic() + STREAM
         while time.monotonic() < end:
             time.sleep(0.05)

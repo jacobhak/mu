@@ -645,6 +645,135 @@ fn presented_snapshots_open_inline_and_quick_look_uses_the_original(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_pasted_bang_reaches_the_model_but_a_typed_bang_runs_bash(cx: &mut TestAppContext) {
+    let say: Say = Arc::new(|body| {
+        if is_title_request(body) {
+            text_reply("Paste check")
+        } else if body.contains("!printf paste-bang") && body.contains("pasted-last-line") {
+            text_reply("I received the pasted command as text.")
+        } else {
+            text_reply("Ready for a paste.")
+        }
+    });
+    let env = Env::new("", say);
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "Get ready");
+    wait_for_reply(&mut app, &view, "the first turn", "Ready for a paste.");
+
+    let paste = format!("!printf paste-bang > paste-bang-ran\n{}# pasted-last-line", "# comment\n".repeat(12));
+    app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string(paste));
+    app.press("cmd-v");
+    app.wait_for("the paste marker", |app| {
+        app.vcx.read_entity(&view, |v, cx| v.composer_text(cx).starts_with("[Paste #"))
+    });
+    app.press("enter");
+    wait_for_reply(&mut app, &view, "the pasted bang as a prompt", "I received the pasted command as text.");
+    assert!(!env.work.join("paste-bang-ran").exists());
+
+    send(&mut app, "!printf typed-bang > typed-bang-ran");
+    app.wait_for("the typed bash command to write its file", |_| {
+        std::fs::read_to_string(env.work.join("typed-bang-ran")).is_ok_and(|s| s == "typed-bang")
+    });
+}
+
+#[gpui::test]
+fn a_large_paste_spills_privately_on_the_host_only_when_sent(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => panic!("read {}: {e}", dir.display()),
+        };
+        let mut files_here = Vec::new();
+        for entry in entries {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            if ty.is_dir() {
+                files_here.extend(files(&entry.path()));
+            } else if ty.is_file() {
+                files_here.push(entry.path());
+            }
+        }
+        files_here.sort_unstable();
+        files_here
+    }
+
+    let prompt = Arc::new(Mutex::new(String::new()));
+    let received = prompt.clone();
+    let say: Say = Arc::new(move |body| {
+        if is_title_request(body) {
+            text_reply("Review a paste")
+        } else if body.contains("Analyze this pasted log:") {
+            *received.lock().unwrap() = body.to_owned();
+            text_reply("I received the prompt for the pasted log.")
+        } else {
+            text_reply("Ready for a paste.")
+        }
+    });
+    let _env = Env::new("[paste]\nauto_file_threshold = 12\n", say);
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "Get ready");
+    wait_for_reply(&mut app, &view, "the first turn", "Ready for a paste.");
+    let root = app.vcx.read_entity(&view, |v, _| PathBuf::from(v.agent().status.local_dir.as_ref().unwrap()));
+    let before = files(&root);
+
+    let data = (1..=24).map(|n| format!("fixture-paste-log-line {n}")).collect::<Vec<_>>().join("\n");
+    app.type_text("Analyze this pasted log: ");
+    app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string(data.clone()));
+    app.press("cmd-v");
+    app.wait_for("the unsent paste marker", |app| {
+        app.vcx.read_entity(&view, |v, cx| v.composer_text(cx).starts_with("Analyze this pasted log: [Paste #"))
+    });
+    assert_eq!(files(&root), before, "pasting alone must not write a file on the host");
+    assert!(prompt.lock().unwrap().is_empty());
+    app.press("enter");
+    wait_for_reply(&mut app, &view, "the host-backed paste prompt", "I received the prompt for the pasted log.");
+
+    let paste = files(&root)
+        .into_iter()
+        .find(|f| !before.contains(f) && std::fs::read_to_string(f).is_ok_and(|contents| contents == data))
+        .expect("the host stored the exact paste");
+    assert_eq!(std::fs::metadata(&paste).unwrap().permissions().mode() & 0o777, 0o600);
+    let prompt = prompt.lock().unwrap();
+    assert!(prompt.contains(paste.file_name().unwrap().to_str().unwrap()), "the model sees the private file name");
+    assert!(!prompt.contains("fixture-paste-log-line"), "the model does not see the paste inline");
+}
+
+#[gpui::test]
+fn a_reply_file_reference_reads_from_the_original_host_directory_after_cd(cx: &mut TestAppContext) {
+    let say: Say = Arc::new(|body| {
+        text_reply(if is_title_request(body) { "Locate source" } else { "Check `src/missing.rs:27` for the summary." })
+    });
+    let env = Env::new("", say);
+    std::fs::create_dir(env.work.path().join("other")).unwrap();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "Where is the summary?");
+    app.wait_for("the file position in the reply", |app| {
+        app.vcx.read_entity(&view, |v, _| !v.running()) && app.bounds("markdown-file-reference").is_some()
+    });
+    let path = app.vcx.read_entity(&view, |v, _| v.cwd().join("src/missing.rs"));
+    send(&mut app, "/cd other");
+    app.wait_for("the agent to change its working directory", |app| {
+        app.vcx.read_entity(&view, |v, _| v.cwd().ends_with("other")) && app.bounds("markdown-file-reference").is_some()
+    });
+    app.click("markdown-file-reference");
+    app.wait_for("the host reports the missing file by full path", |app| {
+        app.vcx.read_entity(&view, |v, _| {
+            v.agent().entries().iter().any(|entry| {
+                matches!(&entry.block, mu_front::block::Block::Error { text } if text.contains(path.to_str().unwrap()))
+            })
+        })
+    });
+}
+
+#[gpui::test]
 fn a_pasted_picture_is_sent_shown_as_a_thumbnail_and_opens_like_quick_look(cx: &mut TestAppContext) {
     let _env = env();
     let mut app = App::launch(cx);

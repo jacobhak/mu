@@ -28,6 +28,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 /// Test-server knobs and observations, shared between the middleware and the test.
 #[derive(Default)]
 struct Shared {
+    /// Overrides the advertised authorization endpoint.
+    authorization_endpoint: Mutex<Option<String>>,
     /// When set, POSTs without `Authorization: Bearer <this>` get a 401 with a challenge.
     accept_token: Mutex<Option<String>>,
     /// Authorization header of every POST, `-` when absent.
@@ -71,11 +73,12 @@ fn origin(headers: &HeaderMap) -> String {
     format!("http://{}", headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("127.0.0.1"))
 }
 
-async fn oauth_metadata(headers: HeaderMap) -> axum::Json<Value> {
+async fn oauth_metadata(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> axum::Json<Value> {
     let o = origin(&headers);
+    let authorize = shared.authorization_endpoint.lock().unwrap().clone();
     axum::Json(json!({
         "issuer": o,
-        "authorization_endpoint": format!("{o}/authorize"),
+        "authorization_endpoint": authorize.unwrap_or_else(|| format!("{o}/authorize")),
         "token_endpoint": format!("{o}/token"),
         "registration_endpoint": format!("{o}/register"),
         "response_types_supported": ["code"],
@@ -490,6 +493,43 @@ async fn login_accepts_a_pasted_redirect_url() {
     assert_eq!(h.puts.len(), 1);
     let (status, stderr) = h.finish().await;
     assert!(status.success(), "exit {status}: {stderr}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn login_refuses_an_authorization_url_that_is_not_http_or_https() {
+    for (endpoint, scheme) in [
+        ("file:///etc/passwd", "file:"),
+        ("javascript:alert(1)", "javascript:"),
+        ("ms-settings:privacy", "ms-settings:"),
+    ] {
+        let shared = Arc::new(Shared::default());
+        *shared.authorization_endpoint.lock().unwrap() = Some(endpoint.into());
+        let url = start_server(shared).await;
+        let mut h = spawn_login(&url).await;
+
+        let done = finish_login(&mut h, async |_, link| panic!("the link was sent to the host: {link}")).await;
+        let error = done["error"].as_str().unwrap_or_default();
+        assert!(error.contains(&format!("must use http or https, not {scheme}")), "{endpoint}: {done}");
+        assert!(h.puts.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn login_sends_an_https_authorization_url_to_the_host() {
+    let shared = Arc::new(Shared::default());
+    *shared.authorization_endpoint.lock().unwrap() = Some("https://auth.example/authorize".into());
+    let url = start_server(shared).await;
+    let mut h = spawn_login(&url).await;
+
+    loop {
+        let v = h.next_message().await.expect("a sign-in link");
+        assert_ne!(v["method"], "login/done", "{v}");
+        if v["method"] == "login/url" {
+            let link = v["params"]["url"].as_str().unwrap();
+            assert!(link.starts_with("https://auth.example/authorize?"), "{link}");
+            break;
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

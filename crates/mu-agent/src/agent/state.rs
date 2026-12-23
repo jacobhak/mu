@@ -69,6 +69,8 @@ pub struct RunConfig {
     pub cost_cap: f64,
     /// Whether the wrap-up notice is injected when the budget is crossed.
     pub budget_notice: bool,
+    /// Whether to coordinate the first request with sibling subagents that share its cache prefix.
+    pub prompt_cache_fanout: bool,
     /// A headless `mu plan` run: the active mode's headless note is added to its prompt.
     pub headless_modes: bool,
     /// A subagent's tool-experiment arm, from its parent; `Some(None)` keeps it out of the test.
@@ -229,4 +231,6 @@ pub(super) struct Memo {
     pub(super) messages: RefCell<Option<MessagesKey>>,
     /// The prefix of the last request sent, for telling whether the next one hits the prompt cache.
     pub(super) sent_prefix: Option<PrefixKey>,
+    /// Images left out of earlier requests, per model.
+    pub(super) image_evictions: mu_provider::provider::image_budget::ImageEvictions,
 }

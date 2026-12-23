@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -57,8 +58,7 @@ pub enum Action {
     Suspend,
     Resume,
     Send {
-        text: String,
-        images: Vec<Image>,
+        input: UserInput,
         steer: bool,
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -163,6 +163,10 @@ const MAX_ROWS: usize = 5000;
 const MAX_OPEN_CALLS: usize = 256;
 const MAX_ROW_BYTES: usize = 256 << 10;
 pub const MAX_PROMPT_BYTES: usize = 64 << 10;
+const MAX_PASTE_RANGES: usize = 1024;
+// A single draft must fit back through MAX_FRAME on take-back, including its envelope and image blob references.
+const PASTE_FRAME_OVERHEAD: usize = 512;
+const PASTE_FRAME_ERROR: &str = "message won't fit the 4 MiB connection limit; split the paste or remove attachments";
 const TRANSCRIPT_BYTES: usize = 2 << 20;
 pub(crate) const IMAGE_MAX: usize = 5 << 20;
 /// Every snapshot copies the inline images, so only small ones travel in it, the newest first; the rest are loaded
@@ -180,6 +184,62 @@ const MAX_TODO_TASKS: usize = 50;
 const MAX_QUEUE: usize = 50;
 const OLDER_NOT_SHOWN: &str =
     "Older history is not shown: this device keeps a bounded transcript. Read it from another client.";
+
+fn validate_prompt_text(text: &str, pasted: &[Range<usize>]) -> Result<(), &'static str> {
+    if !pasted.is_empty() && text.len() > MAX_FRAME {
+        return Err(PASTE_FRAME_ERROR);
+    }
+    if pasted.len() > MAX_PASTE_RANGES {
+        return Err("too many pasted blocks in one message");
+    }
+    let mut previous = 0;
+    let mut inline = text.len();
+    for range in pasted {
+        if range.start < previous || range.start >= range.end || text.get(range.clone()).is_none() {
+            return Err("invalid pasted text range");
+        }
+        previous = range.end;
+        inline -= range.len();
+    }
+    if inline > MAX_PROMPT_BYTES {
+        return Err("text outside pasted blocks exceeds 64 KiB");
+    }
+    Ok(())
+}
+
+fn validate_paste_frame(input: &UserInput) -> Result<(), &'static str> {
+    if input.pasted.is_empty() {
+        return Ok(());
+    }
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.checked_sub(buf.len()).ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(MAX_FRAME - PASTE_FRAME_OVERHEAD), input).map_err(|_| PASTE_FRAME_ERROR)
+}
+
+fn typed_bash(input: &UserInput) -> Option<Command> {
+    if input.literal
+        || !input.pasted.is_empty()
+        || !input.images.is_empty()
+        || input.text.contains(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'])
+    {
+        return None;
+    }
+    let text = input.text.trim().strip_prefix('!')?;
+    let (cmd, include) = match text.strip_prefix('!') {
+        Some(cmd) => (cmd.trim(), false),
+        None => (text.trim(), true),
+    };
+    (!cmd.is_empty()).then(|| Command::Bash { cmd: cmd.into(), include })
+}
 
 /// Each call opens a new agent channel and writes the supplied hello as its first line.
 pub(crate) async fn run<S, F, Fut>(
@@ -1118,16 +1178,26 @@ impl Model {
         self.open = false;
         let mut text = text.into();
         truncate(&mut text);
-        self.bytes += text.len();
-        self.rows.push(Row::text(role, text));
+        let mut row = Row::text(role, text);
+        if role == "assistant" && self.cwd.starts_with('/') {
+            row.source_cwd = Some(self.cwd.clone());
+        }
+        self.bytes += row.weight();
+        self.rows.push(row);
         self.trim();
     }
 
     fn restore_draft(&mut self, input: UserInput) {
+        let pasted = if input.command.is_none() && validate_prompt_text(&input.text, &input.pasted).is_ok() {
+            input.pasted.into_iter().map(|r| crate::PasteRange { start: r.start as u32, end: r.end as u32 }).collect()
+        } else {
+            Vec::new()
+        };
         self.last_draft += 1;
         self.restored_drafts.push(crate::RestoredDraft {
             id: self.last_draft,
             text: input.command.unwrap_or(input.text),
+            pasted,
             images: input
                 .images
                 .into_iter()
@@ -1304,9 +1374,9 @@ impl Model {
     fn action(&mut self, action: Action) -> Vec<ClientLine> {
         let line = match action {
             #[cfg(test)]
-            Action::Prompt(text) => self.message(text, Vec::new(), false),
-            Action::Send { text, images, steer, reply } => {
-                let line = self.message(text, images, steer);
+            Action::Prompt(text) => self.message(UserInput { text, literal: true, ..Default::default() }, false),
+            Action::Send { input, steer, reply } => {
+                let line = self.message(input, steer);
                 let _ = reply.send(line.as_ref().map(|_| ()).ok_or_else(|| self.status()));
                 line
             }
@@ -1626,12 +1696,16 @@ impl Model {
     }
 
     fn snapshot_blocks(&mut self, blocks: Vec<Vec<AgentEvent>>) {
+        let live_cwd = self.cwd.clone();
         for block in blocks {
             self.open = false;
             for e in block {
                 self.event(e);
             }
         }
+        // A historical cwd can label the page's replies but must not change the live directory.
+        self.open &= self.cwd == live_cwd;
+        self.cwd = live_cwd;
     }
 
     /// Keeps a live event of a call that has no row, for the older snapshot page that may hold it.
@@ -1762,11 +1836,12 @@ impl Model {
         }
     }
 
-    fn message(&mut self, text: String, images: Vec<Image>, steer: bool) -> Option<ClientLine> {
-        let refuse = if text.trim().is_empty() && images.is_empty() {
+    fn message(&mut self, input: UserInput, steer: bool) -> Option<ClientLine> {
+        let text = &input.text;
+        let refuse = if text.trim().is_empty() && input.images.is_empty() {
             Some("empty prompt")
-        } else if text.len() > MAX_PROMPT_BYTES {
-            Some("prompt too large")
+        } else if let Err(why) = validate_prompt_text(text, &input.pasted).and_then(|()| validate_paste_frame(&input)) {
+            Some(why)
         } else if self.link == Link::Paused {
             Some("the app is in the background")
         } else if matches!(self.link, Link::Reconnecting { .. }) && !self.ready {
@@ -1782,10 +1857,13 @@ impl Model {
             self.note = Some(format!("not sent: {why}"));
             return None;
         }
+        if let Some(command) = typed_bash(&input) {
+            self.note = None;
+            return Some(ClientLine::Command(WireCommand::Command(command)));
+        }
         self.last_id += 1;
         let id = self.last_id;
-        let shown = if text.trim().is_empty() { format!("[{} image(s)]", images.len()) } else { text.clone() };
-        let input = UserInput { text, images, command: None };
+        let shown = if text.trim().is_empty() { format!("[{} image(s)]", input.images.len()) } else { text.clone() };
         let kind = match (self.running, steer) {
             (false, _) => Kind::Prompt,
             (true, true) => Kind::Steer,
@@ -2051,7 +2129,13 @@ impl Model {
                     self.restore_draft(input);
                 }
             }
-            AgentEvent::Cwd(path) => self.cwd = path.to_string_lossy().into_owned(),
+            AgentEvent::Cwd(path) => {
+                let cwd = path.to_string_lossy();
+                if self.cwd.as_str() != cwd.as_ref() {
+                    self.open = false;
+                    self.cwd = cwd.into_owned();
+                }
+            }
             AgentEvent::Jobs(jobs) => {
                 fn subagents(list: &[SubagentStatus]) -> Vec<(&Option<PathBuf>, &mu_base::events::SubagentState)> {
                     list.iter()
@@ -2260,6 +2344,8 @@ impl Model {
             AgentEvent::TurnFailed => {}
             AgentEvent::Rewound => {}
             AgentEvent::To { .. } => {}
+            // Only a headless subagent run sends these, to its parent.
+            AgentEvent::ClaimCacheHead { .. } | AgentEvent::CacheHeadSettled { .. } => {}
         }
         Flow::Go
     }
@@ -2512,8 +2598,12 @@ mod tests {
         }
 
         async fn send(&self, text: &str, images: Vec<Image>, steer: bool) -> Result<(), String> {
+            self.send_input(UserInput { text: text.into(), images, literal: true, ..Default::default() }, steer).await
+        }
+
+        async fn send_input(&self, input: UserInput, steer: bool) -> Result<(), String> {
             let (reply, result) = oneshot::channel();
-            self.act(Action::Send { text: text.into(), images, steer, reply }).await;
+            self.act(Action::Send { input, steer, reply }).await;
             result.await.unwrap()
         }
 
@@ -2747,6 +2837,37 @@ mod tests {
         let page = SnapshotPage { blocks: vec![block], earlier: None, preview: None };
         rig.agent.send(AgentLine::HostReply { id, result: Ok(serde_json::to_value(page).unwrap()) }).await;
         within(result).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relative_source_references_keep_their_cwd_after_cd_and_paging() {
+        let mut rig = Rig::start(false).await;
+        let reference = || AgentEvent::Text("src/main.rs:6".into());
+        rig.agent.hello_as(SNAPSHOT_WIRE, None).await;
+        rig.agent.event(AgentEvent::Cwd("/first".into())).await;
+        rig.agent.snapshot(vec![vec![AgentEvent::Cwd("/stored".into()), reference()]], Some("snapshot:e1")).await;
+        rig.agent.control().await;
+        let s = rig.until(|s| s.ready).await;
+        assert_eq!(s.cwd, "/first", "the snapshot must not change the live directory");
+
+        rig.agent.event(reference()).await;
+        rig.agent.event(AgentEvent::BlockEnd).await;
+        rig.agent.event(AgentEvent::Cwd("/second".into())).await;
+        rig.agent.event(reference()).await;
+        rig.until(|s| s.rows.len() == 3).await;
+        page_back(&mut rig, vec![AgentEvent::Cwd("/earlier".into()), reference()]).await;
+        let s = rig.state.borrow().clone();
+        let paths: Vec<_> = s
+            .rows
+            .iter()
+            .map(|r| {
+                assert_eq!(r.text, "src/main.rs:6");
+                let cwd = r.source_cwd.as_deref().unwrap_or(&s.cwd);
+                crate::highlight::preview_path("src/main.rs".into(), cwd.into()).unwrap()
+            })
+            .collect();
+        assert_eq!(paths, ["/earlier/src/main.rs", "/stored/src/main.rs", "/first/src/main.rs", "/second/src/main.rs"]);
+        assert_eq!(s.cwd, "/second", "paging back does not change the live directory");
     }
 
     fn only_tool(s: &Snapshot) -> &ToolRun {
@@ -3083,6 +3204,97 @@ mod tests {
         drop(rig.actions);
         assert!(matches!(rig.agent.recv().await, ClientLine::Detach));
         within(rig.done).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn typed_bang_runs_bash_but_literal_and_multiline_bang_send_prompts() {
+        let mut rig = Rig::ready().await;
+        for (text, include) in [("!printf hello", true), ("!!printf hello", false)] {
+            rig.send_input(text.into(), true).await.unwrap();
+            let ClientLine::Command(WireCommand::Command(Command::Bash { cmd, include: sent })) =
+                rig.agent.recv().await
+            else {
+                panic!("typed bang did not send Bash");
+            };
+            assert_eq!(cmd, "printf hello");
+            assert_eq!(sent, include);
+        }
+        for input in [
+            UserInput { text: "!!printf hello".into(), literal: true, ..Default::default() },
+            UserInput::from("!printf hello\nprintf again"),
+        ] {
+            let text = input.text.clone();
+            rig.send_input(input, true).await.unwrap();
+            let ClientLine::Message { command: Command::Prompt(sent), .. } = rig.agent.recv().await else {
+                panic!("literal or multiline bang did not send a prompt");
+            };
+            assert_eq!(sent.text, text);
+        }
+    }
+
+    fn pasted_input(text: String) -> UserInput {
+        UserInput { pasted: std::iter::once(0..text.len()).collect(), text, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_large_bang_paste_sends_its_utf8_span_in_a_prompt() {
+        let line = format!("{}é\n", "x".repeat(99));
+        let block = format!("!!{}", line.repeat(2001));
+        let text = format!("{block}End of log");
+        for wire in [50, 51] {
+            let mut rig = Rig::start(false).await;
+            rig.agent.hello_as(wire, Some("paste-test")).await;
+            rig.agent.control().await;
+            rig.until(|s| s.ready).await;
+            let mut input = pasted_input(block.clone());
+            input.text = text.clone();
+            rig.send_input(input, true).await.unwrap();
+            let ClientLine::Message { command: Command::Prompt(sent), .. } = rig.agent.recv().await else {
+                panic!("paste was not a prompt on wire {wire}");
+            };
+            assert_eq!(sent.text, text);
+            assert_eq!(sent.pasted.as_slice(), std::slice::from_ref(&(0..block.len())));
+        }
+    }
+
+    #[test]
+    fn prompt_size_validation_keeps_inline_text_and_paste_ranges_bounded() {
+        let block = "é".repeat(MAX_PROMPT_BYTES / 2 + 1);
+        assert!(validate_prompt_text(&block, &[]).is_err());
+        assert!(validate_prompt_text(&block, std::slice::from_ref(&(0..2))).is_ok());
+        assert!(validate_prompt_text(&block, std::slice::from_ref(&(1..block.len()))).is_err());
+        assert!(validate_prompt_text(&block, &[0..4, 2..block.len()]).is_err());
+        assert!(validate_prompt_text(&block, std::slice::from_ref(&(0..block.len() + 1))).is_err());
+        assert!(validate_prompt_text(&block, std::slice::from_ref(&(0..block.len()))).is_ok());
+        let spans: Vec<_> = (0..=MAX_PASTE_RANGES).map(|i| i * 2..(i + 1) * 2).collect();
+        assert!(validate_prompt_text(&block, &spans).is_err());
+        let too_large = pasted_input("x".repeat(MAX_FRAME + 1));
+        assert_eq!(validate_prompt_text(&too_large.text, &too_large.pasted), Err(PASTE_FRAME_ERROR));
+    }
+
+    #[test]
+    fn pasted_frame_budget_accounts_for_json_escaping_and_images() {
+        let mut model = Model::new();
+        model.ready = true;
+        model.control = true;
+        let near_limit = pasted_input("x".repeat(MAX_FRAME - PASTE_FRAME_OVERHEAD - 128));
+        let line = model.message(near_limit.clone(), false).unwrap();
+        assert!(to_line(&line).len() < MAX_FRAME);
+        let end = near_limit.text.len() as u32;
+        let taken =
+            AgentLine::Event(WireEvent::Event(AgentEvent::QueueTaken { id: u64::MAX, input: Some(near_limit) }));
+        let frame = to_line(&taken);
+        assert!(frame.len() <= MAX_FRAME);
+        model.agent_line(decode(frame.as_bytes()).unwrap()).unwrap();
+        assert_eq!(model.snapshot().restored_drafts[0].pasted, [crate::PasteRange { start: 0, end }]);
+
+        let mut escaped = pasted_input("\u{1b}".repeat(300 << 10));
+        assert!(model.message(escaped.clone(), false).is_some());
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(2 << 20, 0);
+        escaped.images = requests::encode_images(vec![png]).unwrap();
+        assert!(model.message(escaped, false).is_none());
+        assert!(model.status().contains(PASTE_FRAME_ERROR));
     }
 
     #[tokio::test]

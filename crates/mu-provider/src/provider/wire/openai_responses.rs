@@ -10,12 +10,58 @@ use crate::auth::chatgpt;
 use crate::provider::retry;
 use crate::provider::sse::SseDecoder;
 use crate::provider::types::{Decoder, ProviderError, Request, StreamEvent};
-use mu_base::message::{Block, Message, StopReason, Usage, now_ms};
+use mu_base::config::CacheRetention;
+use mu_base::message::{Block, Message, SYSTEM_DYNAMIC_BOUNDARY, StopReason, Usage, now_ms};
 use mu_base::models::{ModelSpec, Thinking, ThinkingMode, clamp_effort, same_origin};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub struct Responses;
+pub struct Responses {
+    /// Custom endpoints do not receive OpenAI's cache breakpoint fields.
+    pub official: bool,
+    /// Requested lifetime of the shared prefix, not of the conversation.
+    pub retention: CacheRetention,
+}
+
+/// Shared cache breakpoints are supported with an OpenAI API key on GPT-5.6 or later, not with
+/// ChatGPT sign-in.
+pub fn shares_prompt_cache_head(model: &ModelSpec) -> bool {
+    model.native && model.provider == "openai" && gpt_version(&model.wire_id).is_some_and(|v| v >= (5, 6))
+}
+
+fn gpt_version(id: &str) -> Option<(u32, u32)> {
+    let version = id.strip_prefix("gpt-")?.split('-').next()?;
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Marks the static part of the system prompt as the cached head, sends the rest after it, and drops
+/// the per-session key, which would keep other sessions from reading the head.
+fn share_head(body: &mut Value, system: &str, retention: CacheRetention) {
+    if let Some(map) = body.as_object_mut() {
+        map.remove("prompt_cache_key");
+    }
+    if system.is_empty() {
+        return;
+    }
+    let (head, rest) = system.split_once(SYSTEM_DYNAMIC_BOUNDARY).unwrap_or((system, ""));
+    let mut mark = json!({"mode":"explicit"});
+    // Only the head: a longer lifetime for conversation writes costs twice as much.
+    if retention == CacheRetention::Long {
+        mark["ttl"] = json!("12h");
+    }
+    body["input"][0] = developer(head);
+    body["input"][0]["content"][0]["prompt_cache_breakpoint"] = mark;
+    if let Some(input) = body["input"].as_array_mut()
+        && !rest.trim().is_empty()
+    {
+        input.insert(1, developer(rest.trim_start()));
+    }
+}
+
+fn developer(text: &str) -> Value {
+    json!({"role":"developer","content":[{"type":"input_text","text":text}]})
+}
 
 impl WireFormat for Responses {
     fn url(&self, base: &str) -> String {
@@ -34,7 +80,11 @@ impl WireFormat for Responses {
     }
 
     fn body(&self, req: &Request) -> Value {
-        body(req)
+        let mut body = body(req);
+        if self.official && shares_prompt_cache_head(req.model) {
+            share_head(&mut body, req.system, self.retention);
+        }
+        body
     }
 
     fn decoder(&self, req: &Request) -> Box<dyn Decoder> {
@@ -59,7 +109,7 @@ pub fn body(req: &Request) -> Value {
     // GPT-6.2+ places top-level `instructions` after `input` and bills it uncached on every call;
     // a leading `developer` message in `input` is cached across turns and accepted by the ChatGPT plan.
     if !req.system.is_empty() {
-        input.push(json!({"role":"developer","content":[{"type":"input_text","text":req.system}]}));
+        input.push(developer(&req.system.replace(SYSTEM_DYNAMIC_BOUNDARY, "")));
     }
     input.extend(to_wire(req.messages, req.model));
     let mut body = json!({
@@ -480,10 +530,10 @@ fn stream_failure(code: &str, msg: &str, param: &str) -> ProviderError {
     if let Some((retryable, text)) = retry::chatgpt_text(code, msg, param) {
         return retry::classify(text, None, retryable, false);
     }
-    let retryable = matches!(code, "rate_limit_exceeded" | "server_error");
+    let retryable = matches!(code, "rate_limit_exceeded" | "server_error") || retry::stream_drop(code, msg);
     let overflow = code == "context_length_exceeded";
     let text = if retryable || overflow {
-        msg.into()
+        retry::name_drop(code, msg)
     } else {
         format!("{}: {msg}", if code.is_empty() { "unknown" } else { code })
     };
@@ -523,12 +573,15 @@ mod tests {
         decoder: Box<dyn Decoder>,
     }
 
+    const PROXIED: Responses = Responses { official: false, retention: CacheRetention::Short };
+    const OFFICIAL: Responses = Responses { official: true, retention: CacheRetention::Short };
+
     fn wire(req: &Request, route: &Route) -> Result<Built, ProviderError> {
         Ok(Built {
-            url: Responses.url(&route.base),
-            headers: Responses.headers(req),
-            body: Responses.body(req),
-            decoder: Responses.decoder(req),
+            url: PROXIED.url(&route.base),
+            headers: PROXIED.headers(req),
+            body: PROXIED.body(req),
+            decoder: PROXIED.decoder(req),
         })
     }
 
@@ -605,6 +658,50 @@ mod tests {
     }
 
     #[test]
+    fn gpt_5_6_shares_its_system_prompt_head_on_openais_endpoint_only() {
+        let msgs = [Message::user("hi")];
+        let sent = |id: &str, official: bool| {
+            let m = ModelSpec { wire_id: id.into(), ..model(true) };
+            Responses { official, ..PROXIED }.body(&request(&m, Thinking::High, &msgs, &[]))
+        };
+        for id in ["gpt-5.6", "gpt-5.6-sol", "gpt-6-astra", "gpt-6.3-astra"] {
+            let body = sent(id, true);
+            assert!(body.get("prompt_cache_key").is_none(), "{body}");
+            assert_eq!(body["input"][0]["content"][0]["prompt_cache_breakpoint"], json!({"mode":"explicit"}));
+            assert!(body["input"][1]["content"][0].get("prompt_cache_breakpoint").is_none(), "{body}");
+        }
+        for (id, official) in [("gpt-5.5", true), ("gpt-4o", true), ("gpt-image-2", true), ("gpt-5.6", false)] {
+            let body = sent(id, official);
+            assert_eq!(body["prompt_cache_key"], "sess-1", "{id}");
+            assert!(!body.to_string().contains("prompt_cache_breakpoint"), "{body}");
+        }
+        let plan = ModelSpec { wire_id: "gpt-6-sol".into(), provider: chatgpt::PROVIDER_ID.into(), ..model(true) };
+        assert!(!shares_prompt_cache_head(&plan), "the ChatGPT plan keeps its per-session affinity");
+    }
+
+    #[test]
+    fn only_the_static_head_is_marked_and_only_it_gets_the_long_lifetime() {
+        let msgs = [Message::user("hi")];
+        let m = ModelSpec { wire_id: "gpt-6-sol".into(), ..model(true) };
+        let system = format!("rules\n\n{SYSTEM_DYNAMIC_BOUNDARY}\n\ncwd: /a");
+        let req = Request { system: &system, ..request(&m, Thinking::High, &msgs, &[]) };
+        for (retention, mark) in [
+            (CacheRetention::Short, json!({"mode":"explicit"})),
+            (CacheRetention::Long, json!({"mode":"explicit","ttl":"12h"})),
+        ] {
+            let body = Responses { official: true, retention }.body(&req);
+            assert_eq!(body["input"][0]["content"][0]["text"], "rules\n\n");
+            assert_eq!(body["input"][0]["content"][0]["prompt_cache_breakpoint"], mark);
+            assert_eq!(body["input"][1], developer("cwd: /a"));
+            assert_eq!(body.to_string().matches("prompt_cache_breakpoint").count(), 1, "{body}");
+            assert!(body.get("prompt_cache_options").is_none(), "the conversation keeps the default lifetime");
+        }
+        // Anywhere else the two parts go as one message, without the marker.
+        let body = PROXIED.body(&req);
+        assert_eq!(body["input"][0], developer("rules\n\n\n\ncwd: /a"));
+    }
+
+    #[test]
     fn golden_body_reasoning_with_tools_and_session() {
         let m = model(true);
         let msgs = [Message::user("hi")];
@@ -655,13 +752,13 @@ mod tests {
         let tools = [read_tool()];
         let req = request(&m, Thinking::High, &msgs, &tools);
         let b = body(&req);
-        assert_eq!(Responses.headers(&req), vec![("session_id", "sess-1".to_string())]);
+        assert_eq!(OFFICIAL.headers(&req), vec![("session_id", "sess-1".to_string())]);
         let mut no_sid = request(&m, Thinking::High, &msgs, &tools);
         no_sid.session_id = None;
-        assert!(Responses.headers(&no_sid).is_empty());
+        assert!(OFFICIAL.headers(&no_sid).is_empty());
         let mut empty_sid = request(&m, Thinking::High, &msgs, &tools);
         empty_sid.session_id = Some("");
-        assert!(Responses.headers(&empty_sid).is_empty());
+        assert!(OFFICIAL.headers(&empty_sid).is_empty());
         assert!(b.get("max_output_tokens").is_none(), "{b}");
         assert!(b.get("instructions").is_none(), "{b}");
         assert_eq!(b["input"][0], json!({"role":"developer","content":[{"type":"input_text","text":"sys"}]}));
@@ -682,7 +779,7 @@ mod tests {
         let api_model = model(true);
         let api_req = request(&api_model, Thinking::High, &msgs, &[]);
         assert!(body(&api_req).get("max_output_tokens").is_some());
-        assert!(Responses.headers(&api_req).is_empty());
+        assert!(OFFICIAL.headers(&api_req).is_empty());
     }
 
     #[test]
@@ -707,7 +804,7 @@ mod tests {
             Message::user_input(&mu_base::message::UserInput {
                 text: "look".into(),
                 images: vec![img.clone()],
-                command: None,
+                ..Default::default()
             }),
             assistant(
                 vec![Block::ToolCall { id: "call_1|fc_1".into(), name: "read".into(), arguments: json!({"path":"a"}) }],
@@ -971,6 +1068,8 @@ mod tests {
         };
         assert!(matches!(class("rate_limit_exceeded"), ProviderError::RateLimit { .. }));
         assert!(matches!(class("server_error"), ProviderError::Retryable { .. }));
+        assert!(matches!(class("upstream_stream_truncated"), ProviderError::Retryable { .. }));
+        assert!(matches!(class("upstream_http2_stream_error"), ProviderError::Retryable { .. }));
         assert!(matches!(class("context_length_exceeded"), ProviderError::Overflow(_)));
         let fatal = class("invalid_prompt");
         assert!(matches!(&fatal, ProviderError::Fatal(m) if m.as_str() == "invalid_prompt: m"), "{fatal:?}");

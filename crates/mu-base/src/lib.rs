@@ -5,6 +5,7 @@ pub mod artifact;
 pub mod ask_nudge;
 pub mod auth;
 pub mod catchup;
+pub mod cgroup;
 pub mod chart;
 pub mod chatgpt;
 pub mod config;

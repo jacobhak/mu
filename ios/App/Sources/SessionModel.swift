@@ -41,7 +41,7 @@ struct SavedTranscript {
 
 /// Session state kept in memory while switching panes.
 final class DraftStore {
-    private var texts: [SessionKey: String] = [:]
+    private var texts: [SessionKey: ComposerDraft] = [:]
     private var anchors: [SessionKey: ReadingAnchor] = [:]
     private var transcripts: [(key: SessionKey, value: SavedTranscript)] = []
 
@@ -59,9 +59,9 @@ final class DraftStore {
     var recovered: [SessionKey: [RestoredDraft]] = [:]
     var attachments: [SessionKey: [Attachment]] = [:]
 
-    subscript(key: SessionKey) -> String {
-        get { texts[key] ?? "" }
-        set { texts[key] = newValue.isEmpty ? nil : newValue }
+    subscript(key: SessionKey) -> ComposerDraft {
+        get { texts[key] ?? ComposerDraft() }
+        set { texts[key] = newValue.text.isEmpty ? nil : newValue }
     }
 
     func reading(_ key: SessionKey) -> ReadingAnchor? { anchors[key] }

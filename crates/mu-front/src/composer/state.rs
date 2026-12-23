@@ -17,7 +17,6 @@ use crate::host::complete::{self, Entry};
 use crate::keymap::Keymap;
 use crate::keys::{Key, KeyCode};
 
-const PASTE_MAX_LINES: usize = 10;
 const PASTE_MAX_CHARS: usize = 1000;
 /// First of the private-use chars that stand for pasted blocks in the text, so a block is one
 /// char: the cursor cannot enter it and one delete removes it (review B7).
@@ -242,6 +241,21 @@ impl Composer {
     /// The text with pasted blocks expanded.
     fn expanded_text(&self, f: &impl Field) -> String {
         self.swap_tokens(&f.text(), true)
+    }
+
+    /// Draft text and the provenance of each still-present paste token, without recording history.
+    pub fn draft_input(&self, raw: &str) -> UserInput {
+        let mut input = UserInput::default();
+        for c in raw.chars() {
+            if let Some(paste) = self.pastes.iter().find(|p| p.token == c) {
+                let start = input.text.len();
+                input.text.push_str(&paste.content);
+                input.pasted.push(start..input.text.len());
+            } else {
+                input.text.push(c);
+            }
+        }
+        input
     }
 
     /// The typed text with paste markers expanded (a secret is never a marker; a command may be).
@@ -523,23 +537,42 @@ impl Composer {
             return Ok(());
         }
         let text = normalize_paste(s);
-        let lines = text.matches('\n').count() + 1;
-        let chars = text.chars().count();
-        if lines > PASTE_MAX_LINES || chars > PASTE_MAX_CHARS {
-            self.paste_count += 1;
-            let n = self.paste_count;
-            let token = char::from_u32(TOKEN_BASE + n as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
-            let marker = if lines > 1 {
-                format!("[Paste #{n}, +{} lines]", lines - 1)
-            } else {
-                format!("[Paste #{n}, {chars} chars]")
-            };
+        if text.contains('\n') || text.trim_start().starts_with('!') || text.chars().count() > PASTE_MAX_CHARS {
+            let token = self.register_paste(text);
             f.insert(&token.to_string());
-            self.pastes.push(Paste { token, marker, content: text });
         } else {
             f.insert(&text);
         }
         Ok(())
+    }
+
+    fn register_paste(&mut self, text: String) -> char {
+        self.paste_count += 1;
+        let n = self.paste_count;
+        let token = char::from_u32(TOKEN_BASE + n as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
+        let breaks = text.matches('\n').count();
+        let marker = if breaks > 0 {
+            format!("[Paste #{n}, +{breaks} lines]")
+        } else {
+            format!("[Paste #{n}, {} chars]", text.chars().count())
+        };
+        self.pastes.push(Paste { token, marker, content: text });
+        token
+    }
+
+    fn restore_pastes(&mut self, input: &UserInput) -> String {
+        if !input.valid_paste_ranges() || input.pasted.is_empty() {
+            return input.text.clone();
+        }
+        let mut text = String::new();
+        let mut at = 0;
+        for span in &input.pasted {
+            text.push_str(&input.text[at..span.start]);
+            text.push(self.register_paste(input.text[span.clone()].to_owned()));
+            at = span.end;
+        }
+        text.push_str(&input.text[at..]);
+        text
     }
 
     /// Replaces the buffer and keeps the cursor at the end. Paste and image markers still in the
@@ -572,17 +605,20 @@ impl Composer {
     /// Returns the buffer with paste markers expanded and the images whose markers survive, in
     /// order of first appearance; records the text in history and clears the composer.
     pub fn take_for_submit(&mut self, f: &mut impl Field) -> UserInput {
-        let text = self.expanded_text(f);
+        let raw = f.text();
+        let mut input = self.draft_input(&raw);
         let mut found: Vec<(usize, Image)> = std::mem::take(&mut self.images)
             .into_iter()
-            .filter_map(|(m, img)| text.find(&m).map(|at| (at, img)))
+            .filter_map(|(m, img)| raw.find(&m).map(|at| (at, img)))
             .collect();
         found.sort_by_key(|(at, _)| *at);
-        let mut images: Vec<Image> = found.into_iter().map(|(_, img)| img).collect();
-        images.append(&mut self.held);
-        self.push_history(&text);
+        input.images = found.into_iter().map(|(_, img)| img).collect();
+        input.images.append(&mut self.held);
+        if input.pasted.is_empty() {
+            self.push_history(&input.text);
+        }
         self.clear(f);
-        UserInput { text, images, command: None }
+        input
     }
 
     /// Keeps the image for submission: held beside the text when `hold_images` was asked for, else as an
@@ -606,11 +642,12 @@ impl Composer {
         if self.locked() {
             return Err(items);
         }
-        let mut text = self.text(f);
+        let mut text = f.text();
         let mut attached = Vec::new();
         for item in items {
+            let restored = self.restore_pastes(&item);
             if self.detached {
-                let t = without_image_markers(&item.text);
+                let t = without_image_markers(&restored);
                 self.held.extend(item.images);
                 if text.trim().is_empty() {
                     text = t;
@@ -622,23 +659,26 @@ impl Composer {
             let mut t = String::new();
             let mut at = 0;
             let mut images = item.images.into_iter();
-            for span in image_marker_spans(&item.text) {
+            for span in image_marker_spans(&restored) {
                 let Some(img) = images.next() else { break };
                 self.image_count += 1;
                 let marker = format!("[Image #{}]", self.image_count);
-                t.push_str(&item.text[at..span.start]);
+                t.push_str(&restored[at..span.start]);
                 t.push_str(&marker);
                 at = span.end;
                 attached.push((marker, img));
             }
-            t.push_str(&item.text[at..]);
+            t.push_str(&restored[at..]);
             if text.trim().is_empty() {
                 text = t;
             } else if !t.trim().is_empty() {
                 text = format!("{text}\n\n{t}");
             }
         }
-        self.set_text(&text, f);
+        self.browse = None;
+        self.ghost = None;
+        self.magic_space = false;
+        f.set(&text);
         self.images.extend(attached);
         Ok(())
     }
@@ -882,7 +922,7 @@ mod tests {
         let queued = UserInput {
             text: "see [Image #1] and [Image #2]".into(),
             images: vec![other.clone(), other.clone()],
-            command: None,
+            ..Default::default()
         };
         c.restore(vec![queued], &mut f).unwrap();
         assert_eq!(c.text(&f), "[Image #1]\n\nsee [Image #2] and [Image #3]");
@@ -956,7 +996,7 @@ mod tests {
         let queued = UserInput {
             text: "see [Image #1] and [Image #2]".into(),
             images: vec![other_png(), other_png()],
-            command: None,
+            ..Default::default()
         };
         c.restore(vec![queued], &mut f).unwrap();
         assert_eq!(c.text(&f), "see and");

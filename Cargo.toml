@@ -31,6 +31,7 @@ mu-tools = { path = "crates/mu-tools" }
 mu-tui = { path = "crates/mu-tui" }
 omp-edit = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }
 omp-shell = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }
+omp-builtins = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6", default-features = false }
 omp-diff = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }
 omp-xfs = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }
 omp-predict = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }

@@ -79,19 +79,29 @@ pub enum StreamEvent<'a> {
 
 #[derive(Debug, Clone)]
 pub enum ProviderError {
-    Retryable { msg: String, retry_after: Option<Duration> },
-    RateLimit { msg: String, retry_after: Option<Duration> },
+    Retryable {
+        msg: String,
+        retry_after: Option<Duration>,
+    },
+    RateLimit {
+        msg: String,
+        retry_after: Option<Duration>,
+    },
     Overflow(String),
     Fatal(String),
+    /// The stream was cut and the failover chain's next model should take over.
+    Dropped(String),
     Aborted,
 }
 
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Retryable { msg, .. } | Self::RateLimit { msg, .. } | Self::Overflow(msg) | Self::Fatal(msg) => {
-                f.write_str(msg)
-            }
+            Self::Retryable { msg, .. }
+            | Self::RateLimit { msg, .. }
+            | Self::Overflow(msg)
+            | Self::Fatal(msg)
+            | Self::Dropped(msg) => f.write_str(msg),
             Self::Aborted => f.write_str("aborted"),
         }
     }

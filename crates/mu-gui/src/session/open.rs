@@ -67,11 +67,28 @@ impl SessionView {
     /// `/open <path>`, or a row of the list `/open` shows: the path is the agent's machine's, relative to its
     /// working directory.
     pub(super) fn open_file(&mut self, arg: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let arg = arg.trim();
+        let path = without_line(arg);
+        let line = match arg[path.len()..].split(':').nth(1).map(str::parse::<u32>).transpose() {
+            Ok(line) => line.filter(|&n| n > 0),
+            Err(e) => return self.error(&format!("Invalid line number: {e}")),
+        };
+        self.open_file_at(path, line, None, window, cx);
+    }
+
+    pub(super) fn open_file_at(
+        &mut self,
+        arg: &str,
+        line: Option<u32>,
+        source_cwd: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.host.clone() else { return self.notice("Not connected: the file cannot be read") };
-        let arg = without_line(arg.trim());
         // gate: allow(swallowed-error) an unknown home leaves `~` unexpanded: the path then fails to read, and says so
         let home = PathBuf::from(self.agent.home().unwrap_or_default());
-        let path = mu_common::paths::expand_tilde(arg, &home).unwrap_or_else(|| self.cwd.join(arg));
+        let path =
+            mu_common::paths::expand_tilde(arg, &home).unwrap_or_else(|| source_cwd.unwrap_or(&self.cwd).join(arg));
         let args = ReadBytes { path: path.clone(), max: STREAM_FILE_MAX };
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -90,7 +107,7 @@ impl SessionView {
                 Err(e) => Err(format!("{}: {e}", path.display())),
             };
             ux::gone::update_in(&this, cx, |this, window, cx| match made {
-                Ok(copy) => this.show_copy(copy, window, cx),
+                Ok(copy) => this.show_copy(copy, line, window, cx),
                 Err(e) => {
                     this.error(&e);
                     cx.notify();
@@ -100,7 +117,7 @@ impl SessionView {
         .detach();
     }
 
-    fn show_copy(&mut self, copy: Copy, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_copy(&mut self, copy: Copy, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
         if copy.text {
             self.notice("Opened a copy; changes are not sent back");
             let run = RunChild {
@@ -109,7 +126,7 @@ impl SessionView {
                 cwd: None,
                 then: ChildThen::OpenCopy(copy.dir),
             };
-            return self.run_program(run, window, cx);
+            return self.run_program_at_line(run, line, window, cx);
         }
         let ext = copy.file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if NEVER_OPEN.contains(&ext.as_str()) {

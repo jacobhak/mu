@@ -43,9 +43,9 @@ impl Github {
     }
 
     /// Tells the service about the session on screen; cheap to call every frame.
-    pub(super) fn sync(&self, s: &StatusSnapshot, cwd: &Path) {
+    pub(super) fn sync(&self, s: &StatusSnapshot, local_cwd: Option<&Path>) {
         let repo = s.repo.as_deref().map(Repo::from);
-        self.scope.set_session(repo.clone(), Some(cwd.to_path_buf()));
+        self.scope.set_session(repo.clone(), local_cwd.map(Path::to_path_buf));
         let git = s.git.as_ref();
         self.service.watch(
             KEY,
@@ -81,6 +81,18 @@ impl Github {
 mod tests {
     use super::*;
     use mu_front::github::{ChecksRollup, Mergeable, PrState, PrSummary, ReviewDecision};
+
+    #[test]
+    fn remote_sessions_do_not_resolve_citations_on_the_terminal_machine() {
+        use mu_front::github::RefSource;
+        let github = Github::off();
+        let status = StatusSnapshot::default();
+        let path = Path::new("/repo");
+        github.sync(&status, Some(path));
+        assert_eq!(github.scope.dir().as_deref(), Some(path));
+        github.sync(&status, None);
+        assert_eq!(github.scope.dir(), None);
+    }
 
     #[test]
     fn pr_changes_ring_once_with_the_switch_on_and_are_not_replayed() {

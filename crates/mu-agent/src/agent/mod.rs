@@ -577,6 +577,15 @@ impl Agent {
     }
 
     pub fn system(&self) -> String {
+        self.build_system(false)
+    }
+
+    /// For providers with a shared prompt cache, put the cacheable prefix before the dynamic boundary.
+    pub(super) fn system_for(&self, model: &ModelSpec) -> String {
+        self.build_system(mu_provider::provider::shares_prompt_cache_head(model))
+    }
+
+    fn build_system(&self, split: bool) -> String {
         let mcp = self.ports.plugins.mcp_instructions();
         let roles = self.delegated_roles();
         let mode = self.active_mode().map(|m| {
@@ -587,7 +596,8 @@ impl Agent {
             }
             text
         });
-        let prompt = prompt::system_prompt(&PromptInput {
+        let build = if split { prompt::system_prompt_split } else { prompt::system_prompt };
+        let prompt = build(&PromptInput {
             model: &self.model.model.id,
             cwd: &self.cwd,
             ctx: &self.ctx,

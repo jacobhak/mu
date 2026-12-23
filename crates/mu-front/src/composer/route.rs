@@ -54,26 +54,32 @@ pub fn route(mut input: UserInput, cx: &RouteCx) -> Route {
     if cx.wizard && input.images.is_empty() {
         return Route::Wizard(input.text.trim().to_string());
     }
-    input.text = input.text.trim().to_string();
-    if input.text.is_empty() && input.images.is_empty() {
+    if input.pasted.is_empty() {
+        input.text = input.text.trim().to_string();
+    }
+    if input.text.trim().is_empty() && input.images.is_empty() && input.pasted.is_empty() {
         return Route::Nothing;
     }
     let mut observe = None;
     if input.images.is_empty() {
-        let t = input.text.as_str();
-        if !t.starts_with(['/', '!']) && !cx.model_chosen {
+        let t = input.text.trim_start();
+        let prefix = input.text.len() - t.len();
+        let t = t.trim_end();
+        let bash = !input.literal && input.pasted.is_empty();
+        let slash = t.starts_with('/') && !input.pasted.iter().any(|span| span.contains(&prefix));
+        if !(cx.model_chosen || slash || bash && t.starts_with('!')) {
             return Route::NoModel(input);
         }
-        if let Some(cmd) = t.strip_prefix("!!") {
-            return Route::Bash { cmd: cmd.trim().to_string(), include: false };
+        if bash && let Some(cmd) = t.strip_prefix('!') {
+            let (cmd, include) = cmd.strip_prefix('!').map_or((cmd, true), |cmd| (cmd, false));
+            return Route::Bash { cmd: cmd.trim().to_string(), include };
         }
-        if let Some(cmd) = t.strip_prefix('!') {
-            return Route::Bash { cmd: cmd.trim().to_string(), include: true };
-        }
-        if let Some(cmd) = t.strip_prefix('/') {
+        if slash && let Some(cmd) = t.strip_prefix('/') {
             return Route::Slash(cmd.to_string());
         }
-        observe = Some(t.to_string());
+        if input.pasted.is_empty() {
+            observe = Some(t.to_string());
+        }
     }
     Route::Send { input, delivery: delivery(cx.running, cx.follow_up), observe }
 }
@@ -111,6 +117,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_bang_cannot_become_a_command_even_after_restoring_the_draft() {
+        use crate::composer::Composer;
+        use crate::editor::Editor;
+
+        let mut composer = Composer::new(None);
+        let mut editor = Editor::default();
+        let text = "  !!printf résumé\nhello  ";
+        composer.on_paste(text, &[], &mut editor).unwrap();
+        let input = composer.take_for_submit(&mut editor);
+        let Route::NoModel(input) = route(input, &RouteCx { model_chosen: false, ..cx() }) else { panic!() };
+        composer.restore(vec![input], &mut editor).unwrap();
+        let input = composer.take_for_submit(&mut editor);
+        let Route::Send { input, observe: None, .. } = route(input, &cx()) else { panic!() };
+        assert_eq!(input.text, text);
+        assert_eq!(&input.text[input.pasted[0].clone()], text);
+        assert!(composer.history.is_empty());
+    }
+
+    #[test]
     fn without_a_model_only_commands_run() {
         let none = RouteCx { model_chosen: false, ..cx() };
         assert_eq!(go(" hi", none), Route::NoModel("hi".into()));
@@ -130,7 +155,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 ..Default::default()
             }],
-            command: None,
+            ..Default::default()
         };
         let Route::Send { observe, .. } = route(img, &wiz) else { panic!() };
         assert_eq!(observe, None, "a prompt with images is not observed");

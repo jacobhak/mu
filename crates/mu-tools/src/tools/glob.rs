@@ -34,8 +34,10 @@ impl Tools {
 
 fn glob_blocking(cwd: &std::path::Path, root: std::path::PathBuf, prefix: Option<String>, a: Args) -> ToolOutput {
     // Non-recursive: the pattern applies to the root-relative path as written (`*.rs` is top level only).
+    let (pattern, exclude) = split_exclusions(&root, a.pattern);
     let opts = GlobOptions {
-        pattern: a.pattern,
+        pattern,
+        exclude,
         file_type: Some(FileType::File),
         sort_by_mtime: true,
         include_node_modules: Some(true),
@@ -57,6 +59,26 @@ fn glob_blocking(cwd: &std::path::Path, root: std::path::PathBuf, prefix: Option
         lines.push(format!("… {extra} more"));
     }
     search_result(lines.join("\n"))
+}
+
+/// Splits the `;`-separated `!glob` exclusions off `pattern`; only exclusions means every file.
+/// A part naming an existing entry under `root` is a pattern, not an exclusion.
+fn split_exclusions(root: &std::path::Path, pattern: String) -> (String, Vec<String>) {
+    let (mut include, mut exclude) = (Vec::new(), Vec::new());
+    for part in pattern.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.strip_prefix('!') {
+            Some(glob) if root.join(part).symlink_metadata().is_err() => {
+                // `./x` is anchored to the root, which the walker spells `/x`.
+                exclude.push(glob.strip_prefix('.').filter(|g| g.starts_with('/')).unwrap_or(glob).to_string())
+            }
+            _ => include.push(part),
+        }
+    }
+    if exclude.is_empty() {
+        return (pattern, exclude);
+    }
+    let include = if include.is_empty() { "**/*".into() } else { include.join(";") };
+    (include, exclude)
 }
 
 /// The result text, with how many rows it lists recorded for the UI.
@@ -96,6 +118,40 @@ mod tests {
         assert_eq!(o.text.lines().last(), Some("a.rs"), "{}", o.text);
         assert!(!o.text.contains("gen.rs") && !o.text.contains("c.rs"), "{}", o.text);
         let o = t.glob(Args { pattern: "[".into(), path: None }).await;
+        assert!(o.is_error && o.text.starts_with("Invalid pattern"), "{}", o.text);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bang_entries_exclude_files_and_directories() {
+        let d = std::env::temp_dir().join(format!("mu-walk-{}", uuid::Uuid::new_v4()));
+        for f in ["a.rs", "a_test.rs", "gen/c.rs", "src/b.rs", "src/b_test.rs", "src/gen/d.rs", "!keep.rs"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "x\n").unwrap();
+        }
+        let mut t = Tools::for_test();
+        t.cwd = d.clone();
+        let t = &t;
+        let found = |pattern: &str| {
+            let args = Args { pattern: pattern.into(), path: None };
+            async move {
+                let o = t.glob(args).await;
+                assert!(!o.is_error, "{}", o.text);
+                let mut lines: Vec<String> = o.text.lines().map(String::from).collect();
+                lines.sort();
+                lines
+            }
+        };
+        // Without `/` at any depth; a directory goes with everything in it.
+        assert_eq!(found("**/*.rs;!*_test.rs;!gen").await, ["!keep.rs", "a.rs", "src/b.rs"]);
+        // `/` and `./` anchor to the searched directory.
+        for anchored in ["**/*.rs;!/gen/", "**/*.rs;!./gen"] {
+            let got = found(anchored).await;
+            assert!(!got.contains(&"gen/c.rs".into()) && got.contains(&"src/gen/d.rs".into()), "{got:?}");
+        }
+        assert_eq!(found("!*_test.rs; !src").await, ["!keep.rs", "a.rs", "gen/c.rs"]);
+        // An existing file whose name starts with `!` is globbed, not read as an exclusion.
+        assert_eq!(found("!keep.rs").await, ["!keep.rs"]);
+        let o = t.glob(Args { pattern: "*.rs;![".into(), path: None }).await;
         assert!(o.is_error && o.text.starts_with("Invalid pattern"), "{}", o.text);
     }
 }

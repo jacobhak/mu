@@ -143,6 +143,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     var onSelect: (() -> Void)?
     var onToggle: (() -> Void)?
     var onTableScroll: ((Int, CGFloat) -> Void)?
+    var onFileReference: ((Markdown.FileReference) -> Void)?
     /// Set for a reply: opens its whole text for selection.
     var onSelectText: (() -> Void)? {
         didSet {
@@ -193,8 +194,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                   let end = body.position(from: start, offset: range.length - 1) else { return }
             let first = body.caretRect(for: start)
             let last = body.caretRect(for: end)
-            let quote = kind == "quote"
-            let rect = CGRect(x: 0, y: first.minY - 3, width: quote ? 3 : body.bounds.width, height: last.maxY - first.minY + 6)
+            let alert = Markdown.Alert(rawValue: kind)
+            let bar = kind == "quote" || alert != nil
+            let rect = CGRect(x: 0, y: first.minY - 3, width: bar ? 3 : body.bounds.width, height: last.maxY - first.minY + 6)
             if used == blockFills.count {
                 let fill = UIView()
                 fill.isUserInteractionEnabled = false
@@ -203,9 +205,10 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             }
             let fill = blockFills[used]
             fill.frame = body.convert(rect, to: bubble)
-            fill.backgroundColor = if let palette { (quote ? palette.accent : palette.surface).color }
-                else { quote ? .separator : .tertiarySystemFill }
-            fill.layer.cornerRadius = quote ? 1.5 : 6
+            fill.backgroundColor = if let alert { alert.color }
+                else if let palette { (bar ? palette.accent : palette.surface).color }
+                else { bar ? .separator : .tertiarySystemFill }
+            fill.layer.cornerRadius = bar ? 1.5 : 6
             used += 1
         }
     }
@@ -432,7 +435,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             return view
         }
         let parts: [Markdown.Part] = if compact && row.text.isEmpty { [] }
-            else if row.role == "assistant" { Markdown.parts(row.text, palette: palette) }
+            else if row.role == "assistant" { Markdown.parts(row.text, palette: palette, hostReferences: onFileReference != nil) }
             else { [.text(Self.styled(row.text, color: color, mono: mono, small: small, codeFill: surface ?? .tertiarySystemFill))] }
         body.isHidden = true
         for (index, part) in parts.enumerated() {
@@ -558,6 +561,22 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             }
         }
         return out
+    }
+
+    func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
+        guard case .link(let url) = textItem.content, let reference = Markdown.FileReference(url) else { return defaultAction }
+        guard !isEditing else { return nil }
+        return UIAction(title: "Open Host File", image: UIImage(systemName: "doc.text")) { [weak self] _ in
+            self?.onFileReference?(reference)
+        }
+    }
+
+    func textView(_ textView: UITextView, menuConfigurationFor textItem: UITextItem,
+                  defaultMenu: UIMenu) -> UITextItem.MenuConfiguration? {
+        guard case .link(let url) = textItem.content, Markdown.FileReference(url) != nil else {
+            return UITextItem.MenuConfiguration(menu: defaultMenu)
+        }
+        return nil
     }
 
     func textView(
@@ -704,11 +723,169 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
 
 // MARK: composer
 
-final class ComposerTextView: UITextView {
-    var onSend: (() -> Void)?
+struct ComposerDraft {
+    var text = ""
+    var pasted: [NSRange] = []
+    // Undo or replacing part of a paste must not turn a draft into a shell command.
+    var literal = false
+
+    var trimmed: ComposerDraft {
+        let source = text as NSString
+        let content = source.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted)
+        guard content.location != NSNotFound else { return ComposerDraft(literal: literal) }
+        let newText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keep = NSRange(location: content.location, length: newText.utf16.count)
+        return ComposerDraft(text: newText, pasted: pasted.compactMap { range in
+            let overlap = NSIntersectionRange(keep, range)
+            return overlap.length == 0 ? nil : NSRange(location: overlap.location - keep.location, length: overlap.length)
+        }, literal: literal)
+    }
+
+    var pasteBytes: [PasteRange] {
+        let units = text.utf16
+        var previous = 0
+        var cursor = units.startIndex
+        func offset(_ location: Int) -> UInt32? {
+            guard location >= previous,
+                  let next = units.index(cursor, offsetBy: location - previous, limitedBy: units.endIndex),
+                  let byte = next.samePosition(in: text.utf8) else { return nil }
+            previous = location
+            cursor = next
+            return UInt32(exactly: text.utf8.distance(from: text.utf8.startIndex, to: byte))
+        }
+        return pasted.compactMap { range in
+            guard let start = offset(range.location), let end = offset(NSMaxRange(range)), start < end else { return nil }
+            return PasteRange(start: start, end: end)
+        }
+    }
+
+    init(text: String = "", pasted: [NSRange] = [], literal: Bool = false) {
+        self.text = text
+        self.pasted = pasted
+        self.literal = literal
+    }
+
+    init(restored: RestoredDraft) {
+        text = restored.text
+        literal = true
+        let bytes = text.utf8
+        pasted = restored.pasted.compactMap { range in
+            guard range.start < range.end,
+                  let start = bytes.index(bytes.startIndex, offsetBy: Int(range.start), limitedBy: bytes.endIndex),
+                  let end = bytes.index(start, offsetBy: Int(range.end - range.start), limitedBy: bytes.endIndex),
+                  let lower = start.samePosition(in: text.utf16), let upper = end.samePosition(in: text.utf16) else { return nil }
+            return NSRange(location: text.utf16.distance(from: text.utf16.startIndex, to: lower),
+                           length: text.utf16.distance(from: lower, to: upper))
+        }
+    }
+}
+
+class PromptTextView: UITextView, NSTextStorageDelegate, UITextPasteDelegate {
     var onContentChange: (() -> Void)?
-    var onHistory: ((Int) -> Void)?
     var onPasteImages: (([UIImage]) -> Void)?
+    private var pasted: [NSRange] = []
+    private var literal = false
+    private var isPasting = false
+    private var restoring = false
+
+    var draft: ComposerDraft {
+        get { ComposerDraft(text: text ?? "", pasted: pasted, literal: literal) }
+        set {
+            restoring = true
+            pasted = newValue.pasted
+            literal = newValue.literal
+            text = newValue.text
+            restoring = false
+        }
+    }
+
+    override var text: String! {
+        didSet {
+            if !restoring {
+                pasted = []
+                literal = literal || !(text ?? "").isEmpty
+            }
+            contentChanged()
+        }
+    }
+
+    func contentChanged() { onContentChange?() }
+
+    init() {
+        super.init(frame: .zero, textContainer: nil)
+        textStorage.delegate = self
+        pasteDelegate = self
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)) {
+            guard isEditable else { return false }
+            if UIPasteboard.general.hasStrings || (onPasteImages != nil && UIPasteboard.general.hasImages) { return true }
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        guard isEditable else { return }
+        let board = UIPasteboard.general
+        let images = onPasteImages != nil && board.hasImages ? board.images : nil
+        if let images, !images.isEmpty { onPasteImages?(images) }
+        guard board.hasStrings, let string = board.strings?.joined(separator: "\n"), !string.isEmpty else {
+            if !board.hasImages {
+                literal = true
+                super.paste(sender)
+            }
+            return
+        }
+        literal = true
+        isPasting = true
+        insertText(string)
+        isPasting = false
+    }
+
+    // UIKit can also deliver paste through an item provider rather than the responder.
+    func textPasteConfigurationSupporting(_ textPasteConfigurationSupporting: any UITextPasteConfigurationSupporting,
+                                           performPasteOf string: NSAttributedString, to range: UITextRange) -> UITextRange {
+        guard isEditable, !string.string.isEmpty else { return range }
+        let start = offset(from: beginningOfDocument, to: range.start)
+        literal = true
+        isPasting = true
+        replace(range, withText: string.string)
+        isPasting = false
+        guard let lower = position(from: beginningOfDocument, offset: start),
+              let upper = position(from: lower, offset: string.length) else { return range }
+        return textRange(from: lower, to: upper) ?? range
+    }
+
+    func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorage.EditActions,
+                     range: NSRange, changeInLength delta: Int) {
+        guard !restoring, editedMask.contains(.editedCharacters) else { return }
+        let oldEnd = NSMaxRange(range) - delta
+        var spans: [NSRange] = []
+        for span in pasted {
+            let end = NSMaxRange(span)
+            if span.location < range.location, end > oldEnd, range.length == 0 {
+                spans.append(NSRange(location: span.location, length: span.length + delta))
+                continue
+            }
+            if span.location < range.location {
+                spans.append(NSRange(location: span.location, length: min(end, range.location) - span.location))
+            }
+            if end > oldEnd {
+                let start = max(span.location, oldEnd) + delta
+                spans.append(NSRange(location: start, length: end + delta - start))
+            }
+        }
+        if isPasting, range.length > 0 { spans.append(range) }
+        pasted = spans.sorted { $0.location < $1.location }
+    }
+}
+
+final class ComposerTextView: PromptTextView {
+    var onSend: (() -> Void)?
+    var onHistory: ((Int) -> Void)?
     var canHistoryDown: () -> Bool = { false }
     /// Slash suggestions are on screen: Tab completes, the arrows move the highlight, and Return still sends.
     var suggestionsVisible: () -> Bool = { false }
@@ -719,15 +896,13 @@ final class ComposerTextView: UITextView {
     private var placeholderTop: NSLayoutConstraint?
     private var lastWidth: CGFloat = 0
 
-    override var text: String! {
-        didSet {
-            refresh()
-            onContentChange?()
-        }
+    override func contentChanged() {
+        refresh()
+        super.contentChanged()
     }
 
-    init() {
-        super.init(frame: .zero, textContainer: nil)
+    override init() {
+        super.init()
         font = MobileStyle.body
         adjustsFontForContentSizeCategory = true
         layer.cornerRadius = 24
@@ -825,18 +1000,6 @@ final class ComposerTextView: UITextView {
         super.pressesBegan(presses, with: event)
     }
 
-    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), UIPasteboard.general.hasImages { return true }
-        return super.canPerformAction(action, withSender: sender)
-    }
-
-    override func paste(_ sender: Any?) {
-        if UIPasteboard.general.hasImages, let images = UIPasteboard.general.images, !images.isEmpty {
-            onPasteImages?(images)
-            if !UIPasteboard.general.hasStrings { return }
-        }
-        super.paste(sender)
-    }
 }
 
 struct Attachment {

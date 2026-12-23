@@ -211,7 +211,7 @@ pub(super) fn flatten_blocks(blocks: &[s::ContentBlock]) -> UserInput {
             _ => {}
         }
     }
-    UserInput { text: parts.join("\n\n"), images, command: None }
+    UserInput { text: parts.join("\n\n"), images, ..Default::default() }
 }
 
 fn tool_kind(name: &str, mode_tools: &[String]) -> s::ToolKind {

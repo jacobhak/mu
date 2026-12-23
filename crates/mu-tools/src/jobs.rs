@@ -18,6 +18,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
 use crate::permissions::Permissions;
+use crate::tools::cache_fanout::PromptCacheFanout;
 use crate::tools::subagent::{
     BackgroundResult, ChildControl, Outcome, RESULT_PREVIEW_CHARS, preview_result, run_child_controlled,
 };
@@ -385,6 +386,10 @@ struct Job {
     kept: String,
     /// Starts a queued job: given its seq and its (completed) payload.
     start: Option<StartFn>,
+    wave: Option<u64>,
+    /// Set while a finished result is held back for the rest of its wave: neither announced nor
+    /// ready for a `wait`.
+    held_until: Option<tokio::time::Instant>,
 }
 
 type StartFn = Box<dyn FnOnce(u64, Value) -> Pin<Box<dyn Future<Output = Finished>>>>;
@@ -407,6 +412,15 @@ pub struct SpawnOpts {
     pub timeout: Option<Duration>,
     /// The tool call that started this job.
     pub call: Option<String>,
+    /// Jobs with the same wave can share a completion notice.
+    pub wave: Option<u64>,
+    /// The spawning session's prompt-cache fanout.
+    pub fanout: Option<Rc<PromptCacheFanout>>,
+}
+
+/// Bound each hold window so an unfinished sibling cannot block delivery indefinitely.
+fn wave_hold(run_ms: u64) -> Duration {
+    Duration::from_millis(run_ms / 4).clamp(Duration::from_secs(5), Duration::from_secs(60))
 }
 
 impl Job {
@@ -441,6 +455,8 @@ impl Job {
             after: Vec::new(),
             kept: String::new(),
             start: None,
+            wave: None,
+            held_until: None,
         }
     }
 
@@ -528,6 +544,7 @@ pub struct JobsHandle {
     /// What `session_cost` read of a session file at a given length, so `job_status` rereads only when it grew.
     costs: RefCell<HashMap<PathBuf, (u64, f64)>>,
     next_seq: Cell<u64>,
+    next_wave: Cell<u64>,
     notify: Notify,
     wait_generation: Cell<u64>,
     active_wait: RefCell<Option<(u64, CancellationToken)>>,
@@ -543,6 +560,7 @@ impl JobsHandle {
             inner: RefCell::default(),
             costs: RefCell::default(),
             next_seq: Cell::new(0),
+            next_wave: Cell::new(0),
             notify: Notify::new(),
             wait_generation: Cell::new(0),
             active_wait: RefCell::new(None),
@@ -551,6 +569,13 @@ impl JobsHandle {
             wake,
             events,
         })
+    }
+
+    /// A new key for `SpawnOpts::wave`.
+    pub fn new_wave(&self) -> u64 {
+        let wave = self.next_wave.get();
+        self.next_wave.set(wave + 1);
+        wave
     }
 
     /// Registers the current wait. Dropping an older guard cannot unregister a newer wait.
@@ -633,7 +658,7 @@ impl JobsHandle {
                     return WaitReady::Matched(matched);
                 }
             }
-            let (ready, unknown, active) = {
+            let (ready, unknown, active, held) = {
                 let jobs = self.inner.borrow();
                 let unknown = ids
                     .iter()
@@ -646,19 +671,22 @@ impl JobsHandle {
                 } else {
                     ids.iter().filter_map(|id| jobs.iter().find(|j| j.spec.id == *id)).filter(eligible).collect()
                 };
-                let ready =
-                    selected.iter().filter(|j| !j.state.is_active()).map(|j| j.spec.id.clone()).collect::<Vec<_>>();
-                let active =
-                    selected.iter().filter(|j| j.state.is_active()).map(|j| j.spec.id.clone()).collect::<Vec<_>>();
-                (ready, unknown, active)
+                let ids_of = |keep: fn(&Job) -> bool| {
+                    selected.iter().filter(|j| keep(j)).map(|j| j.spec.id.clone()).collect::<Vec<_>>()
+                };
+                let ready = ids_of(|j| !j.state.is_active() && j.held_until.is_none());
+                let active = ids_of(|j| j.state.is_active());
+                let held = ids_of(|j| j.held_until.is_some());
+                (ready, unknown, active, held)
             };
             if !unknown.is_empty() {
                 return WaitReady::Unknown(unknown);
             }
-            if !ready.is_empty() && (!spec.all || active.is_empty()) {
+            let pending = !active.is_empty() || !held.is_empty();
+            if !ready.is_empty() && (!spec.all || !pending) {
                 return WaitReady::Ready(ready);
             }
-            if active.is_empty() {
+            if !pending {
                 return WaitReady::Nothing;
             }
             tokio::select! {
@@ -670,7 +698,11 @@ impl JobsHandle {
                         Some(d) => tokio::time::sleep_until(d).await,
                         None => std::future::pending().await,
                     }
-                } => return WaitReady::TimedOut { finished: ready, running: active },
+                } => {
+                    // A timeout hands over every finished result, held ones included.
+                    let finished = ready.into_iter().chain(held).collect();
+                    return WaitReady::TimedOut { finished, running: active };
+                }
                 _ = &mut notified => {}
             }
         }
@@ -910,7 +942,7 @@ impl JobsHandle {
     }
 
     /// `complete` without starting what was waiting for a slot or for this job.
-    fn finish_job(&self, seq: u64, done: Finished, handed_back: bool) {
+    fn finish_job(self: &Rc<Self>, seq: u64, done: Finished, handed_back: bool) {
         let timing = if let Some(mut j) = self.job_mut(seq).filter(|j| j.ended.is_none()) {
             j.state = if done.ok { SubagentState::Done } else { SubagentState::Failed };
             j.ended = Some(SystemTime::now());
@@ -945,16 +977,60 @@ impl JobsHandle {
         if let Some(timing) = timing {
             self.emit_timing(timing);
         }
+        let held = self.hold_wave(seq);
         self.notify.notify_waiters();
-        if !handed_back {
+        if !handed_back && !held {
+            let _ = self.wake.send(());
+        }
+    }
+
+    /// Each completion resets the deadline for held results in the wave. The last completion
+    /// releases them all. Returns whether this result is still held.
+    fn hold_wave(self: &Rc<Self>, seq: u64) -> bool {
+        let until = {
+            let mut jobs = self.inner.borrow_mut();
+            let Some((wave, run_ms)) =
+                jobs.iter().find(|j| j.seq == seq).and_then(|j| Some((j.wave?, j.duration_ms.unwrap_or(0))))
+            else {
+                return false;
+            };
+            let open = jobs.iter().any(|j| j.wave == Some(wave) && j.state.is_active());
+            let until = open.then(|| tokio::time::Instant::now() + wave_hold(run_ms));
+            for j in jobs.iter_mut().filter(|j| j.wave == Some(wave) && !j.state.is_active() && !j.delivered) {
+                if j.seq == seq || j.held_until.is_some() {
+                    j.held_until = until;
+                }
+            }
+            until
+        };
+        let Some(until) = until else { return false };
+        let jobs = Rc::downgrade(self);
+        tokio::task::spawn_local(async move {
+            tokio::time::sleep_until(until).await;
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.release_held(until);
+            }
+        });
+        true
+    }
+
+    /// An older timer must not release results whose deadline was extended.
+    fn release_held(&self, until: tokio::time::Instant) {
+        let mut released = false;
+        for j in self.inner.borrow_mut().iter_mut().filter(|j| j.held_until == Some(until)) {
+            j.held_until = None;
+            released |= !j.delivered;
+        }
+        if released {
+            self.notify.notify_waiters();
             let _ = self.wake.send(());
         }
     }
 
     /// Starts the queued jobs that may start: those whose `after` jobs all succeeded, while a slot
     /// is free, oldest first; one whose `after` job failed (or is gone) ends without starting.
-    /// Runs whenever a job ends or one is queued.
-    fn pump(self: &Rc<Self>) {
+    /// Runs when a job ends or after a whole batch has been queued.
+    pub(crate) fn pump(self: &Rc<Self>) {
         loop {
             match self.next_step() {
                 Step::Idle => break,
@@ -1056,10 +1132,10 @@ impl JobsHandle {
         });
     }
 
-    /// Queues a subagent job; it starts as soon as the jobs in `opts.after` have succeeded and fewer
-    /// than `MAX_TASKS` run. `exe` is this executable, which runs the child.
+    /// Registers a subagent without scheduling it. Call `pump` after registering the whole batch,
+    /// since checking dependencies can finish a job synchronously.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
+    pub(crate) fn enqueue_subagent(
         self: &Rc<Self>,
         id: String,
         agent: String,
@@ -1073,7 +1149,7 @@ impl JobsHandle {
         let cancel = CancellationToken::new();
         let child_cancel = cancel.clone();
         let label = format!("{id} ({agent})");
-        let SpawnOpts { after, timeout, call } = opts;
+        let SpawnOpts { after, timeout, call, wave, fanout } = opts;
         let (stx, srx) = unbounded_channel::<String>();
         let spec =
             Spec { id, agent, cwd: cwd.clone(), task: command_line(payload["task"].as_str().unwrap_or("")), call };
@@ -1086,7 +1162,7 @@ impl JobsHandle {
         let me = self.clone();
         let start: StartFn = Box::new(move |seq, payload| {
             Box::pin(async move {
-                let control = ChildControl { steer: Some(srx), timeout };
+                let control = ChildControl { steer: Some(srx), timeout, fanout };
                 let out =
                     me.run_subagent(seq, &exe, &cwd, &payload, &child_cancel, |_, _| {}, &perms, &label, control).await;
                 // `run_child` already says "cancelled" when a cancelled child produced no result; a child
@@ -1099,9 +1175,9 @@ impl JobsHandle {
         self.next_seq.set(seq + 1);
         let mut job = Job::new(seq, spec, work, String::new(), SubagentState::Queued, cancel, true, true);
         job.after = after;
+        job.wave = wave;
         job.start = Some(start);
         self.inner.borrow_mut().push(job);
-        self.pump();
     }
 
     /// Runs a subagent as a job the caller waits for: listed in the jobs panel, cancellable there,
@@ -1281,17 +1357,21 @@ impl JobsHandle {
         self.take_undelivered_for(&[])
     }
 
-    /// Takes completed notice-owned results for the selected ids, or all when empty.
+    /// Takes available notice-owned results. Explicit ids can take their results before a wave releases them.
     pub fn take_undelivered_for(&self, ids: &[String]) -> Vec<Done> {
         let done: Vec<Done> = self
             .inner
             .borrow_mut()
             .iter_mut()
             .filter(|j| {
-                j.notice_owned && !j.state.is_active() && !j.delivered && (ids.is_empty() || ids.contains(&j.spec.id))
+                j.notice_owned
+                    && !j.state.is_active()
+                    && !j.delivered
+                    && if ids.is_empty() { j.held_until.is_none() } else { ids.contains(&j.spec.id) }
             })
             .map(|j| {
                 j.delivered = true;
+                j.held_until = None;
                 let (command, note, meta) = match &mut j.work {
                     Work::Bash { command, note, meta, .. } => (command.take(), note.clone(), meta.take()),
                     Work::Subagent { .. } => (None, None, None),
@@ -1315,7 +1395,10 @@ impl JobsHandle {
     }
 
     pub fn has_undelivered(&self) -> bool {
-        self.inner.borrow().iter().any(|j| j.notice_owned && !j.state.is_active() && !j.delivered)
+        self.inner
+            .borrow()
+            .iter()
+            .any(|j| j.notice_owned && !j.state.is_active() && !j.delivered && j.held_until.is_none())
     }
 
     /// Discards a notice-owned result, including one that has yet to finish.
@@ -1324,6 +1407,7 @@ impl JobsHandle {
             let mut jobs = self.inner.borrow_mut();
             if let Some(j) = jobs.iter_mut().find(|j| j.notice_owned && j.spec.id == id && !j.delivered) {
                 j.delivered = true;
+                j.held_until = None;
                 j.text.clear();
                 if let Work::Bash { command, meta, .. } = &mut j.work {
                     *command = None;
@@ -1390,6 +1474,8 @@ impl JobsHandle {
 
     /// Kills everything and forgets all jobs (session end).
     pub fn clear(self: &Rc<Self>) {
+        // Nothing is left to hold for, and a hold needs a timer on the local set.
+        self.inner.borrow_mut().iter_mut().for_each(|j| j.wave = None);
         self.kill(None);
         self.inner.borrow_mut().clear();
         self.matches.borrow_mut().clear();
@@ -1916,6 +2002,99 @@ pub(crate) mod tests {
         assert_eq!(snap[0].note.as_deref(), Some("exit 0"), "the note stays for the panel");
     }
 
+    /// Running subagents `ids`, all of one wave; the receiver counts the wakes of an idle agent.
+    fn wave(ids: &[&str]) -> (Rc<JobsHandle>, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
+        let h = JobsHandle::new(wake, tokio::sync::mpsc::unbounded_channel().0);
+        let key = h.new_wave();
+        for id in ids {
+            h.push_running(id);
+        }
+        h.inner.borrow_mut().iter_mut().for_each(|j| j.wave = Some(key));
+        (h, woken)
+    }
+
+    fn end(h: &Rc<JobsHandle>, id: &str) {
+        let seq = h.inner.borrow().iter().find(|j| j.spec.id == id).unwrap().seq;
+        h.complete(seq, Finished { ok: true, text: id.into(), note: None, meta: None }, false);
+    }
+
+    fn taken(h: &JobsHandle) -> Vec<String> {
+        h.take_undelivered().into_iter().map(|d| d.id).collect()
+    }
+
+    async fn pass(secs: u64) {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_waves_results_arrive_together_with_one_wake() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (h, mut woken) = wave(&["A", "B", "C"]);
+                end(&h, "A");
+                end(&h, "B");
+                assert!(!h.has_undelivered() && taken(&h).is_empty() && woken.try_recv().is_err());
+                end(&h, "C");
+                assert!(woken.try_recv().is_ok() && woken.try_recv().is_err());
+                assert_eq!(taken(&h), ["A", "B", "C"]);
+                pass(120).await;
+                assert!(woken.try_recv().is_err(), "a window that closes later wakes nobody");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_slow_sibling_does_not_hold_a_result_and_each_finish_restarts_the_window() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (h, mut woken) = wave(&["A", "B", "C"]);
+                end(&h, "A");
+                pass(4).await;
+                end(&h, "B");
+                pass(4).await;
+                assert!(taken(&h).is_empty() && woken.try_recv().is_err());
+                pass(2).await;
+                assert!(woken.try_recv().is_ok());
+                assert_eq!(taken(&h), ["A", "B"]);
+                end(&h, "C");
+                assert_eq!(taken(&h), ["C"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_wait_returns_the_batch_and_its_timeout_what_has_finished() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cancel = CancellationToken::new();
+                let (h, _woken) = wave(&["A", "B"]);
+                end(&h, "A");
+                let other = h.clone();
+                tokio::task::spawn_local(async move {
+                    pass(1).await;
+                    end(&other, "B");
+                });
+                assert_eq!(h.wait_ready(&[], &cancel, &cancel).await, WaitReady::Ready(vec!["A".into(), "B".into()]));
+
+                let (h, _woken) = wave(&["A", "B"]);
+                end(&h, "A");
+                let spec = WaitSpec {
+                    ids: &[],
+                    all: false,
+                    until: None,
+                    deadline: Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+                    on_match: false,
+                };
+                assert_eq!(
+                    h.wait_for(spec, &cancel, &cancel).await,
+                    WaitReady::TimedOut { finished: vec!["A".into()], running: vec!["B".into()] }
+                );
+                assert_eq!(h.take_undelivered_for(&["A".into()]).len(), 1);
+            })
+            .await;
+    }
+
     #[test]
     fn a_snapshot_event_follows_delivery() {
         let (wake, _) = tokio::sync::mpsc::unbounded_channel();
@@ -1951,7 +2130,7 @@ EOF
         let h = JobsHandle::new(wake, events);
         tokio::task::LocalSet::new()
             .run_until(async {
-                h.spawn(
+                h.enqueue_subagent(
                     "A".into(),
                     "scout".into(),
                     exe,
@@ -1961,6 +2140,7 @@ EOF
                     base.join("artifacts"),
                     SpawnOpts { call: Some("call-1".into()), ..SpawnOpts::default() },
                 );
+                h.pump();
                 assert_eq!(
                     h.wait_ready(&[], &CancellationToken::new(), &CancellationToken::new()).await,
                     WaitReady::Ready(vec!["A".into()])

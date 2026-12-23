@@ -264,6 +264,109 @@ fn emphasize(code: &str, role: Role, range: Option<&Range<usize>>) -> Line {
     out
 }
 
+/// A file in a Markdown diff fence. The rows retain the patch's signs, headers and spacing.
+pub struct FenceSection<'a> {
+    pub path: Option<&'a str>,
+    pub lines: Vec<Line>,
+}
+
+pub fn is_diff_language(lang: &str) -> bool {
+    lang.eq_ignore_ascii_case("diff") || lang.eq_ignore_ascii_case("patch")
+}
+
+/// Splits a diff fence by file. An explicit path in the fence label overrides the first patch header.
+pub fn fence_sections<'a>(info: &'a str, body: &'a str) -> Vec<FenceSection<'a>> {
+    #[derive(Default)]
+    struct File<'a> {
+        old: Option<&'a str>,
+        new: Option<&'a str>,
+        git: Option<&'a str>,
+        saw_hunk: bool,
+        lines: Vec<Line>,
+    }
+    let mut files = Vec::new();
+    let mut file = File::default();
+    let mut hunk = None;
+    let mut lines = body.lines().peekable();
+    while let Some(l) = lines.next() {
+        let in_hunk = hunk.is_some_and(|(old, new)| old != 0 || new != 0);
+        let git = l.strip_prefix("diff --git ");
+        let pair = l.starts_with("--- ") && lines.peek().is_some_and(|n| n.starts_with("+++ "));
+        if !file.lines.is_empty() && (git.is_some() || (pair && !in_hunk && file.saw_hunk)) {
+            files.push(std::mem::take(&mut file));
+            hunk = None;
+        }
+        let role = if let Some(git) = git {
+            file.git = git.rsplit_once(" b/").map(|(_, path)| path);
+            Some(Role::Heading)
+        } else if l.starts_with("@@") {
+            file.saw_hunk = true;
+            hunk = fence_hunk_counts(l);
+            Some(Role::AccentSoft)
+        } else if !in_hunk && let Some(path) = l.strip_prefix("--- ") {
+            file.old = fence_header_path(path, "a/");
+            Some(Role::Heading)
+        } else if !in_hunk && let Some(path) = l.strip_prefix("+++ ") {
+            file.new = fence_header_path(path, "b/");
+            Some(Role::Heading)
+        } else {
+            if let Some((old, new)) = hunk.as_mut() {
+                match l.as_bytes().first() {
+                    Some(b'-') => *old = old.saturating_sub(1),
+                    Some(b'+') => *new = new.saturating_sub(1),
+                    Some(b' ') => {
+                        *old = old.saturating_sub(1);
+                        *new = new.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+            match l.as_bytes().first() {
+                Some(b'+') => Some(Role::Added),
+                Some(b'-') => Some(Role::Removed),
+                Some(b'\\') => Some(Role::Faint),
+                _ if l.starts_with("index ")
+                    || l.starts_with("new file ")
+                    || l.starts_with("deleted file ")
+                    || l.starts_with("rename ")
+                    || l.starts_with("similarity ") =>
+                {
+                    Some(Role::Faint)
+                }
+                _ => None,
+            }
+        };
+        file.lines.push(vec![Span { fg: role, ..Span::new(l) }]);
+    }
+    files.push(file);
+    let named = info.split_whitespace().nth(1);
+    files
+        .into_iter()
+        .enumerate()
+        .map(|(i, file)| FenceSection {
+            path: (if i == 0 { named } else { None }).or(file.new).or(file.old).or(file.git),
+            lines: file.lines,
+        })
+        .collect()
+}
+
+fn fence_header_path<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let path = raw.split('\t').next()?.trim();
+    let path = path.strip_prefix(prefix).unwrap_or(path);
+    (!path.is_empty() && path != "/dev/null").then_some(path)
+}
+
+fn fence_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let mut parts = line.strip_prefix("@@ ")?.split_whitespace();
+    let count = |part: &str, sign: char| {
+        let coord = part.strip_prefix(sign)?;
+        coord.split_once(',').map_or(Some(1), |(_, n)| n.parse().ok())
+    };
+    let old = count(parts.next()?, '-')?;
+    let new = count(parts.next()?, '+')?;
+    (parts.next() == Some("@@")).then_some((old, new))
+}
+
 /// The added and removed line counts of `diff`.
 pub fn counts(diff: &str) -> (usize, usize) {
     let parsed = parse(diff, true);

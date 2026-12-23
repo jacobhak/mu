@@ -186,6 +186,7 @@ pub struct AgentView {
     pub stream: Stream,
     /// Every block since the view began, closed ones included, oldest first (ids rise).
     entries: Vec<Entry>,
+    source_cwd: Option<PathBuf>,
     next_id: u64,
     /// The lowest id handed out: `prepend` goes below it.
     low_id: u64,
@@ -321,6 +322,7 @@ impl AgentView {
         Self {
             stream: Stream::new(show_thinking, smooth),
             entries: Vec::new(),
+            source_cwd: None,
             next_id: FIRST_ID,
             low_id: FIRST_ID,
             changes: Vec::new(),
@@ -375,6 +377,25 @@ impl AgentView {
     /// The host's home directory, for laying blocks out.
     pub fn home(&self) -> Option<&str> {
         self.home.as_deref()
+    }
+
+    /// The agent's directory for new prose, not the directory of a reply already in the transcript.
+    pub fn set_source_cwd(&mut self, cwd: &std::path::Path) {
+        let cwd = cwd.is_absolute().then(|| cwd.to_path_buf());
+        if self.source_cwd != cwd {
+            if !self.reply_text.is_empty() {
+                self.stream.flush_reveal();
+                self.end_text_block();
+            }
+            self.source_cwd = cwd;
+        }
+    }
+
+    pub fn source_cwd(&self, block: Option<BlockId>) -> Option<&std::path::Path> {
+        match block {
+            Some(id) => self.entry(id)?.source_cwd.as_deref(),
+            None => self.source_cwd.as_deref(),
+        }
     }
 
     /// The UI's screen size changed; an open terminal follows it.
@@ -462,7 +483,8 @@ impl AgentView {
     fn next_entry(&mut self, key: Option<Key>, state: State, fold: Fold, block: Block) -> BlockId {
         let id = BlockId(self.next_id);
         self.next_id += 1;
-        self.entries.push(Entry { id, origin: Origin::Agent, state, key, fold, block, generation: 0 });
+        let source_cwd = if matches!(block, Block::Prose { .. }) { self.source_cwd.clone() } else { None };
+        self.entries.push(Entry { id, origin: Origin::Agent, state, key, fold, block, source_cwd, generation: 0 });
         self.changes.push(Change::Opened(id));
         id
     }
@@ -628,9 +650,13 @@ impl AgentView {
         self.browsing
     }
 
-    /// The raw text the closed entries hold, as `Block::weight` counts it.
+    /// The text and source path metadata held by the closed entries.
     pub fn held_bytes(&self) -> usize {
-        self.entries.iter().filter(|e| e.state == State::Closed).map(|e| e.block.weight()).sum()
+        self.entries
+            .iter()
+            .filter(|e| e.state == State::Closed)
+            .map(|e| e.block.weight() + e.source_cwd.as_ref().map_or(0, |p| p.as_os_str().len()))
+            .sum()
     }
 
     /// Lets go of the oldest turns until the closed entries hold at most `cap` bytes (`BROWSING_FACTOR` times as
@@ -823,6 +849,7 @@ impl AgentView {
             .with_home(self.home.take());
         next.browsing = self.browsing;
         next.term_size = self.term_size;
+        next.source_cwd.clone_from(&self.source_cwd);
         next.catching_up = true;
         next
     }
@@ -900,7 +927,10 @@ impl AgentView {
         }
         let mut fx = Vec::new();
         match e {
-            AgentEvent::Cwd(p) => fx.push(Effect::Cwd(p)),
+            AgentEvent::Cwd(p) => {
+                self.set_source_cwd(&p);
+                fx.push(Effect::Cwd(p));
+            }
             AgentEvent::TurnMark { leaf } => {
                 if self.retention != Retention::Open {
                     self.turns.push_back(TurnStart { first: BlockId(self.next_id), leaf });
@@ -1059,7 +1089,7 @@ impl AgentView {
                 self.remove_open_calls(true);
                 self.retry_wait = None;
                 self.notice(&format!(
-                    "Rate limit: {from}. Partial response abandoned; trying failover {attempt}/{total}: {to}"
+                    "{from} unavailable. Partial response abandoned; trying failover {attempt}/{total}: {to}"
                 ));
                 self.failover_candidate = Some(to);
             }
@@ -1229,7 +1259,10 @@ impl AgentView {
             | AgentEvent::To { .. }
             | AgentEvent::Timing(_)
             | AgentEvent::Rewound
-            | AgentEvent::QueueTaken { .. } => {}
+            | AgentEvent::QueueTaken { .. }
+            // Only a headless subagent run sends these, to its parent.
+            | AgentEvent::ClaimCacheHead { .. }
+            | AgentEvent::CacheHeadSettled { .. } => {}
         }
         fx
     }
@@ -2043,6 +2076,24 @@ mod tests {
         v.set_browsing(false);
         v.take_changes();
         assert!(v.held_bytes() <= 3000);
+    }
+
+    #[test]
+    fn appending_live_prose_and_prepending_history_keep_separate_source_directories() {
+        use std::path::Path;
+
+        let mut v = AgentView::new(false, true);
+        let reference = || AgentEvent::Text("See `src/main.rs:6`.".into());
+        v.set_source_cwd(Path::new("/first"));
+        v.on_event(reference());
+        v.on_event(AgentEvent::Cwd("/second".into()));
+        v.on_event(reference());
+        v.on_event(AgentEvent::BlockEnd);
+        v.prepend(vec![AgentEvent::Cwd("/earlier".into()), reference(), AgentEvent::BlockEnd], None);
+
+        let paths: Vec<_> = v.entries().iter().map(|e| v.source_cwd(Some(e.id))).collect();
+        assert_eq!(paths, [Some(Path::new("/earlier")), Some(Path::new("/first")), Some(Path::new("/second"))]);
+        assert_eq!(v.source_cwd(None), Some(Path::new("/second")));
     }
 
     #[test]

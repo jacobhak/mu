@@ -12,11 +12,11 @@ pub mod watch;
 pub use edit::{Edit, Setting, edit_config};
 
 pub use mu::{AgentGroup, AgentScope, AskLayout, CloseAgent, JumpCount, Keyboard, MuGui, OpenSession, Word};
+pub use mu::{CacheRetention, MuAgent, MuAutocompact, MuExperiment, MuRemote, StateKey, ToolArm, ToolsExperiment};
 pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
     NotifyKind,
 };
-pub use mu::{MuAgent, MuAutocompact, MuExperiment, MuRemote, StateKey, ToolArm, ToolsExperiment};
 use mu::{MuPredict, check_autocompact, check_predict, check_status, load_permissions, parse_remotes};
 use retry::check_retry;
 #[cfg(test)]
@@ -398,6 +398,9 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
         codex: parse(section("codex"), "codex", warn),
         gui: parse(section("gui"), "gui", warn),
         autocompact,
+        images: parse(section("images"), "images", warn),
+        paste: parse(section("paste"), "paste", warn),
+        providers: parse(section("providers"), "providers", warn),
     }
 }
 

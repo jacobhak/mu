@@ -10,6 +10,7 @@ pub mod usage;
 use super::client::Route;
 use super::sse::SseDecoder;
 use super::types::{Decoder, ProviderError, Request, StreamEvent};
+use mu_base::config::CacheRetention;
 use mu_base::message::Message;
 use mu_base::models::{Api, ModelSpec};
 use serde_json::Value;
@@ -27,12 +28,12 @@ pub trait WireFormat {
     fn decoder(&self, req: &Request) -> Box<dyn Decoder>;
 }
 
-/// The wire for `model` over `route`. Only anthropic depends on the route: a direct request sends
-/// its own body and betas.
-pub fn select(model: &ModelSpec, route: &Route) -> Box<dyn WireFormat> {
+/// The wire for `model` over `route`. A direct anthropic request sends its own body and betas, and
+/// OpenAI's own endpoint takes a shared prompt-cache head.
+pub fn select(model: &ModelSpec, route: &Route, retention: CacheRetention) -> Box<dyn WireFormat> {
     match model.api {
         Api::AnthropicMessages => Box::new(anthropic::Anthropic { direct: route.is_direct() }),
-        Api::OpenAiResponses => Box::new(openai_responses::Responses),
+        Api::OpenAiResponses => Box::new(openai_responses::Responses { official: route.is_openai(), retention }),
         Api::OpenAiCompletions => Box::new(openai_completions::Completions),
     }
 }

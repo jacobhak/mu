@@ -5,7 +5,6 @@
 use super::ui_msgs::UiMsg;
 use super::*;
 use crate::host::plans::{READ_FILE, ReadFile};
-use crate::render::Renderer;
 use crate::term::term;
 
 use crate::host::sessions::AttachTarget;
@@ -23,7 +22,8 @@ impl App {
             return self.notice("another program already has the terminal");
         }
         let committed = std::mem::take(&mut self.agent.tr.pending);
-        let _ = self.screen.renderer.draw(&committed, &[], (0, 0));
+        let images = std::mem::take(&mut self.agent.tr.images);
+        let _ = self.screen.renderer.draw(&committed, &images, &[], (0, 0));
         let _ = self.screen.renderer.finish();
         let _ = term::suspend();
         self.screen.child_busy = true;
@@ -40,7 +40,6 @@ impl App {
 
     pub(super) fn on_child_done(&mut self, then: ChildThen, status: Result<std::process::ExitStatus, String>) {
         let _ = term::resume();
-        self.screen.renderer = Renderer::new();
         self.screen.child_busy = false;
         self.screen.dirty = true;
         self.run_child_effects(child_done(then, status));

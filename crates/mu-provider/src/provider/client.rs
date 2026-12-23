@@ -13,11 +13,13 @@ use mu_base::config::Configs;
 #[cfg(any(test, feature = "test-support"))]
 use mu_base::message::Block;
 use mu_base::message::Message;
+use mu_base::message::SYSTEM_DYNAMIC_BOUNDARY;
 use mu_base::models::{self, GatewayModel, ModelSpec, Thinking};
 use serde_json::{Value, json};
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::{OnceCell, RefCell};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::rc::Rc;
 use std::time::Duration;
@@ -34,6 +36,11 @@ pub(crate) struct Route {
 impl Route {
     pub fn is_direct(&self) -> bool {
         self.def.is_some()
+    }
+
+    /// Direct to OpenAI's own endpoint: a proxy standing in for it may refuse its newer fields.
+    pub(crate) fn is_openai(&self) -> bool {
+        self.is_direct() && self.base.trim_end_matches('/') == chatgpt::API_BASE
     }
 
     /// Names the peer in connect errors.
@@ -101,6 +108,9 @@ pub struct Providers {
     /// Test seam: scripted replies, popped in order by `stream`.
     #[cfg(any(test, feature = "test-support"))]
     pub scripted: RefCell<std::collections::VecDeque<Result<Message, ProviderError>>>,
+    /// Overrides the shared prompt-cache key in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub scripted_head_key: RefCell<Option<String>>,
 }
 
 impl Providers {
@@ -112,6 +122,11 @@ impl Providers {
     /// Replaces the configuration snapshot and returns the previous one.
     pub fn set_cfg(&self, cfg: Rc<Configs>) -> Rc<Configs> {
         self.cfg.replace(cfg)
+    }
+
+    /// Whether `provider` has a custom base URL, where the direct API limits may not apply.
+    pub fn reroutes(&self, provider: &str) -> bool {
+        self.store.get(provider).is_some_and(|e| e.base_url.is_some())
     }
 
     /// Looks up a running gateway without starting one; for the quota tracker.
@@ -157,6 +172,8 @@ impl Providers {
             registry,
             #[cfg(any(test, feature = "test-support"))]
             scripted: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            scripted_head_key: Default::default(),
         }
     }
 
@@ -327,17 +344,44 @@ impl Providers {
         cancel: &CancellationToken,
         ev: &mut dyn FnMut(StreamEvent),
     ) -> Result<Message, ProviderError> {
-        self.stream_inner(req, cancel, ev, None).await
+        self.stream_inner(req, cancel, ev, None, Replay::Watched { next_model: false }).await
     }
 
+    /// `stream` for a caller that shows nothing until the reply is whole, so that any failed attempt
+    /// can be replayed.
+    pub(crate) async fn stream_unwatched(
+        &self,
+        req: &Request<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Message, ProviderError> {
+        self.stream_inner(req, cancel, &mut |_| {}, None, Replay::Free).await
+    }
+
+    /// Returns a coordination key only for requests eligible for a shared prompt cache.
+    pub async fn prompt_cache_head_key(&self, req: &Request<'_>) -> Option<String> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(key) = self.scripted_head_key.borrow().clone() {
+            return Some(key);
+        }
+        if !wire::openai_responses::shares_prompt_cache_head(req.model) {
+            return None;
+        }
+        if !self.route(req.model, false).await.ok()?.is_openai() {
+            return None;
+        }
+        Some(head_key(req))
+    }
+
+    /// `stream` under a failover chain. `next_model`: another model follows this one in it.
     pub async fn stream_with_rate_limit(
         &self,
         req: &Request<'_>,
         cancel: &CancellationToken,
         ev: &mut dyn FnMut(StreamEvent),
         threshold: Duration,
+        next_model: bool,
     ) -> Result<Message, ProviderError> {
-        self.stream_inner(req, cancel, ev, Some(threshold)).await
+        self.stream_inner(req, cancel, ev, Some(threshold), Replay::Watched { next_model }).await
     }
 
     async fn stream_inner(
@@ -346,6 +390,7 @@ impl Providers {
         cancel: &CancellationToken,
         ev: &mut dyn FnMut(StreamEvent),
         threshold: Option<Duration>,
+        replay: Replay,
     ) -> Result<Message, ProviderError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(r) = self.scripted.borrow_mut().pop_front() {
@@ -372,8 +417,35 @@ impl Providers {
         let max_attempts = cfg.mu.retry.max_attempts();
         let mut attempt = 1;
         let mut rekeyed = false;
+        let mut drop_retried = false;
         loop {
-            match self.attempt(req, cancel, ev, &mut rekeyed, threshold.is_some()).await {
+            let (mut reasoned, mut shown) = (false, false);
+            let mut watch = |e: StreamEvent| {
+                match &e {
+                    StreamEvent::Thinking(_) => reasoned = true,
+                    StreamEvent::Text(t) => shown |= !t.trim().is_empty(),
+                    StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallDelta { .. } => shown = true,
+                    _ => {}
+                }
+                ev(e);
+            };
+            let result = self.attempt(req, cancel, &mut watch, &mut rekeyed, threshold.is_some()).await;
+            let result = result.map_err(retry::refusal_is_final);
+            if let Replay::Watched { next_model } = replay
+                && let Err(ProviderError::Retryable { msg, .. }) = &result
+                && retry::stream_drop("", msg)
+            {
+                // Replaying would repeat what the user already read, or a call they saw announced.
+                if shown {
+                    return Err(ProviderError::Fatal(format!("{msg} (not retried: the reply was already shown)")));
+                }
+                // One more try on this model after it got as far as reasoning, then the next one.
+                if next_model && (!reasoned || drop_retried || attempt >= max_attempts) {
+                    return Err(ProviderError::Dropped(msg.clone()));
+                }
+                drop_retried |= reasoned;
+            }
+            match result {
                 Err(ProviderError::RateLimit { msg, retry_after }) => {
                     let retry_after = retry_after.or_else(|| retry::hint(&msg));
                     if let Some(limit) = threshold {
@@ -432,7 +504,7 @@ impl Providers {
             r = self.route(req.model, *rekeyed) => r?,
             _ = cancel.cancelled() => return Err(ProviderError::Aborted),
         };
-        let format = wire::select(req.model, &route);
+        let format = wire::select(req.model, &route, self.cfg().mu.providers.cache_retention);
         let tree = format.body(req);
         dump_request(req, &tree);
         // The JSON tree is a second copy of the whole history: drop it before the request is sent.
@@ -471,6 +543,24 @@ impl Providers {
         }
         route.auth.apply(rb.body(body))
     }
+}
+
+/// Whether retrying a failed request can repeat output the caller already saw.
+#[derive(Clone, Copy)]
+pub(crate) enum Replay {
+    Free,
+    Watched { next_model: bool },
+}
+
+/// Identifies requests with matching cache inputs across processes of the same build.
+fn head_key(req: &Request<'_>) -> String {
+    let mut h = std::hash::DefaultHasher::new();
+    let head = req.system.split(SYSTEM_DYNAMIC_BOUNDARY).next();
+    (&req.model.id, head, req.thinking.get().as_str()).hash(&mut h);
+    for t in req.tools {
+        (&t.name, &t.description, t.schema.to_string()).hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
 }
 
 /// A ChatGPT sign-in that could not be refreshed: a transient failure is retried, anything else is shown.
@@ -527,8 +617,12 @@ async fn check_status(
         _ = cancel.cancelled() => return Err(ProviderError::Aborted),
     };
     let text = mu_base::secrets::redact_keys(&body);
-    if failover && status.as_u16() == 429 && route.def.is_some() && should_retry == Some(false) {
-        return Err(ProviderError::RateLimit { msg: format!("HTTP 429: {text}"), retry_after: None });
+    // Neither is waited out, and `x-should-retry: false` must not stop the next model being tried.
+    if failover
+        && (status.as_u16() == 429 && route.def.is_some() && should_retry == Some(false)
+            || retry::spent_credit(status.as_u16(), &text))
+    {
+        return Err(ProviderError::RateLimit { msg: format!("HTTP {status}: {text}"), retry_after: None });
     }
     if let Some(DirectProvider::Builtin(def)) = &route.def
         && def.kind == Credential::ChatgptPlan
@@ -765,7 +859,7 @@ mod chatgpt_route_tests {
                     session_id: None,
                 };
                 let result = p
-                    .stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30))
+                    .stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30), true)
                     .await;
                 assert!(matches!(result, Err(ProviderError::RateLimit { retry_after, .. }) if retry_after == expected));
                 assert_eq!(seen.lock().unwrap().len(), 1);
@@ -802,7 +896,7 @@ mod chatgpt_route_tests {
                     session_id: None,
                 };
                 let result = p
-                    .stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30))
+                    .stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30), true)
                     .await;
                 assert!(matches!(result, Err(ProviderError::RateLimit { .. })), "{result:?}");
                 assert_eq!(seen.lock().unwrap().len(), 1);
@@ -829,7 +923,7 @@ mod chatgpt_route_tests {
                 session_id: None,
             };
             assert!(
-                p.stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30))
+                p.stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30), true)
                     .await
                     .is_ok()
             );
@@ -1082,6 +1176,134 @@ mod native_route_tests {
             assert_eq!(seen.lock().unwrap().len(), 1);
             for x in [d, d2] {
                 let _ = std::fs::remove_dir_all(x);
+            }
+        });
+    }
+
+    #[test]
+    fn spent_credit_is_a_usage_limit_only_when_there_is_a_model_to_fail_over_to() {
+        rt(async {
+            let reply = || {
+                let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#;
+                Reply::new(400, body).header("x-should-retry", "false")
+            };
+            let (base, seen) = fake_server(vec![reply()]).await;
+            let (p, d) = providers(entry("test-key", &base));
+            let e = turn(&p, Thinking::Off, &mut Vec::new()).await.unwrap_err();
+            assert!(matches!(e, ProviderError::Fatal(_)), "{e:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+
+            let (base, seen) = fake_server(vec![reply()]).await;
+            let (p, d2) = providers(entry("test-key", &base));
+            let (spec, _) = p.resolve("anthropic/claude-sonnet-5-5").unwrap();
+            let msgs = [Message::user("ping")];
+            let req = Request {
+                model: &spec,
+                thinking: Rc::new(Cell::new(Thinking::Off)),
+                system: "",
+                tools: &[],
+                messages: &msgs,
+                max_tokens: Some(100),
+                session_id: None,
+            };
+            let e = p
+                .stream_with_rate_limit(&req, &CancellationToken::new(), &mut |_| {}, Duration::from_secs(30), true)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ProviderError::RateLimit { .. }), "{e:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            for x in [d, d2] {
+                let _ = std::fs::remove_dir_all(x);
+            }
+        });
+    }
+
+    #[test]
+    fn a_relayed_usage_policy_refusal_is_not_retried() {
+        rt(async {
+            let body = r#"{"error":{"message":"Your prompt was flagged as potentially violating our usage policy."}}"#;
+            let (base, seen) = fake_server(vec![Reply::new(503, body), ok()]).await;
+            let (p, d) = providers(entry("test-key", &base));
+            let e = turn(&p, Thinking::Off, &mut Vec::new()).await.unwrap_err();
+            assert!(matches!(e, ProviderError::Fatal(_)), "{e:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            let _ = std::fs::remove_dir_all(d);
+        });
+    }
+
+    /// A stream that sends `deltas` and is then cut by the relay.
+    fn cut(deltas: &[Value]) -> Reply {
+        let start = json!({"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}});
+        let drop = json!({"type":"error","error":{"type":"upstream_stream_truncated","message":"cut"}});
+        let body: String = std::iter::once(&start)
+            .chain(deltas)
+            .chain([&drop])
+            .map(|d| format!("event: {}\ndata: {d}\n\n", d["type"].as_str().unwrap()))
+            .collect();
+        Reply::new(200, &body).header("content-type", "text/event-stream")
+    }
+
+    fn block(kind: &str, delta: Value) -> Vec<Value> {
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":kind,"id":"t","name":"read","thinking":"","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":delta}),
+        ]
+    }
+
+    /// Runs one request against `replies`, under a chain with a next model or not; the error and
+    /// how many requests were made.
+    async fn cut_stream(replies: Vec<Reply>, next_model: bool) -> (Result<Message, ProviderError>, usize) {
+        let (base, seen) = fake_server(replies).await;
+        let (p, d) = providers(entry("test-key", &base));
+        let (spec, _) = p.resolve("anthropic/claude-sonnet-5-5").unwrap();
+        let msgs = [Message::user("ping")];
+        let req = Request {
+            model: &spec,
+            thinking: Rc::new(Cell::new(Thinking::Off)),
+            system: "",
+            tools: &[],
+            messages: &msgs,
+            max_tokens: Some(100),
+            session_id: None,
+        };
+        let cancel = CancellationToken::new();
+        let r = if next_model {
+            p.stream_with_rate_limit(&req, &cancel, &mut |_| {}, Duration::from_secs(30), true).await
+        } else {
+            p.stream(&req, &cancel, &mut |_| {}).await
+        };
+        let _ = std::fs::remove_dir_all(d);
+        let requests = seen.lock().unwrap().len();
+        (r, requests)
+    }
+
+    #[test]
+    fn a_cut_after_reasoning_gets_one_more_try_and_then_the_next_model() {
+        rt(async {
+            let thought = || cut(&block("thinking", json!({"type":"thinking_delta","thinking":"hm"})));
+            let (r, requests) = cut_stream(vec![thought(), thought(), ok()], true).await;
+            assert!(matches!(r, Err(ProviderError::Dropped(_))), "{r:?}");
+            assert_eq!(requests, 2);
+            // Nothing streamed: another route may do better at once.
+            let (r, requests) = cut_stream(vec![cut(&[]), ok()], true).await;
+            assert!(matches!(r, Err(ProviderError::Dropped(_))), "{r:?}");
+            assert_eq!(requests, 1);
+            // With no model to move to, the retry budget applies.
+            let (r, requests) = cut_stream(vec![thought(), thought(), ok()], false).await;
+            assert!(r.is_ok(), "{r:?}");
+            assert_eq!(requests, 3);
+        });
+    }
+
+    #[test]
+    fn a_cut_after_visible_output_is_never_replayed() {
+        rt(async {
+            let text = block("text", json!({"type":"text_delta","text":"Hello"}));
+            let call = block("tool_use", json!({"type":"input_json_delta","partial_json":"{\"pa"}));
+            for (deltas, next_model) in [(&text, true), (&text, false), (&call, true), (&call, false)] {
+                let (r, requests) = cut_stream(vec![cut(deltas), ok()], next_model).await;
+                assert!(matches!(&r, Err(ProviderError::Fatal(m)) if m.contains("already shown")), "{r:?}");
+                assert_eq!(requests, 1);
             }
         });
     }

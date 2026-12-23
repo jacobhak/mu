@@ -5,6 +5,7 @@
 
 use crate::chat::blocks;
 use crate::text::line::Line;
+use mu_front::block::ImageRef;
 use mu_front::stream::Stream;
 
 /// `((width, live generation), rendered lines)`.
@@ -14,6 +15,8 @@ type LiveCache = ((usize, u64), Vec<Line>);
 pub struct Transcript {
     /// Lines committed since the last draw; the renderer prints them into scrollback.
     pub pending: Vec<Line>,
+    /// Images inserted after printing the given number of pending lines.
+    pub images: Vec<(usize, ImageRef)>,
     /// Rendered lines of the open (uncommitted) text.
     live_cache: std::cell::RefCell<Option<LiveCache>>,
 }
@@ -21,6 +24,10 @@ pub struct Transcript {
 impl Transcript {
     pub fn commit(&mut self, lines: Vec<Line>) {
         self.pending.extend(lines);
+    }
+
+    pub fn commit_images(&mut self, images: &[ImageRef]) {
+        self.images.extend(images.iter().cloned().map(|img| (self.pending.len(), img)));
     }
 
     /// Viewport rows for the open text and thinking. `spin` is the spinner glyph.

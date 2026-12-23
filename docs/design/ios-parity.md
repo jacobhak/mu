@@ -22,7 +22,7 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 | Switch to a saved @role | Supported | Configure `@role` in Settings > Models and switch via `/model @role`. |
 | Run host-expanded modes | Supported | Run host-expanded modes from the command sheet and exit active modes. |
 | Inspect and invoke skills and custom prompts | Supported | Inspect host skills and plugins and invoke custom prompts via slash commands. |
-| Run ad-hoc host shell commands (!cmd / !!cmd) | Deferred | No `!cmd` / `!!cmd` direct host shell execution from the composer. |
+| Run ad-hoc host shell commands (!cmd / !!cmd) | Supported | Typed single-line `!cmd` includes shell output; `!!cmd` leaves it out. Pasted commands are messages. |
 | Choose handoff model and see context impact in plan review | Deferred | Plan review sends `model: None` and omits the handoff model picker and context-fill warning. |
 | Choose per-role models when entering plan mode | Deferred | Entering plan mode does not offer per-role model overrides (`entry_models`). |
 | Persist unsent drafts and prompt history across restarts | Deferred | Unsent drafts, attachments and prompt history stay in memory and do not survive app termination. |

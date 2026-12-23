@@ -44,7 +44,7 @@ enum SampleSmoke {
                   snap.ready, !snap.rows.isEmpty else { return }
             if stage == "refresh" {
                 if !submitted {
-                    if let problem = pane.smokeRefresh() {
+                    if let problem = diffFenceFailure() ?? pane.smokeRefresh() {
                         timer.invalidate()
                         SmokeConfig.fail(problem)
                         return
@@ -119,6 +119,45 @@ enum SampleSmoke {
                   snap.rows.dropFirst(index + 1).contains(where: { $0.role == "assistant" }) else { return }
             finish("choice submitted and follow-up answered")
         }
+    }
+
+    private static func diffFenceFailure() -> String? {
+        let source = """
+        ```diff
+        @@ -5 +5 @@
+        --- fake-old.txt
+        +++ fake-new.txt
+        ```
+        ```patch
+        --- a/config.txt
+        +++ b/config.txt
+        @@ -7,2 +7,2 @@ settings
+         current
+        --- old setting
+        +++ new setting
+        --- a/next.txt
+        +++ b/next.txt
+        @@ -0,0 +1 @@
+        +next setting
+        ```
+        """
+        guard case .text(let text)? = Markdown.parts(source).first else { return "missing rendered diff fences" }
+        guard text.string.hasPrefix("diff\n"), text.string.contains("\npatch · config.txt\n") else {
+            return "unexpected diff fence labels: \(text.string)"
+        }
+        let expected: [(String, UIColor)] = [
+            ("--- fake-old.txt", .systemRed), ("+++ fake-new.txt", .systemGreen),
+            ("--- old setting", .systemRed), ("+++ new setting", .systemGreen),
+            ("--- a/next.txt", .secondaryLabel), ("+++ b/next.txt", .secondaryLabel),
+        ]
+        for (line, color) in expected {
+            let range = (text.string as NSString).range(of: line)
+            guard range.location != NSNotFound,
+                  text.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? UIColor == color else {
+                return "unexpected diff fence color for \(line)"
+            }
+        }
+        return nil
     }
 }
 #endif

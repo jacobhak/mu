@@ -40,6 +40,7 @@ use gpui::{
 };
 use mu_base::config::{AgentGroup, AgentScope, Configs, MuGui, MuNotify, NotifyKind, OpenSession};
 use mu_base::events::Command;
+use mu_base::message::UserInput;
 use mu_base::wire::Role;
 use mu_common::paths::{self, Home};
 use mu_front::agent_view::{AgentView, Retention};
@@ -307,7 +308,7 @@ pub struct Shell {
     parked_drafts: BTreeSet<SessionKey>,
     /// Unsent composer text saved when a live session is detached from all tiles, keyed by its row key, and restored
     /// when the session is opened again.
-    composer_drafts: HashMap<String, String>,
+    composer_drafts: HashMap<String, UserInput>,
     /// The remotes whose update runs now.
     updating: BTreeSet<String>,
     /// Sessions whose tile the user closed, until `release` sees whether any tile still shows them.
@@ -1178,10 +1179,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(text) = self.composer_drafts.remove(row_key)
+        if let Some(draft) = self.composer_drafts.remove(row_key)
             && let Some(view) = self.sessions.get(&session).cloned()
         {
-            view.update(cx, |v, cx| v.draft(&text, window, cx));
+            view.update(cx, |v, cx| v.restore_draft(draft, window, cx));
         }
     }
 
@@ -1201,13 +1202,13 @@ impl Shell {
                 {
                     self.closed.push(closed);
                 }
-                let text = s.composer_text(cx);
                 let row_key = self.opened.get(k).cloned().or_else(|| s.row_key());
                 if let Some(rk) = row_key {
-                    if text.is_empty() {
+                    let draft = s.composer_draft(cx);
+                    if draft.text.is_empty() {
                         self.composer_drafts.remove(&rk);
                     } else {
-                        self.composer_drafts.insert(rk, text);
+                        self.composer_drafts.insert(rk, draft);
                     }
                 }
             }

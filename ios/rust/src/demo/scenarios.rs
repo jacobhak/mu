@@ -470,7 +470,7 @@ impl Session {
             match from_line::<AgentLine>(&entry.line) {
                 Ok(AgentLine::Event(WireEvent::Event(AgentEvent::UserPrompt { text: prompt, images, command }))) => {
                     let point = RewindPoint { id: format!("prompt-{i}"), text: prompt.clone(), reply: false };
-                    points.push((point, i, Some(UserInput { text: prompt, images, command })));
+                    points.push((point, i, Some(UserInput { text: prompt, images, command, ..Default::default() })));
                     text.clear();
                 }
                 Ok(AgentLine::Event(WireEvent::Event(AgentEvent::Text(chunk)))) => text.push_str(&chunk),
@@ -628,6 +628,10 @@ impl Session {
                 self.notice(&format!("permissions: {}", mode.as_str()));
             }
             Command::Rename(title) => self.title = title,
+            Command::Bash { cmd, include } => {
+                let output = if include { "include output" } else { "keep output out" };
+                self.notice(&format!("Sample shell · {output}: {cmd}"));
+            }
             Command::KillJobs(which) => {
                 for job in self.jobs.iter_mut().filter(|j| j.state.is_active()) {
                     if which.as_ref().is_none_or(|w| *w == job.name) {
@@ -1028,7 +1032,17 @@ fn plan(s: &Session, files: &Files, work: Work) -> Vec<Step> {
     match work {
         Work::Prompt(input, _) | Work::Steer(input, _) => {
             let waiting = !s.pending.is_empty();
-            let body = answer(s, files, &input.text, waiting);
+            let body = if input.text == SHELL_SAMPLE {
+                let full_paste = input.pasted.as_slice() == std::slice::from_ref(&(0..SHELL_SAMPLE.len()));
+                let message = if full_paste {
+                    "The pasted example arrived as a message."
+                } else {
+                    "The example arrived without paste information."
+                };
+                vec![Step::Text(message.into())]
+            } else {
+                answer(s, files, &input.text, waiting)
+            };
             let mut v = vec![Step::Prompt(input)];
             if !waiting {
                 v.push(Step::Start);
@@ -1077,6 +1091,13 @@ fn has(text: &str, words: &[&str]) -> bool {
 /// A reply from what the session knows; the prompt picks the subject, not the order of the conversation.
 fn answer(s: &Session, files: &Files, prompt: &str, waiting: bool) -> Vec<Step> {
     let t = prompt.to_lowercase();
+    let say = |text: String| vec![Step::Text(text)];
+    if t == "show a release note example" {
+        return say(RICH_SAMPLE.into());
+    }
+    if t == "show a literal shell example" {
+        return say(SHELL_SAMPLE.into());
+    }
     if s.topic == Topic::Docs && t.trim() == "render latency artifacts" {
         let mut steps = vec![
             tool("grep", json!({"pattern":"p95"}), "bench.log:51"),
@@ -1093,7 +1114,6 @@ fn answer(s: &Session, files: &Files, prompt: &str, waiting: bool) -> Vec<Step> 
         ];
     }
     let changed = changes(files, &s.cwd);
-    let say = |text: String| vec![Step::Text(text)];
     if has(&t, &["usage", "cost", "token", "spend", "spent"]) {
         return say(format!(
             "This session has {} replies: {} tokens in, {} out, about ${:.2} so far.",
@@ -1856,6 +1876,21 @@ fn docs_session() -> Seed {
     ];
     (s, steps)
 }
+
+const SHELL_SAMPLE: &str = "!printf café";
+const RICH_SAMPLE: &str = "\
+> [!IMPORTANT]
+> Run the checks before you tag a release.
+
+```diff scripts/check.sh
+@@ -6 +6 @@
+-cargo test
++cargo test --locked
+```
+
+Release checks in `a13cd42`.
+
+`scripts/check.sh:6`";
 
 const CODE_SAMPLE: &str = "First paragraph of the sample: café, naïve and 🎉 survive.\n\n- a list item\n- another list item\n\n```rust\n// Keep both copies 📝\nfn resolve(local: &Note, remote: &Note) -> Vec<Note> {\n    let title = \"conflicted copy\";\n    vec![remote.clone(), local.renamed(title, 2)]\n}\n```\n\n```bash\nif [ -z \"$VERSION\" ]; then echo \"usage\" >&2; fi # required\n```\n\nLast paragraph of the sample.";
 

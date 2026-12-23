@@ -239,6 +239,8 @@ fn push_resize(q: &mut VecDeque<Input>) {
 
 /// Prefix of the OSC the terminal answers a clipboard request with. Any other `ESC ]` is Alt+].
 const OSC_5522: &[u8] = b"\x1b]5522;";
+const GRAPHICS_REPLY: &[u8] = b"\x1b_G";
+const MAX_GRAPHICS_REPLY: usize = 1024;
 /// An OSC without a terminator stops being buffered at this size and is read as plain keys.
 const MAX_OSC: usize = 64 * 1024;
 /// How long a partial `ESC ]5522;` prefix waits for the rest of the reply before it is read as keys.
@@ -297,14 +299,17 @@ impl Parser {
         std::mem::take(&mut self.writes)
     }
 
-    /// The buffer holds only the start of a clipboard reply (`ESC ]` up to the full prefix), which is
-    /// either a reply cut short by a read boundary or Alt+] followed by a few keys.
+    /// An incomplete graphics reply, or a clipboard prefix that could also be Alt+].
     fn pending(&self) -> bool {
-        self.buf.starts_with(b"\x1b]") && self.buf.len() < OSC_5522.len() && OSC_5522.starts_with(&self.buf)
+        self.buf.starts_with(GRAPHICS_REPLY)
+            || (self.buf.starts_with(b"\x1b]") && self.buf.len() < OSC_5522.len() && OSC_5522.starts_with(&self.buf))
     }
 
-    /// Gives up waiting on a `pending` prefix: it is Alt+] and whatever keys follow.
     fn flush_pending(&mut self) -> Vec<Input> {
+        if self.buf.starts_with(GRAPHICS_REPLY) {
+            self.buf.clear();
+            return vec![];
+        }
         if !self.pending() {
             return vec![];
         }
@@ -340,6 +345,19 @@ impl Parser {
         }
         self.buf.extend_from_slice(chunk);
         'next: while !self.buf.is_empty() {
+            // A reply to a slow graphics probe can arrive after the input reader starts.
+            if self.buf.starts_with(GRAPHICS_REPLY) {
+                let end = self.buf.len().min(MAX_GRAPHICS_REPLY);
+                if let Some(st) = find(&self.buf[..end], b"\x1b\\", GRAPHICS_REPLY.len()) {
+                    self.buf.drain(..st + 2);
+                    continue;
+                }
+                if end == MAX_GRAPHICS_REPLY {
+                    self.buf.drain(..end);
+                    continue;
+                }
+                break;
+            }
             if self.buf.starts_with(b"\x1b]") {
                 let prefix_len = OSC_5522.len().min(self.buf.len());
                 if self.buf[..prefix_len] == OSC_5522[..prefix_len] {
@@ -706,6 +724,16 @@ mod tests {
         assert!(same(&p.feed(b"B"), &[key(KeyCode::Down)]));
         assert!(p.feed(b"\x1b[200~par").is_empty());
         assert!(same(&p.feed(b"t\x1b[201~"), &[Input::Term(Event::Paste("part".into()))]));
+    }
+
+    #[test]
+    fn a_late_graphics_reply_does_not_type_into_the_composer() {
+        let mut p = Parser::default();
+        assert!(p.feed(b"\x1b_G").is_empty());
+        assert!(p.pending());
+        assert!(p.feed(b"i=99;EBADF:").is_empty());
+        assert!(same(&p.feed(b"Failed to read image file\x1b\\a"), &[key(KeyCode::Char('a'))]));
+        assert!(!p.pending());
     }
 
     #[test]

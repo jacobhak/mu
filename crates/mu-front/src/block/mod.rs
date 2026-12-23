@@ -179,6 +179,9 @@ pub struct Entry {
     pub key: Option<Key>,
     pub fold: Fold,
     pub block: Block,
+    /// The agent's working directory when this prose was received, if known.
+    #[serde(skip)]
+    pub source_cwd: Option<std::path::PathBuf>,
     /// Bumped whenever the block's content or fold changes, so a cache of its layout can tell.
     pub generation: u64,
 }

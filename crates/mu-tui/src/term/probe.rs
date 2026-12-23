@@ -4,11 +4,16 @@ use std::time::{Duration, Instant};
 
 /// Queries the controlling terminal; needs raw mode. Returns whatever arrived before `timeout`.
 pub fn query(timeout: Duration) -> Answers {
-    let Some(fd) = crate::term::term::tty() else { return Answers::default() };
     let mut out = String::from("\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]17;?\x1b\\");
     for i in 0..16 {
         out.push_str(&format!("\x1b]4;{i};?\x1b\\"));
     }
+    parse(&exchange(out, timeout))
+}
+
+/// Sends a set of queries before the input reader starts, with DA1 as the final reply.
+pub(super) fn exchange(mut out: String, timeout: Duration) -> Vec<u8> {
+    let Some(fd) = crate::term::term::tty() else { return Vec::new() };
     out.push_str("\x1b[c");
     let deadline = Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::new();
@@ -55,7 +60,7 @@ pub fn query(timeout: Duration) -> Answers {
         }
         buf.extend_from_slice(&chunk[..n as usize]);
     }
-    parse(&buf)
+    buf
 }
 
 /// `ESC [ ? digits/; ... c`

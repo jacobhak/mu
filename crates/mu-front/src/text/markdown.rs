@@ -1,16 +1,19 @@
 //! Markdown to styled transcript lines. Tolerates incomplete input (streaming).
 
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use unicode_width::UnicodeWidthChar;
 
-use crate::github::{RefSource, link_references};
+use crate::github::{RefKind, RefSource, link_references};
 use crate::layout::LayoutCx;
-use crate::style::{self, Attrs, Line, Role, Span, line_text, wrap};
-use crate::text::doc::{Doc, Ev};
+use crate::style::{self, Attrs, Line, Role, Span, wrap};
+use crate::text::diffview;
+use crate::text::doc::{Alert, Doc, Ev};
 use crate::text::highlight::Syntax;
+use crate::text::location::file_references;
 use mu_base::text::sanitize;
 use serde::{Deserialize, Serialize};
 
@@ -50,15 +53,28 @@ enum Kind {
     Other,
 }
 
-const OPTS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
+const OPTS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_GFM);
+
+/// The label and theme role for a GitHub alert, shared by Markdown views.
+pub fn alert_style(kind: BlockQuoteKind) -> (&'static str, Role) {
+    match Alert::from(kind) {
+        Alert::Note => ("Note", Role::Accent),
+        Alert::Tip => ("Tip", Role::Ok),
+        Alert::Important => ("Important", Role::Merged),
+        Alert::Warning => ("Warning", Role::Warn),
+        Alert::Caution => ("Caution", Role::Err),
+    }
+}
 
 /// Renders `md` wrapped to the context's width. Never ends with a blank line.
 pub fn render(md: &str, cx: &LayoutCx) -> Vec<Line> {
     render_with(md, cx, false)
 }
 
-/// `render`, with markdown links and bare http(s) URLs outside code carrying hyperlinks: for the
-/// assistant's text, not for tool output.
+/// `render` with hyperlinks and reference chips: for the assistant's text, not for tool output.
 pub fn render_linked(md: &str, cx: &LayoutCx) -> Vec<Line> {
     render_with(md, cx, true)
 }
@@ -107,7 +123,16 @@ fn render_with(md: &str, cx: &LayoutCx, linked: bool) -> Vec<Line> {
 }
 
 fn layout(md: &str, doc: &Doc, cx: &LayoutCx, linked: bool) -> Vec<Line> {
-    let mut r = R { ev: &doc.0, pos: 0, src: md, linked, links: Vec::new(), syntax: cx.syntax, refs: cx.refs };
+    let mut r = R {
+        ev: &doc.0,
+        pos: 0,
+        src: md,
+        linked,
+        links: Vec::new(),
+        syntax: cx.syntax,
+        refs: cx.refs,
+        home: cx.home.map(Path::new),
+    };
     let w = cx.width.max(1);
     let mut out: Vec<Vec<Ch>> = Vec::new();
     while r.pos < r.ev.len() {
@@ -128,15 +153,20 @@ pub fn words(text: &str, fg: Option<Role>, attrs: Attrs, width: usize) -> Vec<Li
     wrap_chs(&chs(text, Sty { fg, attrs }), width).iter().map(|r| chars_to_line(r)).collect()
 }
 
+/// Treats any path after the language in a diff fence as metadata, not part of the language.
+pub fn fence_language(info: &str) -> &str {
+    info.split_whitespace().next().unwrap_or("")
+}
+
 /// `(lang, body)` of each fenced or indented code block, in order; `lang` is the first info-string word.
 pub fn code_blocks(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut cur: Option<(String, String)> = None;
-    for ev in Parser::new(text) {
+    for ev in Parser::new_ext(text, OPTS) {
         match ev {
             Event::Start(Tag::CodeBlock(kind)) => {
                 let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
+                    CodeBlockKind::Fenced(info) => fence_language(&info).to_string(),
                     CodeBlockKind::Indented => String::new(),
                 };
                 cur = Some((lang, String::new()));
@@ -259,6 +289,7 @@ struct R<'a> {
     syntax: &'a Syntax,
     /// What references are resolved against (`LayoutCx::refs`); only used when `linked`.
     refs: Option<&'a dyn RefSource>,
+    home: Option<&'a Path>,
 }
 
 impl<'a> R<'a> {
@@ -285,31 +316,63 @@ impl<'a> R<'a> {
         }
     }
 
-    /// Turns the references in `out` that exist (`#12`, a commit, a PR URL) into links led by a glyph of their state.
-    /// Skips inline code (`skip`, char ranges) and the text of markdown links; a bare URL already linked is replaced.
-    fn link_refs(&mut self, out: &mut Vec<Ch>, skip: &[Range<usize>]) {
-        let Some(src) = self.refs else { return };
+    /// Recognises references in prose, or when the whole code span is a file location or commit.
+    fn link_refs(
+        &mut self,
+        out: &mut Vec<Ch>,
+        code: &[Range<usize>],
+        explicit: &[Range<usize>],
+        dests: &[Range<usize>],
+    ) {
         let text: String = out.iter().map(|c| c.0).collect();
-        for l in link_references(&text, src).into_iter().rev() {
-            let (a, b) = (text[..l.range.start].chars().count(), text[..l.range.end].chars().count());
-            if skip.iter().any(|s| s.start < b && a < s.end) {
-                continue;
+        let chars = |r: &Range<usize>| text[..r.start].chars().count()..text[..r.end].chars().count();
+        let allowed = |r: &Range<usize>, exact_code: bool| {
+            !explicit.iter().any(|e| overlaps(e, r)) && !code.iter().any(|c| overlaps(c, r) && !(exact_code && c == r))
+        };
+        let mut edits = Vec::new();
+        if let Some(src) = self.refs {
+            for l in link_references(&text, src) {
+                let r = chars(&l.range);
+                let commit = l.info.kind == RefKind::Commit;
+                let written = &text[l.range];
+                let sha = commit && written.bytes().all(|b| b.is_ascii_hexdigit());
+                if !allowed(&r, sha) {
+                    continue;
+                }
+                let body = &out[r.clone()];
+                let id = body[0].2;
+                let bare = id != 0 && body.iter().all(|c| c.2 == id) && self.links[id as usize - 1].as_ref() == written;
+                if body.iter().any(|c| c.2 != 0) && !bare {
+                    continue;
+                }
+                let Some(url) = style::link(&l.link) else { continue };
+                let id = self.intern(url);
+                let role = l.info.kind.role();
+                let body = if sha { &body[..body.len().min(7)] } else { body };
+                edits.push((r, reference_chip(l.info.kind.glyph(), role, body, l.display.as_deref(), id)));
             }
-            let id = out[a].2;
-            let bare =
-                id != 0 && out[a..b].iter().all(|c| c.2 == id) && *self.links[id as usize - 1] == text[l.range.clone()];
-            if out[a..b].iter().any(|c| c.2 != 0) && !bare {
-                continue;
+        }
+        let files = file_references(&text);
+        if !files.is_empty() {
+            let cwd = self.refs.and_then(RefSource::dir);
+            for f in files {
+                let r = chars(&f.range);
+                if !allowed(&r, true)
+                    || out[r.clone()].iter().any(|c| c.2 != 0)
+                    || dests.iter().any(|d| overlaps(d, &r))
+                    || edits.iter().any(|(e, _)| overlaps(e, &r))
+                {
+                    continue;
+                }
+                let url = cwd.as_deref().and_then(|cwd| f.local_link(cwd, self.home));
+                let id = url.map_or(0, |url| self.intern(url));
+                let role = if id == 0 { Role::Code } else { Role::Link };
+                edits.push((r.clone(), reference_chip('▤', role, &out[r], None, id)));
             }
-            let Some(url) = style::link(&l.link) else { continue };
-            let id = self.intern(url);
-            let role = l.info.kind.role();
-            let shown = l.display.as_deref().unwrap_or(&text[l.range.clone()]);
-            let st = Sty { fg: Some(role), attrs: out[a].1.attrs.with(Attrs::UNDERLINE) };
-            let glyph = Sty { fg: Some(role), attrs: Attrs::default() };
-            let mut chip: Vec<Ch> = vec![(l.info.kind.glyph(), glyph, id), ('\u{a0}', glyph, id)];
-            chip.extend(shown.chars().map(|c| (c, st, id)));
-            out.splice(a..b, chip);
+        }
+        edits.sort_unstable_by_key(|(r, _)| r.start);
+        for (r, chip) in edits.into_iter().rev() {
+            out.splice(r, chip);
         }
     }
 
@@ -367,30 +430,32 @@ impl<'a> R<'a> {
                 self.close();
                 (wrap_chs(&segs, w), Kind::Para)
             }
-            Event::Start(Tag::BlockQuote(_)) => {
+            Event::Start(Tag::BlockQuote(kind)) => {
                 self.pos += 1;
-                let inner = self.blocks(w.saturating_sub(2).max(1));
+                let (indent, width) = if w > 2 { ("▏ ", w - 2) } else { ("", w) };
+                let mut lines = self.blocks(width);
                 self.close();
-                let lines = inner
-                    .into_iter()
-                    .map(|l| {
-                        let mut v = chs("▏ ", key(Role::Line));
-                        v.extend(l.into_iter().map(|(c, mut st, link)| {
-                            if st.fg.is_none() {
-                                st.fg = Some(Role::Muted);
-                            }
-                            (c, st.with(Attrs::ITALIC), link)
-                        }));
-                        v
-                    })
-                    .collect();
+                let role = if let Some(kind) = kind {
+                    let (label, role) = alert_style(kind);
+                    lines.splice(..0, wrap_chs(&chs(label, key(role).with(Attrs::BOLD)), width));
+                    role
+                } else {
+                    for (_, st, _) in lines.iter_mut().flatten() {
+                        st.fg = st.fg.or(Some(Role::Muted));
+                        *st = st.with(Attrs::ITALIC);
+                    }
+                    Role::Line
+                };
+                for line in &mut lines {
+                    line.splice(..0, chs(indent, key(role)));
+                }
                 (lines, Kind::Other)
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 self.pos += 1;
-                let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
-                    CodeBlockKind::Indented => String::new(),
+                let info = match kind {
+                    CodeBlockKind::Fenced(info) => info,
+                    CodeBlockKind::Indented => "".into(),
                 };
                 let mut body = String::new();
                 loop {
@@ -407,7 +472,7 @@ impl<'a> R<'a> {
                         None => break,
                     }
                 }
-                (code_lines(&lang, &body, w, self.syntax), Kind::Other)
+                (code_lines(&info, &body, w, self.syntax), Kind::Other)
             }
             Event::Start(Tag::List(start)) => {
                 self.pos += 1;
@@ -452,6 +517,8 @@ impl<'a> R<'a> {
         // The link the text being pushed belongs to, and where inline code sits (no bare URL is linked there).
         let mut cur_link: Link = 0;
         let mut code: Vec<Range<usize>> = Vec::new();
+        let mut explicit = Vec::new();
+        let mut dests = Vec::new();
         while let Some(ev) = self.cur() {
             match ev {
                 Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => push_str(&mut out, &s, st, cur_link),
@@ -491,9 +558,12 @@ impl<'a> R<'a> {
                     st = stack.pop().unwrap_or(base);
                     cur_link = 0;
                     if let Some((start, url)) = links.pop() {
+                        explicit.push(start..out.len());
                         let text: String = out[start..].iter().map(|c| c.0).collect();
                         if !url.is_empty() && text != url {
+                            let from = out.len();
                             push_str(&mut out, &format!(" ({url})"), key(Role::Faint), 0);
+                            dests.push(from..out.len());
                         }
                     }
                 }
@@ -502,8 +572,9 @@ impl<'a> R<'a> {
             self.pos += 1;
         }
         if self.linked {
-            self.link_bare(&mut out, &code);
-            self.link_refs(&mut out, &code);
+            let skip: Vec<_> = code.iter().chain(&explicit).cloned().collect();
+            self.link_bare(&mut out, &skip);
+            self.link_refs(&mut out, &code, &explicit, &dests);
         }
         out
     }
@@ -657,6 +728,25 @@ impl<'a> R<'a> {
     }
 }
 
+fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn reference_chip(glyph: char, role: Role, text: &[Ch], display: Option<&str>, id: Link) -> Vec<Ch> {
+    let accent = key(role);
+    let mut out = vec![(glyph, accent, id), ('\u{a0}', accent, id)];
+    let styled = |st: Sty| {
+        let attrs = if id == 0 { st.attrs } else { st.attrs.with(Attrs::UNDERLINE) };
+        Sty { fg: Some(role), attrs }
+    };
+    if let Some(display) = display {
+        push_str(&mut out, display, styled(text[0].1), id);
+    } else {
+        out.extend(text.iter().map(|&(c, st, _)| (c, styled(st), id)));
+    }
+    out
+}
+
 /// Narrows `colw` to sum to at most `avail`, taking from the widest column first. A column keeps at
 /// least its longest word (3 to 10 columns), else 3. False if even those minimums do not fit.
 fn shrink(colw: &mut [usize], rows: &[(bool, Vec<Vec<Ch>>)], avail: usize) -> bool {
@@ -682,27 +772,44 @@ fn shrink(colw: &mut [usize], rows: &[(bool, Vec<Vec<Ch>>)], avail: usize) -> bo
     true
 }
 
-/// Fenced code as omp shows it: fence lines in the border colour, body indented 2 columns.
-/// The body is syntax-highlighted when the language is known, else the default style.
-fn code_lines(lang: &str, body: &str, w: usize, syntax: &Syntax) -> Vec<Vec<Ch>> {
+fn code_lines(info: &str, body: &str, w: usize, syntax: &Syntax) -> Vec<Vec<Ch>> {
+    let lang = fence_language(info);
+    if diffview::is_diff_language(lang) {
+        let mut out = Vec::new();
+        for section in diffview::fence_sections(info, body) {
+            if !out.is_empty() {
+                out.push(Vec::new());
+            }
+            out.extend(code_frame(lang, section.path, &section.lines, w));
+        }
+        return out;
+    }
+    let body = sanitize(body);
+    let src = syntax.highlight(&body, lang).unwrap_or_else(|| body.lines().map(|l| vec![Span::new(l)]).collect());
+    code_frame(lang, None, &src, w)
+}
+
+fn code_frame(lang: &str, path: Option<&str>, src: &[Line], w: usize) -> Vec<Vec<Ch>> {
     let mut open = chs("```", key(Role::Line));
     open.extend(chs(lang, key(Role::Faint)));
-    let mut out = vec![open];
-    let body = sanitize(body);
-    let src: Vec<Line> =
-        syntax.highlight(&body, lang).unwrap_or_else(|| body.lines().map(|l| vec![Span::new(l)]).collect());
-    for line in &src {
-        if line_text(line).is_empty() {
+    if let Some(path) = path {
+        open.extend(chs(" ", Sty::default()));
+        open.extend(chs(path, key(Role::Heading)));
+    }
+    let mut out = wrap_chs(&open, w);
+    let (indent, width) = if w > 2 { ("  ", w - 2) } else { ("", w) };
+    for line in src {
+        if line.iter().all(|s| s.text.is_empty()) {
             out.push(Vec::new());
             continue;
         }
-        for part in wrap(line, w.saturating_sub(2).max(1)) {
-            let mut p = chs("  ", Sty::default());
+        for part in wrap(line, width) {
+            let mut p = chs(indent, Sty::default());
             p.extend(part.iter().flat_map(|s| s.text.chars().map(move |c| (c, Sty { fg: s.fg, attrs: s.attrs }, 0))));
             out.push(p);
         }
     }
-    out.push(chs("```", key(Role::Line)));
+    out.extend(wrap_chs(&chs("```", key(Role::Line)), w));
     out
 }
 
@@ -898,6 +1005,59 @@ mod tests {
         assert_eq!(texts("- a\n- b\n  - c", 40), vec!["• a", "• b", "  • c"]);
         assert_eq!(texts("1. x\n2. y", 40), vec!["1. x", "2. y"]);
         assert_eq!(texts("- aaa bbb ccc", 7), vec!["• aaa", "  bbb", "  ccc"]);
+    }
+
+    #[test]
+    fn github_alerts_round_trip_and_keep_body_styles_and_links() {
+        let old: Ev = serde_json::from_str(r#"{"Start":"BlockQuote"}"#).unwrap();
+        assert_eq!(old.event(), Event::Start(Tag::BlockQuote(None)));
+        assert_eq!(texts("> ordinary quote", 50), ["▏ ordinary quote"]);
+        for (marker, kind, title, role) in [
+            ("NOTE", BlockQuoteKind::Note, "Note", Role::Accent),
+            ("TIP", BlockQuoteKind::Tip, "Tip", Role::Ok),
+            ("IMPORTANT", BlockQuoteKind::Important, "Important", Role::Merged),
+            ("WARNING", BlockQuoteKind::Warning, "Warning", Role::Warn),
+            ("CAUTION", BlockQuoteKind::Caution, "Caution", Role::Err),
+        ] {
+            let src = format!("> [!{marker}]\n> **Body** at https://example.test\n\nAfter");
+            let md: Markdown = serde_json::from_str(&serde_json::to_string(&Markdown::new(&src)).unwrap()).unwrap();
+            assert_eq!(md.doc.0[0].0.event(), Event::Start(Tag::BlockQuote(Some(kind))));
+            assert!(md.doc.0.iter().any(|(ev, _)| ev.event() == Event::End(TagEnd::BlockQuote(Some(kind)))));
+            let rows = md.render(&LayoutCx::new(50, &SYNTAX), true);
+            assert_eq!(
+                rows.iter().map(line_text).collect::<Vec<_>>(),
+                [format!("▏ {title}"), "▏ Body at https://example.test".into(), String::new(), "After".into(),]
+            );
+            assert!(rows[0].iter().all(|s| s.fg == Some(role)));
+            assert!(
+                rows[1].iter().any(|s| s.text == "Body" && s.attrs.has(Attrs::BOLD) && !s.attrs.has(Attrs::ITALIC))
+            );
+            assert!(rows[1].iter().any(|s| s.link.as_deref() == Some("https://example.test")));
+            assert!(render(&src, 7).iter().all(|r| line_width(r) <= 7));
+            assert_eq!(&src[stable_prefix(&src)..], "After");
+        }
+    }
+
+    #[test]
+    fn diff_fences_show_paths_and_tones_without_changing_copied_patch() {
+        let body = concat!(
+            "diff --git a/src/other.rs b/src/other.rs\n--- a/src/old.rs\n+++ b/src/new.rs\n@@ -1 +1 @@\n",
+            "--- an actual removal\n+++ an actual addition\n",
+            "--- a/lib/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+        );
+        let src = format!("```patch src/explicit.rs\n{body}```");
+        let md = Markdown::new(&src);
+        let rows = md.render(&LayoutCx::new(60, &SYNTAX), true);
+        let visible = rows.iter().map(line_text).collect::<Vec<_>>();
+        assert_eq!(visible[0], "```patch src/explicit.rs");
+        assert!(visible.iter().any(|s| s == "```patch lib/gone.rs"), "{visible:?}");
+        assert!(rows.iter().flatten().any(|s| s.text == "--- an actual removal" && s.fg == Some(Role::Removed)));
+        assert!(rows.iter().flatten().any(|s| s.text == "+++ an actual addition" && s.fg == Some(Role::Added)));
+        assert!(rows.iter().flatten().all(|s| s.link.is_none()));
+        assert_eq!(code_blocks(&src), [("patch".to_string(), body.to_string())]);
+        assert!(render(&src, 9).iter().all(|r| line_width(r) <= 9));
+        assert_eq!(texts(&src.replace("patch src/explicit.rs", "diff"), 60)[0], "```diff src/new.rs");
+        assert_eq!(texts("```diff\ndiff --git a/a.rs b/b.rs\n```", 60)[0], "```diff b.rs");
     }
 
     #[test]
@@ -1187,6 +1347,64 @@ mod tests {
             let md = "https://github.com/acme/mu/pull/7#issuecomment-1";
             assert_eq!(line_text(&lines(md, &t)[0]), "●\u{a0}#7");
             assert_eq!(chips(md, &t).last().unwrap().2, md);
+        }
+
+        #[test]
+        fn resolved_commits_are_short_chips_with_full_targets() {
+            use crate::github::{RefInfo, RefState};
+            let mut t = table();
+            t.dir = Some("/w".into());
+            let sha = "abcdef1234567890abcdef1234567890abcdef12";
+            let url = format!("https://github.com/acme/mu/commit/{sha}");
+            t.states.insert(
+                RefKey::sha(t.dir.clone().unwrap(), &Repo::github("acme", "mu"), sha),
+                RefState::Resolved(RefInfo { kind: RefKind::Commit, title: "Fix retry".into(), url: url.clone() }),
+            );
+            let md = format!("**`{sha}`**, {sha} and deadbee");
+            let rows = lines(&md, &t);
+            assert_eq!(line_text(&rows[0]), "◇\u{a0}abcdef1, ◇\u{a0}abcdef1 and deadbee");
+            let labels: Vec<_> = rows[0].iter().filter(|s| s.text == "abcdef1").collect();
+            assert_eq!(labels.len(), 2);
+            assert!(labels[0].attrs.has(Attrs::BOLD));
+            assert!(!labels[1].attrs.has(Attrs::BOLD));
+            assert!(labels.iter().all(|s| s.link.as_deref() == Some(url.as_str())));
+            for md in [format!("`git show {sha}`"), format!("[{sha}](https://example.test)")] {
+                assert!(!line_text(&lines(&md, &t)[0]).contains('◇'), "{md}");
+            }
+        }
+
+        #[test]
+        fn file_location_chips_preserve_style_and_only_link_existing_safe_files() {
+            use std::fs;
+            use std::os::unix::fs::symlink;
+            let dir = mu_testutil::tmp();
+            fs::create_dir(dir.path().join("with spaces")).unwrap();
+            fs::write(dir.path().join("with spaces/report.rs"), "sample").unwrap();
+            symlink("with spaces/report.rs", dir.path().join("café.rs")).unwrap();
+            fs::write(dir.path().join("run.command"), "sample").unwrap();
+            symlink("run.command", dir.path().join("notes.rs")).unwrap();
+            let t = Table { dir: Some(dir.path().into()), ..Table::default() };
+            let rows = lines("See **café.rs:12** and `café.rs:9:3`, then missing.rs:7.", &t);
+            assert_eq!(line_text(&rows[0]), "See ▤\u{a0}café.rs:12 and ▤\u{a0}café.rs:9:3, then ▤\u{a0}missing.rs:7.");
+            let url = format!("file://{}/with%20spaces/report.rs", dir.path().display());
+            let first = rows[0].iter().find(|s| s.text == "café.rs:12").unwrap();
+            assert_eq!(first.link.as_deref(), Some(url.as_str()));
+            assert!(first.attrs.has(Attrs::BOLD) && first.attrs.has(Attrs::UNDERLINE));
+            assert!(rows[0].iter().any(|s| s.text == "café.rs:9:3" && s.link.as_deref() == Some(url.as_str())));
+            for md in [
+                "run.command:1",
+                "notes.rs:1",
+                "[café.rs:1](file:///tmp/file.rs)",
+                "[see here](café.rs:1)",
+                "`cat café.rs:1`",
+                "missing.rs:7",
+            ] {
+                assert!(chips(md, &t).is_empty(), "{md}");
+            }
+            for md in ["[café.rs:1](https://example.test)", "https://example.test/café.rs:1", "````\ncafé.rs:1\n````"]
+            {
+                assert!(lines(md, &t).iter().all(|row| !line_text(row).contains('▤')), "{md}");
+            }
         }
 
         #[test]

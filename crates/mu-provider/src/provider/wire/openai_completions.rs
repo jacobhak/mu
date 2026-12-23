@@ -524,9 +524,11 @@ fn stream_failure(e: &Value) -> ProviderError {
     if status == 429 || kind.contains("rate_limit") || kind.contains("too_many") {
         return ProviderError::RateLimit { msg: msg.into(), retry_after: retry::hint(msg) };
     }
-    let retryable =
-        u16::try_from(status).is_ok_and(retry::retryable_status) || RETRYABLE.iter().any(|k| kind.contains(k));
-    retry::classify(msg.into(), None, retryable, kind.contains("context_length") || retry::overflows(msg))
+    let retryable = u16::try_from(status).is_ok_and(retry::retryable_status)
+        || RETRYABLE.iter().any(|k| kind.contains(k))
+        || retry::stream_drop(&kind, msg);
+    let overflow = kind.contains("context_length") || retry::overflows(msg);
+    retry::classify(retry::name_drop(&kind, msg), None, retryable, overflow)
 }
 
 #[cfg(test)]
@@ -1151,6 +1153,12 @@ mod tests {
             ProviderError::Overflow(_)
         ));
         assert!(matches!(stream_failure(&json!({"code":429, "message":"slow"})), ProviderError::RateLimit { .. }));
+        for e in [
+            json!({"message":"Upstream HTTP/2 stream failed"}),
+            json!({"code":"upstream_stream_truncated", "message":"cut"}),
+        ] {
+            assert!(matches!(stream_failure(&e), ProviderError::Retryable { .. }), "{e}");
+        }
     }
 
     #[test]
@@ -1276,6 +1284,7 @@ data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}
             ProviderError::Retryable { .. } | ProviderError::RateLimit { .. } => "retry",
             ProviderError::Overflow(_) => "overflow",
             ProviderError::Fatal(_) => "fatal",
+            ProviderError::Dropped(_) => "dropped",
             ProviderError::Aborted => "aborted",
         };
         assert_eq!(class(json!({"message":"slow down","code":"rate_limit_exceeded"})), "retry");

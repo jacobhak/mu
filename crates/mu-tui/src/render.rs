@@ -9,7 +9,9 @@ use std::io::{self, Write};
 use crossterm::cursor::{Hide, MoveDown, MoveToColumn, MoveUp, Show};
 use crossterm::queue;
 use crossterm::terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
+use mu_front::block::ImageRef;
 
+use crate::term::kitty::Graphics;
 use crate::text::line::{self, Line};
 
 #[derive(Default)]
@@ -22,6 +24,7 @@ pub struct Renderer {
     last: Option<Frame>,
     /// A stand-in for the terminal; `None` is stdout and the real size.
     fixed: Option<Fixed>,
+    graphics: Graphics,
 }
 
 /// An output and screen size that replace the terminal.
@@ -70,10 +73,23 @@ impl Renderer {
         Self::default()
     }
 
+    pub fn enable_images(&mut self) {
+        self.graphics = Graphics::detect();
+    }
+
+    pub fn images_enabled(&self) -> bool {
+        self.graphics.enabled()
+    }
+
     /// A renderer that writes to `out` and sees a screen of `size` (cols, rows).
     #[cfg(test)]
     pub fn fixed(out: impl Write + Send + 'static, size: (usize, usize)) -> Self {
         Self { fixed: Some(Fixed { out: Box::new(out), size }), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub fn fixed_with_direct_images(out: impl Write + Send + 'static, size: (usize, usize)) -> Self {
+        Self { graphics: Graphics::direct_for_test(), ..Self::fixed(out, size) }
     }
 
     /// (cols, rows), queried fresh.
@@ -109,14 +125,26 @@ impl Renderer {
 
     /// Draws committed lines (scrolled into scrollback) followed by the viewport. The cursor is
     /// placed at `cursor` = (viewport row, display column) in the given viewport coordinates.
-    pub fn draw(&mut self, committed: &[Line], viewport: &[Line], cursor: (usize, usize)) -> io::Result<()> {
+    pub fn draw(
+        &mut self,
+        committed: &[Line],
+        images: &[(usize, ImageRef)],
+        viewport: &[Line],
+        cursor: (usize, usize),
+    ) -> io::Result<()> {
         let (cols, rows) = self.size();
         let mut head = Vec::new();
-        for l in committed {
-            for w in line::wrap(l, cols) {
-                queue!(head, Clear(ClearType::CurrentLine))?;
-                head.extend_from_slice(line::to_ansi(&w).as_bytes());
-                head.extend_from_slice(b"\r\n");
+        let mut images = images.iter().peekable();
+        for (i, line) in committed.iter().map(Some).chain([None]).enumerate() {
+            while let Some((_, img)) = images.next_if(|(at, _)| *at == i) {
+                self.graphics.append(&mut head, img, cols, rows)?;
+            }
+            if let Some(line) = line {
+                for w in line::wrap(line, cols) {
+                    queue!(head, Clear(ClearType::CurrentLine))?;
+                    head.extend_from_slice(line::to_ansi(&w).as_bytes());
+                    head.extend_from_slice(b"\r\n");
+                }
             }
         }
 
@@ -241,11 +269,11 @@ impl Renderer {
         } else {
             buf.push(b'\r');
         }
-        self.emit(&buf)?;
+        let result = self.emit(&buf);
         self.drawn.clear();
         self.cursor = (0, 0);
         self.last = None;
-        Ok(())
+        result
     }
 
     /// (physical rows from the viewport top to the cursor, total physical rows) at `cols`.

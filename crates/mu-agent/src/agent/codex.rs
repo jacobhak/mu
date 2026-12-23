@@ -22,7 +22,7 @@ use mu_provider::gateway::quota::LocalFn as LocalQuotaFn;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) const CODEX_CHECKPOINT_TYPE: &str = "codex_runtime_v1";
@@ -122,13 +122,43 @@ fn codex_effort(level: Thinking, supported: &[String]) -> Option<String> {
     }
 }
 
+fn stored_paste_path(local_root: &Path, name: &str) -> Option<PathBuf> {
+    let stem = name.strip_suffix(".txt")?;
+    let id = uuid::Uuid::parse_str(stem).ok()?;
+    if id.get_version_num() != 4 || id.to_string() != stem {
+        return None;
+    }
+    let path = local_root.canonicalize().ok()?.join("pastes").join(name);
+    // Reject links out of the paste directory, including a symlinked `pastes` directory.
+    (path.is_file() && path.canonicalize().ok()? == path).then_some(path)
+}
+
+/// Codex's native tools need host paths. Translate only mu's stored-paste markers on the wire.
+fn codex_prompt_text(text: &str, local_root: &Path) -> String {
+    let mut out = String::new();
+    for part in text.split_inclusive(']') {
+        if let Some((before, marker)) = part.rsplit_once("[Pasted text, ")
+            && let Some((lines, name)) = marker.strip_suffix(']').and_then(|s| s.split_once(" lines: local://pastes/"))
+            && lines.parse::<usize>().is_ok()
+            && let Some(path) = stored_paste_path(local_root, name)
+            && let Some(path) = path.to_str()
+        {
+            out.push_str(before);
+            out.push_str(&format!("[Pasted text, {lines} lines: {}]", json!(path)));
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 /// Convert a `mu` user message into Codex `UserInput` items.
-pub(super) fn user_message_to_codex_inputs(msg: &Message) -> Vec<UserInput> {
+fn user_message_to_codex_inputs(msg: &Message, local_root: &Path) -> Vec<UserInput> {
     let Message::User { content, .. } = msg else { return Vec::new() };
     let mut out = Vec::new();
     for b in content {
         match b {
-            Block::Text { text } if !text.is_empty() => out.push(UserInput::Text(text.clone())),
+            Block::Text { text } if !text.is_empty() => out.push(UserInput::Text(codex_prompt_text(text, local_root))),
             Block::Image(img) => {
                 if let Some(data) = mu_base::image::resolve(&img.data) {
                     out.push(UserInput::ImageUrl(format!("data:{};base64,{data}", img.mime_type)));
@@ -141,7 +171,7 @@ pub(super) fn user_message_to_codex_inputs(msg: &Message) -> Vec<UserInput> {
 }
 
 /// Build a compact transcript handoff when entering Codex mid-session after another provider.
-fn handoff_prompt(messages: &[Message]) -> Option<String> {
+fn handoff_prompt(messages: &[Message], local_root: &Path) -> Option<String> {
     if messages.len() <= 1 {
         return None;
     }
@@ -177,7 +207,10 @@ fn handoff_prompt(messages: &[Message]) -> Option<String> {
         if text.trim().is_empty() {
             continue;
         }
-        let clipped = clip(text.trim(), HANDOFF_MSG_CHARS);
+        let mut clipped = clip(text.trim(), HANDOFF_MSG_CHARS);
+        if matches!(m, Message::User { .. }) {
+            clipped = codex_prompt_text(&clipped, local_root);
+        }
         let entry = format!("{who}: {clipped}");
         if total + entry.len() > HANDOFF_MAX_CHARS {
             break;
@@ -548,8 +581,9 @@ impl Agent {
             }
         };
 
-        let mut inputs = self.messages.last().map(user_message_to_codex_inputs).unwrap_or_default();
-        if fresh_thread && let Some(handoff) = handoff_prompt(&self.messages.to_vec()) {
+        let local_root = self.tools.local_root();
+        let mut inputs = self.messages.last().map(|m| user_message_to_codex_inputs(m, &local_root)).unwrap_or_default();
+        if fresh_thread && let Some(handoff) = handoff_prompt(&self.messages.to_vec(), &local_root) {
             inputs.insert(0, UserInput::Text(handoff));
         }
         if inputs.is_empty() {
@@ -658,9 +692,10 @@ impl Agent {
                         if has_steer && !interrupt_sent {
                             let before = self.messages.len();
                             self.take_steer();
+                            let local_root = self.tools.local_root();
                             let steer_inputs: Vec<UserInput> = self.messages.to_vec()[before..]
                                 .iter()
-                                .flat_map(user_message_to_codex_inputs)
+                                .flat_map(|m| user_message_to_codex_inputs(m, &local_root))
                                 .collect();
                             if !steer_inputs.is_empty() {
                                 let _ = handle.turn_steer(&thread_id, &turn_id, &steer_inputs).await;
@@ -861,6 +896,64 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn codex_receives_the_host_path_to_a_stored_paste() {
+        mu_testutil::block_on_local(async {
+            let mut cfg = Configs::default();
+            cfg.mu.paste.auto_file_threshold = 1;
+            let (mut agent, _events) = crate::testing::agent_with(Vec::new(), cfg);
+            assert!(agent.ensure_session().await);
+            let body = "λ\nβ";
+            let mut input = mu_base::message::UserInput::from(format!("before {body} after"));
+            let start = input.text.find(body).unwrap();
+            input.pasted.push(start..start + body.len());
+            assert!(agent.prepare_pastes(&mut input));
+
+            let root = agent.tools.local_root();
+            let path = std::fs::read_dir(root.join("pastes")).unwrap().next().unwrap().unwrap().path();
+            let path = path.canonicalize().unwrap();
+            let uri = format!("local://pastes/{}", path.file_name().unwrap().to_str().unwrap());
+            assert_eq!(input.text, format!("before [Pasted text, 2 lines: {uri}] after"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+            let msg = Message::user_input(&input);
+            let expected = format!("before [Pasted text, 2 lines: {}] after", json!(path.to_str().unwrap()));
+            assert_eq!(user_message_to_codex_inputs(&msg, &root), vec![UserInput::Text(expected.clone())]);
+            assert!(matches!(&msg, Message::User { content, .. } if text_of(content) == input.text));
+            assert_eq!(
+                handoff_prompt(&[msg, Message::user("continue")], &root).unwrap(),
+                format!("<prior-conversation-context>\nUser: {expected}\n</prior-conversation-context>")
+            );
+        });
+    }
+
+    #[test]
+    fn codex_leaves_other_local_references_and_missing_or_symlinked_pastes_unchanged() {
+        let dir = crate::testing::tmp_dir();
+        let root = dir.join("session");
+        let name = format!("{}.txt", uuid::Uuid::new_v4());
+        let missing = format!("{}.txt", uuid::Uuid::new_v4());
+        mu_common::fs::write_private(&root.join("plan.md"), b"plan").unwrap();
+        mu_common::fs::write_private(&root.join("pastes").join(&name), b"paste").unwrap();
+        mu_common::fs::write_private(&root.join("pastes").join("ordinary.txt"), b"ordinary").unwrap();
+        let linked = format!("{}.txt", uuid::Uuid::new_v4());
+        let outside = dir.join(&linked);
+        mu_common::fs::write_private(&outside, b"outside").unwrap();
+        symlink(&outside, root.join("pastes").join(&linked)).unwrap();
+        let text = format!(
+            "local://pastes/{name}\n\
+             [Pasted text, 2 lines: local://plan.md]\n\
+             [Pasted text, 2 lines: local://pastes/ordinary.txt]\n\
+             [Pasted text, 2 lines: local://pastes/{linked}]\n\
+             [Pasted text, 2 lines: local://pastes/../../{linked}]\n\
+             [Pasted text, 2 lines: local://pastes/{missing}]"
+        );
+        assert_eq!(user_message_to_codex_inputs(&Message::user(&text), &root), vec![UserInput::Text(text)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn maps_codex_efforts() {

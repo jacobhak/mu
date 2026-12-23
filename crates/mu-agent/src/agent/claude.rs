@@ -598,7 +598,10 @@ impl Agent {
                 super::inbox::publish(&self.ports.inbox, &self.ports.events);
             }
             let priority = if urgent { PromptPriority::Now } else { PromptPriority::Next };
-            for s in steers.into_iter().map(|q| q.input) {
+            for mut s in steers.into_iter().map(|q| q.input) {
+                if !s.pasted.is_empty() && !self.prepare_pastes(&mut s) {
+                    continue;
+                }
                 self.emit(AgentEvent::prompt_of(&s));
                 let msg = Message::user_input(&s);
                 self.push(msg.clone());
@@ -1364,6 +1367,67 @@ done
             assert!(log.contains("hello from mu disk"));
 
             a.shutdown_claude().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn claude_runtime_survives_switching_back_and_ends_when_another_model_is_sent_to() {
+        run(async {
+            let dir = tmp_dir();
+            let log_file = dir.join("turns.log");
+            let fake_bin = dir.join("fake-claude");
+            let script = format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      # Title requests run in their own process and carry no uuid.
+      case "$line" in *'"uuid"'*) echo $$ >> "{log}" ;; esac
+      printf '{{"type":"system","subtype":"init","session_id":"cli-switch","model":"claude-haiku","tools":[],"mcp_servers":[{{"name":"mu","status":"connected","source":"sdk"}}]}}\n'
+      printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.01,"session_id":"cli-switch","result":"ok"}}\n'
+      ;;
+  esac
+done
+"#,
+                log = log_file.display()
+            );
+            mu_testutil::write_executable(&fake_bin, script);
+
+            let mut cfg = Configs::default();
+            cfg.mu.claude.enabled = true;
+            cfg.mu.claude.command = Some(fake_bin.display().to_string());
+            let reply = crate::testing::assistant(vec![Block::text("done")], StopReason::Stop);
+            let (mut a, _rx) = agent_with(vec![Ok(reply.clone()), Ok(reply.clone()), Ok(reply)], cfg);
+            a.cwd = dir.clone();
+            a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
+            a.set_model("claude-code/haiku");
+            a.turn(Some("one".into())).await;
+
+            a.set_model("anthropic/other");
+            assert_eq!(a.snapshot().model_id, "anthropic/other", "the choice shows at once");
+            assert!(a.claude.is_some(), "nothing was sent to the other model yet");
+            a.set_model("claude-code/haiku");
+            a.turn(Some("two".into())).await;
+            let log = std::fs::read_to_string(&log_file).unwrap();
+            let pids: Vec<_> = log.lines().collect();
+            assert_eq!(pids.len(), 2, "{log}");
+            assert_eq!(pids[0], pids[1], "switching back keeps the process");
+
+            a.set_model("anthropic/other");
+            a.turn(Some("three".into())).await;
+            assert!(a.claude.is_none(), "a request to another model ends the runtime");
+
+            a.set_model("claude-code/haiku");
+            a.turn(Some("four".into())).await;
+            a.set_model("anthropic/other");
+            a.apply_compaction("summary".into(), 1, None, 0);
+            assert!(a.claude.is_none(), "a kept runtime holds the uncompacted history");
+            assert!(a.claude_checkpoint.is_none());
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

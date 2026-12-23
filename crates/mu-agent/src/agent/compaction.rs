@@ -5,6 +5,8 @@ use mu_base::events::AgentEvent;
 use mu_base::message::{Block, Message, UserInput, is_dismissal, text_of};
 use mu_base::models::ModelSpec;
 use mu_provider::provider::client::Providers;
+use mu_provider::provider::overflows;
+use mu_provider::provider::types::ProviderError;
 use mu_session::session::format::CompactionState;
 use mu_tools::plugin::host::PluginHost;
 use serde_json::json;
@@ -25,6 +27,12 @@ const TOOL_RESULT_CHARS: usize = 2000;
 /// The summary input may fill 60% of the summarizer's window (about 4 chars per token).
 fn summary_input_chars(window: u32) -> usize {
     (window as usize).saturating_mul(4) * 6 / 10
+}
+
+/// Smallest input worth retrying after the provider rejects a summary request as too long:
+/// 16k tokens, or an eighth of a small window but at least 1k.
+fn min_summary_input_chars(window: u32) -> usize {
+    (window as usize / 8).clamp(1_024, 16_384) * 4
 }
 
 const TITLE_SYSTEM: &str = "Write a 3–7 word title for a coding session that starts with the user request below. Reply with only <title>…</title>.";
@@ -121,26 +129,40 @@ fn serialize_one(m: &Message) -> Vec<String> {
     out
 }
 
-/// Serializes `messages` in order into chunks of at most `max_chars` characters, so every message
-/// reaches the summarizer. A part longer than `max_chars` is cut with `cap_chars`.
-pub(crate) fn chunks_within(messages: &[Message], max_chars: usize) -> Vec<String> {
-    let len = |s: &str| s.chars().count();
-    let mut chunks: Vec<String> = Vec::new();
+fn serialize(messages: &[Message]) -> Vec<String> {
+    messages.iter().flat_map(serialize_one).collect()
+}
+
+/// Returns the next chunk and the remainder, including a byte offset into its first part.
+fn next_chunk(
+    mut parts: &[String],
+    mut offset: usize,
+    max_chars: usize,
+    split_oversized: bool,
+) -> (String, &[String], usize) {
     let mut cur = String::new();
-    for part in messages.iter().flat_map(serialize_one) {
-        let part = cap_chars(&part, max_chars);
-        if !cur.is_empty() && len(&cur) + 2 + len(&part) > max_chars {
-            chunks.push(std::mem::take(&mut cur));
+    let mut chars = 0;
+    while let Some((part, rest)) = parts.split_first() {
+        let text = &part[offset..];
+        let sep = if cur.is_empty() { "" } else { "\n\n" };
+        let Some(available) = max_chars.checked_sub(chars + sep.len()) else { break };
+        if let Some((at, _)) = text.char_indices().nth(available) {
+            if !cur.is_empty() {
+                break;
+            }
+            if split_oversized {
+                cur.push_str(&text[..at]);
+                return (cur, parts, offset + at);
+            }
+            return (cap_chars(text, max_chars), rest, 0);
         }
-        if !cur.is_empty() {
-            cur.push_str("\n\n");
-        }
-        cur.push_str(&part);
+        cur.push_str(sep);
+        cur.push_str(text);
+        chars += sep.len() + text.chars().count();
+        parts = rest;
+        offset = 0;
     }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
-    chunks
+    (cur, parts, offset)
 }
 
 pub(crate) fn summary_prompt(serialized: &str, prev: Option<&str>, focus: Option<&str>, extra: &[String]) -> String {
@@ -197,13 +219,18 @@ enum Summarizer {
     },
 }
 
+/// An external runtime reports errors as text only.
+fn classify_text(msg: String) -> ProviderError {
+    if overflows(&msg) { ProviderError::Overflow(msg) } else { ProviderError::Fatal(msg) }
+}
+
 impl Summarizer {
-    async fn complete(&self, prompt: &str, cancel: &CancellationToken) -> Result<String, String> {
+    async fn complete(&self, prompt: &str, cancel: &CancellationToken) -> Result<String, ProviderError> {
         match self {
             Self::Provider { providers, model_id } => providers
                 .complete(model_id, SYSTEM_PROMPT, prompt, SUMMARY_MAX_TOKENS, cancel)
                 .await
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.downcast::<ProviderError>().unwrap_or_else(|e| ProviderError::Fatal(e.to_string()))),
             Self::Claude { command, config_dir, cwd, model_wire_id } => mu_claude::complete_once(
                 command,
                 cwd,
@@ -214,7 +241,7 @@ impl Summarizer {
                 Duration::from_secs(60),
             )
             .await
-            .map_err(|e| secrets::redact(&format!("{e:#}"), cwd).text),
+            .map_err(|e| classify_text(secrets::redact(&format!("{e:#}"), cwd).text)),
             Self::Antigravity { command, gemini_dir, app_data_dir, cwd, model } => {
                 let mut opts = mu_antigravity::SpawnOpts::new(command.clone(), cwd.clone());
                 opts.gemini_dir = gemini_dir.clone();
@@ -224,17 +251,20 @@ impl Summarizer {
                 let (text, _res) =
                     mu_antigravity::complete_once(opts, Some(model), Some(SYSTEM_PROMPT), prompt, cancel.clone())
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| classify_text(e.to_string()))?;
                 Ok(text)
             }
         }
     }
 }
 
+/// Folds `parts` into one summary, a window-sized chunk at a time. A chunk the provider rejects as
+/// too long is halved and sent again, down to `min_summary_input_chars`.
 async fn summarize_chunks(
     summarizer: &Summarizer,
     plugins: &PluginHost,
-    chunks: &[String],
+    mut parts: &[String],
+    window: u32,
     mut prev: Option<String>,
     focus: Option<&str>,
     cancel: &CancellationToken,
@@ -245,17 +275,35 @@ async fn summarize_chunks(
         .into_iter()
         .filter_map(|(_, v)| v["context"].as_str().filter(|c| !c.is_empty()).map(String::from))
         .collect();
-    let mut summary = String::new();
-    for chunk in chunks {
-        let prompt = summary_prompt(chunk, prev.as_deref(), focus, &extra);
-        summary = match summarizer.complete(&prompt, cancel).await {
+    let floor = min_summary_input_chars(window);
+    let initial_budget = summary_input_chars(window);
+    let mut budget = initial_budget;
+    let mut offset = 0;
+    loop {
+        // Retry with smaller chunks, not less history.
+        let (chunk, rest, next_offset) = next_chunk(parts, offset, budget, budget < initial_budget);
+        let prompt = summary_prompt(&chunk, prev.as_deref(), focus, &extra);
+        let summary = match summarizer.complete(&prompt, cancel).await {
             Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
             Ok(_) => return Err("empty summary".into()),
-            Err(e) => return Err(e),
+            Err(ProviderError::Overflow(e)) => {
+                // `min`: the elision marker can make a capped chunk a little longer than `budget`.
+                let sent = chunk.chars().count().min(budget);
+                if sent <= floor {
+                    return Err(format!("summary request still overflows at the smallest input: {e}"));
+                }
+                budget = (sent / 2).max(floor);
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
         };
-        prev = Some(summary.clone());
+        parts = rest;
+        offset = next_offset;
+        if parts.is_empty() {
+            return Ok(summary);
+        }
+        prev = Some(summary);
     }
-    Ok(summary)
 }
 
 /// An in-flight background autocompaction scheduled while foreground tool calls or waits run.
@@ -422,10 +470,8 @@ impl Agent {
             return None;
         }
         let summarizer = self.summarizer().ok()?;
-        let chunks = match chunks_within(&history[..cut], summary_input_chars(self.model.model.context_window)) {
-            c if c.is_empty() => vec![String::new()],
-            c => c,
-        };
+        let parts = serialize(&history[..cut]);
+        let window = self.model.model.context_window;
         let prev = self.compaction.state.as_ref().map(|c| c.summary.clone());
         let before = self.context_tokens();
         let plugins = self.ports.plugins.clone();
@@ -445,7 +491,7 @@ impl Agent {
             started_task.set(true);
             let _ = events.send(AgentEvent::Notice(idle_notice(before)));
             let _ = events.send(AgentEvent::Compacting);
-            summarize_chunks(&summarizer, &plugins, &chunks, prev, None, &cancel_task).await
+            summarize_chunks(&summarizer, &plugins, &parts, window, prev, None, &cancel_task).await
         });
         Some(BgCompaction { at_ms, cut, first_kept, before, started, cancel, handle })
     }
@@ -488,6 +534,27 @@ impl Agent {
             i += 1;
         }
         v
+    }
+
+    /// Applies model image limits to the outgoing copy, leaving session history intact.
+    pub(crate) fn request_messages(&mut self, model: &ModelSpec, head_bytes: usize) -> Vec<Message> {
+        use std::hash::{Hash, Hasher};
+        let mut wire = self.wire_messages();
+        // The summary identifies a rewritten prefix, so evictions for the old prefix can expire.
+        let epoch = self.compaction.state.as_ref().map_or(0, |c| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.summary.hash(&mut h);
+            h.finish()
+        });
+        let request = mu_provider::provider::image_budget::Request {
+            step_percent: self.ports.providers.cfg().mu.images.eviction_step,
+            epoch,
+            now: std::time::Instant::now(),
+            rerouted: self.ports.providers.reroutes(&model.provider),
+            head_bytes,
+        };
+        self.memo.image_evictions.apply(&mut wire, model, &request);
+        wire
     }
 
     pub async fn compact(&mut self, focus: Option<&str>, cancel: &CancellationToken) -> Outcome {
@@ -551,12 +618,11 @@ impl Agent {
         self.emit(AgentEvent::Compacting);
         let before = self.context_tokens();
         // Each chunk is folded into the summary so far, so the last call has seen everything.
-        let chunks = match chunks_within(&history[..cut], summary_input_chars(self.model.model.context_window)) {
-            c if c.is_empty() => vec![String::new()],
-            c => c,
-        };
+        let parts = serialize(&history[..cut]);
+        let window = self.model.model.context_window;
         let prev = self.compaction.state.as_ref().map(|c| c.summary.clone());
-        let summary = match summarize_chunks(&summarizer, &self.ports.plugins, &chunks, prev, focus, cancel).await {
+        let plugins = &self.ports.plugins;
+        let summary = match summarize_chunks(&summarizer, plugins, &parts, window, prev, focus, cancel).await {
             Ok(s) => s,
             Err(e) => return Outcome::Failed(e),
         };
@@ -564,7 +630,7 @@ impl Agent {
         Outcome::Done
     }
 
-    fn apply_compaction(&mut self, summary: String, cut: usize, first_kept: Option<String>, before: u64) {
+    pub(super) fn apply_compaction(&mut self, summary: String, cut: usize, first_kept: Option<String>, before: u64) {
         self.messages.drain_front(cut);
         let after_est = self.system_tokens()
             + mu_base::tool::tool_tokens(&self.tool_defs())
@@ -577,20 +643,14 @@ impl Agent {
         self.compaction.fresh_from = self.messages.len();
         self.compaction.since = 0;
         self.compaction.failed_at = None;
-        if self.model.model.is_claude_code() {
-            // Start a fresh Claude Code epoch seeded with the compaction summary on the next turn.
-            self.drop_claude();
-            self.claude_checkpoint = None;
-        }
-        if self.model.model.is_antigravity() {
-            // Start a fresh Antigravity ACP session seeded with the compaction summary on the next turn.
-            self.drop_antigravity();
-            self.antigravity_checkpoint = None;
-        }
-        if self.model.model.is_codex() {
-            self.drop_codex();
-            self.codex_checkpoint = None;
-        }
+        // Every runtime session holds the uncompacted history, including one kept across a model
+        // switch: the next turn starts a fresh one seeded with the summary.
+        self.drop_claude();
+        self.claude_checkpoint = None;
+        self.drop_antigravity();
+        self.antigravity_checkpoint = None;
+        self.drop_codex();
+        self.codex_checkpoint = None;
         self.emit(AgentEvent::Compacted { before, after: after_est });
         self.emit_status();
     }
@@ -717,6 +777,18 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunks_within(messages: &[Message], max_chars: usize) -> Vec<String> {
+        let parts = serialize(messages);
+        let mut rest = &parts[..];
+        let mut chunks = Vec::new();
+        while !rest.is_empty() {
+            let (chunk, next, _) = next_chunk(rest, 0, max_chars, false);
+            chunks.push(chunk);
+            rest = next;
+        }
+        chunks
+    }
 
     #[test]
     fn caps_keep_head_and_tail() {

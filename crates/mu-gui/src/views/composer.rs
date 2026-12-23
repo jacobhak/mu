@@ -567,6 +567,18 @@ impl ComposerView {
         self.input.text(cx)
     }
 
+    pub fn display_text(&self, cx: &App) -> String {
+        self.composer.swap_tokens(&self.text(cx), false)
+    }
+
+    /// Saves an unsent draft without submitting it or recording it in history.
+    pub fn draft_snapshot(&self, cx: &App) -> UserInput {
+        if self.composer.masked() {
+            return UserInput::default();
+        }
+        self.composer.draft_input(&self.text(cx))
+    }
+
     /// A paste: long text becomes a paste token, a paste of image paths attaches the images.
     pub fn paste(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = self.edit(window, cx, |c, cmds, f| c.on_paste(text, cmds, f)) {

@@ -2,13 +2,56 @@
 //! where the original is while the original stays as it was.
 use super::file::SessionFile;
 use super::format::{TitleSource, chain_lines, load};
+use super::list::{id_of, valid_id};
 use anyhow::{Context, Result, bail};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use mu_common::{fs::write_private, paths};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// Copies the active chain of `src` into a new session file for `cwd` and returns its path. The
-/// new file is closed (and unlocked) again, ready to be opened. Nothing is left behind on failure.
+fn paste_names(line: &[u8]) -> impl Iterator<Item = &str> {
+    std::str::from_utf8(line).unwrap_or_default().split("local://pastes/").skip(1).filter_map(|rest| {
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.' | '/'));
+        let name = rest[..end.unwrap_or(rest.len())].trim_end_matches('.');
+        let id = name.strip_suffix(".txt")?;
+        (id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()).then_some(name)
+    })
+}
+
+fn copy_pastes(local: &Path, src: &Path, dst: &Path, names: HashSet<String>) -> Result<()> {
+    let id = id_of(src);
+    if names.is_empty() || !valid_id(&id) {
+        return Ok(());
+    }
+    let root = local.join(id);
+    let pastes = root.join("pastes");
+    // Missing references don't prevent a fork, and links aren't session-owned paste data.
+    for dir in [&root, &pastes] {
+        match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+        }
+    }
+    for name in names {
+        let from = pastes.join(&name);
+        match fs::symlink_metadata(&from) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", from.display())),
+        }
+        let bytes = fs::read(&from).with_context(|| format!("read {}", from.display()))?;
+        let to = dst.join("pastes").join(name);
+        write_private(&to, &bytes).with_context(|| format!("write {}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// Copies the active chain and its referenced pastes into a new session for `cwd` and returns its
+/// session file's path. The new file is closed and unlocked. Nothing is left behind on failure.
 pub fn fork(src: &Path, cwd: &Path) -> Result<PathBuf> {
     let chain = chain_lines(src)?;
     if chain.is_empty() {
@@ -17,20 +60,25 @@ pub fn fork(src: &Path, cwd: &Path) -> Result<PathBuf> {
     let title = load(src)?.title;
     let mut out = SessionFile::create_fork(cwd, src)?;
     let path = out.path.clone();
+    let local = paths::profile_home().join("local");
+    let fork_local = local.join(out.id());
     let copied = (|| -> Result<()> {
         let mut rd = BufReader::new(File::open(src).with_context(|| format!("read {}", src.display()))?);
         let mut line = Vec::new();
+        let mut pastes = HashSet::new();
         for (id, parent, offset) in &chain {
             rd.seek(SeekFrom::Start(*offset))?;
             line.clear();
             rd.read_until(b'\n', &mut line)?;
             out.copy_entry(&line, id, parent.as_deref()).with_context(|| format!("write {}", path.display()))?;
+            pastes.extend(paste_names(&line).map(str::to_owned));
         }
-        Ok(())
+        copy_pastes(&local, src, &fork_local, pastes)
     })();
     if let Err(e) = copied {
         drop(out);
-        let _ = std::fs::remove_file(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&fork_local);
         return Err(e);
     }
     if let Some(t) = title {
@@ -46,6 +94,7 @@ mod tests {
     use mu_base::message::Message;
     use mu_testutil::home;
     use serde_json::json;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn texts(path: &Path) -> Vec<String> {
         load(path)
@@ -87,6 +136,50 @@ mod tests {
         f.message(&Message::user("only in the fork"));
         assert_eq!(texts(&forked), ["one", "two again", "only in the fork"]);
         assert_eq!(texts(&src), ["one", "two again"]);
+    }
+
+    #[test]
+    fn a_fork_copies_only_pastes_referenced_by_its_active_chain() {
+        home();
+        let cwd = Path::new("/opt/fork-pastes");
+        let mut s = SessionFile::create(cwd, None).unwrap();
+        let local = paths::profile_home().join("local");
+        let src = local.join(s.id());
+        let name = || format!("{}.txt", uuid::Uuid::new_v4());
+        let kept = name();
+        let abandoned = name();
+        let linked = name();
+        let unreferenced = name();
+        let paste = |name: &str| Message::user(&format!("[Pasted text, 2 lines: local://pastes/{name}]"));
+        s.message(&paste(&kept));
+        let discarded = s.message(&paste(&abandoned)).unwrap();
+        s.rewind_before(&discarded).unwrap();
+        s.message(&paste(&linked));
+        s.message(&paste(&name())); // A missing file does not prevent a fork.
+        s.message(&Message::user(&format!("local://plan.md and local://pastes/{unreferenced}.bak")));
+
+        let body: &[u8] = b"first\nsecond\n";
+        let original = src.join("pastes").join(&kept);
+        write_private(&original, body).unwrap();
+        write_private(&src.join("pastes").join(&abandoned), b"discarded").unwrap();
+        write_private(&src.join("pastes").join(unreferenced), b"unreferenced").unwrap();
+        let private = src.join("plan.md");
+        write_private(&private, b"not a paste").unwrap();
+        symlink(private, src.join("pastes").join(linked)).unwrap();
+
+        let forked = fork(&s.path, cwd).unwrap();
+        assert_eq!(texts(&forked), texts(&s.path));
+        let dst = local.join(id_of(&forked));
+        assert_eq!(fs::read(&original).unwrap(), body);
+        assert_eq!(fs::read(dst.join("pastes").join(&kept)).unwrap(), body);
+        assert_eq!(fs::read_dir(dst.join("pastes")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+        assert_eq!(dst.join("pastes").metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(dst.join("pastes").join(&kept).metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+        fs::remove_file(original).unwrap();
+        let forked_again = fork(&forked, cwd).unwrap();
+        assert_eq!(fs::read(local.join(id_of(&forked_again)).join("pastes").join(kept)).unwrap(), body);
     }
 
     #[test]

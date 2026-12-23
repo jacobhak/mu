@@ -341,12 +341,8 @@ fn every_pending_state_can_be_left_by_esc_and_by_its_button(cx: &mut TestAppCont
                 if state == "starting" {
                     v.make_draft(DraftSettings::default(), None, window, cx);
                     v.conn = Some(ConnState::Starting { host: host(v) });
-                    v.first = Some(First {
-                        input: UserInput { text: "hello".into(), images: Vec::new(), command: None },
-                        shown: None,
-                        sent: false,
-                        before: Vec::new(),
-                    });
+                    v.first =
+                        Some(First { input: UserInput::from("hello"), shown: None, sent: false, before: Vec::new() });
                 } else if state == "reconnecting" {
                     v.conn = Some(ConnState::Reconnecting { host: host(v), secs: 3, can_restart: false });
                 } else {
@@ -415,11 +411,7 @@ fn a_failed_start_survives_unrelated_events(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_failed_send_leaves_running_false_with_a_notice(cx: &mut TestAppContext) {
     use mu_front::composer::route::Delivery;
-    let prompt = Route::Send {
-        input: UserInput { text: "hi".into(), images: Vec::new(), command: None },
-        delivery: Delivery::Prompt,
-        observe: None,
-    };
+    let prompt = Route::Send { input: UserInput::from("hi"), delivery: Delivery::Prompt, observe: None };
     for (name, route) in [("bash", Route::Bash { cmd: "ls".into(), include: false }), ("prompt", prompt)] {
         let (view, vcx) = setup(cx);
         view.update_in(vcx, |v, window, cx| {
@@ -441,12 +433,7 @@ fn the_first_message_of_a_start_that_cannot_be_sent_comes_back(cx: &mut TestAppC
     let (view, vcx) = setup(cx);
     view.update_in(vcx, |v, window, cx| {
         v.ended = true;
-        v.first = Some(First {
-            input: UserInput { text: "first".into(), images: Vec::new(), command: None },
-            shown: None,
-            sent: false,
-            before: Vec::new(),
-        });
+        v.first = Some(First { input: UserInput::from("first"), shown: None, sent: false, before: Vec::new() });
         v.send_first(window, cx);
     });
     view.read_with(vcx, |v, cx| {

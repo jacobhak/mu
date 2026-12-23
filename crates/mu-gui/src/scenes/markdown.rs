@@ -9,7 +9,10 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Window, div};
 use mu_base::events::AgentEvent;
 use mu_front::block::Block;
+use mu_front::github::{PrService, RefInfo, RefKey, RefKind, RefState, Repo};
 use mu_front::text::markdown::Markdown;
+use std::path::PathBuf;
+use std::rc::Rc;
 
 pub fn scenes() -> Vec<Scene> {
     vec![
@@ -65,9 +68,32 @@ fn thinking_block(src: &str) -> Markdown {
 }
 
 fn prose_scene(t: &Theme, src: &str) -> AnyElement {
+    let service = PrService::fixed();
+    let repo = Repo::github("acme", "mu");
+    let dir = PathBuf::from("/workspace/mu");
+    let sha = "a120c6df2b61c8e32bd259159a52ba4abec9b365";
+    service.set_ref(
+        RefKey::sha(dir.clone(), &repo, sha),
+        RefState::Resolved(RefInfo {
+            kind: RefKind::Commit,
+            title: "Keep the reconnecting client".into(),
+            url: format!("https://github.com/acme/mu/commit/{sha}"),
+        }),
+    );
+    let refs = markdown::Refs::new(service.scope(Some(repo), Some(dir)));
+    let open_file: markdown::OpenFile = Rc::new(|_, _, _, _| {});
     let blocks = prose_blocks(src)
         .iter()
-        .map(|(md, linked)| markdown::view(t, md, Style { linked: *linked, muted: false, refs: None }))
+        .map(|(md, linked)| {
+            markdown::view_reply(
+                t,
+                md,
+                Style { linked: *linked, muted: false, refs: Some(refs.clone()) },
+                None,
+                None,
+                Some(open_file.clone()),
+            )
+        })
         .collect::<Vec<_>>();
     div().p(pt(metrics::PAD)).flex().flex_col().gap(pt(metrics::STACK)).children(blocks).into_any_element()
 }
@@ -106,7 +132,7 @@ const SERVE: &str = "src/run/serve.rs";
 const PROSE: &str = r#"
 # Attach reconnect
 
-The reconnect flag is sent, but **serve.rs** never reads it. The fix belongs in `join()`: a hello with the same client id should *take over* without `Busy`. The contract is in [remote contracts](https://example.com/remote) and at https://example.com/attach.
+The reconnect flag is read in `src/run/serve.rs:370`. A hello with the same client id should *take over* without `Busy`. See a120c6df2b61c8e32bd259159a52ba4abec9b365 and the [remote contracts](https://example.com/remote).
 
 ## Plan
 
@@ -119,6 +145,9 @@ The reconnect flag is sent, but **serve.rs** never reads it. The fix belongs in 
 - [ ] Document the rule in remote-contracts.md
 
 > Only the **client id** decides. The `take` flag is for a different client, so it stays.
+
+> [!WARNING]
+> A different client still gets **Busy** unless it asks to take over.
 
 ---
 
@@ -133,10 +162,14 @@ enum Pushed {
 }
 ```
 
-```python
-def join(hello):
-    # the same id takes over
-    return take(hello.client, 3)
+```diff
+--- a/src/run/serve.rs
++++ b/src/run/serve.rs
+@@ -370,3 +370,3 @@
+-    if hello.take {
++    if hello.take || same_client {
+         self.take_over(hello);
+     }
 ```
 
 ![diagram](images/flow.png)

@@ -4,11 +4,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mu_base::events::{
     ActionChoice, ActionInput, ActionSpec, Answer, Artifact, ArtifactKind, AskQuestion, ReviewRequest,
 };
-use mu_base::message::Image;
+use mu_base::message::{Image, UserInput};
 use mu_base::wire::{ClientLine, WireCommand};
 
-use super::{Action, MAX_PROMPT_BYTES, clip, hides};
-use crate::{MobileClient, MobileError, failed};
+use super::{Action, clip, hides, validate_prompt_text};
+use crate::{MobileClient, MobileError, PasteRange, failed};
 
 /// A request is offered only when its whole text fits here.
 const MAX_REQUEST_BYTES: usize = 64 << 10;
@@ -326,17 +326,29 @@ impl MobileClient {
 impl MobileClient {
     /// With `steer`, a running turn takes the message between tool calls; otherwise it queues behind the turn.
     pub fn submit_message(&self, text: String, images: Vec<Vec<u8>>, steer: bool) -> Result<(), MobileError> {
+        self.submit_draft(text, images, Vec::new(), true, steer)
+    }
+
+    /// Paste bounds are half-open UTF-8 byte ranges in `text`; only a typed single-line draft may run as Bash.
+    pub fn submit_draft(
+        &self,
+        text: String,
+        images: Vec<Vec<u8>>,
+        pasted: Vec<PasteRange>,
+        literal: bool,
+        steer: bool,
+    ) -> Result<(), MobileError> {
         if text.trim().is_empty() && images.is_empty() {
             return Err(failed("Message is empty"));
         }
-        if text.len() > MAX_PROMPT_BYTES {
-            return Err(failed("Message exceeds 64 KiB"));
-        }
+        let pasted: Vec<_> = pasted.into_iter().map(|r| r.start as usize..r.end as usize).collect();
+        validate_prompt_text(&text, &pasted).map_err(failed)?;
         let images = encode_images(images).map_err(failed)?;
+        let input = UserInput { text, images, pasted, literal, ..Default::default() };
         // The channel can accept a message just as the session disconnects. Wait for the retry buffer,
         // not for a network receipt, before letting the composer forget the draft.
         let (reply, result) = tokio::sync::oneshot::channel();
-        self.dispatch(Action::Send { text, images, steer, reply }, None)?;
+        self.dispatch(Action::Send { input, steer, reply }, None)?;
         result.blocking_recv().map_err(|_| failed("Session ended before sending"))?.map_err(failed)
     }
 

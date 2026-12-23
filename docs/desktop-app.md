@@ -111,11 +111,15 @@ For Linux shortcuts and hints, set `keyboard = "native"` under `[gui]` in the st
 
 The composer is the same editor as the terminal's (the `editor` and `chat` keys in [keys.md](keys.md)); its text field is the app's own text engine, so the mouse, selection and the system's input methods work. A program that needs a terminal (`$EDITOR`) runs in a terminal tile; a GUI `$VISUAL` is launched and waited for.
 
+**Pasting text.** The composer shows multiline pastes as a single marker. Pasted commands are sent as messages. See `[paste]` in the [host configuration](config.md) for when the agent stores a paste in a file.
+
 When subagent spend is available, the session footer shows it after the session's own cost: `$3.10 (+0.25)` means the session spent $3.10 and its subagents, including descendants, spent another $0.25. If only subagents spent anything, the session amount is `$0.00`; if neither spent anything, the footer omits the cost.
 
 ### In a transcript
 
 Your messages and the assistant’s replies stay visible. Work groups, tool details and thinking can fold independently.
+
+- **Markdown in replies.** GitHub-style alerts such as `[!NOTE]` and `[!WARNING]` have labelled callouts. `diff` fences highlight added and removed lines and show each file’s path when the patch names it. Source references such as `src/run/serve.rs:370` show the filename and line, with the full path on hover. Click to open a private copy from the agent’s host, or type `/open` and the reference. Supported editors, including Vim, Nano, Emacs and VS Code, open at that line.
 
 - **Presented results.** Charts and results from `present` stay visible outside folded work, including in history. An image gallery shows titles and captions; click an image to inspect the full-size snapshot in Quick Look. Reports show an opening excerpt inline, including the first illustration if it falls within the excerpt. Use **Read full report** to expand the reader and scroll through the rest of the report. The app only loads the saved snapshots, never the source files, embedded URLs or file links from report Markdown. The terminal lists the titles, paths and captions instead of opening the pictures or reports.
 

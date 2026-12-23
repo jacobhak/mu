@@ -193,6 +193,11 @@ impl SessionView {
                 self.open_image_path(&path, cx);
                 return;
             }
+            Touch::OpenFileAt { block, path, line } => {
+                let cwd = self.agent.source_cwd(block).map(std::path::Path::to_path_buf);
+                self.open_file_at(&path, Some(line), cwd.as_deref(), window, cx);
+                return;
+            }
             Touch::Menu(ids, at) => {
                 let Some(block) = ids.first().copied() else { return };
                 let keep_text =

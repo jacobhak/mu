@@ -52,7 +52,11 @@ Waiting does not apply to `pty` commands, to `async` calls (which keep returning
 
 At most 8 jobs run at once. Further subagents wait in a queue of at most 16, start in order as slots free, and show as `· queued` in the jobs panel and `job_status` (the `task` result also says why: `[queued: no free slot]`). A queued job takes no slot; `job_cancel` and `x` in the panel cancel it without starting it, and `job_send` adds to its task. An async `bash` call is not queued: at 8 running jobs it still errors.
 
+Set `wake: "all"` to batch background task results into one notice. A task's `wake` overrides the call's setting; the default is `"each"`. Each completion starts or resets a window equal to a quarter of that task's run time, bounded to 5–60 seconds. Held results are delivered when the last task finishes or the window expires. `wait` counts held results as pending but returns them on timeout.
+
 `after` on a task lists job ids, or names of other tasks in the same call, that must succeed first. The task starts when all of them are done and its context gets their results (`# Results of the jobs this task waited for`, each capped like a result in a notice); when one fails or is cancelled the task ends without starting, with a result that names it. A task cannot wait for itself, for an unknown job, or in a cycle.
+
+Subagents can share a cached prompt prefix on supported models. See [`[task] prompt_cache_fanout`](config.md) to enable coordination of their first requests.
 
 ## Per-task limits
 
