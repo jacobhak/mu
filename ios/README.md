@@ -125,13 +125,13 @@ offload run --os macos -- scripts/setup-ios.sh
 offload run --os macos --fetch ios/build/mu-simulator.zip -- ios/scripts/package-simulator.sh
 offload run --os macos -- ios/scripts/build.sh iphoneos
 offload run --os macos --fetch ios/build/screenshots -- ios/scripts/smoke.sh
-offload run --os macos --fetch ios/build/uitest -- ios/scripts/uitest.sh
-offload run --os macos --fetch ios/build/uitest-ipad -- ios/scripts/uitest.sh ipad
+offload run --os macos --fetch ios/build/uitest -- ios/scripts/uitest.sh iphone LayoutUITests PlansUITests
+offload run --os macos --fetch ios/build/uitest-ipad -- ios/scripts/uitest.sh ipad TabletWorkspaceUITests
 ```
 
 The build script defaults to `iphonesimulator`. It builds the Rust library, generates Swift bindings with the pinned UniFFI CLI and builds `MuSpike.xcodeproj`. The device build checks linking, not signing or installation.
 
-`uitest.sh` drives the sample with XCUITest. On iPhone it types with the onscreen keyboard, checks answer visibility, cancels and completes swipes, sends a restored draft and exercises transcript tools, model search, modes, image zoom, queueing, approvals and job controls. On iPad it types in two visible sessions and sends one draft without clearing the other. Both check that four live background commands collapse to one row without obscuring the last reply. To focus a run, pass the device and a test class or method, e.g. `ios/scripts/uitest.sh iphone ComposerFlowUITests`.
+`uitest.sh` drives the sample with XCUITest. On iPhone it types with the onscreen keyboard, checks answer visibility, cancels and completes swipes, sends a restored draft and exercises transcript tools, model search, modes, image zoom, queueing, approvals and job controls. On iPad it types in two visible sessions and sends one draft without clearing the other. Both check that four live background commands collapse to one row without obscuring the last reply. Pass the device and test classes or methods, e.g. `ios/scripts/uitest.sh iphone ComposerFlowUITests`. All simulator runs on the shared Mac take turns, and one from offload is stopped with exit status 124 after 10 minutes there, so split a long sweep into several runs.
 
 `real-host-uitest.sh` runs the composer against a real `mu` in a temporary profile over authenticated loopback SSH. The simulator gets a disposable identity and a prefilled Connect form. The test selects a model, sends a prompt, relaunches, reconnects and sends again. A local provider echoes the requested model on each turn. Pass `LayoutUITests` to also check the toolbar, composer and transcript geometry.
 
