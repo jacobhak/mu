@@ -1116,7 +1116,7 @@ fn an_agent_started_with_sigterm_blocked_stops_within_a_second() {
     assert!(exited(pid.0), "the agent is gone");
 }
 
-/// `mu` in a terminal of its own, up to the first prompt.
+/// `mu` in a terminal of its own, ready to accept a prompt.
 async fn in_a_terminal(home: &Path, cwd: &Path) -> (mu_base::pty::Pty, Pid) {
     let path = |p: &Path| p.to_str().unwrap().to_string();
     let env = [("MU_TEST_HOME", path(home)), ("MU_HOME", path(home)), ("HOME", path(home))];
@@ -1124,7 +1124,8 @@ async fn in_a_terminal(home: &Path, cwd: &Path) -> (mu_base::pty::Pty, Pid) {
     let unset = ["MU_PROFILE", "OMP_PROFILE", "MU_GATEWAY_URL", "ANTHROPIC_API_KEY", "TMUX"];
     let pty = mu_base::pty::spawn_without(&command, cwd, 100, 30, &env, &unset).unwrap();
     let pid = Pid(pty.pid());
-    shows(&pty, "type here").await;
+    // The composer can render before the agent reports the model selected by --model.
+    shows(&pty, "Sonnet 5.5").await;
     (pty, pid)
 }
 
