@@ -166,6 +166,8 @@ pub struct Snapshot {
     pub context_window: u32,
     /// Session spend in US dollars, when reported by the host.
     pub cost: f64,
+    /// Descendant subagent spend in US dollars, when reported by the host.
+    pub subagent_cost: f64,
     pub can_take_queued: bool,
     /// The pull requests linked to the session, oldest link first.
     pub pr_links: Vec<PrLinkRow>,
@@ -211,7 +213,7 @@ pub struct TodoTask {
     pub blocker: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct JobDetail {
     pub name: String,
     /// `bash`, or the subagent's agent name.
@@ -233,6 +235,8 @@ pub struct JobDetail {
     pub started_ms: Option<i64>,
     /// Final elapsed milliseconds, when the host recorded the job's end.
     pub duration_ms: Option<u64>,
+    /// What this subagent's own session has spent in US dollars, when known.
+    pub cost: Option<f64>,
     /// The newest lines of a bash job's output, oldest first; empty for a subagent and until the job prints.
     pub tail: Vec<String>,
     /// A finished subagent's result, first line.

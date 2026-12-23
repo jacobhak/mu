@@ -60,7 +60,7 @@ struct OutlineItem: Equatable {
     enum Kind: Equatable {
         case group(Heading)
         case backgroundJobs(String)
-        case liveJob(String)
+        case liveJob(String, Double?)
         case row
         case thought
     }
@@ -132,7 +132,7 @@ struct Outline {
                       startedMs: job.startedMs, durationMs: job.durationMs)
         index[key] = items.count
         items.append(OutlineItem(
-            key: key, kind: .liveJob(title), own: [], rows: [row], all: [], ancestors: ancestors,
+            key: key, kind: .liveJob(title, job.cost), own: [], rows: [row], all: [], ancestors: ancestors,
             indent: ancestors.count, open: command || job.tail.count > 3 || text.count > 120 ? open : nil, required: false))
     }
 }
@@ -242,24 +242,32 @@ struct OutlineBuilder {
     let folds: [String: Bool]
     /// Keys of items that must stay on screen, such as selected ones.
     let pinned: Set<String>
+    /// Current turn activity (for example "Thinking" or "Compacting") when the agent is busy between tool calls.
+    let activeActivity: String?
 
     private var keys: [String] = []
     private var out = Outline()
 
     static func build(
-        rows: [Row], depth: FoldDepth, showThinking: Bool, folds: [String: Bool], pinned: Set<String> = []
+        rows: [Row], depth: FoldDepth, showThinking: Bool, folds: [String: Bool], pinned: Set<String> = [],
+        activeActivity: String? = nil
     ) -> Outline {
         var builder = OutlineBuilder(
-            rows: rows, depth: depth, showThinking: showThinking, folds: folds, pinned: pinned)
+            rows: rows, depth: depth, showThinking: showThinking, folds: folds, pinned: pinned,
+            activeActivity: activeActivity)
         return builder.run()
     }
 
-    private init(rows: [Row], depth: FoldDepth, showThinking: Bool, folds: [String: Bool], pinned: Set<String>) {
+    private init(
+        rows: [Row], depth: FoldDepth, showThinking: Bool, folds: [String: Bool], pinned: Set<String>,
+        activeActivity: String?
+    ) {
         self.rows = rows
         self.depth = depth
         self.showThinking = showThinking
         self.folds = folds
         self.pinned = pinned
+        self.activeActivity = activeActivity
     }
 
     /// Identity that survives streaming and older history arriving above: calls by id, thinking by what precedes
@@ -291,7 +299,19 @@ struct OutlineBuilder {
 
     private mutating func run() -> Outline {
         keys = Self.keys(for: rows)
-        for node in runs(leaves()) {
+        var top = runs(leaves())
+        if let activeActivity, !activeActivity.isEmpty, var last = top.popLast() {
+            if last.kind == .group, !last.running, let heading = last.heading {
+                last.running = true
+                let facts = [heading.facts.isEmpty ? nil : heading.facts, activeActivity]
+                    .compactMap { $0 }.joined(separator: " · ")
+                last.heading = Heading(
+                    kind: heading.kind, label: heading.label, subject: heading.subject,
+                    facts: facts, severity: heading.severity, running: true, timing: heading.timing)
+            }
+            top.append(last)
+        }
+        for node in top {
             emit(node, chain: [], indent: 0, visible: true)
         }
         for (i, item) in out.items.enumerated() { out.index[item.key] = i }

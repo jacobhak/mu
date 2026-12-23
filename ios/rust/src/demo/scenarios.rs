@@ -1926,10 +1926,11 @@ fn jobs_session() -> Seed {
 }
 
 fn work_inspection_session() -> Seed {
-    let s =
+    let mut s =
         Session::new("work-inspection", "Verify cache and compile checks", TOOLBOX, "checks/cache", 270, Topic::Open);
-    let (child, job, output) = work_inspection::seed(&s.cwd);
-    (s, vec![Step::Job(child), Step::Job(job), Step::Tail("compile-checks".into(), output)])
+    s.cost = 1.31;
+    let (child, long_child, job, output) = work_inspection::seed(&s.cwd);
+    (s, vec![Step::Job(child), Step::Job(long_child), Step::Job(job), Step::Tail("compile-checks".into(), output)])
 }
 
 // ---------------------------------------------------------------- the host
@@ -2613,8 +2614,10 @@ impl Workspace {
         id: Option<&str>,
         conn: Option<u64>,
     ) -> Option<Result<Value, String>> {
-        use mu_front::host::{agent_message, context, schedule::CALL, work_inspection::CHILD_TRANSCRIPT};
-        if !matches!(call, CALL | CHILD_TRANSCRIPT | context::CONTEXT_CHANGE | agent_message::SEND)
+        use mu_front::host::{
+            agent_message, context, schedule::CALL, sessions::TREE_COST, work_inspection::CHILD_TRANSCRIPT,
+        };
+        if !matches!(call, CALL | CHILD_TRANSCRIPT | TREE_COST | context::CONTEXT_CHANGE | agent_message::SEND)
             && !context::mutation(call)
         {
             return None;
@@ -2627,6 +2630,9 @@ impl Workspace {
             match call {
                 CALL => session.schedule.call(call, args, control).expect("schedule call"),
                 CHILD_TRANSCRIPT => session.work_inspection.call(&mut session.jobs, args),
+                TREE_COST => {
+                    serde_json::to_value(session.work_inspection.spend(&session.jobs)).map_err(|e| e.to_string())
+                }
                 agent_message::SEND => {
                     agent_message::authorize(WIRE, control)?;
                     let message: agent_message::Message =

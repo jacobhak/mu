@@ -233,6 +233,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         roleLabel.font = MobileStyle.font(15, weight: .semibold)
         roleLabel.adjustsFontForContentSizeCategory = true
         roleLabel.textColor = .secondaryLabel
+        roleLabel.numberOfLines = 0
+        roleLabel.lineBreakMode = .byWordWrapping
         roleLabel.isAccessibilityElement = false
         body.delegate = self
         foldButton.translatesAutoresizingMaskIntoConstraints = false
@@ -297,7 +299,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     }
 
     func configure(_ row: Row, clock: ElapsedClock, find: FindHighlight? = nil, disclosure: Disclosure? = nil,
-                   indent: Int = 0, jobTitle: String? = nil, tableOffsets: [Int: CGFloat] = [:]) {
+                   indent: Int = 0, jobTitle: String? = nil, jobCost: Double? = nil, tableOffsets: [Int: CGFloat] = [:]) {
         let palette = DeviceAppearance.customPalette
         self.palette = palette
         let foreground = palette?.text.color
@@ -328,14 +330,33 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         elapsed.numberOfLines = compact ? 1 : 0
         elapsed.accessibilityIdentifier = historyTiming ? "historyTiming" : "liveJobElapsed"
         let timingTitle = row.role == "jobTiming" ? "Background job \(row.text)" : row.text
+        let costDetail = jobCost.flatMap { $0 > 0 ? formatCost($0) : nil }
         elapsed.configure(timing, clock: clock, label: historyTiming ? timingTitle : "Elapsed time for \(jobName)",
-                          title: historyTiming ? timingTitle : nil)
+                          title: historyTiming ? timingTitle : nil, detail: costDetail)
         let jobPreview = !compact && row.role == "job" && disclosure?.open == false
         body.textContainer.maximumNumberOfLines = jobPreview ? 4 : 0
         body.textContainer.lineBreakMode = jobPreview ? .byTruncatingTail : .byWordWrapping
-        roleLabel.text = name
+        if row.role == "job", let name {
+            let parts = name.components(separatedBy: " · ")
+            let lead = parts.prefix(2).joined(separator: " · ")
+            let rest = parts.dropFirst(2).joined(separator: " · ")
+            let styled = NSMutableAttributedString(string: lead, attributes: [
+                .font: MobileStyle.font(15, weight: .semibold),
+                .foregroundColor: foreground ?? UIColor.label,
+            ])
+            if !rest.isEmpty {
+                styled.append(NSAttributedString(string: " · " + rest, attributes: [
+                    .font: MobileStyle.font(14, weight: .regular),
+                    .foregroundColor: secondary,
+                ]))
+            }
+            roleLabel.attributedText = styled
+        } else {
+            roleLabel.attributedText = nil
+            roleLabel.text = name
+            roleLabel.textColor = foreground ?? (row.role == "error" ? .systemRed : .secondaryLabel)
+        }
         roleLabel.isHidden = name == nil || row.role == "assistant" || (disclosure != nil && row.role == "thinking")
-        roleLabel.textColor = foreground ?? (row.role == "error" ? .systemRed : .secondaryLabel)
         var fill = UIColor.clear
         var color = foreground ?? .label
         var mono = false
@@ -458,7 +479,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         if let disclosure {
             var config = UIButton.Configuration.plain()
             config.title = disclosure.title
-            if compact { config.titleLineBreakMode = .byTruncatingTail }
+            config.titleLineBreakMode = compact ? .byTruncatingTail : .byWordWrapping
+            config.titleAlignment = .leading
             config.image = UIImage(systemName: disclosure.open ? "chevron.down" : "chevron.forward",
                                    withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small))
             config.imagePadding = 6

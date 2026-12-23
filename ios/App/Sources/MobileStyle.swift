@@ -137,10 +137,15 @@ final class ElapsedHeaderRow: UIStackView {
     required init(coder: NSCoder) { fatalError() }
 }
 
+func formatCost(_ cost: Double) -> String {
+    String(format: "$%.2f", cost)
+}
+
 final class ElapsedLabel: UILabel {
     private var timing: WorkTiming?
     private weak var clock: ElapsedClock?
     private var title: String?
+    private var detail: String?
     var onValue: ((String?) -> Void)?
 
     override init(frame: CGRect) {
@@ -160,13 +165,14 @@ final class ElapsedLabel: UILabel {
         font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedDigitSystemFont(ofSize: size, weight: .regular))
     }
 
-    func configure(_ timing: WorkTiming?, clock: ElapsedClock, label: String, title: String? = nil) {
+    func configure(_ timing: WorkTiming?, clock: ElapsedClock, label: String, title: String? = nil, detail: String? = nil) {
         if self.clock !== clock { self.clock?.setActive(self, false) }
         self.clock = clock
         self.timing = timing
         self.title = title
+        self.detail = detail
         accessibilityLabel = label
-        isHidden = timing == nil
+        isHidden = timing == nil && (detail?.isEmpty ?? true)
         updateRegistration()
         render(at: Date())
     }
@@ -183,11 +189,14 @@ final class ElapsedLabel: UILabel {
 
     fileprivate func render(at now: Date) {
         let display = timing?.display(at: now, estimated: clock?.estimated ?? true)
-        let text = display.map { value in title.map { "\($0) · \(value.short)" } ?? value.short }
+        let parts = [title, display?.short, detail].compactMap { $0 }.filter { !$0.isEmpty }
+        let text = parts.isEmpty ? nil : parts.joined(separator: " · ")
         if self.text != text { self.text = text }
-        if accessibilityValue != display?.spoken {
-            accessibilityValue = display?.spoken
-            onValue?(display?.spoken)
+        let spokenParts = [display?.spoken, detail].compactMap { $0 }.filter { !$0.isEmpty }
+        let spoken = spokenParts.isEmpty ? nil : spokenParts.joined(separator: ", ")
+        if accessibilityValue != spoken {
+            accessibilityValue = spoken
+            onValue?(spoken)
         }
     }
 }

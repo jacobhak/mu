@@ -139,7 +139,7 @@ private final class JobInspectionCell: UITableViewCell {
         accessibilityIdentifier = "job-\(job.name)"
         accessibilityLabel = "\(job.name), \(facts)"
         stopStatus = stopping ? "Stopping job" : stopFailure
-        elapsed.configure(job.workTiming, clock: clock, label: "Elapsed time")
+        elapsed.configure(job.workTiming, clock: clock, label: "Elapsed time", detail: job.formattedCost)
         updateAccessibilityValue(elapsed.accessibilityValue)
     }
 

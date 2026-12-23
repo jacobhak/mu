@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,6 +19,7 @@ use mu_base::wire::{
 };
 use mu_front::block::parts::skill_call;
 use mu_front::host::schedule::{self, Request as ScheduleRequest, Row as ScheduleRow};
+use mu_front::host::sessions::{Spend, SubagentRef, TREE_COST, TreeArgs};
 use mu_front::host::work_inspection::{CHILD_TRANSCRIPT, CHILD_TRANSCRIPT_WIRE, ChildArgs};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -155,6 +157,7 @@ impl Retry {
 }
 
 const WRITE_WAIT: Duration = Duration::from_secs(30);
+const SPEND_POLL: Duration = Duration::from_secs(3);
 const MAX_ROWS: usize = 5000;
 /// Calls whose arguments are kept while they run.
 const MAX_OPEN_CALLS: usize = 256;
@@ -403,6 +406,11 @@ async fn drive(
     model.connected = true;
     model.publish(state);
 
+    let mut spend_tick = tokio::time::interval(SPEND_POLL);
+    spend_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // First tick fires immediately; skip it so we only poll after SPEND_POLL.
+    spend_tick.tick().await;
+
     loop {
         tokio::select! {
             frame = lines.next() => {
@@ -423,11 +431,12 @@ async fn drive(
                                 let _ = reply.send(result);
                                 continue;
                             }
-                            if let Some(reply) = model.attached.take_reply(id) {
+                            if model.spend_request == Some(id) {
+                                model.spend_reply(id, result);
+                            } else if let Some(reply) = model.attached.take_reply(id) {
                                 let _ = reply.send(result);
                                 continue;
-                            }
-                            if model.snapshot_reply(id, result, state) {
+                            } else if model.snapshot_reply(id, result, state) {
                                 continue;
                             }
                         }
@@ -443,8 +452,19 @@ async fn drive(
                         None => model.unreadable(),
                     },
                 }
-                if model.ready && (!was_ready || !lines.has_line_buffered()) {
-                    model.publish(state);
+                if model.ready {
+                    if let Some(line) = model.request_spend() {
+                        send(&mut writer, &line).await.map_err(Failure::Lost)?;
+                    }
+                    if !was_ready || !lines.has_line_buffered() {
+                        model.publish(state);
+                    }
+                }
+            }
+            _ = spend_tick.tick(), if model.has_running_subagent() && model.spend_request.is_none() => {
+                model.spend_dirty = true;
+                if let Some(line) = model.request_spend() {
+                    send(&mut writer, &line).await.map_err(Failure::Lost)?;
                 }
             }
             action = actions.recv() => {
@@ -620,6 +640,12 @@ struct Model {
     page_request: Option<PageRequest>,
     schedule_request: Option<(u64, ScheduleReply)>,
     child_request: Option<(u64, oneshot::Sender<Result<Value, String>>)>,
+    spend_request: Option<u64>,
+    spend_dirty: bool,
+    spend_unsupported: bool,
+    spend_retries: u8,
+    subagent_cost: f64,
+    child_costs: BTreeMap<PathBuf, f64>,
     attached: AttachedRequests,
     /// Requests answered on a connection that dropped; whether the answer arrived is not known.
     dropped_answers: BTreeSet<u64>,
@@ -743,6 +769,7 @@ impl Model {
             context_tokens: status.and_then(|s| s.context_tokens),
             context_window: status.map_or(0, |s| s.context_window),
             cost: status.map_or(0.0, |s| s.cost),
+            subagent_cost: self.subagent_cost,
             pr_links: status
                 .into_iter()
                 .flat_map(|s| &s.pr_links)
@@ -870,6 +897,9 @@ impl Model {
                         .ended
                         .and_then(|end| end.duration_since(j.started).ok())
                         .and_then(|d| d.as_millis().try_into().ok()),
+                    cost: (!bash)
+                        .then(|| j.session.as_ref().and_then(|p| self.child_costs.get(p).copied()).filter(|c| *c > 0.0))
+                        .flatten(),
                 }
             })
             .collect()
@@ -955,6 +985,12 @@ impl Model {
         self.permissions = None;
         self.failed = false;
         self.token = None;
+        self.spend_request = None;
+        self.spend_dirty = false;
+        self.spend_unsupported = false;
+        self.spend_retries = 0;
+        self.subagent_cost = 0.0;
+        self.child_costs.clear();
     }
 
     fn hello(&mut self, wire: u32, token: Option<String>) {
@@ -970,6 +1006,10 @@ impl Model {
         self.page_request = None;
         self.schedule_request = None;
         self.child_request = None;
+        self.spend_request = None;
+        self.spend_dirty = true;
+        self.spend_unsupported = false;
+        self.spend_retries = 0;
         self.attached.clear();
         self.rows.clear();
         self.bytes = 0;
@@ -1006,6 +1046,7 @@ impl Model {
     /// The new connection has everything the agent sent. Decide the fate of each message without a receipt.
     fn caught_up(&mut self) -> Vec<ClientLine> {
         self.ready = true;
+        self.spend_dirty = true;
         self.ready_since.get_or_insert_with(tokio::time::Instant::now);
         self.link = Link::Live;
         self.bytes = self.rows.iter().map(Row::weight).sum();
@@ -1246,6 +1287,10 @@ impl Model {
         self.page_request = None;
         self.schedule_request = None;
         self.child_request = None;
+        self.spend_request = None;
+        self.spend_dirty = true;
+        self.spend_unsupported = false;
+        self.spend_retries = 0;
         self.attached.clear();
         self.link = Link::Live;
         self.ready = false;
@@ -1480,6 +1525,74 @@ impl Model {
 
     fn has_earlier(&self, upto: &str) -> bool {
         self.ready && self.earlier.as_deref() == Some(upto)
+    }
+
+    fn has_running_subagent(&self) -> bool {
+        self.ready
+            && !self.spend_unsupported
+            && self.jobs.iter().any(|j| {
+                j.kind == mu_base::events::JobKind::Subagent
+                    && j.state == mu_base::events::SubagentState::Running
+                    && j.session.is_some()
+            })
+    }
+
+    fn spend_args(&self) -> Option<TreeArgs> {
+        let root = self.agent_status.as_ref().and_then(|s| s.session_path.as_deref()).map(PathBuf::from);
+        let children: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|j| j.kind == mu_base::events::JobKind::Subagent)
+            .filter_map(|j| {
+                Some(SubagentRef {
+                    path: j.session.clone()?,
+                    running: j.state == mu_base::events::SubagentState::Running,
+                })
+            })
+            .collect();
+        if root.is_none() && children.is_empty() {
+            return None;
+        }
+        Some(TreeArgs { root, children })
+    }
+
+    fn request_spend(&mut self) -> Option<ClientLine> {
+        if !self.ready || self.spend_unsupported || self.spend_request.is_some() || !self.spend_dirty {
+            return None;
+        }
+        let args = self.spend_args()?;
+        self.spend_dirty = false;
+        self.page_id += 1;
+        let id = self.page_id;
+        self.spend_request = Some(id);
+        Some(ClientLine::Host { id, call: TREE_COST.into(), args: json!(args) })
+    }
+
+    fn spend_reply(&mut self, id: u64, result: Result<Value, String>) -> bool {
+        if self.spend_request != Some(id) {
+            return false;
+        }
+        self.spend_request = None;
+        match result {
+            Ok(value) => {
+                self.spend_retries = 0;
+                let Ok(spend) = serde_json::from_value::<Spend>(value) else { return false };
+                let costs: BTreeMap<_, _> = spend.costs.into_iter().collect();
+                let changed = self.subagent_cost != spend.total || self.child_costs != costs;
+                self.subagent_cost = spend.total;
+                self.child_costs = costs;
+                changed
+            }
+            Err(err) => {
+                if err.contains("unknown") {
+                    self.spend_unsupported = true;
+                } else if err.contains("busy") && self.spend_retries < 2 {
+                    self.spend_retries += 1;
+                    self.spend_dirty = true;
+                }
+                false
+            }
+        }
     }
 
     fn request_snapshot(&mut self, upto: String, reply: oneshot::Sender<Result<(), String>>) -> Option<ClientLine> {
@@ -1948,6 +2061,15 @@ impl Model {
             }
             AgentEvent::Cwd(path) => self.cwd = path.to_string_lossy().into_owned(),
             AgentEvent::Jobs(jobs) => {
+                fn subagents(list: &[SubagentStatus]) -> Vec<(&Option<PathBuf>, &mu_base::events::SubagentState)> {
+                    list.iter()
+                        .filter(|j| j.kind == mu_base::events::JobKind::Subagent)
+                        .map(|j| (&j.session, &j.state))
+                        .collect()
+                }
+                if subagents(&self.jobs) != subagents(&jobs) {
+                    self.spend_dirty = true;
+                }
                 // Keep the last output on completion, but not when the agent reuses a job name.
                 let visible = Self::visible_jobs(&jobs);
                 self.job_tail.retain(|name, _| {
@@ -1969,9 +2091,15 @@ impl Model {
             AgentEvent::Earlier { upto } => self.earlier = Some(upto),
             AgentEvent::RewindPoints(points) => self.branch.points(points),
             AgentEvent::Status(s) => {
-                if self.agent_status.as_ref().is_some_and(|old| old.session_path != s.session_path) {
-                    self.branch.invalidate();
-                    self.failed = false;
+                if self.agent_status.as_ref().and_then(|old| old.session_path.as_deref()) != s.session_path.as_deref() {
+                    if self.agent_status.is_some() {
+                        self.branch.invalidate();
+                        self.failed = false;
+                    }
+                    self.subagent_cost = 0.0;
+                    self.child_costs.clear();
+                    self.spend_request = None;
+                    self.spend_dirty = true;
                 }
                 self.permissions = Some(s.permissions);
                 self.agent_status = Some(s);
@@ -3508,6 +3636,7 @@ mod tests {
         let initial = rig.until(|s| s.ready && !s.job_details.is_empty()).await;
         assert!(!initial.control);
         assert_eq!(initial.job_details[0].model, "review · demo/primary");
+        assert!(matches!(rig.agent.recv().await, ClientLine::Host { call, .. } if call == TREE_COST));
         let (reply, result) = oneshot::channel();
         rig.act(Action::ChildTranscript { name: "review".into(), started_ms: 0, reply }).await;
         let ClientLine::Host { id, call, args } = rig.agent.recv().await else { panic!("expected a child read") };
@@ -3792,6 +3921,7 @@ mod tests {
         let mut rig = Rig::ready().await;
         rig.agent.event(status("low", true)).await;
         rig.until(|s| s.thinking == "low").await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Host { call, .. } if call == TREE_COST));
         rig.act(Action::SetThinking(Thinking::High)).await;
         rig.act(Action::SetModel("local/tiny".into())).await;
         assert!(matches!(
@@ -4314,5 +4444,115 @@ mod tests {
         }
         let s = rig.until(|s| s.rows.len() == 4).await;
         assert!(s.approval.is_none() && s.rows.iter().all(|r| r.text.contains("not offered")));
+    }
+
+    #[tokio::test]
+    async fn tree_cost_updates_snapshot_and_subagent_job_costs() {
+        let mut rig = Rig::ready().await;
+        let child_path = PathBuf::from("/tmp/child-a.jsonl");
+        let child = SubagentStatus {
+            name: "ClientPhase".into(),
+            agent: "task".into(),
+            tools: 3,
+            last: "cargo test".into(),
+            state: mu_base::events::SubagentState::Running,
+            kind: mu_base::events::JobKind::Subagent,
+            cwd: PathBuf::from("/repo"),
+            task: "implement client".into(),
+            started: std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            ended: None,
+            delivered: false,
+            note: None,
+            session: Some(child_path.clone()),
+            model: Some("task · openai-chatgpt/gpt-5.4".into()),
+            ports: vec![],
+            call: None,
+            result_line: None,
+        };
+        rig.agent.event(AgentEvent::Jobs(vec![child.clone()])).await;
+        let ClientLine::Host { id, call, args } = rig.agent.recv().await else {
+            panic!("expected tree_cost request");
+        };
+        assert_eq!(call, TREE_COST);
+        let parsed: TreeArgs = serde_json::from_value(args).unwrap();
+        assert_eq!(parsed.children, vec![SubagentRef { path: child_path.clone(), running: true }]);
+
+        let spend = Spend { total: 0.64, costs: vec![(child_path.clone(), 0.42)] };
+        rig.agent.send(AgentLine::HostReply { id, result: Ok(serde_json::to_value(spend).unwrap()) }).await;
+        let s = rig.until(|s| (s.subagent_cost - 0.64).abs() < 1e-9).await;
+        assert_eq!(s.job_details.len(), 1);
+        assert_eq!(s.job_details[0].cost, Some(0.42));
+
+        let mut done = child;
+        done.state = mu_base::events::SubagentState::Done;
+        done.ended = Some(done.started + Duration::from_secs(90));
+        rig.agent.event(AgentEvent::Jobs(vec![done])).await;
+        let ClientLine::Host { id, call, args } = rig.agent.recv().await else {
+            panic!("expected final tree_cost request on completion");
+        };
+        assert_eq!(call, TREE_COST);
+        let parsed: TreeArgs = serde_json::from_value(args).unwrap();
+        assert_eq!(parsed.children, vec![SubagentRef { path: child_path.clone(), running: false }]);
+        let final_spend = Spend { total: 0.72, costs: vec![(child_path, 0.50)] };
+        rig.agent.send(AgentLine::HostReply { id, result: Ok(serde_json::to_value(final_spend).unwrap()) }).await;
+        let s = rig.until(|s| (s.subagent_cost - 0.72).abs() < 1e-9).await;
+        assert_eq!(s.job_details[0].cost, Some(0.50));
+    }
+
+    #[tokio::test]
+    async fn tree_cost_drains_completion_refresh_after_inflight_reply_and_publishes_turn_end() {
+        let mut rig = Rig::ready().await;
+        let child_path = PathBuf::from("/tmp/child-b.jsonl");
+        let mut child = SubagentStatus {
+            name: "ClientPhase".into(),
+            agent: "task".into(),
+            tools: 1,
+            last: "cargo test".into(),
+            state: mu_base::events::SubagentState::Running,
+            kind: mu_base::events::JobKind::Subagent,
+            cwd: PathBuf::from("/repo"),
+            task: "implement client".into(),
+            started: std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            ended: None,
+            delivered: false,
+            note: None,
+            session: Some(child_path.clone()),
+            model: Some("task · openai-chatgpt/gpt-5.4".into()),
+            ports: vec![],
+            call: None,
+            result_line: None,
+        };
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.agent.event(AgentEvent::Jobs(vec![child.clone()])).await;
+        let ClientLine::Host { id: first_id, call, .. } = rig.agent.recv().await else {
+            panic!("expected initial tree_cost request");
+        };
+        assert_eq!(call, TREE_COST);
+
+        // Completion arrives while the first tree_cost call is still in flight.
+        child.state = mu_base::events::SubagentState::Done;
+        child.ended = Some(child.started + Duration::from_secs(60));
+        rig.agent.event(AgentEvent::Jobs(vec![child])).await;
+        let first_spend = Spend { total: 0.42, costs: vec![(child_path.clone(), 0.42)] };
+        rig.agent
+            .send(AgentLine::HostReply { id: first_id, result: Ok(serde_json::to_value(first_spend).unwrap()) })
+            .await;
+
+        // Replying to the first request must immediately issue the pending completion refresh.
+        let ClientLine::Host { id: second_id, call, args } = rig.agent.recv().await else {
+            panic!("expected completion tree_cost refresh");
+        };
+        assert_eq!(call, TREE_COST);
+        let parsed: TreeArgs = serde_json::from_value(args).unwrap();
+        assert_eq!(parsed.children, vec![SubagentRef { path: child_path.clone(), running: false }]);
+
+        // An unchanged spend reply right after TurnEnd must not suppress TurnEnd publication.
+        rig.agent.event(AgentEvent::TurnEnd { aborted: false }).await;
+        let same_spend = Spend { total: 0.42, costs: vec![(child_path, 0.42)] };
+        rig.agent
+            .send(AgentLine::HostReply { id: second_id, result: Ok(serde_json::to_value(same_spend).unwrap()) })
+            .await;
+        let s = rig.until(|s| !s.running).await;
+        assert!((s.subagent_cost - 0.42).abs() < 1e-9);
     }
 }
