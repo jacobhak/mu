@@ -6,6 +6,7 @@ use super::{Answer, pending, ready};
 use mu_base::config::{self, Configs, models_path};
 use mu_base::model_config::MAIN_SET;
 use mu_base::roles::{self, RoleView};
+use mu_provider::model::claude_models;
 use mu_provider::pi_import;
 use mu_tools::context::Context;
 use std::path::PathBuf;
@@ -49,32 +50,11 @@ pub(super) fn register(r: &mut Registry) {
     r.add(IMPORT_OFFERS, import_offers);
 }
 
-type ClaudeCacheKey = (Option<String>, Option<PathBuf>);
-type ClaudeCache = OnceLock<Mutex<Option<(ClaudeCacheKey, Vec<mu_claude::ModelInfo>)>>>;
-
-static CLAUDE_MODELS_CACHE: ClaudeCache = OnceLock::new();
-
-fn claude_cache_key(cfg: &Configs) -> ClaudeCacheKey {
-    (cfg.mu.claude.command.clone(), cfg.mu.claude.config_dir.clone())
-}
-
 fn cached_claude_models(cfg: &Configs) -> Vec<mu_claude::ModelInfo> {
     if !cfg.mu.claude.enabled {
         return Vec::new();
     }
-    let key = claude_cache_key(cfg);
-    CLAUDE_MODELS_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()))
-        .unwrap_or_default()
-}
-
-fn store_claude_models(key: ClaudeCacheKey, models: Vec<mu_claude::ModelInfo>) {
-    if let Ok(mut g) = CLAUDE_MODELS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *g = Some((key, models));
-    }
+    claude_models::models(&cfg.mu.claude)
 }
 
 type AntigravityCacheKey = (Option<String>, Option<PathBuf>, Option<String>);
@@ -252,7 +232,6 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 if !cfg.mu.claude.enabled {
                     return Ok(None);
                 }
-                let key = claude_cache_key(cfg);
                 let base_dir = mu_common::paths::Home::from_env().profile_home();
                 let res = mu_claude::probe_readiness(
                     cfg.mu.claude.command.as_deref(),
@@ -262,7 +241,7 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 )
                 .await;
                 if let mu_claude::Readiness::Ready { models, .. } = res {
-                    store_claude_models(key, models);
+                    claude_models::save_models(&cfg.mu.claude, &models);
                 }
                 return Ok(None);
             }
@@ -331,7 +310,6 @@ fn claude_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                     message: "Claude Code runtime is disabled (`[claude] enabled = false` in config.toml)".into(),
                 });
             }
-            let key = claude_cache_key(&cfg);
             let base_dir = mu_common::paths::Home::from_env().profile_home();
             let res = mu_claude::probe_readiness(
                 cfg.mu.claude.command.as_deref(),
@@ -341,7 +319,7 @@ fn claude_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             )
             .await;
             if let mu_claude::Readiness::Ready { models, .. } = &res {
-                store_claude_models(key, models.clone());
+                claude_models::save_models(&cfg.mu.claude, models);
             }
             Ok(res)
         }

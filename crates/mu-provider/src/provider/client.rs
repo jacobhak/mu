@@ -89,7 +89,7 @@ const STREAM_IDLE: Duration = Duration::from_secs(90);
 const MODEL_REFRESH: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
-pub(super) fn no_gateway() -> endpoint::GatewaySource {
+pub(crate) fn no_gateway() -> endpoint::GatewaySource {
     endpoint::GatewaySource::new(endpoint::start_fn(|| async {
         Err::<(String, String), String>("no gateway in tests".into())
     }))
@@ -203,7 +203,13 @@ impl Providers {
         let custom = self.registry.snapshot()?;
         let failure = RefCell::new(None);
         let locked = std::cell::Cell::new(false);
+        let cfg = self.cfg();
         let direct = |p: &str, m: &str| {
+            if p == models::CLAUDE_CODE_PROVIDER {
+                let mut spec = ModelSpec::claude_code(m);
+                spec.context_window = crate::model::claude_models::window(&cfg.mu.claude, m)?;
+                return Some(spec);
+            }
             if p == models::ANTIGRAVITY_PROVIDER {
                 return crate::model::catalog::antigravity_spec(m);
             }
@@ -240,7 +246,6 @@ impl Providers {
             }
             self.is_direct(p).then(|| direct_spec(p, m)).flatten()
         };
-        let cfg = self.cfg();
         let resolved = models::resolve(sel, &cfg, self.gw_models.borrow().as_deref(), &direct);
         if locked.get() {
             return Err(mu_common::sealed::SealedError::Locked.into());

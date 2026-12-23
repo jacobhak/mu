@@ -12,6 +12,7 @@ use mu_claude::{
     UserMessage, classify_auth_error, resolve_command, usage,
 };
 use mu_provider::gateway::quota::LocalFn as LocalQuotaFn;
+use mu_provider::model::claude_models;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -463,6 +464,7 @@ impl Agent {
             if rt.model != want_model {
                 if rt.handle.set_model(&want_model).await.is_ok() {
                     rt.model = want_model;
+                    self.read_claude_window();
                     return Ok(false);
                 }
                 // Live model switch unsupported or failed: reopen cleanly at this boundary.
@@ -500,6 +502,7 @@ impl Agent {
         opts.fork_session = fork && resume_id.is_some();
 
         let client = Client::spawn(opts).await.map_err(|e| secrets::redact(&format!("{e:#}"), &self.cwd).text)?;
+        claude_models::save_models(&self.ports.providers.cfg().mu.claude, client.models());
         let handle = client.handle();
         self.claude = Some(ClaudeRuntime {
             client,
@@ -519,7 +522,42 @@ impl Agent {
             last_usage: CumulativeUsage::default(),
             native_tasks: HashSet::new(),
         });
+        self.read_claude_window();
         Ok(need_handoff)
+    }
+
+    /// Caches the running model's window without holding up the prompt; `refresh_model_meta` picks it up.
+    fn read_claude_window(&self) {
+        let Some(rt) = &self.claude else { return };
+        let (handle, model) = (rt.handle.clone(), rt.model.clone());
+        let cfg = self.ports.providers.cfg().mu.claude.clone();
+        tokio::spawn(async move {
+            if let Some(window) = handle.context_window().await {
+                claude_models::save_window(&cfg, &model, window);
+            }
+        });
+    }
+
+    /// Asks Claude Code for the model's window when mu only has the default, so that a compaction is
+    /// never decided on a guess.
+    pub(super) async fn learn_claude_window(&mut self, cancel: &CancellationToken) {
+        let cfg = self.ports.providers.cfg();
+        let model = self.model.model.wire_id.clone();
+        if !self.model.model.is_claude_code()
+            || cfg.model_limits(&self.model.model.id).and_then(|l| l.context_window).is_some()
+            || claude_models::window(&cfg.mu.claude, &model).is_some()
+        {
+            return;
+        }
+        let Ok((command, config_dir)) = self.resolve_claude_env() else { return };
+        let window = tokio::select! {
+            w = mu_claude::probe::context_window(&command, config_dir.as_deref(), &model) => w,
+            () = cancel.cancelled() => None,
+        };
+        if let Some(window) = window {
+            claude_models::save_window(&cfg.mu.claude, &model, window);
+            self.refresh_model_meta();
+        }
     }
 
     fn claude_message(&self, content: Vec<Block>, usage: Usage, stop_reason: StopReason) -> Message {
@@ -1368,6 +1406,82 @@ done
 
             a.shutdown_claude().await;
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// An agent on a fake CLI that reports a 1M window, or 500k after a `set_model`.
+    fn agent_with_reported_windows(dir: &Path) -> (Agent, UnboundedReceiver<AgentEvent>) {
+        let fake = dir.join("fake-claude");
+        mu_testutil::write_executable(
+            &fake,
+            r#"#!/bin/sh
+WINDOW=1000000
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  ok() { printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$1"; }
+  case "$line" in
+    *'"subtype":"initialize"'*) ok '{"models":[{"value":"opus","displayName":"Opus"}]}' ;;
+    *'"subtype":"get_context_usage"'*) ok "{\"rawMaxTokens\":$WINDOW}" ;;
+    *'"subtype":"set_model"'*) WINDOW=500000; ok '{}' ;;
+    *'"type":"user"'*)
+      printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.01,"session_id":"s","result":"done"}\n' ;;
+  esac
+done
+"#,
+        );
+        let mut cfg = Configs::default();
+        cfg.mu.claude.command = Some(fake.display().to_string());
+        let (mut a, rx) = agent_with(vec![], cfg);
+        a.cwd = dir.to_path_buf();
+        a.tools = Tools::new(dir.to_path_buf(), a.ports.plugins.clone());
+        a.model.model = ModelSpec::claude_code("opus");
+        (a, rx)
+    }
+
+    #[test]
+    fn a_started_or_switched_claude_model_reports_its_own_window() {
+        run(async {
+            let dir = tmp_dir();
+            let (mut a, _rx) = agent_with_reported_windows(&dir);
+            for (model, window) in [("opus", 1_000_000), ("haiku", 500_000)] {
+                a.set_model(&format!("claude-code/{model}"));
+                a.turn(Some("hi".into())).await;
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while a.snapshot().context_window != window {
+                        tokio::task::yield_now().await;
+                        a.refresh_model_meta();
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{model} never showed its window"));
+            }
+            assert_eq!(claude_models::models(&a.ports.providers.cfg().mu.claude)[0].value, "opus");
+            a.shutdown_claude().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn a_first_use_compacts_by_the_reported_window_not_the_default() {
+        run(async {
+            for (limit, compacted) in [(None, false), (Some(200_000), true)] {
+                let dir = tmp_dir();
+                let (mut a, _rx) = agent_with_reported_windows(&dir);
+                if let Some(n) = limit {
+                    let mut cfg =
+                        Configs::from_models_toml(&format!("[models.\"claude-code/opus\"]\ncontext_window = {n}\n"));
+                    cfg.mu.claude = a.ports.providers.cfg().mu.claude.clone();
+                    a.ports.providers.set_cfg(std::rc::Rc::new(cfg));
+                }
+                a.ensure_session().await;
+                for _ in 0..5 {
+                    a.push(Message::user(&"word ".repeat(40_000)));
+                }
+                a.turn(Some("hi".into())).await;
+                assert_eq!(a.compaction.state.is_some(), compacted, "models.toml window {limit:?}");
+                a.shutdown_claude().await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         });
     }
 

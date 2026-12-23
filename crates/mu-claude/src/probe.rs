@@ -176,12 +176,7 @@ pub async fn probe_readiness(
 
     // 3. Optional `initialize` model probe (no prompt sent, zero tokens consumed).
     let models = if fetch_models {
-        let mut opts = SpawnOpts::new(path.clone(), std::env::temp_dir(), "haiku");
-        opts.enable_mu_mcp = false;
-        opts.replay_user_messages = false;
-        opts.config_dir = config_dir.map(Path::to_path_buf);
-        opts.init_timeout = PROBE_TIMEOUT;
-        match Client::spawn(opts).await {
+        match Client::spawn(probe_opts(path.clone(), config_dir, "haiku")).await {
             Ok(client) => {
                 let list = client.models().to_vec();
                 let _ = client.close().await;
@@ -196,6 +191,24 @@ pub async fn probe_readiness(
     };
 
     Readiness::Ready { path, version: ver_raw, config_dir: effective_config_dir, auth_method, models }
+}
+
+fn probe_opts(path: PathBuf, config_dir: Option<&Path>, model: &str) -> SpawnOpts {
+    let mut opts = SpawnOpts::new(path, std::env::temp_dir(), model);
+    opts.enable_mu_mcp = false;
+    opts.replay_user_messages = false;
+    opts.config_dir = config_dir.map(Path::to_path_buf);
+    opts.init_timeout = PROBE_TIMEOUT;
+    opts.control_timeout = PROBE_TIMEOUT;
+    opts
+}
+
+/// The context window of `model`, from a short-lived process that is sent no prompt.
+pub async fn context_window(path: &Path, config_dir: Option<&Path>, model: &str) -> Option<u32> {
+    let client = Client::spawn(probe_opts(path.to_path_buf(), config_dir, model)).await.ok()?;
+    let window = client.handle().context_window().await;
+    let _ = client.close().await;
+    window
 }
 
 #[cfg(test)]
