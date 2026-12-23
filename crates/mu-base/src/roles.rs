@@ -48,7 +48,7 @@ const DOCS: [Doc; 8] = [
     Doc {
         name: "review",
         purpose: "code review",
-        used_by: "Review subagents when assigned, and the lead of /review and `mu review`. Its scouts run on @scout.",
+        used_by: "Review subagents, and the lead of /review and `mu review`. Its scouts run on @scout.",
         unset: "the review uses the session's model",
     },
     Doc {
@@ -258,7 +258,8 @@ pub fn unsaved(name: &str) -> RoleView {
 
 /// Roles offered to the parent for a subagent, with their delegation instructions.
 pub fn delegated(cfg: &Configs) -> Vec<(String, String)> {
-    let review = cfg.role("review").map(|_| ("review".into(), "Review code changes for actionable defects".into()));
+    let review =
+        role_selector("review", cfg).map(|_| ("review".into(), "Review code changes for actionable defects".into()));
     let custom = cfg.custom_role_names().into_iter().filter_map(|name| {
         let meta = cfg.role_meta(&name).unwrap_or_default();
         if !meta.delegate || role_selector(&name, cfg).is_none() {
@@ -334,12 +335,17 @@ mod tests {
     }
 
     #[test]
-    fn review_is_offered_to_subagents_only_when_assigned_in_the_active_set() {
-        let c = cfg("[sets.main]\nreview = 'a/b'\n");
-        assert_eq!(delegated(&c)[0].0, "review");
-        assert_eq!(role_selector("review", &c).as_deref(), Some("@review"));
-        let c = cfg("set = 'main'\n[sets.main]\ndefault = 'a/b'\n[sets.other]\nreview = 'c/d'\n");
-        assert!(delegated(&c).is_empty());
+    fn review_is_offered_to_subagents_when_its_chain_resolves_in_the_active_set() {
+        for (set, runs_on) in [
+            ("review = 'a/r'\nplan = 'a/p'\ndefault = 'a/d'", Some("@review")),
+            ("plan = 'a/p'\ntask = 'a/t'\ndefault = 'a/d'", Some("@plan")),
+            ("task = 'a/t'\ndefault = 'a/d'", Some("@default")),
+            ("task = 'a/t'", None),
+        ] {
+            let c = cfg(&format!("set = 'main'\n[sets.main]\n{set}\n[sets.other]\nreview = 'c/d'\n"));
+            assert_eq!(delegated(&c).iter().any(|(n, _)| n == "review"), runs_on.is_some(), "{set}");
+            assert_eq!(role_selector("review", &c).as_deref(), runs_on, "{set}");
+        }
     }
 
     #[test]
