@@ -514,10 +514,11 @@ final class WorkspaceViewController: UIViewController {
     }
 
     private func switcher(for pane: Pane) -> UIMenu {
-        func item(_ agent: Agent, status: AgentStatus?, beside: Bool) -> UIAction {
+        func item(_ agent: Agent, status: AgentStatus?, beside: Bool, heading: String? = nil) -> UIAction {
             let open = panes.firstIndex { $0.agent.id == agent.id }
             let badge = status?.badge
-            var detail = [agent.projectName, badge?.text ?? ""].filter { !$0.isEmpty }
+            let state = badge?.text == heading ? "" : badge?.text ?? ""
+            var detail = [agent.projectName, state].filter { !$0.isEmpty }
             if let open, panes.count > 1 { detail.append("Pane \(open + 1)") }
             let icon = badge.flatMap { UIImage(systemName: $0.symbol)?.withTintColor($0.color, renderingMode: .alwaysOriginal) }
             let action = UIAction(
@@ -549,7 +550,9 @@ final class WorkspaceViewController: UIViewController {
             for group in AgentGroup.allCases {
                 let members = others.filter { $0.group == group }
                 if !members.isEmpty {
-                    sections.append(UIMenu(title: group.title, options: .displayInline, children: members.map { item($0.agent, status: $0, beside: false) }))
+                    sections.append(UIMenu(title: group.title, options: .displayInline, children: members.map {
+                        item($0.agent, status: $0, beside: false, heading: group.title)
+                    }))
                 }
             }
         }
