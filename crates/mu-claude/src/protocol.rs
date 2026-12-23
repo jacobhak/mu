@@ -139,7 +139,9 @@ pub fn parse_init_models(init_response: &Value) -> Vec<ModelInfo> {
     let Some(arr) = init_response.get("models").and_then(Value::as_array) else {
         return Vec::new();
     };
-    arr.iter()
+    let mut resolved = Vec::new();
+    let mut models: Vec<_> = arr
+        .iter()
         .filter_map(|item| {
             let value = item.get("value").or_else(|| item.get("id")).and_then(Value::as_str)?.trim().to_string();
             if value.is_empty() {
@@ -153,9 +155,29 @@ pub fn parse_init_models(init_response: &Value) -> Vec<ModelInfo> {
                 .to_string();
             let description = item.get("description").and_then(Value::as_str).unwrap_or("").to_string();
             let supports_effort = item.get("supportsEffort").and_then(Value::as_bool);
-            Some(ModelInfo { value, display_name, description, supports_effort })
+            let model = ModelInfo { value, display_name, description, supports_effort };
+            if let Some(id) = item.get("resolvedModel").and_then(Value::as_str).map(str::trim)
+                && !id.is_empty()
+                && id != model.value
+            {
+                resolved.push((id, model.clone()));
+            }
+            Some(model)
         })
-        .collect()
+        .collect();
+
+    // Prefer explicit selectors, then named aliases over the generic “Default” label.
+    resolved.sort_by_key(|(_, model)| model.value == "default");
+    for (id, mut model) in resolved {
+        if !models.iter().any(|m| m.value == id) {
+            if model.value == "default" || model.display_name == model.value {
+                model.display_name = id.into();
+            }
+            model.value = id.into();
+            models.push(model);
+        }
+    }
+    models
 }
 
 /// Parsed `system` / `init` event.
@@ -367,6 +389,32 @@ pub fn classify_auth_error(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_aliases_and_each_resolved_version_once() {
+        let models = parse_init_models(&serde_json::json!({"models": [
+            {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6", "supportsEffort": true},
+            {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6"},
+            {"value": "claude-sonnet-5-6", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet 5.6"},
+            {"value": "haiku"}
+        ]}));
+        let ids: Vec<_> = models.iter().map(|m| m.value.as_str()).collect();
+        assert_eq!(ids, ["default", "opus", "sonnet", "claude-sonnet-5-6", "haiku", "claude-opus-5-6"]);
+        assert_eq!(models[3].display_name, "Sonnet 5.6");
+        assert_eq!(models[5].display_name, "Opus 5.6");
+        assert_eq!(models[5].supports_effort, Some(true));
+    }
+
+    #[test]
+    fn default_only_resolution_uses_the_version_as_its_label() {
+        let models = parse_init_models(&serde_json::json!({"models": [
+            {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default"},
+            {"value": "sonnet", "resolvedModel": " "}
+        ]}));
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[2].display_name, "claude-opus-5-6");
+    }
 
     #[test]
     fn parses_versions() {
