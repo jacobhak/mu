@@ -281,7 +281,7 @@ final class ResumeSmoke {
                 check(shown == ["first"], "transcript changed while reconnecting: \(shown)")
                 check(!snapshot.ready && !snapshot.control, "still claiming control while disconnected")
                 check(pane.smokeActivityVisible, "no progress while reconnecting")
-                check(pane.smokeStatusText.hasPrefix("Reconnecting"), "missing reconnect status: \(pane.smokeStatusText)")
+                check(pane.smokeActivityName.hasPrefix("Reconnecting"), "missing reconnect status: \(pane.smokeActivityName)")
                 return false
             }),
             Step(name: "each message exactly once, in order, nothing uncertain", act: { [self] in
@@ -295,7 +295,7 @@ final class ResumeSmoke {
                 SmokeConfig.beginTiming()
                 pane?.smokeForeground()
                 check(pane?.smokeActivityVisible == true, "no progress on foregrounding")
-                check(pane?.smokeStatusText == "Reconnecting", "no reconnect status on foregrounding")
+                check(pane?.smokeActivityName == "Reconnecting", "no reconnect status on foregrounding")
                 check(pane?.smokeControlling == false, "stale control on foregrounding")
             }, ready: { [self] in
                 pane?.smokeControlling == true && hasText("Back in the foreground")

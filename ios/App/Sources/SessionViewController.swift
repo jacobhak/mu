@@ -203,7 +203,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let saveReading: (ReadingAnchor) -> Void
     private var restoredReading = false
     private var cached: SavedTranscript?
+    private var followingCatchUp = false
     private var historyPages = 0
+    private var displayedTranscript: SavedTranscript {
+        cached ?? SavedTranscript(rows: rows, pages: historyPages)
+    }
 
     init(
         agent: Agent, model: SessionModel, smoke: Bool, drafts: DraftStore,
@@ -886,7 +890,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard cached != nil, !restoredReading else { return }
         restoredReading = true
         view.layoutIfNeeded()
+        followingCatchUp = false
         if let reading, !reading.following, restoreReading(reading) { return }
+        followingCatchUp = true
         if !items.isEmpty {
             table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
         }
@@ -895,7 +901,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateTranscriptInsets()
-        if !detached, snap?.ready == true, snap?.earlier != nil { sizeHistoryHeader() }
+        if table.tableHeaderView != nil { sizeHistoryHeader() }
     }
 
     deinit {
@@ -909,7 +915,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         saveDraft(input.text ?? "")
         if let anchor = readingAnchor() { saveReading(anchor) }
         if !rows.isEmpty {
-            drafts.saveTranscript(cached ?? SavedTranscript(rows: rows, pages: historyPages), for: draftKey)
+            drafts.saveTranscript(displayedTranscript, for: draftKey)
         }
         clearSecret()
         stopPolling()
@@ -1054,17 +1060,22 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func apply(_ s: Snapshot, change: TranscriptChange = .other) {
-        let connecting = s.ready && (snap?.ready != true || resumed)
+        let connecting = s.ready && (snap?.ready != true || resumed || snap?.connectionGeneration != s.connectionGeneration)
         // Opening starts at the latest; a reconnect keeps the reader's place.
-        let follow = (connecting && !opened && !restoredReading) || rows.isEmpty || distanceFromLatest <= 40
+        let follow = followingCatchUp || (connecting && !opened && !restoredReading) || rows.isEmpty || distanceFromLatest <= 40
         let pageChanged = snap?.earlier != s.earlier
-        if pageChanged { requestedCursor = nil }
+        if connecting || pageChanged { requestedCursor = nil }
         let prepending = !connecting && s.ready && pageChanged && snap?.earlier != nil
-        if connecting { historyPages = 0 }
+        if connecting {
+            // A ready connection has the latest page, not necessarily the history already on screen.
+            if !rows.isEmpty { cached = displayedTranscript }
+            historyPages = 0
+        }
         if prepending { historyPages += 1 }
         if !s.sessionId.isEmpty, s.sessionId != attachID { cached = nil }
         if s.ready, cached?.needsEarlier(s, loaded: historyPages) == false { cached = nil }
-        let places = cached == nil && ((connecting && !follow) || prepending) ? readingPlaces() : []
+        followingCatchUp = follow && (!s.ready || cached != nil) && !table.isDragging && !table.isDecelerating
+        let places = cached == nil && !follow && (connecting || prepending) ? readingPlaces() : []
         let before = rows
         if s.ready {
             opened = true
@@ -1154,7 +1165,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             restoredReading = true
             if let anchor = reading, !anchor.following { restored = restoreReading(anchor) }
         }
-        if s.ready, cached == nil, follow, !restored, !items.isEmpty, !table.isDragging, !table.isDecelerating, !selecting, findBar.isHidden {
+        if follow, !restored, !items.isEmpty, !table.isDragging, !table.isDecelerating, !selecting, findBar.isHidden {
             UIView.performWithoutAnimation {
                 view.layoutIfNeeded()
                 guard distanceFromLatest > 0.5 else { return }
@@ -1379,6 +1390,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func toggleFold(_ key: String) {
         guard let at = outline.index[key], let open = items[at].open, !items[at].required else { return }
+        followingCatchUp = false
         folds[key] = !open
         if !open {
             for ancestor in items[at].ancestors { folds[ancestor] = true }
@@ -1480,15 +1492,16 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func updateConversationControls() {
-        let ready = !detached && (snap?.ready ?? false)
-        historyStatus.isHidden = loadingEarlier
-        if loadingEarlier { historySpinner.startAnimating() } else { historySpinner.stopAnimating() }
-        historyPreview.text = cached == nil ? snap?.historyPreview : nil
-        historyPreview.isHidden = historyPreview.text == nil
-        if ready && snap?.earlier != nil {
-            sizeHistoryHeader()
-        } else if table.tableHeaderView != nil {
-            table.tableHeaderView = nil
+        if cached == nil, !detached, let snap, snap.ready {
+            historyStatus.isHidden = loadingEarlier
+            if loadingEarlier { historySpinner.startAnimating() } else { historySpinner.stopAnimating() }
+            historyPreview.text = snap.historyPreview
+            historyPreview.isHidden = historyPreview.text == nil
+            if snap.earlier != nil {
+                sizeHistoryHeader()
+            } else if table.tableHeaderView != nil {
+                table.tableHeaderView = nil
+            }
         }
         retryButton.isEnabled = controlling && (snap?.canRetry ?? false)
         retryButton.isHidden = !retryButton.isEnabled
@@ -1596,7 +1609,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         var status: String?
         if resumed {
             operation = "Reconnecting"
-            status = operation
         } else if let s = snap, s.ready {
             status = s.control && ["idle", "working"].contains(s.status) ? nil : s.status
             if interrupting { operation = "Interrupting" }
@@ -1609,10 +1621,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             } else if s.running, s.approval == nil, s.request == nil { operation = "Working" }
         } else if let s = snap, !s.status.isEmpty {
             operation = s.status.prefix(1).uppercased() + s.status.dropFirst()
-            status = operation
+            // Routine progress uses the named spinner without adding a row above the composer.
+            if rows.isEmpty || !["connecting", "catching up", "reconnecting"].contains(s.status) {
+                status = operation
+            }
         } else {
             operation = "Connecting"
-            status = operation
+            if rows.isEmpty { status = operation }
         }
         setStatusText(status)
         activitySpinner.accessibilityLabel = operation
@@ -1973,6 +1988,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func scrollTop() {
         guard !items.isEmpty else { return }
+        followingCatchUp = false
         table.scrollToRow(at: IndexPath(row: 0, section: 0), at: .top, animated: true)
     }
 
@@ -2001,7 +2017,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func keepLatestVisible(lost: CGFloat) {
         let gap = distanceFromLatest
-        if lost > 0, gap > 0, gap <= lost + 40, !items.isEmpty, !table.isDragging, !table.isDecelerating,
+        if gap > 0.5, followingCatchUp || (lost > 0 && gap <= lost + 40), !items.isEmpty, !table.isDragging, !table.isDecelerating,
            !selecting, findBar.isHidden {
             table.contentOffset.y += gap
         }
@@ -2029,6 +2045,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
         followOnKeyboard = false
+        followingCatchUp = false
         pagingStart = !loadingEarlier && snap?.earlier != nil ? table.contentOffset.y : nil
     }
 
@@ -2052,6 +2069,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func jumpPrompt(_ step: Int) {
         let top = table.indexPathsForVisibleRows?.map(\.row).min() ?? 0
         if let target = Self.promptTarget(items: items, top: top, step: step) {
+            followingCatchUp = false
             table.scrollToRow(at: IndexPath(row: target, section: 0), at: .top, animated: true)
         } else if step < 0, snap?.earlier != nil {
             loadEarlier()
@@ -3136,6 +3154,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func reveal(_ index: Int) {
+        followingCatchUp = false
         matchIndex = index
         let match = matches[index]
         revealPath(outline.chains[match.row] ?? [])
@@ -3435,6 +3454,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     var smokeInput: String { input.text ?? "" }
     var smokeControlling: Bool { controlling }
     var smokeStatusText: String { statusLabel.text ?? "" }
+    var smokeActivityName: String { activitySpinner.accessibilityLabel ?? "" }
     var smokeActivityVisible: Bool { activitySpinner.isAnimating && !activitySpinner.isHidden && activitySpinner.window != nil }
 
     func smokeCompose(_ text: String) {
@@ -3541,6 +3561,56 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.layoutIfNeeded()
         guard readingAnchor()?.following == true else { return "lost end on resize: gap \(distanceFromLatest)" }
         table.bounds.size.width = width
+        table.layoutIfNeeded()
+        next.status = "idle"
+        next.request = nil
+        next.earlier = "older"
+        apply(next)
+        view.layoutIfNeeded()
+        let end = table.rectForRow(at: path).maxY - table.contentOffset.y
+        var replay = next
+        replay.ready = false
+        replay.control = false
+        replay.status = "catching up"
+        replay.earlier = nil
+        apply(replay)
+        view.layoutIfNeeded()
+        let shift = table.rectForRow(at: path).maxY - table.contentOffset.y - end
+        guard smokeActivityName == "Catching up", smokeActivityVisible else { return "missing catch-up activity" }
+        // Self-sizing can revise the offset before the next poll, without a drag.
+        table.contentOffset.y -= 90
+        replay.ready = true
+        replay.control = true
+        replay.status = "idle"
+        replay.rows = Array(next.rows.suffix(10))
+        replay.earlier = "recent"
+        // Hold the page request until the next snapshot.
+        loadingEarlier = true
+        apply(replay)
+        view.layoutIfNeeded()
+        loadingEarlier = false
+        guard rows == next.rows, abs(shift) <= 1, abs(distanceFromLatest) <= 1 else {
+            return "catch-up: kept \(rows.count)/\(next.rows.count), shifted \(shift), gap \(distanceFromLatest)"
+        }
+        next.rows[last].text += "\n\nFinished checking the release."
+        apply(next)
+        view.layoutIfNeeded()
+        guard rows == next.rows, abs(distanceFromLatest) <= 1 else { return "restored history gap \(distanceFromLatest)" }
+        // The entire disconnect can pass between polls. A reader who scrolls away must stay there.
+        replay.connectionGeneration += 1
+        loadingEarlier = true
+        apply(replay)
+        loadingEarlier = false
+        guard rows == next.rows else { return "fast reconnect dropped history" }
+        scrollViewWillBeginDragging(table)
+        table.scrollToRow(at: IndexPath(row: 30, section: 0), at: .top, animated: false)
+        table.layoutIfNeeded()
+        let readingOffset = table.contentOffset.y
+        next.connectionGeneration = replay.connectionGeneration
+        apply(next)
+        view.layoutIfNeeded()
+        guard abs(table.contentOffset.y - readingOffset) <= 1 else { return "catch-up moved the reader" }
+        table.scrollToRow(at: path, at: .bottom, animated: false)
         table.layoutIfNeeded()
         apply(original)
         return nil
