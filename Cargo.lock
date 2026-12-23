@@ -7185,6 +7185,7 @@ dependencies = [
  "jiff 0.2.46",
  "libc",
  "mu-base",
+ "mu-claude",
  "mu-common",
  "mu-session",
  "mu-testutil",

@@ -249,6 +249,9 @@ impl Agent {
             }
         };
         if self.needs_compaction(extra) {
+            self.learn_claude_window(cancel).await;
+        }
+        if self.needs_compaction(extra) {
             self.compact_reporting(cancel).await;
         }
         match step {

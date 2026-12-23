@@ -229,6 +229,12 @@ impl ClientHandle {
     pub async fn get_context_usage(&self) -> Result<Value> {
         self.control(json!({"subtype": "get_context_usage"})).await
     }
+
+    /// The running model's context window. Needs no prompt.
+    pub async fn context_window(&self) -> Option<u32> {
+        let usage = self.get_context_usage().await.ok()?;
+        usage.get("rawMaxTokens").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0)
+    }
 }
 
 /// Owns a running Claude Code subprocess and its inbound event/request receiver.
