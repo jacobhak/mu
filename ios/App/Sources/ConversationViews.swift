@@ -242,9 +242,10 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         foldButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         foldLine.alignment = .center
         foldLine.spacing = 8
+        // Moving a hidden label from a horizontal stack into the column can pin the next message to zero width.
+        foldLine.addArrangedSubview(elapsed)
         let stack = column
         stack.addArrangedSubview(roleLabel)
-        stack.addArrangedSubview(elapsed)
         stack.addArrangedSubview(body)
         stack.axis = .vertical
         stack.spacing = 8
@@ -313,17 +314,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         let historyTiming = row.isHistoryTiming && timing != nil
         let jobName = disclosure?.title ?? jobTitle ?? row.text
         let compact = disclosure?.compact == true
-        if compact != (elapsed.superview === foldLine) {
+        if !compact || foldButton.superview !== foldLine {
             foldButton.removeFromSuperview()
-            elapsed.removeFromSuperview()
-            if compact {
-                foldLine.addArrangedSubview(foldButton)
-                foldLine.addArrangedSubview(elapsed)
-                column.insertArrangedSubview(foldLine, at: 1)
-            } else {
-                foldLine.removeFromSuperview()
-                column.insertArrangedSubview(elapsed, at: 1)
-            }
+            if compact { foldLine.insertArrangedSubview(foldButton, at: 0) }
         }
         elapsed.setContentHuggingPriority(compact ? .defaultHigh : UILayoutPriority(251), for: .horizontal)
         elapsed.setContentCompressionResistancePriority(compact ? .required : .defaultHigh, for: .horizontal)
@@ -333,6 +326,11 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         let costDetail = jobCost.flatMap { $0 > 0 ? formatCost($0) : nil }
         elapsed.configure(timing, clock: clock, label: historyTiming ? timingTitle : "Elapsed time for \(jobName)",
                           title: historyTiming ? timingTitle : nil, detail: costDetail)
+        if compact || !elapsed.isHidden {
+            if foldLine.superview == nil { column.insertArrangedSubview(foldLine, at: 1) }
+        } else {
+            foldLine.removeFromSuperview()
+        }
         let jobPreview = !compact && row.role == "job" && disclosure?.open == false
         body.textContainer.maximumNumberOfLines = jobPreview ? 4 : 0
         body.textContainer.lineBreakMode = jobPreview ? .byTruncatingTail : .byWordWrapping
@@ -475,7 +473,6 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             }
             NSLayoutConstraint.activate(wideConstraints)
         }
-        if !compact { foldButton.removeFromSuperview() }
         if let disclosure {
             var config = UIButton.Configuration.plain()
             config.title = disclosure.title
@@ -500,6 +497,41 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         }
         setNeedsLayout()
     }
+
+    #if DEBUG
+    func smokeJobReuse(in host: UIView, clock: ElapsedClock) -> String? {
+        defer { removeFromSuperview() }
+        func fit() {
+            let width = host.bounds.width
+            let size = contentView.systemLayoutSizeFitting(CGSize(width: width, height: 0),
+                withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
+            frame = CGRect(x: 0, y: 0, width: width, height: size.height)
+            setNeedsLayout()
+            layoutIfNeeded()
+        }
+        let summary = Disclosure(title: "Background jobs · 1 running", open: false, identifier: "backgroundJobsToggle", compact: true)
+        let job = Row(role: "job", text: "", tool: nil, images: [], startedMs: nil, durationMs: nil)
+        let reply = String(repeating: "Checking the remaining jobs before merging. ", count: 7) + "Done."
+        for (role, text) in [("user", "Full send"), ("assistant", reply)] {
+            host.addSubview(self)
+            configure(job, clock: clock, disclosure: summary)
+            fit()
+            removeFromSuperview()
+            prepareForReuse()
+            configure(Row(role: role, text: text, tool: nil, images: [], startedMs: nil, durationMs: nil), clock: clock)
+            host.addSubview(self)
+            fit()
+            let width = body.bounds.width
+            let height = body.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            let promptWidth = ("Full send" as NSString).size(withAttributes: [.font: MobileStyle.body]).width
+            if body.isHidden || body.text != text || width < promptWidth || body.bounds.height + 1 < height {
+                return "\(role) frame \(body.frame) after job summary"
+            }
+            removeFromSuperview()
+        }
+        return nil
+    }
+    #endif
 
     func configureImages(_ images: [TranscriptImage], load: (TranscriptImage, TranscriptImageButton) -> Void) {
         guard images != self.images else { return }

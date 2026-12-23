@@ -3743,6 +3743,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     func smokeRefresh() -> String? {
         guard var next = snap, let call = next.rows.firstIndex(where: { $0.tool != nil }) else { return "no tool call" }
+        let cell = TranscriptCell(style: .default, reuseIdentifier: TranscriptCell.reuse)
+        if let issue = cell.smokeJobReuse(in: view, clock: model.elapsedClock) { return issue }
         if let issue = smokeStream(next) { return issue }
         next.rows[call].tool?.job = "bg_1"
         next.rows[call].tool?.liveJob = "Queued"

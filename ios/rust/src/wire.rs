@@ -2174,7 +2174,7 @@ impl Model {
             }
             AgentEvent::ToolSkipped { id } => {
                 self.terminal.ended(&id, "The command was skipped");
-                self.calls.remove(&id);
+                // The agent still sends ToolStart and ToolEnd for the skipped call.
                 if !self.tool_update(&id, ToolRun::skipped) {
                     self.miss(id.clone(), AgentEvent::ToolSkipped { id });
                 }
@@ -2976,6 +2976,29 @@ mod tests {
         assert_eq!(roles(&snapshot), [("user", "/check"), ("tool", "Ran cargo test")]);
         let run = snapshot.rows[1].tool.as_ref().unwrap();
         assert_eq!((run.id.as_str(), run.output.as_str()), ("a", "passed"));
+    }
+
+    #[test]
+    fn steering_past_a_streamed_call_matches_replay() {
+        let mut live = Model::new();
+        let mut replay = Model::new();
+        live.event(AgentEvent::ToolCallStart { id: "a".into(), name: "write".into(), builtin: true });
+        live.event(AgentEvent::ToolSkipped { id: "a".into() });
+        for model in [&mut live, &mut replay] {
+            model.event(AgentEvent::ToolStart {
+                id: "a".into(),
+                name: "write".into(),
+                args: serde_json::json!({"path":"README.md"}),
+                builtin: true,
+            });
+            model.event(AgentEvent::ToolEnd {
+                id: "a".into(),
+                name: "write".into(),
+                output: mu_base::tool::ToolOutput::err("Skipped: the user sent a new message"),
+            });
+            model.event(AgentEvent::UserPrompt { text: "Full send".into(), images: vec![], command: None });
+        }
+        assert_eq!(roles(&live.snapshot()), roles(&replay.snapshot()));
     }
 
     #[test]

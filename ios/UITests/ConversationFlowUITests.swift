@@ -556,6 +556,18 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         XCTAssertEqual(second.value as? String, "collapsed")
         first.tap()
         XCTAssertFalse(output.exists)
+        summary.tap()
+        let input = app.textViews["input"]
+        input.tap()
+        input.typeText("Full send")
+        shot("04-draft")
+        app.buttons["send"].tap()
+        let sent = table.textViews.matching(NSPredicate(format: "identifier == 'sentPrompt' AND value == 'Full send'")).firstMatch
+        let answer = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Noted:'")).firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 10))
+        shot("05-result")
+        XCTAssertGreaterThan(sent.frame.width, 40)
+        XCTAssertGreaterThan(answer.frame.height, 40)
     }
 
     private func sameJobGroup() {
