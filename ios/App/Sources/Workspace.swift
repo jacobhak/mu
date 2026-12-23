@@ -369,7 +369,7 @@ final class WorkspaceViewController: UIViewController {
     private func subtitle(for pane: Pane) -> String? {
         let state: String
         switch pane.state.kind {
-        case .waiting: state = "Needs you"
+        case .waiting: state = pane.session.requestVisible ? "" : "Needs you"
         case .idle, .connecting, .running: state = ""
         default: state = pane.state.text
         }
@@ -463,7 +463,9 @@ final class WorkspaceViewController: UIViewController {
 
     private func refreshBanner() {
         if !AgentNotification.finished.showsBanner { finishedAlert = nil }
-        let waiting = AgentNotification.waiting.showsBanner ? waitingElsewhere(than: panes[safe: focused]) : []
+        let current = panes[safe: focused]
+        let showWaiting = AgentNotification.waiting.showsBanner && current?.session.requestVisible != true
+        let waiting = showWaiting ? waitingElsewhere(than: current) : []
         banner.show(waiting: waiting, finished: finishedAlert?.name)
     }
 

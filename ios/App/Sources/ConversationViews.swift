@@ -963,7 +963,6 @@ final class RequestDock: UIView {
 
     private let scroll = UIScrollView()
     private let content = UIStackView()
-    private let footer = UIStackView()
     private let submitButton = UIButton(type: .system)
     private var questions: [Question] = []
     private var optionButtons: [[UIButton]] = []
@@ -999,19 +998,15 @@ final class RequestDock: UIView {
         submitButton.configuration = submit
         submitButton.accessibilityIdentifier = "submitRequest"
         submitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
-        let actions = UIStackView(arrangedSubviews: [UIView(), submitButton])
-        footer.axis = .vertical
-        footer.spacing = 8
-        footer.addArrangedSubview(actions)
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(footer)
+        submitButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(submitButton)
         addSubview(scroll)
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6),
-            footer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-            footer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            footer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            scroll.bottomAnchor.constraint(equalTo: submitButton.topAnchor, constant: -6),
+            submitButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            submitButton.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            submitButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
@@ -1055,7 +1050,6 @@ final class RequestDock: UIView {
         displayed = request
         questions = request.questions
         optionButtons = []
-        fields.forEach { $0.removeFromSuperview() }
         fields = []
         content.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let title = UILabel()
@@ -1168,11 +1162,7 @@ final class RequestDock: UIView {
             field.addAction(UIAction { [weak self] _ in self?.refresh() }, for: .editingChanged)
             field.addTarget(self, action: #selector(revealAnswer), for: [.editingDidBegin, .editingChanged])
             fields.append(field)
-            if questions.count == 1 {
-                footer.insertArrangedSubview(field, at: 0)
-            } else {
-                content.addArrangedSubview(field)
-            }
+            content.addArrangedSubview(field)
         }
         scroll.contentOffset = .zero
         refresh()
@@ -1216,7 +1206,7 @@ final class RequestDock: UIView {
     }
 
     @objc private func revealAnswer() {
-        guard fields.count > 1, let active = fields.first(where: { $0.isFirstResponder }) else { return }
+        guard let active = fields.first(where: { $0.isFirstResponder }) else { return }
         layoutIfNeeded()
         let rect = active.convert(active.bounds, to: scroll)
         scroll.scrollRectToVisible(rect.insetBy(dx: 0, dy: -4), animated: false)

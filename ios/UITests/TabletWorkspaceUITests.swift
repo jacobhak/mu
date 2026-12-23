@@ -93,6 +93,9 @@ final class TabletWorkspaceUITests: XCTestCase {
         waiting.tap()
         let notes = app.cells["agent-notes-sync"]
         XCTAssertTrue(notes.isSelected)
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 10))
+        minimize.tap()
         XCTAssertEqual(app.textViews.matching(identifier: "input").count, 1)
         docs.tap()
         XCTAssertTrue(docs.isSelected)
@@ -132,6 +135,9 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertTrue(docs.waitForExistence(timeout: 10))
         docs.tap()
         openBeside(app)
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 10))
+        minimize.tap()
         let fields = app.textViews.matching(identifier: "input")
         let left = fields.element(boundBy: 0)
         let right = fields.element(boundBy: 1)
@@ -168,6 +174,9 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertTrue(docs.waitForExistence(timeout: 10))
         docs.tap()
         openBeside(app)
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 10))
+        minimize.tap()
         let right = app.textViews.matching(identifier: "input").element(boundBy: 1)
         XCTAssertTrue(right.waitForExistence(timeout: 10))
         right.tap()
@@ -184,6 +193,8 @@ final class TabletWorkspaceUITests: XCTestCase {
         let dashboardMenu = app.navigationBars.buttons.matching(NSPredicate(
             format: "label BEGINSWITH 'Plan dark mode for the dashboard' AND label ENDSWITH 'Actions Menu'")).firstMatch
         XCTAssertTrue(dashboardMenu.waitForExistence(timeout: 10))
+        XCTAssertTrue(minimize.waitForExistence(timeout: 10))
+        minimize.tap()
         XCTAssertLessThan(dashboardMenu.frame.midX, right.frame.midX)
         XCTAssertEqual(right.value as? String, "keep in the right pane")
     }
@@ -234,6 +245,7 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertTrue(banner.waitForExistence(timeout: 10))
         banner.tap()
         XCTAssertTrue(app.buttons["more"].waitForExistence(timeout: 10))
+        if minimize.waitForExistence(timeout: 10) { minimize.tap() }
         XCTAssertFalse(app.textViews["input"].value as? String == "keep this draft", "the draft crossed to another agent")
         shot(app, "32-other-agent")
 
@@ -248,11 +260,13 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertTrue(back.exists, "the title menu did not list the agent")
         back.tap()
 
+        XCTAssertTrue(app.buttons["latest"].waitForExistence(timeout: 10), "the reader was returned to the end")
+        XCTAssertTrue(prompt.isHittable, "the first prompt was no longer visible after switching back")
+        XCTAssertTrue(minimize.waitForExistence(timeout: 10))
+        minimize.tap()
         let restored = app.textViews["input"]
         XCTAssertTrue(restored.waitForExistence(timeout: 10))
         XCTAssertEqual(restored.value as? String, "keep this draft")
-        XCTAssertTrue(app.buttons["latest"].waitForExistence(timeout: 10), "the reader was returned to the end")
-        XCTAssertTrue(prompt.isHittable, "the first prompt was no longer visible after switching back")
         shot(app, "33-switched-back")
     }
 

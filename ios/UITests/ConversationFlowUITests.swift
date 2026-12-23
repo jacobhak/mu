@@ -447,7 +447,7 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         shot("35-initial")
         XCUIDevice.shared.press(.home)
         app.activate()
-        XCTAssertTrue(app.buttons["attach"].wait(for: \.isEnabled, toEqual: true, timeout: 15))
+        XCTAssertTrue(app.buttons["minimizeQuestion"].wait(for: \.isHittable, toEqual: true, timeout: 15))
         checkReply()
         XCTAssertFalse(app.buttons["latest"].exists)
         shot("35-reconnected")
@@ -463,6 +463,7 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         app.activate()
         let connecting = app.activityIndicators.matching(NSPredicate(format: "label CONTAINS[c] 'connecting'")).firstMatch
         XCTAssertTrue(connecting.waitForNonExistence(timeout: 15), "did not reconnect")
+        XCTAssertTrue(app.buttons["showPending"].waitForExistence(timeout: 15), "reconnecting reopened the question")
         XCTAssertTrue(prompt.isHittable, "reconnecting moved the reader away")
         XCTAssertEqual(prompt.frame.minY, top, accuracy: 2)
         XCTAssertTrue(app.buttons["latest"].exists)

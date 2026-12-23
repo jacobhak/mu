@@ -43,7 +43,7 @@ private final class FloatingDock: UIStackView {
 
 final class SessionViewController: UIViewController, UITableViewDataSource, UITextViewDelegate,
     PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate,
-    UIDocumentPickerDelegate, UITableViewDelegate
+    UIDocumentPickerDelegate, UITableViewDelegate, UIGestureRecognizerDelegate
 {
     let agent: Agent
     let model: SessionModel
@@ -154,6 +154,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let toast = UILabel()
     private let composerBar = UIStackView()
     private let bottomStack = FloatingDock()
+    private let dockArea = UIStackView()
     private var emptyCenterY: NSLayoutConstraint!
 
     /// What the table shows after folding work groups. Rows stay the retained messages.
@@ -236,7 +237,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     var liveAgent: Agent { Agent(id: attachID, title: title ?? agent.title, cwd: cwd) }
     private var running: Bool { snap?.running ?? false }
     private var controlling: Bool { !detached && !resumed && !busy && (snap?.ready ?? false) && (snap?.control ?? false) }
-    private var requestVisible: Bool { !pending.isHidden && !dock.isHidden }
+    var requestVisible: Bool { dock.requestID != nil && !pending.isHidden && !dock.isHidden }
 
     override var canBecomeFirstResponder: Bool { true }
 
@@ -426,8 +427,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.estimatedRowHeight = 64
         table.keyboardDismissMode = .interactive
         table.alwaysBounceVertical = true
-        let dismiss = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
+        let dismiss = UITapGestureRecognizer(target: self, action: #selector(transcriptTapped))
         dismiss.cancelsTouchesInView = false
+        dismiss.delegate = self
         table.addGestureRecognizer(dismiss)
         table.register(TranscriptCell.self, forCellReuseIdentifier: TranscriptCell.reuse)
         table.register(ToolCell.self, forCellReuseIdentifier: ToolCell.reuse)
@@ -579,7 +581,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         dock.onMinimize = { [weak self] in
             guard let self else { return }
             self.minimizedQuestion = self.dock.requestID
-            self.dock.endEditing(true)
+            self.pending.endEditing(true)
             self.updatePending()
         }
         dock.onInspect = { [weak self] q, o in self?.inspectArtifact(q, o) }
@@ -753,7 +755,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             composer.trailingAnchor.constraint(equalTo: composerSurface.contentView.trailingAnchor),
             composer.bottomAnchor.constraint(equalTo: composerSurface.contentView.bottomAnchor),
         ])
-        let dockArea = UIStackView(arrangedSubviews: [composerSurface])
+        dockArea.addArrangedSubview(composerSurface)
         dockArea.isLayoutMarginsRelativeArrangement = true
         dockArea.layoutMargins = UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 16)
         let topStack = UIStackView(arrangedSubviews: [findBar, table])
@@ -936,6 +938,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func attach() {
         stopPolling()
+        minimizedQuestion = nil
         approvalBox.isHidden = true
         dock.isHidden = true
         clearSecret()
@@ -1651,8 +1654,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             prChip.removeFromSuperview()
             activity.insertArrangedSubview(prChip, at: activity.arrangedSubviews.count - 1)
         }
-        prChipRow.isHidden = !separate
-        activity.isHidden = !hasStatus && progressButton.isHidden && (prChip.isHidden || separate)
+        prChipRow.isHidden = !separate || requestVisible
+        activity.isHidden = requestVisible || (!hasStatus && progressButton.isHidden && (prChip.isHidden || separate))
     }
 
     private func updateActivity() {
@@ -1699,7 +1702,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         statusLabel.textColor = running ? .tintColor : .secondaryLabel
         emptyLabel.isHidden = !(items.isEmpty && !detached && (snap?.ready ?? false))
         table.backgroundView?.isHidden = emptyLabel.isHidden
-        updatePending()
         interruptButton.isHidden = !running
         interruptButton.isEnabled = can && !interrupting
         updateActivity()
@@ -1716,6 +1718,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             approvalBox.isHidden = true
             dock.isHidden = true
         }
+        updatePending()
     }
 
     // MARK: composer
@@ -1742,10 +1745,28 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func updatePending() {
         let browsing = selecting || !findBar.isHidden
         let composing = input.isFirstResponder && (!dock.isHidden || traitCollection.horizontalSizeClass == .compact)
-        if dock.isHidden || minimizedQuestion != dock.requestID { minimizedQuestion = nil }
-        pending.isHidden = browsing || composing || (minimizedQuestion != nil && approvalBox.isHidden)
+        // The dock is temporarily hidden while the same request replays after a reconnect.
+        if minimizedQuestion != dock.requestID { minimizedQuestion = nil }
+        pending.isHidden = browsing || composing || (!dock.isHidden && minimizedQuestion != nil)
         showPending.isHidden = browsing || !pending.isHidden || (dock.isHidden && approvalBox.isHidden)
-        showPending.setTitle(dock.isHidden ? "Review pending approval" : "Return to question", for: .normal)
+        let title = dock.isHidden ? "Review pending approval" : "Return to question"
+        showPending.setTitle(!dock.isHidden && !approvalBox.isHidden ? "Review pending requests" : title, for: .normal)
+        if dockArea.isHidden != requestVisible {
+            dockArea.isHidden = requestVisible
+            updateActivityBarVisibility()
+            updateSuggestions()
+            onState?(lastState)
+        }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        requestVisible && otherGestureRecognizer is UITapGestureRecognizer
+    }
+
+    @objc private func transcriptTapped() {
+        if requestVisible { dock.onMinimize?() }
+        dismissKeyboard()
     }
 
     @objc private func dismissKeyboard() {
@@ -2197,7 +2218,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func updateSuggestions() {
         let text = input.text ?? ""
-        guard text.hasPrefix("/"), !text.contains(where: \.isWhitespace), text != suggestionsDismissedFor else {
+        guard !requestVisible, text.hasPrefix("/"), !text.contains(where: \.isWhitespace), text != suggestionsDismissedFor else {
             shownSuggestions = []
             suggestionIndex = 0
             suggestionList.show([], selected: 0)
@@ -2940,10 +2961,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard !detached, !busy, let r = snap?.request, r.id == dock.requestID else { return }
         dock.endEditing(true)
         dock.isHidden = true
+        updatePending()
         if questionSheet != nil { presentedViewController?.dismiss(animated: true) }
         model.run({ try $0.respond(id: r.id, answers: answers) }) { [weak self] error in
             if let self, let error {
-                if !self.detached, self.snap?.request?.id == r.id { self.dock.isHidden = false }
+                if !self.detached, self.snap?.request?.id == r.id {
+                    self.dock.isHidden = false
+                    self.updatePending()
+                }
                 presentError(error, from: self, title: "Answer failed")
             }
         }
@@ -3019,7 +3044,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     @objc private func keyReview() { review() }
     @objc private func keyClearQueue() { clearQueue() }
     @objc private func keyRename() { promptRename() }
-    @objc private func keyFocus() { input.becomeFirstResponder() }
+    @objc private func keyFocus() {
+        if requestVisible { dock.onMinimize?() }
+        input.becomeFirstResponder()
+    }
     @objc private func keyFind() { openFind() }
     @objc private func keySelect() { selecting ? endSelecting() : beginSelecting() }
     @objc private func keyNextMatch() { stepMatch(1) }

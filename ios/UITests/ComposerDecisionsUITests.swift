@@ -93,6 +93,7 @@ final class ComposerDecisionsUITests: XCTestCase {
     func testQueueSteerAndMultilineEditor() {
         launch()
         open("notes-sync")
+        minimizeQuestion()
         let input = app.textViews["input"]
         XCTAssertTrue(input.waitForExistence(timeout: 20))
 
@@ -135,7 +136,13 @@ final class ComposerDecisionsUITests: XCTestCase {
         let message = row.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "first line", "second line"))
         XCTAssertTrue(message.firstMatch.exists, "the queue sheet did not show both edited lines")
         shot("26-queue-sheet")
-        app.buttons["clearQueueSheet"].tap()
+        let clear = app.buttons["clearQueueSheet"]
+        if clear.exists && clear.isHittable {
+            clear.tap()
+        } else {
+            app.buttons["TopOverflowBarButtonItem"].tap()
+            app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Clear All'")).firstMatch.tap()
+        }
         XCTAssertTrue(picker.waitForNonExistence(timeout: 10), "Clear All did not close the queue sheet")
         XCTAssertTrue(queue.waitForNonExistence(timeout: 15), "Clear All left the queue")
     }
@@ -143,6 +150,7 @@ final class ComposerDecisionsUITests: XCTestCase {
     func testTakeBackNewestKeepsAnExistingDraft() {
         launch()
         open("notes-sync")
+        minimizeQuestion()
         let input = app.textViews["input"]
         XCTAssertTrue(input.waitForExistence(timeout: 20))
         input.tap()
@@ -216,6 +224,7 @@ final class ComposerDecisionsUITests: XCTestCase {
     func testBusyComposerKeepsSelectorsBelowDraft() {
         launch()
         open("notes-sync")
+        minimizeQuestion()
         let input = app.textViews["input"]
         XCTAssertTrue(input.waitForExistence(timeout: 20))
         input.tap()
@@ -368,6 +377,12 @@ final class ComposerDecisionsUITests: XCTestCase {
         app.buttons["allowDetail"].tap()
         let done = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Both tests pass"))
         XCTAssertTrue(done.firstMatch.waitForExistence(timeout: 30), "allowing from the sheet did not run the tests")
+    }
+
+    private func minimizeQuestion() {
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 20))
+        minimize.tap()
     }
 
     // An open menu is a snapshot, even if a model or mode change finishes while it's visible.
