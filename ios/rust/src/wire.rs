@@ -606,6 +606,7 @@ enum OpenCall {
 struct Model {
     /// Stands for this client across connections.
     client: String,
+    connection_generation: u64,
     link: Link,
     /// The wire negotiated on the current connection.
     wire: u32,
@@ -709,6 +710,7 @@ impl Model {
             }
         }
         Snapshot {
+            connection_generation: self.connection_generation,
             rows,
             reconnecting: matches!(self.link, Link::Reconnecting { .. }),
             paused: self.link == Link::Paused,
@@ -917,6 +919,7 @@ impl Model {
 
     /// A new connection starts; what the last one showed stays readable until this one has caught up.
     fn begin_connection(&mut self) {
+        self.connection_generation += 1;
         self.connected = false;
         self.ready = false;
         self.ready_since = None;
@@ -3954,12 +3957,13 @@ mod tests {
         rig.agent.hello_as(SNAPSHOT_WIRE, Some("proc-1")).await;
         rig.agent.snapshot(Vec::new(), None).await;
         rig.agent.control().await;
-        rig.until(|s| s.ready).await;
+        let generation = rig.until(|s| s.ready).await.connection_generation;
         rig.act(Action::Prompt("first".into())).await;
         let (id, _) = sent_message(&mut rig).await;
         rig.agent.send(AgentLine::Receipt { id, accepted: true }).await;
         rig.agent.event(AgentEvent::user_prompt("first")).await;
-        rig.until(|s| roles(s) == [("user", "first")]).await;
+        let s = rig.until(|s| roles(s) == [("user", "first")]).await;
+        assert_eq!(s.connection_generation, generation);
 
         rig.act(Action::Prompt("second".into())).await;
         rig.act(Action::Prompt("third".into())).await;
@@ -3987,6 +3991,7 @@ mod tests {
         }
         let s = rig.until(|s| s.ready && s.status == "idle").await;
         assert!(!s.reconnecting && s.control);
+        assert_ne!(s.connection_generation, generation);
         assert_eq!(roles(&s), [("user", "first"), ("user", "second"), ("user", "third")]);
 
         // Receipted messages are never sent again, on any later connection.

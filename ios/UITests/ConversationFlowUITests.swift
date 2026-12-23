@@ -65,6 +65,16 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertTrue(turn.appears(timeout: 5))
         XCTAssertLessThan(turn.frame.maxY, app.textViews["input"].frame.minY)
         shot("history-6-latest")
+
+        let bottom = turn.frame.maxY
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(app.buttons["attach"].wait(for: \.isEnabled, toEqual: true, timeout: 15))
+        XCTAssertTrue(newest.isHittable, "reconnecting dropped the page above the latest turn")
+        XCTAssertFalse(preview.exists)
+        XCTAssertFalse(app.buttons["latest"].exists)
+        XCTAssertEqual(turn.frame.maxY, bottom, accuracy: 2)
+        shot("history-7-resumed")
     }
 
     func testRecordedTurnAndToolDurationsAreFrozenInHistory() {

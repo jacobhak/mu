@@ -124,6 +124,8 @@ pub struct SecretPrompt {
 
 #[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
 pub struct Snapshot {
+    /// Changes with every new connection of an attachment.
+    pub connection_generation: u64,
     pub rows: Vec<Row>,
     pub approval: Option<Approval>,
     pub status: String,
@@ -388,7 +390,7 @@ impl MobileClient {
         // Every attachment owns a fresh channel pair. A late event from the previous
         // connection cannot update the new transcript or consume its actions.
         let (input, actions) = mpsc::channel(16);
-        let (output, mut view) = watch::channel(Snapshot { status: "Connecting…".into(), ..Default::default() });
+        let (output, mut view) = watch::channel(Snapshot { status: "connecting".into(), ..Default::default() });
         view.mark_changed();
         let task = self.runtime.spawn(async move {
             let result = host.run(id, take, actions, output.clone()).await;
