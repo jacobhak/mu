@@ -33,7 +33,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | chat.preview_attachment composer.Preview | ComposerDecisionsUITests.testAttachmentPreviewZoomsAndRemoves | Open an attached image before sending. |
 | chat.toggle_grow | SessionViewController.openEditor | Expand to the full-screen editor. |
 | chat.edit_external | excluded | The mobile editor cannot launch a host terminal editor. |
-| chat.reply chat.browse_transcript | TranscriptContentUITests.testSelectingAReplyInTheSheetQuotesItIntoTheDraft | Long-press an assistant reply and choose **Select Text…**. Use native selection handles across its blocks, or use **Select Messages** to mark whole rows across the transcript. |
+| chat.reply chat.browse_transcript | TranscriptContentUITests.testQuoteSelectedReplyText | Long-press a word in a reply and choose **Quote** from the text menu, or use **Select Messages** to mark whole rows across the transcript. |
 | chat.jobs | Workspace.keyJobs | Open the session jobs inspector. |
 | chat.job_cancel jobs.kill | SupervisionUITests.testProgressJobOutputAndStopOnAPhone | Stop one running job after confirmation. |
 | chat.job_next chat.job_prev | excluded | The composer has no cursor cycling through jobs. |
@@ -53,13 +53,13 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | text.Cut text.Copy text.Paste text.SelectAll | ConversationViews.ComposerTextView | Native edit menu on the message field. |
 | reply.cancel reply.close reply.clear | SessionViewController.endSelecting | Leaving selection clears the marked blocks. |
 | reply.mark | ConversationFlowUITests.testNotesConversation | Select individual transcript rows. |
-| reply.copy reply.quote | SelectText.SelectTextViewController | **Copy** puts the selected text on the pasteboard; **Quote** closes the sheet and appends it to the draft without sending. **Select Messages** also copies or quotes whole marked rows. |
+| reply.copy reply.quote | ConversationViews.selectionMenu | **Copy** puts the selected text on the pasteboard; **Quote** appends it to the draft without sending. **Select Messages** also copies or quotes whole marked rows. |
 | reply.copy_block | excluded | No separate shortcut to copy all descendants of a heading. |
 | reply.top | SessionViewController.scrollTop | Jump to the oldest loaded row. |
 | reply.bottom | SessionViewController.scrollBottom | Return to the latest message. |
 | reply.up reply.down | excluded | Touch scrolling has no persistent keyboard row cursor. |
 | reply.left reply.right | excluded | Tap a heading rather than moving a cursor between parent and child. |
-| reply.extend_up reply.extend_down reply.extend_left reply.extend_right | SelectText.SelectTextViewController | Extend a continuous range within one reply with UIKit's native text selection, not a cursor across transcript rows. |
+| reply.extend_up reply.extend_down reply.extend_left reply.extend_right | ReplyColumn.selectAcrossBlocks | Drag the iOS selection handles to extend a range within one reply, including across table cells. |
 | reply.page_up reply.page_down reply.half_up reply.half_down | excluded | Native scrolling lacks fixed page and half-page steps. |
 | reply.extend_page_up reply.extend_page_down | excluded | Selection cannot extend by a page. |
 | reply.extend_top reply.extend_bottom | excluded | **Select All** covers one assistant reply, not the transcript from an anchor to either endpoint. |
@@ -250,7 +250,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | /cd /refresh /reload | ComposerDecisionsUITests.testSessionDetailsAndTypedSessionActions | Change the live working directory, refresh Git and quota status, or reload host config and models. |
 | /session | SessionViewController.showSessionDetails | See the title, directory, file, model, permissions and estimated context usage. |
 | /skills /plugins | ContextInspectionUITests.testSkillsAndPluginsShowHostReportsWithoutRunningThem | Inspect skill descriptions and plugin status without invoking them. |
-| /copy picker.Copy | SessionViewController.beginSelecting | Enter **Select Messages**, then copy whole marked blocks. For part of one assistant reply, use **Select Text…** in its menu instead. |
+| /copy picker.Copy | SessionViewController.beginSelecting | Enter **Select Messages**, then copy whole marked blocks. For part of a reply, select the text directly and choose **Copy**. |
 | /fork | SessionViewController.runSlash | Continue in a host-side copy while leaving the original session available. |
 | /compact | ComposerDecisionsUITests.testSessionDetailsAndTypedSessionActions | Ask the agent to compact context with an optional focus. |
 | /image | SessionViewController.openPhotos | Open the native photo picker without passing a host path. |

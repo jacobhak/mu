@@ -121,8 +121,8 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             note: "Multi-block Select, Copy and Quote into the composer draft.",
         },
         Capability::ReplyPicker => Supported {
-            proof: Proof::UiTest("TranscriptContentUITests.testSelectingAReplyInTheSheetQuotesItIntoTheDraft"),
-            note: "Use Select Text… to copy or quote a continuous range across prose and code within one assistant reply using native selection handles.",
+            proof: Proof::UiTest("TranscriptContentUITests.testQuoteSelectedReplyText"),
+            note: "Long-press a word in a reply, adjust the selection handles, then choose Copy or Quote.",
         },
         Capability::ConversationFind => Supported {
             proof: Proof::UiTest("SettingsDeviceUITests.testHardwareShortcutCanBeReassignedAndUsedAfterRelaunch"),

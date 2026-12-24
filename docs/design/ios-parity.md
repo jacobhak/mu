@@ -34,7 +34,7 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 | Fold and expand tool work in the transcript | Supported | Folded tool cards with real input/output, compact JSON and configurable work detail. |
 | Toggle thinking visibility | Supported | Toggle thinking visibility per conversation and in Transcript & Status settings. |
 | Copy and quote transcript blocks | Supported | Multi-block Select, Copy and Quote into the composer draft. |
-| Select fine-grained reply units (sentence/word/code block) | Supported | Use Select Text… to copy or quote a continuous range across prose and code within one assistant reply using native selection handles. |
+| Select fine-grained reply units (sentence/word/code block) | Supported | Long-press a word in a reply, adjust the selection handles, then choose Copy or Quote. |
 | Find text across the conversation | Supported | Find across conversation blocks (`⌘F` or toolbar). |
 | Inspect child subagent transcripts | Supported | Inspect bounded child subagent transcripts with live model info (plain-text rows). |
 | Render add/remove diff colors in transcript tool cards | Supported | Expanded change tool cards color added and removed lines and retain their `+` and `-` markers. |

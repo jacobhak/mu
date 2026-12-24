@@ -11,6 +11,23 @@ class ConversationFlowTestCase: XCTestCase {
 /// History loading, durations, prompt images and presented artifacts/charts; kept in a separate
 /// XCTestCase so xcodebuild can run it in parallel with ConversationFlowUITests.
 final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
+    private func readingArea(in table: XCUIElement) -> CGRect {
+        var frame = table.frame
+        let dock = app.otherElements["sessionDock"]
+        if dock.exists { frame.size.height = min(frame.maxY, dock.frame.minY) - frame.minY }
+        return frame
+    }
+
+    private func waitForArchivedReply(_ reply: XCUIElement, in table: XCUIElement) {
+        // A newly inserted row can exist before UIKit has given its text a hit target.
+        let visible = NSPredicate { [self] _, _ in
+            guard reply.exists, let frame = try? reply.snapshot().frame, !frame.isEmpty else { return false }
+            return readingArea(in: table).contains(CGPoint(x: frame.midX, y: frame.midY))
+        }
+        let ready = XCTNSPredicateExpectation(predicate: visible, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, "loading history skipped the nearest reply")
+    }
+
     func testScrollingUpLoadsEarlierHistoryWithoutTapping() {
         app.launchArguments = ["-MuSampleAgent", "history-audit"]
         app.launch()
@@ -27,7 +44,7 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 160)),
                     withVelocity: .slow, thenHoldForDuration: 0.1)
         let newest = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Archived audit answer 14'")).firstMatch
-        XCTAssertTrue(newest.appears(timeout: 10))
+        waitForArchivedReply(newest, in: table)
         shot("history-2-loaded-by-scrolling")
         XCTAssertTrue(newest.isHittable, "loading earlier history skipped past the nearest reply")
         XCTAssertFalse(preview.exists)
@@ -108,13 +125,7 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         func text(_ value: String) -> XCUIElement {
             table.textViews.matching(NSPredicate(format: "value CONTAINS %@", value)).firstMatch
         }
-        /// The part of the table above the composer.
-        func viewport() -> CGRect {
-            var frame = table.frame
-            let dock = app.otherElements["sessionDock"]
-            if dock.exists { frame.size.height = min(frame.maxY, dock.frame.minY) - frame.minY }
-            return frame
-        }
+        func viewport() -> CGRect { readingArea(in: table) }
         func shown(_ element: XCUIElement) -> Bool {
             element.exists && viewport().contains(CGPoint(x: element.frame.midX, y: element.frame.midY))
         }
@@ -161,7 +172,7 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
             XCTAssertTrue(table.staticTexts["historyPreview"].appears(timeout: 20))
             drag()
             let newest = text("Archived audit answer 14:")
-            XCTAssertTrue(newest.appears(timeout: 10))
+            waitForArchivedReply(newest, in: table)
             shot("history-boundary-0-first")
             XCTAssertTrue(newest.isHittable)
             try read(to: text("Archived audit answer 5:"))

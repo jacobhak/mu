@@ -43,11 +43,14 @@ func messageTextView() -> UITextView {
 }
 
 final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
-    private var cells: [UITextView] = []
+    private(set) var cells: [UITextView] = []
+    let columnCount: Int
+    var onSelectionLayout: (() -> Void)?
     var restoredOffset: CGFloat?
     var onScroll: ((CGFloat) -> Void)?
 
     init(_ rows: [[NSAttributedString]], palette: DeviceAppearance.Palette? = nil, makeCell: (NSAttributedString) -> UITextView) {
+        columnCount = rows[0].count
         super.init(frame: .zero)
         delegate = self
         showsVerticalScrollIndicator = false
@@ -104,6 +107,7 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         if isDragging || isDecelerating { onScroll?(max(0, contentOffset.x)) }
+        onSelectionLayout?()
     }
 
     func revealMatch(relativeTo view: UIView) -> CGRect? {
@@ -144,19 +148,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     var onToggle: (() -> Void)?
     var onTableScroll: ((Int, CGFloat) -> Void)?
     var onFileReference: ((Markdown.FileReference) -> Void)?
-    /// Set for a reply: opens its whole text for selection.
-    var onSelectText: (() -> Void)? {
-        didSet {
-            body.accessibilityCustomActions = onSelectText == nil ? nil : [
-                UIAccessibilityCustomAction(name: "Select Text") { [weak self] _ in
-                    self?.onSelectText?()
-                    return true
-                },
-            ]
-        }
-    }
 
-    private let column = UIStackView()
+    private let column = ReplyColumn()
     private let foldLine = UIStackView()
     private let foldButton = UIButton(type: .system)
     private let roleLabel = UILabel.themed()
@@ -240,6 +233,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         roleLabel.lineBreakMode = .byWordWrapping
         roleLabel.isAccessibilityElement = false
         body.delegate = self
+        column.menu = { [weak self] value, actions in self?.selectionMenu(value, suggestedActions: actions) }
         foldButton.translatesAutoresizingMaskIntoConstraints = false
         foldButton.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
         foldButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
@@ -450,12 +444,14 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             case .table(let rows):
                 let grid = MarkdownGrid(rows, palette: palette) { display($0, in: messageTextView()) }
                 grid.restoredOffset = tableOffsets[index]
+                grid.onSelectionLayout = { [weak column] in column?.refreshSelection() }
                 grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
                 block = grid
             }
             column.insertArrangedSubview(block, at: column.arrangedSubviews.count - imageButtons.count)
             extraBlocks.append(block)
         }
+        column.selectAcrossBlocks([body] + extraBlocks)
         let wide = !row.images.isEmpty || extraBlocks.contains { $0 is MarkdownGrid }
         proseWidth.isActive = !wide
         leading.isActive = !wide && !prompt
@@ -502,6 +498,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     }
 
     #if DEBUG
+    var smokeSelection: UITextInput? { column.smokeSelection }
+
     func smokeJobReuse(in host: UIView, clock: ElapsedClock) -> String? {
         defer { removeFromSuperview() }
         func fit() {
@@ -615,20 +613,22 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         _ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]
     ) -> UIMenu? {
         guard range.length > 0 else { return nil }
-        let selected = (textView.text as NSString).substring(with: range)
-        let quote = UIAction(title: "Quote", image: UIImage(systemName: "text.quote")) { [weak self] _ in
+        return selectionMenu(textView, suggestedActions: suggestedActions)
+    }
+
+    private func selectionMenu(_ input: UIView & UITextInput, suggestedActions: [UIMenuElement]) -> UIMenu {
+        let quote = UIAction(title: "Quote", image: UIImage(systemName: "text.quote")) { [weak self, weak input] _ in
+            guard let input, let range = input.selectedTextRange, let selected = input.text(in: range) else { return }
             self?.onQuote?(selected)
         }
         let select = UIAction(title: "Select Messages", image: UIImage(systemName: "checkmark.circle")) { [weak self] _ in
             self?.onSelect?()
         }
-        var whole: [UIMenuElement] = []
-        if onSelectText != nil {
-            whole.append(UIAction(title: "Select Text…", image: UIImage(systemName: "selection.pin.in.out")) { [weak self] _ in
-                self?.onSelectText?()
-            })
+        let all = UIAction(title: "Select All", attributes: .keepsMenuPresented) { [weak input] _ in
+            guard let input else { return }
+            input.selectedTextRange = input.textRange(from: input.beginningOfDocument, to: input.endOfDocument)
         }
-        return UIMenu(children: suggestedActions + [quote] + whole + [select])
+        return UIMenu(children: [quote, all] + suggestedActions + [select])
     }
 }
 
