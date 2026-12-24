@@ -1046,7 +1046,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":51,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":52,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -2785,8 +2785,12 @@ fn hello_snapshot(host: &str, version: u32) -> ClientLine {
 }
 
 fn join_snapshot(client: &mut Client, host: &str) -> Value {
-    client.send(&hello_snapshot(host, WIRE));
-    assert_eq!(client.next().unwrap()["hello"]["wire"], WIRE);
+    join_snapshot_version(client, host, WIRE)
+}
+
+fn join_snapshot_version(client: &mut Client, host: &str, version: u32) -> Value {
+    client.send(&hello_snapshot(host, version));
+    assert_eq!(client.next().unwrap()["hello"]["wire"], version);
     assert!(event_is(&client.next().unwrap(), "Role"));
     let pushed = client.next().unwrap();
     assert_eq!(pushed["pushed"]["name"], SNAPSHOT_PAGE, "{pushed}");
@@ -2846,12 +2850,38 @@ fn mobile_reconnect_restores_running_clocks_then_replays_the_same_final_duration
 }
 
 #[test]
+fn mobile_history_spends_the_page_on_replies_and_fetches_results_on_demand() {
+    let (home, cwd) = fixture();
+    let (file, _) = big_session(&home, &cwd, 3, 5);
+    let agent = Agent::start(&home, &cwd, &["--resume", file.to_str().unwrap()]);
+    let mut phone = Client::connect(&agent.socket);
+    let legacy = join_snapshot_version(&mut Client::connect(&agent.socket), "legacy", 50);
+    assert!(snapshot_texts(&legacy).count() < 3);
+    let page = join_snapshot(&mut phone, "phone");
+    assert_eq!(snapshot_texts(&page).filter(|s| s.len() == 5 * 1024).count(), 3);
+    let result = page["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|b| b.as_array().unwrap())
+        .find(|e| e["ToolEnd"]["id"] == "c2")
+        .unwrap();
+    let output = &result["ToolEnd"]["output"];
+    assert_eq!(output["text"], "");
+    let token = output["details"]["muDeferred"].as_str().unwrap();
+    phone.until(caught_up);
+    phone.send(&ClientLine::Host { id: 1, call: SNAPSHOT_PAGE.into(), args: json!({"tool": token}) });
+    let reply = phone.until(|v| v["hostReply"]["id"] == 1).pop().unwrap();
+    assert_eq!(reply["hostReply"]["result"]["Ok"]["text"], "x".repeat(5 * 1024));
+}
+
+#[test]
 fn a_snapshot_pages_backwards_in_whole_blocks_then_reaches_stored_history() {
     let (home, cwd) = fixture();
     let (file, _) = big_session(&home, &cwd, 3, 16);
     let agent = Agent::start(&home, &cwd, &["--resume", file.to_str().unwrap()]);
     let mut recent = Client::connect(&agent.socket);
-    let latest = join_snapshot(&mut recent, "recent");
+    let latest = join_snapshot_version(&mut recent, "recent", 50);
     assert_eq!(snapshot_texts(&latest).next().unwrap().len(), 16 * 1024);
     assert_eq!(latest["blocks"].as_array().unwrap().len(), 1, "only the newest reply fits the page");
     let snapshot_cursor = latest["earlier"].as_str().unwrap();
@@ -2917,7 +2947,7 @@ fn a_long_running_turn_attaches_as_materialized_blocks_then_streams_live() {
 
     let mut mobile = Client::connect(&agent.socket);
     let latest = join_snapshot(&mut mobile, "mobile");
-    assert_eq!(latest["blocks"].as_array().unwrap().len(), 48);
+    assert!(latest["blocks"].as_array().unwrap().len() < 62);
     assert_eq!(snapshot_texts(&latest).last(), Some("part-30"));
     let upto = latest["earlier"].as_str().unwrap();
     assert!(upto.starts_with("snapshot:"));

@@ -7,6 +7,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
+use mu_base::tool::ToolOutput;
 use mu_front::commands::{COMMANDS, is_builtin};
 use mu_front::host::complete::score;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
@@ -18,14 +19,27 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::live_host::AttachedCall;
 use crate::settings::HostChannel;
 use crate::wire::{Action, ArtifactType, IMAGE_MAX, snapshot_token};
-use crate::{MobileClient, MobileError, failed};
+use crate::{MobileClient, MobileError, Snapshot, failed};
 
 /// The largest artifact fetched for display, in bytes of the stored copy: one host reply holds its base64.
 pub const ARTIFACT_MAX: u64 = 4 << 20;
 const MAX_NAME: usize = 200;
 const SNAPSHOT_PAGE_WAIT: Duration = Duration::from_secs(30);
+/// The `history_page` budget sent with a request for one tool output.
+const TOOL_BUDGET: usize = 24 * 1024;
+const OUTPUT_GONE: &str = "The transcript changed while loading this output";
+
+/// Whether the row of call `id` still waits for the output `token` names.
+fn awaits_output(snapshot: &Snapshot, id: &str, token: &str) -> bool {
+    snapshot.rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.id == id && t.deferred.as_deref() == Some(token)))
+}
+
+fn has_output(snapshot: &Snapshot, id: &str, token: &str) -> bool {
+    snapshot.rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.id == id && t.loaded_token.as_deref() == Some(token)))
+}
 
 impl MobileClient {
     fn session_command(&self, name: &str, arg: String) -> Result<(), MobileError> {
@@ -279,12 +293,12 @@ impl HostChannel {
 impl MobileClient {
     /// Reads the page before the transcript's first row and puts it in front. An observer can page too.
     pub fn load_earlier(&self) -> Result<(), MobileError> {
-        let (upto, session_path, input) = {
+        let (upto, session_path, input, mut view) = {
             let state = self.state.lock().unwrap();
             let session = state.session.as_ref().ok_or_else(|| failed("Detached"))?;
             let snapshot = session.view.borrow();
             let upto = snapshot.earlier.clone().ok_or_else(|| failed("There is no earlier history"))?;
-            (upto, snapshot.session_path.clone(), session.input.clone())
+            (upto, snapshot.session_path.clone(), session.input.clone(), session.view.clone())
         };
         if snapshot_token(&upto) {
             let (reply, result) = oneshot::channel();
@@ -301,11 +315,55 @@ impl MobileClient {
         if session_path.is_empty() {
             return Err(failed("The agent has not said where its session is stored"));
         }
-        let args = json!({"session": session_path, "upto": upto, "budget": PAGE_BYTES, "timings": true});
+        let args =
+            json!({"session": session_path, "upto": upto, "budget": PAGE_BYTES, "timings": true, "compact": true});
         let page: Page = self.host_answer(HISTORY_PAGE, args)?;
         input
-            .try_send(Action::Prepend { upto, events: page.events, earlier: page.earlier })
-            .map_err(|_| failed("The session changed while the page was read"))
+            .try_send(Action::Prepend { upto: upto.clone(), events: page.events, earlier: page.earlier })
+            .map_err(|_| failed("The session changed while the page was read"))?;
+        self.runtime.block_on(async {
+            timeout(SNAPSHOT_PAGE_WAIT, view.wait_for(|s| !s.ready || s.earlier.as_ref() != Some(&upto)))
+                .await
+                .map_err(|_| failed("Loading earlier history timed out"))?
+                .map(|_| ())
+                .map_err(|_| failed("The session changed while the page was read"))
+        })
+    }
+
+    /// Fetches the output a tool row holds back and publishes the row with it. An observer can read it too.
+    pub fn load_tool_result(&self, id: String, token: String) -> Result<(), MobileError> {
+        let session_path = {
+            let state = self.state.lock().unwrap();
+            let session = state.session.as_ref().ok_or_else(|| failed("Detached"))?;
+            let snapshot = session.view.borrow();
+            if !awaits_output(&snapshot, &id, &token) {
+                return if has_output(&snapshot, &id, &token) { Ok(()) } else { Err(failed(OUTPUT_GONE)) };
+            }
+            snapshot.session_path.clone()
+        };
+        let output: ToolOutput = if snapshot_token(&token) {
+            self.attached_call(|reply| AttachedCall::ToolResult { token: token.clone(), reply })?
+        } else {
+            if session_path.is_empty() {
+                return Err(failed("The agent has not said where its session is stored"));
+            }
+            let args = json!({
+                "session": session_path, "upto": token, "budget": TOOL_BUDGET, "tool": id, "timings": true,
+            });
+            self.host_answer(HISTORY_PAGE, args)?
+        };
+        let action = Action::ToolResult { id: id.clone(), token: token.clone(), output: Box::new(output) };
+        let mut view = self.control_session(action)?;
+        let loaded = self.runtime.block_on(async {
+            timeout(SNAPSHOT_PAGE_WAIT, view.wait_for(|s| !s.ready || !awaits_output(s, &id, &token)))
+                .await
+                .map(|s| s.map(|s| s.ready && has_output(&s, &id, &token)))
+        });
+        match loaded {
+            Ok(Ok(true)) => Ok(()),
+            Ok(_) => Err(failed(OUTPUT_GONE)),
+            Err(_) => Err(failed("Loading the output timed out")),
+        }
     }
 
     /// The agent's commands for the composer's menu, built-ins this client cannot run marked unavailable. A host
@@ -709,6 +767,7 @@ mod tests {
 
     fn answer(call: &str, args: &Value) -> Value {
         match call {
+            "history_page" if args["tool"] == "t1" => json!(ToolOutput::ok("Archived command output")),
             "history_page" if args["upto"] == "e9" => {
                 let mut events = vec![user("an older question"), AgentEvent::Text("an older answer".into())];
                 if args["timings"] == true {
@@ -716,10 +775,21 @@ mod tests {
                 }
                 json!({"events": events, "earlier": "e4"})
             }
-            "history_page" => json!({
-                "events": [user("an older question"), AgentEvent::Text("the oldest answer".into())],
-                "earlier": null,
-            }),
+            "history_page" => {
+                let mut events = vec![
+                    user("an older question"),
+                    AgentEvent::Text("the oldest answer".into()),
+                    AgentEvent::ToolStart {
+                        id: "t1".into(),
+                        name: "bash".into(),
+                        args: json!({"command": "git status"}),
+                        builtin: true,
+                    },
+                    AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: ToolOutput::ok("full") },
+                ];
+                mu_base::wire::compact_tools(&mut events, |_, _| "entry-7".into());
+                json!({"events": events, "earlier": null})
+            }
             "completions" => json!({"entries": [
                 {"name": "retry", "desc": "Resend", "needs_arg": false, "args": [], "arg_descs": []},
                 {"name": "theme", "desc": "Pick a theme", "needs_arg": false, "args": [], "arg_descs": []},
@@ -887,7 +957,7 @@ mod tests {
 
         // The page is read from the host that stores it, for the token the transcript waits on, then shown above.
         client.load_earlier().unwrap();
-        wait("the first older page", &mut || client.snapshot().earlier.as_deref() == Some("e4"));
+        assert_eq!(client.snapshot().earlier.as_deref(), Some("e4"));
         let rows = |c: &MobileClient| c.snapshot().rows.into_iter().map(|r| r.text).collect::<Vec<_>>();
         assert_eq!(rows(&client), ["an older question", "an older answer", "Turn", "recent question", "recent answer"]);
         let timed = client.snapshot();
@@ -898,11 +968,25 @@ mod tests {
         assert_eq!(asked[0]["upto"], "e9");
         assert_eq!(asked[0]["session"], "/home/tester/.mu/sessions/s.jsonl");
         assert_eq!(asked[0]["timings"], true);
+        assert_eq!(asked[0]["compact"], true);
         client.load_earlier().unwrap();
-        wait("the last older page", &mut || client.snapshot().earlier.is_none());
+        assert!(client.snapshot().earlier.is_none());
         assert_eq!(rows(&client)[..2], ["an older question", "the oldest answer"].map(String::from)[..]);
         assert!(client.snapshot().rows[..2].iter().all(|r| r.duration_ms.is_none()));
         assert!(client.load_earlier().unwrap_err().to_string().contains("no earlier"));
+
+        let tool = |c: &MobileClient| c.snapshot().rows.into_iter().find_map(|r| r.tool).unwrap();
+        assert_eq!((tool(&client).deferred.as_deref(), tool(&client).output.as_str()), (Some("entry-7"), ""));
+        assert!(client.load_tool_result("gone".into(), "entry-7".into()).is_err());
+        client.load_tool_result("t1".into(), "entry-7".into()).unwrap();
+        assert_eq!((tool(&client).deferred, tool(&client).output.as_str()), (None, "Archived command output"));
+        client.load_tool_result("t1".into(), "entry-7".into()).unwrap();
+        let fetched: Vec<_> = calls("history_page").into_iter().filter(|a| a["tool"] == "t1").collect();
+        assert_eq!(fetched.len(), 1, "a loaded output is not read again");
+        assert_eq!(
+            (&fetched[0]["upto"], &fetched[0]["session"], &fetched[0]["budget"]),
+            (&json!("entry-7"), &json!("/home/tester/.mu/sessions/s.jsonl"), &json!(24576))
+        );
 
         // Model and thinking go to the agent as its own commands.
         client.set_thinking("HIGH".into()).unwrap();

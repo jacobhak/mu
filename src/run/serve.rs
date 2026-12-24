@@ -17,9 +17,9 @@ use mu_base::events::{AgentEvent, Command, Timing};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
 use mu_base::wire::{
-    AgentLine, ClientLine, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History, MIN_WIRE, RECEIPT_WIRE, Role,
-    SNAPSHOT_PAGE, SNAPSHOT_WIRE, TIMING_WIRE, WIRE, WireCommand, WireEvent, decode_line, event_line, hello_range,
-    negotiate_wire, to_line,
+    AgentLine, ClientLine, DEFERRED_TOOLS_WIRE, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History,
+    MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, TIMING_WIRE, WIRE, WireCommand, WireEvent, decode_line,
+    event_line, hello_range, negotiate_wire, to_line,
 };
 use mu_common::paths;
 use mu_common::rpc::{Framed, Line};
@@ -587,10 +587,11 @@ impl Server {
         use mu_base::events::{REWIND_SNAPSHOT, REWIND_WIRE};
 
         self.history_checkpoint = None;
-        let mut page = None;
+        // One snapshot for the peers that take tool stubs, one for those that do not.
+        let mut made = [None, None];
         for conn in self.conns.iter_mut().filter(|c| c.wire >= REWIND_WIRE && c.snapshot.is_some()) {
-            let (pages, line) = page.get_or_insert_with(|| {
-                let (pages, data) = snapshot::Pages::attach(&self.catchup, self.session.as_deref(), true);
+            let (pages, line) = made[usize::from(conn.wire >= DEFERRED_TOOLS_WIRE)].get_or_insert_with(|| {
+                let (pages, data) = snapshot::Pages::attach(&self.catchup, self.session.as_deref(), conn.wire);
                 (pages, to_line(&AgentLine::Pushed { name: REWIND_SNAPSHOT.into(), data }))
             });
             conn.snapshot = Some(pages.clone());
@@ -748,8 +749,7 @@ impl Server {
         let _ = conn.writer.send(event_line(WireEvent::Event(AgentEvent::Role { control, controller })));
         let skip_terminal = !control || self.first_interactive().is_some();
         let lines = if hello.snapshot {
-            let (pages, data) =
-                snapshot::Pages::attach(&self.catchup, self.session.as_deref(), conn.wire >= TIMING_WIRE);
+            let (pages, data) = snapshot::Pages::attach(&self.catchup, self.session.as_deref(), conn.wire);
             conn.snapshot = Some(pages);
             let _ = conn.writer.send(to_line(&AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data }));
             if conn.wire >= TIMING_WIRE

@@ -16,8 +16,8 @@ use mu_base::permissions::{ApprovalDecision, ApprovalRequest, Grant, PermissionM
 use mu_base::prlink::{LinkSource, PrLink, PrTarget};
 use mu_base::tool::{BashMeta, FileMeta, ToolMeta, ToolOutput};
 use mu_base::wire::{
-    AgentLine, ClientLine, MIN_WIRE, Role, SNAPSHOT_PAGE, SnapshotPage, WIRE, WireCommand, WireEvent, event_line,
-    from_line, to_line,
+    AgentLine, ClientLine, MIN_WIRE, Role, SNAPSHOT_PAGE, SnapshotPage, WIRE, WireCommand, WireEvent, compact_tools,
+    event_line, from_line, to_line,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -1895,7 +1895,13 @@ Release checks in `a13cd42`.
 const CODE_SAMPLE: &str = "First paragraph of the sample: café, naïve and 🎉 survive.\n\n- a list item\n- another list item\n\n```rust\n// Keep both copies 📝\nfn resolve(local: &Note, remote: &Note) -> Vec<Note> {\n    let title = \"conflicted copy\";\n    vec![remote.clone(), local.renamed(title, 2)]\n}\n```\n\n```bash\nif [ -z \"$VERSION\" ]; then echo \"usage\" >&2; fi # required\n```\n\nLast paragraph of the sample.";
 
 const HISTORY_TOKEN: &str = "snapshot:history-audit:1";
+const HISTORY_OLDER_TOKEN: &str = "snapshot:history-audit:2";
+const HISTORY_TOOL_TOKEN: &str = "snapshot:history-audit:tool:status";
 const AUDIT_PROMPT: &str = "Check whether the latest export contains every archived note.";
+
+fn history_output() -> ToolOutput {
+    ToolOutput::ok("Archived command output\n M export.csv")
+}
 
 fn history_page(refreshed: bool) -> SnapshotPage {
     let note = if refreshed { " The totals still match." } else { "" };
@@ -1908,7 +1914,33 @@ fn history_page(refreshed: bool) -> SnapshotPage {
             ]
         })
         .collect();
+    let mut call = vec![
+        AgentEvent::ToolStart {
+            id: "status".into(),
+            name: "bash".into(),
+            args: json!({"command":"git status --short"}),
+            builtin: true,
+        },
+        AgentEvent::ToolEnd { id: "status".into(), name: "bash".into(), output: history_output() },
+    ];
+    compact_tools(&mut call, |_, _| HISTORY_TOOL_TOKEN.into());
+    if let Some(newest) = blocks.last_mut() {
+        newest.splice(1..1, call);
+    }
     blocks.push(vec![AgentEvent::user_prompt(AUDIT_PROMPT)]);
+    SnapshotPage { blocks, earlier: Some(HISTORY_OLDER_TOKEN.into()), preview: None }
+}
+
+fn older_history_page() -> SnapshotPage {
+    let blocks = (1..=8)
+        .map(|n| {
+            vec![
+                AgentEvent::user_prompt(format!("Earlier ledger question {n}")),
+                AgentEvent::Text(format!("Earlier ledger answer {n}: the ledger total matched the export.")),
+                AgentEvent::BlockEnd,
+            ]
+        })
+        .collect();
     SnapshotPage { blocks, earlier: None, preview: None }
 }
 
@@ -1916,9 +1948,9 @@ fn history_session() -> Seed {
     let mut s = Session::new("history-audit", "Audit the archived exports", TOOLBOX, "audit/exports", 240, Topic::Open);
     let data = json!({
         "blocks": [[
-            AgentEvent::ToolStart { id: "audit".into(), name: "bash".into(), args: json!({"command":"wc -l archive.csv export.csv"}), builtin: true },
-            AgentEvent::ToolEnd { id: "audit".into(), name: "bash".into(), output: ToolOutput::ok("317 archive.csv\n317 export.csv") },
-            AgentEvent::Timing(Timing::Tool { id: "audit".into(), started_ms: now_ms() - 3200, duration_ms: Some(3200) }),
+            AgentEvent::ToolStart { id: "status".into(), name: "bash".into(), args: json!({"command":"wc -l archive.csv export.csv"}), builtin: true },
+            AgentEvent::ToolEnd { id: "status".into(), name: "bash".into(), output: ToolOutput::ok("317 archive.csv\n317 export.csv") },
+            AgentEvent::Timing(Timing::Tool { id: "status".into(), started_ms: now_ms() - 3200, duration_ms: Some(3200) }),
         ], [
             AgentEvent::Timing(Timing::Job { name: "ExportCheck".into(), started_ms: now_ms() - 45_000, duration_ms: 42_500 }),
             AgentEvent::Timing(Timing::Job { name: "bg_237".into(), started_ms: now_ms() - 100_000, duration_ms: 97_800 }),
@@ -2769,10 +2801,15 @@ impl Workspace {
                 json!({"data_b64": data})
             }
             SNAPSHOT_PAGE => {
-                if args["upto"].as_str() != Some(HISTORY_TOKEN) {
+                if args["tool"].as_str() == Some(HISTORY_TOOL_TOKEN) {
+                    json!(history_output())
+                } else if args["upto"].as_str() == Some(HISTORY_TOKEN) {
+                    json!(history_page(st.session("history-audit").is_some_and(|s| s.conn_seq > 1)))
+                } else if args["upto"].as_str() == Some(HISTORY_OLDER_TOKEN) {
+                    json!(older_history_page())
+                } else {
                     return Err(format!("{call}: unknown page"));
                 }
-                json!(history_page(st.session("history-audit").is_some_and(|s| s.conn_seq > 1)))
             }
             "completions" => {
                 let entry = |name: &str, desc: &str, needs_arg: bool| json!({"name": name, "desc": desc, "needs_arg": needs_arg, "args": [], "arg_descs": []});

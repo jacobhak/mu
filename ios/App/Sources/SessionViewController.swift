@@ -173,6 +173,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var folds: [String: Bool] = [:]
     /// Which tool cards show all their output lines, by call id.
     private var fullTools: Set<String> = []
+    private var loadingResults: Set<String> = []
     private var findQuery = ""
     /// Matches in retained rows, folded or not.
     private var matches: [(row: Int, occurrence: Int)] = []
@@ -1056,6 +1057,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func poll(linkChanged: Bool = false) {
         guard timer != nil, !polling || linkChanged else { return }
+        // A short transcript can be pulled past its top. UIKit is still returning to the old edge until bounce ends.
+        if !linkChanged, requestedCursor != nil, table.isDragging || (table.isDecelerating && table.contentOffset.y < -table.adjustedContentInset.top) { return }
         polling = true
         let generation = pollGeneration
         let revision = rowRevision
@@ -1076,17 +1079,23 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func apply(_ s: Snapshot, change: TranscriptChange = .other) {
         let connecting = s.ready && (snap?.ready != true || resumed || snap?.connectionGeneration != s.connectionGeneration)
+        let resultAnchor = change == .other && !connecting ? arrivingResultAnchor(s.rows) : nil
         // Opening starts at the latest; a reconnect keeps the reader's place.
-        let follow = followingCatchUp || (connecting && !opened && !restoredReading) || rows.isEmpty || distanceFromLatest <= 40
+        let follow = resultAnchor == nil && (followingCatchUp || (connecting && !opened && !restoredReading)
+            || rows.isEmpty || distanceFromLatest <= 40)
         let pageChanged = snap?.earlier != s.earlier
         if connecting || pageChanged { requestedCursor = nil }
         let prepending = !connecting && s.ready && pageChanged && snap?.earlier != nil
         if connecting {
+            loadingResults.removeAll()
             // A ready connection has the latest page, not necessarily the history already on screen.
             if !rows.isEmpty { cached = displayedTranscript }
             historyPages = 0
         }
-        if prepending { historyPages += 1 }
+        if prepending {
+            historyPages += 1
+            pagingStart = nil
+        }
         if !s.sessionId.isEmpty, s.sessionId != attachID { cached = nil }
         if s.ready, cached?.needsEarlier(s, loaded: historyPages) == false { cached = nil }
         followingCatchUp = follow && (!s.ready || cached != nil) && !table.isDragging && !table.isDecelerating
@@ -1118,7 +1127,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             if s.ready { loadEarlier() }
         } else if s.ready || !s.rows.isEmpty {
             let activity: String? = s.compacting ? "Compacting" : s.running ? "Thinking" : nil
-            updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), activity: activity, following: follow)
+            updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), activity: activity,
+                       following: follow, prepending: prepending)
         }
         if s.status.lowercased().hasPrefix("disconnected") || s.status.hasPrefix("Detached") {
             #if DEBUG
@@ -1175,7 +1185,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         // A slash draft that was there before the session could be asked, such as a restored one.
         if s.ready, !suggestionsLoaded, input.text?.hasPrefix("/") == true { updateSuggestions() }
         updateControls()
-        restorePlaces(places, from: before)
+        restorePlaces(places, from: before, prepending: prepending)
+        if let resultAnchor { UIView.performWithoutAnimation { restore(resultAnchor) } }
         var restored = false
         if s.ready, cached == nil, !restoredReading, !rows.isEmpty {
             restoredReading = true
@@ -1188,6 +1199,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
                 table.layoutIfNeeded()
             }
+        }
+        if prepending, s.earlier != nil, table.isDragging || table.isDecelerating {
+            pagingStart = table.contentOffset.y
         }
         #if DEBUG
         if connecting, ProcessInfo.processInfo.arguments.contains("-MuResume") {
@@ -1245,7 +1259,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     /// Puts the topmost retained item back where it was. A reconnect can drop older rows, so look-alike rows are told
     /// apart by their neighbours, not their index. Nothing is loaded to find a row that was dropped.
-    private func restorePlaces(_ places: [Place], from old: [Row]) {
+    private func restorePlaces(_ places: [Place], from old: [Row], prepending: Bool) {
         func same(_ a: Row, _ b: Row) -> Bool { a.matchesStart(of: b) }
         func context(_ i: Int, _ j: Int) -> Int {
             var before = 1
@@ -1268,7 +1282,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             guard let at = group ?? outline.owner[j] else { continue }
             UIView.performWithoutAnimation {
                 view.layoutIfNeeded()
-                restore(Viewport(key: items[at].key, ancestors: [], within: place.within))
+                if prepending {
+                    // Correct only the residual after UIKit positions self-sizing inserts. A scrollToRow stops momentum.
+                    let y = table.rectForRow(at: IndexPath(row: at, section: 0)).minY + place.within
+                    if abs(table.contentOffset.y - y) > 0.5 { table.contentOffset.y = y }
+                } else {
+                    restore(Viewport(key: items[at].key, ancestors: [], within: place.within))
+                }
             }
             scrollViewDidScroll(table)
             return
@@ -1362,7 +1382,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if selecting { selectionBar.update(count: selected.count) }
     }
 
-    private func updateRows(_ new: [Row], change: TranscriptChange, jobs: [JobDetail], activity: String? = nil, following: Bool) {
+    private func updateRows(_ new: [Row], change: TranscriptChange, jobs: [JobDetail], activity: String? = nil,
+                            following: Bool, prepending: Bool = false) {
         if jobs == liveJobs && activity == outlineActivity {
             if change == .unchanged { return }
             if case .assistantTail(let key) = change, let last = new.last, let at = outline.owner[new.count - 1] {
@@ -1383,7 +1404,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
         }
         let old = items
-        let port = following ? nil : viewport()
+        let port = following || prepending ? nil : viewport()
         let historyCount = outline.historyCount
         let activityChanged = activity != outlineActivity
         liveJobs = jobs
@@ -1394,9 +1415,32 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         } else {
             rows = new
             rebuildOutline()
-            applyItems(from: old, streamingAfter: historyCount, keeping: port)
+            let added = items.count - old.count
+            // Source indexes shift, but the cells the reader is moving through usually haven't changed.
+            if prepending, !following, added > 0, zip(old, items.dropFirst(added)).allSatisfy({ a, b in
+                a.key == b.key && a.kind == b.kind && a.rows == b.rows && a.open == b.open && a.indent == b.indent
+            }) {
+                UIView.performWithoutAnimation {
+                    table.insertRows(at: (0..<added).map { IndexPath(row: $0, section: 0) }, with: .none)
+                }
+            } else {
+                applyItems(from: old, streamingAfter: historyCount, keeping: port)
+            }
             refreshMatches()
         }
+    }
+
+    // Expanding a deferred result resizes the row twice, first for its input and then for its output.
+    private func arrivingResultAnchor(_ new: [Row]) -> Viewport? {
+        guard !table.isDragging, !table.isDecelerating else { return nil }
+        for path in table.indexPathsForVisibleRows ?? [] where items.indices.contains(path.row) {
+            let item = items[path.row]
+            guard item.open == true, let tool = item.rows.first?.tool, tool.deferred != nil,
+                  let i = item.own.first, new.indices.contains(i), let loaded = new[i].tool,
+                  loaded.id == tool.id, loaded.loadedToken == tool.deferred else { continue }
+            return viewport(of: item.key)
+        }
+        return nil
     }
 
     /// Rebuilds after a fold, depth or thinking change; the item the reader acted on stays where it is on screen.
@@ -1405,6 +1449,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let port = viewport(of: key)
         rebuildOutline()
         applyItems(from: old, keeping: port)
+        if let key, let at = outline.index[key], items[at].rows.first?.tool?.deferred != nil {
+            UIView.performWithoutAnimation { restore(port) }
+        }
     }
 
     private func toggleFold(_ key: String) {
@@ -2074,6 +2121,20 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.tableHeaderView = historyHeader
     }
 
+    private func loadResult(_ run: ToolRun, key: String) {
+        guard cached == nil, snap?.ready == true, let token = run.deferred,
+              loadingResults.insert(token).inserted else { return }
+        model.call({ try $0.loadToolResult(id: run.id, token: token) }) { [weak self] result in
+            guard let self, self.loadingResults.remove(token) != nil else { return }
+            if case .success = result { self.poll(); return }
+            guard case .failure(let error) = result, let at = self.outline.index[key],
+                  self.items[at].rows.first?.tool?.deferred == token, self.items[at].open == true else { return }
+            self.folds[key] = false
+            self.refold(anchoring: key)
+            presentError(error, from: self, title: "Tool output unavailable")
+        }
+    }
+
     private func loadEarlier() {
         // The request can finish before the next snapshot publishes its new cursor.
         guard !loadingEarlier, !detached, let cursor = snap?.earlier, requestedCursor != cursor else { return }
@@ -2091,8 +2152,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                     self.apply(snapshot)
                 }
                 presentError(error, from: self, title: "Earlier history unavailable")
-            } else if self.cached != nil, self.snap?.ready == true {
-                self.loadEarlier()
+            } else {
+                // Fetch during the pan, but don't change the table's coordinate system under the finger.
+                if !self.table.isDragging { self.poll() }
+                if self.cached != nil, self.snap?.ready == true { self.loadEarlier() }
             }
             let next = self.afterEarlier
             self.afterEarlier = nil
@@ -2172,16 +2235,24 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard scrollView === table else { return }
         followOnKeyboard = false
         followingCatchUp = false
-        pagingStart = !loadingEarlier && snap?.earlier != nil ? table.contentOffset.y : nil
+        pagingStart = snap?.earlier != nil ? table.contentOffset.y : nil
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if scrollView === table, !decelerate, requestedCursor != nil, !loadingEarlier { poll() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if scrollView === table, requestedCursor != nil, !loadingEarlier { poll() }
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
         latest.isHidden = visibleTranscriptHeight < 100 || distanceFromLatest < 80
         for case let presentation as PresentationCell in table.visibleCells { presentation.loadVisible() }
-        // One page per drag, including its momentum. Layout and row insertion must not trigger more.
-        guard let start = pagingStart, table.isDragging || table.isDecelerating,
-              table.contentOffset.y < start, table.contentOffset.y + table.adjustedContentInset.top <= 64 else { return }
+        // Re-arm only after insertion, so layout alone cannot walk through the entire session.
+        guard let start = pagingStart, !loadingEarlier, table.isDragging || table.isDecelerating,
+              table.contentOffset.y < start, table.contentOffset.y + table.adjustedContentInset.top <= 1.5 * visibleTranscriptHeight else { return }
         pagingStart = nil
         loadEarlier()
     }
@@ -3136,8 +3207,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             case nil:
                 let tool = tableView.dequeueReusableCell(withIdentifier: ToolCell.reuse, for: indexPath) as! ToolCell
                 let current = mark?.current != nil
+                let expanded = run.detail && (current || item.open == true)
+                if expanded { loadResult(run, key: key) }
                 tool.configure(run, timing: row.workTiming, clock: model.elapsedClock,
-                               expanded: run.detail && (current || item.open == true), all: current || fullTools.contains(run.id),
+                               expanded: expanded, all: current || fullTools.contains(run.id),
                                find: mark, indent: item.indent)
                 tool.onToggle = { [weak self] in self?.toggleFold(key) }
                 tool.onShowAll = { [weak self] in
@@ -3860,12 +3933,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             Row(role: "tool", text: "", tool: ToolRun(
                 id: "w1", name: "read", title: "a.swift", input: "", detail: false, output: "ok", status: .done,
                 label: "Read", facts: "", activity: "read", job: nil, liveJob: nil, liveJobStartedMs: nil,
-                warning: false, barrier: false, rich: nil, file: nil),
+                warning: false, barrier: false, rich: nil, file: nil, deferred: nil, loadedToken: nil),
                 images: [], startedMs: nil, durationMs: 100),
             Row(role: "tool", text: "", tool: ToolRun(
                 id: "w2", name: "edit", title: "a.swift", input: "", detail: false, output: "ok", status: .done,
                 label: "Edit", facts: "", activity: "edit", job: nil, liveJob: nil, liveJobStartedMs: nil,
-                warning: false, barrier: false, rich: nil, file: nil),
+                warning: false, barrier: false, rich: nil, file: nil, deferred: nil, loadedToken: nil),
                 images: [], startedMs: nil, durationMs: 100),
             Row(role: "thinking", text: "Checking next step", tool: nil, images: [], startedMs: nil, durationMs: nil),
         ]

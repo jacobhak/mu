@@ -1,13 +1,13 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use mu_base::wire::ClientLine;
+use mu_base::wire::{ClientLine, SNAPSHOT_PAGE};
 use mu_front::host::{
     agent_message,
     completion::PLUGINS,
     context::{CONTEXT_CHANGE, CONTEXT_WIRE},
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::timeout};
 
 use crate::{MobileClient, MobileError, failed, wire::Action};
@@ -16,8 +16,19 @@ type Reply = oneshot::Sender<Result<Value, String>>;
 
 pub(crate) enum AttachedCall {
     Plugins(Reply),
-    ChangeTrust { args: Value, reply: Reply },
-    MessageAgent { args: Value, reply: Reply },
+    ChangeTrust {
+        args: Value,
+        reply: Reply,
+    },
+    MessageAgent {
+        args: Value,
+        reply: Reply,
+    },
+    /// A tool output the attachment's snapshot holds back; observers can read it too.
+    ToolResult {
+        token: String,
+        reply: Reply,
+    },
 }
 
 #[derive(Default)]
@@ -49,6 +60,7 @@ impl AttachedRequests {
             AttachedCall::MessageAgent { args, reply } => {
                 (agent_message::SEND, args, reply, agent_message::authorize(wire, control))
             }
+            AttachedCall::ToolResult { token, reply } => (SNAPSHOT_PAGE, json!({ "tool": token }), reply, Ok(())),
         };
         self.0.retain(|_, reply| !reply.is_closed());
         let error = if !ready {
@@ -88,7 +100,7 @@ impl MobileClient {
         let (reply, result) = oneshot::channel();
         let request = make(reply);
         let is_message = matches!(request, AttachedCall::MessageAgent { .. });
-        if matches!(request, AttachedCall::Plugins(_)) {
+        if matches!(request, AttachedCall::Plugins(_) | AttachedCall::ToolResult { .. }) {
             self.control_session(Action::AttachedHost(request))?;
         } else {
             self.dispatch(Action::AttachedHost(request), None)?;
