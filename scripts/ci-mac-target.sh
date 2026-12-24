@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# One snapshot per target per serial JIT runner slot. Cargo builds in the checkout, never in the snapshot.
-# Xcode DerivedData is deliberately not snapshotted: it can carry stale products between commits.
+# One APFS CoW snapshot per target per CI runner slot (or shared offload cache). Builds run in the checkout,
+# never in the snapshot. For ios-derived, Build/Products is stripped so stale products never cross commits.
 set -u -o pipefail
 
-usage() { printf 'usage: %s restore|save [ios]\n' "$0" >&2; exit 2; }
+usage() { printf 'usage: %s restore|save [ios|ios-derived]\n' "$0" >&2; exit 2; }
 case ${1:-} in
   restore|save) action=$1 ;;
   *) usage ;;
@@ -11,6 +11,7 @@ esac
 case ${2:-} in
   '') kind=target subdir=target cache_name=.mu-pr-target-v1 max_gib=20 ;;
   ios) kind=ios subdir=ios/rust/target cache_name=.mu-pr-ios-target-v1 max_gib=4 ;;
+  ios-derived) kind=ios-derived subdir=ios/build/uitest-derived cache_name=.mu-pr-ios-derived-v1 max_gib=6 ;;
   *) usage ;;
 esac
 
@@ -18,15 +19,29 @@ start=$SECONDS
 log() { printf 'mac-target %s %s %s elapsed_s=%s\n' "$action" "$kind" "$*" "$((SECONDS - start))"; }
 skip() { log "$*"; exit 0; }
 
-# GitHub puts RUNNER_TEMP at <slot>/_work/_temp. The supervisor wipes only _work.
 [ "$(uname -s)" = Darwin ] || skip 'skip: not macOS'
-[[ -n ${RUNNER_TEMP:-} && -n ${GITHUB_WORKSPACE:-} ]] || skip 'skip: not a runner checkout'
-temp=$(cd "${RUNNER_TEMP:?}" && pwd -P) || skip 'skip: missing runner temp'
-workspace=$(cd "${GITHUB_WORKSPACE:?}" && pwd -P) || skip 'skip: missing workspace'
-case "$temp" in */_work/_temp) work=${temp%/_temp} ;; *) skip 'skip: unknown runner layout' ;; esac
-case "$workspace" in "$work"/*/*) ;; *) skip 'skip: unknown workspace layout' ;; esac
+if [[ -n ${RUNNER_TEMP:-} && -n ${GITHUB_WORKSPACE:-} ]]; then
+  # GitHub puts RUNNER_TEMP at <slot>/_work/_temp. The supervisor wipes only _work.
+  mode=ci
+  temp=$(cd "${RUNNER_TEMP:?}" && pwd -P) || skip 'skip: missing runner temp'
+  workspace=$(cd "${GITHUB_WORKSPACE:?}" && pwd -P) || skip 'skip: missing workspace'
+  case "$temp" in */_work/_temp) work=${temp%/_temp} ;; *) skip 'skip: unknown runner layout' ;; esac
+  case "$workspace" in "$work"/*/*) ;; *) skip 'skip: unknown workspace layout' ;; esac
+  cache=${work%/_work}/$cache_name
+elif [[ -n ${OFFLOAD_JOB_DIR:-} && -n ${OFFLOAD_WORKDIR:-} ]]; then
+  mode=offload
+  job_dir=$(cd "${OFFLOAD_JOB_DIR:?}" && pwd -P) || skip 'skip: missing offload job dir'
+  workspace=$(cd "${OFFLOAD_WORKDIR:?}" && pwd -P) || skip 'skip: missing offload workdir'
+  [ "$workspace" = "$job_dir/work" ] || skip 'skip: unknown offload layout'
+  cache_parent=${job_dir%/*}/.mu-offload-cache
+  [ ! -L "$cache_parent" ] || skip 'skip: unexpected cache parent symlink'
+  mkdir -p "$cache_parent" || skip 'skip: cache parent unavailable'
+  [ "$(cd "$cache_parent" && pwd -P)" = "$cache_parent" ] || skip 'skip: unexpected cache parent symlink'
+  cache=$cache_parent/$cache_name
+else
+  skip 'skip: not a runner or offload checkout'
+fi
 
-cache=${work%/_work}/$cache_name
 snapshot=$cache/snapshot
 staging=$cache/staging
 target=$workspace/$subdir
@@ -35,10 +50,31 @@ reserve_kib=${MU_MAC_TARGET_RESERVE_KIB:-$((8 * 1024 * 1024))}
 
 [ ! -L "$cache" ] || skip 'skip: unexpected cache symlink'
 mkdir -p "$cache" || skip 'skip: cache directory unavailable'
-# No two jobs use this slot concurrently; recover staging left by a cancelled copy.
+if [ "$mode" = offload ] && [ "${MU_MAC_TARGET_LOCKED:-0}" != 1 ]; then
+  command -v lockf >/dev/null 2>&1 || skip 'skip: lockf unavailable'
+  wait_s=0
+  [ "$action" = restore ] && wait_s=10
+  rc=0
+  MU_MAC_TARGET_LOCKED=1 lockf -s -t "$wait_s" "$cache/lock" "$0" "$@" || rc=$?
+  [ "$rc" -eq 75 ] && skip 'skip: cache busy'
+  exit "$rc"
+fi
+# Serialized per CI slot or offload cache lock; recover staging left by a cancelled copy.
 rm -rf "$staging" || skip 'skip: cannot clear staging'
 [[ ! -L $snapshot && ! -L $target ]] || skip 'skip: unexpected symlink'
-[ "$(cd "${target%/*}" && pwd -P)" = "${target%/*}" ] || skip 'skip: unexpected parent symlink'
+if [ "$action" = save ] && [ ! -d "$target" ]; then
+  skip 'skip: no target'
+fi
+parent=${target%/*}
+if [ "$action" = restore ] && [ ! -e "$parent" ]; then
+  check=$parent
+  while [ "$check" != "$workspace" ] && [ ! -e "$check" ]; do
+    check=${check%/*}
+  done
+  [ "$(cd "$check" && pwd -P)" = "$check" ] || skip 'skip: unexpected parent symlink'
+  mkdir -p "$parent" || skip 'skip: cannot create target parent'
+fi
+[ -d "$parent" ] && [ "$(cd "$parent" && pwd -P)" = "$parent" ] || skip 'skip: unexpected parent symlink'
 
 # Require the same APFS volume so cp -c performs a copy-on-write clone rather than duplicating blocks.
 volume=$(stat -f %d "$cache") || skip 'skip: cannot determine cache device'
@@ -70,6 +106,12 @@ fi
 if ! cp -cRpPx "$source" "$staging"; then
   rm -rf "$staging"
   skip "skip: clone failed $metrics"
+fi
+if [ "$kind" = ios-derived ] && [ -e "$staging/Build" ]; then
+  if [ -L "$staging/Build" ] || ! rm -rf "$staging/Build/Products"; then
+    rm -rf "$staging"
+    skip "skip: cannot strip Build/Products $metrics"
+  fi
 fi
 # Publish only the complete clone. A failed/interrupted restore never leaves a partial target.
 if { [ "$action" = restore ] || rm -rf "$snapshot"; } && mv "$staging" "$destination"; then

@@ -11,10 +11,21 @@ case ${1:-iphone} in
 esac
 
 if [[ ${MU_UITEST_PHASE:-} != run ]]; then
-    scripts/build.sh iphonesimulator --no-app
-    xcodebuild -quiet build-for-testing -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
-        -destination "generic/platform=iOS Simulator" -derivedDataPath build/uitest-derived \
-        ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf
+    if [[ ${MU_UITEST_SKIP_BUILD:-0} != 1 ]]; then
+        cache_helper=$root/../scripts/ci-mac-target.sh
+        if [[ -n ${OFFLOAD_JOB_DIR:-} && -x $cache_helper ]]; then
+            "$cache_helper" restore ios || true
+            "$cache_helper" restore ios-derived || true
+        fi
+        scripts/build.sh iphonesimulator --no-app
+        xcodebuild -quiet build-for-testing -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
+            -destination "generic/platform=iOS Simulator" -derivedDataPath build/uitest-derived \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf
+        if [[ -n ${OFFLOAD_JOB_DIR:-} && -x $cache_helper ]]; then
+            "$cache_helper" save ios || true
+            "$cache_helper" save ios-derived || true
+        fi
+    fi
     if [[ -f /usr/local/var/mac-heavy-slots/simulator && ${MAC_SIMULATOR_SLOT:-} != 1 ]]; then
         rc=0
         MU_UITEST_PHASE=run /usr/local/bin/mac-heavy-slot simulator -- "$script" "$@" || rc=$?

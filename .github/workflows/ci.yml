@@ -183,65 +183,88 @@ jobs:
           name: gui-scenes
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
+  paths:
+    # Classify PR changes on a hosted Linux runner before scheduling self-hosted Mac jobs, so no-op PRs never acquire a Mac runner.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      core: ${{ steps.paths.outputs.core }}
+      gui_ui: ${{ steps.paths.outputs.gui_ui }}
+      bundle: ${{ steps.paths.outputs.bundle }}
+      scripts: ${{ steps.paths.outputs.scripts }}
+      iphone: ${{ steps.paths.outputs.iphone }}
+      iphone_rust: ${{ steps.paths.outputs.iphone_rust }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: check changed paths
+        id: paths
+        run: |
+          out=$(scripts/ci-paths.sh)
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
   macos:
     # macOS core + desktop app checks on the self-hosted Mac (iOS parity runs in parallel in macos-ios).
     # Same-repo PRs only: avoids re-running on main right after merge (release.yml checks macOS before shipping).
     # A JIT-provisioned runner carries only the labels it was created with, so there is no implicit self-hosted
     # or macOS label to match on.
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: [paths]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true' || needs.paths.outputs.scripts == 'true')
     runs-on: mu-ci
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-      - name: check changed paths
-        id: paths
-        run: |
-          out=$(scripts/ci-paths.sh)
-          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
-      - if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true' || steps.paths.outputs.scripts == 'true'
-        run: rustup toolchain install && rustup component add rustfmt clippy
+      - run: rustup toolchain install && rustup component add rustfmt clippy
       - name: test Mac target snapshots
-        if: steps.paths.outputs.scripts == 'true'
+        if: needs.paths.outputs.scripts == 'true'
         run: scripts/ci-mac-target.test.sh
       # PR-only APFS snapshots; release.yml never restores or saves them.
       - name: restore Mac target snapshot
-        if: steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true'
+        if: needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true'
         run: scripts/ci-mac-target.sh restore
       - name: run macOS platform checks
-        if: steps.paths.outputs.core == 'true'
+        if: needs.paths.outputs.core == 'true'
         env:
           MU_CI_PLATFORM_ONLY: "1"
           MU_CI_PR_SCOPE: "1"
         run: scripts/ci-checks.sh
       - name: run fast script checks
-        if: steps.paths.outputs.core != 'true' && steps.paths.outputs.scripts == 'true'
+        if: needs.paths.outputs.core != 'true' && needs.paths.outputs.scripts == 'true'
         run: MU_CI_SKIP_RUST=1 scripts/ci-checks.sh
       - name: run gui checks
-        if: steps.paths.outputs.gui == 'true'
+        if: needs.paths.outputs.gui_ui == 'true'
         env:
           MU_GUI_SKIP_CLIPPY: "1"
           MU_GUI_SKIP_SHOTS: "1"
-          MU_GUI_CHECK_ONLY: ${{ steps.paths.outputs.gui_ui != 'true' && '1' || '0' }}
         run: scripts/gui-checks.sh
       # Verify the app bundle builds and its signature holds when packaging/bundle inputs change
       # (a debug build: the release one is the release job's).
       - name: check app bundle
-        if: steps.paths.outputs.bundle == 'true'
+        if: needs.paths.outputs.bundle == 'true'
         run: |
           cargo build --workspace --locked
           MU_PACKAGE_PROFILE=debug scripts/build-mcp-http.sh build
           MU_PACKAGE_PROFILE=debug scripts/package-gui.sh
           codesign -v dist/mu.app
       - name: save Mac target snapshot
-        if: success() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
+        if: success() && (needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true')
         run: scripts/ci-mac-target.sh save
-      - if: always() && (steps.paths.outputs.core == 'true' || steps.paths.outputs.gui == 'true' || steps.paths.outputs.bundle == 'true')
+      - if: always() && (needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true')
         run: sccache --show-stats || true
   macos-ios:
     # iOS Rust target check and simulator parity tests, running in parallel with macos on a second Mac slot.
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: [paths]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (needs.paths.outputs.iphone == 'true' || needs.paths.outputs.iphone_rust == 'true')
     runs-on: mu-ci
     # Includes the wait for the Mac's one simulator, which offload jobs also use.
     timeout-minutes: 40
@@ -249,41 +272,69 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-      - name: check changed paths
-        id: paths
+      - run: rustup toolchain install
+      - name: restore Mac target snapshots
         run: |
-          out=$(scripts/ci-paths.sh)
-          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
-      - if: steps.paths.outputs.iphone == 'true' || steps.paths.outputs.iphone_rust == 'true'
-        run: rustup toolchain install
-      - name: restore iOS Rust target snapshot
-        if: steps.paths.outputs.iphone == 'true' || steps.paths.outputs.iphone_rust == 'true'
-        run: scripts/ci-mac-target.sh restore ios
+          if [ "${{ needs.paths.outputs.iphone }}" = "true" ]; then
+            scripts/ci-mac-target.sh restore
+            scripts/ci-mac-target.sh restore ios-derived
+          fi
+          scripts/ci-mac-target.sh restore ios
       - name: check iOS Rust target
-        if: steps.paths.outputs.iphone != 'true' && steps.paths.outputs.iphone_rust == 'true'
+        if: needs.paths.outputs.iphone != 'true' && needs.paths.outputs.iphone_rust == 'true'
         run: |
           rustup target add aarch64-apple-ios-sim
           cargo check --manifest-path ios/rust/Cargo.toml --target aarch64-apple-ios-sim --locked
       - name: exercise mobile layout, transcript parity and real-host model selection
-        if: steps.paths.outputs.iphone == 'true'
+        if: needs.paths.outputs.iphone == 'true'
         env:
           MU_UITEST_REUSE_SIM: "1"
           MU_UITEST_SKIP_SHOTS: "1"
           MU_UITEST_PARALLEL: "2"
         run: |
           rustup target add aarch64-apple-ios-sim
-          ios/scripts/real-host-uitest.sh LayoutUITests ConversationFlowUITests ConversationFlowArtifactsUITests \
-            ComposerFlowUITests/testDraftLaunchStartsCleanlyWithoutRedundantControls \
-            ComposerDecisionsUITests/testBusyComposerKeepsSelectorsBelowDraft \
-            ReviewFeedbackUITests/testUsageAndFilePreview
-          tests=$(grep -oE 'ConversationFlowUITests\.test[[:alnum:]_]+' docs/design/ios-actions.md | sort -u)
-          for test in $tests; do
-            method=${test#*.}
-            grep -Eq "(ConversationFlowUITests ${method}\]|\.${method}\(\))' passed" ios/build/uitest/result.txt
-          done
-          ios/scripts/uitest.sh ipad LayoutUITests/testPreviewStaysInTheReadingColumn \
-            LayoutUITests/testHostActionsLeaveRoomForTheListTitle \
-            ConversationFlowArtifactsUITests/testWideScreenshotThumbnailUsesActualAspect
-      - name: save iOS Rust target snapshot
-        if: success() && (steps.paths.outputs.iphone == 'true' || steps.paths.outputs.iphone_rust == 'true')
-        run: scripts/ci-mac-target.sh save ios
+          cargo build --locked --bin mu
+          cargo build --locked --manifest-path ios/rust/Cargo.toml --features simulator-journey --bin real-host
+          ios/scripts/build.sh iphonesimulator --no-app
+          xcodebuild -quiet build-for-testing -project ios/MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
+            -destination "generic/platform=iOS Simulator" -derivedDataPath ios/build/uitest-derived \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf
+          export MU_TEST_BINARY="$PWD/target/debug/mu"
+          export MU_UITEST_SKIP_BUILD=1
+          run_suite() {
+            ios/scripts/real-host-uitest.sh LayoutUITests ConversationFlowUITests ConversationFlowArtifactsUITests \
+              ComposerFlowUITests/testDraftLaunchStartsCleanlyWithoutRedundantControls \
+              ComposerDecisionsUITests/testBusyComposerKeepsSelectorsBelowDraft \
+              ReviewFeedbackUITests/testUsageAndFilePreview
+            tests=$(grep -oE 'ConversationFlowUITests\.test[[:alnum:]_]+' docs/design/ios-actions.md | sort -u)
+            for test in $tests; do
+              method=${test#*.}
+              grep -Eq "(ConversationFlowUITests ${method}\]|\.${method}\(\))' passed" ios/build/uitest/result.txt
+            done
+            ios/scripts/uitest.sh ipad LayoutUITests/testPreviewStaysInTheReadingColumn \
+              LayoutUITests/testHostActionsLeaveRoomForTheListTitle \
+              ConversationFlowArtifactsUITests/testWideScreenshotThumbnailUsesActualAspect
+          }
+          if [ -f /usr/local/var/mac-heavy-slots/simulator ]; then
+            export -f run_suite
+            rc=0
+            /usr/local/bin/mac-heavy-slot simulator -- bash -euo pipefail -c 'run_suite' || rc=$?
+            if [ "$rc" -eq 75 ]; then
+              while IFS= read -r stale; do
+                [ -n "$stale" ] && xcrun simctl shutdown "$stale" >/dev/null 2>&1 || true
+              done < <(xcrun simctl list devices booted -j 2>/dev/null | jq -r '.devices[][] | select(.name | startswith("mu-ios-uitest-")) | .udid' || true)
+              /usr/local/bin/mac-heavy-slot simulator -- bash -euo pipefail -c 'run_suite'
+            else
+              exit "$rc"
+            fi
+          else
+            run_suite
+          fi
+      - name: save Mac target snapshots
+        if: success()
+        run: |
+          if [ "${{ needs.paths.outputs.iphone }}" = "true" ]; then
+            scripts/ci-mac-target.sh save
+            scripts/ci-mac-target.sh save ios-derived
+          fi
+          scripts/ci-mac-target.sh save ios
