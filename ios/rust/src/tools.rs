@@ -2,6 +2,7 @@
 //! hidden characters removed and noisy JSON folded into short `key: value` lines.
 
 use mu_base::tool::ToolOutput;
+use mu_base::wire::deferred_tool;
 use mu_front::block::kind::{strip_file_tag, strip_model_notes};
 use mu_front::block::present::{Activity, Severity, one_line as safe_line, present};
 use mu_front::block::{Block, Call as LiveCall, CallState, LiveOutput, ToolKind};
@@ -57,6 +58,10 @@ pub struct ToolRun {
     pub rich: Option<RichResult>,
     /// The file a finished `read`, `write` or `edit` was about, as the host names it.
     pub file: Option<String>,
+    /// The output is not here: `load_tool_result` fetches it with this token.
+    pub deferred: Option<String>,
+    /// The `deferred` token the loaded output was fetched with.
+    pub loaded_token: Option<String>,
 }
 
 /// A call as it started, kept until its result arrives.
@@ -138,6 +143,8 @@ impl ToolRun {
             barrier: call.barrier(),
             rich: None,
             file: None,
+            deferred: None,
+            loaded_token: None,
         };
         run.present(&block);
         run
@@ -174,6 +181,8 @@ impl ToolRun {
             + self.job.as_ref().map_or(0, String::len)
             + self.rich.as_ref().map_or(0, RichResult::weight)
             + self.file.as_ref().map_or(0, String::len)
+            + self.deferred.as_ref().map_or(0, String::len)
+            + self.loaded_token.as_ref().map_or(0, String::len)
     }
 
     pub(crate) fn skipped(&mut self) {
@@ -223,6 +232,16 @@ impl ToolRun {
             }
             out.push_str(&format!("[{images} image(s) not shown here]"));
         }
+        let held = self.deferred.take();
+        self.deferred = deferred_tool(result).map(str::to_owned);
+        if self.deferred.is_some() {
+            out.clear();
+            self.detail = true;
+        } else if held.is_some() {
+            // The person unfolded the row to load this: a count-only presentation must not fold it away.
+            self.detail |= !out.is_empty();
+            self.loaded_token = held;
+        }
         self.output = out;
         if call.builtin && call.name == "read" {
             self.detail |= !self.output.is_empty();
@@ -240,6 +259,7 @@ impl ToolRun {
         self.file = match &result.meta {
             Some(mu_base::tool::ToolMeta::File(meta))
                 if self.status == ToolStatus::Done
+                    && !meta.path.is_empty()
                     && call.builtin
                     && matches!(call.name.as_str(), "read" | "write" | "edit") =>
             {
@@ -686,6 +706,28 @@ mod tests {
         assert_eq!(done("edit", ToolOutput::ok("-1|a\n+1|b")).as_deref(), Some("src/a.rs"));
         assert_eq!(done("read", ToolOutput::err("no such file")), None);
         assert_eq!(done("grep", ToolOutput::ok("x")), None);
+    }
+
+    #[test]
+    fn a_loaded_search_stays_unfoldable_though_a_live_one_has_only_its_count() {
+        for name in ["grep", "glob"] {
+            let args = json!({"pattern": "x"});
+            assert!(!run(name, args.clone(), ToolOutput::ok("a.rs:1: x")).detail);
+
+            let mut events = vec![mu_base::events::AgentEvent::ToolEnd {
+                id: "1".into(),
+                name: name.into(),
+                output: ToolOutput::ok("a.rs:1: x"),
+            }];
+            mu_base::wire::compact_tools(&mut events, |_, _| "snapshot:t1".into());
+            let Some(mu_base::events::AgentEvent::ToolEnd { output: stub, .. }) = events.pop() else { unreachable!() };
+            let mut held = run(name, args.clone(), stub);
+            assert!(held.detail && held.output.is_empty() && held.loaded_token.is_none());
+            held.finish(&call(name, args), &ToolOutput::ok("a.rs:1: x"));
+            assert!(held.detail);
+            assert_eq!((held.output.as_str(), held.deferred), ("a.rs:1: x", None));
+            assert_eq!(held.loaded_token.as_deref(), Some("snapshot:t1"));
+        }
     }
 
     #[test]

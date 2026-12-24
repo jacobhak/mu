@@ -28,9 +28,24 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
                     withVelocity: .slow, thenHoldForDuration: 0.1)
         let newest = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Archived audit answer 14'")).firstMatch
         XCTAssertTrue(newest.appears(timeout: 10))
+        shot("history-2-loaded-by-scrolling")
         XCTAssertTrue(newest.isHittable, "loading earlier history skipped past the nearest reply")
         XCTAssertFalse(preview.exists)
-        shot("history-2-loaded-by-scrolling")
+        let command = header(containing: "git status")
+        reveal(command, in: table)
+        let output = table.textViews.matching(NSPredicate(
+            format: "identifier == 'toolOutput' AND value CONTAINS 'Archived command output'")).firstMatch
+        XCTAssertFalse(output.exists)
+        let commandY = command.frame.minY
+        command.tap()
+        let appeared = output.appears(timeout: 10)
+        shot("history-2-output")
+        XCTAssertTrue(appeared, "Output missing after opening the archived command: \(command.debugDescription)")
+        XCTAssertEqual(command.frame.minY, commandY, accuracy: 2, "opening the result moved the command")
+        XCTAssertGreaterThanOrEqual(output.frame.minY, table.frame.minY)
+        XCTAssertTrue(output.isHittable)
+        command.tap()
+        XCTAssertTrue(output.waitForNonExistence(timeout: 5))
         app.buttons["more"].tap()
         let top = app.buttons["Top of Transcript"]
         if top.waitForExistence(timeout: 5) { top.tap() } else { app.menuItems["Top of Transcript"].tap() }
@@ -60,6 +75,14 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertTrue(refreshed.isHittable)
         XCTAssertFalse(preview.exists)
         shot("history-5-return")
+        let fourth = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Archived audit answer 4:'")).firstMatch
+        let middle = table.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.55))
+        middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -220)),
+                     withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(fourth.isHittable)
+        XCTAssertGreaterThanOrEqual(fourth.frame.minY, table.frame.minY)
+        XCTAssertLessThan(fourth.frame.maxY, app.buttons["latest"].frame.minY)
+        XCTAssertTrue(app.buttons["retry"].isHittable)
         app.buttons["latest"].tap()
         let turn = table.staticTexts.matching(identifier: "historyTiming").matching(NSPredicate(format: "label == 'Turn'")).firstMatch
         XCTAssertTrue(turn.appears(timeout: 5))
@@ -75,6 +98,94 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertFalse(app.buttons["latest"].exists)
         XCTAssertEqual(turn.frame.maxY, bottom, accuracy: 2)
         shot("history-7-resumed")
+    }
+
+    func testScrollingAcrossHistoryBoundary() throws {
+        app.launchArguments = ["-MuSampleAgent", "history-audit"]
+        let table = app.tables["transcript"]
+        let distance: CGFloat = 150
+
+        func text(_ value: String) -> XCUIElement {
+            table.textViews.matching(NSPredicate(format: "value CONTAINS %@", value)).firstMatch
+        }
+        /// The part of the table above the composer.
+        func viewport() -> CGRect {
+            var frame = table.frame
+            let dock = app.otherElements["sessionDock"]
+            if dock.exists { frame.size.height = min(frame.maxY, dock.frame.minY) - frame.minY }
+            return frame
+        }
+        func shown(_ element: XCUIElement) -> Bool {
+            element.exists && viewport().contains(CGPoint(x: element.frame.midX, y: element.frame.midY))
+        }
+        /// A slow drag towards older messages, held at the end so there is no momentum.
+        func drag() {
+            let frame = viewport()
+            let start = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.maxX - 12, dy: frame.minY + frame.height * 0.3))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: distance)),
+                        withVelocity: .slow, thenHoldForDuration: 0.3)
+        }
+        /// Pick an answer that stays on screen through one drag.
+        func anchor() throws -> (XCUIElement, CGFloat) {
+            let frame = viewport()
+            func answer(in node: XCUIElementSnapshot) -> (XCUIElement, CGFloat)? {
+                if node.elementType == .textView, let value = node.value as? String, value.contains(" answer "),
+                   node.frame.midY > frame.minY, node.frame.midY < frame.maxY - distance - 20 {
+                    return (text(value), node.frame.minY)
+                }
+                for child in node.children {
+                    if let found = answer(in: child) { return found }
+                }
+                return nil
+            }
+            return try XCTUnwrap(answer(in: table.snapshot()), "no answer to keep the place by")
+        }
+        /// Drags until `target` is on screen; every drag must move the text by the finger's travel and no more.
+        func read(to target: XCUIElement) throws {
+            for _ in 0..<20 {
+                if shown(target) { return }
+                let (held, before) = try anchor()
+                drag()
+                XCTAssertTrue(held.exists, "the reading position was lost")
+                // UIKit keeps the first few points of a drag to recognise it.
+                let moved = held.frame.minY - before
+                if moved <= distance - 30 || moved >= distance + 5 { shot("history-boundary-displacement") }
+                XCTAssertGreaterThan(moved, distance - 30, "the drag stopped short or the text jumped back")
+                XCTAssertLessThan(moved, distance + 5, "the text jumped ahead")
+            }
+            XCTFail("did not reach \(target)")
+        }
+        func readNearTop() throws {
+            app.launch()
+            XCTAssertTrue(table.staticTexts["historyPreview"].appears(timeout: 20))
+            drag()
+            let newest = text("Archived audit answer 14:")
+            XCTAssertTrue(newest.appears(timeout: 10))
+            shot("history-boundary-0-first")
+            XCTAssertTrue(newest.isHittable)
+            try read(to: text("Archived audit answer 5:"))
+            XCTAssertFalse(shown(text("Archived audit answer 1:")), "the loaded page's top was already reached")
+        }
+
+        // Top of Transcript only scrolls, so what it finds was loaded before the reader got there.
+        try readNearTop()
+        let banner = app.buttons["waitingBanner"]
+        if banner.exists { XCTAssertLessThanOrEqual(banner.frame.maxY, table.frame.minY) }
+        shot("history-boundary-1-near-top")
+        menu("Top of Transcript")
+        let oldest = text("Earlier ledger answer 1:")
+        XCTAssertTrue(oldest.appears(timeout: 5), "the older page was not loaded ahead of the reader")
+        XCTAssertTrue(oldest.isHittable)
+        shot("history-boundary-2-preloaded")
+
+        app.terminate()
+        try readNearTop()
+        shot("history-boundary-3-before-crossing")
+        let older = text("Earlier ledger answer 8:")
+        try read(to: older)
+        XCTAssertTrue(older.isHittable)
+        shot("history-boundary-4-crossed")
     }
 
     func testRecordedTurnAndToolDurationsAreFrozenInHistory() {

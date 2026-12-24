@@ -76,10 +76,13 @@ use tokio::sync::{mpsc, oneshot};
 /// and its `partial` reply.
 /// 50: the `github_pr_summaries` host call.
 /// 51: `pasted` on a user input, the byte ranges the host may move to a file.
+/// 52: deferred tool results on snapshots and compact `history_page` requests.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 51;
+pub const WIRE: u32 = 52;
+
+pub const DEFERRED_TOOLS_WIRE: u32 = 52;
 
 pub const TIMING_WIRE: u32 = 42;
 
@@ -509,6 +512,89 @@ fn event_inputs(e: &mut AgentEvent, carry: &Carry) {
 /// How many bytes of wire lines these events come to, close enough to budget a page of history by.
 pub fn events_size(events: &[AgentEvent]) -> usize {
     events.iter().map(|e| serde_json::to_string(e).map_or(0, |s| s.len() + 16)).sum()
+}
+
+/// Charge for visible conversation, with a smaller charge for folded work and a bound on disk reads.
+pub fn conversation_size(events: &[AgentEvent]) -> usize {
+    events
+        .iter()
+        .map(|event| match event {
+            AgentEvent::Text(text) | AgentEvent::UserPrompt { text, .. } => text.len().max(1024),
+            AgentEvent::ToolEnd { output, .. } => 64 + output.text.len() / 256,
+            AgentEvent::BlockEnd => 0,
+            _ => 32 + events_size(std::slice::from_ref(event)) / 8,
+        })
+        .sum()
+}
+
+pub fn deferred_tool(output: &crate::tool::ToolOutput) -> Option<&str> {
+    output.details.as_ref()?.get("muDeferred")?.as_str()
+}
+
+/// Keep the facts used by folded rows. Presentations, charts and answers are conversation content.
+pub fn compact_tools(events: &mut [AgentEvent], mut store: impl FnMut(&str, crate::tool::ToolOutput) -> String) {
+    use crate::tool::{ToolMeta, ToolOutput};
+    let mut deferred = std::collections::HashSet::new();
+    for event in events.iter_mut() {
+        let AgentEvent::ToolEnd { id, name, output } = event else { continue };
+        if matches!(name.as_str(), "present" | "chart" | "ask") || output.text.is_empty() && output.display.is_none() {
+            continue;
+        }
+        // An old background launch note is not output, and a client needs its text to know the job.
+        if name == "bash"
+            && output.meta.is_none()
+            && !output.is_error
+            && output.text.len() <= 1024
+            && output.text.trim_start().starts_with("Started background job ")
+        {
+            continue;
+        }
+        let mut stub = ToolOutput::ok("");
+        stub.is_error = output.is_error;
+        stub.meta = output.meta.clone();
+        if let Some(ToolMeta::Bash(meta)) = &mut stub.meta {
+            meta.output_end = 0;
+        }
+        keep_text_facts(name, &output.text, &mut stub);
+        let token = store(id, std::mem::replace(output, stub));
+        output.details = Some(serde_json::json!({"muDeferred": token}));
+        deferred.insert(id.clone());
+    }
+    for event in events {
+        if let AgentEvent::ToolOutput { id, chunk } = event
+            && deferred.contains(id)
+        {
+            chunk.clear();
+        }
+    }
+}
+
+/// What a client reads from the text of a result stored without metadata, kept on its stub.
+fn keep_text_facts(name: &str, text: &str, stub: &mut crate::tool::ToolOutput) {
+    use crate::tool::{ReviewMeta, SearchMeta, ToolMeta};
+    let count = |what: &str, n| Some(ToolMeta::Search(SearchMeta { what: what.into(), n }));
+    // An image read's note is its facts, not a body.
+    let image = name == "read" && text.starts_with("Image: ") && !text.contains('\n') && text.len() <= 1024;
+    if image && !matches!(&stub.meta, Some(ToolMeta::File(f)) if f.image.is_some()) {
+        stub.text = text.to_string();
+        return;
+    }
+    // A read's first line is its header.
+    let lines = || text.lines().count().saturating_sub(1);
+    match (name, &mut stub.meta) {
+        ("review", meta @ None) => {
+            *meta = Some(ToolMeta::Review(ReviewMeta { needs_fixes: text.starts_with("## Review: NEEDS FIXES") }));
+        }
+        ("grep", meta @ None) => *meta = count("matches", text.lines().count()),
+        ("glob", meta @ None) => *meta = count("files", text.lines().count()),
+        ("read", meta @ None) => {
+            *meta = Some(ToolMeta::File(crate::tool::FileMeta { lines: Some(lines()), ..Default::default() }));
+        }
+        ("read", Some(ToolMeta::File(f))) if f.image.is_none() => {
+            f.lines.get_or_insert_with(lines);
+        }
+        _ => {}
+    }
 }
 
 /// Catch-up history: an older prompt's and result's images go as metadata only (their type and

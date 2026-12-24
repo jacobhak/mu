@@ -22,10 +22,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 51 | - |
+| - | wire | 52 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":51,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":52,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -33,6 +33,8 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
+
+Wire 52 lets `session_snapshot` and `history_page` (with `compact: true`) send `ToolEnd` summaries with `output.details.muDeferred` instead of result bodies. Read a `snapshot:` token on the same attachment with `session_snapshot {tool: token}`. For a stored entry use `history_page {session, upto: token, budget, tool: call_id}`. Both return the tool output. Live events are unchanged.
 
 Wire 51 adds optional `pasted` ranges (`[{start, end}]`) to a submitted prompt. Ranges are half-open UTF-8 byte offsets, in order and non-overlapping. The agent may replace large ranges with private session file references; older agents ignore the ranges and keep the text inline.
 

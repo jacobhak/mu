@@ -433,6 +433,37 @@ mod tests {
     }
 
     #[test]
+    fn a_held_back_old_result_classifies_as_the_full_one() {
+        use mu_base::events::AgentEvent;
+        let classify =
+            |name: &str, out: &ToolOutput| ToolKind::from_call(name, true, &json!({})).from_result(&json!({}), out);
+        let held = |name: &str, text: &str| {
+            let mut events = [AgentEvent::ToolEnd { id: "1".into(), name: name.into(), output: ToolOutput::ok(text) }];
+            mu_base::wire::compact_tools(&mut events, |_, _| "token".into());
+            let [AgentEvent::ToolEnd { output, .. }] = events else { unreachable!() };
+            output
+        };
+        for (name, text) in [("read", "p\na\nb"), ("grep", "a\nb"), ("glob", "a\nb\nc")] {
+            let stub = held(name, text);
+            assert!(mu_base::wire::deferred_tool(&stub).is_some() && stub.text.is_empty(), "{name}");
+            assert_eq!(classify(name, &stub), classify(name, &ToolOutput::ok(text)), "{name}");
+        }
+        let image = "Image: x.png (image/png, 16 bytes)";
+        assert_eq!(classify("read", &held("read", image)), classify("read", &ToolOutput::ok(image)));
+        for (verdict, expected) in [("NEEDS FIXES", true), ("PASS", false)] {
+            let stub = held("review", &format!("## Review: {verdict}\n- the finding"));
+            assert!(stub.text.is_empty());
+            assert!(
+                matches!(classify("review", &stub), ToolKind::Review { needs_fixes, .. } if needs_fixes == expected)
+            );
+        }
+        // The client reads the job from the launch note, so it is not held back.
+        let launch = "Started background job bg_8.";
+        let kept = held("bash", launch);
+        assert_eq!((kept.text.as_str(), mu_base::wire::deferred_tool(&kept)), (launch, None));
+    }
+
+    #[test]
     fn a_recorded_fact_wins_over_the_text() {
         let file = |lines, image| ToolMeta::File(FileMeta { path: "p".into(), lines, image, ..Default::default() });
         let out = with(file(Some(7), None), "p\nonly one line");

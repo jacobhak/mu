@@ -114,6 +114,12 @@ pub enum Action {
         upto: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// The output fetched for the row `id` while it waited on `token`.
+    ToolResult {
+        id: String,
+        token: String,
+        output: Box<mu_base::tool::ToolOutput>,
+    },
     Terminal {
         op: terminal::Op,
         reply: BranchReply<()>,
@@ -682,6 +688,46 @@ enum OpenCall {
     Running(Call),
 }
 
+/// The calls whose rows hold back their output, by token (call ids repeat across turns), and the bytes they take
+/// of the transcript's budget.
+#[derive(Default)]
+struct DeferredCalls {
+    calls: BTreeMap<String, Call>,
+    bytes: usize,
+}
+
+impl DeferredCalls {
+    fn weight(token: &str, call: &Call) -> usize {
+        token.len() + call.name.len() + call.args.to_string().len()
+    }
+
+    fn weigh(&self, token: &str) -> usize {
+        self.calls.get(token).map_or(0, |call| Self::weight(token, call))
+    }
+
+    fn insert(&mut self, token: String, call: Call) {
+        self.remove(&token);
+        self.bytes += Self::weight(&token, &call);
+        self.calls.insert(token, call);
+    }
+
+    fn remove(&mut self, token: &str) -> Option<Call> {
+        let call = self.calls.remove(token)?;
+        self.bytes -= Self::weight(token, &call);
+        Some(call)
+    }
+
+    fn append(&mut self, other: Self) {
+        for (token, call) in other.calls {
+            self.insert(token, call);
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Default)]
 struct Model {
     /// Stands for this client across connections.
@@ -757,6 +803,7 @@ struct Model {
     permissions: Option<PermissionMode>,
     /// The stored conversation goes on before the first row, up to this session entry.
     earlier: Option<String>,
+    deferred_calls: DeferredCalls,
     history_preview: Option<String>,
     /// The last turn failed or was aborted and nothing has run since.
     failed: bool,
@@ -1020,6 +1067,7 @@ impl Model {
         self.compacting = false;
         self.open = false;
         self.calls.clear();
+        self.deferred_calls.clear();
         self.missed.clear();
         self.received_snapshot = false;
         self.earlier = None;
@@ -1074,6 +1122,7 @@ impl Model {
         self.compacting = false;
         self.open = false;
         self.calls.clear();
+        self.deferred_calls.clear();
         self.missed.clear();
         self.offered.clear();
         self.requests.clear();
@@ -1247,6 +1296,11 @@ impl Model {
         let Some(i) = self.tool_index(id) else {
             return false;
         };
+        self.change_row(i, change);
+        true
+    }
+
+    fn change_row(&mut self, i: usize, change: impl FnOnce(&mut ToolRun)) {
         let row = &mut self.rows[i];
         self.bytes -= row.weight();
         if let Some(run) = row.tool.as_mut() {
@@ -1255,7 +1309,16 @@ impl Model {
         }
         self.bytes += row.weight();
         self.trim();
-        true
+    }
+
+    fn tool_result(&mut self, id: &str, token: &str, output: &mu_base::tool::ToolOutput) {
+        let waits = |r: &Row| r.tool.as_ref().is_some_and(|t| t.id == id && t.deferred.as_deref() == Some(token));
+        if self.ready
+            && let Some(i) = self.rows.iter().position(waits)
+            && let Some(call) = self.deferred_calls.remove(token)
+        {
+            self.change_row(i, |run| run.finish(&call, output));
+        }
     }
 
     fn timing_row(&mut self, role: &str, text: &str, started_ms: i64, duration_ms: u64) {
@@ -1295,8 +1358,11 @@ impl Model {
 
     fn trim(&mut self) {
         let mut drop = 0;
-        while self.rows.len() - drop > MAX_ROWS || self.bytes > TRANSCRIPT_BYTES {
+        while self.rows.len() - drop > MAX_ROWS || self.bytes + self.deferred_calls.bytes > TRANSCRIPT_BYTES {
             self.bytes -= self.rows[drop].weight();
+            if let Some(token) = self.rows[drop].tool.as_ref().and_then(|t| t.deferred.as_deref()) {
+                self.deferred_calls.remove(token);
+            }
             drop += 1;
         }
         for row in self.rows.drain(..drop) {
@@ -1472,6 +1538,10 @@ impl Model {
                 None
             }
             Action::LoadSnapshotPage { upto, reply } => self.request_snapshot(upto, reply),
+            Action::ToolResult { id, token, output } => {
+                self.tool_result(&id, &token, &output);
+                None
+            }
             Action::Terminal { op, reply } => return self.terminal_op(op, reply),
         };
         line.into_iter().collect()
@@ -1756,15 +1826,25 @@ impl Model {
             }
         }
         let stale = |r: &Row| r.tool.as_ref().is_some_and(|t| replaced.contains(&t.id));
-        let (count, bytes) = self.rows.iter().filter(|r| stale(r)).fold((0, 0), |(n, b), r| (n + 1, b + r.weight()));
-        if self.rows.len() - count + page.rows.len() >= MAX_ROWS || self.bytes - bytes + page.bytes > TRANSCRIPT_BYTES {
+        let (count, bytes, held) = self.rows.iter().filter(|r| stale(r)).fold((0, 0, 0), |(n, b, h), r| {
+            let token = r.tool.as_ref().and_then(|t| t.deferred.as_deref());
+            (n + 1, b + r.weight(), h + token.map_or(0, |t| self.deferred_calls.weigh(t)))
+        });
+        let total = self.bytes + self.deferred_calls.bytes - bytes - held + page.bytes + page.deferred_calls.bytes;
+        if self.rows.len() - count + page.rows.len() >= MAX_ROWS || total > TRANSCRIPT_BYTES {
             self.earlier = None;
             self.missed.clear();
             self.bytes += OLDER_NOT_SHOWN.len();
             self.rows.insert(0, Row::text("notice", OLDER_NOT_SHOWN));
             return;
         }
-        self.rows.retain(|r| !stale(r));
+        self.rows.retain(|r| {
+            let keep = !stale(r);
+            if !keep && let Some(token) = r.tool.as_ref().and_then(|t| t.deferred.as_deref()) {
+                self.deferred_calls.remove(token);
+            }
+            keep
+        });
         self.bytes = self.bytes - bytes + page.bytes;
         self.rows.splice(0..0, page.rows);
         self.trim_images();
@@ -1773,6 +1853,7 @@ impl Model {
                 self.calls.entry(id).or_insert(call);
             }
         }
+        self.deferred_calls.append(page.deferred_calls);
         self.earlier = earlier;
         if self.earlier.is_none() {
             self.missed.clear();
@@ -1970,6 +2051,7 @@ impl Model {
         self.bytes = 0;
         self.open = false;
         self.calls.clear();
+        self.deferred_calls.clear();
         self.missed.clear();
         self.note = None;
         self.earlier = page.earlier;
@@ -2269,6 +2351,9 @@ impl Model {
                     Some(OpenCall::Running(call) | OpenCall::Preparing { call, .. }) => call,
                     None => Call::unseen(&name),
                 };
+                if let Some(token) = mu_base::wire::deferred_tool(&output) {
+                    self.deferred_calls.insert(token.to_owned(), call.clone());
+                }
                 if !self.tool_update(&id, |run| run.finish(&call, &output)) {
                     let mut run = ToolRun::start(id.clone(), &call);
                     for e in self.missed.get(&id).into_iter().flatten() {
@@ -2914,6 +2999,94 @@ mod tests {
         assert_eq!(run.output, "one\ntwo\n");
         assert_eq!(s.rows.len(), 2);
         assert_eq!((s.rows[0].started_ms, s.rows[0].duration_ms), (Some(1000), Some(500)));
+    }
+
+    /// A finished command as a host that holds the output back sends it, its token `token`.
+    fn held_command(id: &str, command: &str, token: &str) -> Vec<AgentEvent> {
+        let mut events = vec![command_start(id, command), command_output(id, "streamed"), command_end(id, "full")];
+        mu_base::wire::compact_tools(&mut events, |_, _| token.into());
+        events
+    }
+
+    #[tokio::test]
+    async fn held_outputs_load_out_of_order_over_the_attachment_without_control() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(WIRE, None).await;
+        rig.agent.event(AgentEvent::Role { control: false, controller: None }).await;
+        // Call ids repeat across turns: the token is what tells the two rows apart.
+        let mut block = held_command("a", "make all", "snapshot:t1");
+        block.extend(held_command("a", "make check", "snapshot:t2"));
+        rig.agent.snapshot(vec![block], None).await;
+        rig.agent.wire(WireEvent::CaughtUp).await;
+        let s = rig.until(|s| s.ready).await;
+        let held: Vec<_> = s.rows.iter().filter_map(|r| r.tool.as_ref()).collect();
+        assert_eq!(
+            held.iter().map(|t| t.deferred.as_deref()).collect::<Vec<_>>(),
+            [Some("snapshot:t1"), Some("snapshot:t2")]
+        );
+        assert!(held.iter().all(|t| t.detail && t.output.is_empty() && t.status == ToolStatus::Done));
+
+        let mut asked = Vec::new();
+        let mut replies = Vec::new();
+        for token in ["snapshot:t1", "snapshot:t2"] {
+            let (reply, result) = oneshot::channel();
+            let call = crate::live_host::AttachedCall::ToolResult { token: token.into(), reply };
+            rig.act(Action::AttachedHost(call)).await;
+            let ClientLine::Host { id, call, args } = rig.agent.recv().await else { panic!("expected a request") };
+            assert_eq!((call.as_str(), args), (SNAPSHOT_PAGE, json!({ "tool": token })));
+            asked.push(id);
+            replies.push(result);
+        }
+        for i in [1, 0] {
+            let data = serde_json::to_value(mu_base::tool::ToolOutput::ok(format!("output {i}"))).unwrap();
+            rig.agent.send(AgentLine::HostReply { id: asked[i], result: Ok(data) }).await;
+        }
+        for result in replies {
+            within(result).await.unwrap().unwrap();
+        }
+
+        let loaded = |token: &str, text: &str| Action::ToolResult {
+            id: "a".into(),
+            token: token.into(),
+            output: Box::new(mu_base::tool::ToolOutput::ok(text)),
+        };
+        rig.act(loaded("snapshot:stale", "stale")).await;
+        rig.act(loaded("snapshot:t2", "second")).await;
+        let s = rig.until(|s| s.rows[1].tool.as_ref().is_some_and(|t| t.deferred.is_none())).await;
+        let tools: Vec<_> = s.rows.iter().filter_map(|r| r.tool.as_ref()).collect();
+        assert_eq!((tools[0].output.as_str(), tools[0].deferred.as_deref()), ("", Some("snapshot:t1")));
+        assert_eq!(tools[0].loaded_token, None);
+        assert_eq!((tools[1].output.as_str(), tools[1].title.as_str()), ("second", "make check"));
+        assert_eq!(tools[1].loaded_token.as_deref(), Some("snapshot:t2"));
+        rig.act(loaded("snapshot:t1", "first")).await;
+        let s = rig.until(|s| s.rows[0].tool.as_ref().is_some_and(|t| t.deferred.is_none())).await;
+        let tools: Vec<_> = s.rows.iter().filter_map(|r| r.tool.as_ref()).collect();
+        assert_eq!(tools[0].output, "first");
+        assert_eq!(
+            tools.iter().map(|t| t.loaded_token.as_deref()).collect::<Vec<_>>(),
+            [Some("snapshot:t1"), Some("snapshot:t2")]
+        );
+    }
+
+    #[test]
+    fn the_arguments_kept_for_held_outputs_count_against_the_transcript() {
+        let mut model = Model::new();
+        let args = json!({"pattern": "x", "path": "p".repeat(5 << 10)});
+        for i in 0..600 {
+            let mut events = vec![
+                AgentEvent::ToolStart { id: "a".into(), name: "grep".into(), args: args.clone(), builtin: true },
+                AgentEvent::ToolEnd { id: "a".into(), name: "grep".into(), output: mu_base::tool::ToolOutput::ok("x") },
+            ];
+            mu_base::wire::compact_tools(&mut events, |_, _| format!("snapshot:t{i}"));
+            for e in events {
+                model.event(e);
+            }
+        }
+        let held: Vec<_> = model.rows.iter().filter_map(|r| r.tool.as_ref()?.deferred.as_deref()).collect();
+        assert!(held.len() < 600 && held.len() * (5 << 10) <= TRANSCRIPT_BYTES, "{} rows held", held.len());
+        assert_eq!(held.last(), Some(&"snapshot:t599"));
+        assert!(model.bytes + model.deferred_calls.bytes <= TRANSCRIPT_BYTES);
+        assert_eq!(held.len(), model.deferred_calls.calls.len(), "a trimmed row's call is dropped with it");
     }
 
     #[tokio::test]

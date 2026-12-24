@@ -193,6 +193,26 @@ mod tests {
     }
 
     #[test]
+    fn sample_history_holds_a_tool_output_until_it_is_opened() {
+        let root = MobileClient::sample_workspace().unwrap();
+        let session = root.session_client().unwrap();
+        session.attach("history-audit".into(), false).unwrap();
+        until(&session, |s| s.ready);
+        session.load_earlier().unwrap();
+        let status =
+            |s: &Snapshot| s.rows.iter().filter_map(|r| r.tool.as_ref()).find(|t| t.id == "status").cloned().unwrap();
+        let held = status(&session.snapshot());
+        assert!(held.title.contains("git status") && held.detail && held.output.is_empty(), "{held:?}");
+
+        // The newer wc command has the same call ID, but cannot satisfy this request.
+        assert!(session.load_tool_result(held.id.clone(), "snapshot:expired".into()).is_err());
+        session.load_tool_result(held.id.clone(), held.deferred.unwrap()).unwrap();
+        let loaded = status(&session.snapshot());
+        assert!(loaded.output.contains("Archived command output"), "{}", loaded.output);
+        assert_eq!(loaded.deferred, None);
+    }
+
+    #[test]
     fn sample_supports_inspection_start_and_resume_without_a_real_host() {
         let root = MobileClient::sample_workspace().unwrap();
         let cwd = "/home/demo/code/notes-ios".to_owned();

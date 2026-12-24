@@ -76,6 +76,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     private let moreButton = UIButton(type: .system)
     private let copyButton = UIButton(type: .system)
     private let empty = UILabel.themed()
+    private let progress = UIActivityIndicatorView(style: .medium)
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -143,6 +144,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
             view.delegate = self
             view.accessibilityIdentifier = id
         }
+        progress.accessibilityLabel = "Loading tool output"
         empty.text = "No output"
         empty.font = MobileStyle.summary
         empty.adjustsFontForContentSizeCategory = true
@@ -182,7 +184,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         body.backgroundColor = .themeFill
         body.layer.cornerRadius = 8
         body.layer.cornerCurve = .continuous
-        for view in [inputCaption, inputText, outputCaption, outputText, empty, moreButton, copyButton] {
+        for view in [inputCaption, inputText, outputCaption, outputText, progress, empty, moreButton, copyButton] {
             body.addArrangedSubview(view)
         }
         body.setCustomSpacing(10, after: inputText)
@@ -327,7 +329,9 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         if !inputText.isHidden { inputText.attributedText = marked(input, font: codeFont, color: textColor, detail: true) }
         outputCaption.isHidden = !expanded || !hasOutput || input.isEmpty || command
         outputText.isHidden = !expanded || !hasOutput
-        empty.isHidden = !expanded || hasOutput || run.status == .running || command
+        let loading = expanded && run.deferred != nil
+        if loading { progress.startAnimating() } else { progress.stopAnimating() }
+        empty.isHidden = !expanded || hasOutput || run.status == .running || command || loading
         var lineFills: [(range: NSRange, color: UIColor)] = []
         if !outputText.isHidden {
             let prose = run.activity == "delegate" || run.activity == "wait" || severity == .error && !command
@@ -349,7 +353,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         moreButton.isHidden = !expanded || shown.hidden == 0
         moreButton.configuration?.title = "Show all \(Self.previewLines + shown.hidden) lines"
         copyButton.isHidden = !expanded || (!hasOutput && input.isEmpty)
-        detail.isHidden = !expanded || (inputText.isHidden && outputText.isHidden && empty.isHidden)
+        detail.isHidden = !expanded || (inputText.isHidden && outputText.isHidden && empty.isHidden && !loading)
 
         var label = "\(run.shownLabel), \(run.title)"
         if !state.isEmpty { label += ", \(state)" }

@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use mu_base::events::{AgentEvent, Timing};
 use mu_base::message::{Message, Usage};
+use mu_base::tool::ToolOutput;
 use mu_common::time::iso_ms;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -480,7 +481,7 @@ pub fn history_page(
     budget: usize,
     size: impl Fn(&[AgentEvent]) -> usize,
 ) -> Result<(Vec<AgentEvent>, Option<String>)> {
-    read_page(path, upto, budget, size, false)
+    read_page(path, upto, budget, size, false, false)
 }
 
 /// The same page as `history_page`, with completed timings and turn errors from the stored active chain.
@@ -490,7 +491,30 @@ pub fn timed_history_page(
     budget: usize,
     size: impl Fn(&[AgentEvent]) -> usize,
 ) -> Result<(Vec<AgentEvent>, Option<String>)> {
-    read_page(path, upto, budget, size, true)
+    read_page(path, upto, budget, size, true, false)
+}
+
+/// Budget by conversation and leave a reference to the stored entry in place of each tool result.
+pub fn compact_history_page(
+    path: &Path,
+    upto: Option<&str>,
+    budget: usize,
+    timings: bool,
+) -> Result<(Vec<AgentEvent>, Option<String>)> {
+    read_page(path, upto, budget, mu_base::wire::conversation_size, timings, true)
+}
+
+/// The result of the tool call `call` that the entry `entry` stores, `None` if it stores no such result.
+pub fn stored_tool_result(path: &Path, entry: &str, call: &str) -> Result<Option<ToolOutput>> {
+    with_index(path, |scan| {
+        let Some(&i) = scan.by_id.get(entry) else { return Ok(None) };
+        let mut rd = std::io::BufReader::new(File::open(path)?);
+        let (messages, _) = read_messages(&mut rd, &scan.index, &[i]);
+        Ok(mu_base::message::history_events(&messages).into_iter().find_map(|e| match e {
+            AgentEvent::ToolEnd { id, output, .. } if id == call => Some(output),
+            _ => None,
+        }))
+    })
 }
 
 fn page_end(index: &[Index], chain: &[usize], id: &str, timings: bool) -> usize {
@@ -509,6 +533,7 @@ fn read_page(
     budget: usize,
     size: impl Fn(&[AgentEvent]) -> usize,
     timings: bool,
+    compact: bool,
 ) -> Result<(Vec<AgentEvent>, Option<String>)> {
     with_index(path, |scan| {
         let chain = scan.chain();
@@ -541,7 +566,17 @@ fn read_page(
                 } else {
                     Vec::new()
                 };
-                let events = mu_base::message::events_of(messages, Some((ids, earlier.as_deref())), extras);
+                let mut events = mu_base::message::events_of(messages, Some((ids, earlier.as_deref())), extras);
+                if compact {
+                    // Call ids may repeat. Pair in message order, leaving synthetic results without an entry intact.
+                    let entries = messages.iter().zip(ids).filter(|(m, _)| matches!(m, Message::ToolResult { .. }));
+                    let ends = events.iter_mut().filter(|e| matches!(e, AgentEvent::ToolEnd { .. }));
+                    for (event, (_, entry)) in ends.zip(entries) {
+                        if !entry.is_empty() {
+                            mu_base::wire::compact_tools(std::slice::from_mut(event), |_, _| entry.clone());
+                        }
+                    }
+                }
                 return Ok((events, earlier));
             }
             want = want.saturating_mul(2);

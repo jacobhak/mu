@@ -277,7 +277,12 @@ struct OutlineBuilder {
         var out: [String] = []
         for (i, row) in rows.enumerated() {
             if let run = row.tool {
-                out.append("t:\(run.id)")
+                // Providers can reuse a call ID in different turns. Keep the entry identity after expansion.
+                if let token = run.deferred ?? run.loadedToken {
+                    out.append("history-tool:\(token)")
+                } else {
+                    out.append("t:\(run.id)")
+                }
             } else if row.role == "thinking" {
                 if i > 0, rows[i - 1].role == "thinking" { out.append(out[i - 1]) } else {
                     out.append("th:" + (i > 0 ? out[i - 1] : "start"))
