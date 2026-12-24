@@ -90,4 +90,32 @@ mkdir -p "$root/elsewhere/rust"
 ln -s "$root/elsewhere" "$GITHUB_WORKSPACE/ios"
 "$helper" restore ios
 [ ! -e "$root/elsewhere/rust/target" ]
+
+# ios-derived preserves Build/Intermediates.noindex and strips Build/Products.
+checkout derived
+mkdir -p "$GITHUB_WORKSPACE/ios/build/uitest-derived/Build/Intermediates.noindex" \
+  "$GITHUB_WORKSPACE/ios/build/uitest-derived/Build/Products"
+printf 'obj\n' > "$GITHUB_WORKSPACE/ios/build/uitest-derived/Build/Intermediates.noindex/a.o"
+printf 'stale\n' > "$GITHUB_WORKSPACE/ios/build/uitest-derived/Build/Products/MuSpike.app"
+"$helper" save ios-derived
+rm -rf "$root/derived/_work"
+checkout derived
+mkdir -p "$GITHUB_WORKSPACE/ios"
+"$helper" restore ios-derived
+[ "$(cat "$GITHUB_WORKSPACE/ios/build/uitest-derived/Build/Intermediates.noindex/a.o")" = obj ]
+[ ! -e "$GITHUB_WORKSPACE/ios/build/uitest-derived/Build/Products" ]
+
+# Offload jobs share a cache directory beside OFFLOAD_JOB_DIR without RUNNER_TEMP.
+unset RUNNER_TEMP GITHUB_WORKSPACE
+export OFFLOAD_JOB_DIR="$root/offload/offload-mu-11111111"
+export OFFLOAD_WORKDIR="$OFFLOAD_JOB_DIR/work"
+mkdir -p "$OFFLOAD_WORKDIR/ios/rust/target"
+printf 'warm\n' > "$OFFLOAD_WORKDIR/ios/rust/target/marker"
+"$helper" save ios
+export OFFLOAD_JOB_DIR="$root/offload/offload-mu-22222222"
+export OFFLOAD_WORKDIR="$OFFLOAD_JOB_DIR/work"
+mkdir -p "$OFFLOAD_WORKDIR/ios/rust"
+"$helper" restore ios
+[ "$(cat "$OFFLOAD_WORKDIR/ios/rust/target/marker")" = warm ]
+
 printf 'mac-target tests passed\n'

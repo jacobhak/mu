@@ -43,3 +43,20 @@ for status in 0 65; do
         diff -u <(printf '%s\n' "$expected") "$work/events"
     done
 done
+
+# MU_UITEST_SKIP_BUILD=1 skips build.sh and xcodebuild build-for-testing when running outside MU_UITEST_PHASE=run.
+cat >"$work/scripts/build.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "unexpected build.sh" >&2
+exit 99
+EOF
+chmod +x "$work/scripts/build.sh"
+xcodebuild() {
+    printf '%s\n' "$1" >>"$work/xcode_ops"
+    return 0
+}
+export -f xcodebuild
+: >"$work/xcode_ops"
+MU_UITEST_PHASE='' MU_UITEST_SKIP_BUILD=1 MAC_SIMULATOR_SLOT=1 MU_UITEST_REUSE_SIM=1 \
+    bash "$work/scripts/uitest.sh" iphone >/dev/null
+diff -u <(printf 'test-without-building\n') "$work/xcode_ops"
