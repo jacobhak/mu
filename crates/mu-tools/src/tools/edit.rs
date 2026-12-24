@@ -1,7 +1,7 @@
 use super::Tools;
 use super::uri::Scheme;
 use super::uri::physical;
-use crate::permissions::Gate;
+use crate::permissions::{APPROVAL_LINES, Gate};
 use async_trait::async_trait;
 use mu_base::tool::{CHANGE_TEXT_MAX, FileChange, FileMeta, ToolMeta, ToolOutput};
 use omp_edit::modes::hashline::input::{Patch, SplitOptions};
@@ -14,7 +14,8 @@ use omp_edit::{
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 pub struct Args {
@@ -28,6 +29,8 @@ pub(crate) struct Target {
     pub abs: Option<PathBuf>,
     /// An internal URL (`local://`), which stays inside mu's own pages.
     pub internal: bool,
+    /// Deletions require the exact path, never a symlink's destination.
+    pub exact: bool,
 }
 
 impl Args {
@@ -40,6 +43,49 @@ impl Args {
     pub(crate) fn authored(&self, t: &Tools) -> Vec<String> {
         self.targets(t).map(|v| v.into_iter().map(|x| x.authored).collect()).unwrap_or_default()
     }
+}
+
+const SLOPPY_DELETE: &str = "@@:delete ";
+
+struct Deletion {
+    authored: String,
+    absolute: PathBuf,
+}
+
+fn sloppy_deletions(mode: EditMode, input: &str, cwd: &Path) -> Result<Option<Vec<Deletion>>, String> {
+    if mode != EditMode::Sloppy || !input.lines().any(|line| line.starts_with("@@:delete")) {
+        return Ok(None);
+    }
+    if input.lines().count() > APPROVAL_LINES {
+        return Err(format!("Deletion batches must fit the {APPROVAL_LINES}-line approval preview."));
+    }
+    let mut paths = Vec::new();
+    for (i, line) in input.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let error = || {
+            format!(
+                "Line {}: a deletion-only edit takes one `@@:delete <path>` per line and no other operations. \
+                 Use a JSON-quoted path for a name with spaces. Nothing was changed.",
+                i + 1
+            )
+        };
+        let raw = line.strip_prefix(SLOPPY_DELETE).ok_or_else(error)?;
+        let path: String = if raw.starts_with('"') {
+            serde_json::from_str(raw).map_err(|_| error())?
+        } else if raw.contains(char::is_whitespace) {
+            return Err(error());
+        } else {
+            raw.into()
+        };
+        if path.contains("://")
+            || path.chars().any(char::is_control)
+            || matches!(path.rsplit('/').next(), Some("" | "." | ".."))
+        {
+            return Err(error());
+        }
+        let absolute = cwd.join(&path).components().collect();
+        paths.push(Deletion { authored: path, absolute });
+    }
+    Ok(Some(paths))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -191,6 +237,20 @@ pub fn is_hashline() -> bool {
     mode() == EditMode::Hashline
 }
 
+pub(super) fn description(mode: EditMode) -> String {
+    let desc = omp_edit::description(mode);
+    if mode == EditMode::Sloppy {
+        format!(
+            "{desc}\n\nTo delete whole files, send a standalone payload with one `@@:delete <path>` per line, \
+             starting at column zero. Use relative or absolute filesystem paths; JSON-quote names with spaces. \
+             Use direct paths to regular files (no symlinks or `..`) and at most {APPROVAL_LINES} lines. \
+             Do not mix deletions with other edit headers or text."
+        )
+    } else {
+        desc.into()
+    }
+}
+
 /// Writes the files an edit changes and keeps each file's text before and after. A file the
 /// payload did not name (omp-edit rebinds a section whose path is missing onto another file with the
 /// same tag) is written only where the gate would let a write of it run.
@@ -286,6 +346,39 @@ impl EditWriter for FsWriter {
     }
 }
 
+fn deletion_requests(policy: &PathPolicy, paths: Vec<Deletion>) -> EditResult<(Vec<WriteRequest>, HashSet<PathBuf>)> {
+    policy.enforce_write("", FileOp::Delete, None, &HashMap::new())?;
+    let mut requests = Vec::new();
+    let mut named = HashSet::new();
+    for Deletion { authored: display, absolute } in paths {
+        let failed = |e| werr(format!("Cannot delete {display:?}: {e}"));
+        if absolute.canonicalize().map_err(failed)? != absolute {
+            return Err(werr(format!("Cannot delete {display:?}: use a direct path without symlinks or `..`.")));
+        }
+        if !std::fs::symlink_metadata(&absolute).map_err(failed)?.is_file() {
+            return Err(werr(format!("Cannot delete {display:?}: not a regular file.")));
+        }
+        if !named.insert(absolute.clone()) {
+            return Err(werr(format!("Duplicate deletion target: {display:?}.")));
+        }
+        let mut head = Vec::new();
+        std::fs::File::open(&absolute).and_then(|file| file.take(1024).read_to_end(&mut head)).map_err(failed)?;
+        if let Some(message) = policy.auto_generated_message(&display, &head) {
+            return Err(werr(message));
+        }
+        requests.push(WriteRequest {
+            absolute,
+            display,
+            op: FileOp::Delete,
+            move_to: None,
+            content: None,
+            flush_lsp: false,
+            lsp_batch_id: None,
+        });
+    }
+    Ok((requests, named))
+}
+
 impl Tools {
     fn edit_policy(&self, plan: bool) -> PathPolicy {
         PathPolicy {
@@ -318,7 +411,13 @@ impl Tools {
         self.edit_targets_in(mode(), input)
     }
 
-    fn edit_targets_in(&self, mode: EditMode, input: &str) -> Result<Vec<Target>, String> {
+    pub(crate) fn edit_targets_in(&self, mode: EditMode, input: &str) -> Result<Vec<Target>, String> {
+        if let Some(paths) = sloppy_deletions(mode, input, &self.cwd)? {
+            return Ok(paths
+                .into_iter()
+                .map(|p| Target { abs: Some(p.absolute), internal: false, exact: true, authored: p.authored })
+                .collect());
+        }
         let authored: Vec<String> = if mode == EditMode::Sloppy {
             let engine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
             let args = ArgSnapshot { input: Some(input.to_string()), complete: true, ..Default::default() };
@@ -350,13 +449,43 @@ impl Tools {
                     let Location::Disk(p) = r.location;
                     p
                 });
-                Target { internal: policy.is_internal_url(&a), abs, authored: a }
+                Target { internal: policy.is_internal_url(&a), abs, exact: false, authored: a }
             })
             .collect())
     }
 
+    async fn delete_files(&self, policy: &PathPolicy, paths: Vec<Deletion>) -> ToolOutput {
+        let (requests, named) = match deletion_requests(policy, paths) {
+            Ok(prepared) => prepared,
+            Err(e) => return ToolOutput::err(e.to_string()),
+        };
+        let writer = FsWriter::new(named, self.permissions.gate(&self.cwd));
+        let mut out = ToolOutput::ok("");
+        let mut lines = Vec::new();
+        for request in requests {
+            let absolute = request.absolute.clone();
+            let display = request.display.clone();
+            let result =
+                if physical(&absolute) == absolute && std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.is_file()) {
+                    writer.write(request).await
+                } else {
+                    Err(werr(format!("Cannot delete {display:?}: target changed before deletion.")))
+                };
+            if let Err(e) = result {
+                lines.push(e.to_string());
+                out.is_error = true;
+                break;
+            }
+            self.edit_store.invalidate(&Location::Disk(absolute));
+            lines.push(format!("Deleted {display}"));
+        }
+        out.text = lines.join("\n");
+        out.changes = writer.changes.into_inner().unwrap_or_default();
+        out
+    }
+
     pub async fn edit(&self, a: Args, plan: bool) -> ToolOutput {
-        let mut out = self.edit_files(a, plan).await;
+        let mut out = self.edit_files_in(mode(), &a.input, plan).await;
         if self.tool_arm.get() == Some(mu_base::config::ToolArm::Shell) {
             // omp-edit's own message names a tool this arm does not offer.
             out.text = out.text.replace("Use the write tool to create new files.", SHELL_ARM_NEW_FILE);
@@ -364,20 +493,25 @@ impl Tools {
         out
     }
 
-    async fn edit_files(&self, a: Args, plan: bool) -> ToolOutput {
-        if let Some(refusal) = refuse_malformed(mode(), &a.input) {
+    async fn edit_files_in(&self, mode: EditMode, input: &str, plan: bool) -> ToolOutput {
+        let policy = self.edit_policy(plan);
+        match sloppy_deletions(mode, input, &self.cwd) {
+            Ok(Some(paths)) => return self.delete_files(&policy, paths).await,
+            Err(e) => return ToolOutput::err(e),
+            Ok(None) => {}
+        }
+        if let Some(refusal) = refuse_malformed(mode, input) {
             return refusal;
         }
-        let policy = self.edit_policy(plan);
-        let named: HashSet<PathBuf> = self
-            .edit_targets(&a.input)
+        let named = self
+            .edit_targets_in(mode, input)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|t| t.abs)
             .map(|p| physical(&p))
             .collect();
         let cfg = SessionConfig {
-            mode: mode(),
+            mode,
             policy,
             allow_fuzzy: true,
             fuzzy_threshold: 0.95,
@@ -386,7 +520,7 @@ impl Tools {
             raw_input: false,
         };
         let mut s = Session::new(cfg, self.edit_store.clone());
-        s.set_args_json(&json!({"input": a.input}).to_string());
+        s.set_args_json(&json!({"input": input}).to_string());
         s.finish();
         for url in s.begin_apply_url_targets() {
             let r = self.url_resolution(&url);
@@ -449,6 +583,137 @@ mod tests {
             assert_eq!(abs(&update, EditMode::Sloppy), [some("/work/a.txt"), some("/abs/b.txt")], "{update}");
         }
         assert!(t.edit_targets_in(EditMode::Hashline, "[local://plan.md#1A2B]\nPUT 1:\n+x").unwrap()[0].internal);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sloppy_deletion_removes_exact_files_and_reports_changes() {
+        let d = mu_testutil::tmp();
+        let t = tools_in(d.path());
+        let first = d.path().join("[keep#A1B2]");
+        let second = d.path().join("name with spaces.txt ");
+        let untouched = d.path().join("keep");
+        for (path, text) in [(&first, "first\n"), (&second, "second\n"), (&untouched, "untouched\n")] {
+            std::fs::write(path, text).unwrap();
+        }
+        let input = format!("@@:delete [keep#A1B2]\n@@:delete {}", json!(second));
+        let out = t.edit_files_in(EditMode::Sloppy, &input, false).await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(!first.exists() && !second.exists());
+        assert!(out.meta.is_none(), "a deleted file cannot be previewed");
+        assert_eq!(std::fs::read_to_string(&untouched).unwrap(), "untouched\n");
+        assert_eq!(
+            out.changes,
+            [
+                FileChange { path: first, old: Some("first\n".into()), new: None },
+                FileChange { path: second, old: Some("second\n".into()), new: None },
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sloppy_deletion_refuses_malformed_mixed_or_missing_targets_before_writing() {
+        let d = mu_testutil::tmp();
+        let t = tools_in(d.path());
+        let first = d.path().join("first.txt");
+        let other = d.path().join("other.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        for input in [
+            "@@:delete first.txt\n@@:delete",
+            "@@:delete first.txt\n@@:delete\tother.txt",
+            "@@:delete first.txt\n@@:delete \"other.txt",
+            "@@:delete first.txt\n@@:delete other.txt extra",
+            r#"@@:delete "first.txt\n@@:delete other.txt""#,
+            "@@:open other.txt\n@@:find\nother\n@@:rep\nupdated\n@@:delete first.txt",
+            "@@:delete first.txt\n*** Delete File: other.txt",
+            "@@:delete first.txt\n@@:delete missing/other.txt",
+            "@@:delete first.txt\n@@:delete ./first.txt",
+            "@@:delete first.txt\n@@:delete local://other.txt",
+        ] {
+            let out = t.edit_files_in(EditMode::Sloppy, input, false).await;
+            assert!(out.is_error, "{input:?}: {}", out.text);
+            assert!(out.changes.is_empty(), "{input:?}");
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "first\n", "{input:?}");
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), "other\n", "{input:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sloppy_deletion_keeps_plan_and_target_guards() {
+        let d = mu_testutil::tmp();
+        let t = tools_in(d.path());
+        let file = d.path().join("keep.txt");
+        let link = d.path().join("link.txt");
+        std::fs::write(&file, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        let generated = d.path().join("guard.go");
+        std::fs::write(&generated, "// Code generated by protoc. DO NOT EDIT.\npackage guard\n").unwrap();
+        for (input, plan, error) in [
+            ("@@:delete keep.txt", true, "Plan mode"),
+            ("@@:delete keep.txt\n@@:delete dir", false, "not a regular file"),
+            ("@@:delete keep.txt\n@@:delete link.txt", false, "direct path"),
+            ("@@:delete keep.txt\n@@:delete guard.go", false, "automatically generated"),
+        ] {
+            let out = t.edit_files_in(EditMode::Sloppy, input, plan).await;
+            assert!(out.is_error && out.text.contains(error), "{}", out.text);
+            assert!(out.changes.is_empty());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep\n");
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(generated.exists());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sloppy_deletion_header_can_still_be_written_as_escaped_text() {
+        let d = mu_testutil::tmp();
+        let t = tools_in(d.path());
+        let note = d.path().join("note.txt");
+        let keep = d.path().join("keep.txt");
+        std::fs::write(&note, "before text\n").unwrap();
+        std::fs::write(&keep, "keep\n").unwrap();
+        let input = "@@:open note.txt\n@@:find\nbefore text\n@@:rep\n\\@@:delete keep.txt";
+        let out = t.edit_files_in(EditMode::Sloppy, input, false).await;
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "@@:delete keep.txt\n");
+        assert!(keep.exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sloppy_deletion_rejects_a_parent_redirected_after_classification() {
+        let d = mu_testutil::tmp();
+        let cwd = d.path().join("work");
+        let outside = d.path().join("other");
+        let parent = cwd.join("dir");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(cwd.join("first"), "first").unwrap();
+        std::fs::write(parent.join("file"), "inside").unwrap();
+        std::fs::write(outside.join("file"), "outside").unwrap();
+        let t = tools_in(&cwd);
+        let input = "@@:delete first\n@@:delete dir/file";
+        let targets = t.edit_targets_in(EditMode::Sloppy, input).unwrap();
+        assert_eq!(targets[1].abs, Some(parent.join("file")));
+        std::fs::rename(&parent, cwd.join("old")).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+        let out = t.edit_files_in(EditMode::Sloppy, input, false).await;
+        assert!(out.is_error, "{}", out.text);
+        assert!(cwd.join("first").exists());
+        assert!(outside.join("file").exists());
+        assert!(cwd.join("old/file").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sloppy_deletion_cannot_hide_a_target_below_the_approval_preview() {
+        let d = mu_testutil::tmp();
+        let t = tools_in(d.path());
+        std::fs::write(d.path().join("first"), "first").unwrap();
+        std::fs::write(d.path().join("second"), "second").unwrap();
+        let input = format!("@@:delete first{}@@:delete second", "\n".repeat(40));
+        let out = t.edit_files_in(EditMode::Sloppy, &input, false).await;
+        assert!(out.is_error, "{}", out.text);
+        assert!(d.path().join("first").exists());
+        assert!(d.path().join("second").exists());
     }
 
     #[tokio::test(flavor = "current_thread")]

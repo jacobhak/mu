@@ -149,21 +149,21 @@ impl server::Handler for Handler {
 }
 
 #[cfg(test)]
+pub(crate) fn until(client: &MobileClient, ready: impl Fn(&crate::Snapshot) -> bool) -> crate::Snapshot {
+    let mut view = client.state.lock().unwrap().session.as_ref().unwrap().view.clone();
+    client.runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(8), view.wait_for(ready))
+            .await
+            .expect("sample did not advance")
+            .expect("sample disconnected")
+            .clone()
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Snapshot, wire::ReplyChoice};
-    use std::time::Duration;
-
-    fn until(client: &MobileClient, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
-        let mut view = client.state.lock().unwrap().session.as_ref().unwrap().view.clone();
-        client.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(8), view.wait_for(ready))
-                .await
-                .expect("sample did not advance")
-                .expect("sample disconnected")
-                .clone()
-        })
-    }
 
     #[test]
     fn sample_settings_read_the_device_and_host_through_one_guarded_channel() {

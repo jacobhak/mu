@@ -195,7 +195,8 @@ fn a_pull_request_says_what_can_be_done_with_it() {
     assert_eq!(blocked.actions.merge_blocked.as_deref(), Some("Blocked: required reviews or checks"));
     assert_eq!(blocked.checks[0].job_id, Some(9001));
     assert_eq!(blocked.checks[1].job_id, None);
-    assert!(h.github_check_log(REPO.into(), 9001).unwrap().log.contains("page_after_insert"));
+    let log = h.github_check_log(REPO.into(), 9001).unwrap();
+    assert!(log.truncated && log.log.contains("page_after_insert"));
 }
 
 #[test]
@@ -207,6 +208,10 @@ fn a_diff_can_be_scoped_and_files_marked_viewed() {
     };
     assert_eq!(names(Some(PrDiffScope::Commit { sha: "a1b2c3d4e5f6".into() })), ["tests/orders_page.rs"]);
     assert_eq!(names(None).len(), 3);
+    let since = h.github_pull_request(REPO.into(), 318).unwrap();
+    let base = since.last_review_commit.unwrap();
+    let scope = PrDiffScope::Compare { base, head: since.summary.head_sha };
+    assert_eq!(names(Some(scope)), ["tests/orders_page.rs"]);
     let viewed = |path: &str| {
         let files = h.github_viewed_files(REPO.into(), 318).unwrap();
         files.into_iter().find(|f| f.path == path).unwrap().state
@@ -223,6 +228,10 @@ fn managing_writes_show_after_a_refresh() {
     let head = |n| h.github_pull_request(REPO.into(), n).unwrap().summary.head_sha;
     let act = |n, w| write(&h, n, Some(&head(n)), w, true).unwrap();
     act(305, GithubWrite::Edit { title: "Retry webhooks".into(), body: "b".into() });
+    let blank = GithubWrite::Edit { title: " ".into(), body: "b".into() };
+    assert!(write(&h, 305, None, blank, false).is_err());
+    act(305, GithubWrite::EditComment { id: 2, body: "Backoff doubles each time.".into() });
+    assert_eq!(h.github_pull_request(REPO.into(), 305).unwrap().comments[0].body, "Backoff doubles each time.");
     act(305, GithubWrite::DeleteComment { id: 2 });
     act(305, GithubWrite::DismissReview { review: 501, message: "outdated".into() });
     act(318, GithubWrite::RerunFailedChecks);
@@ -242,11 +251,23 @@ fn managing_writes_show_after_a_refresh() {
 }
 
 #[test]
+fn a_closed_pull_request_can_be_reopened() {
+    let h = host();
+    let read = || h.github_pull_request(REPO.into(), 318).unwrap();
+    write(&h, 318, None, GithubWrite::Close, true).unwrap();
+    let closed = read();
+    assert_eq!((closed.summary.status, closed.actions.can_reopen), (PrStatus::Closed, true));
+    write(&h, 318, None, GithubWrite::Reopen, true).unwrap();
+    assert_eq!(read().summary.status, PrStatus::Open);
+}
+
+#[test]
 fn a_stack_merges_together() {
     let h = host();
     let stack = h.github_stack(REPO.into(), 322).unwrap();
     assert_eq!(stack.members.iter().map(|m| m.row.number).collect::<Vec<_>>(), [321, 322]);
     assert_eq!(stack.rebase_number, Some(321));
+    assert!(stack.rebase_prompt.as_deref().unwrap().contains("Rebase the stack #321"));
     let steps: Vec<_> =
         stack.members.iter().map(|m| PrStackStep { number: m.row.number, head_sha: m.row.head_sha.clone() }).collect();
     let head = steps[1].head_sha.clone();

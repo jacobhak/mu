@@ -72,7 +72,7 @@ assert_paths "mcp-http triggers core and bundle" \
   "core=true gui=false gui_ui=false bundle=true scripts=false iphone=false iphone_rust=false" \
   "plugins/mcp-http/src/main.rs"
 
-for path in ios/App/Sources/App.swift ios/UITests/ConversationFlowUITests.swift ios/Debug.xcconfig \
+for path in ios/App/Sources/App.swift ios/Tests/DevicePreferencesTests.swift ios/UITests/ConversationFlowUITests.swift ios/Debug.xcconfig \
   ios/MuSpike.xcodeproj/project.pbxproj docs/design/ios-actions.md; do
   assert_paths "$path" "core=false gui=false gui_ui=false bundle=false scripts=false iphone=true iphone_rust=false" "$path"
 done

@@ -43,14 +43,7 @@ final class RealHostUITests: XCTestCase {
         search.tap()
         search.typeText("opus-5-5")
         let choice = app.cells["pick-anthropic/claude-opus-5-5"]
-        defer {
-            if ProcessInfo.processInfo.environment["MU_SKIP_SHOTS"] != "1" {
-                let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-                shot.name = "model-journey"
-                shot.lifetime = .keepAlways
-                add(shot)
-            }
-        }
+        defer { shot("model-journey") }
         XCTAssertTrue(choice.waitForExistence(timeout: 15), "The host model catalogue must not depend on access to the agent's directory")
         choice.tap()
         XCTAssertTrue(app.tables["picker"].waitForNonExistence(timeout: 10))
@@ -67,12 +60,7 @@ final class RealHostUITests: XCTestCase {
         app.launchArguments = []
         connect(question: true)
         XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 15), "Mid-turn image: \(image.label)")
-        if env["MU_SKIP_SHOTS"] != "1" {
-            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "mid-turn-image"
-            shot.lifetime = .keepAlways
-            add(shot)
-        }
+        shot("mid-turn-image")
         app.buttons["showPending"].tap()
         app.buttons["option-0-0"].tap()
         app.buttons["submitRequest"].tap()

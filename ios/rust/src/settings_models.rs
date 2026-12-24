@@ -410,6 +410,11 @@ mod tests {
         let scout = role(&channel, "scout");
         assert!(scout.value.is_none() && scout.failover.is_empty());
 
+        for chain in [&["demo/mini", "lab/model-09"][..], &["lab/model-09", "demo/mini"], &["lab/model-09"]] {
+            channel.models_save_role("main".into(), save("default", Some("demo/standard:medium"), chain)).unwrap();
+            assert_eq!(role(&channel, "default").failover, chain);
+        }
+
         assert!(
             err(channel.models_save_role("main".into(), save("scout", Some("demo/mini"), &["@smol"])))
                 .contains("concrete provider/model")
@@ -427,6 +432,9 @@ mod tests {
     #[test]
     fn sample_custom_roles_are_created_edited_and_removed() {
         let channel = channel();
+        assert!(!models_valid_name("9lives".into()) && models_valid_name("reviewer".into()));
+        let unsaved = models_unsaved_role("reviewer".into());
+        assert!(unsaved.custom && unsaved.value.is_none() && unsaved.failover.is_empty());
         let mut review = save("reviewer", Some("lab/model-07"), &[]);
         review.custom = true;
         review.description = Some("  Checks diffs  ".into());

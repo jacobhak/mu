@@ -40,23 +40,27 @@ if [[ ${MU_UITEST_PHASE:-} != run ]]; then
 fi
 
 if [[ $# -gt 0 ]]; then shift; fi
-if [[ $out = build/uitest-ipad && $# = 0 ]]; then
-    set -- TabletWorkspaceUITests ReviewFeedbackUITests SupervisionUITests \
-        ConversationFlowUITests/testFourBackgroundJobsStayCompact \
-        ComposerDecisionsUITests/testModelSheetSearchesTheWholeCatalogueAndSwitches \
-        ComposerDecisionsUITests/testSeveralQuestionsAreAnsweredInTheirOwnSheet \
-        ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard \
-        ComposerDecisionsUITests/testPlanReviewOpensInFullAndApproves
-fi
 if [[ ${MU_UITEST_PARALLEL:-0} -gt 1 ]]; then
     filters=(-parallel-testing-enabled YES -parallel-testing-worker-count "$MU_UITEST_PARALLEL")
 else
     filters=(-parallel-testing-enabled NO)
 fi
+if [[ $# = 0 ]]; then
+    if [[ $out = build/uitest-ipad ]]; then
+        set -- TabletWorkspaceUITests LayoutUITests/testPreviewStaysInTheReadingColumn \
+            LayoutUITests/testHostActionsLeaveRoomForTheListTitle \
+            ConversationFlowArtifactsUITests/testWideScreenshotThumbnailUsesActualAspect
+    else
+        filters+=(-skip-testing:MuSpikeUITests/TabletWorkspaceUITests)
+        if [[ -z ${TEST_RUNNER_MU_REAL_HOST:-} ]]; then
+            filters+=(-skip-testing:MuSpikeUITests/RealHostUITests)
+        fi
+    fi
+fi
 for test in "$@"; do filters+=("-only-testing:MuSpikeUITests/$test"); done
 
 rm -rf "$out"
-mkdir -p "$out/screenshots"
+mkdir -p "$out"
 if [[ ${MU_UITEST_REUSE_SIM:-0} == 1 ]]; then
     sim_name="mu-ios-uitest-${device// /-}"
     udid=$(xcrun simctl list devices available -j | jq -r --arg name "$sim_name" '
@@ -76,9 +80,7 @@ if [[ ${MU_UITEST_PARALLEL:-0} -le 1 ]]; then
     xcrun simctl bootstatus "$udid" -b >/dev/null
 fi
 
-if [[ ${MU_UITEST_SKIP_SHOTS:-0} == 1 ]]; then
-    export TEST_RUNNER_MU_SKIP_SHOTS=1
-fi
+export TEST_RUNNER_MU_SHOTS=${MU_UITEST_SHOTS:-0}
 
 rc=0
 xcodebuild test-without-building -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
@@ -95,7 +97,8 @@ if ((rc != 0)); then
         jq -r '.testFailures[] | "\(.testIdentifierString): \(.failureText)"' || true
 fi
 
-if [[ ${MU_UITEST_SKIP_SHOTS:-0} != 1 ]]; then
+if [[ $TEST_RUNNER_MU_SHOTS == 1 ]]; then
+    mkdir -p "$out/screenshots"
     xcrun xcresulttool export attachments --path "$out/MuSpikeUITests.xcresult" --output-path "$out/attachments" >/dev/null || true
     if [[ -f $out/attachments/manifest.json ]]; then
         jq -r '.. | objects | select((.exportedFileName // "") | endswith(".png")) | "\(.exportedFileName)\t\(.suggestedHumanReadableName)"' \

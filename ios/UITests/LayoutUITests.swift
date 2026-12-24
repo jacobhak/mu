@@ -8,12 +8,7 @@ final class LayoutUITests: XCTestCase {
     }
 
     override func tearDown() {
-        if ProcessInfo.processInfo.environment["MU_SKIP_SHOTS"] != "1" || testRun?.hasSucceeded == false {
-            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = name
-            shot.lifetime = .keepAlways
-            add(shot)
-        }
+        shot(name, onFailure: testRun?.hasSucceeded == false)
         super.tearDown()
     }
 

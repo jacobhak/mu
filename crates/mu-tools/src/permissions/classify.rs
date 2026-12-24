@@ -4,6 +4,7 @@ use super::Access;
 use super::bash::{BashAnalysis, analyze};
 use super::verdict::{Gate, Subject};
 use crate::tools::Tools;
+use crate::tools::edit::Target;
 use crate::tools::uri::physical;
 use mu_base::permissions::Capability;
 use serde_json::Value;
@@ -146,13 +147,7 @@ fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Optio
     if name == "edit" {
         let a: crate::tools::edit::Args = serde_json::from_value(args.clone()).map_err(|_| ())?;
         let targets = a.targets(tools).unwrap_or_default();
-        for t in targets {
-            call.subjects.push(match t.abs {
-                Some(abs) if !t.internal => gate.write_subject(name, &physical(&abs)),
-                // Internal pages stay inside mu's own; omp-edit refuses a target it cannot resolve.
-                _ => Subject::new(name, t.authored, Capability::ReadProject),
-            });
-        }
+        call.subjects.extend(targets.into_iter().map(|target| edit_subject(gate, target)));
         if call.subjects.is_empty() {
             // A payload that names no target we can read is one the editor may read differently.
             call.subjects.push(Subject { no_allow: true, ..Subject::new(name, "", Capability::Exec) });
@@ -203,6 +198,15 @@ fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Optio
     Ok(None)
 }
 
+fn edit_subject(gate: &Gate, target: Target) -> Subject {
+    match target.abs {
+        Some(abs) if target.exact => gate.write_subject("edit", &abs),
+        Some(abs) if !target.internal => gate.write_subject("edit", &physical(&abs)),
+        // Internal pages stay inside mu's own; omp-edit refuses a target it cannot resolve.
+        _ => Subject::new("edit", target.authored, Capability::ReadProject),
+    }
+}
+
 /// The file a word of a bash command names, from the directory the command runs in.
 pub(super) fn place(dir: &Path, word: &str) -> PathBuf {
     physical(&if Path::new(word).is_absolute() { PathBuf::from(word) } else { dir.join(word) })
@@ -226,6 +230,38 @@ pub(super) fn word_outside(gate: &Gate, dir: &Path, a: &BashAnalysis, i: usize, 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sloppy_deletion_permission_uses_every_targets_physical_path() {
+        use super::super::{Permissions, verdict::Outcome};
+        use mu_base::config::MuPermissions;
+        use mu_base::permissions::{Action, PermissionMode, Rule, RuleSet};
+
+        let root = mu_testutil::tmp();
+        let outside = mu_testutil::tmp();
+        let protected = outside.path().join("keep this.txt");
+        std::fs::write(&protected, "protected\n").unwrap();
+        let mut tools = Tools::for_test();
+        tools.cwd = root.path().to_path_buf();
+        let p = Permissions::new(&MuPermissions {
+            mode: PermissionMode::Edits,
+            readonly_bash: true,
+            rules: RuleSet(vec![(
+                "edit".into(),
+                Rule { pattern: protected.display().to_string(), action: Action::Deny },
+            )]),
+        });
+        let gate = p.gate(&tools.cwd);
+        let input = format!("@@:delete inside.txt\n@@:delete {}", json!(protected));
+        let targets = tools.edit_targets_in(omp_edit::EditMode::Sloppy, &input).unwrap();
+        let subjects = targets.into_iter().map(|target| edit_subject(&gate, target)).collect::<Vec<_>>();
+        assert_eq!(subjects.len(), 2);
+        assert_eq!(subjects[0].needs, Capability::WriteProject);
+        assert_eq!(subjects[1].needs, Capability::Exec);
+        assert_eq!(subjects[1].abs.as_deref(), protected.to_str());
+        assert!(matches!(gate.decide(&subjects[..1]).0, Outcome::Allow));
+        assert!(matches!(gate.decide(&subjects).0, Outcome::Deny(hit) if hit.subject == 1));
+    }
 
     #[test]
     fn the_commands_a_shell_arm_scout_is_told_to_use_are_read_only() {

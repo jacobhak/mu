@@ -1,33 +1,6 @@
 import UIKit
 
 @MainActor
-private enum NotificationSetting: String {
-    case waitingAlerts = "deviceWaitingAlerts"
-    case finishedAlerts = "deviceFinishedAlerts"
-    case waitingHaptics = "deviceWaitingHaptics"
-    case finishedHaptics = "deviceFinishedHaptics"
-
-    var title: String {
-        switch self {
-        case .waitingAlerts, .waitingHaptics: return "Agent needs you"
-        case .finishedAlerts, .finishedHaptics: return "Agent finishes a turn"
-        }
-    }
-
-    private var key: String { "mu.device.notifications.\(rawValue)" }
-
-    var enabled: Bool {
-        get {
-            DevicePreferences.defaults.object(forKey: key) as? Bool ?? (self == .waitingAlerts || self == .waitingHaptics)
-        }
-        nonmutating set {
-            DevicePreferences.defaults.set(newValue, forKey: key)
-            DevicePreferences.didChange()
-        }
-    }
-}
-
-@MainActor
 func makeNotificationSettings() -> UIViewController { NotificationSettingsController() }
 
 private final class NotificationSettingsController: ThemedTableViewController {
@@ -88,14 +61,9 @@ private final class NotificationSettingsController: ThemedTableViewController {
     }
 }
 
-@MainActor
-enum AgentNotification {
-    case waiting, finished
-
-    var showsBanner: Bool { (self == .waiting ? NotificationSetting.waitingAlerts : .finishedAlerts).enabled }
-
+extension AgentNotification {
     func playHaptic() {
-        guard (self == .waiting ? NotificationSetting.waitingHaptics : .finishedHaptics).enabled else { return }
+        guard playsHaptic() else { return }
         if self == .waiting {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
         } else {

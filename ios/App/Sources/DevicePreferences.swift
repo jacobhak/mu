@@ -1,57 +1,11 @@
 import UIKit
 
-enum DevicePreferences {
-    static let defaults: UserDefaults = {
-        #if DEBUG
-        let args = ProcessInfo.processInfo.arguments
-        if let flag = args.firstIndex(of: "-mu-device-test-suite"), flag + 1 < args.count,
-           let suite = UserDefaults(suiteName: args[flag + 1]) {
-            return suite
-        }
-        #endif
-        return .standard
-    }()
-
-    static let changed = Notification.Name("mu.device.preferences.changed")
-
-    @MainActor static func didChange() {
-        NotificationCenter.default.post(name: changed, object: nil)
-    }
-}
-
 @MainActor
 enum TranscriptDefaults {
     static var depth: FoldDepth {
         get { FoldDepth(rawValue: DevicePreferences.defaults.integer(forKey: "mu.device.foldDepth")) ?? .compact }
         set {
             DevicePreferences.defaults.set(newValue.rawValue, forKey: "mu.device.foldDepth")
-            DevicePreferences.didChange()
-        }
-    }
-}
-
-@MainActor
-enum TranscriptSetting: String, CaseIterable {
-    case showThinking, showProject, showModel, showThinkingLevel, showMode
-
-    var title: String {
-        switch self {
-        case .showThinking: "Show thinking separately"
-        case .showProject: "Project in conversation header"
-        case .showModel: "Model name"
-        case .showThinkingLevel: "Thinking level"
-        case .showMode: "Active mode"
-        }
-    }
-
-
-    private var key: String { "mu.device.\(rawValue)" }
-    var identifier: String { "device" + rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
-
-    var enabled: Bool {
-        get { DevicePreferences.defaults.object(forKey: key) as? Bool ?? (self != .showThinking) }
-        nonmutating set {
-            DevicePreferences.defaults.set(newValue, forKey: key)
             DevicePreferences.didChange()
         }
     }

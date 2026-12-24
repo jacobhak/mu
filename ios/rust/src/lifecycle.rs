@@ -665,6 +665,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_sample_agent_moves_to_recent_and_resumes_and_a_refused_restart_keeps_the_agent() {
+        let root = MobileClient::sample_workspace().unwrap();
+        let live = root.agent_overview().unwrap().agents;
+        let find = |id: &str| live.iter().find(|a| a.id == id).unwrap().clone();
+        let (waiting, stopped) = (find("notes-sync"), find("release-docs"));
+
+        let error = root.restart_agent(waiting.id.clone()).unwrap_err().to_string();
+        assert!(error.contains("waits for an answer"), "{error}");
+        assert!(root.agent_overview().unwrap().agents.contains(&waiting));
+
+        root.stop_agent(stopped.id.clone()).unwrap();
+        let listed = root.with_recent(root.agent_overview().unwrap(), vec![stopped.cwd.clone()]).unwrap();
+        assert!(listed.agents.iter().all(|a| a.id != stopped.id));
+        let ended = listed.ended.into_iter().find(|e| e.id == stopped.id).unwrap();
+        assert_eq!(root.resume_session(ended.path, ended.cwd).unwrap().id, stopped.id);
+        assert!(root.agent_overview().unwrap().agents.iter().any(|a| a.id == stopped.id && a.title == stopped.title));
+    }
+
+    #[test]
+    fn the_sample_archive_finds_and_resumes_a_session_older_than_the_first_page() {
+        let root = MobileClient::sample_workspace().unwrap();
+        let first = root.session_archive(String::new(), None).unwrap().unwrap();
+        assert!(first.next_cursor.is_some() && first.rows.iter().all(|r| r.id != "archive-ledger-v1"));
+        let found = root.session_archive("reconcile ArchiveLab".into(), None).unwrap().unwrap().rows;
+        assert_eq!(found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["archive-ledger-v1"]);
+        let resumed = root.resume_session(found[0].path.clone(), found[0].cwd.clone()).unwrap();
+        let agents = root.agent_overview().unwrap().agents;
+        assert!(agents.iter().any(|a| a.id == resumed.id && a.title == "Reconcile the archived ledger"));
+    }
+
+    #[test]
     fn typed_directories_become_host_queries() {
         for (typed, query) in [("", "~/"), (" ~ ", "~/"), ("/srv/a", "/srv/a"), ("~/c", "~/c"), ("code/m", "~/code/m")]
         {

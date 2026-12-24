@@ -55,9 +55,6 @@ enum Lifecycle {
     }
 
     static func perform(_ action: Action, id: String, _ done: @escaping (Error?) -> Void) {
-        #if DEBUG
-        if action == .stop, AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuHoldAgentStop") { return }
-        #endif
         AppModel.shared.run({
             switch action {
             case .cancel: try $0.cancelAgent(id: id)

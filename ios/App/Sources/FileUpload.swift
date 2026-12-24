@@ -60,12 +60,6 @@ final class FileUploadFlow: NSObject, PHPickerViewControllerDelegate, UIDocument
     }
 
     private func start() {
-        #if DEBUG
-        if AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuUploadSample") {
-            showSheet { done in done(Result { try Self.sampleItem(limit: self.limit) }) }
-            return
-        }
-        #endif
         guard let top else { return finish() }
         let folder = (directory as NSString).lastPathComponent
         let choices = UIAlertController(title: "Upload to \(folder.isEmpty ? directory : folder)", message: nil, preferredStyle: .actionSheet)
@@ -86,18 +80,6 @@ final class FileUploadFlow: NSObject, PHPickerViewControllerDelegate, UIDocument
     }
 
     private var limit: Int64 { Int64(model.client.uploadLimit()) }
-
-    #if DEBUG
-    private static func sampleItem(limit: Int64) throws -> UploadItem {
-        let text = Data("Uploaded from the sample device.\n".utf8)
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mu-sample-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let source = dir.appendingPathComponent("upload-sample.txt")
-        try text.write(to: source)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        return try stage(source, name: "upload-sample.txt", limit: limit)
-    }
-    #endif
 
     /// Copies a regular file of at most `limit` bytes into app storage; the size comes from file attributes, so a
     /// refused file is never read into memory.

@@ -38,7 +38,10 @@ fn awaits_output(snapshot: &Snapshot, id: &str, token: &str) -> bool {
 }
 
 fn has_output(snapshot: &Snapshot, id: &str, token: &str) -> bool {
-    snapshot.rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.id == id && t.loaded_token.as_deref() == Some(token)))
+    snapshot
+        .rows
+        .iter()
+        .any(|r| r.tool.as_ref().is_some_and(|t| t.id == id && t.loaded_token.as_deref() == Some(token)))
 }
 
 impl MobileClient {
@@ -562,6 +565,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::demo::until;
     use std::time::Duration;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
@@ -1075,5 +1079,55 @@ mod tests {
         assert!(client.transcript_image("../escape".into()).unwrap_err().to_string().contains("no stored copy"));
         assert_eq!(calls("image_bytes").len(), 5, "a bad name is never sent to the host");
         service.abort();
+    }
+
+    #[test]
+    fn a_queued_multiline_message_is_taken_back_intact_and_clear_empties_the_queue() {
+        let client = MobileClient::sample_workspace().unwrap();
+        client.attach("notes-sync".into(), false).unwrap();
+        until(&client, |s| s.ready && s.control && s.request.is_some());
+        let lines = "first line\nsecond line";
+        // Steering goes ahead of the follow-up however they were sent.
+        client.submit_message(lines.into(), Vec::new(), false).unwrap();
+        client.submit_message("one".into(), Vec::new(), true).unwrap();
+        client.submit_message("two".into(), Vec::new(), true).unwrap();
+        let queued = ["Steer: one", "Steer: two", "After turn: first line second line"];
+        until(&client, |s| s.queue == queued);
+
+        client.take_newest_queued().unwrap();
+        let taken = until(&client, |s| !s.restored_drafts.is_empty() && s.queue.len() == 2);
+        assert_eq!(taken.restored_drafts[0].text, "two");
+        assert_eq!(taken.queue, ["Steer: one", "After turn: first line second line"]);
+        client.acknowledge_restored_drafts(taken.restored_drafts[0].id);
+        until(&client, |s| s.restored_drafts.is_empty() && s.can_take_queued);
+
+        client.submit_message("newest\nfollow-up".into(), Vec::new(), false).unwrap();
+        until(&client, |s| s.queue.len() == 3);
+        client.take_newest_queued().unwrap();
+        let taken = until(&client, |s| !s.restored_drafts.is_empty() && s.queue.len() == 2);
+        assert_eq!(taken.restored_drafts[0].text, "newest\nfollow-up");
+
+        client.clear_queue().unwrap();
+        let cleared = until(&client, |s| s.queue.is_empty());
+        assert_eq!(cleared.restored_drafts, taken.restored_drafts, "clearing discards, it does not restore");
+    }
+
+    #[test]
+    fn typed_session_actions_reach_the_agent_and_show_their_outcome() {
+        let client = MobileClient::sample_workspace().unwrap();
+        client.attach("release-docs".into(), false).unwrap();
+        until(&client, |s| s.ready && s.control);
+        let run = |line: &str| client.run_slash(line.into(), String::new()).unwrap();
+        let noticed = |text: &str| {
+            until(&client, |s| s.rows.iter().any(|r| r.text == text));
+        };
+        run("/cd /home/demo/code/toolbox/docs");
+        until(&client, |s| s.cwd == "/home/demo/code/toolbox/docs");
+        run("/refresh status");
+        noticed("Status refreshed");
+        run("/reload");
+        noticed("Configuration reloaded");
+        run("/compact keep test results");
+        noticed("Context compacted: keep test results");
     }
 }

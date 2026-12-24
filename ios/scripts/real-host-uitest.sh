@@ -15,7 +15,12 @@ fi
 if [[ -n ${OFFLOAD_JOB_DIR:-} && -x $cache_helper ]]; then
     "$cache_helper" restore ios || true
 fi
+if [[ ${1:-} == --core ]]; then
+    shift
+else
+    set -- RealHostUITests "$@"
+fi
 cargo run --locked --manifest-path rust/Cargo.toml --features simulator-journey --bin real-host -- \
-    iphone RealHostUITests "$@"
+    iphone "$@"
 # An absent TEST_RUNNER_ variable or an obsolete test selector would otherwise turn a skip into a green build.
 grep -Eq "(RealHostUITests testChosenModelServesTheTurnAndSurvivesReconnect\]|\.testChosenModelServesTheTurnAndSurvivesReconnect\(\))' passed" build/uitest/result.txt

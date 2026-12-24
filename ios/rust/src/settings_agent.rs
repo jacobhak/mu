@@ -61,10 +61,12 @@ mod tests {
         assert!(host.set_agent_default(AgentDefaultEdit::IdleStop { duration: "0s".into() }).is_err());
         host.set_agent_default(AgentDefaultEdit::IdleStop { duration: "20m".into() }).unwrap();
         host.set_agent_default(AgentDefaultEdit::CompactAfterIdle { duration: "off".into() }).unwrap();
+        host.set_agent_default(AgentDefaultEdit::ApprovalTimeout { seconds: 45 }).unwrap();
         host.close();
         let reopened = root.open_host_channel("sample".into()).unwrap().agent_defaults().unwrap();
         assert_eq!(reopened.idle_stop.as_deref(), Some("20m"));
         assert_eq!(reopened.compact_after_idle, None);
+        assert_eq!(reopened.approval_timeout, 45);
         assert_eq!(reopened.compact_min_tokens, 200_000);
     }
 }

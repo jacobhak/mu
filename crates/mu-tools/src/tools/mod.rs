@@ -397,7 +397,7 @@ pub static BUILTINS: &[Builtin] = &[
         def: Some(|| {
             tool_def(
                 "edit",
-                omp_edit::description(edit::mode()),
+                edit::description(edit::mode()),
                 json!({"type":"object","properties":{
                     "input":{"type":"string","description":"The edit payload, in the format described above"}},"required":["input"]}),
             )

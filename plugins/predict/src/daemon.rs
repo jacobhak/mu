@@ -98,8 +98,26 @@ pub fn forget(dir: &Path, pid: Option<u32>) {
     }
 }
 
-/// `kill(pid, 0)`: true when the process exists (EPERM counts as alive).
+/// Signal 0 succeeds on an unreaped daemon. Check for a zombie before probing the socket.
 pub fn alive(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The command in field 2 may itself contain spaces and parentheses.
+        let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next());
+        return !matches!(state, Some("Z" | "X" | "x"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // PROC_PIDTBSDINFO only includes zombies with a nonzero third argument.
+        // SAFETY: the buffer fits one proc_bsdinfo and is read only after a full write.
+        unsafe {
+            if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, info.as_mut_ptr().cast(), size) == size {
+                return info.assume_init().pbi_status != libc::SZOMB;
+            }
+        }
+    }
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
 }

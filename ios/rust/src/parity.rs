@@ -5,6 +5,8 @@ use std::path::Path;
 
 use syn::{Expr, Item, Lit};
 
+use crate::capability::ui_test_methods;
+
 fn gui(file: &str) -> Vec<Item> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/mu-gui/src").join(file);
     syn::parse_file(&fs::read_to_string(path).unwrap()).unwrap().items
@@ -89,40 +91,48 @@ fn desktop() -> BTreeSet<String> {
     ids
 }
 
-fn swift_symbols() -> BTreeSet<String> {
+fn app_symbols() -> BTreeSet<String> {
     let mut symbols = BTreeSet::new();
-    for dir in ["App/Sources", "UITests"] {
-        for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(dir)).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|ext| ext != "swift") {
-                continue;
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../App/Sources");
+    for entry in fs::read_dir(sources).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "swift") {
+            continue;
+        }
+        let file = path.file_stem().unwrap().to_str().unwrap();
+        for line in fs::read_to_string(&path).unwrap().lines() {
+            let mut words = line.split_whitespace().peekable();
+            while matches!(words.peek(), Some(&"@objc" | &"override" | &"private" | &"static" | &"final")) {
+                words.next();
             }
-            let file = path.file_stem().unwrap().to_str().unwrap();
-            for line in fs::read_to_string(&path).unwrap().lines() {
-                let mut words = line.split_whitespace().peekable();
-                while matches!(words.peek(), Some(&"@objc" | &"override" | &"private" | &"static" | &"final")) {
-                    words.next();
-                }
-                if matches!(words.next(), Some("func" | "class"))
-                    && let Some(word) = words.next()
-                {
-                    let name = word.split(['(', ':', '<']).next().unwrap();
-                    symbols.insert(format!("{file}.{name}"));
-                }
+            if matches!(words.next(), Some("func" | "class"))
+                && let Some(word) = words.next()
+            {
+                let name = word.split(['(', ':', '<']).next().unwrap();
+                symbols.insert(format!("{file}.{name}"));
             }
         }
     }
     symbols
 }
 
-fn check(matrix: &str, mut desktop: BTreeSet<String>, symbols: &BTreeSet<String>) -> Result<(), String> {
+fn check(
+    matrix: &str,
+    mut desktop: BTreeSet<String>,
+    symbols: &BTreeSet<String>,
+    ui_tests: &BTreeSet<String>,
+) -> Result<(), String> {
     let mut errors = Vec::new();
     let mut commands = BTreeMap::new();
     for line in matrix.lines().filter(|line| line.starts_with('|')).skip(2) {
         let fields: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
-        let [ids, evidence, detail] = fields.as_slice() else { return Err(format!("invalid parity row: {line}")) };
-        let excluded = *evidence == "excluded";
-        if ids.is_empty() || detail.split_whitespace().count() < 4 || (!excluded && !symbols.contains(*evidence)) {
+        let [ids, mobile, detail] = fields.as_slice() else { return Err(format!("invalid parity row: {line}")) };
+        let excluded = *mobile == "excluded";
+        let has_test = ui_tests.contains(*mobile);
+        if ids.is_empty()
+            || detail.split_whitespace().count() < 4
+            || (!excluded && !has_test && !symbols.contains(*mobile))
+        {
             errors.push(format!("missing iOS implementation, UI test or specific explanation: {line}"));
         }
         for id in ids.split_whitespace() {
@@ -136,7 +146,7 @@ fn check(matrix: &str, mut desktop: BTreeSet<String>, symbols: &BTreeSet<String>
                 || id.starts_with("transcript.")
                 || id.starts_with("row.")
                 || matches!(id, "chat.toggle_expanded" | "chat.toggle_thinking" | "reply.fold"))
-                && !evidence.starts_with("ConversationFlowUITests.test")
+                && !(has_test && mobile.starts_with("ConversationFlowUITests.test"))
             {
                 errors.push(format!("{id} requires a conversation UI test; folding cannot be excluded"));
             }
@@ -225,8 +235,8 @@ fn views_use_themed_colors() {
 const MATRIX: &str = include_str!("../../../docs/design/ios-actions.md");
 
 #[test]
-fn desktop_features_have_specific_mobile_coverage() {
-    if let Err(errors) = check(MATRIX, desktop(), &swift_symbols()) {
+fn desktop_actions_have_a_specific_mobile_mapping() {
+    if let Err(errors) = check(MATRIX, desktop(), &app_symbols(), &ui_test_methods()) {
         panic!("Update docs/design/ios-actions.md:\n{errors}");
     }
 }
@@ -235,8 +245,15 @@ fn desktop_features_have_specific_mobile_coverage() {
 fn new_actions_and_fold_exceptions_fail_closed() {
     let mut ids = desktop();
     ids.insert("chat.new_action".into());
-    let bad = format!("{MATRIX}\n| reply.fold | excluded | Phone has no hardware keyboard |\n");
-    let errors = check(&bad, ids, &swift_symbols()).unwrap_err();
-    assert!(errors.contains("unclassified desktop feature: chat.new_action"));
-    assert!(errors.contains("reply.fold requires a conversation UI test"));
+    let ui_tests = ui_test_methods();
+    let symbols = app_symbols();
+    for replacement in ["excluded", "SessionViewController.toggleFold", "ConversationFlowUITests.testMissing"] {
+        let bad = MATRIX.replace(
+            "reply.fold transcript.Tool | ConversationFlowUITests.testNotesConversation",
+            &format!("reply.fold transcript.Tool | {replacement}"),
+        );
+        let errors = check(&bad, ids.clone(), &symbols, &ui_tests).unwrap_err();
+        assert!(errors.contains("unclassified desktop feature: chat.new_action"));
+        assert!(errors.contains("reply.fold requires a conversation UI test"), "{errors}");
+    }
 }

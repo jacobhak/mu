@@ -166,6 +166,10 @@ mod tests {
         assert_eq!(session.snapshot().permissions, "edits");
         let facts = root.open_host_channel("sample".into()).unwrap().permissions_state(String::new()).unwrap();
         assert_eq!(facts.mode, "yolo");
+        session.set_permissions("ask".into()).unwrap();
+        until(|s| s.permissions == "ask");
+        let facts = root.open_host_channel("sample".into()).unwrap().permissions_state(String::new()).unwrap();
+        assert_eq!(facts.mode, "yolo");
     }
 
     #[test]
