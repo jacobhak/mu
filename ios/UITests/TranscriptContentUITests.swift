@@ -29,23 +29,110 @@ final class TranscriptContentUITests: XCTestCase {
         closePreview()
     }
 
-    func testSelectingAReplyInTheSheetQuotesItIntoTheDraft() {
+    func testQuoteSelectedReplyText() {
         let table = open()
-        openSheet(on: sampleReply(in: table))
-        let quote = app.buttons["selectTextQuote"]
-        XCTAssertFalse(quote.isEnabled, "nothing is selected yet")
-        let document = app.textViews["selectTextDocument"]
-        document.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 50, dy: 30)).press(forDuration: 1.2)
-        XCTAssertTrue(quote.wait(for: \.isEnabled, toEqual: true, timeout: 5), "a long press selects a word")
-        // One document: everything from the first paragraph to the last can be one selection.
-        app.buttons["selectTextAll"].tap()
-        quote.tap()
-        XCTAssertTrue(document.waitForNonExistence(timeout: 5), "quoting closes the sheet")
-        let draft = app.textViews["input"].value as? String ?? ""
+        let reply = sampleReply(in: table)
+        reply.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+            .withOffset(CGVector(dx: -8, dy: 0)).press(forDuration: 1)
+        XCTAssertFalse(menuItem("Select Text…").exists)
+        shot("reply-word-1")
+        // Inside "Last", the first word of the closing line.
+        pressLastLine(of: reply)
+        XCTAssertTrue(menuItem("Copy").waitForExistence(timeout: 5), "no native selection menu: \(app.debugDescription)")
+        shot("reply-word-2")
+        choose("Quote")
+        XCTAssertEqual(quotedDraft().trimmingCharacters(in: .whitespacesAndNewlines), "> Last")
+        shot("reply-word-3")
+    }
+
+    func testQuoteAllAcrossProseListAndCode() {
+        let table = open()
+        pressLastLine(of: sampleReply(in: table))
+        choose("Select All")
+        shot("reply-all-1")
+        choose("Quote")
+        let draft = quotedDraft()
         XCTAssertTrue(draft.hasPrefix("> First paragraph of the sample: café, naïve and 🎉"), draft)
-        for line in ["> • another list item", "> fn resolve(local: &Note, remote: &Note) -> Vec<Note> {", "> Last paragraph of the sample."] {
+        for line in ["> •\tanother list item", "> fn resolve(local: &Note, remote: &Note) -> Vec<Note> {", "> Last paragraph of the sample."] {
             XCTAssertTrue(draft.contains(line), draft)
         }
+        shot("reply-all-2")
+        app.textViews["input"].swipeDown()
+        shot("reply-all-3")
+    }
+
+    private func selectTableWord() -> XCUIElement {
+        app.launchArguments = ["-MuSampleAgent", "notes-sync", "-mu.device.foldDepth", "0"]
+        app.launch()
+        let table = app.tables["transcript"]
+        XCTAssertTrue(table.waitForExistence(timeout: 20))
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 20))
+        minimize.tap()
+        app.buttons["more"].tap()
+        choose("Find in Conversation")
+        let field = app.textFields["findField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.typeText("Tunnel commute")
+        app.buttons["findClose"].tap()
+        let cell = table.textViews.matching(NSPredicate(format: "value == 'Tunnel commute on the phone'")).firstMatch
+        XCTAssertTrue(cell.waitForExistence(timeout: 10), table.debugDescription)
+        reveal(cell, in: table)
+        shot("table-1")
+        // Inside the cell's first line, past its text inset.
+        cell.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 30, dy: 20)).press(forDuration: 1.2)
+        let showing = menuItem("Copy").waitForExistence(timeout: 5)
+        shot("table-2")
+        XCTAssertTrue(showing, app.debugDescription)
+        return cell
+    }
+
+    func testDragAcrossTableCells() {
+        let cell = selectTableWord()
+        let next = app.textViews.matching(NSPredicate(format: "value BEGINSWITH 'A newer copy saved'")).firstMatch
+        let handle = cell.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 65, dy: 35))
+        let target = next.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 100, dy: 20))
+        handle.press(forDuration: 0.1, thenDragTo: target)
+        shot("drag-1")
+        choose("Quote")
+        let draft = quotedDraft()
+        XCTAssertTrue(draft.hasPrefix("> Tunnel commute on the phone\tA newer"), draft)
+        XCTAssertFalse(draft.contains("from the tablet"), draft)
+        shot("drag-2")
+    }
+
+    func testDragToOffscreenColumn() {
+        let cell = selectTableWord()
+        let handle = cell.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 65, dy: 35))
+        let edge = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: app.frame.width - 20, dy: cell.frame.minY + 20))
+        handle.press(forDuration: 0.1, thenDragTo: edge, withVelocity: .slow, thenHoldForDuration: 1.5)
+        shot("drag-edge")
+        choose("Quote")
+        let draft = quotedDraft()
+        XCTAssertTrue(draft.hasPrefix("> Tunnel commute on the phone\tA newer"), draft)
+        XCTAssertTrue(draft.contains("\tOverwrites"), draft)
+        XCTAssertFalse(draft.contains("Airplane mode"), draft)
+    }
+
+    func testQuoteAcrossMarkdownTable() {
+        _ = selectTableWord()
+        choose("Select All")
+        shot("table-3")
+        choose("Quote")
+        var rest = quotedDraft()[...]
+        let draft = String(rest)
+        for text in ["What goes wrong", "pushes each queued note",
+                     "Tunnel commute on the phone", "A newer copy saved from the tablet", "Overwrites remoteBody",
+                     "Airplane mode on the tablet", "The same copy the edit started from", "Pushes the note, and nothing is lost",
+                     "Only the first row needs the resolver"] {
+            guard let found = rest.range(of: text) else {
+                XCTFail("\(text) is missing or out of order: \(draft)")
+                break
+            }
+            rest = rest[found.upperBound...]
+        }
+        shot("table-4")
     }
 
     func testTranscriptContentInLightDarkAndCustom() {
@@ -59,9 +146,8 @@ final class TranscriptContentUITests: XCTestCase {
             shot("transcript-read-\(look)")
             let reply = sampleReply(in: table)
             shot("transcript-code-\(look)")
-            openSheet(on: reply)
-            app.textViews["selectTextDocument"].coordinate(withNormalizedOffset: .zero)
-                .withOffset(CGVector(dx: 50, dy: 30)).press(forDuration: 1.2)
+            pressLastLine(of: reply)
+            XCTAssertTrue(menuItem("Copy").waitForExistence(timeout: 5), "no native selection menu")
             shot("transcript-select-\(look)")
             app.terminate()
         }
@@ -105,10 +191,9 @@ final class TranscriptContentUITests: XCTestCase {
         let sample = reply(containing: "!printf café", in: table)
         table.coordinate(withNormalizedOffset: CGVector(dx: 0.015, dy: 0.25)).tap()
         reveal(sample, in: table)
-        openSheet(on: sample)
-        app.buttons["selectTextAll"].tap()
-        app.buttons["selectTextCopy"].tap()
-        app.buttons["selectTextDone"].tap()
+        pressLastLine(of: sample)
+        choose("Select All")
+        choose("Copy")
 
         let input = app.textViews["input"]
         let sent = table.textViews.matching(NSPredicate(format: "identifier == 'sentPrompt' AND value == %@", "!printf café"))
@@ -159,7 +244,7 @@ final class TranscriptContentUITests: XCTestCase {
 
     private func reply(containing text: String, in table: XCUIElement) -> XCUIElement {
         let view = table.textViews.matching(NSPredicate(format: "value CONTAINS %@ AND identifier != 'sentPrompt'", text)).firstMatch
-        XCTAssertTrue(view.waitForExistence(timeout: 20), "no transcript reply containing \(text)")
+        XCTAssertTrue(view.waitForExistence(timeout: 20), "no transcript reply containing \(text): \(table.debugDescription)")
         return view
     }
 
@@ -180,7 +265,7 @@ final class TranscriptContentUITests: XCTestCase {
         input.typeText("show me a code sample")
         app.buttons["send"].tap()
         let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Last paragraph of the sample'")).firstMatch
-        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(reply.waitForExistence(timeout: 20), table.debugDescription)
         // A tap in the transcript margin dismisses the keyboard without selecting anything.
         table.coordinate(withNormalizedOffset: CGVector(dx: 0.015, dy: 0.25)).tap()
         app.buttons["more"].tap()
@@ -191,14 +276,35 @@ final class TranscriptContentUITests: XCTestCase {
         return reply
     }
 
-    private func openSheet(on reply: XCUIElement) {
-        // The row's margin, outside the text, where the long press belongs to the reply.
-        let margin = reply.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: -8, dy: 0))
-        margin.press(forDuration: 1)
-        let select = app.buttons["Select Text…"]
-        XCTAssertTrue(select.waitForExistence(timeout: 5), "the reply has no long-press menu")
-        select.tap()
-        XCTAssertTrue(app.textViews["selectTextDocument"].waitForExistence(timeout: 5))
+    private func pressLastLine(of view: XCUIElement) {
+        view.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 1)).withOffset(CGVector(dx: 16, dy: -10))
+            .press(forDuration: 1.2)
+    }
+
+    private func menuItem(_ label: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
+    private func choose(_ label: String) {
+        let item = menuItem(label)
+        // The edit menu pages the actions that do not fit.
+        for _ in 0..<4 where !item.waitForExistence(timeout: 2) {
+            let more = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label == 'Next Page'")).firstMatch
+            guard more.exists else { break }
+            more.tap()
+        }
+        if !item.exists { shot("missing-\(label)") }
+        XCTAssertTrue(item.exists, "the selection menu has no \(label): \(app.debugDescription)")
+        item.tap()
+    }
+
+    private func quotedDraft() -> String {
+        let input = app.textViews["input"]
+        let quoted = NSPredicate(format: "value BEGINSWITH '> '")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: quoted, object: input)], timeout: 5),
+                       .completed, "Quote did not reach the draft")
+        return input.value as? String ?? ""
     }
 
     private func closePreview() {

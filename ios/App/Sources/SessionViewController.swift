@@ -3271,8 +3271,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             plain.onToggle = { [weak self] in self?.toggleFold(key) }
             plain.onQuote = { [weak self] text in self?.quote(text) }
             plain.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
-            plain.onSelectText = row.role == "assistant" && !row.text.isEmpty
-                ? { [weak self, text = row.text] in self?.selectText(text) } : nil
             cell = plain
         }
         cell.accessibilityIdentifier = "row-\(indexPath.row)"
@@ -3284,34 +3282,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if selecting, selected.contains(items[indexPath.row].key), !cell.isSelected {
             tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
         }
-    }
-
-    /// The long-press menu of a reply, outside its text (which keeps the system's selection).
-    func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath,
-                   point: CGPoint) -> UIContextMenuConfiguration? {
-        guard !selecting, items.indices.contains(indexPath.row) else { return nil }
-        let item = items[indexPath.row]
-        guard let row = item.rows.first, row.role == "assistant", !row.text.isEmpty else { return nil }
-        let key = item.key, text = row.text
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            UIMenu(children: [
-                UIAction(title: "Select Text…", image: UIImage(systemName: "selection.pin.in.out")) { _ in
-                    self?.selectText(text)
-                },
-                UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in self?.copy(text, note: "Copied") },
-                UIAction(title: "Quote", image: UIImage(systemName: "text.quote")) { _ in self?.quote(text) },
-                UIAction(title: "Select Messages", image: UIImage(systemName: "checkmark.circle")) { _ in
-                    self?.beginSelecting(preselect: key)
-                },
-            ])
-        }
-    }
-
-    private func selectText(_ reply: String) {
-        view.endEditing(true)
-        SelectTextViewController.present(reply, from: self,
-            onCopy: { [weak self] text in self?.copy(text, note: "Copied") },
-            onQuote: { [weak self] text in self?.quote(text) })
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
@@ -3773,7 +3743,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let prompt = "Just close it"
         next.rows[last - 1].role = "user"
         next.rows[last - 1].text = prompt
-        next.rows[last].text = "Checking"
+        next.rows[last].text = "| Build | Result |\n| --- | --- |\n| iOS | OK |\n\nChecking"
         apply(next)
         table.scrollToRow(at: IndexPath(row: 30, section: 0), at: .top, animated: false)
         table.layoutIfNeeded()
@@ -3793,10 +3763,17 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             return view.subviews.contains { shows($0, suffix) }
         }
         guard let cell = table.cellForRow(at: path), shows(cell, " More output.") else { return "stale stream" }
+        guard let reply = cell as? TranscriptCell, let input = reply.smokeSelection else { return "missing table selection" }
+        input.selectedTextRange = input.textRange(from: input.beginningOfDocument, to: input.endOfDocument)
         next.rows[last].text += " Done."
         apply(next, change: .between(rows, next.rows))
         table.layoutIfNeeded()
         guard shows(cell, " Done.") else { return "visible stream stopped updating" }
+        guard let updated = reply.smokeSelection, let range = updated.selectedTextRange,
+              updated.text(in: range) == "Build\tResult\niOS\tOK\nChecking the release build logs. More output." else {
+            return "stream changed selected reply text"
+        }
+        updated.selectedTextRange = nil
         guard let sent = table.cellForRow(at: IndexPath(row: last - 1, section: 0)),
               let body = sent.smokeFind("sentPrompt") as? UITextView, body.text == prompt,
               body.bounds.width >= (prompt as NSString).size(withAttributes: [.font: MobileStyle.body]).width else {
