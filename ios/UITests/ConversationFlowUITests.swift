@@ -907,7 +907,7 @@ private extension ConversationFlowTestCase {
             }
         }
         if shown() { return }
-        shot("99-not-found")
+        shot("99-not-found", onFailure: true)
         XCTFail("could not scroll to \(element)", file: file, line: line)
     }
 
@@ -915,14 +915,6 @@ private extension ConversationFlowTestCase {
         app.buttons["more"].tap()
         let item = app.buttons[title]
         if item.appears(timeout: 5) { item.tap() } else { app.menuItems[title].tap() }
-    }
-
-    func shot(_ name: String) {
-        if ProcessInfo.processInfo.environment["MU_SKIP_SHOTS"] == "1", name != "99-not-found" { return }
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
     }
 }
 

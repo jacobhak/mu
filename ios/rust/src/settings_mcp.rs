@@ -304,6 +304,20 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_login_reports_done_and_leaves_the_server_signed_out() {
+        let channel = MobileClient::sample_workspace().unwrap().open_host_channel("sample".into()).unwrap();
+        let flow = channel.mcp_login_start("calendar".into()).unwrap();
+        channel.mcp_login_cancel(flow).unwrap();
+        assert!(
+            (0..3)
+                .flat_map(|_| channel.mcp_login_poll(flow, 1000).unwrap())
+                .any(|e| matches!(e, McpLoginStep::Done { error: Some(_) }))
+        );
+        assert!(channel.mcp_login_paste(flow, "http://localhost/cb?code=sample".into()).is_err());
+        assert!(channel.mcp_inspect("calendar".into()).unwrap().server.needs_login);
+    }
+
+    #[test]
     fn login_shows_only_its_own_https_link_and_applies_the_credential_after_done() {
         assert!(login_step(2, login::DONE, r#"{"flow":1,"error":null}"#).is_none());
         for url in ["http://auth.example/", "https://a@auth.example/", "https:///path"] {

@@ -81,7 +81,7 @@ while IFS= read -r f; do
   # Simulator XCUITest runs for iOS app/test/bridge changes and wire/transcript parity inputs.
   case "$f" in
     */README.md|*/AGENTS.md) ;;
-    ios/App/*|ios/UITests/*|ios/MuSpike.xcodeproj/*|ios/Debug.xcconfig|ios/rust/*|\
+    ios/App/*|ios/Tests/*|ios/UITests/*|ios/MuSpike.xcodeproj/*|ios/Debug.xcconfig|ios/rust/*|\
     ios/scripts/build.sh|ios/scripts/uitest.sh|ios/scripts/real-host-uitest.sh|docs/design/ios-actions.md|\
     crates/mu-base/src/wire.rs|crates/mu-front/src/block/*|crates/mu-front/src/transcript*|\
     scripts/ci-paths.sh|.github/workflows/ci.yml)

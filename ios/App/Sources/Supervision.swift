@@ -291,9 +291,6 @@ final class JobStops {
         let attempt = State.pending(UUID())
         states[name] = attempt
         onChange?()
-        #if DEBUG
-        if AppModel.shared.isDemo, ProcessInfo.processInfo.arguments.contains("-MuHoldJobStop") { return }
-        #endif
         model.run({ try $0.stopJob(name: name) }) { [weak self] error in
             if let error {
                 self?.fail(name, attempt: attempt, message: "Could not stop the job: \(inspectionMessage(error))")

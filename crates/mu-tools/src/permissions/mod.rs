@@ -367,8 +367,10 @@ fn body(name: &str, args: &Value) -> String {
     }
 }
 
+pub(crate) const APPROVAL_LINES: usize = 40;
+
 fn truncate_body(s: &str) -> String {
-    const MAX: usize = 40;
+    const MAX: usize = APPROVAL_LINES;
     let lines: Vec<&str> = s.lines().collect();
     if lines.len() <= MAX {
         s.to_string()

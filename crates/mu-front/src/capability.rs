@@ -1,7 +1,6 @@
 //! Canonical user-facing capabilities of mu, independent of client UI implementation.
 //!
-//! Clients (desktop, mobile) classify every variant exhaustively so adding a capability
-//! forces an explicit decision and executable proof rather than silent drift.
+//! Each client must classify new capabilities explicitly, including any gaps in coverage.
 
 use std::fmt::Write as _;
 

@@ -44,6 +44,17 @@ impl Drop for Scratch {
     }
 }
 
+fn command(s: &Scratch) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mu-predict"));
+    cmd.env("HOME", &s.0)
+        .env("MU_HOME", s.mu_home())
+        .env("MU_PREDICT_DAEMON_IDLE_SECS", "3")
+        .env_remove("MU_PROFILE")
+        .env_remove("OMP_PROFILE")
+        .env_remove("PI_PROFILE");
+    cmd
+}
+
 struct Plugin {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -53,16 +64,8 @@ struct Plugin {
 
 impl Plugin {
     fn start(s: &Scratch, shared: bool) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mu-predict"));
-        cmd.env("HOME", &s.0)
-            .env("MU_HOME", s.mu_home())
-            .env("MU_PREDICT_DAEMON_IDLE_SECS", "3")
-            .env_remove("MU_PROFILE")
-            .env_remove("OMP_PROFILE")
-            .env_remove("PI_PROFILE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+        let mut cmd = command(s);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         if !shared {
             cmd.env("MU_PREDICT_SHARED", "0");
         }
@@ -184,19 +187,40 @@ fn sessions_starting_together_start_one_daemon() {
 #[test]
 fn a_dead_daemon_is_replaced() {
     let s = Scratch::new("dead");
+    std::fs::create_dir_all(s.predict_dir()).unwrap();
+    // The daemon is this test's child, so that once killed it stays a zombie.
+    let mut daemon = command(&s)
+        .arg("daemon")
+        .arg("--agent-dir")
+        .arg(s.0.join("agent"))
+        .arg("--mu-home")
+        .arg(s.mu_home())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = daemon.id() as i32;
+    wait_for("the daemon to serve", || s.daemon_pid() == Some(pid));
     let mut a = Plugin::start(&s, true);
     a.init(&s, &s.mu_home());
-    let pid = s.daemon_pid().unwrap();
+    assert_eq!(s.daemon_pid(), Some(pid), "the session joined it");
     a.observe("commit and push");
-    // SAFETY: SIGKILL to the daemon this test started.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    wait_for("the daemon to die", || exited(pid));
+    daemon.kill().unwrap();
+    // Returns once the daemon has exited, leaving it unreaped.
+    // SAFETY: an all-zero siginfo_t is valid, and waitid only writes to it.
+    let waited = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, daemon.id(), &mut info, libc::WEXITED | libc::WNOWAIT)
+    };
+    assert_eq!(waited, 0);
+    assert!(alive(pid), "a zombie still takes signal 0");
 
     assert_eq!(a.ghost("comm"), "", "an answer, with nothing learned yet by the new daemon");
     let new = s.daemon_pid().expect("the plugin started another daemon");
     assert_ne!(new, pid);
     assert!(alive(new));
     a.quit();
+    daemon.wait().unwrap();
 }
 
 #[test]

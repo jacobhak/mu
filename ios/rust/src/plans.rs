@@ -153,6 +153,35 @@ impl MobileClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{demo::until, wire::ReplyChoice};
+
+    #[test]
+    fn a_saved_refinement_reopens_from_the_list_and_approval_removes_only_that_plan() {
+        let client = MobileClient::sample_workspace().unwrap();
+        let cwd = "/home/demo/code/toolbox";
+        client.attach("release-docs".into(), false).unwrap();
+        until(&client, |s| s.ready && s.control && s.cwd == cwd);
+        let read = || client.parked_plan(cwd.into(), "release-checklist".into()).unwrap();
+        let act = |shown, action| client.act_on_parked_plan(cwd.into(), shown, action);
+        let ids = || client.parked_plans(cwd.into()).unwrap().rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let original = read();
+        for feedback in [" \n".to_owned(), "x".repeat((16 << 10) + 1)] {
+            assert!(act(original.clone(), ParkedPlanAction::Refine { feedback }).is_err());
+        }
+
+        let feedback = "Include rollback checks.\nName the release owner.";
+        act(original.clone(), ParkedPlanAction::Refine { feedback: feedback.into() }).unwrap();
+        let review = until(&client, |s| s.request.is_some()).request.unwrap();
+        client.respond(review.id, vec![ReplyChoice { indices: vec![0], text: String::new() }]).unwrap();
+        until(&client, |s| !s.running && s.request.is_none() && s.mode.is_empty());
+
+        assert_eq!(ids(), ["release-checklist", "archive-cleanup"]);
+        let saved = read();
+        assert!(saved.content.starts_with(&original.content) && saved.content.contains(feedback), "{}", saved.content);
+        act(saved, ParkedPlanAction::Approve).unwrap();
+        until(&client, |s| s.rows.iter().any(|r| r.text.contains("Plan approved: Improve the release checklist")));
+        assert_eq!(ids(), ["archive-cleanup"]);
+    }
 
     #[test]
     fn plan_reader_refuses_a_mismatched_hidden_or_incomplete_document() {

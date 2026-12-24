@@ -15,15 +15,20 @@ xcrun() {
             ;;
         list) printf '%s\n' '{"devices":{"iOS":[{"name":"mu-ios-uitest-iPhone-17","isAvailable":true,"udid":"saved"}]}}' ;;
         create) printf 'temporary\n' ;;
+        export) printf 'export\n' >>"$work/events" ;;
         boot|shutdown|delete) printf '%s %s\n' "$2" "$3" >>"$work/events" ;;
         bootstatus) return 0 ;;
         *) return 1 ;;
     esac
 }
-xcodebuild() { return "$status"; }
+xcodebuild() {
+    printf '%s\n' "$TEST_RUNNER_MU_SHOTS" "$@" >"$work/args"
+    return "$status"
+}
 
 export -f xcrun xcodebuild
-export work status MU_UITEST_PHASE=run MU_UITEST_SKIP_SHOTS=1
+export work status MU_UITEST_PHASE=run
+unset MU_UITEST_SHOTS TEST_RUNNER_MU_REAL_HOST
 for status in 0 65; do
     for reuse in 1 0; do
         export MU_UITEST_REUSE_SIM=$reuse
@@ -43,6 +48,20 @@ for status in 0 65; do
         diff -u <(printf '%s\n' "$expected") "$work/events"
     done
 done
+grep -qx 0 "$work/args"
+grep -Fxq -- '-skip-testing:MuSpikeUITests/RealHostUITests' "$work/args"
+[[ ! -d $work/build/uitest/screenshots ]]
+
+export status=0
+TEST_RUNNER_MU_REAL_HOST=sample bash "$work/scripts/uitest.sh" iphone
+grep -Fxq -- '-skip-testing:MuSpikeUITests/TabletWorkspaceUITests' "$work/args"
+if grep -Eq 'only-testing|RealHostUITests' "$work/args"; then exit 1; fi
+bash "$work/scripts/uitest.sh" ipad
+grep -Fxq -- '-only-testing:MuSpikeUITests/TabletWorkspaceUITests' "$work/args"
+MU_UITEST_SHOTS=1 bash "$work/scripts/uitest.sh" iphone LayoutUITests
+grep -Fxq -- '-only-testing:MuSpikeUITests/LayoutUITests' "$work/args"
+grep -qx 1 "$work/args"
+grep -qx export "$work/events"
 
 # MU_UITEST_SKIP_BUILD=1 skips build.sh and xcodebuild build-for-testing when running outside MU_UITEST_PHASE=run.
 cat >"$work/scripts/build.sh" <<'EOF'

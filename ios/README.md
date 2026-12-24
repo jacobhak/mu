@@ -126,18 +126,30 @@ offload run --os macos -- scripts/setup-ios.sh
 offload run --os macos --fetch ios/build/mu-simulator.zip -- ios/scripts/package-simulator.sh
 offload run --os macos -- ios/scripts/build.sh iphoneos
 offload run --os macos --fetch ios/build/screenshots -- ios/scripts/smoke.sh
-offload run --os macos --fetch ios/build/uitest -- ios/scripts/uitest.sh iphone LayoutUITests PlansUITests
-offload run --os macos --fetch ios/build/uitest-ipad -- ios/scripts/uitest.sh ipad TabletWorkspaceUITests
+offload run --os macos -- ios/scripts/uitest.sh iphone LayoutUITests
+offload run --os macos -- ios/scripts/uitest.sh ipad
 ```
 
 The build script defaults to `iphonesimulator`. It builds the Rust library, generates Swift bindings with the pinned UniFFI CLI and builds `MuSpike.xcodeproj`. The device build checks linking, not signing or installation.
 
-`uitest.sh` drives the sample with XCUITest. On iPhone it types with the onscreen keyboard, checks answer visibility, cancels and completes swipes, sends a restored draft and exercises transcript tools, model search, modes, image zoom, queueing, approvals and job controls. On iPad it types in two visible sessions and sends one draft without clearing the other. Both check that four live background commands collapse to one row without obscuring the last reply. Pass the device and test classes or methods, e.g. `ios/scripts/uitest.sh iphone ComposerFlowUITests`. All simulator runs on the shared Mac take turns, and one from offload is stopped with exit status 124 after 10 minutes there, so split a long sweep into several runs.
+Keep host and conversation behavior in the Rust library tests. Device preferences and palette checks run on macOS without UIKit or a simulator:
+
+```sh
+offload run --os macos -- bash -c 'swiftc ios/App/Sources/DeviceSettingsStore.swift ios/Tests/DevicePreferencesTests.swift -o "$TMPDIR/device-tests" && "$TMPDIR/device-tests"'
+```
+
+Reserve XCUITest for behavior that requires a running app, such as keyboard placement, transcript gestures and independent iPad panes. `real-host-uitest.sh --core` runs all iPhone tests except `TabletWorkspaceUITests`. `uitest.sh ipad` runs that class and selected cross-device layout checks. For a focused run, pass a class or `Class/testMethod` after the device. Simulator runs on the shared Mac take turns.
+
+To capture screenshots, opt in for the journey you want to inspect. The regular checks do not export a gallery.
+
+```sh
+offload run --os macos --fetch ios/build/uitest/screenshots -- env MU_UITEST_SHOTS=1 ios/scripts/uitest.sh iphone ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard
+```
 
 `real-host-uitest.sh` runs the composer against a real `mu` in a temporary profile over authenticated loopback SSH. The simulator gets a disposable identity and a prefilled Connect form. The test selects a model, sends a prompt, relaunches, reconnects and sends again. A local provider echoes the requested model on each turn. Pass `LayoutUITests` to also check the toolbar, composer and transcript geometry.
 
 ```sh
-offload run --os macos --fetch ios/build/uitest/screenshots -- ios/scripts/real-host-uitest.sh
+offload run --os macos -- ios/scripts/real-host-uitest.sh
 ```
 
 The smoke script creates temporary iPhone 17 and iPad Pro 11-inch (M5) simulators. Pass `iphone` or `ipad` for one device. It checks Keychain restoration and the offline sample entry, decision and follow-up. It then uses an ephemeral identity and a scripted loopback SSH server for these journeys:

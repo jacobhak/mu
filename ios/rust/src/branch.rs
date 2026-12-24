@@ -106,3 +106,23 @@ impl MobileClient {
             .map_err(failed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Snapshot, demo::until};
+
+    #[test]
+    fn rewinding_before_a_prompt_returns_it_as_a_draft_and_drops_the_reply() {
+        let client = MobileClient::sample_workspace().unwrap();
+        client.attach("release-docs".into(), false).unwrap();
+        let replied = |s: &Snapshot| s.rows.iter().any(|r| r.text.contains("RELEASING.md is written and linked"));
+        until(&client, |s| s.ready && s.control && replied(s));
+        let prompt = "Write down how we cut a release, based on scripts/release.sh.";
+        let point = client.rewind_points().unwrap().into_iter().find(|p| !p.reply && p.preview == prompt).unwrap();
+        client.rewind_session(point.id.clone()).unwrap();
+        let rewound = until(&client, |s| !replied(s) && !s.restored_drafts.is_empty());
+        assert_eq!(rewound.restored_drafts[0].text, prompt);
+        assert!(client.rewind_session(point.id).is_err(), "a used point needs a fresh list");
+    }
+}
