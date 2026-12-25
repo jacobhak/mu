@@ -16,7 +16,8 @@ fi
 TS="$(date +%Y%m%d-%H%M%S)"
 RUN="$MAINT/runs/$TS-$MODE"
 mkdir -p "$RUN"
-git -C "$CLONE" fetch -q --tags origin
+# --prune: pushes lease against origin/*, which must not outlive a merged branch.
+git -C "$CLONE" fetch -q --prune --tags origin
 BASE=$(git -C "$CLONE" rev-parse origin/main)
 export BASE RUN MODE REPO
 wt="$MAINT/wt/$MODE"
