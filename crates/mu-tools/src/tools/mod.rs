@@ -1,3 +1,4 @@
+mod archive;
 mod ask;
 pub mod cache_fanout;
 pub mod chart;
@@ -157,11 +158,12 @@ impl Tools {
     }
 
     /// `PI_SESSION_FILE` / `PI_SESSION_ID` for bash commands (omp's names). Always both, empty
-    /// without a session, so a value inherited from a parent mu or omp is overwritten.
+    /// without a session, so a value inherited from a parent mu or omp is overwritten. With them,
+    /// the mark that the command is a tool's (`lifecycle::TOOL_ENV`).
     pub fn session_env(&self) -> Vec<(&'static str, String)> {
         let file = self.session.path.borrow().as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let id = if file.is_empty() { String::new() } else { self.session.id.borrow().clone() };
-        vec![("PI_SESSION_FILE", file), ("PI_SESSION_ID", id)]
+        vec![("PI_SESSION_FILE", file), ("PI_SESSION_ID", id), (mu_base::lifecycle::TOOL_ENV, "1".into())]
     }
 
     /// `~` and `~/…` are the home directory; other paths are absolute or relative to `cwd`.
@@ -246,6 +248,10 @@ impl Tools {
     /// Offered only where background jobs exist (interactive sessions).
     pub fn job_send_def() -> ToolDef {
         ToolDef { name: "job_send".into(), description: job_send::DESCRIPTION.into(), schema: job_send::schema() }
+    }
+
+    pub fn archive_def() -> ToolDef {
+        archive::def()
     }
 
     /// Offered outside a mode, for the modes the model may ask for (`modes`: name and description).
@@ -497,6 +503,12 @@ pub static BUILTINS: &[Builtin] = &[
         call: dispatch!("enter_mode", |t, a: enter_mode::Args| t.enter_mode(a)),
     },
     Builtin {
+        name: "archive",
+        access: Access::Read,
+        def: None,
+        call: dispatch!("archive", |t, a: archive::Args| t.archive(a)),
+    },
+    Builtin {
         name: "task",
         access: Access::Read,
         def: None,
@@ -692,6 +704,14 @@ mod table_tests {
             let out = rt.block_on(t.call(b.name, &json!({"__nonsense": true}), &ctx));
             assert!(!out.text.contains("Unknown tool"), "{}: {}", b.name, out.text);
         }
+    }
+
+    #[test]
+    fn a_tool_command_is_marked_as_the_agents_with_or_without_a_session() {
+        let t = Tools::for_test();
+        assert!(t.session_env().contains(&(mu_base::lifecycle::TOOL_ENV, "1".to_string())));
+        t.set_session("abc", Some(PathBuf::from("/tmp/x_abc.jsonl")));
+        assert!(t.session_env().contains(&(mu_base::lifecycle::TOOL_ENV, "1".to_string())));
     }
 
     /// The gate has an argument reading for exactly these tools; any other built-in declares its tier.

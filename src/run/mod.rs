@@ -116,7 +116,13 @@ impl Mode {
 
 /// Runs the front end `cli` asks for. `plan` is the first step of a `mu plan` command, if that is what ran.
 pub fn run(cli: &Cli, plan: Option<PlanRun>) -> Result<i32> {
-    run_as(cli, plan, false)
+    run_as(cli, plan, false, None)
+}
+
+/// `mu session open ID`: the TUI on a session that, while no process holds it, is only read until a
+/// message is sent.
+pub fn open(cli: &Cli, id: std::path::PathBuf) -> Result<i32> {
+    run_as(cli, None, false, Some(id))
 }
 
 /// The agent was started by `mu agent --detach`: it ignores SIGHUP and moves its stdout to its log.
@@ -126,10 +132,10 @@ pub fn mark_detached() {
 
 /// `mu agent`: the agent of a session, with no terminal.
 pub fn run_agent(cli: &Cli) -> Result<i32> {
-    run_as(cli, None, true)
+    run_as(cli, None, true, None)
 }
 
-fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
+fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path::PathBuf>) -> Result<i32> {
     let cli_thinking = cli.thinking.as_deref().and_then(models::Thinking::parse);
     let permissions = cli.permissions.as_deref().and_then(PermissionMode::parse);
     if cli.acp {
@@ -147,8 +153,35 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
             "--resume without a session opens the session picker, which needs the interactive mode; pass a session id or path"
         );
     }
-    let cwd = std::env::current_dir()?;
-    let mut resume = find_resume(cli, &cwd)?;
+    let mut cwd = std::env::current_dir()?;
+    let mut view = match &open {
+        Some(id) => match list::find(&cwd, id) {
+            Ok(f) => Some(cwd.join(f)),
+            Err(e) => bail!("{e}"),
+        },
+        None => None,
+    };
+    // `open` runs where the session last worked, not where it was typed.
+    let mut gone = None;
+    if let Some(path) = &view
+        && let Some(dir) = list::last_cwd(path).or_else(|| list::header_cwd(path))
+    {
+        if dir.is_dir() {
+            std::env::set_current_dir(&dir)?;
+            cwd = dir;
+        } else {
+            gone = Some(dir);
+        }
+    }
+    let mut resume = if open.is_some() { None } else { find_resume(cli, &cwd)? };
+    // A held session is taken or refused as `--resume` does; a wire between UI and agent cannot claim.
+    if view.as_ref().is_some_and(|p| mu_base::wire::loopback_on() || !matches!(owner::owner(p), owner::Owner::Free)) {
+        // Reading is harmless without its directory (the first message is refused), resuming is not.
+        if let Some(dir) = &gone {
+            bail!("the session's directory {} no longer exists", dir.display());
+        }
+        resume = view.take();
+    }
     let Setup { cfgs, ctx, host, providers, notice_tx, notice_rx } = setup::setup(&cwd);
     // Before anything reads a credential: a sealed store opens only with the key.
     if agent {
@@ -214,9 +247,10 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
 
     let mut run = agent::RunConfig {
         exit_on_resume_failure: cli.print.is_some() || task_resume.is_some(),
-        pin_model: (cli.model.is_some() || task.as_ref().is_some_and(|t| t["model"].is_string())) && resume.is_some(),
+        pin_model: (cli.model.is_some() || task.as_ref().is_some_and(|t| t["model"].is_string()))
+            && (resume.is_some() || view.is_some()),
         model_selector: crate::cli::select::selector_provenance(&cfgs, role_sel.as_deref()),
-        pin_thinking: cli_thinking.is_some() && resume.is_some(),
+        pin_thinking: cli_thinking.is_some() && (resume.is_some() || view.is_some()),
         permission_mode: permissions,
         disable_task_model_override: std::env::var_os("MU_DISABLE_TASK_MODEL_OVERRIDE").is_some(),
         ..Default::default()
@@ -291,7 +325,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool) -> Result<i32> {
         let (outcome, printer) = match armed {
             Armed::Tui { pick_session } => {
                 signals::cancel_turn_on_sigusr1(handle.cmd.clone());
-                let ui = Ui { cfgs: cfgs_ui, providers: providers_ui, ctx: ctx_ui, cwd: cwd_ui, pick_session };
+                let ui = Ui { cfgs: cfgs_ui, providers: providers_ui, ctx: ctx_ui, cwd: cwd_ui, pick_session, view };
                 let (ui_tx, ui_ev) = tokio::sync::mpsc::unbounded_channel();
                 let (cmd, ev) = if mu_base::wire::loopback_on() {
                     mu_base::wire::loopback(handle.cmd.clone(), ui_ev)
@@ -484,6 +518,7 @@ struct Ui {
     ctx: Rc<context::Context>,
     cwd: std::path::PathBuf,
     pick_session: bool,
+    view: Option<std::path::PathBuf>,
 }
 
 /// The interactive TUI until the user quits.
@@ -522,6 +557,7 @@ async fn tui(
         notice_rx,
         cwd: ui.cwd,
         pick_session: ui.pick_session,
+        view: ui.view,
         theme: ui.cfgs.mu.theme.clone(),
         keys: ui.cfgs.mu.keys.clone(),
         notify: ui.cfgs.omp.completion.notify,

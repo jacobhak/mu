@@ -2,8 +2,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use mu_base::lifecycle::Record;
 use mu_base::{image, process::try_flock};
 use mu_common::{fs::create_private_dir, paths::Home, sealed};
+use mu_session::session::lifecycle::{Store, Writer};
 use mu_session::session::{format, list, prs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,6 +28,8 @@ struct Bundle {
     name: String,
     transcript: String,
     prs: Option<String>,
+    // Active or Archived, which moves with the conversation.
+    record: Option<Record>,
     // Paths include their allowlisted root, without the session id. None is a directory.
     entries: BTreeMap<String, Option<String>>,
     blobs: BTreeMap<String, String>,
@@ -285,6 +289,7 @@ fn snapshot(home: &Home, profile: &Path, id: &str, path: &Path, file: &File) -> 
         name: path.file_name().and_then(|n| n.to_str()).context("invalid session file name")?.into(),
         transcript: STANDARD.encode(data),
         prs: None,
+        record: Some(Store::new(home.clone()).load(path).context("cannot read the session state")?.0),
         entries: BTreeMap::new(),
         blobs: BTreeMap::new(),
     };
@@ -317,6 +322,8 @@ fn encode(bundle: &Bundle) -> Result<Vec<u8>> {
 
 pub(super) fn export(home: &Home, id: &str) -> Result<(PathBuf, Vec<u8>, String)> {
     let profile = check_profile(home, id)?;
+    // Before the lock below, which would otherwise make this look like a session in use.
+    Store::new(home.clone()).initialize().context("cannot set up session state")?;
     let (path, session_lock) = stopped(&profile, id)?;
     let (cwd, bundle) = snapshot(home, &profile, id, &path, &session_lock.0)?;
     let bytes = encode(&bundle)?;
@@ -333,11 +340,23 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 // Publish only complete files and never replace an existing path, on both macOS and Linux.
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_prepared(path, bytes, |_| Ok(()))
+}
+
+/// `prepare` sees the complete file, under its final name, before it is published; what it returns
+/// (a lock on the file) is held until publication is done.
+fn publish_prepared<T>(path: &Path, bytes: &[u8], prepare: impl FnOnce(&Path) -> Result<T>) -> Result<()> {
     let stage = path.with_file_name(format!(".move-{}", uuid::Uuid::new_v4()));
     mkdir(&stage)?;
-    let staged_file = stage.join("data");
+    let staged_file = stage.join(path.file_name().context("published file has no name")?);
     let result = write_new(&staged_file, bytes).and_then(|()| {
-        fs::hard_link(&staged_file, path).with_context(|| format!("publish {} without replacing it", path.display()))
+        let held = prepare(&staged_file)?;
+        fs::hard_link(&staged_file, path)
+            .with_context(|| format!("publish {} without replacing it", path.display()))?;
+        // Before the lock goes: a session file with a second link is refused by export.
+        let _ = fs::remove_dir_all(&stage);
+        drop(held);
+        Ok(())
     });
     let _ = fs::remove_dir_all(stage);
     result
@@ -407,7 +426,7 @@ pub(super) fn import(home: &Home, id: &str, cwd: &Path, data: &[u8]) -> Result<P
     ensure!(optional_meta(&pr_path)?.is_none(), "destination already has PR metadata for session {id}");
     let mut created = Vec::new();
     let mut pr_written = false;
-    let result = (|| {
+    let result: Result<()> = (|| {
         for (root, rest, bytes) in entries {
             let base = profile.join(root);
             let root = base.join(id);
@@ -432,7 +451,15 @@ pub(super) fn import(home: &Home, id: &str, cwd: &Path, data: &[u8]) -> Result<P
             publish(&pr_path, &bytes)?;
             pr_written = true;
         }
-        publish(&path, &transcript)
+        // The record goes first, so a crash never leaves the transcript with another membership, and
+        // the lock keeps the published session ours until then. A record without a transcript is inert.
+        publish_prepared(&path, &transcript, |staged| {
+            let writer = Writer::dormant(staged).context("lock the imported session")?;
+            if let Some(record) = &bundle.record {
+                Store::new(home.clone()).write(&writer, record, None).context("write the session state")?;
+            }
+            Ok(writer)
+        })
     })();
     if let Err(e) = result {
         for dir in created {
@@ -560,6 +587,8 @@ mod tests {
         let expected = message.to_string();
         assert!(fs::read_to_string(&imported).unwrap().lines().any(|line| line == expected));
         assert!(import(&to, ID, &dest, &data).is_err());
+        // History that was Archived at the source stays so.
+        assert_eq!(Store::new(to.clone()).load(&imported).unwrap().0, Record::imported());
         let copied = to.profile_home();
         assert_eq!(fs::read(copied.join("local").join(ID).join("notes/todo.txt")).unwrap(), b"my notes");
         assert!(copied.join("local").join(ID).join("empty").is_dir());
@@ -601,6 +630,25 @@ mod tests {
         assert!(err.to_string().contains("source session changed since export"));
         assert!(path.exists());
         assert_eq!(fs::read(local).unwrap(), b"after export");
+    }
+
+    #[test]
+    fn an_import_whose_state_cannot_be_written_publishes_nothing() {
+        let tmp = mu_testutil::tmp();
+        let home = Home::at(tmp.path().join("src"));
+        source(&home);
+        let (_, data, _) = export(&home, ID).unwrap();
+        let dest = Home::at(tmp.path().join("dst"));
+        let state = dest.profile_home().join("session-state");
+        write(&state, b"not a directory");
+        assert!(import(&dest, ID, tmp.path(), &data).is_err());
+        assert_eq!(find(&dest.profile_home(), ID).unwrap(), None);
+        assert_eq!(fs::read_dir(dest.session_dir(tmp.path())).unwrap().count(), 0);
+
+        fs::remove_file(state).unwrap();
+        import(&dest, ID, tmp.path(), &data).unwrap();
+        // One link and no lock left: the session can be moved on at once.
+        export(&dest, ID).unwrap();
     }
 
     #[test]

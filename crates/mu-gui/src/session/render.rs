@@ -273,6 +273,8 @@ impl Render for SessionView {
         let menu_pick: tile::Pick = Rc::new(move |press, window, cx: &mut App| {
             ux::gone::update(&weak, cx, |s, cx| s.menu_press(press, window, cx));
         });
+        self.menu.cold = self.read_session().is_some();
+        self.menu.lifecycle = self.membership().and_then(crate::lifecycle::shown_action);
         self.menu.exited = matches!(self.conn, Some(ConnState::Exited { .. }));
         self.menu.can_restart = self.can_restart();
         self.menu.has_agent = self.draft.is_none() && self.binding.is_some() && !matches!(self.phase(), Phase::Exited);
@@ -367,6 +369,7 @@ impl Render for SessionView {
                 .child(div().flex_1().min_w_0().child(render_composer(&c, self.composer.read(cx), &self.agent)))
                 .children(badge),
         );
+        let strip = self.membership_strip(&c, cx);
         let body = div()
             .relative()
             .flex()
@@ -396,6 +399,7 @@ impl Render for SessionView {
                     .when(!in_tile && !beside, |d| d.max_w(pt(metrics::PROSE_MAX_W + 2.0 * metrics::PAD)).mx_auto())
                     .child(d)
             }))
+            .children(strip)
             .child(div().flex_none().child(floating));
 
         let weak: WeakEntity<Self> = cx.weak_entity();

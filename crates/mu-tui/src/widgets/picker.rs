@@ -70,6 +70,12 @@ impl<T> Picker<T> {
         &self.values
     }
 
+    /// The item of the row whose value `is` picks.
+    pub fn item_mut(&mut self, is: impl Fn(&T) -> bool) -> Option<&mut Item> {
+        let i = self.values.iter().position(is)?;
+        self.sel.items.get_mut(i)
+    }
+
     /// The value of the highlighted row.
     pub fn highlighted(&self) -> Option<&T> {
         self.sel.highlighted().and_then(|i| self.values.get(i))

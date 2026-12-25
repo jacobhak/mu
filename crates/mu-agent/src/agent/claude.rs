@@ -445,7 +445,9 @@ impl Agent {
         if self.run.subagent {
             return None;
         }
-        let defs = self.tool_defs();
+        let mut defs = self.tool_defs();
+        // Only the session's own agent may archive it.
+        defs.retain(|d| d.name != "archive");
         let mcp_tools: Vec<String> = defs.iter().map(|d| format!("{MCP_PREFIX}{}", d.name)).collect();
         let mut map = serde_json::Map::new();
         for a in &self.ctx.agents {
@@ -1131,6 +1133,12 @@ impl Agent {
         args: Value,
         cancel: &CancellationToken,
     ) -> ToolOutput {
+        if name == "archive" {
+            return ToolOutput::err("Tool `archive` is not available to subagents.");
+        }
+        if name != "todo" {
+            self.lifecycle.tool_called();
+        }
         if let Err(e) = self.policy().check_call(name, &args).and_then(|()| secrets::guard(name, &args)) {
             return ToolOutput::err(e);
         }

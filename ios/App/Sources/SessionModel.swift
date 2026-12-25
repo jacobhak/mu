@@ -56,6 +56,8 @@ final class DraftStore {
         if transcripts.count > 4 { transcripts.removeFirst() }
     }
 
+    /// Where the stored conversation of a session opened for reading is on the host; cleared once an agent runs it.
+    var cold: [SessionKey: String] = [:]
     var recovered: [SessionKey: [RestoredDraft]] = [:]
     var attachments: [SessionKey: [Attachment]] = [:]
 
@@ -172,6 +174,8 @@ struct PaneState: Equatable {
         let pending = s.approval != nil || s.request != nil
         if !s.ready {
             self = .connecting
+        } else if s.cold {
+            self.init(kind: .idle, text: "Idle")
         } else if !s.control {
             self.init(kind: .observing, text: pending ? "Read-only, waiting" : "Read-only")
         } else if pending {

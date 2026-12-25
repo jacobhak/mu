@@ -110,6 +110,55 @@ fn subagent_on_host() -> mu_base::events::SubagentStatus {
     }
 }
 
+#[gpui::test]
+fn an_archive_control_asks_for_what_it_showed_not_what_the_session_has_become(cx: &mut TestAppContext) {
+    use mu_base::lifecycle::{
+        Group, Observation, OfferToken, Quiet, Request, Revision, RowState, SessionId, SessionRow, WorkToken,
+    };
+    let (view, vcx) = setup(cx);
+    let row = |state: RowState| SessionRow {
+        id: SessionId("abc".into()),
+        path: "/s/abc.jsonl".into(),
+        title: "Title".into(),
+        cwd: "/w".into(),
+        modified: 0,
+        group: Group::Idle,
+        observation: Observation::Current { row: state },
+    };
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let seen = asked.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &SessionEvent, _| {
+            if let SessionEvent::LifecycleRequest(request) = ev {
+                seen.borrow_mut().push(request.clone());
+            }
+        })
+    });
+    let work = WorkToken { revision: Revision(1), runtime: "r".into(), work: "w".into() };
+    view.update(vcx, |v, cx| {
+        v.agent.status.session_path = Some("/s/abc.jsonl".into());
+        v.set_membership(row(RowState::Working { work: work.clone(), pending: None }), cx);
+    });
+    vcx.run_until_parked();
+    // The work finishes after the menu was drawn and before the press.
+    view.update_in(vcx, |v, window, cx| {
+        v.membership = Some(row(RowState::Idle { revision: Revision(2), holder: Quiet::Dormant, offer: None }));
+        let item = v.menu.items().into_iter().find(|i| matches!(i, crate::views::session::Item::Lifecycle(_)));
+        v.menu_press(crate::views::session::Press::Item(item.expect("the archive item")), window, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(*asked.borrow(), [Request::ArchiveAfter { work }]);
+
+    asked.borrow_mut().clear();
+    let offer = OfferToken { revision: Revision(2), reply: "m1".into() };
+    let offered = RowState::Idle { revision: Revision(2), holder: Quiet::Dormant, offer: Some(offer.clone()) };
+    view.update(vcx, |v, cx| v.set_membership(row(offered), cx));
+    vcx.run_until_parked();
+    let button = vcx.debug_bounds("strip-archive").expect("the offer's button");
+    vcx.simulate_click(button.center(), gpui::Modifiers::none());
+    assert_eq!(*asked.borrow(), [Request::Accept { offer }]);
+}
+
 // The session footer polls independently of the transcript's usage reads.
 fn next_usage_call(
     calls: &mut tokio::sync::mpsc::UnboundedReceiver<crate::bridge::SessionIn>,

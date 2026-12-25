@@ -75,6 +75,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | agents.Head | excluded | No interactive project headings or scope pills. |
 | agents.CycleScope agents.CycleGroup | excluded | Cannot regroup agents or cycle list scope. |
 | agents.Message | excluded | No direct message from a list row. |
+| agents.Archive jobs.archive | AgentsViewController.perform | Archive or unarchive a session by trailing swipe, long press or the row's menu; no list key. |
 | agents.Cancel agents.Terminate | SessionHistory.perform | Interrupt or stop an agent. |
 | jobs.open job.Open | InspectionJobs.InspectionJobsController | Open retained command output or a read-only child transcript from a listed job. |
 | job.Close | Inspection.close | Dismiss the jobs inspection panel. |
@@ -171,6 +172,12 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | usage.Range | InspectionUsage.selectRange | Switch between 24h, 7d, 30d and 90d rolling usage ranges. |
 | view.Session | SessionViewController.apply | Follow the live session transcript. |
 | session.StartAgent | DraftAgentViewController.start | Launch an agent in the selected directory. |
+| /archive | SessionViewController.archiveCommand | Archive the session, when finished or cancel, from the slash command or toolbar. |
+| /unarchive | SessionViewController.unarchiveCommand | Restore an archived session from the slash command, toolbar or banner. |
+| session.Lifecycle | SessionViewController.performRowAction | Run the current toolbar action. |
+| session.LifecycleRequest | SessionViewController.perform | Submit the action shown in the menu, banner or inline offer. |
+| session.Membership | SessionViewController.refreshRow | Follow the host's lifecycle row for the open session. |
+| session.ResumeRead | SessionViewController.continueSession | Send from a stored conversation to start its agent and deliver the message. |
 | session.CancelStart | excluded | The launch sheet cannot cancel an in-flight start. |
 | session.PickedHost | ConnectViewController.fill | Select the host on the connection screen. |
 | session.Picker | SessionViewController.chooseCommand | Search supported commands in a sheet; individual desktop pickers are listed separately. |

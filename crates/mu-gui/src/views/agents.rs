@@ -40,7 +40,12 @@ pub struct Row {
     /// When a request began to wait on the user.
     pub waiting_since: Option<Instant>,
     /// A session that ended: `key` names its file. Opening it resumes it in a new agent.
-    pub recent: bool,
+    /// Filed: under `Archived`, and out of `Live`.
+    pub archived: bool,
+    /// No agent runs it.
+    pub dormant: bool,
+    /// To be archived when its work finishes.
+    pub pending: bool,
     /// A live agent that has had no message yet: the list says it is waiting for one, not "New session".
     pub fresh: bool,
     /// The session's pull request, when PR features are on and it has one: a glyph before the title.
@@ -88,7 +93,7 @@ pub enum HeadKind {
     NeedsYou,
     Working,
     Idle,
-    Recent,
+    Archived,
 }
 
 /// One line of the list, in the order it is drawn.
@@ -209,17 +214,17 @@ impl Listing {
         let searching = !query.is_empty();
         match self.shape.group {
             AgentGroup::None => {
-                let (recent, live): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.recent);
-                live.into_iter().chain(recent).map(Item::Row).collect()
+                let (archived, active): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.archived);
+                active.into_iter().chain(archived).map(Item::Row).collect()
             }
             AgentGroup::State => {
                 let mut needs_you = Vec::new();
                 let mut working = Vec::new();
                 let mut idle = Vec::new();
-                let mut recent = Vec::new();
+                let mut archived = Vec::new();
                 for r in rows {
-                    if r.recent {
-                        recent.push(r);
+                    if r.archived {
+                        archived.push(r);
                     } else {
                         match r.state {
                             super::AgentState::NeedsYou => needs_you.push(r),
@@ -232,7 +237,8 @@ impl Listing {
                     ("state:needs_you", "Needs you", HeadKind::NeedsYou, needs_you, false),
                     ("state:idle", "Idle", HeadKind::Idle, idle, false),
                     ("state:working", "Working", HeadKind::Working, working, false),
-                    ("state:recent", "Recent", HeadKind::Recent, recent, true),
+                    // The fold key is the one the section had as `Recent`, so what was folded stays folded.
+                    ("state:recent", "Archived", HeadKind::Archived, archived, true),
                 ];
                 let mut out = Vec::new();
                 for (key, label, kind, group_rows, can_cut) in sections {
@@ -256,7 +262,7 @@ impl Listing {
                 out
             }
             AgentGroup::Project => {
-                let (recent, live): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.recent);
+                let (archived, live): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.archived);
                 let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
                 for r in live {
                     match groups.iter_mut().find(|(p, _)| *p == r.project) {
@@ -286,16 +292,16 @@ impl Listing {
                         out.push(Item::More { group: project, hidden: total - limit });
                     }
                 }
-                if !recent.is_empty() {
+                if !archived.is_empty() {
                     let key = "state:recent";
-                    let total = recent.len();
+                    let total = archived.len();
                     let folded = !searching && self.shape.folded.contains(key);
-                    out.push(Item::Head { key, label: "Recent", kind: HeadKind::Recent, folded, count: total });
+                    out.push(Item::Head { key, label: "Archived", kind: HeadKind::Archived, folded, count: total });
                     if !folded {
                         let cut = self.shape.project_rows;
                         let open = searching || self.shape.more.contains(key);
                         let limit = if cut == 0 || open { total } else { cut.min(total) };
-                        out.extend(recent[..limit].iter().copied().map(Item::Row));
+                        out.extend(archived[..limit].iter().copied().map(Item::Row));
                         if !searching && cut > 0 && total > cut {
                             out.push(Item::More { group: key, hidden: total - limit });
                         }
@@ -393,6 +399,8 @@ pub enum Outcome {
     Cancel(String),
     /// `S`: the agent is stopped.
     Terminate(String),
+    /// `a` or a row's button: the session is archived or restored, as its state says.
+    Archive(String),
     /// Enter in the message field: the text goes to the session's composer, unsent.
     Message { key: String, text: String },
     /// A click on a heading (it folds), a "Show more" row, a scope filter pill, or the grouping toggle.
@@ -421,7 +429,9 @@ fn selected(st: &mut State, shown: &[&Row], query: &str) -> ux::Outcome<String> 
 fn selected_live(st: &mut State, shown: &[&Row], query: &str, what: &str) -> ux::Outcome<String> {
     let key = selected(st, shown, query)?;
     match shown.get(st.at) {
-        Some(r) if r.recent => Err(Refusal::new(format!("An ended session has no agent to {what}: Enter resumes it."))),
+        Some(r) if r.dormant => Err(Refusal::new(format!(
+            "No agent is running this session, so there is nothing to {what}: Enter opens it."
+        ))),
         _ => Ok(key),
     }
 }
@@ -455,6 +465,7 @@ pub fn on_action(st: &mut State, listing: &Listing, ctx: &str, name: &str) -> Re
         ("jobs", "open_replace") => return ask(Outcome::OpenAs(selected(st, &shown, &q)?, OpenSession::Replace)),
         ("jobs", "take") => return ask(Outcome::Open(selected_live(st, &shown, &q, "open")?)),
         ("jobs", "stop") => return ask(Outcome::Cancel(selected_live(st, &shown, &q, "stop")?)),
+        ("jobs", "archive") => return ask(Outcome::Archive(selected(st, &shown, &q)?)),
         ("jobs", "terminate") => return ask(Outcome::Terminate(selected_live(st, &shown, &q, "end")?)),
         ("jobs", "message") => {
             let key = selected_live(st, &shown, &q, "message")?;
@@ -579,6 +590,54 @@ fn pickable(row: Div, at: usize, pick: Option<&Pick>, hover: Option<Hsla>) -> An
 pub struct Extras<'a> {
     pub head: Option<&'a OnHead>,
     pub numbers: &'a [String],
+    /// What the button a row shows under the pointer calls, with the row's key.
+    pub archive: Option<&'a OnArchive>,
+}
+
+pub type OnArchive = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// The row's `Archive` / `Unarchive`, at its end while the pointer is over it. A request is answered first, and a draft
+/// has nothing to file.
+fn with_archive(c: &ViewCtx, row_: Div, r: &Row, at: usize, on: Option<&OnArchive>) -> Div {
+    let Some(on) = on else { return row_ };
+    if r.state == super::AgentState::NeedsYou || r.key.starts_with(crate::watch::DRAFT_KEY) {
+        return row_;
+    }
+    let t = c.t;
+    // What a press on it does, as `lifecycle::request` reads the row.
+    let label = match (r.archived, r.pending, r.state) {
+        (true, _, _) => "Unarchive",
+        (_, true, _) => "Cancel Archive",
+        (_, _, super::AgentState::Running) => "Archive When Finished",
+        _ => "Archive",
+    };
+    let group: SharedString = format!("agent-row-archive-{at}").into();
+    let (on, key) = (on.clone(), r.key.clone());
+    let button = small(t)
+        .absolute()
+        .right(pt(metrics::GRID))
+        .bottom(pt(metrics::GRID))
+        .px(pt(metrics::GRID))
+        .rounded(pt(metrics::RADIUS))
+        .bg(t.raised)
+        .border_1()
+        .border_color(t.border)
+        .text_color(t.label)
+        .invisible()
+        .group_hover(group.clone(), |d| d.visible())
+        .debug_selector(move || format!("row-archive-{at}"))
+        .child(label);
+    let button = press::pressable_fill(
+        press::item_id("row-archive", at),
+        button,
+        Some(t.fill),
+        press::KeyRoute::Bind(&mu_front::keymap::JOBS_ARCHIVE),
+        move |_, window, cx| {
+            cx.stop_propagation();
+            on(key.clone(), window, cx)
+        },
+    );
+    row_.relative().group(group).child(press::swallow_down(press::tip(button, format!("{label} (a)"))))
 }
 
 /// What a click on a project's heading or its "Show more" row calls.
@@ -785,10 +844,10 @@ fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnH
         HeadKind::NeedsYou => (Some(Icon::Flag), t.warn, t.warn),
         HeadKind::Working => (None, t.accent, t.accent),
         HeadKind::Idle => (Some(Icon::CircleDot), t.secondary, t.secondary),
-        HeadKind::Recent => (Some(Icon::Clock), t.tertiary, t.tertiary),
+        HeadKind::Archived => (Some(Icon::Clock), t.tertiary, t.tertiary),
     };
     let show_count = folded || kind != HeadKind::Project;
-    let is_recent = kind == HeadKind::Recent;
+    let is_recent = kind == HeadKind::Archived;
     let line = small(t)
         .flex()
         .flex_none()
@@ -935,7 +994,8 @@ fn body(
                     shown = Some(out.len());
                 }
                 at += 1;
-                pickable(row(r, sel, number(c, extras.numbers, r, sel)), at - 1, pick, hover_of(t, sel))
+                let drawn = with_archive(c, row(r, sel, number(c, extras.numbers, r, sel)), r, at - 1, extras.archive);
+                pickable(drawn, at - 1, pick, hover_of(t, sel))
             }
             Child::Under(r) => {
                 under(c, st, r, line).map_or_else(|| div().into_any_element(), IntoElement::into_any_element)
@@ -1070,7 +1130,10 @@ fn status(t: &Theme, r: &Row, group: AgentGroup, on_selection: bool) -> Option<D
 
 fn status_text(r: &Row, group: AgentGroup) -> Option<String> {
     use super::AgentState::*;
-    let headed = group == AgentGroup::State && !r.recent;
+    let headed = group == AgentGroup::State && !r.archived;
+    if r.pending {
+        return Some("Archives when done".into());
+    }
     match r.state {
         Running | NeedsYou if headed => None,
         Running => Some("Working".into()),
@@ -1177,6 +1240,7 @@ fn wide_view(
         .child(key_hint(t, "n", "Message"))
         .child(key_hint(t, "s", "Stop"))
         .child(key_hint(t, "S", "Terminate"))
+        .child(key_hint(t, "a", "Archive"))
         .child(key_hint(t, "/", "Find"))
         .child(key_hint(t, "Tab", "Filter"))
         .child(key_hint(t, "v", "Group"));
@@ -1298,7 +1362,9 @@ mod tests {
             project: project.into(),
             started,
             waiting_since: None,
-            recent: false,
+            archived: false,
+            dormant: false,
+            pending: false,
             fresh: false,
             pr: None,
         }
@@ -1326,7 +1392,7 @@ mod tests {
     #[test]
     fn an_agent_list_key_that_cannot_apply_says_why() {
         let mut ended = row("old", "/a", AgentState::Idle, 1);
-        ended.recent = true;
+        ended.dormant = true;
         let lists = [("an empty list", Listing::of(Vec::new())), ("an ended session", Listing::of(vec![ended]))];
         for (what, l) in lists {
             for name in ["close", "open", "take", "stop", "terminate", "message", "find", "cycle_scope", "cycle_group"]
@@ -1345,13 +1411,13 @@ mod tests {
     #[test]
     fn a_key_that_cannot_apply_says_why() {
         let mut ended = row("old", "/a", AgentState::Idle, 1);
-        ended.recent = true;
+        ended.dormant = true;
         let l = Listing::of(vec![ended]);
         let mut st = State::default();
         for (key, what) in [("take", "open"), ("stop", "stop"), ("terminate", "end"), ("message", "message")] {
             assert_eq!(
                 why(super::on_action(&mut st, &l, "jobs", key)),
-                format!("An ended session has no agent to {what}: Enter resumes it.")
+                format!("No agent is running this session, so there is nothing to {what}: Enter opens it.")
             );
         }
         let empty = Listing::of(Vec::new());
@@ -1444,7 +1510,7 @@ mod tests {
             assert_eq!(status(AgentState::Idle, group), Some("4m".into()), "{group:?}");
         }
         let mut ended = row("a", "/p", AgentState::Idle, 1);
-        ended.recent = true;
+        ended.archived = true;
         ended.cost = "$0.41".into();
         assert_eq!(status_text(&ended, AgentGroup::State), Some("4m · $0.41".into()));
     }
@@ -1461,7 +1527,7 @@ mod tests {
     #[test]
     fn default_listing_splits_rows_by_session_state() {
         let mut ended = row("r", "/a", AgentState::Idle, 100);
-        ended.recent = true;
+        ended.archived = true;
         let mut l = sample();
         l.rows.push(ended);
         let heads: Vec<(&str, HeadKind, usize)> = l
@@ -1478,7 +1544,7 @@ mod tests {
                 ("Needs you", HeadKind::NeedsYou, 2),
                 ("Idle", HeadKind::Idle, 2),
                 ("Working", HeadKind::Working, 1),
-                ("Recent", HeadKind::Recent, 1),
+                ("Archived", HeadKind::Archived, 1),
             ]
         );
         assert_eq!(keys(&l.shown("")), ["e", "w", "d", "c", "a", "r"]);
@@ -1507,7 +1573,8 @@ mod tests {
     #[test]
     fn an_ended_session_is_a_row_like_any_other_that_only_opens() {
         let mut ended = row("old", "/a", AgentState::Idle, 15);
-        ended.recent = true;
+        ended.archived = true;
+        ended.dormant = true;
         let mut l =
             Listing::of(vec![row("live", "/a", AgentState::Idle, 10), ended, row("newer", "/b", AgentState::Idle, 20)]);
         l.shape.group = AgentGroup::None;

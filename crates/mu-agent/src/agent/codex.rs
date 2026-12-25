@@ -771,6 +771,8 @@ impl Agent {
                                         "webSearch" => "web_search",
                                         _ => kind,
                                     };
+                                    // Codex's own tools are work after `archive` too.
+                                    self.lifecycle.tool_called();
                                     self.emit_tool_start(&id, name, json!({}), true);
                                 }
                             }

@@ -2251,7 +2251,10 @@ impl Workspace {
             bail!("expected a hello")
         };
         ensure!(host_only, "a host process takes host calls only");
-        out.line(self.agent_hello(cwd, "demo-host")).await?;
+        // The sample host keeps no lifecycle state, so it presents itself as one that predates it.
+        let mut hello = serde_json::from_str::<Value>(&self.agent_hello(cwd, "demo-host"))?;
+        hello["hello"]["wire"] = json!(mu_base::lifecycle::LIFECYCLE_WIRE - 1);
+        out.line(hello.to_string()).await?;
         self.host_loop(lines, out, cwd, (role == Role::Control).then_some(wire.min(WIRE)), None).await
     }
 

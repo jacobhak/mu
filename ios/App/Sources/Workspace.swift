@@ -208,6 +208,14 @@ final class WorkspaceViewController: UIViewController {
             default: break
             }
         }
+        session.onArchived = { [weak self] row in
+            guard let self else { return false }
+            // Wide panes keep their list beside them; elsewhere the conversation hides it.
+            guard self.tablet.map({ !$0.wide }) ?? true else { return false }
+            self.agentsList?.archived(row)
+            self.leave()
+            return true
+        }
         session.onState = { [weak self, weak pane] state in
             guard let self, let pane else { return }
             self.stateChanged(pane, state)

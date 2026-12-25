@@ -5,6 +5,10 @@ mu [--model SEL] [--thinking off|low|medium|high|xhigh|max] [--profile NAME] [--
 mu -p PROMPT [--agent NAME] [--max-cost USD]
 mu --acp
 mu take <session|id>
+mu session list [QUERY] [--archived|--all] [--json]
+mu session open ID
+mu session archive ID [--when-finished|--cancel]
+mu session unarchive ID
 mu review [--base REF] [--plan FILE] [--focus TEXT] [--out FILE] [--markdown]
 mu update [--check [--json]] [--tag TAG] [--force]
 mu update --upstream [omp|pi]
@@ -12,6 +16,14 @@ mu migrate-profile NAME [--dry-run]
 ```
 
 `SEL` is `provider/model[:level]` or `@role`. `-c` resumes the latest session for the directory; `--resume` takes a session id or path, or opens a picker. `--profile` picks a profile (sets `MU_PROFILE`; mu also reads `OMP_PROFILE`, then `PI_PROFILE`, when `MU_PROFILE` is not set, and the same name picks omp's profile directory under `~/.omp/profiles`); `--theme` overrides `[theme] source` for one run. Sessions are omp v3 JSONL under `<profile home>/sessions/` and open in omp.
+
+## Archiving sessions
+
+A session is Active or Archived. Archiving files it away: it stops no process and deletes nothing. `mu session list` shows the Active sessions of every directory, newest first (`--archived` or `--all` for the others), each with its id, state (`needs you`, `idle`, `working`, `working (archive when finished)`, `archived` or `unavailable`), directory and title; `QUERY` keeps those whose id, title or directory contain every word; `--json` prints one row object per line. The first time a profile uses this, history that no process holds counts as Archived.
+
+`ID` is a session id or a unique prefix of one. `mu session archive ID` is refused while the session works or waits for an answer. `--when-finished` archives a working session once its current work succeeds (an idle one is refused), and `--cancel` takes that back; a new message, a question or approval prompt, or a failed or stopped turn also drops it. `mu session unarchive ID` makes it Active again without starting an agent. These exit 0 when done, or when there is nothing to do because the session already is in that state, and 1 when refused, including `--cancel` with nothing pending. `archive` and `unarchive` are refused when run from an agent's tool call. `mu session open ID` opens it in the terminal UI without changing its state.
+
+In the terminal UI, `/resume` and `mu session open` show a conversation that no process holds for reading only: nothing is locked or started, and `/archive` and `/unarchive` act on it. The first message takes the session and sends itself; if that fails, it comes back to the composer. Commands that need the running agent, and `!cmd`, ask for that message first. A session held by another process or a `-p` run is taken or refused as `mu --resume` does, and `mu --resume` itself, like a UI attached to a remote agent, takes the session at once.
 
 ## Profile home
 
@@ -52,6 +64,8 @@ On Linux, `bash` subprocesses and their descendants get an `oom_score_adj` of 10
 File tools (`read`, `write`, `edit`, `grep`, `glob`) resolve relative paths against the session's directory, not against wherever a `cd` in `bash` has moved the shell. When the shell is elsewhere and a call used a relative path, the result ends with a note naming both directories, so a mistaken edit shows on the first call. In `edit`'s `sloppy` mode, a line that starts with `@@:` but is not a header, such as `@@:replace` or `@@:find all`, is refused instead of being written into the file. An `@@:before` or `@@:after` whose body repeats its `@@:find` lines (the find is only the anchor) is refused too, unless the anchor is under 8 characters. The persistent shell keeps `export`s between `bash` calls, so a call that sets or changes an exported variable ends with a reminder naming it (never its value).
 
 Besides the built-in slash commands, mu-native project custom agents are in `.mu/agents`, and profile agents are in `<profileHome>/agents`; project MCP config is `.mu/mcp.json` and user MCP config is `<profileHome>/mcp.json`. Existing `.omp` and pi sources remain readable but mu writes only its own config files. Prompt templates from `.mu/commands`, `.omp/commands`, `<profileHome>/commands`, `<ompAgentDir>/commands`, `.claude/commands`, `.omp/prompts`, pi's `.pi/prompts` and `~/.pi/agent/prompts`, and the harness-neutral `.agent/commands` and `.agents/commands` (in the project and in `~`) run as slash commands, and skills as `/skill:<name>`. On a name clash the earlier directory in that list wins. A pi template keeps pi's argument syntax: `"…"` or `'…'` quoting where an argument starts, `$10`, `${1:-default}`, `${@:-default}`, `${@:N}` and `${@:N:L}` (other templates take `$1`..`$9`, `$@`, `$ARGUMENTS` and double quotes).
+
+In an interactive session the agent can offer to archive the session once its work is done (the `archive` tool); you decide. A skill or command of your own (in your home directory or mu profile, not in a project) with `grants: archive` in its front matter lets the agent archive the session itself when you invoke it as `/name` or `/skill:name`. The grant lasts for that request only: a question or approval prompt, a new message or a failed turn ends it. Scheduled prompts, `mu notify` messages and skills the agent reads on its own never grant it.
 
 pi's files are read next to omp's, live: `~/.pi/agent` (or `$PI_CODING_AGENT_DIR`; read once when omp's agent directory is the same one) and the project's `.pi/`. They add `AGENTS.override.md` (which replaces `AGENTS.md` and `CLAUDE.md` in its directory; pi's global `AGENTS.md` follows omp's), `skills/` (searched recursively, unlike omp's one level; frontmatter `disable-model-invocation: true` hides a skill from the model), `prompts/` and `APPEND_SYSTEM.md` (global and project, kept as rules on every request, like omp's `RULES.md`), and `mcp.json` ([MCP](mcp.md)). Skills, prompts and rules from the project's `.pi/` need no trust, like `.omp/`; its `mcp.json` does. Not read: `SYSTEM.md` (mu has its own system prompt), `settings.json` resource lists (`skills`, `prompts`, `extensions`, `packages`), extensions and themes. `mu models import` copies pi's models, keys and display settings once; a pi session opens by path (`mu --resume <file>`), as an omp one does.
 

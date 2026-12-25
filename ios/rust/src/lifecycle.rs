@@ -16,7 +16,7 @@ use tokio::time::timeout;
 
 use crate::{Agent, Host, MobileClient, MobileError, PrLinkRow, failed, ssh};
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Seconds `mu agent restart` waits for a busy turn before reporting failure.
 const RESTART_WAIT: u32 = 30;

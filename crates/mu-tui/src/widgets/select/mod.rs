@@ -84,6 +84,14 @@ mod tests {
     }
 
     #[test]
+    fn a_long_title_does_not_hide_the_archive_mark_on_a_narrow_terminal() {
+        let item = Item { label: "a long project name ".repeat(4), detail: "just now · archived".into() };
+        let picker = Select::new("Resume session", vec![item]);
+        let rows = texts(&picker.render(52, 12, &Keymap::defaults()).0);
+        assert!(rows.iter().any(|line| line.contains("a long") && line.contains("· archived")), "{rows:?}");
+    }
+
+    #[test]
     fn context_scroll_clamps_and_reverses_after_resize() {
         let km = Keymap::defaults();
         let context = (0..12).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");

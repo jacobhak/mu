@@ -14,6 +14,8 @@ final class SessionArchiveViewController: ThemedTableViewController, UISearchRes
     private var inFlight = false
     private var failure: String?
     private var resuming: String?
+    /// Set on hosts with lifecycle state: choosing a session reads it without starting an agent.
+    var read: ((EndedSession) -> Void)?
 
     init(query: String, loadRecent: @escaping (@escaping (Result<Overview, Error>) -> Void) -> Void,
          onOpen: @escaping (Agent) -> Void) {
@@ -224,6 +226,11 @@ final class SessionArchiveViewController: ThemedTableViewController, UISearchRes
             return
         }
         let row = rows[indexPath.row]
+        if let read {
+            navigationItem.searchController?.searchBar.resignFirstResponder()
+            navigationController?.presentingViewController?.dismiss(animated: true) { read(row) }
+            return
+        }
         resuming = row.path
         navigationItem.searchController?.searchBar.resignFirstResponder()
         navigationItem.searchController?.searchBar.isUserInteractionEnabled = false

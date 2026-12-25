@@ -82,6 +82,9 @@ impl App {
     }
 
     fn user_bash(&mut self, cmd: &str, include: bool) {
+        if self.cold.is_some() {
+            return self.notice(cold::NEEDS_OPEN);
+        }
         if self.agent.running {
             return self.notice(mu_front::commands::BUSY);
         }
@@ -97,6 +100,9 @@ impl App {
     }
 
     fn deliver(&mut self, input: UserInput, how: Delivery) {
+        if self.cold.is_some() {
+            return self.claim(input);
+        }
         match how {
             Delivery::Prompt => {
                 self.agent.running = true;
@@ -119,6 +125,9 @@ impl App {
             return self.notice(why);
         }
         if let Some(b) = commands::find(name) {
+            if self.cold.is_some() && !cold::runs_cold(name) {
+                return self.notice(cold::NEEDS_OPEN);
+            }
             return (b.handler.run)(self, arg);
         }
         let (shown, name, arg) = (cmd.to_string(), name.to_string(), arg.to_string());
@@ -130,7 +139,9 @@ impl App {
                     app.send_prompt(UserInput { text, command: Some(format!("/{shown}")), ..Default::default() }, false)
                 }
                 Ok(Expanded::Mode { name, prompt }) => {
-                    if app.agent.running {
+                    if app.cold.is_some() {
+                        app.notice(cold::NEEDS_OPEN);
+                    } else if app.agent.running {
                         app.notice(mu_front::commands::BUSY);
                     } else {
                         app.send(Command::Mode { name, prompt });
@@ -147,8 +158,12 @@ impl App {
 
     pub(super) fn cmd_new(&mut self, _: &str) {
         self.agent.todo.clear();
+        let cold = self.cold.take().is_some();
         self.send(Command::NewSession);
         self.commit(vec![styled("── new session".to_string(), |_| dim())]);
+        if cold {
+            self.deliver_scheduled();
+        }
     }
 
     pub(super) fn cmd_dependencies(&mut self, _: &str) {
@@ -335,6 +350,9 @@ impl App {
     }
 
     pub(super) fn cmd_session(&mut self, _: &str) {
+        if let Some(path) = self.cold.as_ref().map(|c| c.path.display().to_string()) {
+            return self.notice(&format!("{path}\n{}", cold::NOTICE));
+        }
         let p = self.agent.status.session_path.clone().unwrap_or_else(|| "no session yet".into());
         let t = self.agent.status.title.clone().unwrap_or_else(|| "(untitled)".into());
         let cache = self

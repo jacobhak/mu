@@ -239,11 +239,11 @@ impl App {
         let pick = Picker::placeholder(items, |items| Select::new("Resume session", items));
         self.open_overlay(Overlay::Session { pick });
         self.host_call(sessions::RECENT_SESSIONS, &(), |app, r: Result<Vec<SessionInfo>, String>| {
-            app.show_sessions(r.unwrap_or_default())
+            app.with_archived(r.unwrap_or_default(), |app, list, archived| app.show_sessions(list, &archived))
         });
     }
 
-    pub(super) fn show_sessions(&mut self, list: Vec<SessionInfo>) {
+    pub(super) fn show_sessions(&mut self, list: Vec<SessionInfo>, archived: &std::collections::HashSet<String>) {
         // Only fill in a picker that is still the loading one.
         if !matches!(&self.dialogs.shown, Some(Overlay::Session { pick }) if pick.is_empty()) {
             return;
@@ -258,7 +258,10 @@ impl App {
             .map(|s| {
                 let item = Item {
                     label: s.title.clone().unwrap_or_else(|| trunc(&s.first_prompt, 80)),
-                    detail: ago(s.modified),
+                    detail: match archived.contains(&mu_session::session::list::id_of(&s.path)) {
+                        true => format!("{}{}", ago(s.modified), lifecycle::ARCHIVED_MARK),
+                        false => ago(s.modified),
+                    },
                 };
                 (item, s.path)
             })
@@ -609,13 +612,14 @@ impl App {
             OverlayEvent::OpenPorts { job, ports } => self.open_ports(job, ports),
             OverlayEvent::Quote(q) => self.prompt.composer.append_quotes(&q),
             OverlayEvent::Resume(p) => {
+                let claim_now = std::mem::take(&mut self.startup_pick);
                 let path = p.clone();
                 self.host_call(sessions::SESSION_OWNER, &p, move |app, r: Result<Owner, String>| {
-                    // A live `-p` run is stopped first, as `mu --resume` does outside the TUI.
-                    if matches!(r, Ok(Owner::Live { print_run: true, .. })) {
-                        app.take_session(path);
-                    } else {
-                        app.send(Command::Resume(path));
+                    match r {
+                        // A live `-p` run is stopped first, as `mu --resume` does outside the TUI.
+                        Ok(Owner::Live { print_run: true, .. }) => app.take_session(path),
+                        Ok(Owner::Free) if !claim_now && app.reads_cold(&path) => app.open_cold(path),
+                        _ => app.resume(path),
                     }
                 });
             }
@@ -826,23 +830,30 @@ mod session_tests {
     }
 
     #[test]
-    fn resuming_a_free_session_asks_the_agent_with_either_host() {
+    fn resuming_a_dormant_session_reads_it_without_asking_the_agent() {
         mu_testutil::home();
         for deferred in [false, true] {
             let cwd = fresh_dir();
-            let path = session_file(&cwd, "free", &cwd, "hi", 0.0);
+            let path = session_file(&cwd, "free", &cwd, "an old question", 0.0);
             let (mut app, mut rx, mut cmds) = app_with(deferred, cwd);
-            let mut got = Vec::new();
             in_local(async {
                 app.on_overlay_event(OverlayEvent::Resume(path.clone()));
-                pump(&mut app, &mut rx, |_| {
-                    got.extend(std::iter::from_fn(|| cmds.try_recv().ok()));
-                    !got.is_empty()
-                })
-                .await;
+                pump(&mut app, &mut rx, |a| transcript_text(a).contains("send a message to continue")).await;
             });
-            assert!(matches!(got.as_slice(), [Command::Resume(p)] if *p == path), "{deferred}");
+            assert!(transcript_text(&app).contains("an old question"), "{deferred}");
+            assert!(cmds.try_recv().is_err(), "{deferred}");
         }
+    }
+
+    #[test]
+    fn the_start_up_picker_takes_the_session_it_picks() {
+        mu_testutil::home();
+        let cwd = fresh_dir();
+        let path = session_file(&cwd, "free", &cwd, "hi", 0.0);
+        let (mut app, _rx, mut cmds) = app_with(false, cwd);
+        app.startup_pick = true;
+        app.on_overlay_event(OverlayEvent::Resume(path.clone()));
+        assert!(matches!(cmds.try_recv(), Ok(Command::Resume(p)) if p == path));
     }
 
     #[test]

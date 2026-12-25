@@ -3,6 +3,7 @@
 use super::*;
 use crate::ux::secret::Secret;
 use mu_base::events::{JobKind, SubagentState, SubagentStatus};
+use mu_base::lifecycle::{SESSION_CHANGED, SessionRow};
 use mu_front::host::sessions::{SESSION_COST, Spend, SubagentRef, TAIL_READ, TREE_COST, TailArgs, TailDelta, TreeArgs};
 use mu_front::limits::{CHILD_USAGE_FINAL_READS, CHILD_USAGE_POLL};
 
@@ -161,6 +162,14 @@ impl SessionView {
                 self.dialogs.open(Dock::Secret(Box::new(state)));
             }
             SessionOut::Notice(text) => self.notice(&text),
+            SessionOut::Pushed(p) if p.name == SESSION_CHANGED => match serde_json::from_value::<SessionRow>(p.data) {
+                Ok(row) => {
+                    self.membership = Some(row.clone());
+                    cx.emit(SessionEvent::Membership(row));
+                    cx.notify();
+                }
+                Err(e) => self.error(&format!("Cannot read the session's state: {e}")),
+            },
             SessionOut::Pushed(p) => cx.emit(SessionEvent::Pushed(p)),
             SessionOut::Ended(end) => self.ended_by(end),
         }

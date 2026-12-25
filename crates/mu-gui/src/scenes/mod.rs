@@ -6,6 +6,7 @@
 //! a new `Scene` in its area's file, not a new area.
 
 pub mod agents;
+pub mod archive;
 pub mod composer;
 pub mod dock;
 pub mod fixtures;
@@ -65,5 +66,6 @@ pub fn all() -> Vec<Scene> {
     all.extend(agents::scenes());
     all.extend(setup::scenes());
     all.extend(usage::scenes());
+    all.extend(archive::scenes());
     all
 }

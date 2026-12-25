@@ -86,7 +86,28 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         didSet { prChip.onSummary = onPrSummary }
     }
     var onWorkspaceCommand: ((SessionNativeAlias, UIViewController) -> Void)?
+    /// This conversation was just archived with nothing unsent; `true` when the workspace left for the list.
+    var onArchived: ((SessionRow) -> Bool)?
     private var lastState = PaneState.connecting
+
+    /// The host predates lifecycle state until a row says otherwise: the toolbar keeps Changes.
+    private var lifecycleSupported = false
+    private var sessionRow: SessionRow?
+    private var pushedRow: SessionRow?
+    private var rowGeneration = 0
+    private var acting = false
+    /// A message held while the agent for a stored conversation starts.
+    private var pendingSend: (text: String, afterTurn: Bool)?
+    private var continuing = false
+    private var coldPath: String? { drafts.cold[draftKey] }
+    /// Showing a stored conversation: there is no agent to control.
+    private var readingStored: Bool { !detached && snap?.cold == true && (snap?.ready ?? false) }
+    private let archiveButton = UIButton(type: .system)
+    private let archivedBar = UIStackView()
+    private let unarchiveButton = UIButton(type: .system)
+    private let offerFooter = UIView()
+    private let offerButton = UIButton(type: .system)
+    private let undoBanner = UndoBanner()
     /// An unfocused or hidden pane polls less often.
     var pollInterval: TimeInterval = 0.3 {
         didSet {
@@ -284,6 +305,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         reviewButton.addAction(UIAction { [weak self] _ in self?.review() }, for: .touchUpInside)
         reviewButton.accessibilityLabel = "Changes"
         reviewButton.accessibilityIdentifier = "review"
+        archiveButton.setImage(UIImage(systemName: "archivebox"), for: .normal)
+        archiveButton.addAction(UIAction { [weak self] _ in self?.performRowAction() }, for: .touchUpInside)
+        archiveButton.accessibilityIdentifier = "archiveSession"
+        archiveButton.accessibilityLabel = "Archive"
+        archiveButton.isHidden = true
         let more = UIButton(type: .system)
         more.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
         more.showsMenuAsPrimaryAction = true
@@ -329,14 +355,20 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         more.accessibilityLabel = "More"
         more.accessibilityIdentifier = "more"
         // A single item keeps long titles from folding both actions into a second More menu.
-        let actions = UIStackView(arrangedSubviews: [reviewButton, more])
-        for button in [reviewButton, more] {
+        let actions = UIStackView(arrangedSubviews: [reviewButton, archiveButton, more])
+        for button in [reviewButton, archiveButton, more] {
             button.tintColor = .themeLabel
-            button.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            // A hidden arranged button collapses, which a required width would fight.
+            let width = button.widthAnchor.constraint(equalToConstant: 44)
+            width.priority = UILayoutPriority(999)
+            width.isActive = true
             button.heightAnchor.constraint(equalToConstant: 44).isActive = true
         }
         navigationItem.rightBarButtonItem = UIBarButtonItem(customView: actions)
         more.menu = UIMenu(children: [
+            UIMenu(options: .displayInline, children: [
+                UIDeferredMenuElement.uncached { [weak self] completion in completion(self?.lifecycleMenu() ?? []) },
+            ]),
             UIMenu(options: .displayInline, children: [
                 UIDeferredMenuElement.uncached { [weak self] completion in
                     let cycle = UIAction(title: "Cycle Transcript Detail", image: UIImage(systemName: "list.bullet.indent")) {
@@ -790,7 +822,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         topStack.axis = .vertical
         topStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topStack)
-        for subview in [activity, prChipRow, terminalEntry.button, queueBox, recoveredButton, pending, showPending, suggestionList, selectionBar, dockArea] {
+        configureArchiveViews()
+        for subview in [activity, prChipRow, terminalEntry.button, queueBox, recoveredButton, pending, showPending, suggestionList, selectionBar, archivedBar, dockArea] {
             bottomStack.addArrangedSubview(subview)
         }
         bottomStack.axis = .vertical
@@ -830,6 +863,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         toast.isHidden = true
         toast.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(toast)
+        undoBanner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(undoBanner)
+        NSLayoutConstraint.activate([
+            undoBanner.topAnchor.constraint(equalTo: table.topAnchor, constant: 8),
+            undoBanner.centerXAnchor.constraint(equalTo: table.centerXAnchor),
+            undoBanner.widthAnchor.constraint(lessThanOrEqualTo: table.widthAnchor, constant: -32),
+        ])
         NSLayoutConstraint.activate([
             toast.centerXAnchor.constraint(equalTo: table.centerXAnchor),
             toast.topAnchor.constraint(equalTo: table.topAnchor, constant: 8),
@@ -946,6 +986,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         updateActivityBarVisibility()
         updateTranscriptInsets()
         if table.tableHeaderView != nil { sizeHistoryHeader() }
+        if table.tableFooterView != nil { sizeOfferFooter() }
     }
 
     deinit {
@@ -984,7 +1025,22 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         updateControls()
         let id = attachID
         restoredThrough = 0
-        model.run({ try $0.attach(id: id, take: false) }) { [weak self] error in
+        let cold = coldPath
+        let stored = (title: title ?? "", cwd: cwd)
+        var started = false
+        model.run({ client in
+            guard let cold else {
+                try client.attach(id: id, take: false)
+                return
+            }
+            // Another device may have started the agent since the list was read.
+            if try client.sessionRow(id: id).row?.live == true {
+                try client.attach(id: id, take: false)
+                started = true
+            } else {
+                try client.attachCold(path: cold, title: stored.title, cwd: stored.cwd)
+            }
+        }) { [weak self] error in
             guard let self else { return }
             self.busy = false
             if let error {
@@ -992,6 +1048,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 self.markDetached("Attach failed: \(message)")
                 presentError(error, from: self, title: "Attach failed")
             } else {
+                if started { self.drafts.cold[self.draftKey] = nil }
                 self.startPolling()
             }
             self.updateControls()
@@ -1007,7 +1064,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// The agent detaches while the app is away; what is on screen and the unsent text stay. A secret being
     /// typed does not: it is cleared here.
     private func backgrounded() {
-        guard !detached, !suspended, navigationController != nil else { return }
+        // A stored conversation has no connection to drop.
+        guard !detached, !suspended, snap?.cold != true, navigationController != nil else { return }
         clearSecret()
         stopPolling()
         suspended = true
@@ -1024,6 +1082,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// Reconnects without taking control. Messages without a receipt are resent only if the core can prove it is the
     /// same agent process and that this client controls it; otherwise it says so.
     private func foregrounded() {
+        if readingStored { refreshRow() }
         guard suspended, !detached, navigationController != nil else { return }
         suspended = false
         updateControls()
@@ -1046,6 +1105,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         stopPolling()
         clearSecret()
         detached = true
+        pendingSend = nil
         model.elapsedClock.estimated = true
         setStatusText(message)
 
@@ -1163,6 +1223,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let previousKey = draftKey
         if !s.sessionId.isEmpty, s.sessionId != attachID {
             attachedID = s.sessionId
+            sessionRow = nil
             drafts[previousKey] = ComposerDraft()
             drafts.attachments[previousKey] = nil
             let recovered = drafts.recovered.removeValue(forKey: previousKey) ?? []
@@ -1237,7 +1298,20 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         reportState(PaneState(s))
         // A slash draft that was there before the session could be asked, such as a restored one.
         if s.ready, !suggestionsLoaded, input.text?.hasPrefix("/") == true { updateSuggestions() }
+        if s.sessionRow != pushedRow {
+            pushedRow = s.sessionRow
+            if let row = s.sessionRow {
+                rowGeneration += 1
+                lifecycleSupported = true
+                sessionRow = row
+            }
+        }
+        if s.ready, connecting || previousKey != draftKey { refreshRow() }
         updateControls()
+        if let held = pendingSend, controlling, !s.cold {
+            pendingSend = nil
+            if input.text == held.text { submit(afterTurn: held.afterTurn) }
+        }
         restorePlaces(places, from: before, prepending: prepending)
         if let resultAnchor { UIView.performWithoutAnimation { restore(resultAnchor) } }
         var restored = false
@@ -1737,7 +1811,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func updateSendButtons() {
-        sendButton.isEnabled = controlling && hasContent
+        sendButton.isEnabled = (controlling || readingStored) && hasContent
         sendButton.accessibilityHint = running
             ? "Steers the running turn between tool calls. Touch and hold to queue instead."
             : "Sends the message"
@@ -1786,8 +1860,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if resumed {
             operation = "Reconnecting"
         } else if let s = snap, s.ready {
-            status = s.control && ["idle", "working"].contains(s.status) ? nil : s.status
-            if interrupting { operation = "Interrupting" }
+            // A stored conversation reads like any other; sending continues it.
+            status = s.cold || (s.control && ["idle", "working"].contains(s.status)) ? nil : s.status
+            if continuing { operation = "Starting the agent" }
+            else if interrupting { operation = "Interrupting" }
             else if inspecting { operation = "Opening artifact" }
             else if submissions > 0 || s.sending { operation = "Sending" }
             else if commands > 0 { operation = "Running command" }
@@ -1813,6 +1889,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func updateControls() {
         let can = controlling
+        let stored = readingStored
         sendButton.accessibilityLabel = running ? "Steer" : "Send"
         sendButton.configuration?.image = UIImage(systemName: "arrow.up")
         updateSendButtons()
@@ -1826,8 +1903,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         reviewButton.isEnabled = !detached
         // The draft stays editable while the connection is being reopened; only sending waits for control.
         let reconnecting = !detached && (snap?.reconnecting ?? false)
-        input.isEditable = can || reconnecting || suspended || resumed
-        input.alpha = can ? 1 : 0.5
+        input.isEditable = can || stored || reconnecting || suspended || resumed
+        input.alpha = can || stored ? 1 : 0.5
         reconnectButton.isHidden = !detached
         reconnectButton.isEnabled = !busy
         updateConversationControls()
@@ -1836,6 +1913,244 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             dock.isHidden = true
         }
         updatePending()
+        updateArchiveViews()
+    }
+
+    // MARK: archive
+
+    private func configureArchiveViews() {
+        let label = UILabel.themed()
+        label.text = "Archived"
+        label.font = MobileStyle.summary
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .themeSecondaryLabel
+        unarchiveButton.setTitle("Unarchive", for: .normal)
+        unarchiveButton.titleLabel?.font = MobileStyle.emphasis
+        unarchiveButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        unarchiveButton.accessibilityIdentifier = "unarchive"
+        unarchiveButton.addAction(UIAction { [weak self] _ in self?.performRowAction() }, for: .touchUpInside)
+        unarchiveButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        let dot = UILabel.themed()
+        dot.text = "·"
+        dot.textColor = .themeSecondaryLabel
+        dot.isAccessibilityElement = false
+        [label, dot, unarchiveButton, UIView()].forEach(archivedBar.addArrangedSubview)
+        archivedBar.spacing = 8
+        archivedBar.alignment = .center
+        archivedBar.isLayoutMarginsRelativeArrangement = true
+        archivedBar.layoutMargins = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 16)
+        archivedBar.accessibilityIdentifier = "archivedBar"
+        archivedBar.isHidden = true
+
+        var config = UIButton.Configuration.themedFilled()
+        config.title = SessionActionKind.acceptOffer.title
+        config.image = UIImage(systemName: "archivebox")
+        config.imagePadding = 6
+        config.cornerStyle = .capsule
+        offerButton.configuration = config
+        offerButton.accessibilityIdentifier = "archiveOffer"
+        offerButton.addAction(UIAction { [weak self] _ in
+            guard let self, let offer = self.sessionRow?.offer else { return }
+            self.perform(offer)
+        }, for: .touchUpInside)
+        offerButton.translatesAutoresizingMaskIntoConstraints = false
+        offerFooter.addSubview(offerButton)
+        let column = TranscriptLayout.readingColumn(in: offerFooter)
+        NSLayoutConstraint.activate([
+            offerButton.topAnchor.constraint(equalTo: offerFooter.topAnchor, constant: 6),
+            offerButton.bottomAnchor.constraint(equalTo: offerFooter.bottomAnchor, constant: -10),
+            offerButton.leadingAnchor.constraint(equalTo: column.leadingAnchor, constant: TranscriptLayout.margin),
+            offerButton.trailingAnchor.constraint(lessThanOrEqualTo: column.trailingAnchor, constant: -TranscriptLayout.margin),
+            offerButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+    }
+
+    /// A read failure keeps the row on screen.
+    private func refreshRow() {
+        let id = attachID
+        rowGeneration += 1
+        let mine = rowGeneration
+        model.call({ try $0.sessionRow(id: id) }) { [weak self] result in
+            guard let self, mine == self.rowGeneration, case .success(let found) = result else { return }
+            self.lifecycleSupported = found.supported
+            self.sessionRow = found.row
+            self.updateArchiveViews()
+        }
+    }
+
+    private var needsAnswer: Bool {
+        sessionRow?.group == .needsYou || snap?.approval != nil || snap?.request != nil
+    }
+
+    private var canFile: Bool { !detached && !acting && sessionRow?.action != nil && !needsAnswer }
+
+    private func updateArchiveViews() {
+        reviewButton.isHidden = lifecycleSupported
+        archiveButton.isHidden = !lifecycleSupported
+        let action = sessionRow?.action
+        archiveButton.setImage(UIImage(systemName: action?.kind.symbol ?? "archivebox"), for: .normal)
+        archiveButton.accessibilityLabel = action?.kind.title ?? "Archive"
+        archiveButton.isEnabled = canFile
+        archivedBar.isHidden = !(lifecycleSupported && sessionRow?.group == .archived)
+        let large = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+        archivedBar.axis = large ? .vertical : .horizontal
+        archivedBar.alignment = large ? .leading : .center
+        archivedBar.arrangedSubviews[1].isHidden = large
+        unarchiveButton.isEnabled = canFile
+        // Offered under the final reply only: a later prompt has already passed it by.
+        let offered = sessionRow?.offer != nil && !running && !detached && !needsAnswer
+            && rows.last(where: { $0.role == "user" || $0.role == "assistant" })?.role == "assistant"
+        offerButton.isEnabled = !acting
+        if offered != (table.tableFooterView != nil) {
+            let follow = distanceFromLatest <= 40
+            if offered {
+                table.tableFooterView = offerFooter
+                sizeOfferFooter()
+                if follow { view.layoutIfNeeded(); table.scrollRectToVisible(offerFooter.frame, animated: false) }
+            } else {
+                table.tableFooterView = nil
+            }
+        }
+    }
+
+    private func sizeOfferFooter() {
+        let width = table.bounds.width
+        guard width > 0 else { return }
+        let size = offerFooter.systemLayoutSizeFitting(
+            CGSize(width: width, height: 0), withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
+        let fitted = CGSize(width: width, height: ceil(size.height))
+        guard offerFooter.frame.size != fitted else { return }
+        offerFooter.frame = CGRect(origin: .zero, size: fitted)
+        table.tableFooterView = offerFooter
+    }
+
+    private func lifecycleMenu() -> [UIMenuElement] {
+        guard lifecycleSupported else { return [] }
+        let changes = UIAction(title: "Changes", image: UIImage(systemName: "doc.text.magnifyingglass"),
+                               attributes: detached ? .disabled : []) { [weak self] _ in self?.review() }
+        let action = sessionRow?.action
+        let kind = action?.kind ?? .archive
+        let item = UIAction(title: kind.title, image: UIImage(systemName: kind.symbol),
+                            attributes: canFile ? [] : .disabled) { [weak self] _ in
+            guard let self, let action else { return }
+            guard self.canFile, self.sessionRow?.action?.request == action.request else {
+                self.showNote("Session changed. Check its status and try again.")
+                self.refreshRow()
+                return
+            }
+            self.perform(action)
+        }
+        return [changes, item]
+    }
+
+    private func performRowAction() {
+        if canFile, let action = sessionRow?.action { perform(action) }
+    }
+
+    /// `/archive` accepts a standing offer, as the terminal does.
+    private func archiveCommand() {
+        guard let action = sessionRow?.offer ?? sessionRow?.action, action.kind != .unarchive, action.kind != .cancelArchive,
+              canFile else {
+            showNote(lifecycleSupported ? "This session cannot be archived now" : "Update mu on the host to archive sessions")
+            return
+        }
+        perform(action)
+    }
+
+    private func unarchiveCommand() {
+        guard canFile, let action = sessionRow?.action, action.kind == .unarchive else {
+            showNote(lifecycleSupported ? "This session is not archived" : "Update mu on the host to archive sessions")
+            return
+        }
+        perform(action)
+    }
+
+    private func perform(_ action: SessionAction) {
+        guard !acting, let id = sessionRow?.id else { return }
+        acting = true
+        rowGeneration += 1
+        updateArchiveViews()
+        model.call({ try $0.sessionAct(id: id, request: action.request) }) { [weak self] result in
+            guard let self else { return }
+            self.acting = false
+            switch result {
+            case .failure(let error):
+                presentError(error, from: self, title: "\(action.kind.title) failed")
+                self.refreshRow()
+            case .success(let outcome):
+                if let row = outcome.row { self.sessionRow = row }
+                if let refusal = outcome.refusal {
+                    self.showNote("\(action.kind.title) failed: \(refusal)")
+                    self.refreshRow()
+                } else if action.kind.files, let row = outcome.row {
+                    self.filed(row)
+                }
+            }
+            self.updateArchiveViews()
+        }
+    }
+
+    /// Returns to the list unless that would hide an unsent draft.
+    private func filed(_ row: SessionRow) {
+        let unsent = !input.draft.trimmed.text.isEmpty || !input.draft.pasted.isEmpty || !attachments.isEmpty
+        if !unsent, onArchived?(row) == true { return }
+        let undo = row.action.flatMap { $0.kind == .unarchive ? $0 : nil }
+        undoBanner.show("Archived ‘\(row.displayTitle)’", undo: undo.map { action in { [weak self] in self?.perform(action) } })
+    }
+
+    /// Sending from a stored conversation starts its agent, then sends; the draft stays until it is accepted.
+    private func continueSession(afterTurn: Bool) {
+        let draft = input.draft.trimmed
+        guard !draft.text.isEmpty || !draft.pasted.isEmpty || !attachments.isEmpty else { return }
+        if draft.pasted.isEmpty, let name = slashName(line: draft.text), SessionNativeAlias(rawValue: name) != nil {
+            runSlash(draft.text, fromComposer: true)
+            return
+        }
+        guard !continuing, let path = coldPath else { return }
+        continuing = true
+        let held = (text: input.text ?? "", afterTurn: afterTurn)
+        let dir = cwd
+        updateActivity()
+        model.call({ try $0.resumeSession(path: path, cwd: dir) }) { [weak self] result in
+            guard let self else { return }
+            self.continuing = false
+            self.updateActivity()
+            switch result {
+            case .success(let agent): self.startedAgent(agent, sending: held)
+            case .failure(let error): self.explainStartFailure(error, path: path, cwd: dir, held: held)
+            }
+        }
+    }
+
+    private func startedAgent(_ agent: Agent, sending held: (text: String, afterTurn: Bool)) {
+        drafts.cold[draftKey] = nil
+        attachedID = agent.id
+        attach()
+        pendingSend = held
+    }
+
+    /// A removed folder is the one failure the reader can fix here: offer another, never the home directory unasked.
+    private func explainStartFailure(_ error: Error, path: String, cwd: String, held: (text: String, afterTurn: Bool)) {
+        model.call({ try $0.completeDirectories(partial: cwd) }) { [weak self] result in
+            guard let self else { return }
+            let trimmed = { (dir: String) in dir.hasSuffix("/") ? String(dir.dropLast()) : dir }
+            if case .success(let dirs) = result, !dirs.contains(where: { trimmed($0) == trimmed(cwd) }) {
+                self.chooseFolder(for: path, missing: cwd, held: held)
+            } else {
+                presentError(error, from: self, title: "Could not continue")
+            }
+        }
+    }
+
+    private func chooseFolder(for path: String, missing: String, held: (text: String, afterTurn: Bool)) {
+        let picker = DraftAgentViewController(recents: RecentDirectories(scope: model.key.scope)) { [weak self] agent in
+            self?.dismiss(animated: true) { self?.startedAgent(agent, sending: held) }
+        }
+        picker.title = "Choose Folder"
+        picker.startTitle = "Continue"
+        picker.notice = "\(missing) no longer exists. Choose a folder to continue in; your draft is kept."
+        picker.launch = { [model] dir, done in model.call({ try $0.resumeSession(path: path, cwd: dir) }, completion: done) }
+        present(UINavigationController(rootViewController: picker), animated: true)
     }
 
     // MARK: composer
@@ -1895,6 +2210,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func submit(afterTurn: Bool = false) {
+        if readingStored {
+            continueSession(afterTurn: afterTurn)
+            return
+        }
         let original = input.draft
         var draft = original.pasted.isEmpty ? original.trimmed : original
         draft.literal = draft.literal || original.text.contains(where: \.isNewline)
@@ -2461,6 +2780,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func openAlias(_ alias: SessionNativeAlias) {
         switch alias {
+        case .archive: archiveCommand()
+        case .unarchive: unarchiveCommand()
         case .new, .agents, .resume: onWorkspaceCommand?(alias, self)
         case .copy: beginSelecting()
         case .jobs: showNativeInspection(.jobs, from: self, agent: liveAgent, model: model)

@@ -44,9 +44,10 @@ impl Places {
     /// What the last poll lists: the remotes that can start an agent, and where agents ran.
     pub fn of(roster: &Roster) -> Self {
         let local = roster
-            .recent
+            .stored
             .iter()
-            .filter_map(|s| s.cwd.clone().map(|cwd| (unix(s.modified), cwd)))
+            .filter(|s| !s.cwd.is_empty())
+            .map(|s| (s.modified, PathBuf::from(&s.cwd)))
             .chain(
                 roster
                     .local

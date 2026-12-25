@@ -142,9 +142,9 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(count: Int?, expanded: Bool, onToggle: @escaping () -> Void) {
+    func configure(name: String, count: String?, expanded: Bool, onToggle: @escaping () -> Void) {
         self.onToggle = onToggle
-        let label = count.map { "Recent · \($0)" } ?? "Recent"
+        let label = count.map { "\(name) · \($0)" } ?? name
         title.text = label
         chevron.image = UIImage(systemName: expanded ? "chevron.down" : "chevron.right")
         button.accessibilityLabel = label
@@ -443,10 +443,17 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         if active { cell.accessibilityTraits.insert(.selected) } else { cell.accessibilityTraits.remove(.selected) }
     }
 
+    /// The selection names a conversation, so it comes back whether or not an agent still runs it.
     func restoreSelection() {
-        guard let id = UserDefaults.standard.string(forKey: selectionKey),
-              let row = full.agents.first(where: { $0.id == id }), row.state != "locked" else { return }
-        open(row.agent, smoke: false)
+        guard let id = UserDefaults.standard.string(forKey: selectionKey) else { return }
+        if let row = full.agents.first(where: { $0.id == id }) {
+            if row.state != "locked" { open(row.agent, smoke: false) }
+            return
+        }
+        HostSessions.row(id: id) { [weak self] result in
+            guard let self, self.tablet?.detail == nil, case .success(let found) = result, let row = found.row else { return }
+            self.openConversation(row)
+        }
     }
 
     private var prStates: [String: (time: TimeInterval, state: PrPart)] = [:]
@@ -628,6 +635,18 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     private var loading = false
     private enum HistoryState { case unloaded, loading, loaded, failed }
     private var history = HistoryState.unloaded
+    /// The host's lifecycle rows; `nil` on a host without them, or until it has answered. The list is then the
+    /// live agents and the recent sessions.
+    private var members: Membership?
+    private var membershipPending = false
+    private var membershipGeneration = 0
+    private var archivedRows: [SessionRow] = []
+    private var archivedCursor: String?
+    private var archivedPages = 1
+    private var loadingMore = false
+    /// Agents listed before, for what a session keeps after its process ends.
+    private var knownAgents: [String: AgentStatus] = [:]
+    private let undoBanner = UndoBanner()
     private var pendingRows: [String: String] = [:]
     private var settlingRows: Set<String> = []
     private var resuming = false
@@ -670,8 +689,13 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
 
     func discovered(_ discovery: Overview) {
         full = discovery
+        remember(discovery.agents)
         hasOverview = true
         applyFilter()
+    }
+
+    private func remember(_ agents: [AgentStatus]) {
+        for agent in agents { knownAgents[agent.id] = agent }
     }
 
     private func openSettings() {
@@ -684,6 +708,14 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         super.viewDidLoad()
         tableView.accessibilityIdentifier = "agents"
         tableView.register(AgentListCell.self, forCellReuseIdentifier: AgentListCell.reuse)
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "loadMore")
+        undoBanner.translatesAutoresizingMaskIntoConstraints = false
+        tableView.addSubview(undoBanner)
+        NSLayoutConstraint.activate([
+            undoBanner.leadingAnchor.constraint(equalTo: tableView.frameLayoutGuide.leadingAnchor, constant: 16),
+            undoBanner.trailingAnchor.constraint(equalTo: tableView.frameLayoutGuide.trailingAnchor, constant: -16),
+            undoBanner.bottomAnchor.constraint(equalTo: tableView.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+        ])
         tableView.register(RecentSectionHeader.self, forHeaderFooterViewReuseIdentifier: RecentSectionHeader.reuse)
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 76
@@ -756,6 +788,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         if firstAppearance {
             updates.check(item: updateItem)
             refreshPullRequests(force: true)
+            loadMembership()
         } else {
             reload()
         }
@@ -793,7 +826,8 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     private func updateListProgress() {
         let readingHistory = showRecent && history == .loading
         let busy = loading || readingHistory
-        listSpinner.accessibilityLabel = readingHistory ? "Loading recent sessions" : "Loading agents"
+        let shownHistory = members == nil ? "Loading recent sessions" : "Loading archived sessions"
+        listSpinner.accessibilityLabel = readingHistory ? shownHistory : "Loading agents"
         progressItem.isHidden = !busy
         if busy { listSpinner.startAnimating() } else { listSpinner.stopAnimating() }
     }
@@ -826,7 +860,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
             case .success(let overview):
                 self.adopt(overview)
                 self.refreshPullRequests(force: refreshPRs)
-                if self.settlingRows.isEmpty { self.loadHistoryIfNeeded() }
+                self.loadMembership()
                 self.hasOverview = true
                 self.listFailed = false
                 self.message = overview.warnings.isEmpty ? nil : overview.warnings.joined(separator: "; ")
@@ -850,8 +884,85 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         }
     }
 
+    /// Reads which sessions are Active. A failed read keeps the last rows, and hosts without them answer `nil`.
+    private func loadMembership() {
+        membershipPending = true
+        membershipGeneration += 1
+        let mine = membershipGeneration
+        HostSessions.membership(live: full.agents.map(\.id)) { [weak self] result in
+            guard let self, mine == self.membershipGeneration else { return }
+            self.membershipPending = false
+            switch result {
+            case .success(let found):
+                self.members = found
+                if found == nil {
+                    self.archivedRows = []
+                    self.archivedCursor = nil
+                }
+            case .failure(let error):
+                if self.members != nil { self.message = "Cannot refresh sessions: \(inspectionMessage(error))" }
+            }
+            if self.settlingRows.isEmpty { self.loadHistoryIfNeeded() }
+            self.updateListProgress()
+            self.applyFilter()
+        }
+    }
+
+    private func loadArchived() {
+        history = .loading
+        updateListProgress()
+        readArchived(after: nil, pages: archivedPages, collected: [], generation: generation)
+    }
+
+    /// A refresh reads again as many pages as were on screen.
+    private func readArchived(after cursor: String?, pages: Int, collected: [SessionRow], generation mine: Int) {
+        HostSessions.archived(cursor: cursor) { [weak self] result in
+            guard let self, mine == self.generation else { return }
+            switch result {
+            case .success(let page?):
+                let rows = collected + page.rows
+                if pages > 1, let next = page.nextCursor {
+                    self.readArchived(after: next, pages: pages - 1, collected: rows, generation: mine)
+                    return
+                }
+                self.history = .loaded
+                self.archivedRows = rows
+                self.archivedCursor = page.nextCursor
+            case .success(nil):
+                self.history = .unloaded
+                self.members = nil
+            case .failure(let error):
+                self.history = .failed
+                self.message = "Cannot load archived sessions: \(inspectionMessage(error))"
+            }
+            self.updateListProgress()
+            self.applyFilter()
+        }
+    }
+
+    private func loadMoreArchived() {
+        guard let cursor = archivedCursor, !loadingMore else { return }
+        loadingMore = true
+        let mine = generation
+        HostSessions.archived(cursor: cursor) { [weak self] result in
+            guard let self else { return }
+            self.loadingMore = false
+            guard mine == self.generation else { return }
+            switch result {
+            case .success(let page?):
+                self.archivedPages += 1
+                self.archivedRows += page.rows
+                self.archivedCursor = page.nextCursor
+            case .success(nil): break
+            case .failure(let error): self.message = "Cannot load more sessions: \(inspectionMessage(error))"
+            }
+            self.applyFilter()
+        }
+    }
+
     /// A live list carries no history: the last one read stays listed until the next arrives.
     private func adopt(_ live: Overview) {
+        remember(live.agents)
         guard showRecent, !full.ended.isEmpty else {
             full = live
             return
@@ -862,7 +973,11 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     }
 
     private func loadHistoryIfNeeded() {
-        guard showRecent, history == .unloaded, !loading else { return }
+        guard showRecent, history == .unloaded, !loading, !membershipPending else { return }
+        guard members == nil else {
+            loadArchived()
+            return
+        }
         history = .loading
         updateListProgress()
         let live = Overview(agents: full.agents, ended: [], warnings: full.warnings)
@@ -919,8 +1034,24 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     }
     #endif
 
+    private var listed: Overview {
+        guard let members else { return full }
+        return listedSessions(overview: full, members: members, archived: archivedRows, known: Array(knownAgents.values))
+    }
+
+    private func sessionRow(_ id: String) -> SessionRow? {
+        guard let members else { return nil }
+        return members.active.first { $0.id == id } ?? members.liveArchived.first { $0.id == id }
+            ?? archivedRows.first { $0.id == id }
+    }
+
+    /// An Active session with no agent behind it.
+    private func isDormant(_ id: String) -> Bool { members != nil && !full.agents.contains { $0.id == id } }
+
+    private var showsMore: Bool { members != nil && archivedCursor != nil && query.isEmpty && history == .loaded }
+
     private func applyFilter() {
-        var found = query.isEmpty ? full : searchOverview(overview: full, query: query)
+        var found = query.isEmpty ? listed : searchOverview(overview: listed, query: query)
         let ordered = found.agents.sorted(by: AgentStatus.listedBefore)
         found = Overview(agents: ordered, ended: found.ended, warnings: found.warnings)
         shown = found
@@ -1027,7 +1158,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch blocks[section] {
         case .agents(let group): return agents(group).count
-        case .ended: return showRecent ? shown.ended.count : 0
+        case .ended: return showRecent ? shown.ended.count + (showsMore ? 1 : 0) : 0
         }
     }
 
@@ -1039,10 +1170,12 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         if case .agents(let group) = blocks[section] {
             return MobileStyle.sectionLabel("\(group.title) · \(agents(group).count)")
         }
-        if !query.isEmpty { return MobileStyle.sectionLabel("Recent · \(shown.ended.count)") }
+        let name = members == nil ? "Recent" : "Archived"
+        if !query.isEmpty { return MobileStyle.sectionLabel("\(name) · \(shown.ended.count)") }
         let header = tableView.dequeueReusableHeaderFooterView(withIdentifier: RecentSectionHeader.reuse) as! RecentSectionHeader
-        let count = history == .loaded || !shown.ended.isEmpty ? shown.ended.count : nil
-        header.configure(count: count, expanded: recentExpanded) { [weak self] in
+        let known = history == .loaded || (members == nil && !shown.ended.isEmpty)
+        let count = known ? "\(shown.ended.count)\(showsMore ? "+" : "")" : nil
+        header.configure(name: name, count: count, expanded: recentExpanded) { [weak self] in
             self?.toggleRecent()
         }
         return header
@@ -1064,14 +1197,29 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
         if case .ended = blocks[section], recentExpanded, history == .loaded, shown.ended.isEmpty, message == nil {
-            return "No recent sessions."
+            return members == nil ? "No recent sessions." : "No archived sessions."
         }
         guard section == footerSection else { return nil }
         let note = demo ? "Simulated replies; nothing here changes real files." : nil
         return [note, listMessage].compactMap { $0 }.joined(separator: "\n").nilIfEmpty
     }
 
+    private func isLoadMore(_ indexPath: IndexPath) -> Bool {
+        guard case .ended = blocks[safe: indexPath.section] else { return false }
+        return indexPath.row == shown.ended.count
+    }
+
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        if isLoadMore(indexPath) {
+            let cell = tableView.dequeueReusableCell(withIdentifier: "loadMore", for: indexPath)
+            var content = cell.defaultContentConfiguration().themed()
+            content.text = "Load More Sessions"
+            content.textProperties.font = MobileStyle.summary
+            content.textProperties.color = view.tintColor
+            cell.contentConfiguration = content
+            cell.accessibilityIdentifier = "loadMoreArchivedSessions"
+            return cell
+        }
         let cell = tableView.dequeueReusableCell(withIdentifier: AgentListCell.reuse, for: indexPath) as! AgentListCell
         if let a = agent(at: indexPath) {
             let badge = a.badge
@@ -1091,13 +1239,14 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
             cell.configure(id: a.listRowID, name: a.listTitle, cwd: a.cwd, project: location.nilIfEmpty ?? "—",
                            detail: detail, spokenDetail: spoken, color: badge.color,
                            muted: a.listTitle == Agent.firstMessageTitle, progress: pendingRows[a.listRowID], pr: pr)
-        } else {
+        } else if indexPath.row < shown.ended.count {
             let session = shown.ended[indexPath.row]
             let when = age(since: session.modified)
             let project = session.cwd.split(separator: "/").last.map(String.init) ?? session.cwd
+            let kind = members == nil ? "Ended" : "Archived"
             cell.configure(id: session.listRowID, name: session.listTitle, cwd: session.cwd,
-                           project: project.nilIfEmpty ?? "—", detail: when ?? "Ended",
-                           spokenDetail: when.map { "Ended, updated \($0)" } ?? "Ended", color: .themeSecondaryLabel,
+                           project: project.nilIfEmpty ?? "—", detail: when ?? kind,
+                           spokenDetail: when.map { "\(kind), updated \($0)" } ?? kind, color: .themeSecondaryLabel,
                            muted: false, progress: pendingRows[session.listRowID])
         }
         if tablet != nil { highlight(cell, at: indexPath) }
@@ -1113,10 +1262,96 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
                 confirmUnlock(a)
                 return
             }
-            open(a.agent, smoke: false)
+            if let row = sessionRow(a.id), isDormant(a.id) { openConversation(row) } else { open(a.agent, smoke: false) }
+        } else if isLoadMore(indexPath) {
+            loadMoreArchived()
         } else if shown.ended.indices.contains(indexPath.row) {
-            resume(shown.ended[indexPath.row])
+            let session = shown.ended[indexPath.row]
+            if let row = sessionRow(session.id) { openConversation(row) } else { resume(session) }
         }
+    }
+
+    /// Opens a session without starting anything: a running one is attached, a stored one is read.
+    private func openConversation(_ row: SessionRow) {
+        if !row.live { drafts.cold[SessionKey(scope: scope, id: row.id)] = row.path }
+        recents.remember(row.cwd)
+        open(row.agent, smoke: false)
+    }
+
+    private func lifecycleRow(at indexPath: IndexPath) -> (row: SessionRow, id: String)? {
+        if let a = agent(at: indexPath) {
+            guard let row = sessionRow(a.id) else { return nil }
+            return (row, a.listRowID)
+        }
+        guard case .ended = blocks[safe: indexPath.section], let session = shown.ended[safe: indexPath.row],
+              let row = sessionRow(session.id) else { return nil }
+        return (row, session.listRowID)
+    }
+
+    /// The menu item for a row's one lifecycle action, disabled while the session needs an answer.
+    private func lifecycleItem(_ row: SessionRow, id: String) -> UIAction? {
+        let needsAnswer = row.group == .needsYou || full.agents.contains { $0.id == row.id && $0.state == "waiting" }
+        let blocked = pendingRows[id] != nil
+        guard let action = row.action, !needsAnswer else {
+            guard needsAnswer else { return nil }
+            return UIAction(title: "Archive", image: UIImage(systemName: "archivebox"), attributes: .disabled) { _ in }
+        }
+        return UIAction(title: action.kind.title, image: UIImage(systemName: action.kind.symbol),
+                        attributes: blocked ? .disabled : []) { [weak self] _ in
+            self?.perform(action, on: row, id: id)
+        }
+    }
+
+    private func perform(_ action: SessionAction, on row: SessionRow, id: String) {
+        guard pendingRows[id] == nil else { return }
+        actionFailure = nil
+        setProgress(action.kind.progress, row: id)
+        HostSessions.act(id: row.id, request: action.request) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.setProgress(nil, row: id)
+                self.recordFailure(error, title: "\(action.kind.title) failed")
+            case .success(let outcome):
+                if let row = outcome.row { self.adopt(row) }
+                if let refusal = outcome.refusal {
+                    self.setProgress(nil, row: id)
+                    self.recordFailure(MobileError.Failed(message: refusal), title: "\(action.kind.title) failed")
+                } else if action.kind.files, let row = outcome.row {
+                    self.showUndo(row)
+                }
+                self.settle(id)
+            }
+        }
+    }
+
+    /// Moves a row at once on the host's answer; the refresh that follows confirms it.
+    private func adopt(_ row: SessionRow) {
+        guard var members else { return }
+        members.active.removeAll { $0.id == row.id }
+        members.liveArchived.removeAll { $0.id == row.id }
+        archivedRows.removeAll { $0.id == row.id }
+        if row.group == .archived {
+            if row.live { members.liveArchived.append(row) } else { archivedRows.insert(row, at: 0) }
+        } else {
+            members.active.append(row)
+        }
+        self.members = members
+        applyFilter()
+    }
+
+    private func showUndo(_ row: SessionRow) {
+        let unarchive = row.action.flatMap { $0.kind == .unarchive ? $0 : nil }
+        undoBanner.show("Archived ‘\(row.displayTitle)’", undo: unarchive.map { action in
+            // The host refuses this if the session has moved on, and the refresh shows what it is now.
+            { [weak self] in self?.perform(action, on: row, id: "ended-\(row.id)") }
+        })
+    }
+
+    /// A conversation was archived from its own screen.
+    func archived(_ row: SessionRow) {
+        adopt(row)
+        showUndo(row)
     }
 
     private func actions(for a: AgentStatus) -> [Lifecycle.Action] {
@@ -1124,15 +1359,26 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     }
 
     override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let a = agent(at: indexPath), pendingRows[a.listRowID] == nil else { return nil }
-        let swipes = actions(for: a).reversed().map { action in
-            // Actions run asynchronously and show row progress; the table must not animate a deletion.
-            let item = UIContextualAction(style: .normal, title: action.rawValue) { [weak self] _, _, done in
-                self?.handle(action, a)
+        var swipes: [UIContextualAction] = []
+        if let (row, id) = lifecycleRow(at: indexPath), let action = row.action, pendingRows[id] == nil,
+           agent(at: indexPath)?.state != "waiting" {
+            let item = UIContextualAction(style: .normal, title: action.kind.title) { [weak self] _, _, done in
+                self?.perform(action, on: row, id: id)
                 done(false)
             }
-            item.backgroundColor = action == .stop ? .themeRed : action == .restart ? .themeIndigo : .themeOrange
-            return item
+            item.backgroundColor = .themeBlue
+            swipes.append(item)
+        }
+        if let a = agent(at: indexPath), pendingRows[a.listRowID] == nil {
+            swipes += actions(for: a).reversed().map { action in
+                // Actions run asynchronously and show row progress; the table must not animate a deletion.
+                let item = UIContextualAction(style: .normal, title: action.rawValue) { [weak self] _, _, done in
+                    self?.handle(action, a)
+                    done(false)
+                }
+                item.backgroundColor = action == .stop ? .themeRed : action == .restart ? .themeIndigo : .themeOrange
+                return item
+            }
         }
         guard !swipes.isEmpty else { return nil }
         let config = UISwipeActionsConfiguration(actions: swipes)
@@ -1142,10 +1388,22 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
 
     override func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
         if case .ended = blocks[safe: indexPath.section] {
-            let s = shown.ended[indexPath.row]
+            guard let s = shown.ended[safe: indexPath.row] else { return nil }
             return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
                 guard let self else { return nil }
                 let blocked = self.resuming || self.pendingRows[s.listRowID] != nil
+                if let row = self.sessionRow(s.id) {
+                    var items: [UIMenuElement] = [
+                        UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right.square")) { _ in
+                            self.openConversation(row)
+                        },
+                    ]
+                    if let item = self.lifecycleItem(row, id: s.listRowID) { items.append(item) }
+                    items.append(UIAction(title: "Copy Directory", image: UIImage(systemName: "doc.on.doc")) { _ in
+                        UIPasteboard.general.string = s.cwd
+                    })
+                    return UIMenu(children: items)
+                }
                 return UIMenu(children: [
                     UIAction(title: "Resume", image: UIImage(systemName: "play"), attributes: blocked ? .disabled : []) { _ in
                         self.resume(s)
@@ -1161,9 +1419,9 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
             var children: [UIMenuElement] = []
             if a.state != "locked" {
                 children.append(UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right.square"), attributes: blocked ? .disabled : []) { _ in
-                    self.open(a.agent, smoke: false)
+                    if let row = self.sessionRow(a.id), self.isDormant(a.id) { self.openConversation(row) } else { self.open(a.agent, smoke: false) }
                 })
-                if let detail = self.tablet?.detail, detail.canCompare, self.selection != a.id {
+                if let detail = self.tablet?.detail, detail.canCompare, self.selection != a.id, !self.isDormant(a.id) {
                     let beside = UIAction(title: "Open Beside", image: UIImage(systemName: "rectangle.split.2x1"), attributes: blocked ? .disabled : []) { [weak detail] _ in
                         detail?.open(a.agent, beside: true)
                     }
@@ -1174,6 +1432,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
             children.append(UIAction(title: "Copy Directory", image: UIImage(systemName: "doc.on.doc")) { _ in
                 UIPasteboard.general.string = a.cwd
             })
+            if let row = self.sessionRow(a.id), let item = self.lifecycleItem(row, id: a.listRowID) { children.append(item) }
             for action in self.actions(for: a) {
                 var attributes: UIMenuElement.Attributes = action == .stop ? .destructive : []
                 if blocked { attributes.insert(.disabled) }
@@ -1295,6 +1554,14 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         }) { [weak self] agent in
             self?.recents.remember(agent.cwd)
             self?.openPicked(agent, fromWorkspace: fromWorkspace)
+        }
+        if members != nil {
+            archive.read = { [weak self] session in
+                guard let self else { return }
+                self.drafts.cold[SessionKey(scope: self.scope, id: session.id)] = session.path
+                self.recents.remember(session.cwd)
+                self.openPicked(Agent(id: session.id, title: session.title, cwd: session.cwd), fromWorkspace: fromWorkspace)
+            }
         }
         presentSheet(archive, from: anchor)
     }

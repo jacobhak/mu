@@ -357,8 +357,12 @@ impl Lay for Select {
                 }
                 l.push(span(it.label.clone(), emphasis));
                 if !it.detail.is_empty() && !self.described {
-                    l.push(span("  ", ContentStyle::default()));
-                    l.push(span(it.detail.clone(), dim()));
+                    let detail = vec![span("  ", ContentStyle::default()), span(it.detail.clone(), dim())];
+                    let reserve = line::line_width(&detail);
+                    if reserve <= width / 2 {
+                        l = line::truncate(&l, width - reserve);
+                    }
+                    l.extend(detail);
                 }
             }
             Row::Free => {

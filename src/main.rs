@@ -35,7 +35,12 @@ fn dispatch() -> Result<i32> {
     if let Some(t) = &cli.theme {
         unsafe { std::env::set_var("MU_THEME", t) };
     }
-    if matches!(cli.command, None | Some(Sub::Plan { .. }) | Some(Sub::Agent { cmd: None, detach: false, .. })) {
+    if matches!(
+        cli.command,
+        None | Some(Sub::Plan { .. })
+            | Some(Sub::Agent { cmd: None, detach: false, .. })
+            | Some(Sub::Session { cmd: cli::session::Cmd::Open { .. } })
+    ) {
         std::thread::spawn(|| {
             mu_base::image::prune_blobs_now();
         });
@@ -71,6 +76,12 @@ fn dispatch() -> Result<i32> {
             cli.continue_latest |= continue_latest;
             run::run_agent(&cli)
         }
+        Some(Sub::Session { cmd: cli::session::Cmd::Open { id } }) => {
+            if cli.print.is_some() || cli.headless || cli.acp || cli.attach.is_some() {
+                anyhow::bail!("mu session open takes no -p, --headless, --acp or --attach");
+            }
+            run::open(&cli, id.into())
+        }
         Some(sub) => subcommand(sub),
     }
 }
@@ -94,6 +105,7 @@ fn subcommand(sub: Sub) -> Result<i32> {
         Sub::Predict { cmd } => cli::predict::run(cmd),
         Sub::MigrateProfile { name, dry_run } => workflow::migrate::run(&name, dry_run),
         Sub::Remote { cmd } => remote::run(cmd),
+        Sub::Session { cmd } => session(cmd),
         Sub::Attach { session, socket, .. } => cli::attach::run(session.as_deref(), socket),
         Sub::Contracts => {
             println!("{}", mu_base::contracts::json());
@@ -103,5 +115,30 @@ fn subcommand(sub: Sub) -> Result<i32> {
         Sub::Move { id, destination, from, attach, json } => run::migration::run(from, id, destination, attach, json),
         Sub::Plan { .. } => unreachable!("`mu plan` is routed in dispatch"),
         Sub::Agent { .. } => unreachable!("`mu agent` is routed in dispatch"),
+    }
+}
+
+fn session(cmd: cli::session::Cmd) -> Result<i32> {
+    use cli::session::{Change, Cmd};
+    use mu_base::lifecycle::Scope;
+    match cmd {
+        Cmd::List { query, archived, all, json } => {
+            let scope = match (archived, all) {
+                (true, _) => Scope::Archived,
+                (_, true) => Scope::All,
+                _ => Scope::Active,
+            };
+            cli::session::list(scope, query.unwrap_or_default(), json)
+        }
+        Cmd::Archive { id, when_finished, cancel } => {
+            let change = match (when_finished, cancel) {
+                (true, _) => Change::WhenFinished,
+                (_, true) => Change::Cancel,
+                _ => Change::Archive,
+            };
+            cli::session::change(&id, change)
+        }
+        Cmd::Unarchive { id } => cli::session::change(&id, Change::Unarchive),
+        Cmd::Open { .. } => unreachable!("`mu session open` is routed in dispatch"),
     }
 }

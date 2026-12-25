@@ -1,8 +1,10 @@
 //! An open session file: created or opened under its lock, appended to entry by entry.
 use super::format::{EntryKind, TITLE_SLOT_BYTES, TitleSource, parse, title_slot};
+use super::lifecycle::Writer;
 use super::list::id_of;
 use super::owner::{LOCK_RETRY, OwnerRecord, live_record};
 use anyhow::{Context, Result, bail};
+use mu_base::lifecycle::{ReplyId, SessionId};
 use mu_base::message::Message;
 use mu_base::process::try_flock;
 use mu_common::paths;
@@ -11,6 +13,7 @@ use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct SessionFile {
     pub path: PathBuf,
@@ -25,6 +28,8 @@ pub struct SessionFile {
     torn: bool,
     /// Receives write errors, so the user sees them.
     pub on_error: Option<Box<dyn Fn(String)>>,
+    /// Replaced when this handle gives up the session lock, so lifecycle writers see it is gone.
+    lease: Arc<()>,
 }
 
 const MAX_WRITE_FAILURES: u32 = 3;
@@ -34,6 +39,22 @@ pub const CWD_CHANGE: &str = "cwd_change";
 
 /// `customType` of the entry that records a session's `[experiment] tools` arm: `{"arm": "shell"}`.
 pub const TOOL_ARM: &str = "tool_experiment";
+
+/// A stored reply that reached the disk. Only `SessionFile::finalize` makes one.
+pub struct Durable {
+    session: SessionId,
+    reply: ReplyId,
+}
+
+impl Durable {
+    pub fn session(&self) -> &SessionId {
+        &self.session
+    }
+
+    pub fn reply(&self) -> &ReplyId {
+        &self.reply
+    }
+}
 
 /// Takes an exclusive, non-blocking `flock` that lives as long as `file`.
 fn lock(file: &File, path: &Path) -> Result<()> {
@@ -89,7 +110,9 @@ impl SessionFile {
             .and_then(|()| mu_common::fs::create_private_dir(&dir))
             .with_context(|| format!("create {}", dir.display()))?;
         let id = uuid::Uuid::now_v7();
-        let ts = jiff::Timestamp::now().strftime("%Y-%m-%dT%H-%M-%S-%3fZ").to_string();
+        // Draw the upgrade boundary before this session's time, so it starts Active. A failure defers it.
+        let _ = super::lifecycle::Store::new(mu_common::paths::Home::from_env()).initialize();
+        let ts = super::lifecycle::file_stamp(jiff::Timestamp::now());
         let path = dir.join(format!("{ts}_{id}.jsonl"));
         let mut file = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -115,11 +138,14 @@ impl SessionFile {
             failures: 0,
             torn: false,
             on_error: None,
+            lease: Default::default(),
         })
     }
 
     /// Opens an existing session for appending after `load`.
     pub fn open_append(path: &Path) -> Result<Self> {
+        // Before this process locks it: opening old history must not count as a session in use.
+        let _ = super::lifecycle::Store::new(mu_common::paths::Home::from_env()).initialize();
         let mut file = OpenOptions::new().append(true).read(true).open(path)?;
         mu_common::fs::tighten(&file);
         lock(&file, path)?;
@@ -136,7 +162,17 @@ impl SessionFile {
             }
             last[0] != b'\n'
         };
-        Ok(Self { path: path.into(), file: Some(file), owner, leaf, ids, failures: 0, torn, on_error: None })
+        Ok(Self {
+            path: path.into(),
+            file: Some(file),
+            owner,
+            leaf,
+            ids,
+            failures: 0,
+            torn,
+            on_error: None,
+            lease: Default::default(),
+        })
     }
 
     /// Reopens this session's file from disk. The new handle needs the lock this one holds, so
@@ -149,10 +185,15 @@ impl SessionFile {
         // The record is unlinked on drop, so it goes before the new handle claims the same one.
         self.owner = None;
         match Self::open_append(&self.path) {
-            Ok(new) => Ok(new),
+            Ok(mut new) => {
+                new.lease = std::mem::take(&mut self.lease);
+                Ok(new)
+            }
             Err(e) => {
-                if let Some(f) = self.file.as_ref() {
-                    let _ = lock(f, &self.path);
+                if let Some(f) = self.file.as_ref()
+                    && lock(f, &self.path).is_err()
+                {
+                    self.lease = Default::default();
                 }
                 self.owner = OwnerRecord::claim(&self.path, None, None);
                 Err(e)
@@ -162,6 +203,30 @@ impl SessionFile {
 
     pub fn id(&self) -> String {
         id_of(&self.path)
+    }
+
+    /// This process's right to change the session's lifecycle record: it holds the session lock.
+    /// `None` once the file is no longer saved.
+    pub fn writer(&self) -> Option<Writer<'_>> {
+        self.file.as_ref().map(|_| Writer::owned(&self.path, Arc::downgrade(&self.lease)))
+    }
+
+    /// Makes every further write fail, as a full disk does.
+    #[cfg(test)]
+    pub(crate) fn break_writes(&mut self) {
+        self.file = File::open("/dev/null").ok();
+    }
+
+    /// Flushes to disk, checked: proof for `SettledReply` that the entry `reply` is stored.
+    pub fn finalize(&self, reply: &str) -> Result<Durable> {
+        let Some(file) = &self.file else { bail!("the session is no longer saved") };
+        if self.failures > 0 || self.torn || !self.ids.contains_key(reply) {
+            bail!("the reply is not stored in the session file");
+        }
+        if !cfg!(test) {
+            file.sync_data().context("could not save the session to disk")?;
+        }
+        Ok(Durable { session: SessionId(self.id()), reply: ReplyId(reply.to_string()) })
     }
 
     /// The newest entry's id: where the next entry attaches.
@@ -198,6 +263,7 @@ impl SessionFile {
             if self.failures >= MAX_WRITE_FAILURES {
                 self.owner = None;
                 self.file = None;
+                self.lease = Default::default();
                 self.report(format!(
                     "session write failed {} times in a row ({err}); this session is no longer saved",
                     self.failures

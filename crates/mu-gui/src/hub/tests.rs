@@ -58,7 +58,7 @@ fn a_restored_window_and_a_second_window_share_one_watch_without_scanning_recent
     cx.run_until_parked();
     hub.read_with(cx, |h, _| {
         assert_eq!(h.roster.local, [idle("new")]);
-        assert!(h.recent_at.is_none());
+        assert!(h.scanned.is_none(), "no window shows the list, so nothing is read");
     });
     let weak = hub.downgrade();
     cx.update(|_| drop(hub));

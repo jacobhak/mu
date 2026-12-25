@@ -21,6 +21,10 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
     private var starting = false
     private var closing = false
     private var pending: DispatchWorkItem?
+    /// Replaces starting a new agent, to continue a stored session in the chosen folder.
+    var launch: ((String, @escaping (Result<Agent, Error>) -> Void) -> Void)?
+    var startTitle = "Start"
+    var notice: String?
 
     init(recents: RecentDirectories, onStarted: @escaping (Agent) -> Void) {
         self.recents = recents
@@ -40,7 +44,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
             self?.closing = true
             self?.dismiss(animated: true)
         })
-        let start = UIBarButtonItem(title: "Start", primaryAction: UIAction { [weak self] _ in self?.start() })
+        let start = UIBarButtonItem(title: startTitle, primaryAction: UIAction { [weak self] _ in self?.start() })
         start.style = .prominent
         start.accessibilityIdentifier = "startAgent"
         navigationItem.rightBarButtonItem = start
@@ -126,6 +130,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
         } else {
             showRecents()
         }
+        if let notice { setStatus(notice) }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -232,7 +237,7 @@ final class DraftAgentViewController: UIViewController, UITableViewDataSource, U
                 self.setStatus("Could not start: \(inspectionMessage(error))")
             }
         }
-        Lifecycle.start(cwd: dir, complete)
+        if let launch { launch(dir, complete) } else { Lifecycle.start(cwd: dir, complete) }
 
     }
 

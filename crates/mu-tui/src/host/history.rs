@@ -59,6 +59,9 @@ fn read(a: &Args) -> Result<Reply, String> {
         read(&page.session, upto, page.budget.min(PAGE_MAX), mu_base::wire::events_size)
     }
     .map_err(failed)?;
+    // Call arguments are only redacted as events, and the session's own `.env` files count for them too.
+    let cwd = mu_session::session::list::header_cwd(&page.session).unwrap_or_default();
+    mu_base::message::redact_events(&mut events, &cwd);
     // Images go as metadata: a client that shows one asks for its bytes (`image_bytes`).
     events.iter_mut().for_each(mu_base::wire::without_image_data);
     Ok(Reply::Page(Page { events, earlier }))
@@ -123,6 +126,61 @@ mod tests {
             assert_eq!(&output.text, text);
             ask["tool"] = json!("other");
             assert!(read(&serde_json::from_value(ask).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_stored_secret_is_redacted_from_a_cold_page() {
+        mu_testutil::home();
+        let cwd = mu_testutil::tmp();
+        std::fs::write(cwd.path().join(".env"), "STRIPE_SECRET=Sx9-cold-page-7431\n").unwrap();
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let mut session = SessionFile::create(cwd.path(), None).unwrap();
+        let mut say = |m: Value| session.message(&serde_json::from_value::<Message>(m).unwrap()).unwrap();
+        say(json!({"role":"user","content":format!("use {token}"),"timestamp":1}));
+        say(json!({"role":"assistant","content":[{"type":"toolCall","id":"c","name":"bash",
+            "arguments":{"command":"cat .env"}}],"api":"a","provider":"p","model":"m",
+            "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}},
+            "stopReason":"toolUse","timestamp":2}));
+        say(json!({"role":"toolResult","toolCallId":"c","toolName":"bash",
+            "content":[{"type":"text","text":"STRIPE_SECRET=Sx9-cold-page-7431"}],"isError":false,"timestamp":3}));
+        let raw = json!({"session": session.path, "upto": null, "budget": 1_000_000});
+        let clean = |shown: &str| {
+            assert!(!shown.contains(&token) && !shown.contains("Sx9-cold-page-7431"), "{shown}");
+            assert!(shown.contains("[REDACTED:"), "{shown}");
+        };
+        clean(&serde_json::to_string(&page(raw.clone()).events).unwrap());
+        let mut compact = raw.clone();
+        compact["compact"] = json!(true);
+        let compacted = page(compact);
+        let mut ask = raw;
+        ask["upto"] = json!(deferred_tool(results(&compacted)[0]).unwrap());
+        ask["tool"] = json!("c");
+        let Ok(Reply::Tool(output)) = read(&serde_json::from_value(ask).unwrap()) else { panic!("expected a result") };
+        clean(&output.text);
+    }
+
+    #[test]
+    fn a_cold_page_redacts_call_arguments_typed_commands_and_result_details() {
+        mu_testutil::home();
+        let cwd = mu_testutil::tmp();
+        std::fs::write(cwd.path().join(".env"), "STRIPE_SECRET=Sx9-cold-args-5520\n").unwrap();
+        let mut session = SessionFile::create(cwd.path(), None).unwrap();
+        let mut say = |m: Value| session.message(&serde_json::from_value::<Message>(m).unwrap()).unwrap();
+        say(json!({"role":"user","content":"expanded","command":"/deploy Sx9-cold-args-5520","timestamp":1}));
+        say(json!({"role":"assistant","content":[{"type":"toolCall","id":"c","name":"bash",
+            "arguments":{"command":"echo Sx9-cold-args-5520"}}],"api":"a","provider":"p","model":"m",
+            "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}},
+            "stopReason":"toolUse","timestamp":2}));
+        say(json!({"role":"toolResult","toolCallId":"c","toolName":"bash","content":[{"type":"text","text":"ok"}],
+            "details":{"diff":"+Sx9-cold-args-5520"},"isError":false,"timestamp":3}));
+        let raw = json!({"session": session.path, "upto": null, "budget": 1_000_000});
+        for compact in [false, true] {
+            let mut raw = raw.clone();
+            raw["compact"] = json!(compact);
+            let shown = serde_json::to_string(&page(raw).events).unwrap();
+            assert!(!shown.contains("Sx9-cold-args-5520"), "{shown}");
+            assert!(shown.contains("[REDACTED:"), "{shown}");
         }
     }
 

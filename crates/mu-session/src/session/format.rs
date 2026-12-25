@@ -236,6 +236,8 @@ struct Scan {
     end: u64,
     line_no: usize,
     header_seen: bool,
+    /// The directory in the header.
+    cwd: Option<PathBuf>,
     first_seen: bool,
     /// The last line read ended with a newline. One that did not may be a write in progress.
     complete: bool,
@@ -252,6 +254,7 @@ impl Scan {
             end: 0,
             line_no: 0,
             header_seen: false,
+            cwd: None,
             first_seen: false,
             complete: true,
         }
@@ -292,9 +295,10 @@ impl Scan {
                     self.first_seen = true;
                     continue;
                 }
-                if !v.is_some_and(|h| h["type"] == "session" && h["version"] == 3) {
+                let Some(header) = v.filter(|h| h["type"] == "session" && h["version"] == 3) else {
                     bail!("not a v3 session file: {}", path.display());
-                }
+                };
+                self.cwd = header["cwd"].as_str().filter(|c| !c.is_empty()).map(PathBuf::from);
                 self.header_seen = true;
                 continue;
             }
@@ -509,7 +513,9 @@ pub fn stored_tool_result(path: &Path, entry: &str, call: &str) -> Result<Option
     with_index(path, |scan| {
         let Some(&i) = scan.by_id.get(entry) else { return Ok(None) };
         let mut rd = std::io::BufReader::new(File::open(path)?);
-        let (messages, _) = read_messages(&mut rd, &scan.index, &[i]);
+        let dirs = work_dirs(&mut rd, scan, &scan.chain());
+        let (mut messages, _) = read_messages(&mut rd, &scan.index, &[i]);
+        redact_messages(&mut messages, &dirs);
         Ok(mu_base::message::history_events(&messages).into_iter().find_map(|e| match e {
             AgentEvent::ToolEnd { id, output, .. } if id == call => Some(output),
             _ => None,
@@ -538,6 +544,7 @@ fn read_page(
     with_index(path, |scan| {
         let chain = scan.chain();
         let mut rd = std::io::BufReader::new(File::open(path)?);
+        let dirs = work_dirs(&mut rd, scan, &chain);
         let (start, _) = compaction_window(&scan.index, &chain, &mut rd);
         // The active turn can start just after a non-message entry, such as a model change.
         let chain = &chain[start..];
@@ -554,6 +561,7 @@ fn read_page(
                 bytes += scan.line_bytes(held[lo]);
             }
             let (mut messages, mut ids) = read_messages(&mut rd, &scan.index, &held[lo..end]);
+            redact_messages(&mut messages, &dirs);
             mu_base::message::repair_tool_pairs_with_ids(&mut messages, Some(&mut ids));
             let from = mu_base::message::page_back(&messages, messages.len(), budget, &size);
             // The page starts inside the chunk, so it starts at a turn the chunk holds whole.
@@ -582,6 +590,30 @@ fn read_page(
             want = want.saturating_mul(2);
         }
     })
+}
+
+/// The directories a session's stored secrets may come from: the one it started in and the one it last worked in.
+fn work_dirs(rd: &mut std::io::BufReader<File>, scan: &Scan, chain: &[usize]) -> Vec<PathBuf> {
+    let last = chain
+        .iter()
+        .rev()
+        .find(|&&i| scan.index[i].cwd_change)
+        .and_then(|&i| read_at(rd, scan.index[i].offset))
+        .and_then(|v| v["data"]["cwd"].as_str().filter(|c| !c.is_empty()).map(PathBuf::from));
+    scan.cwd.iter().cloned().chain(last).collect()
+}
+
+/// What resuming redacts, for every reader of stored history: sessions written before redaction, or with it off,
+/// may hold secrets.
+pub fn redact_messages(messages: &mut [Message], dirs: &[PathBuf]) {
+    // With no directory known, what is known process-wide still applies.
+    let none = [PathBuf::new()];
+    let dirs = if dirs.is_empty() { &none[..] } else { dirs };
+    for m in messages {
+        for dir in dirs {
+            mu_base::message::redact_message(m, dir);
+        }
+    }
 }
 
 fn read_transcript_extras(

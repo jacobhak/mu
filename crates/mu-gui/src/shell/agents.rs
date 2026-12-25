@@ -147,9 +147,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let costs = self.session_costs(cx);
+        self.hub.update(cx, |h, _| h.keep_costs(costs));
         let (before, note) = (self.listing(cx), self.roster.note.clone());
         let agents_changed = self.palette.is_some() && self.roster.local != self.hub.read(cx).roster().local;
         self.roster = self.hub.read(cx).roster().clone();
+        self.follow_stored(local, remote.is_some(), window, cx);
         if agents_changed {
             self.sync_agent_palette(cx);
         }
@@ -354,7 +357,7 @@ impl Shell {
         // gate: allow(swallowed-error) an agent not observed yet has the blank status
         let facts = |id: &str| observers.status(id).unwrap_or_default();
         let mut all_rows = watch::rows(&self.roster, facts, &shown, &home, now);
-        for r in all_rows.iter_mut().filter(|r| !r.recent) {
+        for r in all_rows.iter_mut() {
             r.pr = self.pr_mark(&r.key);
             if let Some((host, id)) = r.key.rsplit_once('/')
                 && self.hub.read(cx).pending_stop(&(host.into(), id.into()))
@@ -383,7 +386,9 @@ impl Shell {
                 project,
                 started: now,
                 waiting_since: None,
-                recent: false,
+                archived: false,
+                dormant: false,
+                pending: false,
                 fresh: false,
                 pr: None,
             });
@@ -408,7 +413,7 @@ impl Shell {
     pub(super) fn in_scope(&self, rows: Vec<ListRow>, home: &str, cx: &App) -> Vec<ListRow> {
         match self.opts.gui.agent_list {
             AgentScope::All => rows,
-            AgentScope::Live => rows.into_iter().filter(|r| !r.recent).collect(),
+            AgentScope::Live => rows.into_iter().filter(|r| !r.archived).collect(),
             AgentScope::Tab => {
                 let mut keys: Vec<String> = self
                     .tab()
@@ -473,10 +478,13 @@ impl Shell {
         self.push_listing(cx);
     }
 
-    pub(crate) fn shows_recent(&self) -> bool {
-        if !matches!(self.opts.gui.agent_list, AgentScope::Project | AgentScope::All) {
-            return false;
-        }
+    /// The list loads the archived sessions too.
+    pub(crate) fn shows_archived(&self) -> bool {
+        matches!(self.opts.gui.agent_list, AgentScope::Project | AgentScope::All) && self.shows_list()
+    }
+
+    /// An agent list is on screen.
+    pub(crate) fn shows_list(&self) -> bool {
         let Some(tab) = self.tabs.get(self.active) else { return false };
         let visible = |bar: &Option<crate::tiling::Bar>| {
             bar.as_ref().is_some_and(|bar| match bar.mode {
@@ -491,8 +499,9 @@ impl Shell {
 
     /// Gives the agent list views the rows as they are now.
     pub(super) fn push_listing(&self, cx: &mut Context<Self>) {
-        if self.shows_recent() {
-            self.hub.update(cx, |h, cx| h.scan_recent(cx));
+        if self.shows_list() {
+            let archived = self.shows_archived();
+            self.hub.update(cx, |h, cx| h.list_sessions(archived, cx));
         }
         let listing = self.listing(cx);
         for h in self.views.iter().filter(|h| h.kind == ViewKind::Agents) {
@@ -554,11 +563,14 @@ impl Shell {
 
     /// Starts a session on the row `key`: a local agent by its id, a remote row by its attach command.
     pub(super) fn attach_row(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<SessionKey> {
-        if let Some(path) = key.strip_prefix(watch::RECENT_KEY) {
-            return Some(self.resume_session(PathBuf::from(path), key, window, cx));
-        }
         let local = self.roster.local.iter().find(|r| r.id == key).map(|r| r.id.clone());
         let remote = self.roster.remote.iter().find(|r| watch::row_key(r) == key);
+        if local.is_none()
+            && remote.is_none()
+            && let Some(row) = self.roster.stored.iter().find(|r| r.id.0 == key).cloned()
+        {
+            return Some(self.open_stored(&row, window, cx));
+        }
         let mut saved = None;
         let (link, id) = if let Some(id) = local {
             (launch::link_to(&self.mu(), &id), Some(id))
@@ -584,48 +596,55 @@ impl Shell {
         Some(session)
     }
 
-    /// Resumes the ended session `path` (the list's `row`) in a new agent, where the session worked. The tile starts
-    /// empty and attaches once the agent listens; a start that fails says why in it.
-    fn resume_session(&mut self, path: PathBuf, row: &str, window: &mut Window, cx: &mut Context<Self>) -> SessionKey {
-        let cwd = self.roster.recent.iter().find(|s| s.path == path).and_then(|s| s.cwd.clone());
-        let session = self.resume_in_new_session(path, cwd, window, cx);
-        self.opened.insert(session, row.to_string());
-        session
-    }
-
-    /// A new session tile, and an agent started on the session file `path` in `cwd` (the home directory when that is
-    /// gone) for it to attach to.
-    pub(super) fn resume_in_new_session(
+    /// A read tile's first message: an agent is started on the session file `path` in `cwd`, and the tile attaches to
+    /// it. With `cwd` gone the start fails and the message stays in the composer.
+    pub(super) fn resume_read_session(
         &mut self,
+        key: SessionKey,
         path: PathBuf,
-        cwd: Option<PathBuf>,
+        cwd: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> SessionKey {
-        let session = self.new_session(window, cx);
-        if let Some(view) = self.sessions.get(&session) {
-            view.update(cx, |v, _| v.set_resume_target(path.clone(), cwd.clone()));
-        }
-        self.starting.insert(session, Instant::now());
+    ) {
+        let stamp = Instant::now();
+        self.starting.insert(key, stamp);
         let mu = self.mu();
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
-                let cwd = cwd.filter(|c| guard::is_dir(c)).unwrap_or_else(paths::home);
                 // An agent that already holds the file (one an earlier app run left, or one the roster had not
                 // listed yet) is attached to, not recorded: it is not this start's to stop on quit.
                 match launch::session_holder(&mu, &path) {
-                    Some(id) => Ok((id, mu)),
-                    None => start_recorded(mu, |mu| launch::resume_agent(mu, &cwd, &path)),
+                    Some(id) => Ok((id, mu, false)),
+                    // Never another folder: the agent would work on the wrong project.
+                    None if !guard::is_dir(&cwd) => {
+                        Err(format!("its folder {} is gone. Put the folder back, then try again", cwd.display()))
+                    }
+                    None => start_recorded(mu, |mu| launch::resume_agent(mu, &cwd, &path)).map(|(i, m)| (i, m, true)),
                 }
             })
             .await;
-            ux::gone::update_in(&this, cx, |this, window, cx| match started {
-                Ok((id, mu)) => this.attach(session, id, true, &mu, window, cx),
-                Err(why) => this.failed(session, why, window, cx),
+            ux::gone::update_in(&this, cx, |this, window, cx| {
+                // A start the tile gave up on (`Cancel`) is not attached: an agent made for it is stopped.
+                if this.starting.get(&key) != Some(&stamp) {
+                    match started {
+                        Ok((id, mu, true)) => this.stop_unattached(mu, id, cx),
+                        Ok(_) => {}
+                        Err(why) => this.show_note(why, cx),
+                    }
+                    return;
+                }
+                this.starting.remove(&key);
+                match started {
+                    Ok((id, mu, made)) => this.attach(key, id, made, &mu, window, cx),
+                    Err(why) => {
+                        if let Some(view) = this.sessions.get(&key).cloned() {
+                            view.update(cx, |v, cx| v.start_failed_draft(why, window, cx));
+                        }
+                    }
+                }
             });
         })
         .detach();
-        session
     }
 
     /// Opens the session `key`, the one way every entry point does (the list, the number keys, the palette, the
@@ -739,7 +758,7 @@ impl Shell {
     }
 
     /// `kind` takes the tile `id` and the focus; a displaced draft with text is parked.
-    fn replace_tile(&mut self, id: TileId, kind: ViewKind, cx: &App) {
+    pub(super) fn replace_tile(&mut self, id: TileId, kind: ViewKind, cx: &App) {
         let tab = self.tab_mut();
         let prev = tab.tiles.insert(id, kind.clone());
         tab.set_focus(Focus::Tile(id));
@@ -789,6 +808,7 @@ impl Shell {
             AgentOutcome::CycleScope => self.cycle_agent_scope(cx),
             AgentOutcome::CycleGroup => self.cycle_agent_group(cx),
             AgentOutcome::Open(key) => self.open_agent(&key, None, window, cx),
+            AgentOutcome::Archive(key) => self.archive_row(&key, window, cx),
             AgentOutcome::OpenAs(key, how) => self.open_agent_as(&key, None, Some(how), window, cx),
             AgentOutcome::Message { key, text } => self.open_agent(&key, Some(text), window, cx),
             AgentOutcome::Cancel(key) => {

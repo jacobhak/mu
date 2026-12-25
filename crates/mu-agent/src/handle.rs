@@ -95,6 +95,7 @@ pub fn build_agent(s: AgentSetup, cwd: PathBuf, mode: Mode) -> AgentHandle {
     let mut wake = None;
     if mode != Mode::Headless {
         agent.enable_jobs();
+        agent.enable_lifecycle();
     }
     if mode == Mode::Tui {
         wake = agent.enable_notify();

@@ -539,6 +539,8 @@ pub fn actions_for(km: &Keymap, mac: bool, pr_diff_focused: bool) -> Vec<Item> {
 /// for is not offered (the full palette and the composer's `/` menu) until it has one (Phase 7). A command that is
 /// not a built-in (a skill, a user command) is the host's to expand, and is offered.
 pub const APP_COMMANDS: &[&str] = &[
+    "archive",
+    "unarchive",
     "login",
     "logout",
     "dependencies",

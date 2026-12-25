@@ -22,6 +22,8 @@ binds! {
     JOBS_KILL_ALL = "jobs", "kill_all", ["X"];
     JOBS_MESSAGE = "jobs", "message", ["n"];
     JOBS_STOP = "jobs", "stop", ["s"];
+    /// Archive or unarchive the selected session (the desktop app's agent list; the TUI does not read it).
+    JOBS_ARCHIVE = "jobs", "archive", ["a"];
     JOBS_TERMINATE = "jobs", "terminate", ["S"];
     JOBS_TAKE = "jobs", "take", ["t"];
     /// Filter the list by a typed text (the desktop app's agent list; the TUI does not read it yet).

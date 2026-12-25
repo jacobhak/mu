@@ -62,6 +62,7 @@ jobs.kill: x
 jobs.kill_all: X
 jobs.message: n
 jobs.stop: s
+jobs.archive: a
 jobs.terminate: S
 jobs.take: t
 jobs.find: /

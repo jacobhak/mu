@@ -5,6 +5,7 @@ use super::*;
 use crate::tiling::Focus;
 use crate::workspace::{Mode, SavedAgents, SavedBar, SavedFocus, SavedSession, SavedTab, WindowState, Workspace};
 use gpui::WindowBounds;
+use mu_base::lifecycle::{Group, Observation, Refusal, SessionRow};
 use std::cell::RefCell;
 use std::collections::HashSet;
 
@@ -29,6 +30,11 @@ impl Shell {
             {
                 let id = target.row_key();
                 files.borrow_mut().insert(id.clone(), saved.clone());
+                return Some(id);
+            }
+            if let Some((file, cwd)) = v.read_session() {
+                let id = v.session_id()?;
+                files.borrow_mut().insert(id.clone(), SavedSession { file, cwd, attach: None });
                 return Some(id);
             }
             let id = v.agent_id()?.to_string();
@@ -88,7 +94,11 @@ impl Shell {
         let sessions = &self.sessions;
         self.starting.retain(|k, since| {
             since.elapsed() < STARTING_WAIT
-                && sessions.get(k).is_some_and(|v| v.read(cx).agent().status.session_path.is_none())
+                && sessions.get(k).is_some_and(|v| {
+                    let v = v.read(cx);
+                    // A read session names its file before its agent has started.
+                    v.agent().status.session_path.is_none() || v.read_session().is_some()
+                })
         });
         if !self.starting.is_empty() {
             return;
@@ -150,7 +160,13 @@ impl Shell {
                     let key = match (live.contains(id), saved.sessions.get(id)) {
                         (_, Some(s)) if s.attach.is_some() => self.reattach_remote(id, s, window, cx),
                         (true, _) => self.attach_agent(id.to_string(), window, cx),
-                        (false, Some(s)) => self.resume_in_new_session(s.file.clone(), Some(s.cwd.clone()), window, cx),
+                        (false, Some(s)) => {
+                            // No agent is started for a layout coming back: the session is read.
+                            let key = self.new_session(window, cx);
+                            let row = saved_row(id, s);
+                            self.read_in(key, &row, window, cx);
+                            key
+                        }
                         (false, None) => {
                             let key = self.new_session(window, cx);
                             self.failed(key, "The session of this agent was not saved".to_string(), window, cx);
@@ -206,6 +222,19 @@ impl Shell {
         self.agent_shape.more = saved.agents.more.iter().cloned().collect();
         self.after_change(window, cx);
         true
+    }
+}
+
+/// What a saved layout knows of a session: its title and state come with the next listing.
+fn saved_row(id: &str, saved: &SavedSession) -> SessionRow {
+    SessionRow {
+        id: id.into(),
+        path: saved.file.clone(),
+        title: String::new(),
+        cwd: saved.cwd.display().to_string(),
+        modified: 0,
+        group: Group::Idle,
+        observation: Observation::Unavailable { reason: Refusal::Unavailable },
     }
 }
 

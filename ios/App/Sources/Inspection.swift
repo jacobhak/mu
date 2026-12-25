@@ -2,7 +2,7 @@ import UIKit
 
 enum SessionNativeAlias: String, CaseIterable {
     case new, agents, copy, jobs, usage, image, resume, roles, modelset, web, login, logout, memory, dependencies, mcp, settings
-    case plans, deliver, schedule, message, skills, plugins, context, upload, open, move
+    case plans, deliver, schedule, message, skills, plugins, context, upload, open, move, archive, unarchive
 }
 
 enum InspectionTab: Int {

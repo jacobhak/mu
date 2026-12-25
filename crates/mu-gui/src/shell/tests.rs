@@ -211,7 +211,9 @@ fn the_agent_lists_find_field_takes_backspace_and_escape(cx: &mut TestAppContext
         project: "/p".into(),
         started: 0,
         waiting_since: None,
-        recent: false,
+        archived: false,
+        dormant: false,
+        pending: false,
         fresh: false,
         pr: None,
     };
@@ -559,7 +561,9 @@ fn list_row(key: &str, project: &str, recent: bool) -> crate::views::agents::Row
         project: project.into(),
         started: 0,
         waiting_since: None,
-        recent,
+        archived: recent,
+        dormant: recent,
+        pending: false,
         fresh: false,
         pr: None,
     }
@@ -724,6 +728,94 @@ fn a_remote_row_without_a_stop_action_keeps_its_tile(cx: &mut TestAppContext) {
     });
     vcx.run_until_parked();
     assert!(shell.read_with(vcx, |s, _| s.sessions.contains_key(&key)));
+}
+
+#[gpui::test]
+fn a_remotes_sessions_are_read_again_after_a_failure_and_a_remote_archive_shows(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
+    use mu_base::lifecycle::{
+        ArchiveToken, Group, ListArgs, ListPage, Observation, Quiet, Revision, RowState, SESSION_LIST, Scope,
+        SessionId, SessionRow,
+    };
+    let (shell, vcx) = setup(cx);
+    // A window always has a tab; a poll draws into it. The default list holds only what that tab's tiles show.
+    session_tab(&shell, vcx);
+    shell.update(vcx, |s, _| s.opts.gui.agent_list = mu_base::config::AgentScope::All);
+    let (conn, mut calls) = HostConn::answered();
+    let hub = shell.update(vcx, |s, _| {
+        s.hosts.insert("far".into(), conn);
+        s.hub.clone()
+    });
+    let (row, _) =
+        serde_json::from_value::<SourceRow>(serde_json::json!({"id": "r1", "host": "far"})).unwrap().row("far");
+    let host_commands = [("far".to_string(), "true".to_string())].into();
+    let remote = Remote { rows: vec![row], host_commands, ..Remote::default() };
+    hub.update(vcx, |h, cx| h.polled((Ok(Vec::new()), remote, None), cx));
+    vcx.run_until_parked();
+
+    let mut answer = |vcx: &mut VisualTestContext, scope: Scope, reply: Result<ListPage, String>| {
+        let Ok(SessionIn::HostCall { name, args, reply: to }) = calls.try_recv() else { panic!("no call") };
+        assert_eq!(name, SESSION_LIST);
+        assert_eq!(mu_front::host::decode::<ListArgs>(Ok(args)).unwrap().scope, scope);
+        let _ = to.send(reply.map(|page| mu_front::host::encode(&page)));
+        vcx.run_until_parked();
+    };
+    answer(vcx, Scope::Active, Err("the connection was lost".into()));
+
+    hub.update(vcx, |_, cx| cx.emit(crate::hub::HubEvent::Tick));
+    vcx.run_until_parked();
+    answer(vcx, Scope::Active, Ok(ListPage::default()));
+    let filed = SessionRow {
+        id: SessionId("r1".into()),
+        path: "/far/r1.jsonl".into(),
+        title: "Filed over there".into(),
+        cwd: "/w".into(),
+        modified: 0,
+        group: Group::Archived,
+        observation: Observation::Current {
+            row: RowState::Archived { holder: Quiet::Dormant, archive: ArchiveToken(Revision(1)) },
+        },
+    };
+    answer(vcx, Scope::Archived, Ok(ListPage { rows: vec![filed], next_cursor: None }));
+    let archived = shell.update(vcx, |s, cx| s.listing(cx).rows.iter().any(|r| r.key == "far/r1" && r.archived));
+    assert!(archived, "the list shows what the host says");
+}
+
+#[gpui::test]
+fn a_listing_older_than_a_read_tile_does_not_attach_it(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let key = session_tab(&shell, vcx);
+    let hub = shell.read_with(vcx, |s, _| s.hub.clone());
+    let agent = serde_json::from_value(serde_json::json!({
+        "id": "abc", "cwd": "/w", "started": 0, "clients": [], "running": false, "waiting": false, "locked": false,
+    }))
+    .unwrap();
+    hub.update(vcx, |h, cx| h.polled((Ok(vec![agent]), Remote::default(), None), cx));
+    vcx.run_until_parked();
+    // Asked while the agent ran; the tile starts reading the session after it stopped.
+    let asked = std::time::Instant::now();
+    shell.update_in(vcx, |s, window, cx| {
+        let row = mu_base::lifecycle::SessionRow {
+            id: "abc".into(),
+            path: "/s/abc.jsonl".into(),
+            title: String::new(),
+            cwd: "/w".into(),
+            modified: 0,
+            group: mu_base::lifecycle::Group::Idle,
+            observation: mu_base::lifecycle::Observation::Unavailable {
+                reason: mu_base::lifecycle::Refusal::Unavailable,
+            },
+        };
+        s.read_in(key, &row, window, cx);
+    });
+    vcx.run_until_parked();
+
+    hub.update(vcx, |_, cx| cx.emit(crate::hub::HubEvent::Polled { local: Some(asked), remote: None }));
+    vcx.run_until_parked();
+    let view = session_of(&shell, vcx, key);
+    view.read_with(vcx, |v, _| {
+        assert!(v.read_session().is_some() && v.agent_id().is_none(), "the session is still only read");
+    });
 }
 
 fn close_tile(shell: &Entity<Shell>, vcx: &mut VisualTestContext) {

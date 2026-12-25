@@ -660,6 +660,7 @@ fn kill_jobs_is_handled_mid_turn_and_other_commands_queue() {
             perms: Rc::default(),
             reload: None,
             config_changes: None,
+            lifecycle: Lifecycle::default(),
         };
         drive(crate::testing::long_turn(), &mut q).await;
         assert!(matches!(erx.try_recv(), Ok(AgentEvent::Notice(m)) if m.contains("killed")));

@@ -515,6 +515,8 @@ fn classify_wire_command(cmd: &Command) -> &'static str {
         | Command::Bash { .. }
         | Command::From { .. } => "supported",
         Command::Review(_) => "adapted: Changes inspector + plan review",
+        // Never on the wire.
+        Command::Lifecycle(_) | Command::Attention(_) | Command::Claim(_) | Command::Submit(_) => "in-process",
         Command::KillJobs(Some(_)) => "supported",
         Command::KillJobs(None) => "deferred: KillAllJobs",
     }

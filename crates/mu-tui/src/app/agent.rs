@@ -213,9 +213,21 @@ impl App {
         self.screen.dirty = true;
         // A new session path or a job's progress can change what the subagents have spent.
         let spend = matches!(e, AgentEvent::Status(_) | AgentEvent::Jobs(_));
+        let status = matches!(e, AgentEvent::Status(_));
+        let lifecycle = matches!(e, AgentEvent::Lifecycle);
+        if matches!(e, AgentEvent::TurnStart) {
+            // A turn runs only in an Active session.
+            self.membership = None;
+        }
         let fx = self.agent.on_event(e, self.screen.renderer.size().0);
         for effect in fx {
             self.apply(effect);
+        }
+        if status {
+            self.note_opened_session();
+        }
+        if lifecycle {
+            self.refresh_membership();
         }
         self.close_stale_dialogs();
         self.open_next_dialog();
@@ -353,6 +365,9 @@ impl App {
                 }
                 // Prompts whose deadline passed during the turn go out now.
                 self.deliver_scheduled();
+                if !aborted && !self.agent.catching_up {
+                    self.note_turn_end();
+                }
             }
             Effect::Restore { queued } => {
                 if !self.agent.turn_aborted {

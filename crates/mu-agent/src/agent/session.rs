@@ -7,6 +7,8 @@ use mu_session::session::inbox;
 pub(super) enum Reopen {
     /// Another session, or this one again, that the screen does not show.
     Resume,
+    /// Another session whose stored conversation the screen already shows.
+    Claim,
     /// A copy of the conversation on screen.
     Fork,
     /// The conversation on screen, cut back.
@@ -114,6 +116,7 @@ impl Agent {
                     s.custom(mu_session::session::file::TOOL_ARM, json!({"arm": arm.as_str()}));
                 }
                 self.session = Some(s);
+                self.attach_lifecycle(true);
                 self.tools.set_session(&self.session_id(), self.session.as_ref().map(|s| s.path.clone()));
                 self.sync_pr_meta();
                 self.sync_plugin_session();
@@ -123,6 +126,46 @@ impl Agent {
             }
             Err(e) => {
                 self.error(format!("{}: {e}", mu_base::events::SESSION_CREATE_FAILED));
+                false
+            }
+        }
+    }
+
+    fn attach_lifecycle(&self, created: bool) {
+        // A subagent's session is part of its parent's, never an item of its own.
+        let Some(session) = self.session.as_ref().filter(|_| !self.run.subagent) else { return };
+        if let Err(e) = self.lifecycle.attach(session, created) {
+            self.notice(format!("session state is unavailable: {e}"));
+        }
+    }
+
+    /// A user message reached the conversation: an earlier "done" no longer holds, and a trusted
+    /// invocation lets this work archive itself. Only the host's own files decide that.
+    pub(super) fn user_input_delivered(&mut self, input: &UserInput) {
+        self.lifecycle.tool_called();
+        let Some(command) = input.command.as_deref().filter(|_| self.lifecycle.tool_available()) else { return };
+        // Newer input already waiting supersedes this one.
+        let superseded = {
+            let inbox = self.ports.inbox.borrow();
+            !inbox.steer.is_empty() || !inbox.follow_up.is_empty()
+        };
+        let cfg = self.ports.providers.cfg();
+        if !superseded && mu_tools::context::invocation_grants_archive(&self.cwd, &cfg, command, &input.text) {
+            // Refused only without current work, and then there is nothing to grant.
+            let _ = self.lifecycle.grant();
+        }
+    }
+
+    /// Records the turn's input. `false` (with an error shown) when nothing may run.
+    pub(super) fn admit(&self) -> bool {
+        // The record may have been repaired since.
+        if self.lifecycle.unavailable() {
+            self.attach_lifecycle(false);
+        }
+        match self.lifecycle.admit() {
+            Ok(()) => true,
+            Err(e) => {
+                self.error(format!("message not sent: cannot save the session state: {e}"));
                 false
             }
         }
@@ -198,6 +241,7 @@ impl Agent {
         self.antigravity_checkpoint = None;
         self.drop_codex();
         self.codex_checkpoint = None;
+        self.lifecycle.close();
         self.session = None;
         self.sync_pr_meta();
         self.messages.clear();
@@ -251,6 +295,29 @@ impl Agent {
         self.reopen(path, Reopen::Resume).await
     }
 
+    /// Takes the stored session at `path` to send `input` there. `None`, with the error shown, when
+    /// nothing may be sent.
+    pub(super) async fn claim(&mut self, path: &Path, mut input: UserInput) -> Option<UserInput> {
+        if !self.reopen(path, Reopen::Claim).await {
+            return None;
+        }
+        let ready = if self.model.model.is_unselected() {
+            self.error("no model chosen: sign in with /login if you have not, then pick one with /model");
+            false
+        } else {
+            // Pastes first: a failure to save them leaves membership unchanged.
+            (input.pasted.is_empty() || self.prepare_pastes(&mut input)) && self.admit()
+        };
+        if !ready {
+            self.end_session().await;
+            self.reset_conversation();
+            self.restore_origin_cwd().await;
+            self.emit_status();
+            return None;
+        }
+        Some(input)
+    }
+
     /// Switches to the session file at `path`, whatever brought it about. The conversation is
     /// replayed to the front end only when it is not already on screen.
     pub(super) async fn reopen(&mut self, path: &Path, how: Reopen) -> bool {
@@ -261,6 +328,15 @@ impl Agent {
                 return false;
             }
         };
+        // Where the active branch last worked, else where the session started.
+        let dir = loaded.cwd.clone().or_else(|| mu_session::session::list::header_cwd(path));
+        // A message sent from a stored conversation must not run anywhere else.
+        if matches!(how, Reopen::Claim)
+            && let Some(dir) = dir.as_ref().filter(|d| !d.is_dir())
+        {
+            self.error(format!("message not sent: the session's directory {} no longer exists", dir.display()));
+            return false;
+        }
         // The current session is let go only once the new handle is open: a failure leaves it
         // (and the conversation on screen) as it was.
         let same = self.session.as_ref().is_some_and(|c| c.path == path);
@@ -294,17 +370,17 @@ impl Agent {
         }
         self.reset_conversation();
         let stored_mode = loaded.mode.as_ref().filter(|(m, _)| m != "none").cloned();
-        let last_cwd = loaded.cwd.clone();
         self.apply_loaded_settings(&loaded, &mut s);
         let resume_hits = self.restore_history(loaded);
         s.set_owner_cwd(&self.cwd);
         self.session = Some(s);
+        self.attach_lifecycle(false);
         self.log_redaction("resume", &resume_hits);
         self.tools.set_session(&self.session_id(), self.session.as_ref().map(|s| s.path.clone()));
         self.sync_pr_meta();
         // Before the stored mode, which is looked up in the context of the directory it worked in.
-        if matches!(how, Reopen::Resume)
-            && let Some(dir) = last_cwd.filter(|d| *d != self.cwd)
+        if matches!(how, Reopen::Resume | Reopen::Claim)
+            && let Some(dir) = dir.filter(|d| *d != self.cwd)
         {
             if dir.is_dir() {
                 self.set_cwd(dir, cwd::Why::Resume).await;
@@ -337,7 +413,7 @@ impl Agent {
                 self.notice(format!("resumed {}", path.display()));
             }
             Reopen::Fork => self.notice(format!("── forked: continuing in {}", path.display())),
-            Reopen::Rewind => {}
+            Reopen::Claim | Reopen::Rewind => {}
         }
         self.announce_waiting_notify();
         self.emit_status();

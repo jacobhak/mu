@@ -18,6 +18,13 @@ pub use state::{RunConfig, SystemPromptMode, SystemPromptOverride};
 use std::cell::{Cell, RefCell};
 mod inbox;
 use inbox::{inbox_cmd, promote_queued, report_dropped, steer_now};
+mod lifecycle;
+pub use lifecycle::LOCKED_REQUEST;
+use lifecycle::Lifecycle;
+#[cfg(test)]
+mod admission_tests;
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod loop_tests;
 #[cfg(test)]
@@ -58,6 +65,7 @@ use mu_provider::provider::client::Providers;
 use mu_provider::provider::types::{ProviderError, Request, StreamEvent};
 use mu_session::session::file::SessionFile;
 use mu_session::session::format::TitleSource;
+use mu_session::session::lifecycle::Interruption;
 use mu_tools::context::{self, Context};
 use mu_tools::jobs::{self, JobsHandle};
 use mu_tools::permissions::Permissions;
@@ -82,6 +90,7 @@ pub struct Agent {
     session: Option<SessionFile>,
     pub(crate) messages: History,
     ports: Ports,
+    lifecycle: Lifecycle,
     model: ModelState,
     title: TitleState,
     plan: PlanFlow,
@@ -260,6 +269,7 @@ struct Queue {
     perms: Rc<Permissions>,
     reload: Option<ConfigReload>,
     config_changes: Option<UnboundedReceiver<()>>,
+    lifecycle: Lifecycle,
 }
 
 impl Queue {
@@ -269,12 +279,63 @@ impl Queue {
         }
     }
 
+    /// A message read while a turn runs. It invalidates what was asked of the current work at once,
+    /// and is queued only if that could be recorded; otherwise it goes back to its sender.
+    fn deliver(&mut self, cmd: Command, origin: Option<u64>) {
+        let (cmd, reply) = unwrap_submit(cmd);
+        let (Command::Prompt(input) | Command::Steer(input) | Command::FollowUp(input) | Command::Interrupt(input)) =
+            &cmd
+        else {
+            return;
+        };
+        let admitted = if input.valid_paste_ranges() {
+            self.lifecycle.accept().map_err(|e| format!("cannot save the session state: {e}"))
+        } else {
+            Err("invalid paste ranges".into())
+        };
+        if let Err(why) = admitted {
+            let _ = self.events.send(AgentEvent::Error(format!("message not sent: {why}")));
+            if let Some(reply) = reply {
+                let _ = reply.send(false);
+            } else {
+                let _ = self.events.send(AgentEvent::QueuedDropped(vec![input.clone()]).to_origin(origin));
+            }
+            return;
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(true);
+        }
+        if let Command::Interrupt(input) = cmd {
+            if let Some(j) = &self.jobs {
+                j.interrupt_wait();
+            }
+            steer_now(Command::Steer(input), origin, &self.inbox, &self.events);
+            let mut ib = self.inbox.borrow_mut();
+            ib.urgent = true;
+            ib.tool_cancel.cancel();
+        } else if self.jobs.as_ref().is_some_and(|j| j.interrupt_wait()) {
+            // An active interruptible wait is released by the new message, which steers the
+            // turn; the work behind the wait keeps running.
+            steer_now(cmd, origin, &self.inbox, &self.events);
+        } else if let Err(c) = inbox_cmd(cmd, origin, &self.inbox, &self.events) {
+            self.backlog.push_back(c.with_origin(origin));
+        }
+    }
+
     fn config_changed(&mut self, changed: Option<()>) {
         if changed.is_some() {
             self.reload_config(false);
         } else {
             self.config_changes = None;
         }
+    }
+}
+
+/// The message of a command, and who waits to hear whether it was accepted.
+fn unwrap_submit(cmd: Command) -> (Command, Option<tokio::sync::oneshot::Sender<bool>>) {
+    match cmd {
+        Command::Submit(s) => (s.command, Some(s.reply)),
+        other => (other, None),
     }
 }
 
@@ -303,6 +364,8 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                     q.perms.set_mode(m);
                     announce_mode(&q.events, m);
                 }
+                Some((_, Command::Lifecycle(call))) => q.lifecycle.apply(*call),
+                Some((_, Command::Attention(request))) => q.lifecycle.attention(request),
                 Some((_, Command::ReloadConfig)) => q.reload_config(true),
                 Some((_, Command::Compact(focus))) => {
                     q.inbox.borrow_mut().compact = Some(focus);
@@ -332,22 +395,11 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                     let _ = q.events.send(AgentEvent::ThinkingLevel(t));
                     q.backlog.push_back(Command::SetThinking(t));
                 }
-                Some((origin, Command::Interrupt(i))) => {
-                    if let Some(j) = &q.jobs {
-                        j.interrupt_wait();
-                    }
-                    steer_now(Command::Steer(i), origin, &q.inbox, &q.events);
-                    let mut ib = q.inbox.borrow_mut();
-                    ib.urgent = true;
-                    ib.tool_cancel.cancel();
-                }
-                Some((origin, c @ (Command::Prompt(_) | Command::Steer(_) | Command::FollowUp(_))))
-                    if q.jobs.as_ref().is_some_and(|j| j.interrupt_wait()) =>
-                {
-                    // An active interruptible wait is released by the new message, which steers the
-                    // turn; the work behind the wait keeps running.
-                    steer_now(c, origin, &q.inbox, &q.events);
-                }
+                Some((origin, c @ (Command::Prompt(_)
+                    | Command::Steer(_)
+                    | Command::FollowUp(_)
+                    | Command::Interrupt(_)
+                    | Command::Submit(_)))) => q.deliver(c, origin),
                 Some((origin, other)) => {
                     if let Err(c) = inbox_cmd(other, origin, &q.inbox, &q.events) {
                         q.backlog.push_back(c.with_origin(origin));
@@ -409,6 +461,7 @@ impl Agent {
             ctx: i.ctx,
             session: None,
             messages: History::default(),
+            lifecycle: Lifecycle::new(i.events.clone()),
             ports: Ports {
                 providers: i.providers,
                 plugins: i.plugins,
@@ -478,6 +531,11 @@ impl Agent {
         let jobs = JobsHandle::new(wake, self.ports.events.clone());
         self.tools.jobs = Some(jobs);
         self.mail.wake_rx = Some(wake_rx);
+    }
+
+    /// A person drives this run: its sessions are list items and it may offer to archive them.
+    pub(crate) fn enable_lifecycle(&mut self) {
+        self.lifecycle.set_interactive();
     }
 
     /// Interactive sessions only: `mu notify` messages are delivered. Returns the sender the
@@ -667,6 +725,7 @@ impl Agent {
             perms: self.tools.permissions.clone(),
             reload: Some(self.config_reload(home)),
             config_changes,
+            lifecycle: self.lifecycle.clone(),
         };
         loop {
             self.sync_reloaded_config();
@@ -714,7 +773,7 @@ impl Agent {
                 }
             };
             self.flush_job_timings();
-            if !self.command(cmd, &mut q).await {
+            if !Box::pin(self.command(cmd, &mut q)).await {
                 break;
             }
         }
@@ -725,9 +784,13 @@ impl Agent {
     /// Runs one command. `false` ends the run loop.
     async fn command(&mut self, cmd: Command, q: &mut Queue) -> bool {
         let (origin, cmd) = cmd.split_origin();
+        let (cmd, mut reply) = unwrap_submit(cmd);
         let cmd = match cmd {
             Command::Steer(i) | Command::Interrupt(i) | Command::FollowUp(i) => {
-                // Only a running turn takes queued input; an idle one goes back to the composer.
+                // A late steer is accepted as a returned draft, never as a new turn.
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(true);
+                }
                 self.emit(AgentEvent::QueuedDropped(vec![i]).to_origin(origin));
                 return true;
             }
@@ -746,10 +809,51 @@ impl Agent {
             | Command::Stop => {
                 unreachable!("queue and stop commands are handled above")
             }
-            Command::From { .. } => unreachable!("split above"),
+            Command::From { .. } | Command::Submit(_) => unreachable!("split above"),
             Command::AcceptQueuedDraft(_) => {}
-            Command::Prompt(t) => drive(self.turn(Some(t)), q).await,
-            Command::Retry => drive(self.retry(), q).await,
+            Command::Lifecycle(call) => self.lifecycle.apply(*call),
+            Command::Attention(request) => self.lifecycle.attention(request),
+            Command::Claim(call) => {
+                let mu_base::events::ClaimCall { path, input, reply } = *call;
+                let input = self.claim(&path, input).await;
+                let _ = reply.send(input.is_some());
+                if let Some(input) = input {
+                    drive(self.turn(Some(input)), q).await;
+                }
+            }
+            Command::Prompt(t) => {
+                // Before the turn reads more commands: an action already queued must lose to this input.
+                let input = if self.lifecycle.interactive() {
+                    self.accept_prompt(t).await
+                } else {
+                    if self.session.is_some() {
+                        self.admit();
+                    }
+                    Ok(t)
+                };
+                match input {
+                    Ok(input) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(true);
+                        }
+                        drive(self.turn(Some(input)), q).await;
+                    }
+                    Err(draft) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(false);
+                        } else {
+                            self.emit(AgentEvent::QueuedDropped(vec![draft]).to_origin(origin));
+                        }
+                        self.emit(AgentEvent::TurnEnd { aborted: true });
+                    }
+                }
+            }
+            Command::Retry => {
+                if self.session.is_some() && self.retry_due() && !self.model.model.is_unselected() {
+                    self.admit();
+                }
+                drive(self.retry(), q).await;
+            }
             Command::EnsureSession => {
                 self.ensure_session().await;
                 self.emit_status();
@@ -808,7 +912,12 @@ impl Agent {
                     q.backlog.push_front(Command::Prompt(input));
                 }
             }
-            Command::Review(focus) => drive(self.review(focus), q).await,
+            Command::Review(focus) => {
+                if self.begin_work().await {
+                    drive(self.review(focus), q).await;
+                    self.finish_work();
+                }
+            }
             Command::Rename(t) => {
                 self.ensure_session().await;
                 if let Some(s) = self.session.as_mut() {
@@ -817,7 +926,12 @@ impl Agent {
                 self.title.text = Some(t);
                 self.emit_status();
             }
-            Command::Bash { cmd, include } => drive(self.user_bash(cmd, include), q).await,
+            Command::Bash { cmd, include } => {
+                if self.begin_work().await {
+                    drive(self.user_bash(cmd, include), q).await;
+                    self.finish_work();
+                }
+            }
             Command::KillJobs(id) => {
                 let n = self.tools.jobs.as_ref().map_or(0, |j| j.kill(id.as_deref()));
                 self.notice(format!("killed {n} job(s)"));
@@ -858,6 +972,61 @@ impl Agent {
             }
         }
         true
+    }
+
+    /// Validates an interactive prompt, then records it. `Err` hands the draft back, with the error
+    /// shown: nothing was recorded and nothing may run.
+    async fn accept_prompt(&mut self, input: UserInput) -> Result<UserInput, UserInput> {
+        if self.model.model.is_unselected() {
+            self.error("no model chosen: sign in with /login if you have not, then pick one with /model");
+            return Err(input);
+        }
+        if !self.ensure_session().await {
+            return Err(input);
+        }
+        let mut ready = input.clone();
+        if !ready.pasted.is_empty() && !self.prepare_pastes(&mut ready) {
+            return Err(input);
+        }
+        self.lifecycle.turn_over();
+        if self.admit() { Ok(ready) } else { Err(input) }
+    }
+
+    /// Records a user command that keeps the agent busy without being a prompt. `false`, with the
+    /// error shown, when it may not run.
+    async fn begin_work(&mut self) -> bool {
+        let ready = self.ensure_session().await && {
+            self.lifecycle.turn_over();
+            self.admit()
+        };
+        if !ready {
+            self.emit(AgentEvent::TurnEnd { aborted: true });
+        }
+        self.pass_error.set(None);
+        ready
+    }
+
+    /// Settles the work of `begin_work`, unless a turn it started has concluded it already.
+    fn finish_work(&mut self) {
+        let failed = self.pass_error.take().is_some();
+        if !self.lifecycle.admitted() {
+            return;
+        }
+        self.lifecycle.turn_over();
+        if self.ports.inbox.borrow().cancel.is_cancelled() {
+            return self.lifecycle.interrupted(Interruption::Stopped);
+        }
+        if failed {
+            return self.lifecycle.interrupted(Interruption::Failed);
+        }
+        // Left open for the wake that continues it.
+        if self.tools.jobs.as_ref().is_some_and(|j| j.running() > 0 || j.has_undelivered() || j.has_matches())
+            || self.notify_pending(true)
+        {
+            return;
+        }
+        // A standalone command has no durable assistant reply of its own.
+        self.lifecycle.interrupted(Interruption::NoReply);
     }
 
     fn config_reload(&self, home: Home) -> ConfigReload {
