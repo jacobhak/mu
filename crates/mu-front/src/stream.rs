@@ -52,6 +52,8 @@ pub struct Stream {
     md_refs: String,
     /// Bumped whenever the open text or `md_refs` changes, so a cache of its layout cannot match stale text.
     live_gen: u64,
+    /// The same for the open thinking text.
+    thinking_gen: u64,
     /// Assistant text blocks (newest last, capped), for `/copy`.
     pub replies: Vec<String>,
     show_thinking: bool,
@@ -74,6 +76,7 @@ impl Stream {
             block_text: String::new(),
             md_refs: String::new(),
             live_gen: 0,
+            thinking_gen: 0,
             replies: Vec::new(),
             show_thinking,
             smooth,
@@ -100,6 +103,11 @@ impl Stream {
     /// Changes whenever the open text does.
     pub fn live_gen(&self) -> u64 {
         self.live_gen
+    }
+
+    /// Changes whenever the open thinking text does.
+    pub fn thinking_gen(&self) -> u64 {
+        self.thinking_gen
     }
 
     /// Whether there is open text.
@@ -135,6 +143,7 @@ impl Stream {
 
     pub fn finish_thinking(&mut self) {
         let Some((start, text)) = self.thinking.take() else { return };
+        self.thinking_gen += 1;
         if self.show_thinking {
             if !text.trim().is_empty() {
                 self.thinking_chunk(&text);
@@ -175,6 +184,7 @@ impl Stream {
             Some((_, t)) => t.push_str(s),
             None => self.thinking = Some((Instant::now(), s.to_string())),
         }
+        self.thinking_gen += 1;
         // Like `ingest_text`, parse only at line ends; `finish_thinking` commits the rest.
         if self.show_thinking && s.contains('\n') {
             self.commit_stable_thinking();
@@ -188,6 +198,7 @@ impl Stream {
             return;
         }
         let chunk: String = text.drain(..n).collect();
+        self.thinking_gen += 1;
         if !chunk.trim().is_empty() {
             self.thinking_chunk(&chunk);
             self.thinking_shown = true;
@@ -300,6 +311,7 @@ impl Stream {
         self.live_gen += 1;
         self.block_text.clear();
         self.thinking = None;
+        self.thinking_gen += 1;
         self.thinking_shown = false;
         self.reveal.clear();
         self.reveal_chars = 0;

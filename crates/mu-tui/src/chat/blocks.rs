@@ -7,14 +7,16 @@ use crate::text::line::{Line, to_lines};
 use crate::theme;
 use mu_base::chart::Chart;
 use mu_base::config::Cards;
-use mu_base::events::SubagentStatus;
+use mu_base::events::{JobKind, SubagentStatus};
 #[cfg(test)]
 use mu_base::tool::ToolOutput;
 use mu_front::block::layout::{self, FOCUSED_JOB_HINTS};
-use mu_front::block::{Block, Entry, JobBlock, ToolBlock};
+use mu_front::block::{Block, BlockId, Call, CallState, Entry, JobBlock, ToolBlock};
 use mu_front::github::{RefScope, RefSource};
 use mu_front::layout::{LayoutCx, Limits};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 fn draw_chart(c: &Chart, width: usize) -> Vec<mu_front::style::Line> {
     chart::render(c, width)
@@ -82,10 +84,120 @@ pub fn tool_result(name: &str, args: &Value, out: &ToolOutput, expanded: bool, w
     styled(&layout::tool(&ToolBlock::result(name, args, out), &cx(width).expanded(expanded)))
 }
 
-/// Viewport rows for a running tool: the bash box with its streaming tail, or a spinner header.
-pub fn tool_live(name: &str, args: &Value, tail: &[String], spin: char, elapsed: u64, width: usize) -> Vec<Line> {
-    let b = ToolBlock::Running { name: name.to_string(), args: args.clone(), tail: tail.to_vec(), elapsed };
-    styled(&layout::tool(&[b], &cx(width).spin(spin)))
+/// Stands in for the spinner glyph in a cached card.
+const SPIN_MARK: char = '\u{e000}';
+
+/// Tells layouts made under different themes apart.
+pub fn theme_key() -> usize {
+    std::ptr::from_ref(theme::get()) as usize
+}
+
+/// `(entry generation, width, elapsed seconds, theme)`.
+type CallKey = (u64, usize, u64, usize);
+
+/// An expanded job's rows around the one with its run time, and what they were laid out from.
+struct JobCard {
+    width: usize,
+    theme: usize,
+    task: String,
+    agent: String,
+    kind: JobKind,
+    cwd: PathBuf,
+    last: String,
+    out: Option<String>,
+    before: Vec<Line>,
+    after: Vec<Line>,
+}
+
+/// Layouts of the running tool and job cards, kept across spinner ticks.
+#[derive(Default)]
+pub struct LiveCards {
+    calls: HashMap<BlockId, (CallKey, Vec<Line>)>,
+    jobs: HashMap<String, JobCard>,
+}
+
+impl LiveCards {
+    /// Forgets the calls and jobs that are gone.
+    pub fn retain(&mut self, call: impl Fn(BlockId) -> bool, job: impl Fn(&str) -> bool) {
+        self.calls.retain(|id, _| call(*id));
+        self.jobs.retain(|name, _| job(name));
+    }
+
+    /// Viewport rows for an open call: running, or with its arguments still streaming.
+    pub fn call(&mut self, e: &Entry, c: &Call, spin: char, width: usize) -> Vec<Line> {
+        let elapsed = if c.state == CallState::Running { c.started.elapsed().as_secs() } else { 0 };
+        let key = (e.generation, width, elapsed, theme_key());
+        let render = || {
+            let block = c.live_block(limits().bash_tail);
+            styled(&layout::tool(&[block], &cx(width).spin(SPIN_MARK)))
+        };
+        let cached = self.calls.entry(e.id).or_insert_with(|| (key, render()));
+        if cached.0 != key {
+            *cached = (key, render());
+        }
+        let mut lines = cached.1.clone();
+        // Only the header's icon: the rest is the call's own text.
+        if let Some(icon) = lines.first_mut().and_then(|l| l.first_mut())
+            && icon.text.starts_with(SPIN_MARK)
+        {
+            icon.text = icon.text.replacen(SPIN_MARK, spin.encode_utf8(&mut [0; 4]), 1);
+        }
+        lines
+    }
+
+    /// `job_details`, laying out again only the run time's row while the rest is unchanged.
+    pub fn job_details(
+        &mut self,
+        r: &SubagentStatus,
+        now: std::time::SystemTime,
+        out: Option<&str>,
+        width: usize,
+    ) -> Vec<Line> {
+        let theme = theme_key();
+        let part = |task: Vec<String>, last: Option<String>, output_tail: Option<Vec<String>>| {
+            let mut b = JobBlock::details(r, now, None, 0);
+            if let JobBlock::Details { task: t, last: l, output_tail: o, .. } = &mut b {
+                (*t, *l, *o) = (task, last, output_tail);
+            }
+            styled(&layout::job(&b, &cx(width)))
+        };
+        let meta = part(Vec::new(), None, None);
+        let hit = self.jobs.get(&r.name).is_some_and(|c| {
+            c.width == width
+                && c.theme == theme
+                && c.task == r.task
+                && c.agent == r.agent
+                && c.kind == r.kind
+                && c.cwd == r.cwd
+                && c.last == r.last
+                && c.out.as_deref() == out
+        });
+        if !hit {
+            let JobBlock::Details { task, last, output_tail, .. } = JobBlock::details(r, now, out, limits().job_tail)
+            else {
+                return Vec::new();
+            };
+            let mut before = part(task, None, None);
+            before.truncate(before.len() - meta.len());
+            let mut after = part(Vec::new(), last, output_tail);
+            after.drain(..meta.len());
+            let card = JobCard {
+                width,
+                theme,
+                task: r.task.clone(),
+                agent: r.agent.clone(),
+                kind: r.kind,
+                cwd: r.cwd.clone(),
+                last: r.last.clone(),
+                out: out.map(str::to_string),
+                before,
+                after,
+            };
+            self.jobs.insert(r.name.clone(), card);
+        }
+        let c = &self.jobs[&r.name];
+        [c.before.as_slice(), &meta, &c.after].concat()
+    }
 }
 
 /// Live bash card around an embedded terminal screen. Returns the lines and the cursor `(row, col)` within them.
@@ -160,6 +272,7 @@ fn job_hints(km: &Keymap) -> Vec<(String, &'static str)> {
 
 /// Rows under a job's row when expanded: its whole task, agent, run time and directory, the full
 /// last activity and, for a bash job, the tail of its output. Long lines wrap, none is cut.
+#[cfg(test)]
 pub fn job_details(r: &SubagentStatus, now: std::time::SystemTime, out: Option<&str>, width: usize) -> Vec<Line> {
     styled(&layout::job(&JobBlock::details(r, now, out, limits().job_tail), &cx(width)))
 }
@@ -175,6 +288,7 @@ pub fn thinking_gap() -> Line {
 }
 
 /// Viewport rows for a tool call whose arguments are still streaming.
+#[cfg(test)]
 pub fn tool_streaming(name: &str, args: &Value, spin: char, width: usize) -> Vec<Line> {
     let b = ToolBlock::Streaming { name: name.to_string(), args: args.clone() };
     styled(&layout::tool(&[b], &cx(width).spin(spin)))
@@ -187,7 +301,7 @@ mod tests {
     use crate::text::line::{self, line_text as text_of};
     use crate::theme::Role;
     use crossterm::style::{Attribute, Color, ContentStyle};
-    use mu_base::events::{JobKind, SubagentState};
+    use mu_base::events::SubagentState;
     use mu_base::tool::{BashMeta, FileMeta, ToolMeta};
     use mu_front::block::layout::CHART_WIDTH;
     use serde_json::json;
@@ -234,6 +348,61 @@ mod tests {
         assert_eq!(text.len(), 2 + limits().job_tail);
         assert!(text.last().unwrap().contains("l19"));
         assert!(!text.iter().any(|l| l.contains("l11")));
+    }
+
+    fn entry(generation: u64, state: CallState, args: Value) -> (Entry, Call) {
+        let call = Call {
+            id: "c".into(),
+            name: "read".into(),
+            args,
+            builtin: true,
+            kind: mu_front::block::ToolKind::from_call("read", true, &json!({})),
+            state,
+            started: std::time::Instant::now(),
+            live: Default::default(),
+        };
+        let entry = Entry {
+            id: BlockId(7),
+            origin: mu_front::block::Origin::Agent,
+            state: mu_front::block::State::Open,
+            key: None,
+            fold: mu_front::block::Fold::Folded,
+            block: Block::Call(call.clone()),
+            source_cwd: None,
+            generation,
+        };
+        (entry, call)
+    }
+
+    #[test]
+    fn a_live_card_is_laid_out_again_only_when_its_entry_or_width_changes() {
+        let mut cards = LiveCards::default();
+        let (e, c) = entry(1, CallState::Streaming, json!({"path": "a.rs"}));
+        let first = |cards: &mut LiveCards, e: &Entry, c: &Call, spin, w| text_of(&cards.call(e, c, spin, w)[0]);
+        assert!(first(&mut cards, &e, &c, '⠋', 80).starts_with("⠋ Read a.rs"));
+        assert!(first(&mut cards, &e, &c, '⠙', 80).starts_with("⠙ Read a.rs"), "the spinner still turns");
+        cards.calls.get_mut(&e.id).unwrap().1 = vec![line::styled("cached", |s| s)];
+        assert_eq!(first(&mut cards, &e, &c, '⠋', 80), "cached");
+        assert!(first(&mut cards, &e, &c, '⠋', 60).contains("a.rs"), "another width");
+        let (e, c) = entry(2, CallState::Streaming, json!({"path": "b.rs"}));
+        assert!(first(&mut cards, &e, &c, '⠋', 60).contains("b.rs"), "a changed entry");
+        cards.retain(|_| false, |_| true);
+        assert!(cards.calls.is_empty());
+    }
+
+    #[test]
+    fn cached_job_details_match_a_fresh_layout_as_time_and_output_move() {
+        let mut cards = LiveCards::default();
+        let mut r = bash_job(SubagentState::Running, 0.0);
+        r.task = format!("cd /w && {}\nsecond line", "x".repeat(100));
+        let later = fixed_now() + std::time::Duration::from_secs(75);
+        for (now, out) in [(fixed_now(), None), (later, None), (later, Some("one\ntwo\n")), (later, Some("three"))] {
+            assert_eq!(cards.job_details(&r, now, out, 40), job_details(&r, now, out, 40));
+        }
+        cards.jobs.get_mut(&r.name).unwrap().before = vec![line::styled("cached", |s| s)];
+        assert_eq!(text_of(&cards.job_details(&r, fixed_now(), Some("three"), 40)[0]), "cached");
+        r.task = "new task".into();
+        assert!(text_of(&cards.job_details(&r, fixed_now(), Some("three"), 40)[0]).contains("new task"));
     }
 
     #[test]

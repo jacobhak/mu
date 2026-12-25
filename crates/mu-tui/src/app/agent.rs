@@ -144,7 +144,9 @@ impl Agent {
         let mut out: Vec<Line> = Vec::new();
         out.extend(self.tr.live_lines(&v.stream, w, spin));
         let calls = v.open_calls();
-        for (_, t) in calls.iter().filter(|(_, c)| c.state == CallState::Running) {
+        let mut cards = self.tr.cards.borrow_mut();
+        cards.retain(|id| calls.iter().any(|(e, _)| e.id == id), |name| v.jobs.iter().any(|j| j.name == name));
+        for (e, t) in calls.iter().filter(|(_, c)| c.state == CallState::Running) {
             if let Some(p) = v.pty.as_ref().filter(|p| p.id == t.id) {
                 let screen = p.screen();
                 let rows = screen.text_rows();
@@ -154,11 +156,10 @@ impl Agent {
                 out.extend(lines);
                 continue;
             }
-            let tail = t.live.tail(blocks::limits().bash_tail);
-            out.extend(blocks::tool_live(&t.name, &t.args, &tail, spin, t.started.elapsed().as_secs(), w));
+            out.extend(cards.call(e, t, spin, w));
         }
-        for (_, c) in calls.iter().filter(|(_, c)| c.state == CallState::Streaming) {
-            out.extend(blocks::tool_streaming(&c.name, &c.args, spin, w));
+        for (e, c) in calls.iter().filter(|(_, c)| c.state == CallState::Streaming) {
+            out.extend(cards.call(e, c, spin, w));
         }
         for j in v.jobs.iter().filter(|j| j.state == SubagentState::Running) {
             let now = SystemTime::now();
@@ -167,7 +168,7 @@ impl Agent {
             let expanded = v.default_fold.expanded();
             out.extend(blocks::job_live(j, now, spin, cost, !expanded, focused, w));
             if expanded {
-                out.extend(blocks::job_details(j, now, v.job_out.get(&j.name).map(String::as_str), w));
+                out.extend(cards.job_details(j, now, v.job_out.get(&j.name).map(String::as_str), w));
             }
         }
         if v.compacting {
@@ -366,15 +367,63 @@ impl App {
 
 /// A stored conversation as the live transcript would have drawn it, at `width` columns: a view fed
 /// the stored history, its closed blocks, then what would still be running (a tool call that has no
-/// result yet). Thinking shows as `◇ Thought for Ns`.
-pub(crate) fn history_lines(messages: &[mu_base::message::Message], width: usize, home: Option<&str>) -> Vec<Line> {
-    let mut agent = Agent::new(AgentView::new(false, false).with_home(home.map(str::to_string)));
-    for e in mu_base::message::history_events(messages) {
-        let _ = agent.on_event(e, width);
+/// result yet). Thinking shows as `◇ Thought for Ns`. Appended messages are fed to the same view,
+/// so what is already drawn is not laid out again.
+pub(crate) struct HistoryRender {
+    agent: Agent,
+    width: usize,
+    /// How many messages have been fed in.
+    rendered: usize,
+    /// Where the closed blocks end in the caller's lines; the running rows follow.
+    committed: usize,
+}
+
+impl HistoryRender {
+    /// Draws after the first `at` lines of what `update` is given.
+    pub(crate) fn new(width: usize, home: Option<&str>, at: usize) -> Self {
+        let agent = Agent::new(AgentView::new(false, false).with_home(home.map(str::to_string)));
+        Self { agent, width, rendered: 0, committed: at }
     }
-    let mut out = std::mem::take(&mut agent.tr.pending);
-    out.extend(agent.live_lines(width, '◌', &Keymap::defaults()).0);
-    out
+
+    pub(crate) fn rendered(&self) -> usize {
+        self.rendered
+    }
+
+    /// Brings `out` up to `messages`, which starts with the messages of the earlier calls.
+    pub(crate) fn update(&mut self, messages: &[mu_base::message::Message], out: &mut Vec<Line>) {
+        use mu_base::message::{Message, history_events};
+        let new = &messages[self.rendered..];
+        // A result can say its call was a plugin's after the call was fed in as a built-in's.
+        let plugin: Vec<AgentEvent> = self
+            .agent
+            .view
+            .open_calls()
+            .into_iter()
+            .filter(|(_, c)| {
+                new.iter().any(|m| {
+                    matches!(m, Message::ToolResult { tool_call_id, details, .. } if *tool_call_id == c.id
+                        && mu_base::tool::ToolOutput::stored_builtin(details.as_ref()) == Some(false))
+                })
+            })
+            .map(|(_, c)| AgentEvent::ToolStart {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                args: c.args.clone(),
+                builtin: false,
+            })
+            .collect();
+        // The message before can hide the next one, so it is projected again and its events skipped.
+        let from = self.rendered.saturating_sub(1);
+        let seen = history_events(&messages[from..self.rendered]).len();
+        for e in plugin.into_iter().chain(history_events(&messages[from..]).into_iter().skip(seen)) {
+            let _ = self.agent.on_event(e, self.width);
+        }
+        self.rendered = messages.len();
+        out.truncate(self.committed);
+        out.append(&mut self.agent.tr.pending);
+        self.committed = out.len();
+        out.extend(self.agent.live_lines(self.width, '◌', &Keymap::defaults()).0);
+    }
 }
 
 #[cfg(test)]
