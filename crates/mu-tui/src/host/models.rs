@@ -6,12 +6,10 @@ use super::{Answer, pending, ready};
 use mu_base::config::{self, Configs, models_path};
 use mu_base::model_config::MAIN_SET;
 use mu_base::roles::{self, RoleView};
-use mu_provider::model::claude_models;
+use mu_provider::model::{antigravity_models, claude_models, codex_models};
 use mu_provider::pi_import;
 use mu_tools::context::Context;
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
 
 pub use mu_front::host::models::{
     ANTIGRAVITY_PROBE, CLAUDE_PROBE, CODEX_PROBE, DELETE_SET, EDIT_CUSTOM_ROLE, EDIT_CUSTOM_ROLE_WITH_FAILOVER,
@@ -57,60 +55,18 @@ fn cached_claude_models(cfg: &Configs) -> Vec<mu_claude::ModelInfo> {
     claude_models::models(&cfg.mu.claude)
 }
 
-type AntigravityCacheKey = (Option<String>, Option<PathBuf>, Option<String>);
-type AntigravityCache = OnceLock<Mutex<Option<(AntigravityCacheKey, Vec<mu_antigravity::ModelInfo>)>>>;
-
-static ANTIGRAVITY_MODELS_CACHE: AntigravityCache = OnceLock::new();
-
-type CodexCacheKey = Option<String>;
-type CodexCache = OnceLock<Mutex<Option<(CodexCacheKey, Vec<mu_codex::protocol::ModelInfo>)>>>;
-
-static CODEX_MODELS_CACHE: CodexCache = OnceLock::new();
-
-fn codex_cache_key(cfg: &Configs) -> CodexCacheKey {
-    cfg.mu.codex.command.clone()
-}
-
 fn cached_codex_models(cfg: &Configs) -> Vec<mu_codex::protocol::ModelInfo> {
     if !cfg.mu.codex.enabled {
         return Vec::new();
     }
-    let key = codex_cache_key(cfg);
-    CODEX_MODELS_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().filter(|(k, _)| k == &key).map(|(_, v)| v.clone()))
-        .unwrap_or_default()
-}
-
-fn store_codex_models(key: CodexCacheKey, models: Vec<mu_codex::protocol::ModelInfo>) {
-    if let Ok(mut g) = CODEX_MODELS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *g = Some((key, models));
-    }
-}
-
-fn antigravity_cache_key(cfg: &Configs) -> AntigravityCacheKey {
-    (cfg.mu.antigravity.command.clone(), cfg.mu.antigravity.gemini_dir.clone(), cfg.mu.antigravity.app_data_dir.clone())
+    codex_models::models(&cfg.mu.codex)
 }
 
 fn cached_antigravity_models(cfg: &Configs) -> Vec<mu_antigravity::ModelInfo> {
     if !cfg.mu.antigravity.enabled {
         return Vec::new();
     }
-    let key = antigravity_cache_key(cfg);
-    ANTIGRAVITY_MODELS_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()))
-        .unwrap_or_default()
-}
-
-fn store_antigravity_models(key: AntigravityCacheKey, models: Vec<mu_antigravity::ModelInfo>) {
-    if let Ok(mut g) = ANTIGRAVITY_MODELS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *g = Some((key, models));
-    }
+    antigravity_models::models(&cfg.mu.antigravity)
 }
 
 /// `()`: the roles and every model the pickers list, from what is cached now (never the network).
@@ -250,7 +206,6 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 if !cfg.mu.antigravity.enabled {
                     return Ok(None);
                 }
-                let key = antigravity_cache_key(cfg);
                 let base_dir = mu_common::paths::Home::from_env().profile_home();
                 let res = mu_antigravity::probe_readiness(
                     cfg.mu.antigravity.command.as_deref(),
@@ -261,7 +216,7 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 )
                 .await;
                 if let mu_antigravity::Readiness::Ready { models, .. } = res {
-                    store_antigravity_models(key, models);
+                    antigravity_models::save_models(&cfg.mu.antigravity, &models);
                 }
                 return Ok(None);
             }
@@ -270,11 +225,10 @@ fn refresh_source(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 if !cfg.mu.codex.enabled {
                     return Ok(None);
                 }
-                let key = codex_cache_key(cfg);
                 let base_dir = mu_common::paths::Home::from_env().profile_home();
                 let res = mu_codex::probe_readiness(cfg.mu.codex.command.as_deref(), &base_dir, true).await;
                 if let mu_codex::Readiness::Ready { models, .. } = res {
-                    store_codex_models(key, models);
+                    codex_models::save_models(&cfg.mu.codex, &models);
                 }
                 return Ok(None);
             }
@@ -337,7 +291,6 @@ fn antigravity_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                     message: "Antigravity runtime is disabled (`[antigravity] enabled = false` in config.toml)".into(),
                 });
             }
-            let key = antigravity_cache_key(&cfg);
             let base_dir = mu_common::paths::Home::from_env().profile_home();
             let res = mu_antigravity::probe_readiness(
                 cfg.mu.antigravity.command.as_deref(),
@@ -348,7 +301,7 @@ fn antigravity_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
             )
             .await;
             if let mu_antigravity::Readiness::Ready { models, .. } = &res {
-                store_antigravity_models(key, models.clone());
+                antigravity_models::save_models(&cfg.mu.antigravity, models);
             }
             Ok(res)
         }
@@ -366,11 +319,10 @@ fn codex_probe(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                     message: "Codex runtime is disabled (`[codex] enabled = false` in config.toml)".into(),
                 });
             }
-            let key = codex_cache_key(&cfg);
             let base_dir = mu_common::paths::Home::from_env().profile_home();
             let res = mu_codex::probe_readiness(cfg.mu.codex.command.as_deref(), &base_dir, true).await;
             if let mu_codex::Readiness::Ready { models, .. } = &res {
-                store_codex_models(key, models.clone());
+                codex_models::save_models(&cfg.mu.codex, models);
             }
             Ok(res)
         }

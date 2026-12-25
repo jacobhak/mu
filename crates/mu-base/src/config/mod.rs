@@ -13,7 +13,8 @@ pub use edit::{Edit, Setting, edit_config};
 
 pub use mu::{AgentGroup, AgentScope, AskLayout, CloseAgent, JumpCount, Keyboard, MuGui, OpenSession, Word};
 pub use mu::{
-    CacheRetention, MuAgent, MuAutocompact, MuClaude, MuExperiment, MuRemote, StateKey, ToolArm, ToolsExperiment,
+    CacheRetention, MuAgent, MuAntigravity, MuAutocompact, MuClaude, MuCodex, MuExperiment, MuRemote, StateKey,
+    ToolArm, ToolsExperiment,
 };
 pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,

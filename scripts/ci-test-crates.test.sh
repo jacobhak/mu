@@ -21,7 +21,7 @@ assert_crates "leaf plugin web only tests mu-web" \
   "mu-web" \
   "plugins/web/src/lib.rs"
 assert_crates "mu-codex includes root mu" \
-  "mu mu-agent mu-codex mu-deps mu-tui" \
+  "mu mu-agent mu-codex mu-deps mu-provider mu-tools mu-tui" \
   "crates/mu-codex/src/lib.rs"
 assert_crates "mu-tui includes root mu" \
   "mu mu-tui" \
