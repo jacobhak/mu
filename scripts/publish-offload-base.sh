@@ -130,6 +130,9 @@ else
       if [ -f "$GITHUB_WORKSPACE/plugins/mcp-http/Cargo.toml" ]; then
         cargo metadata --manifest-path "$GITHUB_WORKSPACE/plugins/mcp-http/Cargo.toml" --no-deps --format-version=1 --offline | jq -r '.packages[].name'
       fi
+      if [ -f "$GITHUB_WORKSPACE/ios/rust/Cargo.toml" ]; then
+        cargo metadata --manifest-path "$GITHUB_WORKSPACE/ios/rust/Cargo.toml" --no-deps --format-version=1 --offline | jq -r '.packages[].name'
+      fi
     } | LC_ALL=C sort -u
   )
 fi

@@ -14,8 +14,10 @@ fi
 # The end-to-end tests (crates/mu-gui/src/e2e) run the real `mu`: build it first and hand the tests its path, unless
 # the caller already built an up-to-date binary (avoids a second full workspace build when feature sets differ from
 # `cargo test --workspace --exclude mu-gui`).
+# Include `--test integration` so cargo unifies dev-dependencies with `cargo test` / offload-base
+# instead of recompiling tokio, omp-* and the workspace under a second feature set.
 if [ -z "${MU_BIN:-}" ]; then
-  cargo build -p mu --locked
+  cargo build -p mu --bin mu --test integration --locked
   export MU_BIN="$PWD/target/debug/mu"
 fi
 

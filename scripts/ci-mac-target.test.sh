@@ -118,4 +118,25 @@ mkdir -p "$OFFLOAD_WORKDIR/ios/rust"
 "$helper" restore ios
 [ "$(cat "$OFFLOAD_WORKDIR/ios/rust/target/marker")" = warm ]
 
+# Save prunes old Cargo build-dir hashes beyond MU_MAC_TARGET_MAX_HASHES before checking the size cap.
+checkout prune
+mkdir -p "$target/debug/build/mu-base/h1" "$target/debug/build/mu-base/h2" "$target/debug/build/mu-base/h3" \
+  "$target/tmp" "$target/debug/incremental"
+printf 'old\n' > "$target/debug/build/mu-base/h1/lib.rlib"
+printf 'mid\n' > "$target/debug/build/mu-base/h2/lib.rlib"
+printf 'new\n' > "$target/debug/build/mu-base/h3/lib.rlib"
+touch -t 202601010000 "$target/debug/build/mu-base/h1"
+touch -t 202601020000 "$target/debug/build/mu-base/h2"
+touch -t 202601030000 "$target/debug/build/mu-base/h3"
+printf 'tmp\n' > "$target/tmp/junk"
+printf 'inc\n' > "$target/debug/incremental/junk"
+MU_MAC_TARGET_MAX_HASHES=2 "$helper" save
+rm -rf "$target"
+"$helper" restore
+[ ! -e "$target/debug/build/mu-base/h1" ]
+[ -f "$target/debug/build/mu-base/h2/lib.rlib" ]
+[ -f "$target/debug/build/mu-base/h3/lib.rlib" ]
+[ ! -e "$target/tmp" ]
+[ ! -e "$target/debug/incremental" ]
+
 printf 'mac-target tests passed\n'
