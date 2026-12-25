@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn panic_message_is_recorded_for_later() {
         install_panic_hook();
-        let _ = std::panic::catch_unwind(|| panic!("boom-recorded"));
+        let _ = mu_common::unwind::catch(|| panic!("boom-recorded"));
         let _ = std::panic::take_hook();
         assert!(take_panic().is_some_and(|m| m.contains("boom-recorded")));
     }

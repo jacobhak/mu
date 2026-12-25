@@ -40,7 +40,7 @@ impl Syntax {
             return None;
         }
         let canon = canonical(&lang.to_ascii_lowercase())?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ts::run(self, code, canon))).ok().flatten()
+        mu_common::unwind::catch(|| ts::run(self, code, canon)).ok().flatten()
     }
 
     #[cfg(not(feature = "syntax"))]

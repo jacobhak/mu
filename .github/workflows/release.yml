@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-      - run: rustup toolchain install
+      - run: rustup toolchain install && rustup component add rustc-codegen-cranelift-preview
       - name: Start the Linux release cache
         if: github.event_name == 'push' || inputs.release_cache
         env:
@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-      - run: rustup toolchain install
+      - run: rustup toolchain install && rustup component add rustc-codegen-cranelift-preview
       - run: rustup target add aarch64-apple-ios
       - run: scripts/ci-checks.sh
       - run: cargo build --release --workspace --locked

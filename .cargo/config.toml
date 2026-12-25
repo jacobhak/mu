@@ -6,6 +6,7 @@ include = [{ path = "local.toml", optional = true }]
 [unstable]
 feature-unification = true
 checksum-freshness = true
+codegen-backend = true
 # The nested config key uses an underscore. Cargo silently ignores the CLI spelling `shallow-deps` here.
 git = { shallow_deps = true }
 

@@ -1853,11 +1853,11 @@ mod tests {
     async fn a_dead_agent_task_ends_its_session() {
         let (etx, erx) = tokio::sync::mpsc::unbounded_channel();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(mu_common::unwind::catch_future(async move {
             let _etx = etx;
             panic!("agent died");
-        });
-        assert!(task.await.is_err());
+        }));
+        assert!(task.await.expect("task completed").is_err());
         forward_events("s".into(), 3, erx, tx).await;
         let (sid, epoch, e) = rx.recv().await.expect("an event");
         assert_eq!((sid.as_str(), epoch), ("s", 3));

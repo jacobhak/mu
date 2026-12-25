@@ -1054,7 +1054,8 @@ mod tests {
         prep(&cwd, &store);
         let (tx, crx) = tokio::sync::mpsc::unbounded_channel();
         let (_stop, srx) = tokio::sync::mpsc::unbounded_channel();
-        let (_, code) = futures_util::future::join(a.run(crx), print_mode(first, false, tx, rx, None, None, srx)).await;
+        let (_, code) =
+            futures_util::future::join(Box::pin(a.run(crx)), print_mode(first, false, tx, rx, None, None, srx)).await;
         let n = std::fs::read_dir(mu_common::paths::session_dir(&cwd)).map_or(0, |d| d.count());
         (code, n)
     }

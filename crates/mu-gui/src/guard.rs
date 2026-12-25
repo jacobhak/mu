@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn a_path_probe_is_guarded_like_a_read() {
         mark_ui_thread();
-        assert!(std::panic::catch_unwind(|| is_dir(std::path::Path::new("."))).is_err());
+        assert!(mu_common::unwind::catch(|| is_dir(std::path::Path::new("."))).is_err());
         assert!(background(|| is_dir(std::path::Path::new("."))));
     }
 

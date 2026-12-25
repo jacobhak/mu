@@ -2089,12 +2089,13 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (tools, jobs) = tools_with_jobs();
-                let cmd = json!({"command": sleep, "async": true, "timeout": 2});
+                let cmd = json!({"command": sleep, "async": true, "timeout": 5});
                 tools.call("bash", &cmd, &ctx()).await;
+                let pid = mu_testutil::pid_in(&file).await;
                 let done = finished(&jobs).await;
                 assert!(!done[0].ok && done[0].note.as_deref() == Some("timed out"), "{:?}", done[0].note);
-                assert!(done[0].text.contains("[Command timed out after 2 seconds]"), "{}", done[0].text);
-                mu_testutil::wait_gone(mu_testutil::pid_in(&file).await).await;
+                assert!(done[0].text.contains("[Command timed out after 5 seconds]"), "{}", done[0].text);
+                mu_testutil::wait_gone(pid).await;
             })
             .await;
     }

@@ -89,5 +89,5 @@ WORKDIR /home/runner
 # job's checkout supplies the pinned one.
 COPY --chown=runner:runner rust-toolchain.toml .
 RUN rustup toolchain install \
-    && rustup component add rustfmt clippy \
+    && rustup component add rustfmt clippy rustc-codegen-cranelift-preview \
     && rm rust-toolchain.toml

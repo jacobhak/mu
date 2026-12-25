@@ -158,15 +158,21 @@ unwrap_used = "warn"
 debug = "line-tables-only"
 # sccache cannot cache incremental builds; set here rather than per machine so every build is the same.
 incremental = false
-# Disabling incremental drops cargo's default codegen-units from 256 to 16; 64 restores LLVM codegen parallelism.
+# Disabling incremental drops cargo's default codegen-units from 256 to 16; 64 restores parallel codegen.
 codegen-units = 64
+codegen-backend = "cranelift"
 split-debuginfo = "unpacked"
 
 # Line numbers in backtraces for mu's own crates only: dependencies' line tables were a quarter of target/.
-# Keep third-party crates at 16 CGUs so 6 GiB build nodes stay within memory limits on cold dependency builds.
+# Keep third-party crates on LLVM at 16 CGUs so SIMD/asm/FFI crates and 6 GiB build nodes stay safe.
 [profile.dev.package."*"]
 debug = false
 codegen-units = 16
+codegen-backend = "llvm"
+
+# Provides the non-generic LLVM unwind boundary (`mu_common::unwind`) for Cranelift callers.
+[profile.dev.package.mu-common]
+codegen-backend = "llvm"
 
 # These two crates dominate dev binary size (312 MB of unoptimized rlibs linked into 5 binaries);
 # sccache and the offload deps layer cache them across builds.
@@ -174,11 +180,13 @@ codegen-units = 16
 opt-level = "s"
 debug = false
 codegen-units = 16
+codegen-backend = "llvm"
 
 [profile.dev.package.omp-shell]
 opt-level = "s"
 debug = false
 codegen-units = 16
+codegen-backend = "llvm"
 
 [profile.release]
 strip = true
