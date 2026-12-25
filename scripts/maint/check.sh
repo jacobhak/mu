@@ -20,7 +20,7 @@ offload_run() {
   local log attempt rc
   log=$(mktemp) || return 75
   for attempt in 1 2; do
-    timeout "$stage_secs" offload run --arch "$arch" "$@" 2>&1 | tee "$log"
+    timeout "$stage_secs" offload run --os linux --arch "$arch" "$@" 2>&1 | tee "$log"
     rc=${PIPESTATUS[0]}
     if [ "$rc" = 0 ]; then break; fi
     if grep -qx 'maint: worker check failed' "$log"; then rc=1; break; fi

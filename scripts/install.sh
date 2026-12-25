@@ -94,7 +94,7 @@ build_offloaded() {
   echo "install: building on an offload node ($arch)"
   # The job's checkout is a snapshot commit, so build.rs gets the sha from MU_BUILD_SHA. Two jobs, as
   # scripts/maint/check.sh: x86_64 nodes peak near their 6 GiB limit at four.
-  if (cd "$src" && quietly offload run --arch "$arch" "${fetch[@]}" -- env CARGO_BUILD_JOBS=2 MU_BUILD_SHA="$sha" \
+  if (cd "$src" && quietly offload run --os linux --arch "$arch" "${fetch[@]}" -- env CARGO_BUILD_JOBS=2 MU_BUILD_SHA="$sha" \
     sh -c 'cargo build --release --workspace --locked && scripts/build-mcp-http.sh build'); then
     return 0
   fi
