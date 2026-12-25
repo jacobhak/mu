@@ -6,11 +6,18 @@ class ConversationFlowTestCase: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
     }
+
+    func hideSidebarIfVisible() {
+        let docs = app.cells["agent-release-docs"]
+        if docs.exists {
+            app.buttons["toggleAgents"].tap()
+            XCTAssertTrue(docs.waitForNonExistence(timeout: 5))
+        }
+    }
 }
 
-/// History loading, durations, prompt images and presented artifacts/charts; kept in a separate
-/// XCTestCase so xcodebuild can run it in parallel with ConversationFlowUITests.
-final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
+/// History loading and boundary scrolling; kept in its own XCTestCase for parallel simulator execution.
+final class HistoryScrollingUITests: ConversationFlowTestCase {
     private func readingArea(in table: XCUIElement) -> CGRect {
         var frame = table.frame
         let dock = app.otherElements["sessionDock"]
@@ -198,7 +205,10 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertTrue(older.isHittable)
         shot("history-boundary-4-crossed")
     }
+}
 
+/// Durations and prompt images; kept in its own XCTestCase for parallel simulator execution.
+final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
     func testRecordedTurnAndToolDurationsAreFrozenInHistory() {
         app.launchArguments = ["-MuSampleAgent", "history-audit"]
         app.launch()
@@ -279,14 +289,6 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertEqual((element.value as? String)?.hasPrefix("Estimated: "), estimated, file: file, line: line)
     }
 
-    private func hideSidebarIfVisible() {
-        let docs = app.cells["agent-release-docs"]
-        if docs.exists {
-            app.buttons["toggleAgents"].tap()
-            XCTAssertTrue(docs.waitForNonExistence(timeout: 5))
-        }
-    }
-
     func testPromptImageOpensFromTranscript() {
         checkPromptImage(wide: false, expectedAspect: 800.0 / 1200.0, shotName: "prompt-image")
     }
@@ -323,7 +325,10 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         XCTAssertTrue(app.images["artifactImageView"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["removeFromPreview"].exists)
     }
+}
 
+/// Presented artifacts, inline reports, and native charts; kept in its own XCTestCase for parallel simulator execution.
+final class PresentedArtifactsUITests: ConversationFlowTestCase {
     func testPresentedArtifactsAndNativeChartsStayVisibleOnReplay() {
         app.launchArguments = ["-MuSampleAgent", "release-docs"]
         app.launch()

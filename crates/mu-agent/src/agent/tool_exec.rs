@@ -550,8 +550,7 @@ impl Agent {
             command_secret,
         };
         let secret_call = ctx.command_secret.is_some();
-        use futures_util::FutureExt;
-        match std::panic::AssertUnwindSafe(self.tools.call(name, args, &ctx)).catch_unwind().await {
+        match mu_common::unwind::catch_future(self.tools.call(name, args, &ctx)).await {
             Ok(o) => o,
             Err(_) if secret_call => ToolOutput::err("Command secret tool call failed."),
             Err(p) => {
