@@ -69,6 +69,9 @@ impl Agent {
         if !self.reopen(&path, Reopen::Rewind).await {
             return;
         }
+        if let Err(e) = self.lifecycle.revise() {
+            self.error(format!("cannot save the session state: {e}"));
+        }
         self.emit(AgentEvent::Rewound);
         if let Some(draft) = draft {
             let first = draft.text.lines().next().unwrap_or_default();

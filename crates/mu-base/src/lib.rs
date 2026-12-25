@@ -17,6 +17,7 @@ pub mod git;
 pub mod image;
 pub mod jsoncache;
 pub mod jtd;
+pub mod lifecycle;
 pub mod live;
 pub mod mcp;
 pub mod mem;

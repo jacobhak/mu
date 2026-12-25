@@ -13,6 +13,7 @@ use crate::cursor::{Cursor, Out as CursorOut};
 use crate::guard;
 use crate::keys::{self, Prim, Run};
 use crate::launch::AgentStart;
+use crate::lifecycle::Intent;
 use crate::palette::{self, Item, Kind};
 use crate::pane::Pane;
 use crate::places::{DraftHost, Places};
@@ -287,6 +288,17 @@ struct First {
 
 /// What a session asks of the window: a list for the palette, or a native attach.
 pub enum SessionEvent {
+    /// A read session's first message: the window starts an agent on its file and attaches the tile to it.
+    ResumeRead {
+        path: PathBuf,
+        cwd: PathBuf,
+    },
+    /// An archive action on the tile's session: the strip's button, the menu, or a slash command.
+    Lifecycle(crate::lifecycle::Intent),
+    /// A shown archive control was pressed: the request it was drawn with, which a changed session refuses.
+    LifecycleRequest(mu_base::lifecycle::Request),
+    /// The agent says what its session is now.
+    Membership(mu_base::lifecycle::SessionRow),
     /// A draft's first message: the window starts an agent with `start` in `cwd` and attaches the tile to it.
     StartAgent {
         start: AgentStart,
@@ -434,6 +446,10 @@ pub struct SessionView {
     /// A page of earlier history is being read (`history.rs`).
     paging: bool,
     history_generation: u64,
+    /// The stored session this tile reads, until an agent is started for it.
+    cold: Option<lifecycle::Cold>,
+    /// The host's row of the session on screen, as last heard.
+    membership: Option<mu_base::lifecycle::SessionRow>,
     /// The tile has the focus, as the last frame saw it.
     focused: bool,
     animating: bool,
@@ -551,6 +567,8 @@ impl SessionView {
             ask_layout: AskLayout::default(),
             paging: false,
             history_generation: 0,
+            cold: None,
+            membership: None,
             focused: false,
             animating: false,
             visible: true,
@@ -638,6 +656,11 @@ impl SessionView {
         self.draft.is_some()
     }
 
+    /// A first message waits for the agent it is starting: closing the tile would lose it.
+    pub(crate) fn is_sending(&self) -> bool {
+        self.first.is_some()
+    }
+
     /// Whether this draft holds unsent work (typed text, attached images, or a first message starting an agent)
     /// that would be lost if the tile were dropped.
     pub(crate) fn has_draft_content(&self, cx: &App) -> bool {
@@ -704,6 +727,11 @@ impl SessionView {
                         self.send(Command::Fork);
                     }
                     tile::Item::Restart => self.request_restart(window, cx),
+                    tile::Item::Lifecycle(_) => {
+                        if let Some((_, request)) = self.menu.lifecycle.clone() {
+                            cx.emit(SessionEvent::LifecycleRequest(request));
+                        }
+                    }
                     tile::Item::NewAgent => cx.emit(SessionEvent::NewAgent),
                     tile::Item::Detach => cx.emit(SessionEvent::CloseTile),
                     tile::Item::Stop => cx.emit(SessionEvent::StopAgent),
@@ -729,7 +757,7 @@ impl SessionView {
                 && d.host == DraftHost::Local
                 && let Some(hub) = crate::hub::Hub::of(cx, &self.home)
             {
-                hub.update(cx, |h, cx| h.scan_recent(cx));
+                hub.update(cx, |h, cx| h.list_sessions(true, cx));
             }
             d.sel = match open {
                 tile::Open::Host => d.places.hosts().iter().position(|h| *h == d.host).unwrap_or(0),
@@ -1076,6 +1104,9 @@ impl SessionView {
         let Some(input) = self.failed_first.take() else { return };
         self.composer.update(cx, |c, cx| c.set_text("", window, cx));
         self.conn = None;
+        if self.cold.is_some() {
+            return self.send_to_read(input, window, cx);
+        }
         self.start_from_draft(input, cx);
     }
 
@@ -1104,7 +1135,8 @@ impl SessionView {
 
     /// The agent echoed the first message: the stand-in goes.
     fn first_echoed(&mut self) {
-        if let Some(first) = self.first.take()
+        // A prompt replayed from a session's history is not the echo of one that has not gone yet.
+        if let Some(first) = self.first.take_if(|f| f.sent)
             && let Some(id) = first.shown
         {
             self.agent.drop_local(id);
@@ -1132,7 +1164,7 @@ impl SessionView {
     }
 
     pub fn row_key(&self) -> Option<String> {
-        self.target().map(Target::row_key)
+        self.target().map(Target::row_key).or_else(|| self.cold.as_ref().and_then(|_| self.session_id()))
     }
 
     pub fn phase(&self) -> Phase {
@@ -1402,6 +1434,7 @@ impl SessionView {
     /// The agent's session from the bridge: its events come in through `on_out`, which `drain` feeds.
     pub fn attach(&mut self, mut session: Session, window: &mut Window, cx: &mut Context<Self>) {
         self.draft = None;
+        self.cold = None;
         // An attach after a detach starts the tile's connection afresh.
         self.ended = false;
         self.conn = Some(ConnState::Attaching { host: self.host_name.clone(), messages: None });
@@ -1451,7 +1484,7 @@ impl SessionView {
     }
 
     pub(super) fn restore_draft(&mut self, draft: UserInput, window: &mut Window, cx: &mut Context<Self>) {
-        if draft.pasted.is_empty() {
+        if draft.pasted.is_empty() && draft.images.is_empty() {
             self.draft(&draft.text, window, cx);
         } else {
             self.restore(vec![draft], window, cx);
@@ -1737,6 +1770,14 @@ impl SessionView {
                     self.agent.running = true;
                 }
             }
+            ("archive", _) => match arg {
+                "" => cx.emit(SessionEvent::Lifecycle(Intent::Archive)),
+                "when-finished" => cx.emit(SessionEvent::Lifecycle(Intent::WhenFinished)),
+                "cancel" => cx.emit(SessionEvent::Lifecycle(Intent::Cancel)),
+                _ => self.error("Usage: /archive [when-finished|cancel]"),
+            },
+            ("unarchive", true) => cx.emit(SessionEvent::Lifecycle(Intent::Unarchive)),
+            ("unarchive", false) => self.error("Usage: /unarchive"),
             ("cd", true) => {
                 let dir = self.cwd().display().to_string();
                 self.notice(&dir);
@@ -1773,23 +1814,25 @@ impl SessionView {
             _ if mu_front::commands::find(name).is_some() => {
                 self.notice(&format!("/{name} is not available in the desktop app"))
             }
-            _ => self.expand_slash(name, arg, line, cx),
+            _ => self.expand_slash(name, arg, line, window, cx),
         }
     }
 
     /// A command that is not a built-in (a skill, a user command): the host expands it to the prompt it stands for,
     /// or to a mode.
-    fn expand_slash(&mut self, name: &str, arg: &str, line: &str, cx: &mut Context<Self>) {
+    fn expand_slash(&mut self, name: &str, arg: &str, line: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host.clone() else { return self.notice("Not connected: the command cannot be expanded") };
         let (name, shown, args) =
             (name.to_string(), format!("/{}", line.trim().trim_start_matches('/')), json!((name, arg)));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(EXPAND, args).await;
-            ux::gone::update(&this, cx, |this, cx| {
+            ux::gone::update_in(&this, cx, |this, window, cx| {
                 match reply.and_then(|v| serde_json::from_value::<Expanded>(v).map_err(|e| e.to_string())) {
                     Ok(Expanded::Prompt(text)) => {
                         let input = UserInput { text, command: Some(shown), ..Default::default() };
-                        if this.agent.running {
+                        if this.cold.is_some() {
+                            this.send_to_read(input, window, cx);
+                        } else if this.agent.running {
                             this.send(Command::Steer(input));
                         } else if this.send(Command::Prompt(input)) {
                             this.agent.running = true;
@@ -2414,6 +2457,9 @@ impl SessionView {
 
     /// A message that was not sent goes back to the composer, with the notice `send` posted.
     fn deliver(&mut self, input: UserInput, how: Delivery, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cold.is_some() {
+            return self.send_to_read(input, window, cx);
+        }
         let prompt = matches!(how, Delivery::Prompt);
         let cmd = match how {
             Delivery::Prompt => Command::Prompt(input.clone()),
@@ -2455,6 +2501,9 @@ impl SessionView {
     fn try_send(&mut self, c: Command) -> Outcome {
         if self.draft.is_some() {
             return Err(Refusal::new("This tile has no agent yet: send a message to start one"));
+        }
+        if self.cold.is_some() {
+            return Err(Refusal::new("This session is only being read: send a message to continue it first"));
         }
         let message = matches!(c, Command::Prompt(_) | Command::Steer(_) | Command::FollowUp(_));
         if !self.ended && self.session.as_ref().is_some_and(|s| s.send(c)) {
@@ -2923,6 +2972,7 @@ mod commands;
 mod events;
 mod history;
 mod images;
+mod lifecycle;
 pub(crate) use images::is_picture;
 mod input;
 pub(crate) mod open;

@@ -54,11 +54,13 @@ journey() {
     xcrun simctl io "$udid" screenshot "build/screenshots/$name.png"
     [[ $result = 'MU_SMOKE OK'* ]] || { echo "smoke failed ($name): ${result:-no result from app}" >&2; exit 1; }
     case $name in
-        *-terminals) expected=$'list\nlist\nhost\nmobile_recent' ;;
-        *-resume) expected=$'list\nattach\nattach\nattach' ;;
+        # One `host` of each learns that the scripted host keeps no lifecycle state.
+        *-terminals) expected=$'list\nhost\nlist\nhost\nmobile_recent' ;;
+        *-resume) expected=$'list\nattach\nhost\nattach\nattach' ;;
         *) expected='' ;;
     esac
-    if [[ -n $expected && $requests != "$expected" ]]; then
+    # The lifecycle read runs beside the attachment and the list, so their order is not fixed.
+    if [[ -n $expected && $(sort <<<"$requests") != $(sort <<<"$expected") ]]; then
         printf 'Unexpected SSH requests (%s). Expected:\n%s\nGot:\n%s\n' "$name" "$expected" "$requests" >&2
         exit 1
     fi

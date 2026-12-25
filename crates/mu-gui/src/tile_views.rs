@@ -1261,7 +1261,11 @@ impl TileView {
                     Vec::new()
                 };
                 let numbers: &[String] = if self.hints { &jumps } else { &self.numbers };
-                let extras = agents::Extras { head: Some(&on_head), numbers };
+                let weak: WeakEntity<Self> = cx.weak_entity();
+                let on_archive: agents::OnArchive = Rc::new(move |key, _, cx: &mut App| {
+                    ux::gone::update(&weak, cx, |_, cx| cx.emit(TileEvent::Agents(AgentOutcome::Archive(key))));
+                });
+                let extras = agents::Extras { head: Some(&on_head), numbers, archive: Some(&on_archive) };
                 div()
                     .size_full()
                     .min_h_0()

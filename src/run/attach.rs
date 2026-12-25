@@ -187,6 +187,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
             notice_rx,
             cwd: info.cwd,
             pick_session,
+            view: None,
             theme: cfgs.mu.theme.clone(),
             keys: cfgs.mu.keys.clone(),
             notify: cfgs.omp.completion.notify,

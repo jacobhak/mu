@@ -114,6 +114,11 @@ pub async fn serve<H: Host + 'static>(
                             let _ = out.send(reply(Err(format!("the session archive requires wire {SESSION_ARCHIVE_WIRE}"))));
                             continue;
                         }
+                        let controlling = role == mu_base::wire::Role::Control;
+                        if let Some(error) = mu_base::lifecycle::call_error(&call, wire, controlling) {
+                            let _ = out.send(reply(Err(error)));
+                            continue;
+                        }
                         if call == NEW_AGENT && args.get("local").is_some() {
                             if role != mu_base::wire::Role::Control {
                                 let _ = out.send(reply(Err("only a controlling connection can launch an agent".into())));

@@ -262,6 +262,47 @@ where
     run_with(connect, take, actions, state, MAX_FRAME, HELLO_WAIT, RETRY).await
 }
 
+/// A stored conversation shown from one page of history; later pages and tool outputs arrive as actions.
+pub(crate) async fn run_cold(
+    path: String,
+    title: String,
+    cwd: String,
+    load: impl Future<Output = Result<mu_front::host::history::Page>>,
+    mut actions: mpsc::Receiver<Action>,
+    state: watch::Sender<Snapshot>,
+) -> Result<()> {
+    let mut model = Model::new();
+    model.cold = true;
+    model.publish(&state);
+    let Wait::Done(page) = serving(load, &mut actions, &mut model, &state).await else { return Ok(()) };
+    let page = page?;
+    model.connected = true;
+    model.cwd = cwd;
+    model.agent_status = Some(StatusSnapshot {
+        session_path: Some(path),
+        title: Some(title).filter(|t| !t.is_empty()),
+        ..Default::default()
+    });
+    model.earlier = page.earlier;
+    for e in page.events {
+        model.event(e);
+    }
+    model.open = false;
+    model.ready = true;
+    model.publish(&state);
+    while let Some(action) = actions.recv().await {
+        match action {
+            Action::Suspend => model.link = Link::Paused,
+            Action::Resume => model.link = Link::Live,
+            action => {
+                model.action(action);
+            }
+        }
+        model.publish(&state);
+    }
+    Ok(())
+}
+
 /// Why a connection ended without ending the session.
 enum Failure {
     /// The link broke or went silent: worth another connection.
@@ -797,6 +838,10 @@ struct Model {
     /// Messages sent and not yet receipted.
     inflight: BTreeMap<u64, Pending>,
     last_id: u64,
+    /// The host's row of the session, as last pushed on this connection.
+    session_row: Option<crate::membership::SessionRow>,
+    /// Reading stored history: there is no agent.
+    cold: bool,
     /// The newest status the agent sent: model, thinking level and session file.
     agent_status: Option<StatusSnapshot>,
     branch: Branch,
@@ -878,6 +923,12 @@ impl Model {
             cost: status.map_or(0.0, |s| s.cost),
             subagent_cost: self.subagent_cost,
             pr_links: status.into_iter().flat_map(|s| &s.pr_links).map(crate::PrLinkRow::from).collect(),
+            session_row: self.session_row.clone().filter(|row| {
+                status
+                    .and_then(|s| s.session_path.as_deref())
+                    .is_some_and(|p| mu_base::live::id_of(std::path::Path::new(p)) == row.id)
+            }),
+            cold: self.cold,
             can_take_queued: self.ready
                 && self.control
                 && self.wire >= 45
@@ -1082,6 +1133,7 @@ impl Model {
         self.requests.clear();
         self.answering.clear();
         self.agent_status = None;
+        self.session_row = None;
         self.permissions = None;
         self.failed = false;
         self.token = None;
@@ -1207,6 +1259,8 @@ impl Model {
             "connecting".into()
         } else if !self.ready {
             "catching up".into()
+        } else if self.cold {
+            "reading".into()
         } else if !self.control {
             "observing".into()
         } else if self.running {
@@ -2033,6 +2087,13 @@ impl Model {
                 let page = serde_json::from_value(data).context("reading the rewound transcript")?;
                 self.replace_rewind(page);
             }
+            AgentLine::Pushed { name, data }
+                if self.wire >= mu_base::lifecycle::LIFECYCLE_WIRE && name == mu_base::lifecycle::SESSION_CHANGED =>
+            {
+                if let Ok(row) = serde_json::from_value(data) {
+                    self.session_row = Some(crate::membership::convert(row));
+                }
+            }
             AgentLine::Error(e) => bail!("the agent reported an error: {e}"),
             AgentLine::Hello { .. }
             | AgentLine::Busy { .. }
@@ -2071,6 +2132,7 @@ impl Model {
             self.note = None;
         } else {
             self.row("notice", format!("The agent refused the message: {}", clip(&pending.shown, 200)));
+            self.restore_draft(pending.input);
             self.note = Some("message refused".into());
         }
     }
@@ -2413,7 +2475,9 @@ impl Model {
             AgentEvent::Replay(_)
             | AgentEvent::HistoryCheckpoint
             | AgentEvent::ReplayRetained
-            | AgentEvent::TurnMark { .. } => {}
+            | AgentEvent::TurnMark { .. }
+            // In-process only: the server pushes the row instead.
+            | AgentEvent::Lifecycle => {}
             AgentEvent::ThinkingLevel(_) => {}
             AgentEvent::PtyOpen { .. } => {}
             AgentEvent::Failover { .. } | AgentEvent::FailoverEnd { .. } => {}
@@ -2600,6 +2664,41 @@ mod tests {
             let (r, writer) = tokio::io::split(far);
             Self { lines: BufReader::new(r).lines(), writer }
         }
+    }
+
+    #[tokio::test]
+    async fn a_pushed_row_of_this_session_is_shown_and_others_are_ignored() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(mu_base::lifecycle::LIFECYCLE_WIRE, None).await;
+        rig.agent
+            .event(AgentEvent::Status(StatusSnapshot {
+                session_path: Some("/s/t_abc.jsonl".into()),
+                ..Default::default()
+            }))
+            .await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready).await;
+        for id in ["other", "abc"] {
+            let row = mu_base::lifecycle::SessionRow {
+                id: id.into(),
+                path: "/s/t_abc.jsonl".into(),
+                title: format!("title {id}"),
+                cwd: "/w".into(),
+                modified: 1,
+                group: mu_base::lifecycle::Group::Archived,
+                observation: mu_base::lifecycle::Observation::Current {
+                    row: mu_base::lifecycle::RowState::Archived {
+                        holder: mu_base::lifecycle::Quiet::Dormant,
+                        archive: mu_base::lifecycle::ArchiveToken(mu_base::lifecycle::Revision(2)),
+                    },
+                },
+            };
+            let data = serde_json::to_value(row).unwrap();
+            rig.agent.send(AgentLine::Pushed { name: mu_base::lifecycle::SESSION_CHANGED.into(), data }).await;
+        }
+        let shown = rig.until(|s| s.session_row.is_some()).await;
+        assert_eq!(shown.session_row.unwrap().title, "title abc");
+        assert!(shown.control, "an archived session keeps its attachment");
     }
 
     #[test]
@@ -3510,6 +3609,7 @@ mod tests {
         rig.agent.send(AgentLine::Receipt { id, accepted: false }).await;
         let s = rig.until(|s| s.status.contains("refused")).await;
         assert!(s.rows.iter().any(|r| r.text.contains("refused the message: hi")));
+        assert_eq!(s.restored_drafts[0].text, "hi");
     }
 
     #[tokio::test]

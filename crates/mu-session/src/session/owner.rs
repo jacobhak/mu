@@ -58,6 +58,8 @@ pub struct Attention {
     pub jobs_active: bool,
     /// State encryption is on and nothing has unlocked it yet.
     pub locked: bool,
+    /// The held session's lifecycle state, written to that session's record only.
+    pub lifecycle: Option<mu_base::lifecycle::Published>,
 }
 
 static ATTENTION: std::sync::Mutex<Attention> = std::sync::Mutex::new(Attention {
@@ -67,6 +69,7 @@ static ATTENTION: std::sync::Mutex<Attention> = std::sync::Mutex::new(Attention 
     running: false,
     jobs_active: false,
     locked: false,
+    lifecycle: None,
 });
 
 /// The owner records this process holds, by path.
@@ -167,6 +170,15 @@ fn set_attention_fields(rec: &mut Value, a: &Attention) {
         false => {
             if let Some(o) = rec.as_object_mut() {
                 o.remove("running");
+            }
+        }
+    }
+    let session = rec["session"].as_str().map(|s| id_of(Path::new(s)));
+    match a.lifecycle.as_ref().filter(|p| session.as_ref() == Some(&p.session.0)) {
+        Some(published) => rec["lifecycle"] = json!(published),
+        None => {
+            if let Some(o) = rec.as_object_mut() {
+                o.remove("lifecycle");
             }
         }
     }
@@ -277,6 +289,7 @@ pub(super) struct LiveRecord {
     clients: Vec<ClientInfo>,
     running: bool,
     background_only: bool,
+    lifecycle: Option<mu_base::lifecycle::Published>,
 }
 
 fn record_path(session: &Path) -> Option<PathBuf> {
@@ -336,7 +349,31 @@ fn read_record(rec: &Path) -> Option<LiveRecord> {
         clients: serde_json::from_value(v["clients"].clone()).unwrap_or_default(),
         running: v["running"].as_bool().unwrap_or(false),
         background_only: v["background_only"].as_bool().unwrap_or(false),
+        lifecycle: serde_json::from_value(v["lifecycle"].clone()).ok(),
     })
+}
+
+/// What the holder of `session` says about it, under the profile of `home`.
+pub(super) fn lifecycle_holder(home: &paths::Home, session: &Path) -> super::lifecycle::Holder {
+    use super::lifecycle::Holder;
+    match live_record_in(home, session) {
+        Some(r) => {
+            // The record's own flags cover what the lifecycle state does not see, a locked agent above all.
+            let waiting = r.waiting || r.locked;
+            match r.lifecycle.filter(|p| p.session.0 == id_of(session)) {
+                Some(mut published) => {
+                    if waiting {
+                        let request = if r.locked { "locked" } else { "attention" };
+                        published.waiting.get_or_insert_with(|| request.into());
+                    }
+                    Holder::Live(published)
+                }
+                None => Holder::Legacy { running: r.running, waiting },
+            }
+        }
+        None if is_free(session) => Holder::Dormant,
+        None => Holder::Unknown,
+    }
 }
 
 /// Who started the live session `session`, as `set_run_owner` named it.
@@ -837,6 +874,34 @@ mod tests {
         let l = listed(&s.path).unwrap();
         assert!(!l.waiting && !l.locked && l.client.is_none());
         assert!(listed(&late.path).is_some(), "the record is still whole after rewrites");
+    }
+
+    #[test]
+    fn a_locked_or_waiting_holder_needs_the_user_whatever_its_lifecycle_state_says() {
+        use super::super::lifecycle::Holder;
+        let d = tmp("holder-waiting");
+        let home = paths::Home::at(&d);
+        let session = d.join("x_held.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let rec = record_path_in(&home, &session).unwrap();
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
+        let published = json!({"session": "held", "runtime": "r", "revision": 0, "work": null, "pending": null,
+            "waiting": null});
+        for (flag, request) in [("locked", "locked"), ("waiting", "attention")] {
+            for lifecycle in [published.clone(), Value::Null] {
+                let mut record = json!({"pid": 1, "print_run": false, "started": "t", "session": session,
+                    "lifecycle": lifecycle});
+                record[flag] = json!(true);
+                std::fs::write(&rec, record.to_string()).unwrap();
+                let lock = File::open(&rec).unwrap();
+                try_flock(&lock, libc::LOCK_EX).unwrap();
+                match lifecycle_holder(&home, &session) {
+                    Holder::Live(p) => assert_eq!(p.waiting, Some(request.into()), "{flag}"),
+                    Holder::Legacy { waiting, .. } => assert!(waiting && lifecycle.is_null(), "{flag}"),
+                    other => panic!("{flag}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

@@ -59,6 +59,15 @@ impl HostConn {
         Ok((conn, output))
     }
 
+    /// A connection the test answers: the calls made on the proxy arrive on the receiver.
+    #[cfg(test)]
+    pub fn answered() -> (Self, UnboundedReceiver<SessionIn>) {
+        let (input, calls) = unbounded_channel();
+        let conn =
+            Self { proxy: HostProxy::new(input.clone()), state: HostState::Connecting, info: None, _input: input };
+        (conn, calls)
+    }
+
     /// A connection nothing answers: every call fails at once, on the caller's thread.
     #[cfg(test)]
     pub fn closed() -> Self {

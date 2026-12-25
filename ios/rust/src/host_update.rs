@@ -234,7 +234,12 @@ impl MobileClient {
         if !update.used.lock().map_err(|_| failed("update lock poisoned"))?.insert(runtime.clone()) {
             return Err(failed("This update check was already used. Check for updates again."));
         }
-        self.block(install_item(&host, runtime.as_deref()))
+        let installed = self.block(install_item(&host, runtime.as_deref()));
+        if runtime.is_none() {
+            // The new mu may have lifecycle state.
+            host.predates_lifecycle.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        installed
     }
 
     /// Restarts idle agents on an older build immediately; busy agents keep running and waiting agents stay paused.

@@ -11,6 +11,7 @@
 mod agent;
 mod chatgpt;
 mod child;
+mod cold;
 mod commands;
 mod context_trust;
 mod custom_providers;
@@ -20,6 +21,7 @@ mod gateway_login;
 mod github;
 mod hostcall;
 mod keys;
+mod lifecycle;
 mod mcp;
 mod mcp_login;
 mod memory;
@@ -61,7 +63,7 @@ use crate::theme::{self, Role};
 use crate::widgets::complete::Entry;
 use crate::widgets::overlay::Overlay;
 use crossterm::event::Event;
-use mu_base::events::{AgentEvent, Command};
+use mu_base::events::{AgentEvent, Command, StatusSnapshot};
 use mu_base::message::UserInput;
 use mu_base::text::truncate_text as trunc;
 use mu_common::paths;
@@ -88,6 +90,8 @@ const FRAME: Duration = Duration::from_millis(33);
 const CTRL_C_HINT: &str = "  (press Ctrl-C again to exit)";
 /// The composer's placeholder while another connection controls the session.
 const OBSERVING_HINT: &str = "watching · this agent is older: restart it to send from here";
+/// The footer segments that describe this terminal rather than a session.
+const COLD_STATUS: &[&str] = &["pi", "mode", "path", "git"];
 
 pub struct AppInit {
     /// Where the host's state is: this process (`host::local::LocalHost`) or a remote one.
@@ -100,6 +104,8 @@ pub struct AppInit {
     pub notice_rx: UnboundedReceiver<String>,
     pub cwd: PathBuf,
     pub pick_session: bool,
+    /// A dormant session to show for reading; the first message claims it.
+    pub view: Option<PathBuf>,
     pub theme: mu_base::config::MuTheme,
     pub keys: mu_base::config::MuKeys,
     /// Ring the terminal when your turn ends with nothing running in the background, or when a
@@ -155,6 +161,18 @@ struct App {
     move_checking: bool,
     move_source: Option<String>,
     move_exit: Option<(MoveRequest, Instant)>,
+    /// The session file whose membership was last looked at on opening.
+    seen_session: Option<String>,
+    /// Whether the session on screen was last known to be archived.
+    membership: Option<(mu_base::lifecycle::SessionId, bool)>,
+    /// The session this client's own lifecycle request is out for: its reply says what changed.
+    acting: Option<mu_base::lifecycle::SessionId>,
+    /// The dormant conversation on screen, which is not the agent's session.
+    cold: Option<cold::Cold>,
+    /// Tells a late page or claim answer of another cold view's.
+    cold_reads: u64,
+    /// The start-up picker is open: `mu --resume` takes the session it picks.
+    startup_pick: bool,
     /// The first Ctrl-C was pressed: the next one exits, whatever the screen holds.
     ctrl_c_armed: bool,
     /// Copies of host files made by `/open`, removed when mu exits.
@@ -303,6 +321,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
         mut notice_rx,
         cwd,
         pick_session,
+        view,
         theme,
         keys,
         notify,
@@ -413,6 +432,12 @@ pub async fn run(init: AppInit) -> RunOutcome {
         move_checking: false,
         move_source,
         move_exit: None,
+        seen_session: None,
+        membership: None,
+        acting: None,
+        cold: None,
+        cold_reads: 0,
+        startup_pick: false,
         ctrl_c_armed: false,
         opened: Default::default(),
         forwards: Default::default(),
@@ -453,6 +478,10 @@ pub async fn run(init: AppInit) -> RunOutcome {
     }
     if pick_session {
         app.open_session_picker();
+        app.startup_pick = true;
+    }
+    if let Some(path) = view {
+        app.open_cold(path);
     }
     let mut reader = match input::Reader::new() {
         Ok(r) => r,
@@ -626,7 +655,12 @@ impl App {
             return;
         }
         #[cfg(test)]
-        let c = if mu_base::wire::loopback_on() { mu_base::wire::roundtrip_command(c) } else { c };
+        // A claim carries a reply handle and is in-process only.
+        let c = if mu_base::wire::loopback_on() && !matches!(c, Command::Claim(_)) {
+            mu_base::wire::roundtrip_command(c)
+        } else {
+            c
+        };
         let _ = self.link.cmd_tx.send(c);
     }
 
@@ -693,7 +727,9 @@ impl App {
         let mut vp: Vec<Line> = Vec::new();
         let (live, pty_cursor) = self.agent.live_lines(w, self.spin(), &self.keys);
         vp.extend(live);
-        vp.extend(self.agent.todo_hud(w));
+        if self.cold.is_none() {
+            vp.extend(self.agent.todo_hud(w));
+        }
         vp.extend(self.queue_bar(w));
         vp.extend(self.schedule_bar(w));
         let mut env = status::StatusEnv::new(&self.cwd, self.host.info());
@@ -707,6 +743,12 @@ impl App {
         if let Some(candidate) = &self.agent.failover_candidate {
             status.model_name = format!("{candidate} · trying failover");
         }
+        if self.cold.is_some() {
+            // The agent's status is that of the session it holds, not of the one on screen.
+            status = StatusSnapshot { permissions: status.permissions, git: status.git, ..Default::default() };
+            env.left = COLD_STATUS;
+            env.right = &[];
+        }
         let status_lines = status::render(&status, &env, w);
         let pty_open = self.agent.pty.is_some();
         let (lines, cur) = match &mut self.dialogs.shown {
@@ -715,6 +757,7 @@ impl App {
             None if self.agent.observing => {
                 crate::chat::composer::render_hinted(&self.prompt.composer, w, OBSERVING_HINT)
             }
+            None if self.cold.is_some() => crate::chat::composer::render_hinted(&self.prompt.composer, w, cold::HINT),
             None => crate::chat::composer::render(&self.prompt.composer, w),
         };
         let cursor = pty_cursor.filter(|_| pty_open).unwrap_or((vp.len() + cur.0, cur.1));

@@ -7,6 +7,7 @@ use super::{Answer, pending, ready};
 use mu_front::host::sessions::{ACTION_WAIT, Actions, Maintain, maintain, remote_rows, run_action, start_on_remote};
 use mu_session::session::control;
 use mu_session::session::inbox;
+use mu_session::session::lifecycle::Store;
 use mu_session::session::list;
 use mu_session::session::owner::{self, Owner};
 use mu_session::session::runs::{RunDir, SessionSource};
@@ -70,6 +71,31 @@ pub(super) fn register(r: &mut Registry) {
     r.add(REMOTE_MAINTAIN, remote_maintain);
     r.add("mobile_recent", super::mobile_recent::mobile_recent);
     r.add(mu_front::host::sessions::SESSION_ARCHIVE, session_archive);
+    r.add(mu_base::lifecycle::SESSION_LIST, session_list);
+    r.add(mu_base::lifecycle::SESSION_ACTION, session_action);
+}
+
+fn lifecycle_store() -> Store {
+    Store::new(mu_common::paths::Home::from_env())
+}
+
+fn session_list(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+    pending(args, |args: mu_base::lifecycle::ListArgs| async move {
+        tokio::task::spawn_blocking(move || lifecycle_store().list(&args))
+            .await
+            .map_err(|e| format!("cannot list the sessions: {e}"))?
+    })
+}
+
+fn session_action(_: &Rc<Local>, args: serde_json::Value) -> Answer {
+    pending(args, |args: mu_base::lifecycle::ActionArgs| async move {
+        if mu_base::lifecycle::tool_invoked() {
+            return Err(mu_base::lifecycle::TOOL_REFUSAL.into());
+        }
+        tokio::task::spawn_blocking(move || lifecycle_store().act(&args, jiff::Timestamp::now().as_second()))
+            .await
+            .map_err(|e| format!("cannot change the session: {e}"))
+    })
 }
 
 thread_local! {

@@ -89,6 +89,8 @@ const NATIVE_COMMANDS: &[(&str, &str)] = &[
     ("open", "Browse, share and open files on the host"),
     ("move", "Move this idle session to another saved connection"),
     ("resume", "Search and resume a saved session"),
+    ("archive", "Archive this session, or accept the agent's offer"),
+    ("unarchive", "Return this archived session to the active ones"),
     ("roles", "Open model roles in Settings"),
     ("modelset", "Open model sets in Settings"),
     ("web", "Open web search in Settings"),
@@ -408,7 +410,9 @@ impl MobileClient {
         match self.host_answer_in::<Expanded>(cwd, EXPAND, json!((&name, arg)))? {
             Expanded::Prompt(text) => {
                 let steer = self.snapshot().running;
-                self.submit_message(text, Vec::new(), steer)
+                // The typed invocation travels with the prompt: the host trusts its own skill and command files to
+                // grant what they declare.
+                self.submit_invocation(text, line.trim().to_owned(), steer)
             }
             Expanded::Mode { name, prompt } => self.enter_mode(name, prompt),
             Expanded::UnknownSkill | Expanded::UnknownCommand => Err(failed(format!("Unknown command /{name}"))),
@@ -934,6 +938,48 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_conversation_is_read_and_paged_without_any_agent() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pin = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut host = Host(Arc::default());
+        let log = host.0.clone();
+        let service = rt.spawn(async move {
+            let _ = host.run_on_socket(config, &listener).await;
+        });
+        let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(wait_until(what, ready));
+
+        let client = MobileClient::new().unwrap();
+        client.connect("127.0.0.1".into(), port, "tester".into(), pin, String::new()).unwrap();
+        client.attach_cold("/s/t_abc.jsonl".into(), "Stored".into(), "/w".into()).unwrap();
+        wait("the stored page", &mut || client.snapshot().ready);
+        let read = client.snapshot();
+        assert!(read.cold && !read.control && !read.running);
+        assert_eq!((read.session_id.as_str(), read.title.as_str(), read.cwd.as_str()), ("abc", "Stored", "/w"));
+        assert!(read.rows.iter().any(|r| r.text == "the oldest answer"));
+        assert_eq!(read.status, "reading");
+        assert!(client.prompt("hi".into()).is_err(), "a message needs an agent first");
+        // Tool output pages in from the same stored conversation.
+        let tool = read.rows.iter().find_map(|r| r.tool.clone()).unwrap();
+        client.load_tool_result(tool.id, tool.deferred.unwrap()).unwrap();
+        assert!(client.snapshot().rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.deferred.is_none())));
+        let log = log.lock().unwrap();
+        assert!(log.sent.is_empty(), "no agent stream was opened: {:?}", log.sent);
+        assert!(log.calls.iter().all(|(name, _)| name == "history_page"), "{:?}", log.calls);
+        drop(log);
+        client.detach();
+        service.abort();
+    }
+
+    #[test]
     fn older_history_commands_models_and_artifacts_work_over_ssh_against_what_the_agent_says() {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -1051,9 +1097,8 @@ mod tests {
             &tail[2],
             ClientLine::Command(WireCommand::Command(Command::SetThinking(mu_base::models::Thinking::Low)))
         ));
-        assert!(
-            matches!(&tail[3], ClientLine::Message { command: Command::Prompt(p), .. } if p.text == "deploy staging")
-        );
+        assert!(matches!(&tail[3], ClientLine::Message { command: Command::Prompt(p), .. }
+            if p.text == "deploy staging" && p.command.as_deref() == Some("/deploy staging")));
 
         // Retry is refused while the last turn did not fail.
         assert!(client.retry().unwrap_err().to_string().contains("Nothing to retry"));

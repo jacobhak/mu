@@ -1,7 +1,9 @@
 use super::*;
 use crate::review;
 use mu_base::events::{JobKind, SubagentStatus};
+use mu_base::lifecycle::AgentAction;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, PermissionMode};
+use mu_session::session::lifecycle::{AgentRefusal, Staged};
 use mu_tools::permissions::{GrantOutcome, Verdict};
 use std::time::SystemTime;
 
@@ -63,6 +65,9 @@ impl Agent {
                     v.push(Tools::enter_mode_def(&enterable));
                 }
             }
+        }
+        if self.lifecycle.tool_available() {
+            v.push(Tools::archive_def());
         }
         let roles: Vec<String> = self.delegated_roles().into_iter().map(|(n, _)| format!("@{n}")).collect();
         *self.tools.delegated.borrow_mut() = roles.clone();
@@ -246,18 +251,7 @@ impl Agent {
 
     /// Replaces secrets in the text of a user message or tool result.
     pub(super) fn redact_message(&self, m: &mut Message) -> Vec<secrets::Hit> {
-        let (Message::User { content, .. } | Message::ToolResult { content, .. }) = m else { return Vec::new() };
-        let mut hits = Vec::new();
-        for b in content.iter_mut() {
-            if let Block::Text { text } = b {
-                let r = secrets::redact(text, &self.cwd);
-                if !r.hits.is_empty() {
-                    *text = r.text;
-                    secrets::merge(&mut hits, r.hits);
-                }
-            }
-        }
-        hits
+        mu_base::message::redact_message(m, &self.cwd)
     }
 
     /// Records what was replaced (names, never values), so how often the filter has to step in can
@@ -367,6 +361,10 @@ impl Agent {
     /// The `tool_call` hooks and the start event, then the run's own limits. `Some` is the output
     /// of a call that will not run. Returns the arguments the hooks left.
     pub(super) async fn open_tool(&mut self, id: &str, name: &str, mut args: Value) -> (Value, Option<ToolOutput>) {
+        // More work after `archive` withdraws the agent's claim that it was done.
+        if !matches!(name, "archive" | "todo") {
+            self.lifecycle.tool_called();
+        }
         let mut blocked = None;
         match self.ports.plugins.tool_call_hook(name, args.clone()).await {
             Ok(a) => args = a,
@@ -624,6 +622,7 @@ impl Agent {
         {
             self.note_created_prs(command, &out.text);
         }
+        let builtin_call = self.tools.runs_builtin(name);
         let sub = format!("tool_result:{name}");
         for (_, v) in self
             .ports
@@ -638,6 +637,9 @@ impl Agent {
         }
         let details = out.details.clone();
         if let Some(d) = details.as_ref() {
+            if name == "archive" && !out.is_error && builtin_call {
+                self.stage_archive(d, &mut out);
+            }
             if name == "name_session"
                 && !out.is_error
                 && let Some(title) = d["title"].as_str()
@@ -685,6 +687,25 @@ impl Agent {
             finished_at,
         );
         out
+    }
+
+    /// Stages what the `archive` tool asked for and says so in its result.
+    fn stage_archive(&mut self, details: &Value, out: &mut ToolOutput) {
+        let Ok(action) = serde_json::from_value::<AgentAction>(details["archive"].clone()) else { return };
+        let (text, is_error) = match self.lifecycle.agent_archive(action) {
+            Ok(Staged::Offer) => ("The session will offer to archive after a successful reply.", false),
+            Ok(Staged::Archive) => {
+                ("Scheduled to archive after a successful reply. Another tool call cancels this request.", false)
+            }
+            Ok(Staged::UserRequestPending) => ("Already scheduled to archive when finished.", false),
+            Err(AgentRefusal::NotAuthorized) => (
+                "Not staged: nothing the user invoked authorizes archiving. Call `archive` with action `offer` to let the user decide.",
+                true,
+            ),
+            Err(AgentRefusal::NoWork) => ("Not staged: this session cannot be archived now.", true),
+        };
+        out.text.insert_str(0, text);
+        out.is_error = is_error;
     }
 
     /// Acts on an exit tool's result: the document is started, kept as the review base, parked, or the mode ends.

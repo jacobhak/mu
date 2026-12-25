@@ -301,8 +301,17 @@ pub struct Shell {
     _hub: Subscription,
     /// The connections to the hosts' processes (`mu host --stdio`), by host name; started on first use.
     hosts: BTreeMap<String, HostConn>,
-    /// Row keys for Recent sessions that have not yet been bound to an agent.
+    /// Row keys for stored sessions opened before an agent is bound.
     opened: BTreeMap<SessionKey, String>,
+    /// The sessions with an archive request in flight.
+    acting: BTreeSet<lifecycle::Place>,
+    undo: Option<lifecycle::Undo>,
+    /// By remote, the listed agents and their last writes as of the last read of its sessions that worked.
+    asked: BTreeMap<String, Vec<(String, i64)>>,
+    /// The remotes whose sessions are being read now.
+    reading: BTreeSet<String>,
+    /// The remotes whose last read failed, which has been said.
+    unread_hosts: BTreeSet<String>,
     /// Draft sessions displaced from a tile when switching to another session: kept alive so neither the draft nor
     /// its composer text is lost, and listed in the sidebar until explicitly closed or promoted to a live agent.
     parked_drafts: BTreeSet<SessionKey>,
@@ -422,6 +431,11 @@ impl Shell {
             _hub,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
+            acting: BTreeSet::new(),
+            undo: None,
+            asked: BTreeMap::new(),
+            reading: BTreeSet::new(),
+            unread_hosts: BTreeSet::new(),
             parked_drafts: BTreeSet::new(),
             composer_drafts: HashMap::new(),
             updating: BTreeSet::new(),
@@ -469,6 +483,8 @@ impl Shell {
                 this.push_listing(cx);
                 cx.notify();
             }
+            // A remote archive changes nothing a source lists, so its sessions are read again on a timer.
+            HubEvent::Tick => this.learn_remote(true, window, cx),
             HubEvent::ConfigReloaded => {
                 let res = hub.read(cx).reloaded_config().cloned();
                 match res {
@@ -572,6 +588,11 @@ impl Shell {
             _hub,
             hosts: BTreeMap::new(),
             opened: BTreeMap::new(),
+            acting: BTreeSet::new(),
+            undo: None,
+            asked: BTreeMap::new(),
+            reading: BTreeSet::new(),
+            unread_hosts: BTreeSet::new(),
             parked_drafts: BTreeSet::new(),
             composer_drafts: HashMap::new(),
             updating: BTreeSet::new(),
@@ -1205,7 +1226,7 @@ impl Shell {
                 let row_key = self.opened.get(k).cloned().or_else(|| s.row_key());
                 if let Some(rk) = row_key {
                     let draft = s.composer_draft(cx);
-                    if draft.text.is_empty() {
+                    if draft.text.is_empty() && draft.images.is_empty() {
                         self.composer_drafts.remove(&rk);
                     } else {
                         self.composer_drafts.insert(rk, draft);
@@ -1435,6 +1456,24 @@ impl Shell {
     /// What a session asks of the window: a list for the palette, or a native attach.
     fn on_session_event(&mut self, key: SessionKey, ev: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
+            SessionEvent::ResumeRead { path, cwd } => {
+                self.resume_read_session(key, path.clone(), cwd.clone(), window, cx)
+            }
+            SessionEvent::Lifecycle(intent) => {
+                self.archive_tile(key, *intent, window, cx);
+                self.after_change(window, cx);
+            }
+            SessionEvent::LifecycleRequest(request) => {
+                self.request_tile(key, request.clone(), window, cx);
+                self.after_change(window, cx);
+            }
+            SessionEvent::Membership(row) => {
+                let remote = self.sessions.get(&key).and_then(|v| match v.read(cx).target() {
+                    Some(Target::Remote { host, .. }) => Some(host.clone()),
+                    _ => None,
+                });
+                self.hub.update(cx, |h, cx| h.apply_row(remote, row.clone(), cx));
+            }
             SessionEvent::StartAgent { start, cwd, host } => {
                 self.hub.update(cx, |hub, _| hub.last_used_host = host.clone());
                 let stamp = Instant::now();
@@ -2589,6 +2628,11 @@ impl Shell {
         self.waiting.clear();
         self.unread.clear();
         self.opened.clear();
+        self.acting.clear();
+        self.undo = None;
+        self.asked.clear();
+        self.reading.clear();
+        self.unread_hosts.clear();
         self.parked_drafts.clear();
         self.composer_drafts.clear();
         self.starting.clear();
@@ -2858,6 +2902,7 @@ fn layout_list(layouts: &Layouts) -> Vec<(String, String)> {
 }
 
 mod agents;
+mod lifecycle;
 mod migration;
 mod overlays;
 mod prs;

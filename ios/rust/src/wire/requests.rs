@@ -14,6 +14,22 @@ use crate::{MobileClient, MobileError, PasteRange, failed};
 const MAX_REQUEST_BYTES: usize = 64 << 10;
 const MAX_REPLY_BYTES: usize = 16 << 10;
 const MAX_PREVIEW: usize = 1000;
+impl MobileClient {
+    /// A prompt the host expanded from the slash command `command`.
+    pub(crate) fn submit_invocation(&self, text: String, command: String, steer: bool) -> Result<(), MobileError> {
+        validate_prompt_text(&text, &[]).map_err(failed)?;
+        self.send_input(UserInput { text, command: Some(command), literal: true, ..Default::default() }, steer)
+    }
+
+    fn send_input(&self, input: UserInput, steer: bool) -> Result<(), MobileError> {
+        // The channel can accept a message just as the session disconnects. Wait for the retry buffer,
+        // not for a network receipt, before letting the composer forget the draft.
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.dispatch(Action::Send { input, steer, reply }, None)?;
+        result.blocking_recv().map_err(|_| failed("Session ended before sending"))?.map_err(failed)
+    }
+}
+
 /// Raw bytes over all images of one message; the base64 line must stay below the agent's frame limit.
 const MAX_IMAGE_BYTES: usize = 2 << 20;
 const MAX_IMAGES: usize = 4;
@@ -348,12 +364,7 @@ impl MobileClient {
         let pasted: Vec<_> = pasted.into_iter().map(|r| r.start as usize..r.end as usize).collect();
         validate_prompt_text(&text, &pasted).map_err(failed)?;
         let images = encode_images(images).map_err(failed)?;
-        let input = UserInput { text, images, pasted, literal, ..Default::default() };
-        // The channel can accept a message just as the session disconnects. Wait for the retry buffer,
-        // not for a network receipt, before letting the composer forget the draft.
-        let (reply, result) = tokio::sync::oneshot::channel();
-        self.dispatch(Action::Send { input, steer, reply }, None)?;
-        result.blocking_recv().map_err(|_| failed("Session ended before sending"))?.map_err(failed)
+        self.send_input(UserInput { text, images, pasted, literal, ..Default::default() }, steer)
     }
 
     /// Aborts the running turn.

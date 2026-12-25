@@ -12,6 +12,7 @@ pub mod predict;
 pub mod providers;
 mod secret;
 pub mod select;
+pub mod session;
 pub mod web;
 
 use crate::workflow::{deliver, plans_cli};
@@ -193,6 +194,11 @@ pub enum Sub {
         #[command(subcommand)]
         cmd: crate::remote::RemoteCommand,
     },
+    /// The sessions of this profile: list and open them, archive and unarchive them.
+    Session {
+        #[command(subcommand)]
+        cmd: session::Cmd,
+    },
     /// Join a running `mu agent` from this process's stdin and stdout: copies lines to and from its socket.
     /// With no session it finds the one agent running in this directory.
     Attach {
@@ -364,6 +370,18 @@ mod tests {
         assert!(Cli::try_parse_from(["mu", "agent", "restart", "--all", "--stale"]).is_ok());
         assert!(Cli::try_parse_from(["mu", "agent", "restart"]).is_err());
         assert!(Cli::try_parse_from(["mu", "agent", "restart", "abc", "--all"]).is_err());
+    }
+
+    #[test]
+    fn session_flags_that_contradict_each_other_are_refused() {
+        let parses = |args: &[&str]| Cli::try_parse_from(["mu", "session"].iter().chain(args)).is_ok();
+        assert!(parses(&["list", "--archived", "--json", "word"]));
+        assert!(!parses(&["list", "--archived", "--all"]));
+        assert!(parses(&["open", "abc"]));
+        assert!(parses(&["archive", "abc", "--when-finished"]));
+        assert!(parses(&["archive", "abc", "--cancel"]));
+        assert!(!parses(&["archive", "abc", "--when-finished", "--cancel"]));
+        assert!(!parses(&["unarchive"]));
     }
 
     #[test]

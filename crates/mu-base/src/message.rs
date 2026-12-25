@@ -485,7 +485,7 @@ pub fn page_back(messages: &[Message], before: usize, budget: usize, size: impl 
         from -= 1;
         // A message is sized alone: a page's tool-call classification (`history_events`) looks across it, but a
         // message's own size does not change by much.
-        bytes += size(&history_events(&messages[from..=from]));
+        bytes += size(&project(&messages[from..=from], None, Vec::new()));
         if bytes >= budget && starts_turn(&messages[from]) {
             break;
         }
@@ -520,6 +520,70 @@ pub fn history_page(
     (events_of(&messages[from..end], Some((ids, earlier.as_deref())), Vec::new()), earlier)
 }
 
+/// Replaces secrets in the text, typed command and result details of a user message or tool result, for what is
+/// stored, sent to the model or read back. Call arguments are left alone: the model is sent them again.
+pub fn redact_message(m: &mut Message, cwd: &std::path::Path) -> Vec<crate::secrets::Hit> {
+    let mut hits = Vec::new();
+    let content = match m {
+        Message::User { content, command, .. } => {
+            if let Some(command) = command {
+                redact_text(command, cwd, &mut hits);
+            }
+            content
+        }
+        Message::ToolResult { content, details, .. } => {
+            if let Some(details) = details {
+                crate::secrets::merge(&mut hits, crate::secrets::redact_json(details, cwd));
+            }
+            content
+        }
+        Message::Assistant { .. } => return hits,
+    };
+    for b in content.iter_mut() {
+        if let Block::Text { text } = b {
+            redact_text(text, cwd, &mut hits);
+        }
+    }
+    hits
+}
+
+fn redact_text(text: &mut String, cwd: &std::path::Path, hits: &mut Vec<crate::secrets::Hit>) {
+    let r = crate::secrets::redact(text, cwd);
+    if !r.hits.is_empty() {
+        *text = r.text;
+        crate::secrets::merge(hits, r.hits);
+    }
+}
+
+/// Replaces secrets in what a stored conversation shows a reader: prompts, typed commands, call arguments and
+/// results. `cwd` names the directory whose `.env` files count, besides what is known process-wide.
+pub fn redact_events(events: &mut [AgentEvent], cwd: &std::path::Path) {
+    let mut hits = Vec::new();
+    for e in events {
+        match e {
+            AgentEvent::UserPrompt { text, command, .. } => {
+                redact_text(text, cwd, &mut hits);
+                if let Some(command) = command {
+                    redact_text(command, cwd, &mut hits);
+                }
+            }
+            AgentEvent::ToolStart { args, .. } => {
+                crate::secrets::redact_json(args, cwd);
+            }
+            AgentEvent::ToolEnd { output, .. } => {
+                redact_text(&mut output.text, cwd, &mut hits);
+                if let Some(display) = &mut output.display {
+                    redact_text(display, cwd, &mut hits);
+                }
+                if let Some(details) = &mut output.details {
+                    crate::secrets::redact_json(details, cwd);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The UI events that show a stored conversation: what a resumed session replays and what the jobs
 /// panel renders for a subagent's session.
 pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
@@ -527,8 +591,19 @@ pub fn history_events(messages: &[Message]) -> Vec<AgentEvent> {
 }
 
 /// Project a page, with turn marks when entry IDs are available. Extra events are ordered by the number of
-/// messages before them, not by event index: one message can produce zero or many events.
+/// messages before them, not by event index: one message can produce zero or many events. Secrets known
+/// process-wide are replaced.
 pub fn events_of(
+    messages: &[Message],
+    marks: Option<(&[String], Option<&str>)>,
+    extras: Vec<(usize, AgentEvent)>,
+) -> Vec<AgentEvent> {
+    let mut out = project(messages, marks, extras);
+    redact_events(&mut out, std::path::Path::new(""));
+    out
+}
+
+fn project(
     messages: &[Message],
     marks: Option<(&[String], Option<&str>)>,
     extras: Vec<(usize, AgentEvent)>,
@@ -779,6 +854,47 @@ mod estimate_tests {
             timestamp: 0,
             response_id: None,
             error_message: None,
+        }
+    }
+
+    #[test]
+    fn a_stored_conversation_shows_no_secret_in_any_field_it_serializes() {
+        let token = format!("ghp_{}", "c3D4".repeat(9));
+        let command = assistant(
+            vec![Block::ToolCall {
+                id: "c".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": format!("curl -H {token}")}),
+            }],
+            "a",
+            "p",
+            "m",
+        );
+        let prompt = Message::User {
+            content: vec![Block::text(format!("expanded {token}"))],
+            timestamp: 0,
+            synthetic: false,
+            command: Some(format!("/ship {token}")),
+        };
+        let result = Message::ToolResult {
+            tool_call_id: "c".into(),
+            tool_name: "bash".into(),
+            content: vec![Block::text(token.clone())],
+            is_error: false,
+            timestamp: 0,
+            details: Some(serde_json::json!({"diff": format!("+{token}"), "note": token})),
+        };
+        let messages = [prompt.clone(), command, result.clone()];
+        let shown =
+            serde_json::to_string(&history_page(&messages, &["1".into(), "2".into(), "3".into()], None, 1, |_| 1).0)
+                .unwrap();
+        assert!(!shown.contains(&token), "{shown}");
+        assert!(shown.contains("[REDACTED:"), "{shown}");
+
+        for mut m in [prompt, result] {
+            redact_message(&mut m, std::path::Path::new(""));
+            let stored = serde_json::to_string(&m).unwrap();
+            assert!(!stored.contains(&token), "{stored}");
         }
     }
 

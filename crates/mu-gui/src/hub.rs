@@ -8,17 +8,19 @@ pub(crate) use local::Local;
 
 use crate::guard;
 use crate::launch::{self, AgentRow};
+use crate::lifecycle;
 use crate::notify::{Event, Notifier, Seen};
 use crate::places::DraftHost;
+use crate::session::SessionView;
 use crate::shell::{SessionKey, Shell};
 use crate::ux;
 use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, WeakEntity};
 use mu_base::config::MuNotify;
+use mu_base::lifecycle::SessionRow;
 use mu_common::paths::Home;
 use mu_front::host::sessions::{LiveRow, Remote, follow_sources};
 use mu_front::limits::{LIST_POLL, RECENT_EVERY};
-use mu_session::session::list::list_recent_rows_in;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -55,12 +57,21 @@ pub enum HubEvent {
     Changed,
     /// `config.toml` or `models.toml` changed on disk (or `/reload` ran).
     ConfigReloaded,
+    /// `RECENT_EVERY` passed.
+    Tick,
 }
 
 /// A whole poll at once: this machine's agents (or why they could not be listed), the session sources' rows, and the
-/// newest session files when the poll scanned for them.
+/// stored sessions when the poll listed them.
 #[cfg(test)]
-pub type Polled = (Result<Vec<AgentRow>, String>, Remote, Option<Vec<mu_session::session::list::SessionInfo>>);
+pub type Polled = (Result<Vec<AgentRow>, String>, Remote, Option<Vec<SessionRow>>);
+
+/// What the last listing of the stored sessions held.
+struct Scanned {
+    archived: bool,
+    /// The folders as they were just before it.
+    stamp: lifecycle::Stamp,
+}
 
 pub struct Hub {
     pub(crate) home: Home,
@@ -76,8 +87,14 @@ pub struct Hub {
     remote: Option<SubscriptionTask>,
     adopted: bool,
     scanning: bool,
-    recent_requested: bool,
-    recent_at: Option<Instant>,
+    /// A listing waits for this machine's agents to have been listed, with or without the archived ones.
+    listing_wanted: Option<bool>,
+    scanned: Option<Scanned>,
+    /// Something changed since the last listing.
+    stale: bool,
+    checking_stamp: bool,
+    /// Sessions a tile reads, while the tile lasts: a listing holds their rows even when it leaves the archived out.
+    held: Vec<(WeakEntity<SessionView>, String)>,
     ticker: Option<Task<()>>,
     #[cfg(test)]
     poll_asked: Option<Instant>,
@@ -152,10 +169,13 @@ impl Hub {
             remote: None,
             adopted: false,
             scanning: false,
-            recent_requested: false,
+            listing_wanted: None,
+            scanned: None,
+            stale: false,
+            checking_stamp: false,
+            held: Default::default(),
             #[cfg(test)]
             poll_asked: None,
-            recent_at: None,
             ticker: None,
             config_watch: None,
             reloaded: None,
@@ -301,7 +321,8 @@ impl Hub {
                     .update(cx, |h, cx| {
                         h.sync_followers(cx);
                         h.check_software(cx);
-                        h.scan_if_visible(cx);
+                        h.check_stamp(cx);
+                        cx.emit(HubEvent::Tick);
                     })
                     .is_err()
                 {
@@ -362,6 +383,7 @@ impl Hub {
 
     pub fn poll(&mut self, cx: &mut Context<Self>) {
         self.load_stops(cx);
+        self.check_stamp(cx);
         #[cfg(test)]
         {
             self.polls += 1;
@@ -401,48 +423,164 @@ impl Hub {
     }
 
     fn scan_if_visible(&mut self, cx: &mut Context<Self>) {
-        if self.members.iter().filter_map(WeakEntity::upgrade).any(|s| s.read(cx).shows_recent()) {
-            self.scan_recent(cx);
+        let windows: Vec<Entity<Shell>> = self.members.iter().filter_map(WeakEntity::upgrade).collect();
+        if windows.iter().any(|s| s.read(cx).shows_list()) {
+            let archived = windows.iter().any(|s| s.read(cx).shows_archived());
+            self.list_sessions(archived, cx);
         }
     }
 
-    pub fn scan_recent(&mut self, cx: &mut Context<Self>) {
+    /// The tile `view` reads the session `id`: its row is listed, whether or not a list is on screen.
+    pub fn hold_row(&mut self, view: WeakEntity<SessionView>, id: String, cx: &mut Context<Self>) {
+        let listed = self.roster.stored.iter().any(|r| r.id.0 == id);
+        let held = self.held.iter().any(|(_, held)| *held == id);
+        self.held.retain(|(v, _)| *v != view);
+        self.held.push((view, id));
+        if !held && !listed {
+            self.stale = true;
+            self.list_sessions(false, cx);
+        }
+    }
+
+    /// Lists the stored sessions, off the UI thread, unless the last listing still holds: the archived ones too when
+    /// `archived`.
+    pub fn list_sessions(&mut self, archived: bool, cx: &mut Context<Self>) {
         if !self.roster.local_listed && self.roster.note.is_none() {
-            self.recent_requested = true;
+            self.listing_wanted = Some(archived || self.listing_wanted == Some(true));
             return;
         }
-        if self.scanning || self.recent_at.is_some_and(|t| t.elapsed() < RECENT_EVERY) {
+        let held = self.scanned.as_ref().is_some_and(|s| s.archived || !archived);
+        if self.scanning || (held && !self.stale) {
             return;
         }
         self.scanning = true;
-        self.recent_at = Some(Instant::now());
+        self.stale = false;
+        let archived = archived || self.scanned.as_ref().is_some_and(|s| s.archived);
         let home = self.home.clone();
-        let live = self.roster.local.iter().map(|r| r.id.clone()).collect();
-        let cached = self.roster.recent.clone();
+        self.held.retain(|(view, _)| view.upgrade().is_some());
+        let extra: Vec<String> =
+            self.roster.local.iter().map(|r| r.id.clone()).chain(self.held.iter().map(|(_, id)| id.clone())).collect();
         let scan = guard::spawn(cx.background_executor(), move || {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| mu_common::paths::home());
-            list_recent_rows_in(&home, &cwd, watch::RECENT_SCAN, &live, &cached)
+            let stamp = lifecycle::stamp(&home);
+            let rows = lifecycle::list(&home, archived).map(|mut rows| {
+                // An archived session that an agent runs or a tile reads is in neither list when archived ones are
+                // left out.
+                let missing: Vec<String> =
+                    extra.iter().filter(|id| !rows.iter().any(|r| &r.id.0 == *id)).cloned().collect();
+                rows.extend(lifecycle::rows_of(&home, &missing));
+                rows
+            });
+            (stamp, rows)
         });
         cx.spawn(async move |this, cx| {
-            let recent = scan.await;
+            let (stamp, rows) = scan.await;
             ux::gone::update(&this, cx, |h, cx| {
                 h.scanning = false;
-                if h.recent_at.is_none() {
-                    h.scan_if_visible(cx);
-                    return;
+                h.scanned = Some(Scanned { archived, stamp });
+                match rows {
+                    Ok(rows) => h.roster.stored = rows,
+                    Err(why) => h.roster.note = Some(format!("Cannot list the sessions: {why}")),
                 }
-                h.roster.recent = recent;
                 h.publish(None, None, cx);
+                // A tile's row was asked for while this listing ran.
+                if h.stale {
+                    h.list_sessions(false, cx);
+                }
+                h.scan_if_visible(cx);
             });
         })
         .detach();
     }
 
+    /// Lists again if a session, a holder or a record came or went since the last listing: cheap when not.
+    pub fn check_stamp(&mut self, cx: &mut Context<Self>) {
+        // With nothing listed yet, the window that shows the list asks for it.
+        let Some(scanned) = &self.scanned else { return };
+        if self.checking_stamp {
+            return;
+        }
+        self.checking_stamp = true;
+        let (home, before) = (self.home.clone(), scanned.stamp.clone());
+        let look = guard::spawn(cx.background_executor(), move || lifecycle::stamp(&home) != before);
+        cx.spawn(async move |this, cx| {
+            let changed = look.await;
+            ux::gone::update(&this, cx, |h, cx| {
+                h.checking_stamp = false;
+                h.stale |= changed;
+                h.scan_if_visible(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the rows of the sessions `ids` again.
+    pub fn refresh_rows(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let home = self.home.clone();
+        let read = guard::spawn(cx.background_executor(), move || lifecycle::rows_of(&home, &ids));
+        cx.spawn(async move |this, cx| {
+            let rows = read.await;
+            ux::gone::update(&this, cx, |h, cx| h.apply_rows(rows, cx));
+        })
+        .detach();
+    }
+
+    /// Takes in what a host, an agent or the store says of sessions: this machine's, or `remote`'s.
+    pub fn apply_row(&mut self, remote: Option<String>, row: SessionRow, cx: &mut Context<Self>) {
+        match remote {
+            Some(host) => {
+                let key = (host, row.id.0.clone());
+                if self.roster.remote_stored.get(&key) != Some(&row) {
+                    self.roster.remote_stored.insert(key, row);
+                    self.publish(None, None, cx);
+                }
+            }
+            None => self.apply_rows(vec![row], cx),
+        }
+    }
+
+    fn apply_rows(&mut self, rows: Vec<SessionRow>, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for row in rows {
+            match self.roster.stored.iter_mut().find(|r| r.id == row.id) {
+                Some(held) if *held == row => {}
+                Some(held) => {
+                    *held = row;
+                    changed = true;
+                }
+                None => {
+                    self.roster.stored.push(row);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.publish(None, None, cx);
+        }
+    }
+
+    /// Keeps the spend of the sessions `costs` names, for when their agents exit.
+    pub fn keep_costs(&mut self, costs: Vec<(String, f64)>) {
+        self.roster.costs.extend(costs);
+    }
+
+    /// The spend of the followed agents, kept for when they exit.
+    fn remember_costs(&mut self, cx: &App) {
+        let watch = self.watch.read(cx);
+        for agent in &self.roster.local {
+            if let Some(status) = watch.status(&agent.id).filter(|s| s.cost > 0.0) {
+                self.roster.costs.insert(agent.id.clone(), status.cost);
+            }
+        }
+    }
+
     /// Takes a whole poll's result at once.
     #[cfg(test)]
-    pub fn polled(&mut self, (local, remote, recent): Polled, cx: &mut Context<Self>) {
-        if let Some(recent) = recent {
-            self.roster.recent = recent;
+    pub fn polled(&mut self, (local, remote, stored): Polled, cx: &mut Context<Self>) {
+        if let Some(stored) = stored {
+            self.roster.stored = stored;
         }
         self.apply_remote(remote);
         let asked = self.poll_asked.unwrap_or_else(Instant::now);
@@ -464,10 +602,23 @@ impl Hub {
                 let removed = !change.removed.is_empty()
                     || (change.reset
                         && self.roster.local.iter().any(|old| !change.upsert.iter().any(|a| a.id == old.id)));
+                // An agent that came, or whose turn or request changed, may have changed its session's state.
+                let moved: Vec<String> = change
+                    .upsert
+                    .iter()
+                    .filter(|new| {
+                        let old = self.roster.local.iter().find(|old| old.id == new.id);
+                        old.is_none_or(|old| (old.running, old.waiting) != (new.running, new.waiting))
+                    })
+                    .map(|a| a.id.clone())
+                    .collect();
                 change.apply(&mut self.roster.local);
                 self.roster.note = None;
+                if self.scanned.is_some() {
+                    self.refresh_rows(moved, cx);
+                }
                 if removed {
-                    self.recent_at = None;
+                    self.stale = true;
                     self.scan_if_visible(cx);
                 }
                 if !self.adopted {
@@ -482,8 +633,8 @@ impl Hub {
             }
             Err(why) => self.roster.note = Some(why),
         }
-        if std::mem::take(&mut self.recent_requested) {
-            self.scan_recent(cx);
+        if let Some(archived) = self.listing_wanted.take() {
+            self.list_sessions(archived, cx);
         }
         if self.sources.is_empty() {
             self.check_software(cx);
@@ -511,6 +662,7 @@ impl Hub {
         }
         if local.is_some() {
             self.sync_followers(cx);
+            self.remember_costs(cx);
         }
         cx.emit(HubEvent::Polled { local, remote });
     }

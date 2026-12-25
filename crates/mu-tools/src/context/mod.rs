@@ -152,6 +152,8 @@ struct Front {
     hide: bool,
     #[serde(rename = "disable-model-invocation")]
     disable_model_invocation: bool,
+    /// What invoking this user skill or command allows the agent to do: `archive`.
+    grants: Option<String>,
 }
 
 thread_local! {
@@ -397,7 +399,8 @@ pub fn discover_agents(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<AgentDe
     out
 }
 
-pub fn discover_commands(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<SlashCommand> {
+/// Command directories in precedence order; the flag marks pi's.
+fn command_roots(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<(PathBuf, bool)> {
     let dirs = walk(cwd, home);
     let mut roots: Vec<(PathBuf, bool)> = Vec::new();
     let mut add = |p: PathBuf| roots.push((p, false));
@@ -419,9 +422,54 @@ pub fn discover_commands(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<Slash
         roots.push((d.join(".agent/commands"), false));
         roots.push((d.join(".agents/commands"), false));
     }
+    roots
+}
+
+/// Whether `text` is what invoking `command` (`/name args`, `/skill:name args`) expands to, from a
+/// user-level file whose front matter says `grants: archive`. A project file of the same name wins
+/// the expansion, so it never grants.
+pub fn invocation_grants_archive(cwd: &Path, cfg: &mu_base::config::Configs, command: &str, text: &str) -> bool {
+    let Some(line) = command.strip_prefix('/') else { return false };
+    let (name, args) = line.split_once(char::is_whitespace).map_or((line, ""), |(n, a)| (n, a.trim()));
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let agent_dir = mu_common::paths::profile_home();
+    // A relative root resolves against the process directory, which may be a project.
+    if !home.is_absolute() || !agent_dir.is_absolute() {
+        return false;
+    }
+    let declares = |path: &Path| {
+        std::fs::read_to_string(path).is_ok_and(|t| frontmatter(path, &t).0.grants.as_deref() == Some("archive"))
+    };
+    // Discovery from the home directory sees only the user's own roots.
+    if let Some(name) = name.strip_prefix("skill:") {
+        let claude_user = cfg.omp.skills.enable_claude_user;
+        let find =
+            |from: &Path| discover_skills(from, &home, &agent_dir, claude_user).into_iter().find(|s| s.name == name);
+        let Some(skill) = find(&home).filter(|user| find(cwd).is_some_and(|s| s.dir == user.dir)) else {
+            return false;
+        };
+        declares(&skill.dir.join("SKILL.md"))
+            && Context { skills: vec![skill], ..Default::default() }.skill_prompt(name, args).as_deref() == Some(text)
+    } else {
+        if name.contains(['/', '\\']) {
+            return false;
+        }
+        let find = |from: &Path| {
+            command_roots(from, &home, &agent_dir)
+                .into_iter()
+                .map(|(root, _)| root.join(format!("{name}.md")))
+                .find(|f| std::fs::read_to_string(f).is_ok())
+        };
+        let Some(file) = find(&home).filter(|user| find(cwd).as_ref() == Some(user)) else { return false };
+        declares(&file)
+            && discover_commands(&home, &home, &agent_dir).iter().any(|c| c.name == name && c.expand(args) == text)
+    }
+}
+
+pub fn discover_commands(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<SlashCommand> {
     let mut out: Vec<SlashCommand> = Vec::new();
     let mut seen = HashSet::new();
-    for (root, pi) in roots {
+    for (root, pi) in command_roots(cwd, home, agent_dir) {
         let Ok(rd) = std::fs::read_dir(&root) else { continue };
         let mut files: Vec<PathBuf> =
             rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();

@@ -23,6 +23,7 @@ mod io;
 mod keys;
 mod launch;
 mod layouts;
+mod lifecycle;
 mod menus;
 mod notify;
 mod palette;

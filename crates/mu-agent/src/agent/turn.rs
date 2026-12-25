@@ -1,4 +1,5 @@
 use super::*;
+use mu_session::session::lifecycle::{Interruption, Unfinished};
 use mu_tools::permissions::{ToolEffect, Verdict};
 
 /// Whether the loop compacts before its next request.
@@ -101,12 +102,14 @@ impl Agent {
     }
 
     /// Whether the last turn has a request to resend: the model has not answered the newest message.
-    fn retry_due(&self) -> bool {
+    pub(super) fn retry_due(&self) -> bool {
         self.messages.request_entries().last().is_some_and(|e| !matches!(e.msg, Message::Assistant { .. }))
     }
 
     pub(super) async fn turn_from(&mut self, start: Start) {
         if self.model.model.is_unselected() {
+            self.lifecycle.interrupted(Interruption::Failed);
+            self.lifecycle.turn_over();
             self.flush_job_timings();
             self.error("no model chosen: sign in with /login if you have not, then pick one with /model");
             self.emit(AgentEvent::TurnEnd { aborted: true });
@@ -127,6 +130,7 @@ impl Agent {
         // An approved stored plan opens its own session when it needs one.
         if !matches!(start, Start::Plan(_)) && !self.ensure_session().await {
             // Without this the caller (e.g. a headless subagent) waits for a `TurnEnd` forever.
+            self.lifecycle.turn_over();
             self.emit(AgentEvent::TurnEnd { aborted: true });
             return;
         }
@@ -134,6 +138,9 @@ impl Agent {
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
         let clock = self.emit_turn_start();
         let mut aborted = false;
+        // What the last pass that ran came to: its stored final reply, or why it has none.
+        let mut interrupted = None;
+        let mut reply = None;
         let mut next = match start {
             Start::User(input) => Some(Step::Prompt { input, synthetic: false }),
             Start::Synthetic(input) => Some(Step::Prompt { input, synthetic: true }),
@@ -148,15 +155,22 @@ impl Agent {
             },
         };
         while let Some(step) = next.take() {
+            let wake = matches!(step, Step::Wake);
             if !self.begin_pass(step, &cancel).await {
+                // A wake that found nothing leaves the work, and what was asked of it, as they were.
+                if !wake {
+                    interrupted = Some(Interruption::Failed);
+                }
                 break;
             }
             self.pass_error.set(None);
+            let before = self.last_reply();
             let flow = self.run_loop(&cancel).await;
             let error = self.pass_error.take();
             match flow {
                 Flow::Aborted => {
                     aborted = true;
+                    interrupted = Some(Interruption::Stopped);
                     self.plan.exec_plan = None;
                     self.turn_end_hook().await;
                     break;
@@ -167,19 +181,33 @@ impl Agent {
                         session.custom("muTurnError", Value::String(message));
                     }
                     self.emit(AgentEvent::TurnFailed);
+                    interrupted = Some(Interruption::Failed);
                     self.plan.exec_plan = None;
                     break;
                 }
                 Flow::Stopped => {
+                    interrupted = Some(Interruption::Stopped);
                     self.plan.exec_plan = None;
                     self.turn_end_hook().await;
                     break;
                 }
                 Flow::Done => {
+                    // Judged before compaction can drop it. An approved plan continues the pass.
+                    if self.plan.exec_plan.is_none() {
+                        // A backend can report `Done` without a reply, leaving an older one newest.
+                        let after = self.last_reply();
+                        (reply, interrupted) = match after {
+                            _ if after == before => (None, Some(Interruption::Failed)),
+                            Some((Some(id), StopReason::Stop)) => (Some(id), None),
+                            Some((_, StopReason::Error)) => (None, Some(Interruption::Failed)),
+                            _ => (None, Some(Interruption::Truncated)),
+                        };
+                    }
                     if let Some(focus) = self.take_compact() {
                         self.run_manual_compact_step(focus.as_deref(), &cancel).await;
                         if cancel.is_cancelled() {
                             aborted = true;
+                            interrupted = Some(Interruption::Stopped);
                             self.turn_end_hook().await;
                             break;
                         }
@@ -212,13 +240,74 @@ impl Agent {
         self.refresh_model_meta();
         self.refresh_external().await;
         self.emit_status();
+        // Before `TurnEnd`, so that a client reading on it sees the outcome.
+        if aborted && interrupted.is_none() {
+            interrupted = Some(Interruption::Stopped);
+        }
+        self.conclude_work(interrupted, reply);
         self.emit_turn_end(clock, aborted);
+    }
+
+    /// The newest reply that is not a dismissal: its entry id and how it stopped.
+    fn last_reply(&self) -> Option<(Option<String>, StopReason)> {
+        self.messages.entries().iter().rev().find_map(|e| match &e.msg {
+            m @ Message::Assistant { stop_reason, .. } if !is_dismissal(m) => Some((e.id.clone(), *stop_reason)),
+            _ => None,
+        })
+    }
+
+    /// Ends the turn's lifecycle work: settles it when nothing is outstanding, drops what was asked
+    /// of it after a failure, or leaves it open for the wake that continues it.
+    fn conclude_work(&mut self, interrupted: Option<Interruption>, reply: Option<String>) {
+        self.lifecycle.turn_over();
+        if let Some(why) = interrupted {
+            return self.lifecycle.interrupted(why);
+        }
+        // No pass ran: the work stays as it was.
+        let Some(reply) = reply else { return };
+        if self.tools.jobs.as_ref().is_some_and(|j| j.running() > 0 || j.has_undelivered() || j.has_matches())
+            || self.notify_pending(true)
+        {
+            return;
+        }
+        let queued = {
+            let inbox = self.ports.inbox.borrow();
+            !inbox.steer.is_empty() || !inbox.follow_up.is_empty()
+        };
+        let Some(session) = &self.session else { return };
+        let outstanding = Unfinished {
+            abnormal_stop: false,
+            approval_or_question: false,
+            queued_input: queued,
+            continuation: self.plan.exec_plan.is_some(),
+            jobs: false,
+            child_results: false,
+            wakes: false,
+        };
+        if let Err(e) = self.lifecycle.settle(session, &reply, outstanding) {
+            self.lifecycle.interrupted(Interruption::Failed);
+            self.error(format!("the session was not archived: {e}"));
+        }
     }
 
     /// Readies one pass: the session, the prompt or wake-up messages, and compaction. `false` ends the turn.
     async fn begin_pass(&mut self, mut step: Step, cancel: &CancellationToken) -> bool {
         if !self.ensure_session().await {
             return false;
+        }
+        match &step {
+            Step::Prompt { synthetic: false, .. } | Step::Retry => {
+                if !self.admit() {
+                    return false;
+                }
+            }
+            Step::Prompt { synthetic: true, .. } => {
+                if let Err(e) = self.lifecycle.wake() {
+                    self.error(format!("cannot save the session state: {e}"));
+                    return false;
+                }
+            }
+            Step::Wake => {}
         }
         if let Step::Prompt { input, synthetic: false } = &mut step
             && !input.pasted.is_empty()
@@ -266,9 +355,20 @@ impl Agent {
                     self.push(Message::synthetic_user(&input.text));
                 } else {
                     self.push(Message::user_input(&input));
+                    self.user_input_delivered(&input);
                 }
             }
             Step::Wake => {
+                let pending = self.tools.jobs.as_ref().is_some_and(|j| j.has_undelivered() || j.has_matches())
+                    || self.notify_pending(true);
+                if !pending {
+                    return false;
+                }
+                // Admitted before anything is consumed, so a refused wake loses nothing.
+                if let Err(e) = self.lifecycle.wake() {
+                    self.error(format!("cannot save the session state: {e}"));
+                    return false;
+                }
                 let jobs = self.take_jobs();
                 let notify = self.take_notify();
                 if !(notify || jobs) {

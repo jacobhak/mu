@@ -77,10 +77,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 50: the `github_pr_summaries` host call.
 /// 51: `pasted` on a user input, the byte ranges the host may move to a file.
 /// 52: deferred tool results on snapshots and compact `history_page` requests.
+/// 53: the `session_list` and `session_action` host calls (`lifecycle`).
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 52;
+pub const WIRE: u32 = 53;
 
 pub const DEFERRED_TOOLS_WIRE: u32 = 52;
 

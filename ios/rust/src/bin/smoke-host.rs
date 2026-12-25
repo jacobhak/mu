@@ -374,7 +374,9 @@ async fn script(
         "home": "/home/smoke", "profile_home": "/home/smoke/.mu", "tmp": "/tmp", "cwd": "/home/smoke/work",
         "profile": null,
     });
-    let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
+    // The scripted host keeps no lifecycle state, so its host calls present a wire that predates it.
+    let wire = if host_only { mu_base::lifecycle::LIFECYCLE_WIRE - 1 } else { WIRE };
+    let hello = AgentLine::Hello { wire, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
     send(handle, channel, to_line(&hello)).await?;
     if host_only {
         loop {

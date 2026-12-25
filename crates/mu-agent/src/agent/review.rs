@@ -402,6 +402,7 @@ mod tests {
             perms: Rc::default(),
             reload: None,
             config_changes: None,
+            lifecycle: Lifecycle::default(),
         };
         a.command(Command::Review(None), &mut q).await;
     }

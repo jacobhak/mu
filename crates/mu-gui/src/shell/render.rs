@@ -478,7 +478,23 @@ impl Shell {
             .px(pt(metrics::PAD))
             .child(left)
             .when(!pending.is_empty(), |d| d.child(div().text_color(t.accent).child(format!("{pending} …"))))
-            .when_some(note, |d, n| d.child(div().child(n.to_string())))
+            .when_some(note, |d, n| {
+                let undo = self.undo.as_ref().is_some_and(|u| u.note.to_string() == n.to_string());
+                d.child(div().child(n.to_string())).when(undo, |d| {
+                    d.child(press::pressable_fill(
+                        "status-undo",
+                        div()
+                            .px(pt(metrics::GRID))
+                            .rounded(pt(metrics::RADIUS))
+                            .text_color(t.accent)
+                            .debug_selector(|| "status-undo".to_string())
+                            .child("Undo"),
+                        Some(t.fill),
+                        press::KeyRoute::Command("/unarchive"),
+                        cx.listener(|this, _, window, cx| this.undo_archive(window, cx)),
+                    ))
+                })
+            })
             .child(match idle_keys {
                 Some(keys) => press::truncated(
                     "status-keys",

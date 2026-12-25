@@ -19,6 +19,7 @@ fn queue(rx: UnboundedReceiver<Command>, inbox: &SharedInbox, events: EventTx) -
         perms: Rc::default(),
         reload: None,
         config_changes: None,
+        lifecycle: Lifecycle::default(),
     }
 }
 

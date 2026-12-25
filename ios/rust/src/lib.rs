@@ -12,6 +12,7 @@ mod host_update;
 mod inspect;
 mod lifecycle;
 mod live_host;
+mod membership;
 mod plans;
 mod presentations;
 mod schedule;
@@ -48,6 +49,7 @@ mod parity;
 use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
 use zeroize::Zeroizing;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -177,6 +179,10 @@ pub struct Snapshot {
     pub can_take_queued: bool,
     /// The pull requests linked to the session, oldest link first.
     pub pr_links: Vec<PrLinkRow>,
+    /// The host's row of this session as it last pushed it; absent until it changes and on older hosts.
+    pub session_row: Option<membership::SessionRow>,
+    /// A stored conversation being read: no agent is attached and nothing was started.
+    pub cold: bool,
 
     pub restored_drafts: Vec<RestoredDraft>,
     /// Stored conversation exists before the first row; the token for `load_earlier`.
@@ -275,6 +281,8 @@ fn failed(message: impl std::fmt::Display) -> MobileError {
 struct Host {
     connection: ssh::Connection,
     profile: String,
+    /// Learned from the first lifecycle call, so that an older host is not asked again on every refresh.
+    predates_lifecycle: AtomicBool,
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -406,7 +414,7 @@ impl MobileClient {
         profile: String,
     ) -> Result<lifecycle::Overview, MobileError> {
         let connection = ssh::Connection::new(self.identity.clone(), host, port, user, pin);
-        let host = Arc::new(Host { connection, profile });
+        let host = Arc::new(Host { connection, profile, predates_lifecycle: AtomicBool::default() });
         *self.state.lock().unwrap() = ClientState::default();
         let agents = self
             .runtime
@@ -440,6 +448,38 @@ impl MobileClient {
                     Ok(()) => "Detached".into(),
                     Err(error) => format!("Disconnected: {error:#}"),
                 };
+            });
+        });
+        state.session = Some(Session { task, input, view });
+        Ok(())
+    }
+
+    /// Reads the stored conversation at `path` on the host without starting or attaching to an agent. The
+    /// transcript pages with `load_earlier` and `load_tool_result`; sending takes `resume_session` and `attach`.
+    pub fn attach_cold(&self, path: String, title: String, cwd: String) -> Result<(), MobileError> {
+        let mut state = self.state.lock().unwrap();
+        let host = state.host.clone().ok_or_else(|| failed("Choose a host first"))?;
+        state.session = None;
+        let (input, actions) = mpsc::channel(16);
+        let (output, mut view) = watch::channel(Snapshot { status: "connecting".into(), ..Default::default() });
+        view.mark_changed();
+        let task = self.runtime.spawn(async move {
+            let load = async {
+                let args = serde_json::json!({
+                    "session": path, "upto": null, "budget": mu_front::limits::PAGE_BYTES,
+                    "timings": true, "compact": true,
+                });
+                let answer = lifecycle::host_call(&host, mu_front::host::history::HISTORY_PAGE, args).await?;
+                Ok(serde_json::from_value::<mu_front::host::history::Page>(answer)?)
+            };
+            let result = wire::run_cold(path.clone(), title, cwd, load, actions, output.clone()).await;
+            output.send_modify(|s| {
+                s.ready = false;
+                if let Err(error) = result {
+                    s.status = format!("Disconnected: {error:#}");
+                } else {
+                    s.status = "Detached".into();
+                }
             });
         });
         state.session = Some(Session { task, input, view });

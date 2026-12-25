@@ -16,12 +16,12 @@ use crate::views::agents::{Row, state_of};
 use gpui::{Context, EventEmitter, Task};
 use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::AgentEvent;
-use mu_base::live::{ClientInfo, id_of};
+use mu_base::lifecycle::{Group, SessionRow};
+use mu_base::live::ClientInfo;
 use mu_base::prlink::{GithubRepo, PrLink};
 use mu_base::wire::{History, Role};
 use mu_front::bell::{self, WokenBell};
 use mu_front::host::sessions::{Actions, ClientEvidence, LiveRow, Maintain};
-use mu_session::session::list::SessionInfo;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -332,9 +332,12 @@ pub struct Roster {
     pub local_listed: bool,
     /// Why the last poll failed, if it did; the list keeps the rows it had.
     pub note: Option<String>,
-    /// The newest session files of every project, newest first: the ended sessions the list shows, and when its
-    /// live agents last wrote.
-    pub recent: Vec<SessionInfo>,
+    /// The profile's stored sessions as last listed: every Active one and, once asked for, the newest archived.
+    pub stored: Vec<SessionRow>,
+    /// What a remote's agents' sessions are, by (host, id), as far as its host or a tile has said.
+    pub remote_stored: HashMap<(String, String), SessionRow>,
+    /// The last known spend of a session, by id: a row keeps it when its agent exits.
+    pub costs: HashMap<String, f64>,
 }
 
 impl Roster {
@@ -377,43 +380,39 @@ impl Roster {
     }
 }
 
-/// How many session files one scan reads.
-pub const RECENT_SCAN: usize = 100;
-
-/// The key of a recent row: its session file, which `launch::resume_agent` resumes.
-pub const RECENT_KEY: &str = "recent:";
-
 /// The key of an unsent draft session row: its `SessionKey` id.
 pub const DRAFT_KEY: &str = "draft:";
 
-fn unix(t: std::time::SystemTime) -> i64 {
+pub(crate) fn unix(t: std::time::SystemTime) -> i64 {
     t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// The ended sessions, as list rows: those with no live agent and something said in them.
-fn recent_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
+/// The stored sessions with no live agent, as list rows. A row is keyed by its session id whether or not an agent runs
+/// it, so it stays put when one starts or exits.
+fn dormant_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
     let live: HashSet<&str> = roster.local.iter().map(|a| a.id.as_str()).collect();
     let mut out = Vec::new();
-    for s in &roster.recent {
-        let modified = unix(s.modified);
-        // gate: allow(swallowed-error) a session with no directory shows it blank
-        let cwd = s.cwd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(title) = session_title(s.title.as_deref(), &s.first_prompt) else { continue };
-        if live.contains(id_of(&s.path).as_str()) {
+    let mut seen = HashSet::new();
+    for s in &roster.stored {
+        let id = s.id.0.as_str();
+        let Some(title) = session_title(None, &s.title) else { continue };
+        if live.contains(id) || !seen.insert(id) {
             continue;
         }
         out.push(Row {
-            key: format!("{RECENT_KEY}{}", s.path.display()),
+            key: id.to_string(),
             title,
             host: "here".into(),
             attached: "—".into(),
-            ran: age(now - modified),
-            cost: String::new(),
-            state: state_of(false, false, None),
-            project: project(&cwd, home),
-            started: modified,
+            ran: age(now - s.modified),
+            cost: roster.costs.get(id).map_or_else(String::new, |c| money(*c)),
+            state: state_of(s.group == Group::NeedsYou, s.group == Group::Working, None),
+            project: project(&s.cwd, home),
+            started: s.modified,
             waiting_since: None,
-            recent: true,
+            archived: s.group == Group::Archived,
+            dormant: true,
+            pending: false,
             fresh: false,
             pr: None,
         });
@@ -449,8 +448,8 @@ pub fn row_key(r: &LiveRow) -> String {
 }
 
 /// The list's rows: this machine's agents from `roster.local`, with the facts of their tile or their observer
-/// (`facts` gives an observer's, by id), then the remote rows and the ended sessions. A row's `started` is its last
-/// activity: the session file's last write, or when the agent started if that is later or unknown. `home` shortens
+/// (`facts` gives an observer's, by id), then the remote rows and the stored sessions no agent runs. A row's `started`
+/// is its last activity: the session file's last write, or when the agent started if that is unknown. `home` shortens
 /// a project's path to `~`; `now` is unix seconds, for the ages.
 pub fn rows(
     roster: &Roster,
@@ -459,19 +458,23 @@ pub fn rows(
     home: &str,
     now: i64,
 ) -> Vec<Row> {
-    let files: HashMap<String, &SessionInfo> = roster.recent.iter().map(|s| (id_of(&s.path), s)).collect();
+    let files: HashMap<&str, &SessionRow> = roster.stored.iter().map(|s| (s.id.0.as_str(), s)).collect();
     let local = roster.local.iter().map(|a| {
         let tile = shown.get(&a.id);
         let facts = facts(&a.id);
-        let file = files.get(&a.id).filter(|_| a.modified.is_none());
+        let file = files.get(a.id.as_str());
         let running = a.running || facts.running || tile.is_some_and(|t| t.running);
         let waiting = a.waiting || a.locked || facts.waiting_since.is_some() || tile.is_some_and(|t| t.waiting);
-        let active = a.started.max(a.modified.unwrap_or_else(|| file.map_or(0, |s| unix(s.modified))));
-        let title = a.title.as_deref().or(facts.title.as_deref()).or(file.and_then(|s| s.title.as_deref()));
-        let prompt = a.first_prompt.as_deref().unwrap_or_else(|| file.map_or("", |s| &s.first_prompt));
+        let active = a.modified.or_else(|| file.map(|s| s.modified)).unwrap_or(a.started);
+        let title = a.title.as_deref().or(facts.title.as_deref());
+        let prompt = a.first_prompt.as_deref().unwrap_or_else(|| file.map_or("", |s| &s.title));
         let named = session_title(title, prompt).or_else(|| tile.and_then(|t| t.title.clone()));
         Row {
             key: a.id.clone(),
+            // A turn or a request outranks a listing that has not caught up: nothing that wants the user is filed.
+            archived: !running && !waiting && file.is_some_and(|s| s.group == Group::Archived),
+            dormant: false,
+            pending: file.is_some_and(|s| running && crate::lifecycle::pending(s)),
             pr: None,
             fresh: named.is_none() && !running && tile.is_none_or(|t| t.fresh),
             title: named.unwrap_or_else(|| NEW_SESSION.into()),
@@ -483,7 +486,6 @@ pub fn rows(
             project: project(&a.cwd, home),
             started: active,
             waiting_since: tile.and_then(|t| t.waiting_since).or(facts.waiting_since),
-            recent: false,
         }
     });
     let remote = roster.remote.iter().chain(&roster.remote_unlisted).map(|r| {
@@ -499,8 +501,12 @@ pub fn rows(
         // A source says nothing of whether an untitled agent has had a message, so a row is "waiting for the first
         // message" only when a tile of the app has read its conversation and found it empty.
         let named = session_title(r.title.as_deref(), "").or_else(|| tile.and_then(|t| t.title.clone()));
+        let stored = roster.remote_stored.get(&remote_key(r));
         Row {
             key: row_key(r),
+            archived: !running && !waiting && stored.is_some_and(|s| s.group == Group::Archived),
+            dormant: false,
+            pending: stored.is_some_and(|s| running && crate::lifecycle::pending(s)),
             pr: None,
             fresh: named.is_none() && tile.is_some_and(|t| t.fresh),
             title: named.unwrap_or_else(|| NEW_SESSION.into()),
@@ -512,10 +518,9 @@ pub fn rows(
             host,
             started: active,
             waiting_since: None,
-            recent: false,
         }
     });
-    local.chain(remote).chain(recent_rows(roster, home, now)).collect()
+    local.chain(remote).chain(dormant_rows(roster, home, now)).collect()
 }
 
 /// `4m`, `2h`, `1d`: how long ago, in the list's terms.
@@ -529,7 +534,7 @@ pub fn age(secs: i64) -> String {
 }
 
 /// `$0.41`, or nothing when nothing has been spent (or it is not known).
-fn money(cost: f64) -> String {
+pub(crate) fn money(cost: f64) -> String {
     if cost > 0.0 { format!("${cost:.2}") } else { String::new() }
 }
 
@@ -755,17 +760,9 @@ mod tests {
 
     #[test]
     fn a_live_agent_is_sorted_by_its_session_files_last_write_and_named_from_its_first_prompt() {
-        let info = |name: &str, prompt: &str, at: u64| SessionInfo {
-            path: format!("/s/2026-01-01T00-00-00-000Z_{name}.jsonl").into(),
-            title: None,
-            first_prompt: prompt.into(),
-            modified: std::time::UNIX_EPOCH + Duration::from_secs(at),
-            cwd: Some("/home/me/code/mu".into()),
-            prs: Default::default(),
-        };
         let roster = Roster {
             local: vec![local("busy", None, false, true), local("quiet", Some("Quiet"), false, false)],
-            recent: vec![info("busy", "# Fix the build", 5_000)],
+            stored: vec![stored("busy", "# Fix the build", 5_000, Group::Working)],
             ..Roster::default()
         };
         let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 5_060);
@@ -775,41 +772,63 @@ mod tests {
         assert_eq!(quiet.started, 1_000, "no session file seen: the start time");
     }
 
+    fn stored(id: &str, title: &str, modified: i64, group: Group) -> SessionRow {
+        use mu_base::lifecycle::{Observation, Refusal};
+        SessionRow {
+            id: id.into(),
+            path: format!("/s/2026-01-01T00-00-00-000Z_{id}.jsonl").into(),
+            title: title.into(),
+            cwd: "/home/me/code/mu".into(),
+            modified,
+            group,
+            observation: Observation::Unavailable { reason: Refusal::Unavailable },
+        }
+    }
+
     #[test]
-    fn ended_rows_leave_out_live_agents_and_empty_sessions_and_have_no_window_or_cap() {
+    fn stored_sessions_without_an_agent_keep_their_key_and_group() {
         let day = 86_400;
         let now = 100 * day;
-        let info = |name: &str, title: Option<&str>, prompt: &str, age_secs: i64, cwd: &str| SessionInfo {
-            path: format!("/s/2026-01-01T00-00-00-000Z_{name}.jsonl").into(),
-            title: title.map(String::from),
-            first_prompt: prompt.into(),
-            modified: std::time::UNIX_EPOCH + Duration::from_secs((now - age_secs) as u64),
-            cwd: Some(cwd.into()),
-            prs: Default::default(),
+        let at = |id: &str, title: &str, age: i64, group| stored(id, title, now - age, group);
+        let roster = Roster {
+            local: vec![local("live", Some("Running now"), false, true), local("warm", Some("Warm"), false, false)],
+            stored: vec![
+                at("live", "Running now", 60, Group::Working),
+                at("warm", "Warm", 2 * day, Group::Archived),
+                at("cold", "# Why is it slow", 3 * day, Group::Idle),
+                at("done", "Ancient", 30 * day, Group::Archived),
+                at("empty", "", 60, Group::Idle),
+            ],
+            ..Roster::default()
         };
-        let mut recent = vec![
-            info("live", Some("Running now"), "p", 60, "/home/me/code/mu"),
-            info("titled", Some("Attach fix"), "p", 2 * day, "/home/me/code/mu"),
-            info("prompt", None, "# Why is it slow", 3 * day, "/home/me/code/mu"),
-            info("empty", None, "", 60, "/home/me/code/mu"),
-            info("old", Some("Ancient"), "p", 30 * day, "/home/me/code/mu"),
-        ];
-        for n in 0..20 {
-            recent.push(info(&format!("fill{n}"), Some("fill"), "p", 4 * day + n as i64, "/home/me/code/mu"));
-        }
-        recent.push(info("elsewhere", Some("Other"), "p", 5 * day, "/srv/x"));
-        let mut running = local("live", Some("Running now"), false, true);
-        running.id = "live".into();
-        let roster = Roster { local: vec![running], recent, ..Roster::default() };
         let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", now);
-        let ended: Vec<&Row> = got.iter().filter(|r| r.recent).collect();
-        let titles: Vec<&str> = ended.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles[..2], ["Attach fix", "Why is it slow"], "a first prompt names an untitled one");
-        assert_eq!(ended.iter().filter(|r| r.project == "~/code/mu").count(), 23, "no cap per project");
-        assert!(titles.contains(&"Other") && titles.contains(&"Ancient"), "no window");
-        assert!(!titles.contains(&"Running now"), "a live agent is not listed twice");
-        assert_eq!((ended[0].ran.as_str(), ended[0].state), ("2d", AgentState::Idle));
-        assert!(ended[0].key.starts_with(RECENT_KEY) && ended[0].key.ends_with("_titled.jsonl"), "{}", ended[0].key);
+        let seen: Vec<(&str, bool, bool)> = got.iter().map(|r| (r.key.as_str(), r.archived, r.dormant)).collect();
+        assert_eq!(
+            seen,
+            [("live", false, false), ("warm", true, false), ("cold", false, true), ("done", true, true)],
+            "each once, by id: a turn is never filed, an empty one is no session"
+        );
+        assert_eq!(
+            (got[2].title.as_str(), got[2].ran.as_str(), got[2].state),
+            ("Why is it slow", "3d", AgentState::Idle)
+        );
+    }
+
+    #[test]
+    fn a_row_keeps_its_place_and_content_when_its_agent_exits() {
+        let at = stored("a", "Attach fix", 900, Group::Idle);
+        let mut agent = local("a", Some("Attach fix"), false, false);
+        agent.modified = Some(900);
+        let costs = HashMap::from([("a".to_string(), 1.5)]);
+        let live = Roster { local: vec![agent], stored: vec![at.clone()], costs: costs.clone(), ..Roster::default() };
+        let gone = Roster { stored: vec![at], costs, ..Roster::default() };
+        let facts = |_: &str| AgentStatus { cost: 1.5, ..AgentStatus::default() };
+        let one = |r: &Roster| rows(r, facts, &HashMap::new(), "/home/me", 960).remove(0);
+        let (a, b) = (one(&live), one(&gone));
+        assert_eq!(
+            (a.key, a.title, a.project, a.ran, a.cost, a.started),
+            (b.key, b.title, b.project, b.ran, b.cost, b.started)
+        );
     }
 
     fn remote_row(id: &str, running: bool, waiting: bool, locked: bool) -> LiveRow {

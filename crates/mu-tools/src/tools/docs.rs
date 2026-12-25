@@ -112,6 +112,7 @@ fn pages() -> Vec<(String, String)> {
 
 fn tools_reference() -> String {
     let mut defs = Tools::definitions();
+    defs.push(Tools::archive_def());
     defs.push(Tools::task_def(true, &[], &[]));
     defs.push(Tools::job_cancel_def());
     defs.push(Tools::job_status_def());

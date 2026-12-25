@@ -126,13 +126,20 @@ fn complete_theme(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {
         .unzip()
 }
 
-pub(super) static HANDLERS: [Handler; 46] = [
+pub(super) static HANDLERS: [Handler; 48] = [
     cmd("exit", |a, _| a.quit()),
     cmd("quit", |a, _| a.quit()),
     cmd("detach", |a, _| a.cmd_detach()),
     cmd("reconnect", |a, _| a.cmd_reconnect()),
     cmd("new", App::cmd_new),
     cmd("resume", |a, _| a.open_session_picker()),
+    cmd("archive", App::cmd_archive).complete(|_| {
+        [("when-finished", "Archive once the current work finishes"), ("cancel", "Cancel the pending archive")]
+            .iter()
+            .map(|&(a, d)| (a.to_string(), d.to_string()))
+            .unzip()
+    }),
+    cmd("unarchive", App::cmd_unarchive),
     cmd("cd", App::cmd_cd),
     cmd("fork", |a, _| a.send(Command::Fork)),
     cmd("rewind", |a, _| a.send(Command::ListRewind)),

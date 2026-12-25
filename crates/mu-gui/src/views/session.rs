@@ -20,6 +20,8 @@ pub enum Item {
     NewAgent,
     Detach,
     Stop,
+    /// The session's one archive action, labelled by its state.
+    Lifecycle(&'static str),
 }
 
 impl Item {
@@ -32,6 +34,7 @@ impl Item {
             Item::Detach if exited => "Close Tile",
             Item::Detach => "Detach and Close Tile",
             Item::Stop => "Stop Agent",
+            Item::Lifecycle(label) => label,
         }
     }
 
@@ -43,6 +46,7 @@ impl Item {
             Item::NewAgent => "tile-menu-new-agent",
             Item::Detach => "tile-menu-detach",
             Item::Stop => "tile-menu-stop",
+            Item::Lifecycle(_) => "tile-menu-archive",
         }
     }
 }
@@ -55,19 +59,28 @@ pub struct Menu {
     pub has_agent: bool,
     pub exited: bool,
     pub can_restart: bool,
+    /// The tile only reads a stored session.
+    pub cold: bool,
+    /// The archive item's label and the request it makes.
+    pub lifecycle: Option<(&'static str, mu_base::lifecycle::Request)>,
 }
 
 impl Menu {
-    pub fn items(&self) -> &'static [Item] {
-        if self.exited && self.can_restart {
-            &[Item::Restart, Item::NewAgent, Item::Detach]
+    pub fn items(&self) -> Vec<Item> {
+        let mut items = if self.exited && self.can_restart {
+            vec![Item::Restart, Item::NewAgent, Item::Detach]
         } else if self.exited {
-            &[Item::NewAgent, Item::Detach]
+            vec![Item::NewAgent, Item::Detach]
         } else if self.has_agent {
-            &[Item::Rename, Item::Fork, Item::Detach, Item::Stop]
+            vec![Item::Rename, Item::Fork, Item::Detach, Item::Stop]
         } else {
-            &[Item::Detach]
+            vec![Item::Detach]
+        };
+        if let Some(&(label, _)) = self.lifecycle.as_ref() {
+            let before = items.iter().position(|i| *i == Item::Detach).unwrap_or(items.len());
+            items.insert(before, Item::Lifecycle(label));
         }
+        items
     }
 }
 
@@ -444,6 +457,7 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                             Item::NewAgent => press::KeyRoute::Nav("N or Enter in the connection dock"),
                             Item::Detach => press::KeyRoute::Bind(&mu_front::keymap::WINDOW_CLOSE_TILE),
                             Item::Stop => press::KeyRoute::Bind(&mu_front::keymap::WINDOW_STOP_AGENT),
+                            Item::Lifecycle(_) => press::KeyRoute::Command("/archive"),
                         };
                         let hint = match item {
                             Item::Rename => c.hints.map(|_| super::key_hint_inline(t, "/rename")),
@@ -457,8 +471,9 @@ fn with_menu(c: &ViewCtx, mut row_: Div, menu: &Menu, pick: &Pick) -> Div {
                             }),
                             Item::Detach => c.hint(&mu_front::keymap::WINDOW_CLOSE_TILE),
                             Item::Stop => c.hint(&mu_front::keymap::WINDOW_STOP_AGENT),
+                            Item::Lifecycle(_) => None,
                         };
-                        let label = item.label(menu.exited);
+                        let label = item.label(menu.exited || menu.cold);
                         let r = press::pressable_fill(
                             item.id(),
                             row(t, false, true)

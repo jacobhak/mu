@@ -3,6 +3,7 @@
 use super::*;
 use gpui::{TestAppContext, px};
 
+mod lifecycle;
 mod model_journey;
 mod role_failover;
 mod transcript_context;
@@ -243,10 +244,12 @@ fn live_windows_and_palettes_share_one_watch_and_only_all_loads_ended_sessions(c
     second.press("escape");
     app.vcx.executor().advance_clock(mu_front::limits::RECENT_EVERY * 2);
     app.drain();
-    assert!(app.vcx.read_entity(&hub, |h, _| h.roster().recent.is_empty()));
+    let archived =
+        |h: &crate::hub::Hub| h.roster().stored.iter().any(|r| r.group == mu_base::lifecycle::Group::Archived);
+    assert!(app.vcx.read_entity(&hub, |h, _| !archived(h)), "Live does not load the archived sessions");
     let all = list_of_all(&mut app);
     app.wait_for("All to include the ended conversation", |app| {
-        app.vcx.read_entity(&all, |v, _| v.agents_shown().iter().any(|key| key.ends_with("_ended.jsonl")))
+        app.vcx.read_entity(&all, |v, _| v.agents_shown().iter().any(|key| key == "ended"))
     });
     assert_eq!(std::fs::read_to_string(env.home.join("listings")).unwrap(), "agent list --json --watch\n");
 }
@@ -2691,8 +2694,19 @@ fn two_windows_on_two_profiles_come_back_after_a_quit(cx: &mut TestAppContext) {
         app.vcx.read_entity(&first_view, |v, _| v.transcript_text().contains("hello from the fake"))
             && second.vcx.read_entity(&second_view, |v, _| v.transcript_text().contains("hello from the fake"))
     });
-    assert_eq!(env.agents().into_iter().map(|a| a.id).collect::<Vec<_>>(), [here]);
-    assert_eq!(env.agents_in(&other).into_iter().map(|a| a.id).collect::<Vec<_>>(), [there]);
+    assert!(env.agents().is_empty() && env.agents_in(&other).is_empty(), "coming back reads and starts nothing");
+    // The first message starts an agent on the session that was read, and only on that one.
+    let written_other = app.shell.read_with(&app.vcx, |s, _| s.home().profile().is_some());
+    send(&mut app, "again");
+    let agents = |of_other: bool| -> Vec<String> {
+        let rows = if of_other { env.agents_in(&other) } else { env.agents() };
+        rows.into_iter().map(|a| a.id).collect()
+    };
+    app.wait_for("an agent for the session that was written to", |_| {
+        let want = if written_other { &there } else { &here };
+        agents(written_other) == [want.clone()]
+    });
+    assert!(agents(!written_other).is_empty(), "the other window's session is still only read");
 }
 
 /// Each window of `windows.json` opens at its saved place with its saved tabs, and the saved front window is the

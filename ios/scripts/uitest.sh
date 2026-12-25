@@ -53,7 +53,7 @@ if [[ $# = 0 ]]; then
     else
         filters+=(-skip-testing:MuSpikeUITests/TabletWorkspaceUITests)
         if [[ -z ${TEST_RUNNER_MU_REAL_HOST:-} ]]; then
-            filters+=(-skip-testing:MuSpikeUITests/RealHostUITests)
+            filters+=(-skip-testing:MuSpikeUITests/RealHostUITests -skip-testing:MuSpikeUITests/LifecycleUITests)
         fi
     fi
 fi

@@ -31,6 +31,9 @@ impl App {
     /// The events of the terminal: the pty, paste, resize and keys.
     pub(super) fn on_terminal(&mut self, e: Event) {
         self.screen.dirty = true;
+        if self.held_for_claim(&e) {
+            return;
+        }
         match e {
             Event::Paste(s) if self.agent.pty.is_some() => {
                 self.ctrl_c_armed = false;
@@ -225,6 +228,10 @@ impl App {
         if !typing && self.marked_job_key(&k) {
             return;
         }
+        let page_up = k.code == KeyCode::PageUp && k.modifiers.is_empty() && k.kind != KeyEventKind::Release;
+        if !typing && page_up && self.load_earlier() {
+            return;
+        }
         let action = self.prompt.composer.on_key(k, self.agent.running, &self.prompt.commands, &self.keys);
         // Only actions that stay in the composer may run while a key or command is typed.
         if typing && !matches!(action, Action::None | Action::Redraw | Action::Abort | Action::ToggleExpanded) {
@@ -237,6 +244,7 @@ impl App {
             Action::Submit(t) => self.submit(t, false),
             Action::QueueFollowUp(t) => self.submit(t, true),
             Action::Abort => self.send(Command::Cancel),
+            Action::CycleThinking if self.cold.is_some() => self.notice(super::cold::NEEDS_OPEN),
             Action::CycleThinking => self.send(Command::CycleThinking),
             Action::ToggleThinking => {
                 let w = self.width();
@@ -849,6 +857,12 @@ pub(super) mod tests {
             move_checking: false,
             move_source: Some("local".into()),
             move_exit: None,
+            seen_session: None,
+            membership: None,
+            acting: None,
+            cold: None,
+            cold_reads: 0,
+            startup_pick: false,
             ctrl_c_armed: false,
             opened: Default::default(),
             forwards: Default::default(),
@@ -860,7 +874,7 @@ pub(super) mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(in crate::app) struct Sink(pub(in crate::app) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for Sink {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

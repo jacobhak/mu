@@ -22,6 +22,11 @@ impl Terminal {
             | AgentEvent::Review { .. }
             | AgentEvent::WebSetup { .. } => return Some(event),
             AgentEvent::To { .. } | AgentEvent::Rewound => return Some(event),
+            // The terminal looks its row up; the server pushes it to the others.
+            AgentEvent::Lifecycle => {
+                let _ = self.ui.send(AgentEvent::Lifecycle);
+                return Some(event);
+            }
             AgentEvent::PtyOpen { .. }
             | AgentEvent::QueuePopped(_)
             | AgentEvent::QueuedDropped(_)

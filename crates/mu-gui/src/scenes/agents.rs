@@ -258,14 +258,16 @@ fn row(
         project: project.into(),
         started,
         waiting_since: None,
-        recent: false,
+        archived: false,
+        dormant: false,
+        pending: false,
         fresh: false,
         pr: None,
     }
 }
 
 /// The rows of the sketch's list: a running agent, two that wait (one on another machine), idle ones in three
-/// projects (two named `mu`), and ended sessions, all in one list.
+/// projects (two named `mu`), and archived sessions, all in one list.
 pub(super) fn listing() -> Listing {
     let waited = |secs: u64| Instant::now().checked_sub(Duration::from_secs(secs));
     use AgentState::{Idle, NeedsYou, Running};
@@ -291,12 +293,12 @@ pub(super) fn listing() -> Listing {
     );
     let past = |key: &str, title: &str, project: &str, ago: &str, started: i64| {
         let mut r = row(key, title, project, "here", ago, "", Idle, started);
-        r.recent = true;
+        (r.archived, r.dormant) = (true, true);
         r
     };
-    let reconnect = past("recent:a", "Attach reconnect fix", mu, "3d", 2_000);
-    let pod = past("recent:b", "Pod adapter test", "~/code/private/pod-adapter", "4d", 1_500);
-    let slow = past("recent:c", "Why is the transcript slow", mu, "9d", 500);
+    let reconnect = past("a", "Attach reconnect fix", mu, "3d", 2_000);
+    let pod = past("b", "Pod adapter test", "~/code/private/pod-adapter", "4d", 1_500);
+    let slow = past("c", "Why is the transcript slow", mu, "9d", 500);
     Listing::of(vec![design, flaky, deploy, omp, billing, notes, audit, reconnect, pod, slow])
 }
 
@@ -327,7 +329,7 @@ fn bar_shaped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     l.shape.project_rows = 3;
     let numbers: Vec<String> = l.shown("").into_iter().map(|r| r.key.clone()).take(9).collect();
     let noop: agents::OnHead = std::rc::Rc::new(|_, _, _| {});
-    let extras = agents::Extras { head: Some(&noop), numbers: &numbers };
+    let extras = agents::Extras { head: Some(&noop), numbers: &numbers, archive: None };
     agents::view(&ctx(t), false, &l, &State::default(), None, None, &extras)
 }
 
@@ -345,7 +347,7 @@ fn with_updates(running: bool) -> Listing {
 
 fn draw_updates(t: &Theme, wide: bool, running: bool) -> AnyElement {
     let noop: agents::OnHead = std::rc::Rc::new(|_, _, _| {});
-    let extras = agents::Extras { head: Some(&noop), numbers: &[] };
+    let extras = agents::Extras { head: Some(&noop), numbers: &[], archive: None };
     agents::view(&ctx(t), wide, &with_updates(running), &State::default(), None, None, &extras)
 }
 

@@ -11,9 +11,11 @@
 //! that attaches later needs) and ends on `Command::Exit`, a signal, or when `[agent] idle_stop` finds it idle.
 
 use super::hosted::Terminal;
+use mu_agent::agent::LOCKED_REQUEST;
 use mu_base::catchup::{Catchup, Wait, Waiting};
 use mu_base::config::{MuAgent, MuNotify, NotifyKind};
-use mu_base::events::{AgentEvent, Command, Timing};
+use mu_base::events::{AgentEvent, Command, LifecycleCall, SubmitCall, Timing};
+use mu_base::lifecycle::{ActionArgs, ActionReply, LIFECYCLE_WIRE, Refusal, SESSION_ACTION, SESSION_CHANGED};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
 use mu_base::wire::{
@@ -24,9 +26,12 @@ use mu_base::wire::{
 use mu_common::paths;
 use mu_common::rpc::{Framed, Line};
 use mu_session::session::format;
+use mu_session::session::lifecycle::Store;
+use mu_session::session::list;
 use mu_session::session::listen;
 use mu_session::session::owner;
 use mu_tui::host::Host;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -34,7 +39,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 mod agent_message;
@@ -160,8 +165,8 @@ struct Server {
     socket: Option<PathBuf>,
     listener: Option<UnixListener>,
     conns: Vec<Conn>,
-    /// Highest enqueued message ID per hello client, retained even after its connections close.
-    accepted_messages: HashMap<String, u64>,
+    /// Retained even after a client's connections close.
+    receipts: Rc<RefCell<Receipts>>,
     /// One unclaimed take-back result per client, indexed by its origin across reconnects.
     queue_drafts: HashMap<u64, (u64, Option<String>)>,
     origins: HashMap<String, u64>,
@@ -189,6 +194,38 @@ struct Server {
     deferred_model: Option<String>,
     /// Connections that cannot present a particular request. Zero is the hosting terminal.
     declined: HashMap<u64, HashSet<u64>>,
+    /// The request the agent was last told waits for the user.
+    asking: Option<String>,
+}
+
+/// What became of the messages clients sent with an id, so that a resent one is not run twice.
+#[derive(Default)]
+struct Receipts {
+    /// The newest accepted id of each client.
+    accepted: HashMap<String, u64>,
+    refused: HashSet<(String, u64)>,
+    /// Messages the agent has not answered yet, and the connections to tell.
+    pending: HashMap<(String, u64), Vec<WeakUnboundedSender<String>>>,
+}
+
+impl Receipts {
+    fn answered(&self, key: &(String, u64)) -> Option<bool> {
+        if self.refused.contains(key) {
+            return Some(false);
+        }
+        self.accepted.get(&key.0).is_some_and(|&last| key.1 <= last).then_some(true)
+    }
+
+    fn answer(&mut self, key: (String, u64), accepted: bool) -> Vec<WeakUnboundedSender<String>> {
+        let waiting = self.pending.remove(&key).unwrap_or_default();
+        if accepted {
+            let last = self.accepted.entry(key.0).or_default();
+            *last = (*last).max(key.1);
+        } else {
+            self.refused.insert(key);
+        }
+        waiting
+    }
 }
 
 /// `{path}`: takes the session over for a client that has no terminal here: a `mu -p` run holding it is
@@ -248,7 +285,7 @@ impl Server {
             socket: None,
             listener: None,
             conns: Vec::new(),
-            accepted_messages: HashMap::new(),
+            receipts: Default::default(),
             queue_drafts: HashMap::new(),
             origins: HashMap::new(),
             process_token: uuid::Uuid::new_v4().to_string(),
@@ -268,7 +305,70 @@ impl Server {
             locked: false,
             deferred_model: None,
             declined: HashMap::new(),
+            asking: None,
         }
+    }
+
+    /// Tells the agent whether a request waits for the user, attended or not: waiting cancels what
+    /// was asked of the current work. A locked state waits for the user too.
+    fn sync_asking(&mut self) {
+        let asking = if self.locked {
+            Some(LOCKED_REQUEST.to_string())
+        } else {
+            self.catchup.waiting().first().map(|w| w.id.to_string())
+        };
+        if asking != self.asking {
+            self.asking.clone_from(&asking);
+            let _ = self.cmd.send(Command::Attention(asking));
+        }
+    }
+
+    /// Sends the held session's row to every client that knows about lifecycle state.
+    fn push_lifecycle(&self) {
+        let Some(path) = &self.session else { return };
+        let Some(row) = Store::new(paths::Home::from_env()).current_row(path) else { return };
+        let Ok(data) = serde_json::to_value(row) else { return };
+        let line = to_line(&AgentLine::Pushed { name: SESSION_CHANGED.into(), data });
+        for c in self.conns.iter().filter(|c| c.wire >= LIFECYCLE_WIRE) {
+            let _ = c.writer.send(line.clone());
+        }
+    }
+
+    /// `session_action` on the session held here: the agent's loop applies it.
+    fn act_here(&self, id: u64, args: serde_json::Value, out: UnboundedSender<String>) {
+        let reply = move |result| to_line(&AgentLine::HostReply { id, result });
+        let (Ok(args), Some(path)) = (serde_json::from_value::<ActionArgs>(args), self.session.clone()) else {
+            let _ = out.send(reply(Err("invalid session action".into())));
+            return;
+        };
+        let (answer, outcome) = oneshot::channel();
+        if self.locked {
+            // Whatever the record says, nothing is changed before the state is unlocked.
+            let _ = answer.send(Err(Refusal::NeedsInput));
+        } else {
+            let _ = self.cmd.send(Command::Lifecycle(Box::new(LifecycleCall { args, reply: answer })));
+        }
+        let out = out.downgrade();
+        tokio::task::spawn_local(async move {
+            let outcome = outcome.await.unwrap_or(Err(Refusal::Unavailable));
+            let row = tokio::task::spawn_blocking(move || Store::new(paths::Home::from_env()).current_row(&path))
+                .await
+                .ok()
+                .flatten();
+            let result = match (outcome, row) {
+                (Ok(()), Some(row)) => ActionReply::Done { row },
+                (Ok(()), None) => ActionReply::Refused { refusal: Refusal::Changed, row: None },
+                (Err(refusal), row) => ActionReply::Refused { refusal, row },
+            };
+            if let Some(out) = out.upgrade() {
+                let _ = out.send(reply(serde_json::to_value(result).map_err(|e| e.to_string())));
+            }
+        });
+    }
+
+    /// Whether `args` names the session this process holds.
+    fn holds(&self, args: &serde_json::Value) -> bool {
+        self.session.as_ref().is_some_and(|p| args["session"] == mu_session::session::list::id_of(p))
     }
 
     /// Binds the socket of `session` and drops the one of the session it replaces.
@@ -332,8 +432,10 @@ impl Server {
     /// too, and notifies once when it becomes so.
     fn attend(&mut self) {
         let locked = self.sealed && !mu_common::sealed::is_unlocked();
-        if locked != self.locked {
-            self.locked = locked;
+        let changed = locked != self.locked;
+        self.locked = locked;
+        self.sync_asking();
+        if changed {
             owner::set_attention(|a| a.locked = locked);
             if locked {
                 self.notify_event(NotifyKind::Locked, "locked: attach to unlock");
@@ -510,6 +612,10 @@ impl Server {
     }
 
     fn on_event(&mut self, ev: AgentEvent) -> Option<PathBuf> {
+        if matches!(ev, AgentEvent::Lifecycle) {
+            self.push_lifecycle();
+            return None;
+        }
         if matches!(ev, AgentEvent::Rewound) {
             self.refresh_rewind_snapshots();
             return None;
@@ -610,7 +716,14 @@ impl Server {
             _ => {}
         }
         match ev {
-            AgentEvent::TurnEnd { .. } => self.notify_event(NotifyKind::TurnEnd, "turn ended"),
+            AgentEvent::TurnEnd { .. } => {
+                let archived = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|p| Store::new(paths::Home::from_env()).load(p).is_ok_and(|(r, _)| r.is_archived()));
+                let summary = if archived { "turn ended (archived)" } else { "turn ended" };
+                self.notify_event(NotifyKind::TurnEnd, summary);
+            }
             AgentEvent::TurnFailed => self.notify_event(NotifyKind::TurnFailed, "turn failed"),
             AgentEvent::Woken { jobs: true, .. } => self.notify_event(NotifyKind::JobDone, "a background job finished"),
             _ => {}
@@ -620,7 +733,10 @@ impl Server {
     /// The stored conversation up to where the turn in progress began, as lines: all of it, or (`Recent`) its tail
     /// with `Earlier` first when there is more.
     fn history(&self, how: History) -> Option<Vec<String>> {
-        let loaded = format::load(self.session.as_deref()?).ok()?;
+        let path = self.session.as_deref()?;
+        let mut loaded = format::load(path).ok()?;
+        let dirs: Vec<PathBuf> = list::header_cwd(path).into_iter().chain(loaded.cwd.clone()).collect();
+        format::redact_messages(&mut loaded.messages, &dirs);
         let upto = match self.catchup.turn_base() {
             None => loaded.messages.len(),
             Some(None) => 0,
@@ -910,26 +1026,51 @@ impl Server {
                 if conn.wire < RECEIPT_WIRE {
                     return;
                 }
-                let accepted = if role != Role::Control
+                let receipt = |accepted| to_line(&AgentLine::Receipt { id, accepted });
+                if role != Role::Control
                     || conn.who.is_empty()
                     || !matches!(
                         command,
                         Command::Prompt(_) | Command::FollowUp(_) | Command::Steer(_) | Command::Interrupt(_)
-                    ) {
-                    false
-                } else if self.accepted_messages.get(&conn.who).is_some_and(|&last| id <= last) {
-                    true
-                } else {
-                    // Convert inline images just as for a bare command. Only advance after enqueue succeeds.
-                    let (command, _) = self.catchup.command_from(WireCommand::Command(command), &host);
-                    if command.is_some_and(|c| self.cmd.send(c.with_origin(Some(conn.origin))).is_ok()) {
-                        self.accepted_messages.insert(conn.who.clone(), id);
-                        true
-                    } else {
-                        false
+                    )
+                {
+                    let _ = writer.send(receipt(false));
+                    return;
+                }
+                let key = (conn.who.clone(), id);
+                {
+                    let mut receipts = self.receipts.borrow_mut();
+                    if let Some(accepted) = receipts.answered(&key) {
+                        let _ = writer.send(receipt(accepted));
+                        return;
                     }
-                };
-                let _ = writer.send(to_line(&AgentLine::Receipt { id, accepted }));
+                    if let Some(waiting) = receipts.pending.get_mut(&key) {
+                        waiting.push(writer.downgrade());
+                        return;
+                    }
+                }
+                // Convert inline images just as for a bare command.
+                let (command, _) = self.catchup.command_from(WireCommand::Command(command), &host);
+                let (reply, outcome) = oneshot::channel();
+                let sent = command.is_some_and(|command| {
+                    let call = Command::Submit(Box::new(SubmitCall { command, reply }));
+                    self.cmd.send(call.with_origin(Some(conn.origin))).is_ok()
+                });
+                if !sent {
+                    let _ = writer.send(receipt(false));
+                    return;
+                }
+                let receipts = self.receipts.clone();
+                receipts.borrow_mut().pending.insert(key.clone(), vec![writer.downgrade()]);
+                // Only what the agent admitted is acknowledged: the client keeps its draft otherwise.
+                tokio::task::spawn_local(async move {
+                    let accepted = outcome.await.unwrap_or(false);
+                    for writer in receipts.borrow_mut().answer(key, accepted) {
+                        if let Some(writer) = writer.upgrade() {
+                            let _ = writer.send(to_line(&AgentLine::Receipt { id, accepted }));
+                        }
+                    }
+                });
             }
             ClientLine::Detach => self.drop_conn(conn_id),
             ClientLine::Host { id, call, args } if call == mu_front::host::schedule::CALL => {
@@ -1045,13 +1186,22 @@ impl Server {
                     self.tunnels.remove(&(conn_id, id));
                 }
             }
+            ClientLine::Host { id, call, args }
+                if call == SESSION_ACTION
+                    && mu_base::lifecycle::call_error(&call, conn.wire, role == Role::Control).is_none()
+                    && self.holds(&args) =>
+            {
+                self.act_here(id, args, writer);
+            }
             ClientLine::Host { id, call, args } => {
                 let reply = move |result| to_line(&AgentLine::HostReply { id, result });
                 if role != Role::Control && mu_front::host::context::mutation(&call) {
                     let _ = writer.send(reply(Err("only a controlling attachment can change context trust".into())));
                     return;
                 }
-                if let Some(error) = mu_front::host::usage::wire_error(&call, conn.wire) {
+                if let Some(error) = mu_front::host::usage::wire_error(&call, conn.wire)
+                    .or_else(|| mu_base::lifecycle::call_error(&call, conn.wire, role == Role::Control))
+                {
                     let _ = writer.send(reply(Err(error)));
                     return;
                 }
@@ -1150,6 +1300,7 @@ pub async fn observe(h: Hosted) {
             },
         }
         server.declined.retain(|id, _| server.catchup.has_request(*id));
+        server.sync_asking();
     }
     if let Some(socket) = &server.socket {
         let _ = std::fs::remove_file(socket);
@@ -1481,6 +1632,50 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(data["rows"][0]["text"], "Check the workspace build");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_receipt_waits_for_the_agent_to_admit_the_message() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (cmd, mut commands) = unbounded_channel();
+                let mut server =
+                    Server::new(RemoteHost::new(HostInfo::default()), cmd, MuAgent::default(), MuNotify::default());
+                let (writer, mut reader) = unbounded_channel();
+                let hello = Hello {
+                    wire: RECEIPT_WIRE,
+                    client: "phone".into(),
+                    host: String::new(),
+                    role: Role::Control,
+                    attend: false,
+                    history: History::None,
+                    snapshot: false,
+                    history_checkpoint: None,
+                };
+                server.join(1, hello, writer, oneshot::channel().1);
+                while reader.try_recv().is_ok() {}
+                let message = |id| ClientLine::Message { id, command: Command::Prompt("hi".into()) };
+                for (id, accepted) in [(1, false), (2, true)] {
+                    server.on_line(1, message(id));
+                    // A resend while the first is unanswered runs nothing.
+                    server.on_line(1, message(id));
+                    let Command::Submit(call) = commands.try_recv().unwrap().split_origin().1 else {
+                        panic!("not a submit")
+                    };
+                    assert!(commands.try_recv().is_err() && reader.try_recv().is_err());
+                    call.reply.send(accepted).unwrap();
+                    for _ in 0..2 {
+                        let line = tokio::time::timeout(Duration::from_secs(5), reader.recv()).await.unwrap().unwrap();
+                        assert!(matches!(
+                            mu_base::wire::from_line::<AgentLine>(&line),
+                            Ok(AgentLine::Receipt { id: got, accepted: a }) if got == id && a == accepted
+                        ));
+                    }
+                }
+                server.on_line(1, message(1));
+                assert!(reader.try_recv().unwrap().contains("false") && commands.try_recv().is_err());
             })
             .await;
     }

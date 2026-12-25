@@ -33,13 +33,15 @@ impl Command {
     }
 }
 
-pub static COMMANDS: [Command; 46] = [
+pub static COMMANDS: [Command; 48] = [
     cmd("exit", "Exit mu"),
     cmd("quit", "Exit mu"),
     cmd("detach", "Leave the agent running and close this client").busy_ok(),
     cmd("reconnect", "Connect to the agent again now, without waiting out the pause").busy_ok(),
     cmd("new", "Start a new session"),
     cmd("resume", "Resume a session from this directory"),
+    cmd("archive", "Archive this session, or accept the agent's offer to [when-finished | cancel]").busy_ok(),
+    cmd("unarchive", "Return this archived session to the active ones").busy_ok(),
     cmd("cd", "Change the working directory [dir]; shows it without one").paths(),
     cmd("fork", "Continue in a copy of this session; the original stays as it is"),
     cmd("rewind", "Go back to before an earlier prompt, or to after an earlier reply"),
@@ -164,6 +166,8 @@ mod tests {
             [
                 "detach",
                 "reconnect",
+                "archive",
+                "unarchive",
                 "roles",
                 "model",
                 "modelset",

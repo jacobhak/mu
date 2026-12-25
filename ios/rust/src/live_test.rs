@@ -52,6 +52,9 @@ struct Env {
     allowed: String,
     resume: Mutex<Option<String>>,
     fresh: Mutex<Option<String>>,
+    /// Set for the lifecycle journey, which attaches and resumes any session under `home`: the file its commands
+    /// are logged to.
+    journey: Mutex<Option<PathBuf>>,
 }
 
 impl Env {
@@ -65,6 +68,32 @@ impl Env {
             .current_dir(&self.home)
             .kill_on_drop(true);
         c
+    }
+
+    /// What the journey also allows, with the directory the command changes to.
+    fn journey_args(&self, command: &str) -> Option<(Vec<String>, Option<PathBuf>)> {
+        let (dir, rest) = match command.strip_prefix("cd -- '").and_then(|c| c.split_once("' && ")) {
+            Some((dir, rest)) => (Some(PathBuf::from(dir)), rest),
+            None => (None, command),
+        };
+        // macOS names its temporary directory through a symlink, so both sides are resolved.
+        let real = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+        let inside = |p: &std::path::Path| real(p).starts_with(real(&self.home));
+        if dir.as_ref().is_some_and(|d| !inside(d)) {
+            return None;
+        }
+        let args = if let Some(id) = rest.strip_prefix("mu attach --stdio '").and_then(|r| r.strip_suffix('\'')) {
+            vec!["attach".into(), "--stdio".into(), id.to_owned()]
+        } else if rest == "mu host --stdio" {
+            vec!["host".into(), "--stdio".into()]
+        } else {
+            let path = rest.strip_prefix("mu agent --detach --mobile --owner ios --resume '")?.strip_suffix('\'')?;
+            if !inside(std::path::Path::new(path)) {
+                return None;
+            }
+            ["agent", "--detach", "--mobile", "--owner", "ios", "--resume", path].map(String::from).to_vec()
+        };
+        Some((args, dir))
     }
 
     fn args(&self, command: &str) -> Option<Vec<String>> {
@@ -147,12 +176,27 @@ impl server::Handler for Conn {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).into_owned();
-        let Some(args) = self.env.args(&command) else {
+        let log = self.env.journey.lock().unwrap().clone();
+        if let Some(log) = &log {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = writeln!(file, "{command}");
+            }
+        }
+        let known = self
+            .env
+            .args(&command)
+            .map(|args| (args, None))
+            .or_else(|| log.is_some().then(|| self.env.journey_args(&command)).flatten());
+        let Some((args, dir)) = known else {
             session.channel_failure(channel)?;
             return Ok(());
         };
         let started = std::time::Instant::now();
         let mut process = self.env.process();
+        if let Some(dir) = dir {
+            process.current_dir(dir);
+        }
         if command.starts_with("env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 ") {
             process.env("MU_MOBILE_ACTIVITY", "1").env("MU_MOBILE_PRS", "1");
         }
@@ -234,6 +278,7 @@ fn client_streams_and_reconnects_to_a_snapshot_through_ssh() {
         allowed: allowed.fingerprint(HashAlg::Sha256).to_string(),
         resume: Mutex::default(),
         fresh: Mutex::default(),
+        journey: Mutex::default(),
     };
 
     // The agent talks to a fake provider and stays up until the test ends.
@@ -462,6 +507,7 @@ pub(crate) mod real_hosts {
             allowed: allowed.fingerprint(HashAlg::Sha256).to_string(),
             resume: Mutex::default(),
             fresh: Mutex::default(),
+            journey: Mutex::default(),
         }
     }
 
@@ -526,7 +572,12 @@ pub(crate) mod real_hosts {
     }
 
     #[cfg(not(test))]
-    pub(crate) fn with_simulator_host(home: &std::path::Path, run: impl FnOnce(u16, String, String, MobileClient)) {
+    /// With `lifecycle`, a second conversation is left stored with no agent, and `run` gets `<its id>|<command log>`.
+    pub(crate) fn with_simulator_host(
+        home: &std::path::Path,
+        lifecycle: bool,
+        run: impl FnOnce(u16, String, String, Option<String>, MobileClient),
+    ) {
         let rt = runtime();
         let bin = std::env::var_os("MU_TEST_BINARY").expect("MU_TEST_BINARY");
         let client = MobileClient::new().unwrap();
@@ -543,6 +594,9 @@ pub(crate) mod real_hosts {
                     json!({"questions": [{"id": "check", "question": "Check this attachment?", "confirm": true}]}),
                 );
             }
+            if body.contains("please offer") && !body.contains("\"type\":\"tool_result\"") {
+                return tool_use("archive", json!({"action": "offer"}));
+            }
             let turn = if body.contains("and again") { "second" } else { "first" };
             ANSWER.replace("from the agent", &format!("{turn} model: {id}"))
         }));
@@ -553,10 +607,47 @@ pub(crate) mod real_hosts {
         std::fs::create_dir(&project).unwrap();
         let (mut child, _lines) = rt.block_on(agent(&mut env, &project));
         let id = env.agent.clone();
-        let (port, pin, service) = serve(&rt, Arc::new(env));
-        run(port, pin, id, client);
+        // Started after the first agent, so that lists know it as Active rather than as earlier history.
+        let dormant = lifecycle.then(|| rt.block_on(agent(&mut env, &project)));
+        let dormant_id = env.agent.clone();
+        env.agent = id.clone();
+        let log = home.join("commands.log");
+        if lifecycle {
+            *env.journey.lock().unwrap() = Some(log.clone());
+        }
+        let env = Arc::new(env);
+        let (port, pin, service) = serve(&rt, env.clone());
+        let journey = dormant.map(|(mut process, _lines)| {
+            seed(&rt, &client, port, &pin, &dormant_id);
+            rt.block_on(process.kill()).unwrap();
+            std::fs::write(&log, "").unwrap();
+            format!("{dormant_id}|{}", log.display())
+        });
+        run(port, pin, id, journey, client);
+        if lifecycle {
+            // The journey resumes it as a detached agent of its own.
+            let _ = rt.block_on(async { env.process().args(["agent", "stop", &dormant_id]).status().await });
+        }
         service.abort();
         rt.block_on(child.kill()).unwrap();
+    }
+
+    /// One turn of the conversation `id`, so that it has something to read once its agent is gone.
+    #[cfg(not(test))]
+    fn seed(rt: &tokio::runtime::Runtime, client: &MobileClient, port: u16, pin: &str, id: &str) {
+        let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(mu_testutil::wait_until(what, ready));
+        client.connect("127.0.0.1".into(), port, USER.into(), pin.into(), String::new()).unwrap();
+        client.attach(id.into(), false).unwrap();
+        wait("control of the second agent", &mut || {
+            let s = client.snapshot();
+            s.ready && s.control
+        });
+        client.prompt("Seeded dormant conversation".into()).unwrap();
+        wait("its answer", &mut || {
+            let s = client.snapshot();
+            !s.running && s.rows.iter().any(|r| r.role == "assistant")
+        });
+        client.disconnect();
     }
 
     #[test]

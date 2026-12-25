@@ -1260,6 +1260,8 @@ impl AgentView {
             | AgentEvent::Timing(_)
             | AgentEvent::Rewound
             | AgentEvent::QueueTaken { .. }
+            // The server turns it into a pushed row.
+            | AgentEvent::Lifecycle
             // Only a headless subagent run sends these, to its parent.
             | AgentEvent::ClaimCacheHead { .. }
             | AgentEvent::CacheHeadSettled { .. } => {}

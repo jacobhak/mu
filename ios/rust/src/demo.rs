@@ -61,7 +61,9 @@ impl MobileClient {
             workspace,
         });
         let connection = crate::ssh::Connection::new(client.identity.clone(), host.into(), 0, "demo".into(), pin);
-        client.state.lock().unwrap().host = Some(Arc::new(crate::Host { connection, profile: "demo".into() }));
+        let predates_lifecycle = Default::default();
+        let host = crate::Host { connection, profile: "demo".into(), predates_lifecycle };
+        client.state.lock().unwrap().host = Some(Arc::new(host));
         Ok(client)
     }
 }

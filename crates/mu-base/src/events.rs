@@ -123,6 +123,37 @@ pub enum Command {
         origin: u64,
         command: Box<Command>,
     },
+    /// In-process only: a client's `session_action` on the held session, applied in the agent's loop.
+    #[serde(skip)]
+    Lifecycle(Box<LifecycleCall>),
+    /// In-process only: the request (approval, question, review) that waits for the user, or none.
+    #[serde(skip)]
+    Attention(Option<String>),
+    /// In-process only: the first message to a conversation that was only being read.
+    #[serde(skip)]
+    Claim(Box<ClaimCall>),
+    /// In-process only: a message whose sender waits to hear whether it was accepted.
+    #[serde(skip)]
+    Submit(Box<SubmitCall>),
+}
+
+/// `reply` is false when `command` was not admitted: the sender keeps its draft.
+pub struct SubmitCall {
+    pub command: Command,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// Take the stored session `path` and send `input` there. `reply` says whether it was taken; if
+/// not, nothing was sent anywhere.
+pub struct ClaimCall {
+    pub path: PathBuf,
+    pub input: UserInput,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+pub struct LifecycleCall {
+    pub args: crate::lifecycle::ActionArgs,
+    pub reply: tokio::sync::oneshot::Sender<Result<(), crate::lifecycle::Refusal>>,
 }
 
 impl Command {
@@ -134,6 +165,7 @@ impl Command {
                 | Self::Steer(_)
                 | Self::FollowUp(_)
                 | Self::Interrupt(_)
+                | Self::Submit(_)
                 | Self::PopQueue
                 | Self::TakeNewestQueued(_)
                 | Self::ListRewind
@@ -895,6 +927,9 @@ pub enum AgentEvent {
         origin: u64,
         event: Box<AgentEvent>,
     },
+    /// In-process only: the held session's lifecycle state changed. The server pushes its row.
+    #[serde(skip)]
+    Lifecycle,
 }
 
 const COMPACTION_ERROR_PREFIX: &str = "compaction failed: ";

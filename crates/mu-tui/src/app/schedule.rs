@@ -60,7 +60,8 @@ impl App {
 
     /// Sends the prompts that came due while a turn ran. Nothing runs now, so they go out in order.
     pub(super) fn deliver_scheduled(&mut self) {
-        if self.agent.running || self.quitting {
+        // Nothing goes to the agent's session while another conversation is being read.
+        if self.agent.running || self.quitting || self.cold.is_some() {
             return;
         }
         while let Some(prompt) = self.schedule.take_due() {
