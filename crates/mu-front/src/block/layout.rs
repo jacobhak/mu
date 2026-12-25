@@ -240,14 +240,14 @@ fn frame_at(card: &Card, width: usize, bg: Option<Role>) -> (Vec<Line>, Option<u
     (out, anchor)
 }
 
-/// Footer facts joined by faint dots; failures stand out.
-fn facts(parts: &[Fact]) -> Line {
+/// Footer facts joined by faint dots.
+fn facts(parts: &[Fact], tone: Tone) -> Line {
     let mut out = Line::new();
     for (i, p) in parts.iter().enumerate() {
         if i > 0 {
             out.push(fg(" · ", Role::Line));
         }
-        out.push(fg(p.label(), p.role()));
+        out.push(fg(p.label(), if tone == Tone::Error { p.role() } else { Role::Faint }));
     }
     out
 }
@@ -300,7 +300,7 @@ fn bash_box_at(b: Bash, width: usize, bg: Option<Role>) -> (Vec<Line>, Option<us
     if let Some(t) = timeout_part(timeout) {
         footer.insert(at, t);
     }
-    let footer = (!footer.is_empty()).then(|| facts(&footer));
+    let footer = (!footer.is_empty()).then(|| facts(&footer, tone));
     frame_at(&Card { tone, title: None, sections, footer }, width, bg)
 }
 
@@ -404,11 +404,7 @@ fn text_rows(text: &str, expanded: bool, cut: usize, style: impl Fn(&str) -> (Ro
 
 fn error_rows(text: &str, limit: usize) -> Vec<Line> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut rows: Vec<Line> = lines[..lines.len().min(limit)]
-        .iter()
-        .enumerate()
-        .map(|(i, l)| vec![fg(*l, if i == 0 { Role::Err } else { Role::Muted })])
-        .collect();
+    let mut rows: Vec<Line> = lines[..lines.len().min(limit)].iter().map(|l| vec![fg(*l, Role::Muted)]).collect();
     if lines.len() > limit {
         rows.push(more(lines.len() - limit));
     }
@@ -427,17 +423,17 @@ pub fn tool(blocks: &[ToolBlock], cx: &LayoutCx) -> Vec<Line> {
     for b in blocks {
         match b {
             ToolBlock::Header { name, args, meta, failed } => {
-                let icon = if *failed { Role::Err } else { Role::Faint };
-                lines.push(header_line("●", icon, name, args, meta.as_ref(), width));
+                let icon = if *failed { "✗" } else { "●" };
+                lines.push(header_line(icon, Role::Faint, name, args, meta.as_ref(), width));
             }
-            ToolBlock::Bash { command, output, tone, facts, timeout } => lines.extend(bash_box(
+            ToolBlock::Bash { command, output, facts, timeout, .. } => lines.extend(bash_box(
                 Bash {
                     command,
                     timeout: *timeout,
                     output,
                     expanded,
                     tail: cx.limits.bash_tail,
-                    tone: *tone,
+                    tone: Tone::Success,
                     footer: facts.clone(),
                 },
                 width,
@@ -448,7 +444,7 @@ pub fn tool(blocks: &[ToolBlock], cx: &LayoutCx) -> Vec<Line> {
             ToolBlock::BashBackground { .. } => {}
             ToolBlock::Error { text } => {
                 let card = Card {
-                    tone: Tone::Error,
+                    tone: Tone::Success,
                     title: None,
                     sections: vec![Section { label: None, rows: error_rows(text, cx.limits.error_lines) }],
                     footer: None,
@@ -694,7 +690,7 @@ fn streaming(name: &str, args: &Value, cx: &LayoutCx) -> Vec<Line> {
         };
         vec![fg(*l, role)]
     }));
-    let footer = footer.then(|| facts(&[Fact::Lines(lines.len())]));
+    let footer = footer.then(|| facts(&[Fact::Lines(lines.len())], Tone::Pending));
     out.extend(frame(
         &Card { tone: Tone::Pending, title: None, sections: vec![Section { label: None, rows }], footer },
         width,

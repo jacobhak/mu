@@ -283,11 +283,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
             default: "info.circle"
             }
         }
-        let tint: UIColor = switch severity {
-        case .error: .themeRed
-        case .warn: .themeOrange
-        case .ok: run.status == .running ? (palette?.accent.color ?? .tintColor) : secondary
-        }
+        let tint: UIColor = run.status == .running ? (palette?.accent.color ?? .tintColor) : secondary
         statusIcon.image = UIImage(systemName: symbol)
         statusIcon.tintColor = tint
         let state = run.facts
