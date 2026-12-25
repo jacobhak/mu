@@ -82,9 +82,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// Set by the workspace: this pane was touched, and what it shows changed.
     var onFocus: (() -> Void)?
     var onState: ((PaneState) -> Void)?
-    var onPrSummary: ((PullRequestRow) -> Void)? {
-        didSet { prChip.onSummary = onPrSummary }
-    }
     var onWorkspaceCommand: ((SessionNativeAlias, UIViewController) -> Void)?
     /// This conversation was just archived with nothing unsent; `true` when the workspace left for the list.
     var onArchived: ((SessionRow) -> Bool)?
@@ -167,7 +164,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var submissions = 0
     private var commands = 0
     private let progressButton = UIButton(type: .system)
-    private let prChip = PullRequestChip()
+    private let prChip: PullRequestChip
     private lazy var terminalEntry = TerminalEntry(model: model) { [weak self] in self }
     private weak var todoSheet: TodoViewController?
     private let emptyLabel = UILabel.themed()
@@ -274,13 +271,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     init(
-        agent: Agent, model: SessionModel, smoke: Bool, drafts: DraftStore,
+        agent: Agent, model: SessionModel, smoke: Bool, drafts: DraftStore, prBadges: PrBadges,
         reading: ReadingAnchor? = nil, saveReading: @escaping (ReadingAnchor) -> Void = { _ in }
     ) {
         self.drafts = drafts
         self.reading = reading
         self.saveReading = saveReading
         self.agent = agent
+        prChip = PullRequestChip(badges: prBadges)
         self.model = model
         self.smoke = smoke
         super.init(nibName: nil, bundle: nil)

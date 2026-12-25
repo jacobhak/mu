@@ -26,6 +26,27 @@ struct LinkedPrBadge {
     var label: String { "Pull request \(link.number), \(state?.text.lowercased() ?? "status unknown")" }
 }
 
+@MainActor
+final class PrBadges {
+    private var states: [String: (time: TimeInterval, state: PrPart)] = [:]
+    fileprivate let chips = NSHashTable<PullRequestChip>.weakObjects()
+    var onChange: (() -> Void)?
+
+    func badge(for link: PrLinkRow) -> LinkedPrBadge {
+        LinkedPrBadge(link: link, state: states[link.badgeKey]?.state)
+    }
+
+    // List and detail requests can finish in either order. Compare their start times.
+    func update(_ rows: [PullRequestRow], started: TimeInterval, replacingList: Bool = false) {
+        if replacingList { states = states.filter { $0.value.time > started } }
+        for row in rows where (states[row.badgeKey]?.time ?? 0) <= started {
+            states[row.badgeKey] = (started, row.badge)
+        }
+        for chip in chips.allObjects { chip.draw() }
+        onChange?()
+    }
+}
+
 /// Coalesce rapid turn completions without losing the last refresh.
 @MainActor
 final class PrRefresh {
@@ -51,17 +72,18 @@ final class PrRefresh {
 /// Long press offers the other linked pull requests.
 final class PullRequestChip: UIButton {
     var open: ((PrLinkRow) -> Void)?
-    var onSummary: ((PullRequestRow) -> Void)?
+    private let badges: PrBadges
     private var links: [PrLinkRow] = []
-    private var prState: PrPart?
     private let refresh = PrRefresh()
     private var needsRead = true
     private var running = false
     private var request = 0
     private var source: (client: MobileClient, scope: String)?
 
-    init() {
+    init(badges: PrBadges) {
+        self.badges = badges
         super.init(frame: .zero)
+        badges.chips.add(self)
         accessibilityIdentifier = "sessionPrChip"
         isHidden = true
         addAction(UIAction { [weak self] _ in
@@ -86,7 +108,6 @@ final class PullRequestChip: UIButton {
         running = now
         if found != self.links {
             if found.last != self.links.last {
-                prState = nil
                 needsRead = true
                 request += 1
             }
@@ -110,21 +131,25 @@ final class PullRequestChip: UIButton {
         guard let link = links.last, let source else { return }
         request += 1
         let asked = request
+        let started = ProcessInfo.processInfo.systemUptime
         let (repo, number) = (link.repo, link.number)
         SettingsHost(client: source.client, scope: source.scope).load({
-            try $0.githubPullRequest(repo: repo, number: number).summary
+            var summary = try $0.githubPullRequest(repo: repo, number: number).summary
+            #if DEBUG
+            if source.scope == "sample", UserDefaults.standard.bool(forKey: "MuSamplePendingChecks") {
+                summary.checks = .pending
+            }
+            #endif
+            return summary
         }) { [weak self] result in
-            guard let self, asked == request else { return }
-            let summary = try? result.get()
-            prState = summary?.badge
-            if let summary { onSummary?(summary) }
-            draw()
+            guard let self, asked == request, case .success(let summary) = result else { return }
+            badges.update([summary], started: started)
         }
     }
 
-    private func draw() {
+    fileprivate func draw() {
         guard let link = links.last else { return }
-        let badge = LinkedPrBadge(link: link, state: prState)
+        let badge = badges.badge(for: link)
         var configuration = UIButton.Configuration.themedGray()
         configuration.title = badge.title
         configuration.image = UIImage(systemName: badge.symbol)

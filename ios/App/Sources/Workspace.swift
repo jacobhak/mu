@@ -189,6 +189,7 @@ final class WorkspaceViewController: UIViewController {
         let drafts = drafts
         let session = SessionViewController(
             agent: agent, model: model, smoke: smoke, drafts: drafts,
+            prBadges: agentsList?.prBadges ?? PrBadges(),
             reading: drafts.reading(key), saveReading: { drafts.setReading($0, for: key) })
         session.title = agent.displayTitle
         let pane = Pane(model: model, session: session)
@@ -196,7 +197,6 @@ final class WorkspaceViewController: UIViewController {
             guard let self, let pane, let index = self.panes.firstIndex(where: { $0 === pane }) else { return }
             self.focus(index, fromTouch: true)
         }
-        session.onPrSummary = { [weak self] row in self?.agentsList?.updatePullRequest(row) }
         session.onWorkspaceCommand = { [weak self] alias, presenter in
             guard let self else { return }
             switch alias {
