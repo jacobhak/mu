@@ -9,10 +9,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::app::HistoryRender;
 use crate::host::sessions::{AttachTarget, Live, LiveArgs, TailArgs, TailDelta};
 use crate::keymap::{self, Keymap, KeymapExt as _};
 use crate::panels::reply::rule;
-use crate::panels::session_view;
 use crate::panels::sessions_tab::{self, Row};
 use crate::text::line::{self, Line, dim, span};
 use crate::text::{accent, pad, wrap};
@@ -138,8 +138,10 @@ pub struct JobsPanel {
     confirm_kill_all: bool,
     /// What the last action did, shown in place of the key line until the next key.
     status: Option<String>,
-    /// The newest output of each bash job, as the app last sent it.
-    outputs: HashMap<String, String>,
+    /// The newest output of each bash job, as the app last sent it, with the version it got.
+    outputs: HashMap<String, (u64, String)>,
+    /// The last version given to an output.
+    output_version: u64,
     /// Reads the panel waits to have made, taken by the app after each key and tick.
     wants: Vec<Want>,
     /// The list of live sessions was asked for and has not come back.
@@ -156,6 +158,8 @@ struct Followed {
     cost: f64,
     tokens: u64,
     caught_up: bool,
+    /// How many times the file was read from the start again.
+    resets: u64,
     /// A read was asked for and has not come back.
     asked: bool,
 }
@@ -171,6 +175,7 @@ impl Followed {
             cost: 0.0,
             tokens: 0,
             caught_up: false,
+            resets: 0,
             asked: false,
         }
     }
@@ -216,7 +221,7 @@ impl Followed {
             return;
         }
         if d.reset {
-            *self = Self::new(std::mem::take(&mut self.path), self.keep);
+            *self = Self { resets: self.resets + 1, ..Self::new(std::mem::take(&mut self.path), self.keep) };
         }
         for m in d.messages {
             self.messages.push(m);
@@ -272,6 +277,14 @@ struct Confirm {
     label: String,
 }
 
+/// A transcript's renderer, and what it has to be started again for.
+struct History {
+    render: HistoryRender,
+    width: usize,
+    resets: u64,
+    dropped: usize,
+}
+
 /// The full-height view of one thing: a subagent's session transcript, another session's, or a bash
 /// job's output.
 struct View {
@@ -286,6 +299,8 @@ struct View {
     lines: Vec<Line>,
     /// What `lines` was drawn from (a content id) and at which width.
     built: Option<(u64, usize)>,
+    /// What draws a transcript's `lines`, kept while messages are only appended.
+    history: Option<Box<History>>,
     top: usize,
     follow: bool,
     /// From the last render, for scrolling.
@@ -300,39 +315,56 @@ impl View {
         self.follow = self.top == self.max_top;
     }
 
-    fn build(&mut self, width: usize, output: Option<&str>, home: Option<&str>) {
-        let content = match (&self.tail, output) {
-            (Some(t), _) => (((t.messages().len() + t.dropped()) as u64) << 1) | u64::from(t.caught_up()),
-            (None, o) => {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                o.hash(&mut h);
-                h.finish()
-            }
+    fn build(&mut self, width: usize, output: Option<(u64, &str)>, home: Option<&str>) {
+        let content = match &self.tail {
+            Some(t) => (((t.messages().len() + t.dropped()) as u64) << 1) | u64::from(t.caught_up()),
+            None => output.map_or(0, |(version, _)| version),
         };
-        if self.built == Some((content, width)) {
+        let current = match (&self.tail, &self.history) {
+            (Some(t), Some(h)) => {
+                h.width == width
+                    && h.resets == t.resets
+                    && h.dropped == t.dropped()
+                    && h.render.rendered() <= t.messages().len()
+            }
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if current && self.built == Some((content, width)) {
             return;
         }
         self.built = Some((content, width));
-        let mut l: Vec<Line> = Vec::new();
         match &self.tail {
             Some(t) => {
-                if t.dropped() > 0 {
-                    l.push(line::styled(format!("  … {} earlier messages not shown", t.dropped()), |_| dim()));
+                if !current {
+                    self.lines.clear();
+                    if t.dropped() > 0 {
+                        let earlier = format!("  … {} earlier messages not shown", t.dropped());
+                        self.lines.push(line::styled(earlier, |_| dim()));
+                    }
+                    self.history = None;
                 }
-                l.extend(session_view::lines(t.messages(), width, home));
+                let at = self.lines.len();
+                let h = self.history.get_or_insert_with(|| {
+                    Box::new(History {
+                        render: HistoryRender::new(width, home, at),
+                        width,
+                        resets: t.resets,
+                        dropped: t.dropped(),
+                    })
+                });
+                h.render.update(t.messages(), &mut self.lines);
             }
-            None => l.extend(output_lines(output.unwrap_or(""), width)),
+            None => self.lines = output_lines(output.map_or("", |(_, o)| o), width),
         }
-        if l.is_empty() {
+        if self.lines.is_empty() {
             let why = match &self.tail {
                 Some(t) if !t.caught_up() => "  waiting for the session file…",
                 Some(_) => "  nothing yet",
                 None => "  no output yet",
             };
-            l.push(line::styled(why, |_| dim()));
+            self.lines.push(line::styled(why, |_| dim()));
         }
-        self.lines = l;
     }
 }
 
@@ -362,6 +394,7 @@ impl JobsPanel {
             confirm_kill_all: false,
             status: None,
             outputs: HashMap::new(),
+            output_version: 0,
             wants: Vec::new(),
             live_asked: false,
         }
@@ -380,7 +413,9 @@ impl JobsPanel {
 
     /// Starts with the output the app already has for its bash jobs.
     pub fn with_outputs(mut self, outputs: HashMap<String, String>) -> Self {
-        self.outputs = outputs;
+        for (id, out) in outputs {
+            self.set_output(&id, &out);
+        }
         self
     }
 
@@ -400,7 +435,11 @@ impl JobsPanel {
 
     /// The newest output of a bash job.
     pub fn set_output(&mut self, id: &str, tail: &str) {
-        self.outputs.insert(id.to_string(), tail.to_string());
+        if self.outputs.get(id).is_some_and(|(_, old)| old == tail) {
+            return;
+        }
+        self.output_version += 1;
+        self.outputs.insert(id.to_string(), (self.output_version, tail.to_string()));
     }
 
     /// A fresh snapshot: the selection stays on the same job when it is still there.
@@ -576,6 +615,7 @@ impl JobsPanel {
             polled: None,
             lines: Vec::new(),
             built: None,
+            history: None,
             top: 0,
             follow: true,
             max_top: 0,
@@ -960,7 +1000,7 @@ impl JobsPanel {
             .filter(|v| v.label.is_none())
             .and_then(|v| self.jobs.iter().find(|j| j.name == v.name))
             .cloned();
-        let output = self.view.as_ref().and_then(|v| self.outputs.get(&v.name)).map(String::as_str);
+        let output = self.view.as_ref().and_then(|v| self.outputs.get(&v.name)).map(|(v, o)| (*v, o.as_str()));
         let home = self.home.as_deref().filter(|h| !h.is_empty());
         let Some(v) = self.view.as_mut() else { return (Vec::new(), (0, 0)) };
         let mut frame = Frame::default();
@@ -1593,6 +1633,50 @@ mod tests {
         assert!(text(&mut p, 80, 20)[0].starts_with("── b ·"));
         p.set_jobs(vec![]);
         assert!(text(&mut p, 80, 20).iter().any(|r| r.contains("no background jobs")));
+    }
+
+    #[test]
+    fn a_transcript_is_extended_in_place_and_redrawn_after_a_width_change_or_reset() {
+        let message = |t: &str| {
+            use serde::Deserialize as _;
+            Message::deserialize(serde_json::json!({"role":"user","content":t,"timestamp":1})).unwrap()
+        };
+        let delta = |from, offset, reset, texts: &[&str]| TailDelta {
+            from,
+            offset,
+            reset,
+            caught_up: true,
+            messages: texts.iter().map(|t| message(t)).collect(),
+            ..Default::default()
+        };
+        let shown = |v: &View| v.lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        let tail = Followed::new(PathBuf::from("s.jsonl"), VIEW_KEEP);
+        let mut v = JobsPanel::new_view("a".into(), None, Some(tail));
+        v.tail.as_mut().unwrap().take(delta(0, 1, false, &["first"]));
+        v.build(80, None, None);
+        v.lines[0] = line::styled("kept", |_| dim());
+
+        v.tail.as_mut().unwrap().take(delta(1, 2, false, &["second"]));
+        v.build(80, None, None);
+        assert!(shown(&v).starts_with("kept") && shown(&v).contains("second"), "{}", shown(&v));
+
+        v.build(60, None, None);
+        assert!(shown(&v).contains("first") && !shown(&v).contains("kept"), "{}", shown(&v));
+
+        v.tail.as_mut().unwrap().take(delta(2, 3, true, &["other", "file"]));
+        v.build(60, None, None);
+        assert!(shown(&v).contains("other") && !shown(&v).contains("first"), "{}", shown(&v));
+    }
+
+    #[test]
+    fn an_output_sent_again_unchanged_keeps_its_version() {
+        let mut p = JobsPanel::new(vec![]);
+        p.set_output("b", "one");
+        let version = p.outputs["b"].0;
+        p.set_output("b", "one");
+        assert_eq!(p.outputs["b"].0, version);
+        p.set_output("b", "two");
+        assert_ne!(p.outputs["b"].0, version);
     }
 
     fn bash_job(name: &str, state: SubagentState) -> SubagentStatus {

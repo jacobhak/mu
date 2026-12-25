@@ -701,7 +701,7 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
         if !needed {
             continue;
         }
-        let Some(v) = read_at(&mut rd, e.offset) else { continue };
+        let Some(mut v) = read_at(&mut rd, e.offset) else { continue };
         let id = || e.id.clone();
         match e.kind.as_str() {
             "message" => {
@@ -709,7 +709,8 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                 if v["message"]["role"] == "system" {
                     continue;
                 }
-                let Ok(m) = serde_json::from_value::<Message>(v["message"].clone()) else {
+                let message = v.get_mut("message").map(Value::take).unwrap_or_default();
+                let Ok(m) = serde_json::from_value::<Message>(message) else {
                     loaded.warnings.push(format!("skipped unparseable message entry {}", e.id));
                     continue;
                 };
@@ -725,9 +726,9 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                 }
             }
             "custom_message" => {
-                let text = match &v["content"] {
-                    Value::String(s) => s.clone(),
-                    Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                let text = match v.get_mut("content").map(Value::take) {
+                    Some(Value::String(s)) => s,
+                    Some(Value::Array(a)) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
                     _ => continue,
                 };
                 loaded.entry_ids.push(id());
@@ -744,27 +745,29 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
             "thinking_level_change" => loaded.thinking = v["thinkingLevel"].as_str().map(String::from),
             "title_change" => loaded.title = v["title"].as_str().filter(|t| !t.is_empty()).map(String::from),
             "mode_change" => {
-                loaded.mode = Some((v["mode"].as_str().unwrap_or("none").into(), v["data"].clone()));
+                let data = v.get_mut("data").map(Value::take).unwrap_or_default();
+                loaded.mode = Some((v["mode"].as_str().unwrap_or("none").into(), data));
             }
             "custom" => {
+                let data = v.get_mut("data").map(Value::take).unwrap_or_default();
                 if e.model_chain {
-                    loaded.model_chain = Some(v["data"].clone());
-                    if let Some(model) = v["data"]["committed_model"].as_str() {
+                    if let Some(model) = data["committed_model"].as_str() {
                         loaded.model = Some(model.to_string());
                     }
+                    loaded.model_chain = Some(data);
                 } else if e.review_base {
-                    loaded.review_base = Some(v["data"].clone());
+                    loaded.review_base = Some(data);
                 } else if e.claude_runtime {
-                    loaded.claude_runtime = Some(v["data"].clone());
+                    loaded.claude_runtime = Some(data);
                 } else if e.antigravity_runtime {
-                    loaded.antigravity_runtime = Some(v["data"].clone());
+                    loaded.antigravity_runtime = Some(data);
                 } else if e.codex_runtime {
-                    loaded.codex_runtime = Some(v["data"].clone());
+                    loaded.codex_runtime = Some(data);
                 } else if e.tool_arm {
-                    loaded.tool_arm = v["data"]["arm"].as_str().map(String::from);
+                    loaded.tool_arm = data["arm"].as_str().map(String::from);
                 } else if e.cwd_change {
-                    loaded.cwd = v["data"]["cwd"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
-                } else if let (Some(p), Some(c)) = (v["data"]["plugin"].as_str(), v["data"]["context"].as_str()) {
+                    loaded.cwd = data["cwd"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
+                } else if let (Some(p), Some(c)) = (data["plugin"].as_str(), data["context"].as_str()) {
                     loaded.plugin_context.insert(p.into(), c.into());
                 }
             }

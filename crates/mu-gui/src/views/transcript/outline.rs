@@ -9,6 +9,7 @@ use mu_front::agent_view::AgentView;
 use mu_front::block::parts::{job_secs, run_time};
 use mu_front::block::{Block, BlockId, Entry, JobBlock, Key, NoticeTone, ToolBlock};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -93,6 +94,10 @@ struct Node {
     call_failures: usize,
     running: bool,
     live: Vec<LiveJob>,
+    /// Set by `gather`: the subtree's runs of `Subtrees::sources` and `Subtrees::rows`.
+    sources: Range<usize>,
+    below: Range<usize>,
+    holds_reader: bool,
 }
 
 impl Node {
@@ -115,6 +120,9 @@ impl Node {
             call_failures: 0,
             running: false,
             live: Vec::new(),
+            sources: 0..0,
+            below: 0..0,
+            holds_reader: false,
         }
     }
 
@@ -298,6 +306,9 @@ impl Node {
             call_failures,
             running,
             live,
+            sources: 0..0,
+            below: 0..0,
+            holds_reader: false,
         }
     }
 }
@@ -389,8 +400,9 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
                 }));
                 let rows: Vec<_> = chunks.map(|e| (e.id, e.generation)).collect();
                 let shown = v.thinking_default();
-                let mut node = Node::new(What::Thoughts { rows: rows.clone(), shown });
-                node.own = rows.iter().map(|(id, _)| *id).collect();
+                let own = rows.iter().map(|(id, _)| *id).collect();
+                let mut node = Node::new(What::Thoughts { rows, shown });
+                node.own = own;
                 node.row = Some(RowId::block(e.id));
                 node.detail = (!shown).then_some(e.fold.expanded());
                 node.has_open_detail = !shown && e.fold.expanded();
@@ -405,7 +417,7 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
         }
     }
     if v.stream.thinking_active() {
-        let mut node = Node::new(What::Thinking(v.stream.live_gen(), v.thinking_default()));
+        let mut node = Node::new(What::Thinking(v.stream.thinking_gen(), v.thinking_default()));
         node.running = true;
         nodes.push(node);
     }
@@ -580,31 +592,41 @@ fn explore_label(rows: &[Node]) -> String {
     }
 }
 
-fn descendants(node: &Node, sources: &mut Vec<BlockId>, rows: &mut Vec<RowId>) {
-    sources.extend(&node.own);
-    for child in &node.children {
-        rows.extend(child.row);
-        descendants(child, sources, rows);
+/// Preorder, so every node's subtree is one contiguous run of each list.
+#[derive(Default)]
+struct Subtrees {
+    selected: HashSet<BlockId>,
+    sources: Vec<BlockId>,
+    rows: Vec<RowId>,
+}
+
+fn gather(node: &mut Node, st: &TranscriptState, all: &mut Subtrees) {
+    let sources = all.sources.len();
+    let below = all.rows.len();
+    all.sources.extend(&node.own);
+    node.holds_reader = node.own.iter().any(|id| all.selected.contains(id));
+    for child in &mut node.children {
+        all.rows.extend(child.row);
+        gather(child, st, all);
+        node.holds_reader |=
+            child.holds_reader || child.row.is_some_and(|row| st.cursor == Some(row) || st.scroll_anchor == Some(row));
     }
+    node.sources = sources..all.sources.len();
+    node.below = below..all.rows.len();
 }
 
 fn flatten(
     node: Node,
     st: &TranscriptState,
+    subtrees: &Subtrees,
     ancestors: &mut Vec<RowId>,
     all: bool,
     out: &mut Vec<UnitKey>,
     prev: &mut Option<bool>,
 ) {
-    let mut sources = Vec::new();
-    let mut hidden = Vec::new();
-    descendants(&node, &mut sources, &mut hidden);
     let group = matches!(node.what, What::Group(_));
     let expanded = if group && !node.children.is_empty() {
-        let keep = node.has_open_detail
-            || st.cursor.is_some_and(|row| hidden.contains(&row))
-            || st.scroll_anchor.is_some_and(|row| hidden.contains(&row))
-            || st.selected.iter().any(|row| sources.contains(&row.anchor));
+        let keep = node.has_open_detail || node.holds_reader;
         let explicit = node.row.and_then(|row| st.folds.get(&row)).copied();
         let default_open = st.depth != FoldDepth::Compact || keep;
         Some(node.required || explicit.unwrap_or(default_open))
@@ -640,18 +662,18 @@ fn flatten(
         row,
         prompt: node.prompt,
         own: node.own.into(),
-        sources: sources.into(),
-        ancestors: ancestors.clone().into(),
+        sources: Rc::from(&subtrees.sources[node.sources]),
+        ancestors: ancestors.as_slice().into(),
         expanded,
         required: node.required,
         summary,
-        hidden: if expanded == Some(false) { hidden.into() } else { Rc::from([]) },
+        hidden: if expanded == Some(false) { Rc::from(&subtrees.rows[node.below]) } else { Rc::from([]) },
         live: node.live.into(),
     });
     if all || expanded == Some(true) {
         ancestors.extend(row);
         for child in node.children {
-            flatten(child, st, ancestors, all, out, prev);
+            flatten(child, st, subtrees, ancestors, all, out, prev);
         }
         if row.is_some() {
             ancestors.pop();
@@ -659,13 +681,22 @@ fn flatten(
     }
 }
 
-pub(super) fn project(v: &AgentView, st: &TranscriptState, all: bool) -> Vec<UnitKey> {
+fn units(mut roots: Vec<Node>, st: &TranscriptState, all: bool) -> Vec<UnitKey> {
+    let mut subtrees = Subtrees { selected: st.selected.iter().map(|row| row.anchor).collect(), ..Default::default() };
+    for n in &mut roots {
+        gather(n, st, &mut subtrees);
+    }
     let mut out = Vec::new();
+    let mut ancestors = Vec::new();
     let mut prev = None;
-    for n in outline(v, st) {
-        flatten(n, st, &mut Vec::new(), all, &mut out, &mut prev);
+    for n in roots {
+        flatten(n, st, &subtrees, &mut ancestors, all, &mut out, &mut prev);
     }
     out
+}
+
+pub(super) fn project(v: &AgentView, st: &TranscriptState, all: bool) -> Vec<UnitKey> {
+    units(outline(v, st), st, all)
 }
 
 #[cfg(test)]
@@ -992,6 +1023,110 @@ mod tests {
             }
             other => panic!("expected running Work group, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn nested_groups_carry_their_whole_subtree_and_open_around_the_reader() {
+        let mut v = AgentView::new(false, false);
+        let read = |v: &mut AgentView, name| call(v, name, "read", json!({"path":name}), ToolOutput::ok("x\ntext"));
+        let a = read(&mut v, "a");
+        let b = read(&mut v, "b");
+        let c = call(&mut v, "c", "bash", json!({"command":"make"}), ToolOutput::ok("ok"));
+        let d = read(&mut v, "d");
+        let e = read(&mut v, "e");
+        let [ra, rb, rc, rd, re] = [a, b, c, d, e].map(RowId::block);
+        let work = RowId { anchor: a, kind: RowKind::Work };
+        let first = RowId { anchor: a, kind: RowKind::Explore };
+        let second = RowId { anchor: d, kind: RowKind::Explore };
+
+        let mut st = TranscriptState::default();
+        let tree = all_keys(&v, &st);
+        type ExpectedRow<'a> = (RowId, &'a [BlockId], &'a [RowId], &'a [RowId]);
+        let expected: [ExpectedRow<'_>; 8] = [
+            (work, &[a, b, c, d, e], &[first, ra, rb, rc, second, rd, re], &[]),
+            (first, &[a, b], &[ra, rb], &[work]),
+            (ra, &[a], &[], &[work, first]),
+            (rb, &[b], &[], &[work, first]),
+            (rc, &[c], &[], &[work]),
+            (second, &[d, e], &[rd, re], &[work]),
+            (rd, &[d], &[], &[work, second]),
+            (re, &[e], &[], &[work, second]),
+        ];
+        assert_eq!(tree.len(), expected.len());
+        for (key, (row, sources, hidden, ancestors)) in tree.iter().zip(expected) {
+            assert_eq!(key.row(), Some(row));
+            assert_eq!(key.sources(), sources);
+            assert_eq!(&key.ancestors[..], ancestors);
+            if row.kind == RowKind::Block {
+                assert_ne!(key.expanded(), Some(true));
+            } else {
+                assert_eq!(key.expanded(), Some(false));
+                assert_eq!(&key.hidden[..], hidden);
+            }
+        }
+
+        let open = |st: &TranscriptState| {
+            all_keys(&v, st).iter().filter(|k| k.expanded() == Some(true)).filter_map(UnitKey::row).collect::<Vec<_>>()
+        };
+        st.cursor = Some(rb);
+        assert_eq!(open(&st), [work, first]);
+        st.cursor = Some(first);
+        assert_eq!(open(&st), [work]);
+        st.cursor = None;
+        st.scroll_anchor = Some(re);
+        assert_eq!(open(&st), [work, second]);
+        st.scroll_anchor = None;
+        st.selected = Rc::new(HashSet::from([rd]));
+        assert_eq!(open(&st), [work, second]);
+    }
+
+    #[test]
+    fn a_deep_outline_keeps_every_subtree_in_order() {
+        const DEPTH: usize = 200;
+        let mut v = AgentView::new(false, false);
+        let ids: Vec<_> = (0..=DEPTH).map(|i| v.push_block(Block::prose(i.to_string(), true))).collect();
+        let leaf = |id| {
+            let mut node = Node::new(What::Prose(v.stream.live_gen()));
+            node.row = Some(RowId::block(id));
+            node.own.push(id);
+            node
+        };
+        let group = |i: usize| RowId { anchor: ids[i], kind: RowKind::Work };
+        let mut root = leaf(ids[DEPTH]);
+        for i in (0..DEPTH).rev() {
+            root = Node::group(group(i), String::new(), String::new(), vec![leaf(ids[i]), root]);
+        }
+        let st = TranscriptState { cursor: Some(RowId::block(ids[DEPTH])), ..Default::default() };
+        let open = units(vec![root], &st, false);
+        assert_eq!(open.len(), 2 * DEPTH + 1);
+        for i in 0..DEPTH {
+            let key = &open[2 * i];
+            assert_eq!(key.row(), Some(group(i)));
+            assert_eq!(key.expanded(), Some(true));
+            assert_eq!(key.sources(), ids[i..]);
+            assert!(key.hidden.is_empty());
+            assert_eq!(key.ancestors.len(), i);
+            assert_eq!(open[2 * i + 1].sources(), [ids[i]]);
+        }
+        assert_eq!(open.last().unwrap().row(), Some(RowId::block(ids[DEPTH])));
+
+        let mut root = leaf(ids[DEPTH]);
+        for i in (0..DEPTH).rev() {
+            root = Node::group(group(i), String::new(), String::new(), vec![leaf(ids[i]), root]);
+        }
+        let closed = units(vec![root], &TranscriptState::default(), false);
+        assert_eq!(closed.len(), 1);
+        let mut hidden = Vec::new();
+        for (i, &id) in ids.iter().enumerate().take(DEPTH) {
+            if i > 0 {
+                hidden.push(group(i));
+            }
+            hidden.push(RowId::block(id));
+        }
+        hidden.push(RowId::block(ids[DEPTH]));
+        assert_eq!(closed[0].expanded(), Some(false));
+        assert_eq!(closed[0].sources(), ids);
+        assert_eq!(&closed[0].hidden[..], hidden);
     }
 
     #[test]

@@ -41,6 +41,36 @@ private final class FloatingDock: UIStackView {
     }
 }
 
+/// Slows polling while a session has nothing to say.
+struct PollBackoff {
+    /// Unchanged polls before the interval starts to grow.
+    static let grace = 10
+    static let ceiling: TimeInterval = 2.4
+    private var unchanged = 0
+
+    mutating func reset() { unchanged = 0 }
+    mutating func idled() { unchanged = min(unchanged + 1, Self.grace + 16) }
+
+    func interval(base: TimeInterval) -> TimeInterval {
+        guard unchanged > Self.grace else { return base }
+        return min(base * pow(1.5, Double(unchanged - Self.grace)), max(base, Self.ceiling))
+    }
+
+    #if DEBUG
+    static func smokeFailure() -> String? {
+        var backoff = PollBackoff()
+        for _ in 0..<grace { backoff.idled() }
+        guard backoff.interval(base: 0.3) == 0.3 else { return "polling slowed within its grace" }
+        backoff.idled()
+        guard backoff.interval(base: 0.3) > 0.3 else { return "idle polling did not slow" }
+        for _ in 0..<100 { backoff.idled() }
+        guard backoff.interval(base: 0.3) == ceiling, backoff.interval(base: 5) == 5 else { return "wrong idle poll limit" }
+        backoff.reset()
+        return backoff.interval(base: 0.3) == 0.3 ? nil : "polling stayed slow after a change"
+    }
+    #endif
+}
+
 final class SessionViewController: UIViewController, UITableViewDataSource, UITextViewDelegate,
     PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate,
     UIDocumentPickerDelegate, UITableViewDelegate, UIGestureRecognizerDelegate
@@ -60,10 +90,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// An unfocused or hidden pane polls less often.
     var pollInterval: TimeInterval = 0.3 {
         didSet {
-            guard pollInterval != oldValue, timer != nil else { return }
-            scheduleTimer()
+            guard pollInterval != oldValue else { return }
+            backoff.reset()
+            if timer != nil { scheduleTimer() }
         }
     }
+    private var backoff = PollBackoff()
 
     private var rows: [Row] = [] {
         didSet { rowRevision += 1 }
@@ -1040,7 +1072,25 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func scheduleTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in self?.poll() }
+        timer = Timer.scheduledTimer(withTimeInterval: backoff.interval(base: pollInterval), repeats: true) { [weak self] _ in
+            self?.poll()
+        }
+    }
+
+    /// Something is happening or is about to: poll at full rate again.
+    private func wake() { updateBackoff { $0.reset() } }
+
+    private func updateBackoff(_ change: (inout PollBackoff) -> Void) {
+        let before = backoff.interval(base: pollInterval)
+        change(&backoff)
+        if timer != nil, backoff.interval(base: pollInterval) != before { scheduleTimer() }
+    }
+
+    /// Nothing is running or awaited here, and no sheet that can act on the session is up.
+    private var quiescent: Bool {
+        guard let s = snap, s.ready, cached == nil, presentedViewController == nil else { return false }
+        return !s.running && !s.compacting && !s.sending && !s.reconnecting && !s.jobDetails.contains(where: \.isActive)
+            && !interrupting && !loadingEarlier && loadingResults.isEmpty && submissions == 0 && commands == 0
     }
 
     private func stopPolling() {
@@ -1050,6 +1100,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         timer = nil
         polling = false
         pollGeneration += 1
+        backoff.reset()
     }
 
     private func poll(linkChanged: Bool = false) {
@@ -1062,7 +1113,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         model.changedSnapshot(from: rows) { [weak self] s, change in
             guard let self, self.pollGeneration == generation else { return }
             self.polling = false
-            guard !self.detached, let s else { return }
+            guard !self.detached else { return }
+            guard let s else {
+                if !linkChanged, self.quiescent { self.updateBackoff { $0.idled() } } else { self.wake() }
+                return
+            }
+            self.wake()
             // A link change can start a second poll before the first result is applied.
             self.apply(s, change: revision == self.rowRevision ? change : .other)
         }
@@ -1337,7 +1393,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 case .insert(let row, _, _): added.append(IndexPath(row: common + row, section: 0))
                 }
             }
-            for i in current.indices where previous.contains(where: { $0.key == new[i].key && $0 != new[i] }) {
+            let previousByKey = Dictionary(grouping: previous, by: \.key)
+            for i in current.indices where previousByKey[new[i].key]?.contains(where: { $0 != new[i] }) == true {
                 changed.append(IndexPath(row: i, section: 0))
             }
             UIView.performWithoutAnimation {
@@ -1625,6 +1682,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
             submissions += 1
             updateActivity()
+            wake()
             model.run({ try $0.submitMessage(text: text, images: [], steer: false) }) { [weak self] error in
                 self?.submissions -= 1
                 self?.updateActivity()
@@ -1783,6 +1841,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     // MARK: composer
 
     func textViewDidChange(_ textView: UITextView) {
+        wake()
         input.refresh()
         updateSendButtons()
         updateSuggestions()
@@ -1873,6 +1932,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let literal = draft.literal
         submissions += 1
         updateActivity()
+        wake()
         model.run({ [transcriptImages] client in
             // Large attachments can come back as just a SHA-256 blob name.
             for data in images {
@@ -1898,6 +1958,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard !waiting else { return }
         commands += 1
         updateActivity()
+        wake()
         loadSuggestions { [weak self] in
             guard let self, let held = self.heldSubmit else { return }
             self.heldSubmit = nil
@@ -1956,6 +2017,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard controlling, running, !interrupting else { return }
         interrupting = true
         updateControls()
+        wake()
         model.run({ try $0.interrupt() }) { [weak self] error in
             guard let self, let error else { return }
             self.interrupting = false
@@ -1966,6 +2028,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func clearQueue() {
         guard controlling, !(snap?.queue.isEmpty ?? true) else { return }
+        wake()
         model.run({ try $0.clearQueue() }) { [weak self] error in
             if let self, let error { presentError(error, from: self, title: "Clear queue failed") }
         }
@@ -1983,6 +2046,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         alert.addAction(UIAlertAction(title: "Rename", style: .default) { [weak self, weak alert] _ in
             let name = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard let self, !name.isEmpty else { return }
+            self.wake()
             self.model.run({ try $0.rename(title: name) }) { error in
                 if let error { presentError(error, from: self, title: "Rename failed") } else { self.title = name }
             }
@@ -2125,7 +2189,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
               loadingResults.insert(token).inserted else { return }
         model.call({ try $0.loadToolResult(id: run.id, token: token) }) { [weak self] result in
             guard let self, self.loadingResults.remove(token) != nil else { return }
-            if case .success = result { self.poll(); return }
+            if case .success = result { self.wake(); self.poll(); return }
             guard case .failure(let error) = result, let at = self.outline.index[key],
                   self.items[at].rows.first?.tool?.deferred == token, self.items[at].open == true else { return }
             self.folds[key] = false
@@ -2143,6 +2207,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         model.call({ try $0.loadEarlier() }) { [weak self] result in
             guard let self else { return }
             self.loadingEarlier = false
+            self.wake()
             self.updateConversationControls()
             if case .failure(let error) = result {
                 self.requestedCursor = nil
@@ -2376,6 +2441,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let dir = cwd
         commands += 1
         updateActivity()
+        wake()
         model.call({ try $0.runSlash(line: line, cwd: dir) }) { [weak self] result in
             guard let self else { return }
             self.commands -= 1
@@ -2456,6 +2522,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             title: "Model", noun: "models", items: [], emptyText: "The host lists no models"
         ) { [weak self] item in
             guard let self else { return }
+            self.wake()
             self.model.run({ try $0.setModel(id: item.id) }) { error in
                 if let error { presentError(error, from: self, title: "Model change failed") }
             }
@@ -2549,6 +2616,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func leaveMode() {
         guard controlling else { return }
+        wake()
         model.call({ try $0.exitMode() }) { [weak self] result in
             if let self, case .failure(let error) = result { presentError(error, from: self, title: "Leave mode failed") }
         }
@@ -2589,6 +2657,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func takeNewestQueued() {
+        wake()
         model.run({ try $0.takeNewestQueued() }) { [weak self] error in
             if let self, let error { presentError(error, from: self, title: "Could not take back message") }
         }
@@ -2713,6 +2782,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func setThinking(_ level: String) {
+        wake()
         model.run({ try $0.setThinking(level: level) }) { [weak self] error in
             if let self, let error { presentError(error, from: self, title: "Thinking change failed") }
         }
@@ -2732,6 +2802,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func retry() {
         guard controlling, snap?.canRetry == true else { return }
+        wake()
         model.run({ try $0.retry() }) { [weak self] error in
             if let self, let error { presentError(error, from: self, title: "Retry failed") }
         }
@@ -2826,6 +2897,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                         UIView.performWithoutAnimation {
                             table.beginUpdates()
                             table.endUpdates()
+                            table.layoutIfNeeded()
                         }
                     }
                 }
@@ -3040,6 +3112,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     func answer(allow: Bool) {
         guard !detached, !busy, let a = snap?.approval else { return }
+        wake()
         if allow, a.secret != nil {
             guard let typed = secretField.text, !typed.isEmpty else {
                 setStatusText("Enter the secret first")
@@ -3067,6 +3140,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func respond(_ answers: [ReplyChoice]) {
         guard !detached, !busy, let r = snap?.request, r.id == dock.requestID else { return }
+        wake()
         dock.endEditing(true)
         dock.isHidden = true
         if let sheet = questionSheet { sheet.dismiss(animated: true) }
@@ -3864,6 +3938,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func smokeRefresh() -> String? {
+        if let issue = Markdown.smokeIncrementalFailure() ?? PollBackoff.smokeFailure() { return issue }
         guard var next = snap, let call = next.rows.firstIndex(where: { $0.tool != nil }) else { return "no tool call" }
         let cell = TranscriptCell(style: .default, reuseIdentifier: TranscriptCell.reuse)
         if let issue = cell.smokeJobReuse(in: view, clock: model.elapsedClock) { return issue }

@@ -49,6 +49,11 @@ pub(super) fn failover_compatibility(model: &ModelSpec, wire: &[Message], overhe
     Ok(())
 }
 
+/// System text and tool descriptions and schemas: the request's size besides its messages.
+fn head_bytes(system: &str, defs: &[mu_base::tool::ToolDef]) -> usize {
+    system.len() + defs.iter().map(|d| d.est_bytes() - d.name.len()).sum::<usize>()
+}
+
 impl Agent {
     pub fn push(&mut self, m: Message) {
         self.push_as(m, false);
@@ -606,8 +611,7 @@ impl Agent {
         let defs = self.tool_defs();
         self.memo.sent_prefix = if model.id == self.model.model.id { Some(self.prefix_key(&defs)) } else { None };
         // System text and tools count against the same body limit as images.
-        let head_bytes =
-            system.len() + defs.iter().map(|d| d.description.len() + d.schema.to_string().len()).sum::<usize>();
+        let head_bytes = head_bytes(&system, &defs);
         let wire = self.request_messages(model, head_bytes);
         debug_assert!(mu_base::message::check_tool_pairs(&wire).is_ok(), "unpaired tool calls in the request");
         let mut held = Vec::new();
@@ -933,4 +937,23 @@ struct Pending {
     id: String,
     name: String,
     args: Value,
+}
+
+#[cfg(test)]
+mod head_bytes_tests {
+    use super::head_bytes;
+    use mu_base::tool::ToolDef;
+
+    #[test]
+    fn head_bytes_counts_the_serialized_schema_but_not_tool_names() {
+        let def = |name: &str| ToolDef {
+            name: name.into(),
+            description: "reads é".into(),
+            schema: serde_json::json!({"type": "object", "title": "quote \" and\nnewline ü", "n": [1.5, null]}),
+        };
+        let defs = [def("read"), def("a_longer_name")];
+        let each = defs[0].description.len() + defs[0].schema.to_string().len();
+        assert_eq!(head_bytes("system", &defs), 6 + 2 * each);
+        assert_eq!(head_bytes("", &[]), 0);
+    }
 }

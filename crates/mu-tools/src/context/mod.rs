@@ -5,6 +5,7 @@ pub mod trust;
 pub use at_imports::RefusedImport;
 pub use modes::*;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub struct ContextFile {
@@ -236,6 +237,7 @@ fn nested_skill_dirs(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 
 pub fn discover_skills(cwd: &Path, home: &Path, agent_dir: &Path, claude_user: bool) -> Vec<Skill> {
     let mut out: Vec<Skill> = Vec::new();
+    let mut seen = HashSet::new();
     for (root, recursive) in skill_roots(cwd, home, agent_dir, claude_user) {
         let mut dirs: Vec<PathBuf> = Vec::new();
         if recursive {
@@ -251,7 +253,8 @@ pub fn discover_skills(cwd: &Path, home: &Path, agent_dir: &Path, claude_user: b
             let dir_name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let name = f.name.unwrap_or(dir_name);
             let Some(description) = f.description.filter(|d| !d.trim().is_empty()) else { continue };
-            if name.contains('/') || f.enabled == Some(false) || out.iter().any(|s| s.name == name) {
+            // `insert` comes last: a skipped skill must not claim its name.
+            if name.contains('/') || f.enabled == Some(false) || !seen.insert(name.clone()) {
                 continue;
             }
             out.push(Skill {
@@ -417,6 +420,7 @@ pub fn discover_commands(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<Slash
         roots.push((d.join(".agents/commands"), false));
     }
     let mut out: Vec<SlashCommand> = Vec::new();
+    let mut seen = HashSet::new();
     for (root, pi) in roots {
         let Ok(rd) = std::fs::read_dir(&root) else { continue };
         let mut files: Vec<PathBuf> =
@@ -424,10 +428,11 @@ pub fn discover_commands(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<Slash
         files.sort();
         for f in files {
             let Some(name) = f.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
-            if out.iter().any(|c| c.name == name) {
+            if seen.contains(&name) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&f) else { continue };
+            seen.insert(name.clone());
             let (front, body) = frontmatter(&f, &text);
             let description =
                 front.description.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).unwrap_or_else(|| {
@@ -929,6 +934,35 @@ mod tests {
             names,
             [("manual", "only by command", true), ("clash", "pi project", false), ("deep", "nested pi skill", false)]
         );
+    }
+
+    #[test]
+    fn a_skipped_skill_or_command_does_not_claim_its_name() {
+        let root = std::env::temp_dir().join(format!("mu-ctx-dedup-{}", uuid::Uuid::new_v4()));
+        let (home, agent) = (root.join("home"), root.join("agent"));
+        let proj = home.join("p");
+        let w = |p: PathBuf, t: &str| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, t).unwrap();
+        };
+        let skill = |description: &str, extra: &str| format!("---\ndescription: {description}\n{extra}---\nx");
+        w(proj.join(".omp/skills/off/SKILL.md"), &skill("disabled", "enabled: false\n"));
+        w(agent.join("skills/off/SKILL.md"), &skill("enabled", ""));
+        w(proj.join(".omp/skills/twice/SKILL.md"), &skill("first", ""));
+        w(agent.join("skills/twice/SKILL.md"), &skill("second", ""));
+        let skills = discover_skills(&proj, &home, &agent, false);
+        let got: Vec<_> = skills.iter().map(|s| (s.name.as_str(), s.description.as_str())).collect();
+        assert_eq!(got, [("twice", "first"), ("off", "enabled")]);
+
+        // A directory named like a command cannot be read.
+        fs::create_dir_all(proj.join(".omp/commands/broken.md")).unwrap();
+        w(agent.join("commands/broken.md"), "readable");
+        w(proj.join(".omp/commands/twice.md"), "first");
+        w(agent.join("commands/twice.md"), "second");
+        let commands = discover_commands(&proj, &home, &agent);
+        let got: Vec<_> = commands.iter().map(|c| (c.name.as_str(), c.body.as_str())).collect();
+        assert_eq!(got, [("twice", "first"), ("broken", "readable")]);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

@@ -3,7 +3,7 @@ use super::format::{TITLE_SLOT_BYTES, slot_title};
 use mu_base::message::Message;
 use mu_common::paths;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -270,9 +270,10 @@ pub fn list_recent_rows_in(
 ) -> Vec<SessionInfo> {
     let mut files = session_files(home, cwd, None);
     files.retain(|p| !live.contains(&id_of(p)));
+    let cached: HashMap<_, _> = cached.iter().map(|r| ((r.path.as_path(), r.modified), r)).collect();
     recent(files, None, limit, |path| {
         let modified = path.metadata().ok()?.modified().ok()?;
-        if let Some(row) = cached.iter().find(|r| r.path == path && r.modified == modified) {
+        if let Some(&row) = cached.get(&(path.as_path(), modified)) {
             return Some(row.clone());
         }
         let f = std::io::BufReader::new(File::open(&path).ok()?);
@@ -298,19 +299,12 @@ fn session_files(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>) -> Vec
 pub fn list_recent_mobile(dirs: &[PathBuf], live: &HashSet<String>, limit: usize) -> Vec<SessionInfo> {
     let home = paths::Home::from_env();
     let folders: HashSet<_> = dirs.iter().map(|dir| home.session_dir(dir)).collect();
-    let mut files: Vec<_> = folders
-        .iter()
-        .flat_map(|d| jsonl_files(d))
-        .filter(|p| !live.contains(&id_of(p)))
-        .filter_map(|p| {
-            let modified = p.metadata().ok()?.modified().ok()?;
-            Some((std::cmp::Reverse(modified), p))
-        })
-        .collect();
-    files.sort_unstable();
-    files
-        .into_iter()
-        .filter_map(|(std::cmp::Reverse(modified), path)| {
+    let files = folders.iter().flat_map(|d| jsonl_files(d)).filter(|p| !live.contains(&id_of(p))).filter_map(|p| {
+        let modified = p.metadata().ok()?.modified().ok()?;
+        Some((modified, p))
+    });
+    newest_first(files)
+        .filter_map(|(modified, path)| {
             let f = std::io::BufReader::new(File::open(&path).ok()?);
             let Header { title, first_prompt, cwd } = read_fields(f, Fields::MobileRecent)?;
             if !dirs.contains(cwd.as_ref()?) {
@@ -320,6 +314,14 @@ pub fn list_recent_mobile(dirs: &[PathBuf], live: &HashSet<String>, limit: usize
         })
         .take(limit)
         .collect()
+}
+
+/// Newest first, ties by path. A heap, so a caller that stops early does not pay for a full sort.
+fn newest_first(
+    files: impl Iterator<Item = (std::time::SystemTime, PathBuf)>,
+) -> impl Iterator<Item = (std::time::SystemTime, PathBuf)> {
+    let mut heap: BinaryHeap<_> = files.map(|(modified, path)| (modified, std::cmp::Reverse(path))).collect();
+    std::iter::from_fn(move || heap.pop().map(|(modified, std::cmp::Reverse(path))| (modified, path)))
 }
 
 fn recent(
@@ -506,6 +508,34 @@ mod tests {
         assert!(rows.iter().all(|s| s.prs == Default::default() && s.cwd.as_deref() == Some(cwd)));
         let live = HashSet::from([id_of(&titled.path)]);
         assert_eq!(list_recent_mobile(&dirs, &live, 1)[0].path, untitled.path);
+    }
+
+    #[test]
+    fn newest_first_orders_by_time_then_path() {
+        let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let file = |secs, name: &str| (at(secs), PathBuf::from(name));
+        let files = [file(1, "old"), file(3, "b"), file(2, "mid"), file(3, "a")];
+        let got: Vec<_> = newest_first(files.into_iter()).collect();
+        assert_eq!(got, [file(3, "a"), file(3, "b"), file(2, "mid"), file(1, "old")]);
+    }
+
+    #[test]
+    fn each_desktop_row_takes_its_own_cached_entry() {
+        let tmp = mu_testutil::tmp();
+        let home = paths::Home::at(tmp.path());
+        let cwd = Path::new("/opt/cached");
+        let dir = home.session_dir(cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["1_a.jsonl", "2_b.jsonl", "3_c.jsonl"] {
+            std::fs::write(dir.join(name), "{\"type\":\"session\"}\n").unwrap();
+        }
+        let mut cached = list_recent_rows_in(&home, cwd, 10, &HashSet::new(), &[]);
+        for row in &mut cached {
+            row.title = Some(id_of(&row.path));
+        }
+        cached.reverse();
+        let rows = list_recent_rows_in(&home, cwd, 10, &HashSet::new(), &cached);
+        assert_eq!(rows.iter().map(|r| r.title.as_deref().unwrap()).collect::<Vec<_>>(), ["c", "b", "a"]);
     }
 
     #[test]

@@ -1,13 +1,18 @@
 //! A stored conversation as transcript lines, for the jobs panel's view of a subagent's session. It
 //! is the live transcript fed the stored history, so a subagent reads like the main session.
 
+#[cfg(test)]
 use crate::text::line::Line;
+#[cfg(test)]
 use mu_base::message::Message;
 
 /// `messages` drawn at `width` columns. A tool call without a result yet (the subagent is still
 /// running it) shows as a call in progress.
+#[cfg(test)]
 pub fn lines(messages: &[Message], width: usize, home: Option<&str>) -> Vec<Line> {
-    crate::app::history_lines(messages, width, home)
+    let mut out = Vec::new();
+    crate::app::HistoryRender::new(width, home, 0).update(messages, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -113,6 +118,32 @@ mod tests {
         assert!(t.contains("job results delivered: scout-1"), "{t}");
         assert!(t.contains("mu notify from steward: hi there"), "{t}");
         assert!(!t.contains("system-notice"), "{t}");
+    }
+
+    #[test]
+    fn appending_messages_draws_the_same_as_drawing_them_all_at_once() {
+        let plugin = msg(json!({"role":"toolResult","toolCallId":"c2","toolName":"read",
+            "content":[{"type":"text","text":"from a plugin"}],"isError":false,"timestamp":3,
+            "details":{"builtin":false}}));
+        let ms = [
+            user("Find the bug"),
+            assistant(json!([{"type":"thinking","thinking":"hm","secs":2}])),
+            assistant(json!([{"type":"text","text":"Looking."}, call("c1", "src/a.rs")])),
+            result("c1", "fn main() {}"),
+            assistant(json!([call("c2", "src/b.rs")])),
+            plugin,
+            assistant(json!([{"type":"text","text":"Found **it**."}])),
+        ];
+        for step in [1, 2, 3] {
+            let mut render = crate::app::HistoryRender::new(80, None, 0);
+            let mut out = Vec::new();
+            let mut n = 0;
+            while n < ms.len() {
+                n = (n + step).min(ms.len());
+                render.update(&ms[..n], &mut out);
+                assert_eq!(text(&out), text(&lines(&ms[..n], 80, None)), "step {step}, {n} messages");
+            }
+        }
     }
 
     #[test]

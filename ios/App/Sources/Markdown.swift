@@ -8,29 +8,34 @@ enum Markdown {
         case table([[NSAttributedString]])
     }
 
-    private final class CachedParts {
+    /// What, besides the source, decides how it renders.
+    private struct Appearance: Equatable {
         let traits: UITraitCollection
         let appContentSize: UIContentSizeCategory
         let textSize: DeviceAppearance.TextSize
         let palette: DeviceAppearance.Palette?
+    }
+
+    private final class CachedParts {
+        let appearance: Appearance
         let parts: [Part]
 
-        init(traits: UITraitCollection, appContentSize: UIContentSizeCategory, textSize: DeviceAppearance.TextSize,
-             palette: DeviceAppearance.Palette?, parts: [Part]) {
-            self.traits = traits
-            self.appContentSize = appContentSize
-            self.textSize = textSize
-            self.palette = palette
+        init(_ appearance: Appearance, _ parts: [Part]) {
+            self.appearance = appearance
             self.parts = parts
         }
     }
 
-    private static let partsCache: NSCache<NSData, CachedParts> = {
+    private static let partsCache = cache(count: 64, cost: 256 << 10)
+    /// Settled blocks, so that a growing message only renders its last one.
+    private static let blockCache = cache(count: 2048, cost: 1 << 20)
+
+    private static func cache(count: Int, cost: Int) -> NSCache<NSData, CachedParts> {
         let cache = NSCache<NSData, CachedParts>()
-        cache.countLimit = 64
-        cache.totalCostLimit = 256 << 10
+        cache.countLimit = count
+        cache.totalCostLimit = cost
         return cache
-    }()
+    }
 
     /// The displayed strings in order, one per text part and one per table cell, for Find.
     static func segments(_ text: String) -> [String] {
@@ -43,24 +48,91 @@ enum Markdown {
     }
 
     static func parts(_ text: String, palette: DeviceAppearance.Palette? = nil, hostReferences: Bool = false) -> [Part] {
-        guard Thread.isMainThread, text.utf8.count <= 32 << 10 else {
-            return renderParts(text, palette: palette, hostReferences: hostReferences)
+        func render(_ lines: [String]) -> [Part] { renderLines(lines, palette: palette, hostReferences: hostReferences) }
+        guard Thread.isMainThread else { return assemble([render(lines(of: text))]) }
+        // Font metrics can fall back to the app setting outside a view's trait environment.
+        let appearance = Appearance(
+            traits: .current, appContentSize: MainActor.assumeIsolated { UIApplication.shared.preferredContentSizeCategory },
+            textSize: DeviceAppearance.textSize, palette: palette)
+        func incremental() -> [Part] {
+            let pieces = blocks(lines(of: text))
+            return assemble(pieces.enumerated().map { index, block -> [Part] in
+                // The last block can still grow.
+                if index == pieces.count - 1 { return render(block) }
+                return cached(block.joined(separator: "\n"), in: blockCache, appearance, hostReferences: hostReferences) {
+                    render(block)
+                }
+            })
         }
+        guard text.utf8.count <= 32 << 10 else { return incremental() }
+        return cached(text, in: partsCache, appearance, hostReferences: hostReferences, render: incremental)
+    }
+
+    private static func cached(_ source: String, in cache: NSCache<NSData, CachedParts>, _ appearance: Appearance,
+                               hostReferences: Bool, render: () -> [Part]) -> [Part] {
         // String equality folds canonically equivalent spellings; rendered text preserves them.
         var bytes = Data([hostReferences ? 1 : 0])
-        bytes.append(contentsOf: text.utf8)
+        bytes.append(contentsOf: source.utf8)
         let key = bytes as NSData
-        let traits = UITraitCollection.current
-        // Font metrics can fall back to the app setting outside a view's trait environment.
-        let appContentSize = MainActor.assumeIsolated { UIApplication.shared.preferredContentSizeCategory }
-        let textSize = DeviceAppearance.textSize
-        if let cached = partsCache.object(forKey: key), cached.traits == traits, cached.appContentSize == appContentSize,
-           cached.textSize == textSize, cached.palette == palette {
-            return cached.parts
+        if let cached = cache.object(forKey: key), cached.appearance == appearance { return cached.parts }
+        let parts = render()
+        cache.setObject(CachedParts(appearance, parts), forKey: key, cost: key.length)
+        return parts
+    }
+
+    private static func lines(of text: String) -> [String] {
+        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        return lines
+    }
+
+    /// Cuts before each line that follows a blank one outside a code fence: no construct spans such a cut, so every
+    /// block renders the same alone as within the whole text.
+    private static func blocks(_ lines: [String]) -> [[String]] {
+        var blocks: [[String]] = []
+        var start = 0
+        var blank = false
+        var open: (marker: Character, count: Int, rest: String)?
+        for (index, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let opening = open {
+                if let closing = fence(trimmed), closes(closing, opening) { open = nil }
+                continue
+            }
+            if trimmed.isEmpty {
+                blank = true
+                continue
+            }
+            if blank, index > start {
+                blocks.append(Array(lines[start..<index]))
+                start = index
+            }
+            blank = false
+            open = fence(trimmed)
         }
-        let parts = renderParts(text, palette: palette, hostReferences: hostReferences)
-        let cached = CachedParts(traits: traits, appContentSize: appContentSize, textSize: textSize, palette: palette, parts: parts)
-        partsCache.setObject(cached, forKey: key, cost: key.length)
+        if start < lines.count { blocks.append(Array(lines[start...])) }
+        return blocks
+    }
+
+    /// Joins the text of neighbouring blocks, without the newline that ends each run of text.
+    private static func assemble(_ blocks: [[Part]]) -> [Part] {
+        var parts: [Part] = []
+        var out = NSMutableAttributedString()
+        func flush() {
+            if out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
+            if out.length > 0 { parts.append(.text(NSAttributedString(attributedString: out))) }
+            out = NSMutableAttributedString()
+        }
+        for part in blocks.joined() {
+            switch part {
+            case .text(let value):
+                out.append(value)
+            case .table:
+                flush()
+                parts.append(part)
+            }
+        }
+        flush()
         return parts
     }
 
@@ -72,7 +144,8 @@ enum Markdown {
         let hostReferences: Bool
     }
 
-    private static func renderParts(_ text: String, palette: DeviceAppearance.Palette?, hostReferences: Bool) -> [Part] {
+    /// Text parts keep their final newline, for `assemble`.
+    private static func renderLines(_ lines: [String], palette: DeviceAppearance.Palette?, hostReferences: Bool) -> [Part] {
         let color = palette?.text.color
         let ink = Ink(body: color ?? .themeLabel, secondary: color ?? .themeSecondaryLabel,
                       codeFill: palette?.surface.color ?? .themeFill,
@@ -80,8 +153,6 @@ enum Markdown {
                       hostReferences: hostReferences)
         var parts: [Part] = []
         var out = NSMutableAttributedString()
-        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
         var paragraph = ""
         var hardBreak = false
         var escapedBreak = false
@@ -94,7 +165,6 @@ enum Markdown {
         }
         func flushText() {
             flushParagraph()
-            if out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
             if out.length > 0 { parts.append(.text(NSAttributedString(attributedString: out))) }
             out = NSMutableAttributedString()
         }
@@ -110,8 +180,7 @@ enum Markdown {
                 i += 1
                 let start = i
                 while i < lines.count {
-                    if let closing = fence(lines[i].trimmingCharacters(in: .whitespaces)),
-                       closing.marker == opening.marker, closing.count >= opening.count, closing.rest.isEmpty { break }
+                    if let closing = fence(lines[i].trimmingCharacters(in: .whitespaces)), closes(closing, opening) { break }
                     i += 1
                 }
                 let patch = diff ? diffStyle(lines[start..<i], ink: ink) : nil
@@ -324,6 +393,11 @@ enum Markdown {
         return (marker, count, rest)
     }
 
+    private static func closes(_ closing: (marker: Character, count: Int, rest: String),
+                               _ opening: (marker: Character, count: Int, rest: String)) -> Bool {
+        closing.marker == opening.marker && closing.count >= opening.count && closing.rest.isEmpty
+    }
+
     private static func codeHeader(_ language: String, color: UIColor) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.firstLineHeadIndent = 12
@@ -501,6 +575,47 @@ enum Markdown {
             value.addAttribute(.foregroundColor, value: ink.secondary, range: match.range)
         }
     }
+
+    #if DEBUG
+    /// Every prefix of a streamed message renders as it would in one pass, and a settled block is not rendered again.
+    static func smokeIncrementalFailure() -> String? {
+        func comparable(_ value: NSAttributedString) -> NSAttributedString {
+            let copy = NSMutableAttributedString(attributedString: value)
+            copy.removeAttribute(.codeLanguage, range: NSRange(location: 0, length: copy.length))
+            return copy
+        }
+        func same(_ a: [Part], _ b: [Part]) -> Bool {
+            a.count == b.count && zip(a, b).allSatisfy { pair in
+                switch pair {
+                case (.text(let x), .text(let y)): comparable(x).isEqual(to: comparable(y))
+                case (.table(let x), .table(let y)): x == y
+                default: false
+                }
+            }
+        }
+        let source = "\n# Title\n\nOne\nparagraph. \n\n- a\n- b\n\n\n```swift\nlet a = 1\n\nlet b = 2\n```\nafter\n\n"
+            + "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n> [!NOTE]\n> noted\n\n~~~\n```\n\n~~~\n\nTail **bold**.\r\n\r\nEnd"
+        var text = ""
+        for scalar in source.unicodeScalars {
+            text.unicodeScalars.append(scalar)
+            let whole = assemble([renderLines(lines(of: text), palette: nil, hostReferences: false)])
+            if !same(parts(text), whole) { return "incremental Markdown differs after \(text.debugDescription)" }
+        }
+        func language(_ parts: [Part]) -> AnyObject? {
+            guard case .text(let value)? = parts.first else { return nil }
+            var found: AnyObject?
+            value.enumerateAttribute(.codeLanguage, in: NSRange(location: 0, length: value.length)) { mark, _, _ in
+                if let mark { found = mark as AnyObject }
+            }
+            return found
+        }
+        let settled = "```swift\nlet cached = true\n```\n\nStreaming"
+        guard let first = language(parts(settled)), first === language(parts(settled + " on")) else {
+            return "settled Markdown block was rendered again"
+        }
+        return nil
+    }
+    #endif
 }
 
 extension NSAttributedString.Key {
