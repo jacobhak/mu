@@ -38,7 +38,7 @@ private final class AgentListCell: UITableViewCell {
         project.spacing = 4
         pullRequest.setContentHuggingPriority(.required, for: .horizontal)
         pullRequest.setContentCompressionResistancePriority(.required, for: .horizontal)
-        [project, pullRequest, status].forEach(metadata.addArrangedSubview)
+        metadata.addArrangedSubview(project)
         metadata.alignment = .center
         metadata.spacing = 8
         let column = UIStackView(arrangedSubviews: [metadata, title])
@@ -76,16 +76,34 @@ private final class AgentListCell: UITableViewCell {
         title.textColor = muted ? .themeSecondaryLabel : .themeLabel
         location.text = project
         status.text = detail
-        status.isHidden = detail.isEmpty
         status.textColor = color
         accessibilityIdentifier = id
-        pullRequest.isHidden = pr == nil
         pullRequest.attributedText = pr.map {
             prAttributed([[PrPart($0.title, symbol: $0.symbol, color: $0.color)]], font: MobileStyle.secondary)
+        }
+        // A pending stack-view hide can outlive the row that requested it.
+        if pr == nil {
+            pullRequest.removeFromSuperview()
+        } else if pullRequest.superview == nil {
+            metadata.insertArrangedSubview(pullRequest, at: 1)
+        }
+        if detail.isEmpty {
+            status.removeFromSuperview()
+        } else if status.superview == nil {
+            metadata.addArrangedSubview(status)
         }
         accessibilityLabel = [name, cwd, spokenDetail, pr?.label].compactMap { $0?.nilIfEmpty }.joined(separator: ", ")
         spinner.accessibilityIdentifier = "\(id)-progress"
         updateProgress(progress)
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-MuInspectAgentRows") {
+            isAccessibilityElement = false
+            accessibilityLabel = nil
+            title.accessibilityIdentifier = "\(id)-title"
+            pullRequest.accessibilityIdentifier = "\(id)-pr"
+            status.accessibilityIdentifier = "\(id)-status"
+        }
+        #endif
     }
 
     func updateProgress(_ progress: String?) {
