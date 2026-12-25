@@ -93,6 +93,25 @@ else
   [ -d "$source" ] || skip 'skip: no target'
 fi
 [ "$volume" = "$(stat -f %d "$source")" ] || skip 'skip: different source device'
+if [ "$action" = save ] && [ "$kind" != ios-derived ]; then
+  # Reap accumulated old Cargo build-dir hashes so snapshots stay below max_gib instead of skipping saves permanently.
+  rm -rf "$source/tmp" "$source/cargo-timings" "$source"/*/incremental "$source"/*/*/incremental
+  max_hashes=${MU_MAC_TARGET_MAX_HASHES:-4}
+  for build_dir in "$source"/*/build "$source"/*/*/build; do
+    [ -d "$build_dir" ] || continue
+    for crate_dir in "$build_dir"/*; do
+      [ -d "$crate_dir" ] || continue
+      idx=0
+      while IFS= read -r hash_name; do
+        [ -n "$hash_name" ] || continue
+        idx=$((idx + 1))
+        if [ "$idx" -gt "$max_hashes" ]; then
+          rm -rf "${crate_dir:?}/${hash_name:?}"
+        fi
+      done < <(LC_ALL=C ls -1t "$crate_dir" 2>/dev/null || true)
+    done
+  done
+fi
 size_kib=$(du -sklx "$source" | cut -f 1) || skip 'skip: cannot size source'
 case "$size_kib" in ''|*[!0-9]*) skip 'skip: invalid source size' ;; esac
 metrics="size_kib=$size_kib free_kib=$free_kib"
