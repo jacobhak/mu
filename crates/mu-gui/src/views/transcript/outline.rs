@@ -39,10 +39,15 @@ pub(super) struct Heading {
     pub subject: String,
     pub facts: String,
     pub severity: Severity,
+    pub tint_failure: bool,
     pub running: bool,
 }
 
 impl Heading {
+    pub fn color_severity(&self) -> Severity {
+        if self.tint_failure { self.severity } else { Severity::Ok }
+    }
+
     pub fn summary(&self) -> String {
         let title = [self.label.as_str(), self.subject.as_str()]
             .into_iter()
@@ -76,6 +81,10 @@ impl LiveJob {
     }
 }
 
+pub(super) fn tints_failure(block: &Block) -> bool {
+    matches!(block, Block::Job(_))
+}
+
 struct Node {
     row: Option<RowId>,
     what: What,
@@ -91,6 +100,7 @@ struct Node {
     calls: usize,
     failed: bool,
     severity: Severity,
+    tint_failure: bool,
     call_failures: usize,
     running: bool,
     live: Vec<LiveJob>,
@@ -117,6 +127,7 @@ impl Node {
             calls: 0,
             failed: false,
             severity: Severity::Ok,
+            tint_failure: false,
             call_failures: 0,
             running: false,
             live: Vec::new(),
@@ -185,6 +196,7 @@ impl Node {
         let hard_block_error =
             failed_job || matches!(&e.block, Block::Error { .. } | Block::Notice { tone: NoticeTone::Error, .. });
         node.failed = hard_block_error;
+        node.tint_failure = hard_block_error;
         if hard_block_error {
             node.severity = Severity::Error;
         }
@@ -192,6 +204,7 @@ impl Node {
         if let Some(mut p) = p {
             node.failed |= p.failed;
             node.severity = node.severity.max(p.severity);
+            node.tint_failure |= p.failed && tints_failure(&e.block);
             if p.failed {
                 node.call_failures = node.calls;
             }
@@ -233,6 +246,7 @@ impl Node {
     fn group(row: RowId, label: String, subject: String, children: Vec<Node>) -> Self {
         let calls = children.iter().map(|n| n.calls).sum();
         let failed = children.iter().any(|n| n.failed);
+        let tint_failure = children.iter().any(|n| n.tint_failure);
         let call_failures = children.iter().map(|n| n.call_failures).sum::<usize>();
         let any_error = children.iter().any(|n| n.severity == Severity::Error);
         let non_call_error = children.iter().any(|n| n.calls == 0 && n.severity == Severity::Error);
@@ -295,7 +309,7 @@ impl Node {
             detail: None,
             compact: true,
             prompt: false,
-            what: What::Group(Rc::new(Heading { label, subject, facts, severity, running })),
+            what: What::Group(Rc::new(Heading { label, subject, facts, severity, tint_failure, running })),
             required,
             has_open_detail,
             barrier: false,
@@ -303,6 +317,7 @@ impl Node {
             calls,
             failed,
             severity,
+            tint_failure,
             call_failures,
             running,
             live,
@@ -704,7 +719,7 @@ mod tests {
     use super::super::{all_keys, keys, set_open, unit_index};
     use super::*;
     use mu_base::events::{AgentEvent, SubagentStatus};
-    use mu_base::tool::ToolOutput;
+    use mu_base::tool::{BashMeta, ToolMeta, ToolOutput};
     use serde_json::{Value, json};
 
     fn start(v: &mut AgentView, id: &str, name: &str, args: Value) -> BlockId {
@@ -988,29 +1003,54 @@ mod tests {
     }
 
     #[test]
-    fn partial_group_failure_and_bash_exit_are_warn_not_error() {
-        let mut v = AgentView::new(false, false);
-        call(&mut v, "b1", "bash", json!({"command":"true"}), ToolOutput::ok(""));
-        let mut fail = ToolOutput::err("check failed");
-        fail.details = Some(json!({"exit_code": 1}));
-        call(&mut v, "b2", "bash", json!({"command":"git diff --check"}), fail);
-        call(&mut v, "b3", "bash", json!({"command":"true"}), ToolOutput::ok(""));
-
-        let visible = keys(&v, &TranscriptState::default());
-        assert_eq!(visible.len(), 1);
-        match &visible[0].what {
-            What::Group(h) => {
-                assert_eq!(h.severity, Severity::Warn, "1 of 3 failed should be Warn, not Error");
-                assert_eq!(h.facts, "1 of 3 failed");
+    fn tool_failures_keep_their_status_without_tinting_the_call_or_group() {
+        for (partial, summary) in [(true, "2 of 3 failed"), (false, "2 of 2 failed")] {
+            let mut v = AgentView::new(false, false);
+            let read = call(&mut v, "read", "read", json!({"path":"missing.rs"}), ToolOutput::err("not found"));
+            let mut fail = ToolOutput::err("check failed");
+            fail.meta = Some(ToolMeta::Bash(BashMeta {
+                exit_code: Some(1),
+                output_end: fail.text.len(),
+                ..Default::default()
+            }));
+            let bash = call(&mut v, "bash", "bash", json!({"command":"git diff --check"}), fail);
+            if partial {
+                call(&mut v, "success", "bash", json!({"command":"true"}), ToolOutput::ok(""));
             }
-            other => panic!("expected Work group, got {other:?}"),
+
+            let mut st = TranscriptState::default();
+            let folded = keys(&v, &st);
+            assert_eq!(folded.len(), 1);
+            assert_eq!(folded[0].expanded(), Some(false));
+            assert!(
+                matches!(&folded[0].what, What::Group(h) if h.color_severity() == Severity::Ok && h.facts == summary)
+            );
+            set_open(&mut v, &mut st, folded[0].row().unwrap(), true);
+
+            for details_open in [false, true] {
+                if details_open {
+                    for id in [read, bash] {
+                        set_open(&mut v, &mut st, RowId::block(id), true);
+                    }
+                }
+                let visible = keys(&v, &st);
+                assert!(
+                    matches!(&visible[0].what, What::Group(h) if h.color_severity() == Severity::Ok && h.facts == summary)
+                );
+                for (id, status) in [(read, "not found"), (bash, "Exit 1")] {
+                    let key = &visible[unit_index(&visible, id).unwrap()];
+                    assert_eq!(key.expanded(), Some(details_open));
+                    assert!(matches!(&key.what, What::Tool(_, _, p) if p.failed && p.facts.contains(status)));
+                    assert!(!tints_failure(&v.entry(id).unwrap().block));
+                }
+            }
         }
     }
 
     #[test]
-    fn collapsed_running_work_group_shows_currently_running_call() {
+    fn collapsed_running_work_group_shows_failure_count_and_currently_running_call() {
         let mut v = AgentView::new(false, false);
-        call(&mut v, "r1", "read", json!({"path":"a.rs"}), ToolOutput::ok("a"));
+        call(&mut v, "r1", "read", json!({"path":"a.rs"}), ToolOutput::err("not found"));
         start(&mut v, "b1", "bash", json!({"command":"cargo test -p mu-gui"}));
 
         let visible = keys(&v, &TranscriptState::default());
@@ -1018,8 +1058,9 @@ mod tests {
         match &visible[0].what {
             What::Group(h) => {
                 assert!(h.running);
+                assert_eq!(h.color_severity(), Severity::Ok);
                 assert_eq!(h.label, "2 tool calls");
-                assert_eq!(h.facts, "Run cargo test -p mu-gui");
+                assert_eq!(h.facts, "1 of 2 failed · Run cargo test -p mu-gui");
             }
             other => panic!("expected running Work group, got {other:?}"),
         }

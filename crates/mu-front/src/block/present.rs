@@ -26,7 +26,7 @@ pub enum Activity {
 pub enum Severity {
     #[default]
     Ok,
-    /// Non-zero command exit or partial failure in a group: subtle warning tone with normal icon.
+    /// Non-zero command exit or partial failure in a group.
     Warn,
     /// Hard tool/system error, failed subagent, or every call in a group failed.
     Error,

@@ -469,17 +469,19 @@ fn outline_head(
     let t = cx.t;
     let ink = if cursor { t.on_selection } else { t.label };
     let muted = if cursor { ink } else { t.secondary };
-    let (state_glyph, state_ink, facts_ink) = match heading.severity {
-        Severity::Error => (Icon::CircleAlert, if cursor { ink } else { t.err }, if cursor { ink } else { t.err }),
-        Severity::Warn if heading.running => {
-            (Icon::Loader, if cursor { ink } else { t.accent }, if cursor { ink } else { t.warn })
-        }
-        Severity::Warn => (glyph, if cursor { ink } else { t.warn }, if cursor { ink } else { t.warn }),
-        Severity::Ok if heading.running => {
-            (Icon::Loader, if cursor { ink } else { t.accent }, if cursor { ink } else { t.accent })
-        }
-        Severity::Ok => (glyph, muted, muted),
+    let state_glyph = match heading.severity {
+        Severity::Error => Icon::CircleAlert,
+        _ if heading.running => Icon::Loader,
+        _ => glyph,
     };
+    let (state_ink, facts_ink) = match heading.color_severity() {
+        Severity::Error => (t.err, t.err),
+        Severity::Warn if heading.running => (t.accent, t.warn),
+        Severity::Warn => (t.warn, t.warn),
+        Severity::Ok if heading.running => (t.accent, t.accent),
+        Severity::Ok => (muted, muted),
+    };
+    let (state_ink, facts_ink) = if cursor { (ink, ink) } else { (state_ink, facts_ink) };
     let mut row = div()
         .flex()
         .items_center()
@@ -583,6 +585,7 @@ fn tool_row(cx: &Cx<'_>, here: &Here, key: &UnitKey, e: &Entry, p: &Presentation
         subject,
         facts,
         severity: p.severity,
+        tint_failure: outline::tints_failure(&e.block),
         running: p.running || active.is_some(),
     };
     let head = outline_head(cx, here, Some(key), &heading, glyph, cursor, false);

@@ -725,11 +725,7 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         case .job: "person.2"
         default: "clock"
         }
-        let tint: UIColor = switch heading.severity {
-        case .error: .themeRed
-        case .warn: .themeOrange
-        case .ok: heading.running ? (palette?.accent.color ?? .tintColor) : (foreground ?? .themeSecondaryLabel)
-        }
+        let tint: UIColor = heading.running ? (palette?.accent.color ?? .tintColor) : (foreground ?? .themeSecondaryLabel)
         icon.image = UIImage(systemName: symbol)
         icon.tintColor = tint
         titleLabel.text = [heading.label, heading.subject].filter { !$0.isEmpty }.joined(separator: " ")

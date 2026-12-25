@@ -531,12 +531,14 @@ mod tests {
     fn a_failed_bash_job_keeps_its_exit_and_its_output() {
         let mut r = bash_job(SubagentState::Failed, 1.5);
         r.note = Some("exit 2".into());
-        let t = texts(&bash_job_result(&r, Some("boom"), false, 30));
+        let rows = bash_job_result(&r, Some("boom"), false, 30);
+        let t = texts(&rows);
         let last = t.last().unwrap();
         assert!(last.contains("Wall: 1.5s") && last.contains("Exit: 2"), "{last}");
         assert!(t.iter().any(|l| l.contains("boom")), "{t:?}");
-        let top = &bash_job_result(&r, None, false, 30)[0];
-        assert_eq!(top[0].style.foreground_color, theme::get().color(Role::ErrSoft), "the card takes the error tone");
+        assert_eq!(rows[0][0].style.foreground_color, theme::get().color(Role::ErrSoft));
+        let exit = rows.last().unwrap().iter().find(|s| s.text == "Exit: 2").unwrap();
+        assert_eq!(exit.style.foreground_color, theme::get().color(Role::Err));
         r.note = Some("timed out".into());
         assert!(texts(&bash_job_result(&r, None, false, 30)).last().unwrap().contains("timed out"));
     }
@@ -709,6 +711,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_bash_calls_use_ordinary_card_and_footer_colors() {
+        let args = json!({"command": "check"});
+        let body = (1..=12).map(|i| format!("row{i}\n")).collect::<String>();
+        let result = |meta: BashMeta, expanded| {
+            let mut out = ToolOutput::ok(&body);
+            out.meta = Some(ToolMeta::Bash(BashMeta { output_end: body.len(), ..meta }));
+            tool_result("bash", &args, &out, expanded, 40)
+        };
+        for expanded in [false, true] {
+            let ordinary = result(BashMeta::default(), expanded);
+            for (meta, label) in [
+                (BashMeta { exit_code: Some(2), ..Default::default() }, "Exit: 2"),
+                (BashMeta { timed_out: true, ..Default::default() }, "timed out"),
+                (BashMeta { cancelled: true, ..Default::default() }, "cancelled"),
+            ] {
+                let lines = result(meta, expanded);
+                assert_eq!(lines[..lines.len() - 1], ordinary[..ordinary.len() - 1]);
+                let footer = lines.last().unwrap();
+                let status = footer.iter().find(|s| s.text == label).unwrap_or_else(|| panic!("missing {label}"));
+                assert_eq!(status.style, ContentStyle { background_color: card_bg(), ..tfg(Role::Faint) });
+                assert_eq!(footer[0].style, ordinary.last().unwrap()[0].style);
+            }
+        }
+    }
+
+    #[test]
     fn default_timeout_is_not_shown() {
         let mut out = ToolOutput::ok("");
         out.meta = Some(ToolMeta::Bash(BashMeta { output_end: 0, ..Default::default() }));
@@ -772,13 +800,25 @@ mod tests {
     }
 
     #[test]
-    fn error_box_cuts_at_ten_lines() {
-        let body: String = (0..12).map(|i| format!("e{i}\n")).collect();
-        let t = texts(&tool_result("read", &json!({"path":"x"}), &ToolOutput::err(body), false, 30));
-        assert_eq!(t[0], "● Read x");
-        assert!(t[1].starts_with('╭') && t[1].ends_with('╮'));
-        assert!(t.iter().any(|l| l.contains("… 2 more lines")));
-        assert!(t.last().unwrap().starts_with('╰'));
+    fn a_tool_error_uses_ordinary_colors_and_keeps_its_message() {
+        let body = format!("no such file\n{}", "detail\n".repeat(11));
+        let args = json!({"path":"x"});
+        let error = ToolOutput::err(body);
+        for expanded in [false, true] {
+            let rows = tool_result("read", &args, &error, expanded, 30);
+            let ordinary = tool_result("read", &args, &ToolOutput::ok("x"), expanded, 30);
+            let t = texts(&rows);
+            assert_eq!(t[0], "✗ Read x");
+            assert_eq!(rows[0][0].style, ordinary[0][0].style);
+            let empty = tool_result("read", &args, &ToolOutput::err(""), expanded, 30);
+            assert_eq!(empty, rows[..1]);
+            assert!(t[1].starts_with('╭') && t[1].ends_with('╮'));
+            assert_eq!(rows[1][0].style, ContentStyle { background_color: card_bg(), ..tfg(Role::Border) });
+            assert_eq!(rows[2][1].text, "no such file");
+            assert_eq!(rows[2][1].style, ContentStyle { background_color: card_bg(), ..tfg(Role::Muted) });
+            assert!(t.iter().any(|l| l.contains("… 2 more lines")));
+            assert!(t.last().unwrap().starts_with('╰'));
+        }
     }
 
     #[test]
