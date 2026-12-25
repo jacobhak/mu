@@ -41,6 +41,35 @@ final class LayoutUITests: XCTestCase {
         XCTAssertTrue(app.buttons["hostUsage"].isHittable, "Usage must be reachable without opening a session")
     }
 
+    func testAgentMetadataStaysInsideRowsAcrossSearch() {
+        app.launchArguments = ["-MuInspectAgentRows"]
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        func check(_ id: String, _ markers: [String]) {
+            let title = app.staticTexts["agent-\(id)-title"]
+            XCTAssertTrue(title.waitForExistence(timeout: 10), id)
+            let labels = markers.map { app.staticTexts["agent-\(id)-\($0)"] }
+            let bounds = CGRect(x: title.frame.minX, y: 0, width: title.frame.width, height: title.frame.minY)
+            assertRow(labels, inside: bounds)
+            XCTAssertEqual(labels.last!.frame.maxX, bounds.maxX, accuracy: 1, id)
+        }
+        check("orders-pagination", ["pr"])
+        check("history-audit", ["status"])
+        check("release-docs", ["pr", "status"])
+        shot("list-1")
+        let search = app.searchFields.firstMatch
+        search.tap()
+        let query = "release"
+        search.typeText(query)
+        XCTAssertTrue(app.staticTexts["agent-orders-pagination-title"].waitForNonExistence(timeout: 5))
+        check("release-docs", ["pr", "status"])
+        shot("list-2")
+        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: query.count))
+        check("orders-pagination", ["pr"])
+        check("history-audit", ["status"])
+        shot("list-3")
+    }
+
     func testToolDurationSharesItsHeader() {
         app.launchArguments = ["-MuSampleAgent", "history-audit"]
         app.launch()
