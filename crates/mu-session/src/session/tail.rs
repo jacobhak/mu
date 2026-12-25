@@ -15,6 +15,9 @@ use mu_base::message::Message;
 /// Most bytes read per poll, so a huge session fills in over several ticks instead of stalling one.
 const MAX_READ: u64 = 1 << 20;
 
+/// Custom entry carrying the unsettled cost estimate for the current query, in dollars.
+pub const LIVE_COST_ENTRY: &str = "live_cost";
+
 pub struct Tail {
     path: PathBuf,
     offset: u64,
@@ -24,6 +27,7 @@ pub struct Tail {
     /// Messages parsed but no longer kept.
     dropped: usize,
     cost: f64,
+    live_cost: f64,
     tokens: u64,
     context: Option<u64>,
     /// The last poll reached the end of the file.
@@ -41,6 +45,7 @@ impl Tail {
             messages: Vec::new(),
             dropped: 0,
             cost: 0.0,
+            live_cost: 0.0,
             tokens: 0,
             context: None,
             caught_up: false,
@@ -66,6 +71,10 @@ impl Tail {
     /// Dollars spent by every assistant message read so far.
     pub fn cost(&self) -> f64 {
         self.cost
+    }
+
+    pub(super) fn live_cost(&self) -> f64 {
+        self.live_cost
     }
 
     /// Input plus output tokens of every assistant message read so far.
@@ -130,11 +139,18 @@ impl Tail {
 
     fn take_line(&mut self, line: &[u8]) -> bool {
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return false };
+        if v["type"] == "custom" && v["customType"] == LIVE_COST_ENTRY {
+            let Some(cost) = v["data"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) else { return false };
+            return std::mem::replace(&mut self.live_cost, cost) != cost;
+        }
         if v["type"] != "message" {
             return false;
         }
         let m = &v["message"];
-        if m["role"] == "assistant" {
+        if m["role"] == "user" {
+            // A resumed session may still have the estimate from a query that never settled.
+            self.live_cost = 0.0;
+        } else if m["role"] == "assistant" {
             let u = &m["usage"];
             self.cost += u["cost"]["total"].as_f64().unwrap_or(0.0);
             let tokens = |key: &str| u[key].as_u64().unwrap_or(0);
@@ -240,6 +256,34 @@ mod tests {
         }
         assert_eq!((once.cost(), once.tokens(), once.messages().len()), (0.75, 33, 3));
         assert_eq!((often.cost(), often.tokens(), often.messages().len()), (0.75, 33, 3));
+    }
+
+    #[test]
+    fn live_cost_replaces_the_last_estimate_without_changing_durable_usage() {
+        let p = file();
+        let line = |data: Value| format!("{}\n", json!({"type":"custom","customType":LIVE_COST_ENTRY,"data":data}));
+        append(&p, &assistant("settled", 0.25, (10, 1)));
+        append(&p, &line(json!(0.5)));
+        let mut t = Tail::new(&p, 10);
+        assert!(t.poll());
+        assert_eq!((t.cost(), t.live_cost()), (0.25, 0.5));
+
+        append(&p, &line(json!(0.125)));
+        append(&p, &line(json!(-1)));
+        append(&p, &line(json!("0.75")));
+        assert!(t.poll());
+        assert_eq!((t.cost(), t.live_cost()), (0.25, 0.125));
+        assert_eq!((t.messages().len(), t.tokens()), (1, 11));
+
+        append(&p, &user("resume"));
+        assert!(t.poll());
+        assert_eq!((t.cost(), t.live_cost()), (0.25, 0.0));
+
+        append(&p, &line(json!(0.5)));
+        assert!(t.poll());
+        append(&p, &line(json!(0)));
+        assert!(t.poll());
+        assert_eq!((t.cost(), t.live_cost()), (0.25, 0.0));
     }
 
     #[test]

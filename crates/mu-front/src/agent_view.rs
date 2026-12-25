@@ -1297,7 +1297,12 @@ impl AgentView {
     /// Builds a live job row from its status and the latest session usage read by the client.
     pub fn job_row(&self, job: &SubagentStatus, now: SystemTime) -> JobBlock {
         let usage = self.child_usage.get(&job.name).copied().unwrap_or_default();
-        let cost = usage.cost.or_else(|| self.child_costs.get(job.session.as_ref()?).copied());
+        // The message tail can be fresher, but only the tree includes unsettled CLI usage.
+        let tree = job.session.as_ref().and_then(|path| self.child_costs.get(path)).copied();
+        let cost = match (usage.cost, tree) {
+            (Some(recorded), Some(live)) if job.state.is_active() => Some(recorded.max(live)),
+            _ => usage.cost.or(tree),
+        };
         JobBlock::row(job, now, cost).with_usage(usage.tokens, usage.context)
     }
     pub fn running_names(&self) -> Vec<String> {
@@ -2230,6 +2235,8 @@ mod tests {
             panic!()
         };
         assert_eq!((cost, tokens, context, tools), (CostState::Known(0.50), Some(300), Some(80), 7));
+        v.child_costs.insert(row.session.clone().unwrap(), 0.80);
+        assert!(matches!(v.job_row(&row, row.started), JobBlock::Row { cost: CostState::Known(0.80), .. }));
         assert_eq!((model, last), (row.model.clone(), row.last.clone()));
         assert!(v.entries().is_empty());
 

@@ -4,6 +4,8 @@
 //! model/tool loop while mu owns the UI, tool execution/permissions (`tool_exec.rs`), background
 //! jobs, and canonical v3 JSONL transcript.
 
+mod live_cost;
+
 use super::*;
 use mu_base::events::{ProviderUsage, QuotaWindow};
 use mu_base::message::Usage;
@@ -598,6 +600,17 @@ impl Agent {
 
     /// Only a rate limit yields control to the provider failover loop.
     pub(super) async fn run_claude_loop(&mut self, cancel: &CancellationToken) -> Result<Flow, String> {
+        let mut estimate = live_cost::LiveCost::default();
+        let result = self.claude_query(cancel, &mut estimate).await;
+        estimate.clear(self.session.as_mut());
+        result
+    }
+
+    async fn claude_query(
+        &mut self,
+        cancel: &CancellationToken,
+        estimate: &mut live_cost::LiveCost,
+    ) -> Result<Flow, String> {
         if self.run.allow.as_ref().is_none_or(|a| a.iter().any(|n| n.starts_with("mcp__"))) {
             self.ports.plugins.list_missing_until(cancel).await;
         }
@@ -681,6 +694,12 @@ impl Agent {
                 return Ok(Flow::Failed);
             };
 
+            if self.run.subagent
+                && let Inbound::Event(frame) = &ev
+                && let Some(session) = &mut self.session
+            {
+                estimate.observe(frame, session);
+            }
             match ev {
                 Inbound::Event(StreamFrame::SystemInit(init)) => {
                     query_started = true;
@@ -821,27 +840,7 @@ impl Agent {
                     let interrupted = interrupt_sent && res.subtype == "error_during_execution";
                     let result_text = res.result_text.clone().unwrap_or_default();
                     let is_auth_err = classify_auth_error(&result_text);
-                    if (res.is_error && !interrupted) || is_auth_err {
-                        let detail = if !result_text.is_empty() {
-                            result_text
-                        } else if !res.errors.is_empty() {
-                            res.errors.join("; ")
-                        } else {
-                            format!("Claude Code returned error ({})", res.subtype)
-                        };
-                        let redacted = secrets::redact(&detail, &self.cwd).text;
-                        if cancel.is_cancelled() {
-                            return Ok(Flow::Aborted);
-                        }
-                        if !is_auth_err && self.model.chain.is_some() && claude_rate_limit(&detail) {
-                            self.drop_claude();
-                            return Err(redacted);
-                        }
-                        self.error(format!("error: {redacted}"));
-                        return Ok(Flow::Failed);
-                    }
-
-                    let reply_blocks = reply.take(if interrupted { String::new() } else { result_text });
+                    estimate.clear(self.session.as_mut());
 
                     // Compute incremental usage delta from epoch cumulative snapshot.
                     let totals = extract_usage_totals(&res);
@@ -868,6 +867,31 @@ impl Agent {
                         Usage::default()
                     };
 
+                    if (res.is_error && !interrupted) || is_auth_err {
+                        if usage_delta.cost.total > 0.0 {
+                            let msg = self.claude_message(Vec::new(), usage_delta, StopReason::Error);
+                            self.record_reply(msg, StopReason::Error);
+                        }
+                        let detail = if !result_text.is_empty() {
+                            result_text
+                        } else if !res.errors.is_empty() {
+                            res.errors.join("; ")
+                        } else {
+                            format!("Claude Code returned error ({})", res.subtype)
+                        };
+                        let redacted = secrets::redact(&detail, &self.cwd).text;
+                        if cancel.is_cancelled() {
+                            return Ok(Flow::Aborted);
+                        }
+                        if !is_auth_err && self.model.chain.is_some() && claude_rate_limit(&detail) {
+                            self.drop_claude();
+                            return Err(redacted);
+                        }
+                        self.error(format!("error: {redacted}"));
+                        return Ok(Flow::Failed);
+                    }
+
+                    let reply_blocks = reply.take(if interrupted { String::new() } else { result_text });
                     let stop =
                         if interrupted || cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Stop };
                     if !reply_blocks.is_empty() || usage_delta.cost.total > 0.0 {
