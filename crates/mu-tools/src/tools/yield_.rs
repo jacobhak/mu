@@ -64,6 +64,14 @@ impl Tools {
                 }
                 Err(errs) => {
                     let list = errs.join("\n");
+                    let retries = self.schema_retries.get();
+                    if retries == Some(0) {
+                        whole_floats_to_ints(&mut d);
+                        let mut out = ToolOutput::ok("Result recorded, but it does not match the output schema.");
+                        out.details = Some(json!({"status": "success", "data": d, "invalid": list}));
+                        return out;
+                    }
+                    self.schema_retries.set(retries.map(|n| n - 1));
                     ToolOutput::err(format!(
                         "yield: data does not match the output schema; nothing was submitted. Fix and call yield again.\n{list}"
                     ))
@@ -94,6 +102,19 @@ mod tests {
         let out = call(&tools(), json!({"data":{"n":"x"}}));
         assert!(out.is_error && out.details.is_none());
         assert!(out.text.contains("$.n"), "{}", out.text);
+    }
+
+    #[test]
+    fn invalid_data_is_taken_as_invalid_once_the_retries_are_spent() {
+        let t = tools();
+        t.schema_retries.set(Some(1));
+        let bad = json!({"data":{"n":"x"}});
+        assert!(call(&t, bad.clone()).is_error);
+        let out = call(&t, bad);
+        assert!(!out.is_error);
+        let details = out.details.unwrap();
+        assert_eq!(details["data"], json!({"n":"x"}));
+        assert!(details["invalid"].as_str().unwrap().contains("$.n"), "{details}");
     }
 
     #[test]

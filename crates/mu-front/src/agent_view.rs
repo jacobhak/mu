@@ -20,6 +20,7 @@ use mu_base::events::{
 use mu_base::events::{JobKind, SubagentStatus};
 use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
+use mu_base::request::{RequestUpdate, RequestWatch};
 use mu_base::todo::Phase;
 use mu_base::tool::ToolOutput;
 use mu_common::paths::Home;
@@ -230,6 +231,10 @@ pub struct AgentView {
     /// Embedded terminal of a running `bash` call with `pty: true`.
     pub pty: Option<Terminal>,
     pub running: bool,
+    /// The most recent user prompt in the running turn.
+    turn_prompt: Option<BlockId>,
+    /// A withdrawal ends the turn without an abort notice.
+    withdrew: bool,
     /// This connection only watches the session: another connection controls it.
     pub observing: bool,
     pub compacting: bool,
@@ -239,6 +244,9 @@ pub struct AgentView {
     todo_entry: Option<BlockId>,
     /// The active model request backoff, separate from the historical retry notice.
     pub retry_wait: Option<RetryWait>,
+    pub request: RequestWatch,
+    /// First block id that can belong to the current model request's attempt.
+    attempt_start: Option<BlockId>,
     pub turn_started: Option<Instant>,
     /// The fold of blocks opened from now on (Ctrl+O); each block folds on its own after that.
     pub default_fold: Fold,
@@ -351,11 +359,15 @@ impl AgentView {
             reply_blocks: VecDeque::new(),
             pty: None,
             running: false,
+            turn_prompt: None,
+            withdrew: false,
             observing: false,
             compacting: false,
             compaction: None,
             todo_entry: None,
             retry_wait: None,
+            request: RequestWatch::default(),
+            attempt_start: None,
             turn_started: None,
             default_fold: Fold::Folded,
             start_fold: Fold::Folded,
@@ -535,6 +547,18 @@ impl AgentView {
             e.origin = Origin::Client;
         }
         id
+    }
+
+    /// Removes the newest prompt, and the retry rows of its requests.
+    fn withdraw_prompt(&mut self) {
+        let Some(at) = self.turn_prompt.take().and_then(|id| self.index_of(id)) else { return };
+        self.retry_wait = None;
+        for i in (at..self.entries.len()).rev() {
+            if i == at || matches!(self.entries[i].block, Block::Retry { .. }) {
+                let id = self.entries.remove(i).id;
+                self.changes.push(Change::Removed(id));
+            }
+        }
     }
 
     /// Drops the entry `id` a client added with `local`; an entry of the agent's stays.
@@ -854,6 +878,19 @@ impl AgentView {
         next
     }
 
+    /// Starts a fresh conversation without replacing its connection or its view preferences.
+    pub fn clear_conversation(&mut self) {
+        let mut next = self.fresh_replay();
+        next.catching_up = self.catching_up;
+        next.observing = self.observing;
+        next.next_id = self.next_id;
+        next.low_id = self.low_id;
+        next.stream.set_show_thinking(self.stream.show_thinking());
+        next.default_fold = self.default_fold;
+        next.changes.push(Change::Reset);
+        *self = next;
+    }
+
     /// Replace the live suffix, not the bounded window of stored blocks the reader already holds.
     fn replay_retained(&mut self, checkpoint: HistoryCheckpoint) {
         let mut next = self.fresh_replay();
@@ -894,6 +931,7 @@ impl AgentView {
     pub fn on_event_at(&mut self, e: AgentEvent, now: Instant) -> Vec<Effect> {
         #[cfg(test)]
         let e = if mu_base::wire::loopback_on() { mu_base::wire::roundtrip_event(e) } else { e };
+        self.request.on_event(&e, now);
         if matches!(
             e,
             AgentEvent::TurnStart
@@ -903,6 +941,7 @@ impl AgentView {
                 | AgentEvent::ToolStart { .. }
                 | AgentEvent::Error(_)
                 | AgentEvent::Exit
+                | AgentEvent::Request(RequestUpdate::Restarted | RequestUpdate::Ended)
         ) {
             self.retry_wait = None;
         }
@@ -921,6 +960,7 @@ impl AgentView {
                 | AgentEvent::TurnStart
                 | AgentEvent::Timing(_)
                 | AgentEvent::Retry { .. }
+                | AgentEvent::Request(_)
         ) {
             self.stream.flush_reveal();
             self.drain();
@@ -963,7 +1003,13 @@ impl AgentView {
                 self.replaying_retained = false;
             }
             AgentEvent::Earlier { upto } => self.earlier = Some(upto),
+            AgentEvent::Withdrawn => {
+                self.withdrew = true;
+                self.withdraw_prompt();
+            }
             AgentEvent::TurnStart => {
+                self.turn_prompt = None;
+                self.withdrew = false;
                 self.running = true;
                 self.turn_started = Some(now);
                 self.bell.on_turn_start();
@@ -976,7 +1022,10 @@ impl AgentView {
                 self.finish_thinking();
                 self.end_text_block();
                 let images = images.iter().map(|i| ImageRef::of(&self.blobs, i)).collect();
-                self.push_block(Block::UserPrompt { text, command, images });
+                let id = self.push_block(Block::UserPrompt { text, command, images });
+                if self.running {
+                    self.turn_prompt = Some(id);
+                }
             }
             AgentEvent::Text(s) => {
                 if self.reply_text.is_empty() {
@@ -987,6 +1036,11 @@ impl AgentView {
                 self.drain();
             }
             AgentEvent::Thought { secs } => self.stream.thought_for(secs),
+            AgentEvent::UsageLine { text } => {
+                self.finish_thinking();
+                self.end_text_block();
+                self.push_block(Block::Usage { text });
+            }
             AgentEvent::Thinking(s) => {
                 self.stream.queue_reveal(Kind::Thinking, s);
                 self.drain();
@@ -1069,6 +1123,31 @@ impl AgentView {
                 };
                 self.finish_tool_result(open, &name, &args, &output);
             }
+            AgentEvent::Request(RequestUpdate::Sent { .. }) => {
+                self.attempt_start = Some(BlockId(self.next_id));
+            }
+            AgentEvent::Request(RequestUpdate::Restarted) => {
+                self.reply_text.clear();
+                self.stream.reset_stream();
+                self.remove_open_calls(true);
+                if let Some(first) = self.attempt_start {
+                    self.entries.retain(|entry| {
+                        let keep = entry.id < first || !matches!(entry.block, Block::Prose { .. } | Block::Thinking { .. });
+                        if !keep {
+                            self.changes.push(Change::Removed(entry.id));
+                        }
+                        keep
+                    });
+                    while self.reply_blocks.back().is_some_and(|ids| ids.start >= first.0) {
+                        self.reply_blocks.pop_back();
+                        self.stream.replies.pop();
+                    }
+                }
+                self.attempt_start = Some(BlockId(self.next_id));
+                self.notice("Restarted model request; partial output abandoned");
+            }
+            AgentEvent::Request(RequestUpdate::Ended) => self.attempt_start = None,
+            AgentEvent::Request(_) => {}
             AgentEvent::Retry { attempt, max_attempts, delay, reason } => {
                 self.reply_text.clear();
                 self.stream.reset_stream();
@@ -1245,7 +1324,8 @@ impl AgentView {
                 if let Some(kind) = self.bell.on_turn_end(aborted, jobs_running) {
                     self.notify(&mut fx, bell::finished_as(kind, &self.notify_cfg));
                 }
-                if aborted {
+                let withdrew = std::mem::take(&mut self.withdrew);
+                if aborted && !withdrew {
                     self.notice("[aborted]");
                 }
                 fx.push(Effect::TurnEnded { aborted });
@@ -1744,6 +1824,29 @@ mod tests {
     }
 
     #[test]
+    fn restart_removes_committed_prose_and_thinking_of_only_the_abandoned_request() {
+        let mut v = view();
+        v.on_event(AgentEvent::Text("earlier reply".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        v.on_event(AgentEvent::Request(RequestUpdate::Sent { model: "test".into() }));
+        v.on_event(AgentEvent::Thinking("abandoned thinking".into()));
+        v.on_event(AgentEvent::Text("abandoned paragraph\n\nremaining text".into()));
+        v.on_event(AgentEvent::ToolCallStart { id: "call".into(), name: "read".into(), builtin: true });
+        v.on_event(AgentEvent::Notice("keep this notice".into()));
+        assert_eq!(v.replies().len(), 2);
+        let entries = v.entries().len();
+        v.on_event(AgentEvent::Request(RequestUpdate::Restarted));
+        assert!(v.entries().len() < entries, "the committed attempt no longer occupies the transcript");
+        assert!(v.entries().iter().all(|e| !matches!(e.block, Block::Thinking { .. } | Block::Call(_))));
+        assert!(
+            v.entries().iter().any(|e| matches!(&e.block, Block::Notice { text, .. } if text == "keep this notice"))
+        );
+        v.on_event(AgentEvent::Text("replacement".into()));
+        v.on_event(AgentEvent::BlockEnd);
+        assert_eq!(v.replies(), ["earlier reply", "replacement"]);
+    }
+
+    #[test]
     fn smooth_reveal_paces_text_and_an_event_flushes_everything() {
         let mut v = AgentView::new(true, true);
         v.on_event(AgentEvent::Text("x".repeat(40)));
@@ -2164,6 +2267,16 @@ mod tests {
         assert!(matches!(&v.entries()[0].block, Block::UserPrompt { text, .. } if text == "older"));
         assert!(v.entry(first_id).is_some() && v.entry(ids[0]).is_some(), "lookup by id still works");
         assert!(matches!(v.take_changes().last(), Some(Change::Prepended { .. })));
+    }
+
+    #[test]
+    fn a_usage_line_is_committed_under_the_reply() {
+        let mut v = AgentView::new(false, false);
+        v.on_event(AgentEvent::Text("done".into()));
+        v.on_event(AgentEvent::UsageLine { text: "4.0s · 3K tok this turn".into() });
+        let shown = pending(&v);
+        let (reply, line) = (shown.find("done").unwrap(), shown.find("4.0s · 3K tok this turn").unwrap());
+        assert!(reply < line, "{shown}");
     }
 
     #[test]
@@ -2666,6 +2779,42 @@ mod tests {
         assert!(v.running);
         assert_eq!(v.status.thinking, "high");
         assert_eq!(v.status.context_window, 9);
+    }
+
+    #[test]
+    fn a_withdrawn_prompt_leaves_the_transcript_without_an_abort_note() {
+        let mut v = AgentView::new(true, false);
+        let prompt = |text: &str| AgentEvent::UserPrompt { text: text.into(), images: Vec::new(), command: None };
+        v.on_event(prompt("kept"));
+        v.on_event(AgentEvent::Text("answer".into()));
+        v.on_event(AgentEvent::TurnEnd { aborted: false });
+        v.on_event(AgentEvent::TurnStart);
+        v.on_event(prompt("oops"));
+        v.on_event(AgentEvent::Withdrawn);
+        v.on_event(AgentEvent::TurnEnd { aborted: true });
+        let shown: Vec<_> = v.entries().iter().map(|e| &e.block).collect();
+        assert!(matches!(shown.as_slice(), [Block::UserPrompt { .. }, Block::Prose { .. }]), "{shown:?}");
+    }
+
+    #[test]
+    fn withdrawal_removes_retries_but_keeps_intervening_notices() {
+        let mut v = view();
+        v.on_event(AgentEvent::TurnStart);
+        v.on_event(AgentEvent::user_prompt("oops"));
+        v.on_event(AgentEvent::Notice("background task finished".into()));
+        v.on_event(AgentEvent::Retry {
+            attempt: 1,
+            max_attempts: 3,
+            delay: Duration::from_secs(2),
+            reason: "429".into(),
+        });
+        v.on_event(AgentEvent::Withdrawn);
+        v.on_event(AgentEvent::TurnEnd { aborted: true });
+        let shown: Vec<_> = v.entries().iter().map(|e| &e.block).collect();
+        assert!(
+            matches!(shown.as_slice(), [Block::Notice { text, .. }] if text == "background task finished"),
+            "{shown:?}"
+        );
     }
 
     #[test]

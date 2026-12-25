@@ -33,7 +33,7 @@ impl Command {
     }
 }
 
-pub static COMMANDS: [Command; 48] = [
+pub static COMMANDS: [Command; 50] = [
     cmd("exit", "Exit mu"),
     cmd("quit", "Exit mu"),
     cmd("detach", "Leave the agent running and close this client").busy_ok(),
@@ -46,6 +46,8 @@ pub static COMMANDS: [Command; 48] = [
     cmd("fork", "Continue in a copy of this session; the original stays as it is"),
     cmd("rewind", "Go back to before an earlier prompt, or to after an earlier reply"),
     cmd("retry", "Resend the last request after a failed or aborted turn"),
+    cmd("debug", "Follow the latest model request [request]").needs_arg().busy_ok(),
+    cmd("handoff", "Start a new session with a brief of this one, made without a model [--local]").needs_arg(),
     cmd("roles", "Edit saved model roles [@role]").busy_ok(),
     cmd("model", "Switch this session's model; applies at the next step if busy").busy_ok(),
     cmd("modelset", "Switch model sets [name | new | delete | rename | import]").busy_ok(),
@@ -153,7 +155,7 @@ mod tests {
         for name in ["permissions", "mcp", "model", "jobs", "usage", "copy", "theme", "open"] {
             assert!(!find(name).unwrap().needs_arg, "/{name} runs without an argument");
         }
-        for name in ["rename", "move", "image", "upload", "schedule"] {
+        for name in ["debug", "rename", "move", "image", "upload", "schedule", "handoff"] {
             assert!(find(name).unwrap().needs_arg, "/{name} needs an argument");
         }
     }
@@ -168,6 +170,7 @@ mod tests {
                 "reconnect",
                 "archive",
                 "unarchive",
+                "debug",
                 "roles",
                 "model",
                 "modelset",

@@ -37,7 +37,8 @@ The defaults below are what mu does without any `[keys]` section.
 | Action | Default | |
 |---|---|---|
 | `queue` | `ctrl+q` | Send the line as a follow-up while a turn runs. |
-| `abort` | `esc` | Abort the running turn; clears a masked input. |
+| `abort` | `esc` | Abort the running turn. Your prompt returns to the composer if the model has produced no text, thinking or tool call and no steering message has been delivered. Clears a masked input. |
+| `restart_request` | `f5`, `alt+r` | [Restart the active HTTP model request](usage.md#stalled-model-requests) without stopping the turn. |
 | `pop_queue` | `shift+up` | Take the last queued message back into the composer. |
 | `cycle_thinking` | `shift+tab` | Next thinking level. |
 | `toggle_thinking` | `ctrl+t` | Show or hide thinking blocks. |

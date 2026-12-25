@@ -263,7 +263,10 @@ impl App {
     pub(super) fn cmd_thinking(&mut self, arg: &str) {
         match Thinking::parse(arg) {
             Some(t) => self.send(Command::SetThinking(t)),
-            None => self.error("usage: /thinking off|low|medium|high|xhigh|max"),
+            None => {
+                let levels = Thinking::levels(self.agent.status.persistent).join("|");
+                self.error(&format!("usage: /thinking {levels}"))
+            }
         }
     }
 
@@ -321,12 +324,29 @@ impl App {
         self.send(Command::Retry);
     }
 
+    pub(super) fn cmd_debug(&mut self, arg: &str) {
+        if arg != "request" {
+            return self.error("Usage: /debug request");
+        }
+        let report = self.agent.request.toggle_follow(std::time::Instant::now());
+        for line in report.lines() {
+            self.notice(line);
+        }
+    }
+
     pub(super) fn cmd_compact(&mut self, arg: &str) {
         if self.agent.running {
             self.notice("compaction queued for the next step");
         }
         self.agent.running = true;
         self.send(Command::Compact((!arg.is_empty()).then(|| arg.to_string())));
+    }
+
+    pub(super) fn cmd_handoff(&mut self, arg: &str) {
+        if arg.trim() != "--local" {
+            return self.error("usage: /handoff --local");
+        }
+        self.send(Command::Handoff);
     }
 
     pub(super) fn cmd_review(&mut self, arg: &str) {

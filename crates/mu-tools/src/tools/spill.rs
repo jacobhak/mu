@@ -239,6 +239,14 @@ impl Collector {
     }
 }
 
+/// Writes `text`, redacted, to a new artifact and returns its number.
+pub fn save(text: &str, cwd: &Path, alloc: Alloc) -> Option<u32> {
+    let mut sp = Spill::open(alloc, cwd, u64::MAX).ok()?;
+    sp.write(text);
+    sp.flush();
+    sp.error.is_none().then_some(sp.id)
+}
+
 /// Plugin output above 50 KB keeps its head; the whole text goes to an `artifact://` file.
 pub fn cap_text(text: String, cwd: &Path, alloc: Alloc) -> String {
     if text.len() <= TEXT_CAP {
@@ -248,11 +256,7 @@ pub fn cap_text(text: String, cwd: &Path, alloc: Alloc) -> String {
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    let saved = Spill::open(alloc, cwd, u64::MAX).ok().and_then(|mut sp| {
-        sp.write(&text);
-        sp.flush();
-        sp.error.is_none().then_some(sp.id)
-    });
+    let saved = save(&text, cwd, alloc);
     let (kb, total) = (TEXT_CAP / 1024, text.len() / 1024);
     let note = match saved {
         Some(n) => format!("[Output truncated at {kb} KB of {total} KB; full output: artifact://{n}]"),

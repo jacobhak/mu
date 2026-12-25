@@ -400,6 +400,25 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_model_takes_persistent_only_when_codex_advertises_it() {
+        mu_testutil::home();
+        let p = Providers::with_store(
+            std::rc::Rc::new(Configs::default()),
+            crate::provider::client::no_gateway(),
+            crate::auth::store::Store::at(mu_common::paths::profile_home().join("auth.json")),
+        );
+        let takes = || p.resolve("codex/gpt-6.3-astra").unwrap().0.takes_persistent();
+        assert!(!takes());
+        let info: mu_codex::protocol::ModelInfo = serde_json::from_value(serde_json::json!({
+            "id": "gpt-6.3-astra",
+            "supportedReasoningEfforts": [{"reasoningEffort": "max"}, {"reasoningEffort": "persistent"}],
+        }))
+        .unwrap();
+        crate::model::codex_models::save_models(&p.cfg().mu.codex, &[info]);
+        assert!(takes());
+    }
+
+    #[test]
     fn a_search_only_key_does_not_route_chat() {
         use crate::auth::store::{Entry, Store};
         use std::rc::Rc;
@@ -505,6 +524,7 @@ mod tests {
             id: "anthropic/claude-sonnet-5-5".into(),
             context_length: Some(500),
             max_output_tokens: Some(9),
+            codex_efforts: Vec::new(),
         }];
         let (m, _) = resolve("anthropic/claude-sonnet-5-5", &c, Some(&gw), &native).unwrap();
         assert!(m.native && m.context_window > 500 && m.max_output > 9, "{m:?}");

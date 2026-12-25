@@ -22,6 +22,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | composer.PrBadge | PullRequestChip.PullRequestChip | Tap the linked PR number beside the session status; touch and hold for other linked PRs. |
 | composer.FocusConnection | excluded | Tab navigation from a draft to the reconnect buttons is desktop-only. |
 | chat.abort composer.Abort | SessionViewController.interrupt | Interrupt the current turn. |
+| chat.restart_request | SessionViewController.retry | Abort and resend the active HTTP request without ending the turn. |
 | chat.queue | SessionViewController.keyQueue | Queue a follow-up during a turn. |
 | chat.pop_queue composer.PopQueue | SessionViewController.takeNewestQueued | Take back the newest queued message without overwriting the unsent draft. |
 | chat.cycle_thinking composer.CycleThinking | SessionViewController.cycleThinking | Cycle the current reasoning level. |
@@ -182,6 +183,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.PickedHost | ConnectViewController.fill | Select the host on the connection screen. |
 | session.Picker | SessionViewController.chooseCommand | Search supported commands in a sheet; individual desktop pickers are listed separately. |
 | session.Attach | SessionViewController.attach | Attach over the selected SSH connection. |
+| session.LocalSessionMoved | SessionViewController.apply | Follow the agent's new session ID and move the draft to that session. |
 | session.Notify | Workspace.refreshBanner | Show foreground attention banners, without OS background notifications. |
 | session.Setup session.SetupCommand | excluded | No host configuration flow for bare or argument-bearing setup commands. |
 | session.WebSetup | excluded | An agent cannot launch a web backend picker on the device. |
@@ -233,6 +235,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | view.Memory | SettingsMemory.makeMemorySettings | Read and edit user and project memory and reference notes in host settings. |
 | /model | SessionViewController.chooseModel | Choose a session model. |
 | /retry | SessionViewController.retry | Resend an unanswered request. |
+| /debug | SessionViewController.runSlash | Use `/debug request` to report and follow model requests. |
 | /rename | SessionViewController.promptRename | Set a session title. |
 | /login /logout | SessionViewController.openAlias | Open native Accounts or the confirmation-first sign-out list. |
 | settings.Accounts | SettingsAccounts.makeAccountsSettings | Manage provider and search keys, custom endpoints and ChatGPT sign-in on the SSH host. |
@@ -259,6 +262,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | /skills /plugins | SessionViewController.runSlash | Inspect skill descriptions and plugin status without invoking them. |
 | /copy picker.Copy | SessionViewController.beginSelecting | Enter **Select Messages**, then copy whole marked blocks. For part of a reply, select the text directly and choose **Copy**. |
 | /fork | SessionViewController.runSlash | Continue in a host-side copy while leaving the original session available. |
+| /handoff | SessionViewController.runSlash | Use [`/handoff --local`](../usage.md#handoff) to start a new session with a brief. |
 | /compact | SessionViewController.runSlash | Ask the agent to compact context with an optional focus. |
 | /image | SessionViewController.openPhotos | Open the native photo picker without passing a host path. |
 | /upload | FileUpload.FileUploadFlow | Upload a Photos or Files item into the browsed host folder after confirming; a taken name can keep both. |

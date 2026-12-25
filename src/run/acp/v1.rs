@@ -83,7 +83,7 @@ pub(super) fn config_options(
     providers: &Providers,
     models: &[String],
     cur_model: &str,
-    cur_thinking: &str,
+    (cur_thinking, persistent): (&str, bool),
     cur_mode: Option<&str>,
 ) -> Vec<s::SessionConfigOption> {
     let agents: Vec<(&str, &[String])> = ctx.agents.iter().map(|a| (a.name.as_str(), a.model.as_slice())).collect();
@@ -97,7 +97,7 @@ pub(super) fn config_options(
         .collect();
     model_opts.extend(models.iter().map(|m| s::SessionConfigSelectOption::new(m.clone(), pricing::display_name(m))));
     let levels: Vec<s::SessionConfigSelectOption> =
-        Thinking::NAMES.iter().map(|n| s::SessionConfigSelectOption::new(*n, *n)).collect();
+        Thinking::levels(persistent).iter().map(|n| s::SessionConfigSelectOption::new(*n, *n)).collect();
     let mode_opts: Vec<s::SessionConfigSelectOption> = modes(ctx)
         .into_iter()
         .map(|(id, name, d)| s::SessionConfigSelectOption::new(id, name).description(d))

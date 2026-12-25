@@ -70,6 +70,9 @@ pub struct ModelRows {
     pub roles: Vec<RoleView>,
     /// Direct and custom models, then the gateway's, then `models.toml`'s, each id once.
     pub rows: Vec<ModelRow>,
+    /// The `provider/model` ids that take the `persistent` thinking level.
+    #[serde(default)]
+    pub persistent: Vec<String>,
     /// `providers.toml` did not read: the rows that do not depend on it are still listed.
     pub error: Option<String>,
 }
@@ -84,6 +87,9 @@ pub struct RoleTable {
     pub failover: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub wait_threshold: String,
+    /// The `provider/model` ids that take the `persistent` thinking level.
+    #[serde(default)]
+    pub persistent: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -189,6 +195,7 @@ mod tests {
                 ModelRow { id: "c/d".into(), kind: ModelKind::Listed },
             ],
             error: Some("bad".into()),
+            persistent: vec!["a/b".into()],
         };
         let back = round(&rows);
         assert_eq!((back.roles, back.rows, back.error), (rows.roles, rows.rows, rows.error));
@@ -199,6 +206,7 @@ mod tests {
             roles: vec![roles::unsaved("x")],
             failover: Default::default(),
             wait_threshold: String::new(),
+            persistent: Vec::new(),
         };
         let back = round(&table);
         assert_eq!((back.set, back.path, back.roles), (table.set, table.path, table.roles));

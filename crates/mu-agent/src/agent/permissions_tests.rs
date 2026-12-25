@@ -346,8 +346,7 @@ fn a_write_grant_covers_editing_the_same_file() {
                 vec![Block::ToolCall {
                     id: "t2".into(),
                     name: "edit".into(),
-                    // The write's result names the file as `[c.txt#9396]`, a hash of the content it wrote.
-                    arguments: json!({"input": "[c.txt#9396]\nPUT 1.=1:\n+y\n"}),
+                    arguments: json!({"input": "@@:open c.txt\n@@:find\nx\n@@:rep\ny\n"}),
                 }],
                 StopReason::ToolUse,
             )),

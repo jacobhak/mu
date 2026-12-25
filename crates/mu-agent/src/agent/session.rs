@@ -120,8 +120,7 @@ impl Agent {
                 self.tools.set_session(&self.session_id(), self.session.as_ref().map(|s| s.path.clone()));
                 self.sync_pr_meta();
                 self.sync_plugin_session();
-                let res = self.ports.plugins.hook("session_start", json!({"resumed": self.resumed})).await;
-                self.apply_plugin_context(res);
+                self.session_start_hook().await;
                 true
             }
             Err(e) => {
@@ -201,6 +200,11 @@ impl Agent {
         });
     }
 
+    pub(super) async fn session_start_hook(&mut self) {
+        let res = self.ports.plugins.hook("session_start", json!({"resumed": self.resumed})).await;
+        self.apply_plugin_context(res);
+    }
+
     /// `null`/absent keeps the previous context, `""` clears it.
     pub(super) fn apply_plugin_context(&mut self, results: Vec<(String, Value)>) {
         for (plugin, v) in results {
@@ -253,6 +257,7 @@ impl Agent {
         self.user_turn = 0;
         self.costs.cost.reset();
         self.turn_msgs.clear();
+        self.usage_tally = Default::default();
         self.compaction.state = None;
         self.compaction.fresh_from = 0;
         self.compaction.since = 0;
@@ -266,6 +271,16 @@ impl Agent {
         self.tools.tool_arm.set(new_tool_arm(&self.run, &self.ports.providers.cfg()));
         self.tools.set_todo(Vec::new());
         self.emit(AgentEvent::Todo(self.tools.todo_json()));
+    }
+
+    pub(super) async fn new_conversation(&mut self, restore_cwd: bool, notice: impl Into<String>) {
+        self.end_session().await;
+        self.reset_conversation();
+        if restore_cwd {
+            self.restore_origin_cwd().await;
+        }
+        self.emit_status();
+        self.notice(notice);
     }
 
     pub(super) async fn end_session(&mut self) {
@@ -285,7 +300,9 @@ impl Agent {
     /// Loads `path`, applying its model/thinking unless pinned by the command line.
     /// Re-emits the loaded conversation as UI events so a resumed session shows its history.
     pub(super) fn replay_history(&self) {
-        for e in history_events(&self.messages.to_vec()) {
+        let messages = self.messages.to_vec();
+        let usage = history_extras(&messages, self.ports.providers.cfg().mu.display.usage.shown());
+        for e in events_of(&messages, None, usage) {
             self.emit(e);
         }
     }
@@ -405,8 +422,7 @@ impl Agent {
         }
         self.resumed = true;
         self.sync_plugin_session();
-        let res = self.ports.plugins.hook("session_start", json!({"resumed": true})).await;
-        self.apply_plugin_context(res);
+        self.session_start_hook().await;
         match how {
             Reopen::Resume => {
                 self.replay_history();

@@ -203,6 +203,7 @@ enum Summarizer {
     Provider {
         providers: Rc<Providers>,
         model_id: String,
+        session_id: String,
     },
     Claude {
         command: PathBuf,
@@ -227,8 +228,8 @@ fn classify_text(msg: String) -> ProviderError {
 impl Summarizer {
     async fn complete(&self, prompt: &str, cancel: &CancellationToken) -> Result<String, ProviderError> {
         match self {
-            Self::Provider { providers, model_id } => providers
-                .complete(model_id, SYSTEM_PROMPT, prompt, SUMMARY_MAX_TOKENS, cancel)
+            Self::Provider { providers, model_id, session_id } => providers
+                .complete(model_id, SYSTEM_PROMPT, prompt, SUMMARY_MAX_TOKENS, Some(session_id), cancel)
                 .await
                 .map_err(|e| e.downcast::<ProviderError>().unwrap_or_else(|e| ProviderError::Fatal(e.to_string()))),
             Self::Claude { command, config_dir, cwd, model_wire_id } => mu_claude::complete_once(
@@ -446,7 +447,11 @@ impl Agent {
                 model: self.model.model.wire_id.clone(),
             })
         } else {
-            Ok(Summarizer::Provider { providers: self.ports.providers.clone(), model_id: self.model.model.id.clone() })
+            Ok(Summarizer::Provider {
+                providers: self.ports.providers.clone(),
+                model_id: self.model.model.id.clone(),
+                session_id: self.session_id(),
+            })
         }
     }
 
@@ -733,7 +738,7 @@ impl Agent {
             return;
         }
         tokio::task::spawn_local(async move {
-            let r = providers.complete("smol", TITLE_SYSTEM, &prompt, 64, &cancel).await;
+            let r = providers.complete("smol", TITLE_SYSTEM, &prompt, 64, Some(&sid), &cancel).await;
             if let Some(t) = r.ok().and_then(|s| extract_title(&s)) {
                 let _ = tx.send((sid, t));
             }
@@ -756,7 +761,7 @@ impl Agent {
         self.run_manual_compact_step(focus.as_deref(), &cancel).await;
         let queued =
             if cancel.is_cancelled() { Vec::new() } else { inbox::take_queued(&self.ports.inbox, &self.ports.events) };
-        self.emit_turn_end(clock, cancel.is_cancelled());
+        self.emit_turn_end(clock, cancel.is_cancelled(), false);
         queued
     }
 
@@ -769,7 +774,7 @@ impl Agent {
         self.run_autocompact(anchor, &cancel).await;
         let queued =
             if cancel.is_cancelled() { Vec::new() } else { inbox::take_queued(&self.ports.inbox, &self.ports.events) };
-        self.emit_turn_end(clock, cancel.is_cancelled());
+        self.emit_turn_end(clock, cancel.is_cancelled(), false);
         queued
     }
 }

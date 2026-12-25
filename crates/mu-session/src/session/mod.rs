@@ -5,6 +5,7 @@ pub mod control;
 pub mod file;
 pub mod fork;
 pub mod format;
+pub mod handoff;
 pub mod inbox;
 pub mod lifecycle;
 pub mod list;

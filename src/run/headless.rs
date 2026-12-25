@@ -1,3 +1,4 @@
+use crate::cli::SchemaMode;
 use mu_base::events::{ActionChoice, AgentEvent, Command, retry_notice};
 use mu_base::permissions::ApprovalDecision;
 use mu_tools::tools::summary;
@@ -78,13 +79,15 @@ fn stop_over_cap(cmd: &UnboundedSender<Command>, max: Option<f64>, cost: f64, ca
 /// `-p`: runs one prompt to completion. Final assistant text goes to stdout, progress to stderr.
 /// Each message on `stop` is a request to hand the session over: the first ends the turn at the
 /// next boundary (after the running tool, if any), the second cancels the current step. A stopped run
-/// exits 3 and prints how to resume. `max_cost` includes completed task calls. Returns the process exit code.
+/// exits 3 and prints how to resume. `max_cost` includes completed task calls. With `schema` the answer
+/// is the `yield`ed data alone, and a run that ends without a valid one exits 4. Returns the process exit code.
 pub async fn print_mode(
     first: Command,
     expect_park: bool,
     cmd: UnboundedSender<Command>,
     mut ev: UnboundedReceiver<AgentEvent>,
     max_cost: Option<f64>,
+    schema: Option<SchemaMode>,
     stop: UnboundedReceiver<()>,
 ) -> i32 {
     let mut stop = Some(stop);
@@ -93,8 +96,14 @@ pub async fn print_mode(
         let _ = cmd.send(Command::EnsureSession);
     }
     let _ = cmd.send(first);
-    let _ = cmd.send(Command::Exit);
+    // A structured run may need a second prompt, so `Exit` waits for the end of the turn.
+    let mut exit_sent = schema.is_none();
+    if exit_sent {
+        let _ = cmd.send(Command::Exit);
+    }
     let mut acc = Accum::default();
+    let mut yielded = Yielded::default();
+    let mut nudged = false;
     let (mut code, mut capped, mut errored, mut parked) = (0, false, false, false);
     let (mut session, mut stops) = (None::<String>, 0u32);
     let mut skipped = None::<(String, String)>;
@@ -126,6 +135,7 @@ pub async fn print_mode(
             }
         };
         acc.fold(&e);
+        yielded.fold(&e);
         if matches!(&e, AgentEvent::ToolEnd { name, .. } if name == "task") {
             stop_over_cap(&cmd, max_cost, acc.spent(), &mut capped, &mut code);
         }
@@ -166,7 +176,20 @@ pub async fn print_mode(
                 code = 1;
             }
             AgentEvent::TurnFailed => errored = true,
-            AgentEvent::TurnEnd { aborted: true } => code = 1,
+            AgentEvent::TurnEnd { aborted } => {
+                if aborted && yielded.error_limit.is_none() {
+                    code = 1;
+                }
+                if !exit_sent {
+                    if yielded.is_empty() && code == 0 && stops == 0 && !nudged {
+                        nudged = true;
+                        let _ = cmd.send(Command::Prompt(NUDGE.into()));
+                    } else {
+                        exit_sent = true;
+                        let _ = cmd.send(Command::Exit);
+                    }
+                }
+            }
             AgentEvent::Exit => break,
             // Nobody is there to approve: a plan that reaches review is parked for later.
             AgentEvent::Review { request, reply } => {
@@ -209,9 +232,81 @@ pub async fn print_mode(
         return 3;
     }
     if code == 0 {
-        println!("{}", last.trim_end());
+        match schema {
+            None => println!("{}", last.trim_end()),
+            Some(mode) => match yielded.result(mode) {
+                Ok(data) => println!("{data}"),
+                Err(why) => {
+                    eprintln!("mu: {why}");
+                    code = 4;
+                }
+            },
+        }
     }
     code
+}
+
+/// What the run's successful `yield` call submitted.
+#[derive(Default)]
+struct Yielded {
+    turn_started: bool,
+    data: Option<serde_json::Value>,
+    /// Why `data` does not match the schema, when `yield` took it anyway.
+    invalid: Option<String>,
+    error: Option<String>,
+    error_limit: Option<String>,
+}
+
+impl Yielded {
+    fn fold(&mut self, e: &AgentEvent) {
+        // Resume replays stored tool results before the first live turn starts.
+        if matches!(e, AgentEvent::TurnStart) {
+            self.turn_started = true;
+        }
+        if !self.turn_started {
+            return;
+        }
+        let AgentEvent::ToolEnd { name, output, .. } = e else { return };
+        let Some(d) = output.details.as_ref().filter(|_| name == "yield") else { return };
+        if output.is_error {
+            if let Some(reason) = d["yieldErrorLimit"].as_str() {
+                self.error_limit = Some(reason.to_owned());
+            }
+            return;
+        }
+        match d["status"].as_str() {
+            Some("success") => {
+                self.data = d.get("data").cloned();
+                self.invalid = d["invalid"].as_str().map(str::to_string);
+            }
+            Some("aborted") => self.error = d["error"].as_str().map(str::to_string),
+            _ => {}
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.data.is_none() && self.error.is_none() && self.error_limit.is_none()
+    }
+
+    /// The line to print for a `-p --output-schema` run, else why there is none.
+    fn result(self, mode: SchemaMode) -> Result<String, String> {
+        if let Some(why) = self.error_limit {
+            return Err(why);
+        }
+        match (self.data, self.invalid, self.error) {
+            (Some(_), Some(why), _) if mode == SchemaMode::Strict => {
+                Err(format!("the result does not match the output schema:\n{why}"))
+            }
+            (Some(d), why, _) => {
+                if let Some(why) = why {
+                    eprintln!("mu: warning: the result does not match the output schema:\n{why}");
+                }
+                Ok(d.to_string())
+            }
+            (None, _, Some(e)) => Err(e),
+            (None, _, None) => Err("the run ended without a yield result".into()),
+        }
+    }
 }
 
 /// The `session:` line for the first status that has a session path; `None` ever after.
@@ -284,7 +379,8 @@ async fn run_subagent(
     }
     let mut acc = Accum::default();
     let (mut is_error, mut session) = (false, None::<String>);
-    let (mut data, mut yield_error, mut nudged) = (None::<serde_json::Value>, None::<String>, false);
+    let mut yielded = Yielded::default();
+    let mut nudged = false;
     let mut pending: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<ApprovalDecision>> =
         Default::default();
     let mut next_id: u64 = 0;
@@ -340,6 +436,7 @@ async fn run_subagent(
             },
         };
         acc.fold(&e);
+        yielded.fold(&e);
         match e {
             AgentEvent::ToolStart { name, args, .. } => {
                 out(json!({"type": "tool", "name": name, "summary": summary(&name, &args)}));
@@ -362,13 +459,6 @@ async fn run_subagent(
                 }
             }
             AgentEvent::CacheHeadSettled { written } => out(json!({"type": "cache_settled", "written": written})),
-            AgentEvent::ToolEnd { name, output, .. } if name == "yield" && !output.is_error => {
-                match output.details.as_ref().map(|d| (d["status"].as_str(), d)) {
-                    Some((Some("success"), d)) => data = d.get("data").cloned(),
-                    Some((Some("aborted"), d)) => yield_error = d["error"].as_str().map(str::to_string),
-                    _ => {}
-                }
-            }
             AgentEvent::Status(s) => {
                 if let (Some(p), None) = (&s.session_path, &session) {
                     out(json!({"type": "session", "path": p}));
@@ -402,7 +492,7 @@ async fn run_subagent(
                 is_error |= aborted;
                 turn_live = false;
                 if !exit_sent {
-                    if data.is_none() && yield_error.is_none() && !is_error && !nudged {
+                    if yielded.is_empty() && !is_error && !nudged {
                         nudged = true;
                         turn_live = true;
                         let _ = cmd.send(Command::Prompt(NUDGE.into()));
@@ -433,7 +523,7 @@ async fn run_subagent(
     }
     let mut result = json!({"type": "result", "text": last.trim_end(), "isError": is_error, "session": session, "usage": {"input": usage.0, "output": usage.1}, "cost": cost});
     if structured {
-        match (&data, &yield_error) {
+        match (&yielded.data, &yielded.error) {
             (Some(d), _) => {
                 result["data"] = d.clone();
                 result["schemaOk"] = true.into();
@@ -486,7 +576,7 @@ mod tests {
         let (etx, erx) = unbounded_channel();
         drop(etx);
         let (_stx, srx) = unbounded_channel();
-        assert_eq!(rt.block_on(print_mode(Command::Prompt("x".into()), false, ctx, erx, None, srx)), 1);
+        assert_eq!(rt.block_on(print_mode(Command::Prompt("x".into()), false, ctx, erx, None, None, srx)), 1);
     }
 
     fn status(cost: f64, path: Option<&str>) -> AgentEvent {
@@ -517,7 +607,7 @@ mod tests {
                 }
             };
             let (code, _) =
-                tokio::join!(print_mode(Command::Prompt("x".into()), false, ctx, erx, max_cost, srx), feeder);
+                tokio::join!(print_mode(Command::Prompt("x".into()), false, ctx, erx, max_cost, None, srx), feeder);
             code
         });
         assert!(matches!(crx.try_recv(), Ok(Command::EnsureSession)));
@@ -559,7 +649,7 @@ mod tests {
                 etx.send(e).unwrap();
             }
             let first = Command::Mode { name: "plan".into(), prompt: None };
-            rt.block_on(print_mode(first, expect_park, ctx, erx, None, srx))
+            rt.block_on(print_mode(first, expect_park, ctx, erx, None, None, srx))
         };
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let action = |id: &str| mu_base::events::ActionSpec {
@@ -964,7 +1054,7 @@ mod tests {
         prep(&cwd, &store);
         let (tx, crx) = tokio::sync::mpsc::unbounded_channel();
         let (_stop, srx) = tokio::sync::mpsc::unbounded_channel();
-        let (_, code) = futures_util::future::join(a.run(crx), print_mode(first, false, tx, rx, None, srx)).await;
+        let (_, code) = futures_util::future::join(a.run(crx), print_mode(first, false, tx, rx, None, None, srx)).await;
         let n = std::fs::read_dir(mu_common::paths::session_dir(&cwd)).map_or(0, |d| d.count());
         (code, n)
     }

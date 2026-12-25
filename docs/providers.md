@@ -120,7 +120,7 @@ context_window = 32768              # defaults: 32768 (or what /models reports)
 max_tokens = 4096                   # default 4096, at most the context window
 images = false
 reasoning = "effort"                # "none", "effort" (with the efforts list) or "template"
-efforts = ["low", "medium", "high"] # effort only, ascending: the ladder /thinking picks from
+efforts = ["low", "medium", "high"] # effort only, ascending: the ladder /thinking picks from ("persistent", last, if the server takes it)
 
 [providers.modal.models."Qwen/example".cost]          # optional: dollars per million tokens
 input = 0.30                        # prompt tokens
@@ -181,6 +181,8 @@ Stored keys are redacted from everything mu stores or sends (see [Secrets](secre
 ## Thinking per provider
 
 mu's levels (`off`, `low`, `medium`, `high`, `xhigh`, `max`) map onto each model's own ladder, taking the nearest effort it serves (a tie goes lower).
+
+`persistent` is a mode, not a deeper effort. For local `codex/` models, mu sends `persistent` in `turn/start` only if the Codex model list advertises it. For `openai-codex/` models on an omp gateway, mu checks `/v1/pi/models` and sends `reasoning.effort: "persistent"` through `/v1/responses` when the model advertises it. A custom endpoint using `reasoning = "effort"` receives `reasoning_effort: "persistent"` if its `efforts` includes that mode. Without support for `persistent`, mu treats the selection as `max` before mapping it to the model's effort ladder.
 
 | Model kind | Request |
 |---|---|

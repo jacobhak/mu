@@ -23,6 +23,10 @@ pi's files are read as well, in the same list: `<cwd>/.pi/mcp.json` (a project f
 - Not supported: MCP resources and prompts (and so `/mcp resources|prompts|notifications`), `reauth` and `unauth` subcommands of `/mcp` (use `/mcp login <name>`), Smithery, and importing Cursor, Windsurf or VS Code configs.
 - Notes: with a cold cache the first turn waits (up to 30 s per server, 60 s when `timeout` is 0) for servers to list their tools; Esc leaves it. Config warnings (a skipped SSE server, a bad entry) show in the TUI and on stderr for `-p`; ACP and subagents do not show them.
 
+## Subagents
+
+See [MCP access for custom and built-in agents](custom-agents.md#mcp-servers).
+
 ## Project servers need trust
 
 The servers defined in a project's own files (`<cwd>/.mu/mcp.json`, `<cwd>/.omp/mcp.json`, `<cwd>/.omp/.mcp.json`, `<cwd>/.pi/mcp.json`, `<cwd>/mcp.json`, `<cwd>/.mcp.json`) do not start, and their `${VAR}`s are not expanded, until you trust that file's current server set. Servers in the agent dir's files are always trusted. New project files and imported definitions are untrusted until explicitly trusted. Trust covers a file's servers as they are now: changing them (adding, removing or editing one) asks again.

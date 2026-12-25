@@ -139,6 +139,7 @@ impl SessionView {
     pub(crate) fn on_run(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {
         match (run.ctx, run.name) {
             ("chat", "abort") if self.wants_composer() => self.abort(window, cx),
+            ("chat", "restart_request") => self.restart_request(),
             ("chat", "cycle_thinking") => {
                 self.cycle_thinking(window, cx);
             }

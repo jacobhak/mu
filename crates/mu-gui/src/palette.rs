@@ -232,6 +232,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("quit", "Quit mu"),
     // Chat actions.
     ("abort", "Session: stop running turn"),
+    ("restart_request", "Session: abort and retry model request"),
     ("cycle_thinking", "Session: cycle thinking level"),
     ("pop_queue", "Session: edit queued message"),
     ("toggle_thinking", "Session: toggle thinking blocks"),
@@ -539,6 +540,7 @@ pub fn actions_for(km: &Keymap, mac: bool, pr_diff_focused: bool) -> Vec<Item> {
 /// for is not offered (the full palette and the composer's `/` menu) until it has one (Phase 7). A command that is
 /// not a built-in (a skill, a user command) is the host's to expand, and is offered.
 pub const APP_COMMANDS: &[&str] = &[
+    "handoff",
     "archive",
     "unarchive",
     "login",
@@ -557,6 +559,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "deliver",
     "rewind",
     "retry",
+    "debug",
     "review",
     "cd",
     "refresh",

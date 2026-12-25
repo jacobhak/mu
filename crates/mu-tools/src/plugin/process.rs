@@ -382,11 +382,13 @@ async fn handle_plugin_request(proc: Rc<Proc>, slot: Rc<Slot>, shared: Rc<Shared
                 let providers = shared.providers.borrow().upgrade();
                 match providers {
                     Some(pr) => {
+                        let session_id = shared.init.borrow().session_id.clone();
                         let call = pr.complete(
                             &target,
                             p["system"].as_str().unwrap_or(""),
                             p["prompt"].as_str().unwrap_or(""),
                             p["maxTokens"].as_u64().unwrap_or(2048) as u32,
+                            Some(&session_id),
                             &proc.gone,
                         );
                         match tokio::time::timeout(COMPLETE_TIMEOUT, call).await {

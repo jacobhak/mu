@@ -35,6 +35,7 @@ omp-builtins = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6", d
 omp-diff = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }
 omp-xfs = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }
 omp-predict = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }
+omp-vcs = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.8.6" }
 encoding_rs = "0.8"
 httpdate = "1"
 tokio = "1"

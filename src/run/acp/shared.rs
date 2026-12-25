@@ -70,18 +70,24 @@ pub(super) fn tool_kind_str(name: &str, mode_tools: &[String]) -> &'static str {
     }
 }
 
-/// The files a call names, absolute: `path` for `read` and `write`, the `[path#tag]` headers of an
-/// `edit` input. Other schemes (`local://`) and tools name none.
+/// The files a call names, absolute: `path` for `read` and `write`, the `@@:open`, `@@:delete` and
+/// `[path#tag]` headers of an `edit` input. Other schemes (`local://`) and tools name none.
 pub(super) fn tool_paths(cwd: &Path, name: &str, args: &Value) -> Vec<PathBuf> {
     let mut raw: Vec<&str> = Vec::new();
     match name {
         "read" | "write" => raw.extend(args["path"].as_str()),
         "edit" => {
-            for line in args["input"].as_str().unwrap_or("").lines() {
-                let Some(head) = line.strip_prefix('[').and_then(|l| l.split_once(']')).map(|(h, _)| h) else {
-                    continue;
-                };
-                if let Some((path, _)) = head.split_once('#') {
+            let input = args["input"].as_str().unwrap_or("");
+            // A sloppy payload's text rows may look like a hashline header.
+            let sloppy = input.lines().any(|l| l.starts_with("@@:"));
+            for line in input.lines() {
+                if sloppy {
+                    if let Some(path) = line.strip_prefix("@@:open ").or_else(|| line.strip_prefix("@@:delete ")) {
+                        raw.push(path.trim().trim_matches('"'));
+                    }
+                } else if let Some((head, _)) = line.strip_prefix('[').and_then(|l| l.split_once(']'))
+                    && let Some((path, _)) = head.split_once('#')
+                {
                     raw.push(path);
                 }
             }
@@ -325,6 +331,13 @@ mod tests {
         let ids: Vec<String> = modes(&ctx).into_iter().map(|m| m.0).collect();
         assert_eq!(ids, ["default", "plan"]);
         assert_eq!(modes(&ctx)[1].1, "Plan");
+    }
+
+    #[test]
+    fn an_edit_names_its_files_from_the_sloppy_headers() {
+        let input = "@@:open src/a.rs\n@@:find\n[x#y]\n@@:rep\nb\n@@:open \"b c.rs\"\n@@:open local://plan.md\n";
+        let paths = tool_paths(Path::new("/w"), "edit", &json!({"input": input}));
+        assert_eq!(paths, [PathBuf::from("/w/src/a.rs"), PathBuf::from("/w/b c.rs")]);
     }
 
     #[test]

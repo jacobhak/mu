@@ -455,6 +455,7 @@ fn thinking_label(s: &StatusSnapshot) -> Option<&'static str> {
         "high" => "h",
         "xhigh" => "xh",
         "max" => "max",
+        "persistent" => "∞",
         _ => "off",
     })
 }

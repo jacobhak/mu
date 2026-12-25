@@ -337,6 +337,10 @@ pub enum SessionEvent {
     Pushed(Pushed),
     /// The agent's host answered the first connection: its startup offers may be asked for.
     Connected,
+    LocalSessionMoved {
+        from: String,
+        to: String,
+    },
     /// The connection's button: close this tile, attach to the agent again (as its controller), restart an exited or
     /// dead agent on its session, or start a new draft in place of an exited one.
     CloseTile,
@@ -1740,6 +1744,13 @@ impl SessionView {
             ("fork", _) => {
                 self.send(Command::Fork);
             }
+            ("handoff", _) => {
+                if arg == "--local" {
+                    self.send(Command::Handoff);
+                } else {
+                    self.error("Usage: /handoff --local");
+                }
+            }
             ("compact", _) => {
                 if self.agent.running {
                     self.notice("Compaction queued for the next step");
@@ -1765,6 +1776,11 @@ impl SessionView {
             ("retry", true) => {
                 self.send(Command::Retry);
             }
+            ("debug", false) if arg == "request" => {
+                let report = self.agent.request.toggle_follow(Instant::now());
+                self.notice(&report);
+            }
+            ("debug", _) => self.notice("Usage: /debug request"),
             ("review", _) => {
                 if self.send(Command::Review((!arg.is_empty()).then(|| arg.to_string()))) {
                     self.agent.running = true;
@@ -2356,7 +2372,7 @@ impl SessionView {
     /// Cycles thinking level: on a draft tile updates draft settings directly; on a live agent sends CycleThinking.
     pub(super) fn cycle_thinking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draft.is_some() {
-            let list = self.composer.read(cx).choices.thinking.clone();
+            let list = self.composer.read(cx).choices.thinking_offered().to_vec();
             if list.is_empty() {
                 return self.cycle_once_listed(window, cx);
             }
@@ -2382,11 +2398,15 @@ impl SessionView {
                     start.model = Some(value.to_string());
                     let spec = resolved.as_deref().unwrap_or(value);
                     let (id, level) = mu_base::models::split_level(spec);
+                    status.persistent = self.composer.read(cx).model_takes_persistent(&id);
                     status.model_id = id.clone();
                     status.model_name = id.trim_start_matches('@').to_string();
                     if let Some(level) = level {
                         start.thinking = None;
                         status.thinking = level.as_str().to_string();
+                    }
+                    if status.thinking == "persistent" && !status.persistent {
+                        status.thinking = "max".into();
                     }
                 }
                 Chip::Thinking => {
@@ -2476,6 +2496,7 @@ impl SessionView {
     fn composer_key(&mut self, action: &Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Reply => self.open_reply(None, window, cx),
+            Action::RestartRequest => self.restart_request(),
             Action::ToggleThinking => self.toggle_thinking(),
             Action::ToggleExpanded => self.toggle_expanded(),
             Action::EditExternal => self.edit_composer(window, cx),
@@ -2516,6 +2537,21 @@ impl SessionView {
         }
     }
 
+    fn can_restart_request(&self) -> bool {
+        !self.ended
+            && self.cold.is_none()
+            && self.phase() == Phase::Live
+            && !self.agent.catching_up
+            && !self.request_docked()
+            && self.agent.request.trace.as_ref().is_some_and(|trace| trace.live())
+    }
+
+    fn restart_request(&mut self) {
+        if self.can_restart_request() {
+            self.send(Command::RestartRequest);
+        }
+    }
+
     /// Esc: from a scrolled-up view back to the end; at the end it stops the turn, and a running bash command only
     /// once a native alert says so.
     pub(super) fn abort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2530,8 +2566,8 @@ impl SessionView {
             .map(|(_, c)| c.args["command"].as_str().unwrap_or("").to_string());
         match command {
             None => {
-                // gate: allow(destructive-without-confirmed) the user's own Esc with no command running; the turn stays resumable
-                self.send(Command::Cancel);
+                // gate: allow(destructive-without-confirmed) the user's own Esc with no command running; an unanswered prompt returns to the composer
+                self.send(Command::Withdraw);
             }
             Some(command) => {
                 let first = command.lines().next().unwrap_or("");

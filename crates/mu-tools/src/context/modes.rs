@@ -10,6 +10,14 @@ use std::sync::OnceLock;
 
 const PLAN_MD: &str = include_str!("../prompts/modes/plan.md");
 
+/// How the plan's sections are edited, in each edit format.
+const SLOPPY_SECTIONS: &str = "Use `##`/`###` sections. Change one with `edit` without rewriting the file: `@@:find` its heading and the lines to change, or its heading alone with `@@:after` or `@@:before` to add text there.";
+const HASHLINE_SECTIONS: &str = "Use `##`/`###` sections. In `edit`, heading locator `N*`: whole section, including deeper nested headings, through next same-or-higher heading. Compose locators without rewriting the file:\n\
+- `PUT N*:` on heading: replace section.\n\
+- `CUT N*` on heading: remove section.\n\
+- `PUT >N*:` on heading: append section; inserted body MUST end blank line, separating next heading.\n\n\
+Write each section with body: `N*` requires multiline section; bare heading → plain `PUT >N:`/`CUT N`/`PUT N:`.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Writes {
     All,
@@ -125,9 +133,11 @@ impl ModeDef {
             .join("\n")
     }
 
-    /// Fills `{{name}}`, `{{tool}}`, `{{file}}` and `{{actions}}`.
+    /// Fills `{{name}}`, `{{tool}}`, `{{file}}`, `{{actions}}` and `{{sections}}`.
     pub fn render(&self, t: &str) -> String {
-        t.replace("{{actions}}", &self.actions_text())
+        let sections = if crate::tools::edit::is_hashline() { HASHLINE_SECTIONS } else { SLOPPY_SECTIONS };
+        t.replace("{{sections}}", sections)
+            .replace("{{actions}}", &self.actions_text())
             .replace("{{name}}", &self.name)
             .replace("{{tool}}", &self.exit.tool)
             .replace("{{file}}", &self.file_pattern())
@@ -549,6 +559,7 @@ mod tests {
         assert!(p.contains("**Approve and execute**") && p.contains("**Park plan**"));
         assert!(p.contains("Documentation is NOT cleanup"));
         assert!(!p.contains("doc updates, formatter"));
+        assert!(p.contains("`@@:find` its heading") && !p.contains("PUT "), "sloppy is the default edit format: {p}");
         for t in [&m.exit.description, &m.exit.refine, &m.exit.headless] {
             assert!(!m.render(t).contains("{{tool}}"));
         }

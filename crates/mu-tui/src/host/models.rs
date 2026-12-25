@@ -8,6 +8,7 @@ use mu_base::model_config::MAIN_SET;
 use mu_base::roles::{self, RoleView};
 use mu_provider::model::{antigravity_models, claude_models, codex_models};
 use mu_provider::pi_import;
+use mu_provider::provider::client::Providers;
 use mu_tools::context::Context;
 use std::rc::Rc;
 
@@ -118,7 +119,8 @@ fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 rows.push(ModelRow { id, kind: ModelKind::Listed });
             }
         }
-        Ok(ModelRows { roles: role_views(&providers.cfg(), &l.ctx()), rows, error })
+        let persistent = persistent_models(providers);
+        Ok(ModelRows { roles: role_views(&providers.cfg(), &l.ctx()), rows, error, persistent })
     })
 }
 
@@ -128,8 +130,31 @@ fn role_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         let set = cfg.active_set().unwrap_or_else(|| MAIN_SET.into());
         let roles = role_views(&cfg, &l.ctx());
         let failover = roles.iter().map(|r| (r.name.clone(), cfg.failover_chain(&set, &r.name))).collect();
-        Ok(RoleTable { set, path: models_path(), roles, failover, wait_threshold: cfg.failover_wait_threshold_text() })
+        let persistent = persistent_models(&l.providers);
+        Ok(RoleTable {
+            set,
+            path: models_path(),
+            roles,
+            failover,
+            wait_threshold: cfg.failover_wait_threshold_text(),
+            persistent,
+        })
     })
+}
+
+/// The models that take `persistent`.
+fn persistent_models(providers: &Providers) -> Vec<String> {
+    let codex = cached_codex_models(&providers.cfg())
+        .into_iter()
+        .map(|m| format!("{}/{}", mu_base::models::CODEX_PROVIDER, m.id));
+    // A `providers.toml` that does not read is reported by the model list.
+    let direct = providers.direct_models().unwrap_or_default().into_iter().map(|m| m.id);
+    let gateway = providers.cached_models().into_iter().filter(|g| !g.codex_efforts.is_empty()).map(|g| g.id);
+    codex
+        .chain(direct)
+        .chain(gateway)
+        .filter(|id| providers.resolve(id).is_ok_and(|(m, _)| m.takes_persistent()))
+        .collect()
 }
 
 /// `()`: the roles `cycle_order` offers when a plan is approved, those that resolve to a model.

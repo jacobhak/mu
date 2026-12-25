@@ -66,15 +66,9 @@ fn the_shell_arm_drops_grep_glob_and_write_and_says_to_use_the_shell() {
                 assert!(!d.description.contains(gone), "{} names {gone}: {}", d.name, d.description);
             }
         }
-        let missing = format!("[{}/no-such-file#0000]\nPUT 1:\n+x\n", std::env::temp_dir().display());
+        let missing = format!("@@:open {}/no-such-file\n@@:find\na\n@@:rep\nb\n", std::env::temp_dir().display());
         let out = a.run_tool("e1", "edit", json!({"input": missing}), &CancellationToken::new()).await;
-        assert!(
-            out.is_error
-                && out.text.contains(mu_tools::tools::edit::SHELL_ARM_NEW_FILE)
-                && !out.text.contains("write tool"),
-            "{}",
-            out.text
-        );
+        assert!(out.is_error && !out.text.contains("write tool"), "{}", out.text);
         let out = a.run_tool("g1", "grep", json!({"pattern": "x"}), &CancellationToken::new()).await;
         assert!(out.is_error && out.text.contains("not available"), "{}", out.text);
     });

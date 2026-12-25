@@ -146,6 +146,7 @@ mod tests {
             tools: None,
             model: model.iter().map(|m| m.to_string()).collect(),
             thinking: None,
+            mcp: None,
             prompt: String::new(),
             output: None,
         };
@@ -163,6 +164,7 @@ mod tests {
             tools: None,
             model: model.iter().map(|m| m.to_string()).collect(),
             thinking: None,
+            mcp: None,
             prompt: String::new(),
             output: None,
         };

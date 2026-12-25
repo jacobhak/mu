@@ -277,6 +277,8 @@ pub struct AgentDef {
     pub tools: Option<Vec<String>>,
     pub model: Vec<String>,
     pub thinking: Option<String>,
+    /// The MCP servers this agent and its descendants may use; `None` is every server.
+    pub mcp: Option<Vec<String>>,
     pub prompt: String,
     /// Result schema from frontmatter `output:` (JTD converted); `None` = free-text result.
     pub output: Option<serde_json::Value>,
@@ -317,6 +319,7 @@ pub fn builtin_agent(name: &str) -> Option<AgentDef> {
         tools,
         model: model(role),
         thinking: None,
+        mcp: (name == SCOUT).then(Vec::new),
         prompt: prompt.into(),
         output: None,
     })
@@ -332,6 +335,13 @@ struct AgentFront {
     #[serde(rename = "thinkingLevel")]
     thinking_level: Option<String>,
     output: Option<serde_json::Value>,
+    /// `Some` whenever the key is written, an empty value included.
+    #[serde(deserialize_with = "present")]
+    mcp: Option<serde_json::Value>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
 }
 
 /// A YAML sequence of strings, or one string split on `,`.
@@ -391,6 +401,7 @@ pub fn discover_agents(cwd: &Path, home: &Path, agent_dir: &Path) -> Vec<AgentDe
                 tools: f.tools.as_ref().and_then(string_list),
                 model: f.model.as_ref().and_then(string_list).unwrap_or_default(),
                 thinking: f.thinking_level,
+                mcp: f.mcp.as_ref().and_then(mu_base::mcp::server_scope),
                 prompt: body.trim().to_string(),
                 output,
             });

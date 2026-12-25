@@ -22,10 +22,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 54 | - |
+| - | wire | 55 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":54,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":55,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -33,6 +33,14 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
+
+Wire 55 adds:
+
+- `AgentEvent::UsageLine` (`{"text":"4.0s · 3K tok · $0.02 this turn"}`), controlled by the host's `[display.usage]`. Snapshots can include it; `history_page` requires `"usage": true`.
+- The `persistent` thinking level, a `persistent` capability flag in status, and a `persistent` list of supported model IDs in `role_table` and `model_rows` replies.
+- `Command::Handoff` (`/handoff --local`), which starts a new session and returns a brief as `QueuePopped` to the connection that requested it.
+- `Command::Withdraw`, which cancels the turn like `Cancel`. If sent from the same connection as the prompt, it can also remove the prompt from the session when the model has produced no text, thinking or tool call and no steering message has been delivered. The agent sends `Withdrawn` before `TurnEnd`, refreshes attached snapshot clients with `rewind_snapshot`, and returns the prompt as `QueuePopped` to the requesting connection. Observers cannot withdraw or cancel. Clients fall back to `Cancel` with an older host.
+- `AgentEvent::Request` milestones for live HTTP model requests and `Command::RestartRequest` to discard the current attempt and resend it without ending the turn. A client sends the command only while it sees an active request on a host that supports it.
 
 Wire 54 adds optional post-hello stream compression (`codec: "deflate-v1"` on `ClientLine::Hello` and `AgentLine::Hello`): after the plain-JSON hello line, peers that agree on `deflate-v1` switch both directions to structural compact framing over continuous RFC 7692 raw deflate with a shared preset dictionary. Older peers omit `codec` and stay on plain JSON lines.
 

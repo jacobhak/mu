@@ -156,10 +156,164 @@ fn typed_usage_opens_the_view_from_a_draft(cx: &mut TestAppContext) {
     assert!(env.agents().is_empty(), "/usage starts no agent");
 }
 
+#[gpui::test]
+fn a_local_handoff_leaves_the_brief_unsent_in_the_composer(cx: &mut TestAppContext) {
+    let env = env();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, "Document the importer");
+    wait_for_reply(&mut app, &view, "the first reply", "hello from the fake");
+    let before = env.agents();
+    assert_eq!(before.len(), 1);
+    let original = &before[0].id;
+    send(&mut app, "/handoff --local");
+    app.wait_for("the handoff draft", |app| {
+        app.vcx.read_entity(&view, |v, cx| v.composer_text(cx).starts_with("# Handoff brief"))
+    });
+    let hub = app.shell.read_with(&app.vcx, |s, _| s.hub());
+    app.wait_for("discovery to see the new session instead of the original", |app| {
+        app.vcx.read_entity(&hub, |h, _| {
+            let rows = &h.roster().local;
+            rows.len() == 1 && rows[0].id != *original
+        })
+    });
+    let fresh = app.vcx.read_entity(&hub, |h, _| h.roster().local[0].id.clone());
+    app.wait_for("the agent to report the new session on its open connection", |app| {
+        app.vcx.read_entity(&view, |v, _| v.session_id().as_deref() == Some(fresh.as_str()))
+    });
+    app.vcx.read_entity(&view, |v, cx| {
+        let brief = v.composer_text(cx);
+        assert!(brief.contains("Document the importer"), "{brief}");
+        assert!(!brief.contains("hello from the fake"), "{brief}");
+        assert!(!v.running());
+        assert_eq!(v.agent_id(), Some(fresh.as_str()), "the same tile follows the new session");
+        assert_eq!(v.phase(), crate::binding::Phase::Live);
+        let transcript = v.transcript_text();
+        assert!(transcript.contains("review the handoff brief"), "{transcript}");
+        assert!(!transcript.contains("Document the importer"), "{transcript}");
+        assert!(!transcript.contains("hello from the fake"), "{transcript}");
+        assert!(!transcript.contains("# Handoff brief"), "{transcript}");
+    });
+    assert_eq!(env.agents()[0].cwd, before[0].cwd);
+    app.wait_for("the app to track its agent under the new id", |_| env.started().contains(&fresh));
+
+    view.update_in(&mut app.vcx, |v, window, cx| v.reconnect_now(window, cx));
+    app.wait_for("the tile to reconnect to the new session with the unsent brief", |app| {
+        app.vcx.read_entity(&view, |v, cx| {
+            v.ready()
+                && v.phase() == crate::binding::Phase::Live
+                && v.composer_text(cx).starts_with("# Handoff brief")
+                && !v.transcript_text().contains("review the handoff brief")
+        })
+    });
+    app.press("enter");
+    wait_for_reply(&mut app, &view, "the new session to answer the brief", "hello from the fake");
+    app.vcx.read_entity(&view, |v, _| assert_eq!(v.transcript_text().matches("# Handoff brief").count(), 1));
+}
+
 /// Sends `text` from the composer.
 fn send(app: &mut App, text: &str) {
     app.type_text(text);
     app.press("enter");
+}
+
+#[gpui::test]
+fn following_and_retrying_a_live_model_request_keeps_the_same_turn(cx: &mut TestAppContext) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PROMPT: &str = "Explain what the reconnect handler preserves.";
+    const REPLY: &str = "The handler keeps the session and its draft.";
+    let requests = Arc::new(AtomicUsize::new(0));
+    let received = requests.clone();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let stalled = Mutex::new(stalled);
+    let _env = Env::new(
+        "[permissions]\nmode = \"ask\"\n",
+        Arc::new(move |body| {
+            if is_title_request(body) {
+                return text_reply("Reconnect handler");
+            }
+            if received.fetch_add(1, Ordering::SeqCst) < 3 {
+                let _ = stalled.lock().unwrap().recv_timeout(Duration::from_secs(15));
+            }
+            text_reply(REPLY)
+        }),
+    );
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, PROMPT);
+    app.wait_for("the first model request", |app| {
+        requests.load(Ordering::SeqCst) == 1 && app.vcx.read_entity(&view, |v, _| v.ready() && v.running())
+    });
+    assert!(app.bounds("request-phase").is_none());
+    assert!(app.bounds("restart-request").is_none());
+
+    send(&mut app, "/debug request");
+    app.wait_for("the diagnostics while the model is waiting", |app| {
+        app.bounds("request-phase").is_some()
+            && app.bounds("restart-request").is_some()
+            && app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("waiting for a response"))
+    });
+    send(&mut app, "/debug request");
+    app.wait_for("diagnostics to stop following", |app| app.bounds("restart-request").is_none());
+
+    app.press("f5");
+    app.wait_for("F5 to resend the request", |_| requests.load(Ordering::SeqCst) == 2);
+    app.press("alt-r");
+    app.wait_for("Alt+R to resend in chat", |_| requests.load(Ordering::SeqCst) == 3);
+    send(&mut app, "/debug request");
+    app.wait_for("the Abort & Retry control", |app| app.bounds("restart-request").is_some());
+    app.click("restart-request");
+    wait_for_reply(&mut app, &view, "the retried request to finish", REPLY);
+    drop(release);
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    assert!(app.bounds("restart-request").is_none());
+    app.vcx.read_entity(&view, |v, _| assert_eq!(v.transcript_text().matches(PROMPT).count(), 1));
+}
+
+#[gpui::test]
+fn restarting_a_stream_removes_its_committed_partial_reply(cx: &mut TestAppContext) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PROMPT: &str = "Explain reconnect.";
+    const PARTIAL: &str = "A first paragraph from the abandoned attempt.";
+    const REPLY: &str = "The replacement reply.";
+    let requests = Arc::new(AtomicUsize::new(0));
+    let received = requests.clone();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let stalled = Mutex::new(stalled);
+    let _env = Env::streaming("", move |body, sock| {
+        if is_title_request(body) {
+            let events = text_reply("Reconnect");
+            let _ = write_events(sock, &events, events.len());
+        } else if received.fetch_add(1, Ordering::SeqCst) == 0 {
+            let events = text_reply(&format!("{PARTIAL}\n\nAnother paragraph still streaming."));
+            let (prefix, _) = events.split_once("event: content_block_stop").unwrap();
+            let _ = write_events(sock, prefix, events.len());
+            let _ = stalled.lock().unwrap().recv_timeout(Duration::from_secs(15));
+        } else {
+            let events = text_reply(REPLY);
+            let _ = write_events(sock, &events, events.len());
+        }
+    });
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send(&mut app, PROMPT);
+    app.wait_for("the first paragraph committed while the first attempt is still running", |app| {
+        app.vcx.read_entity(&view, |v, _| v.ready() && v.running() && v.transcript_text().contains(PARTIAL))
+    });
+    app.press("f5");
+    wait_for_reply(&mut app, &view, "the replacement reply", REPLY);
+    drop(release);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    app.vcx.read_entity(&view, |v, _| {
+        let transcript = v.transcript_text();
+        assert_eq!(transcript.matches(PROMPT).count(), 1, "{transcript}");
+        assert!(!transcript.contains(PARTIAL), "{transcript}");
+        assert!(!transcript.contains("Another paragraph still streaming"), "{transcript}");
+    });
 }
 
 #[gpui::test]

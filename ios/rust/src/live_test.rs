@@ -443,7 +443,7 @@ pub(crate) mod real_hosts {
 
     /// A scripted Anthropic endpoint that picks each reply from the request body, because mu also sends title
     /// requests whose timing is not fixed.
-    async fn model(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
+    async fn model<R: Into<Option<String>>>(reply: impl Fn(&str) -> R + Send + Sync + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let reply = Arc::new(reply);
@@ -471,7 +471,13 @@ pub(crate) mod real_hosts {
                         }
                     }
                     let req = String::from_utf8_lossy(&buf).into_owned();
-                    let body = if req.contains("3–7 word title") { ANSWER.to_owned() } else { reply(&req) };
+                    let body =
+                        if req.contains("3–7 word title") { Some(ANSWER.to_owned()) } else { reply(&req).into() };
+                    let Some(body) = body else {
+                        // Hold the response open until the client abandons this HTTP attempt.
+                        let _ = sock.read(&mut chunk).await;
+                        return;
+                    };
                     let out = format!(
                         "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
@@ -582,23 +588,38 @@ pub(crate) mod real_hosts {
         let bin = std::env::var_os("MU_TEST_BINARY").expect("MU_TEST_BINARY");
         let client = MobileClient::new().unwrap();
         let mut env = env(&bin, home, &client);
-        let base = rt.block_on(model(|req| {
+        let stalled = std::sync::atomic::AtomicBool::new(false);
+        let base = rt.block_on(model(move |req| {
             let (_, body) = req.split_once("\r\n\r\n").unwrap();
             let request: Value = serde_json::from_str(body).unwrap();
             let id = request["model"].as_str().unwrap();
+            let last = request["messages"].as_array().and_then(|msgs| msgs.last()).map(Value::to_string);
+            if last.as_ref().is_some_and(|last| last.contains("Check the offline sync checklist")) {
+                if !stalled.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                return Some(ANSWER.replace("from the agent", "The sync checklist is ready to review."));
+            }
+            if last.as_ref().is_some_and(|last| last.contains("reply without usage")) {
+                return Some(
+                    ANSWER
+                        .replace("from the agent", "Reply without usage.")
+                        .replace("\"input_tokens\":10,\"output_tokens\":2", "\"input_tokens\":0,\"output_tokens\":0"),
+                );
+            }
             // Keep the image turn open across the simulator's reconnect.
             if body.contains("which model") && !body.contains("\"type\":\"tool_result\"") && !body.contains("and again")
             {
-                return tool_use(
+                return Some(tool_use(
                     "ask",
                     json!({"questions": [{"id": "check", "question": "Check this attachment?", "confirm": true}]}),
-                );
+                ));
             }
             if body.contains("please offer") && !body.contains("\"type\":\"tool_result\"") {
-                return tool_use("archive", json!({"action": "offer"}));
+                return Some(tool_use("archive", json!({"action": "offer"})));
             }
             let turn = if body.contains("and again") { "second" } else { "first" };
-            ANSWER.replace("from the agent", &format!("{turn} model: {id}"))
+            Some(ANSWER.replace("from the agent", &format!("{turn} model: {id}")))
         }));
         point_at(home, &base);
         install_claude_probe(home);

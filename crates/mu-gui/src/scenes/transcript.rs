@@ -479,6 +479,7 @@ fn turn_events() -> Vec<AgentEvent> {
             "Done: a hello with the same client id now takes over silently, and `tests/agent.rs` covers it.".into(),
         ),
         AgentEvent::BlockEnd,
+        AgentEvent::UsageLine { text: "1m 5s · 42K tok · $0.31 this turn".into() },
     ]
 }
 

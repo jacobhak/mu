@@ -86,6 +86,10 @@ A relay stream drop (such as `upstream_stream_truncated` or `upstream_http2_stre
 
 Role-selected subagents also use their role's chain. A direct model selection has no role chain. This is not a general failover policy for one-shot internal requests such as title generation, compaction or plugin model calls.
 
+### Refusals after reasoning only
+
+When Anthropic's Messages API stops with a `reasoning_extraction` refusal after streaming only reasoning, mu tries the same request once more. If it gets the same refusal, mu advances through compatible models in the role's failover chain. A model that answers becomes the session's model. If the chain is exhausted, the model that refused twice gets one more request at its lowest effort, if that effort is lower. The override applies only to that request. Other refusals, including those after reply text or a tool call, are not retried. Refused replies do not enter the conversation. To save them for diagnosis, see [`dump_refusals`](config.md).
+
 ### Importing omp's config
 
 mu copies omp's model config only when you say so: a dialog at startup while `models.toml` does not exist and omp has model config, `/modelset import`, or `mu models import [--yes] [--force]`. It copies `modelRoles` as set `main`, each `modelPresets.<name>.modelRoles` as set `<name>`, `cycleOrder`, the limits in omp's `models.yml`, `compaction.modelThresholds`, and thresholds from `[compaction.model_thresholds]` in mu's old `config.toml`. omp's files are never written.

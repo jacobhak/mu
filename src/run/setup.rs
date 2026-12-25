@@ -47,10 +47,28 @@ pub struct Loaded {
     ctx: context::Context,
     manifests: Vec<plugin::manifest::Manifest>,
     servers: Vec<mu_tools::mcp::config::McpServer>,
+    mcp_scope: Option<Vec<String>>,
     warnings: Vec<String>,
 }
 
 impl Loaded {
+    pub fn configs(&self) -> &config::Configs {
+        &self.cfgs
+    }
+
+    pub fn context(&self) -> &context::Context {
+        &self.ctx
+    }
+
+    /// Limits the session to these MCP servers (`PluginHost::set_mcp_scope`); `None` is all.
+    pub fn set_mcp_scope(&mut self, scope: Option<Vec<String>>) {
+        self.mcp_scope = scope;
+    }
+
+    pub fn context_mut(&mut self) -> &mut context::Context {
+        &mut self.ctx
+    }
+
     /// Merges additional per-session MCP servers (such as ACP `mcpServers`) into the loaded list.
     /// A server with the same name as a configured one replaces it.
     pub fn merge_mcp_servers(&mut self, extra: Vec<mu_tools::mcp::config::McpServer>) {
@@ -70,7 +88,7 @@ pub fn load(cwd: &std::path::Path) -> Loaded {
     let (manifests, mut warnings) = plugin::manifest::discover(&paths::mu_home().join("plugins"));
     let (servers, mcp_warnings) = mu_tools::mcp::config::load(cwd, &paths::profile_home());
     warnings.extend(mcp_warnings);
-    Loaded { cfgs, ctx, manifests, servers, warnings }
+    Loaded { cfgs, ctx, manifests, servers, mcp_scope: None, warnings }
 }
 
 pub fn setup(cwd: &std::path::Path) -> Setup {
@@ -78,7 +96,7 @@ pub fn setup(cwd: &std::path::Path) -> Setup {
 }
 
 pub fn build(cwd: &std::path::Path, loaded: Loaded) -> Setup {
-    let Loaded { cfgs, ctx, manifests, servers, mut warnings } = loaded;
+    let Loaded { cfgs, ctx, manifests, servers, mcp_scope, mut warnings } = loaded;
     let (cfgs, ctx) = (Rc::new(cfgs), Rc::new(ctx));
     let (notice_tx, notice_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     for r in [secrets::configure(cfgs.mu.secrets.env.clone()), tools::edit::set_mode(&cfgs.mu.edit.mode)] {
@@ -109,6 +127,7 @@ pub fn build(cwd: &std::path::Path, loaded: Loaded) -> Setup {
         tools::is_builtin,
     );
     host.set_gateway_plugin(cfgs.mu.gateway.plugin.clone());
+    host.set_mcp_scope(mcp_scope);
     let providers = Rc::new(Providers::new(
         cfgs.clone(),
         mu_provider::provider::endpoint::GatewaySource::new(host.gateway_start())

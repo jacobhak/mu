@@ -1,14 +1,16 @@
 # Using mu
 
 ```
-mu [--model SEL] [--thinking off|low|medium|high|xhigh|max] [--profile NAME] [--theme NAME] [-c] [--resume [ID|PATH]]
-mu -p PROMPT [--agent NAME] [--max-cost USD]
+mu [--model SEL] [--thinking off|low|medium|high|xhigh|max|persistent] [--profile NAME] [--theme NAME] [-c] [--resume [ID|PATH]]
+mu -p PROMPT [--agent NAME] [--max-cost USD] [--no-tools] [--output-schema JSON|PATH [--output-schema-mode strict|permissive]]
 mu --acp
+mu render-system [--print] [--model SEL] [--system-prompt-template FILE]
 mu take <session|id>
 mu session list [QUERY] [--archived|--all] [--json]
 mu session open ID
 mu session archive ID [--when-finished|--cancel]
 mu session unarchive ID
+mu session handoff ID --local
 mu review [--base REF] [--plan FILE] [--focus TEXT] [--out FILE] [--markdown]
 mu update [--check [--json]] [--tag TAG] [--force]
 mu update --upstream [omp|pi]
@@ -16,6 +18,28 @@ mu migrate-profile NAME [--dry-run]
 ```
 
 `SEL` is `provider/model[:level]` or `@role`. `-c` resumes the latest session for the directory; `--resume` takes a session id or path, or opens a picker. `--profile` picks a profile (sets `MU_PROFILE`; mu also reads `OMP_PROFILE`, then `PI_PROFILE`, when `MU_PROFILE` is not set, and the same name picks omp's profile directory under `~/.omp/profiles`); `--theme` overrides `[theme] source` for one run. Sessions are omp v3 JSONL under `<profile home>/sessions/` and open in omp.
+
+## Git views (`git://`)
+
+The agent's `read` tool shows the session's repository through read-only URLs:
+
+- `git://status`: staged, unstaged, unmerged and untracked paths, plus ahead/behind counts if the branch has an upstream (`?untracked=no|normal|all`, `?path=`).
+- `git://log[/<rev>|<a..b>]`: commits, 30 by default (`?limit=` up to 200, `?path=`, `?grep=` over messages).
+- `git://diff[/staged|/unstaged|/<base>|/<a..b>|/<a...b>]`: per-file counts and the patch; `?stat=1` omits the patch, and repeated `?path=` parameters narrow the diff. Plain `git://diff` compares HEAD with the working tree, excluding untracked files. `/<base>` compares the merge base of `<base>` and HEAD with HEAD. Above 64 KiB, mu tries to save the patch to an `artifact://` file. Above 64 MiB, it omits the patch.
+- `git://show/<rev>:<path>`: a file or directory at a commit (given by a branch, tag or commit ID), with the path from the repository root (`git://show/<rev>:` lists the root). Percent-encode `?` and `%` in paths.
+
+Line selectors apply, as on a file. [Read permission rules](permissions.md#rules) apply to Git views, including directory listings and reports.
+
+## Inspect the system prompt
+
+`mu render-system` prints the system prompt mu assembles for a fresh interactive session in the current directory. Use `-p` or `--print` for the one-shot `mu -p` version, and `--model SEL` to select a model instead of the configured default. No session is saved or request sent to the model. The command can start configured plugins and MCP servers to gather their instructions; first-prompt hooks receive empty user text and no session file. For a CLI-backed model, the output shows mu's contribution, not the backend's own instructions.
+
+- `--system-prompt-template FILE` replaces the bundled base template for this preview. It accepts mu's placeholders such as `{model}` and `{cwd}`; discovered context and mu's conditional sections are still added.
+- `--no-project` omits context files and the nested-directory list. `--no-skills` omits the skills listing. `--no-rules` omits the separate rules from `RULES.md` and `APPEND_SYSTEM.md`.
+- `--tool-prompts` shows the descriptions and parameter schemas of the tools mu offers, instead of the system prompt. Repeat `--tool NAME` to show only those tools. A name not offered in this run is an error.
+- `--tokens` prints an approximate token count to stderr, leaving stdout unchanged.
+
+If the [tool experiment](tool-experiment.md) assigns arms at random, each invocation previews one fresh assignment.
 
 ## Archiving sessions
 
@@ -25,17 +49,35 @@ A session is Active or Archived. Archiving files it away: it stops no process an
 
 In the terminal UI, `/resume` and `mu session open` show a conversation that no process holds for reading only: nothing is locked or started, and `/archive` and `/unarchive` act on it. The first message takes the session and sends itself; if that fails, it comes back to the composer. Commands that need the running agent, and `!cmd`, ask for that message first. A session held by another process or a `-p` run is taken or refused as `mu --resume` does, and `mu --resume` itself, like a UI attached to a remote agent, takes the session at once.
 
+## Handoff
+
+In an idle session with a recorded request, `/handoff --local` starts a new session in the same directory and puts a brief in the composer for you to check, edit and send. It does not call a model. The brief clips long requests and keeps the first and the most recent requests that fit. It also lists tool outcome counts and file paths from tool arguments, but omits assistant replies, thinking, tool output, shell commands from tool calls, and image data. Reattach any needed images and check the files: a named write path does not mean the write succeeded. You can resume the original conversation, or print its brief without opening it with `mu session handoff ID --local`.
+
+## Stalled model requests
+
+For an active HTTP model request (direct or through a gateway), F5 or Alt+R discards the partial reply and resends the request without re-running earlier tools or adding another prompt. After 20 seconds without reply data, the status shows whether mu is waiting for response headers, waiting for the first event, or how long the stream has been silent. During backoff it shows the retry countdown. A completed reply keeps a note if the request retried, took at least a minute to start, or went silent for at least a minute. `/debug request` reports on the latest request and shows live phases without the 20-second delay; run it again to stop following.
+
 ## Profile home
 
 Everything one profile's work produces lives in its profile home: `~/.mu` (`$MU_HOME`) without a profile, `~/.mu/profiles/<name>` under one. That covers sessions, their owner records and inbox, artifacts and `local://` files, image blobs, durable plans and deliveries, memory and the session search index, prompt history, the ghost-text corpus, cached MCP tool lists, the trusted `@`-import directories, API keys and model caches. The profile home is created with mode 0700, session files and `history.jsonl` with 0600; an older session file or history is tightened to 0600 the next time mu opens it for writing. Image blobs that no session, run record, inbox or delivery file in the profile references and that are more than 30 days old are removed at start-up, at most once a day (on a background thread, stamped in `blobs.gc`); a file that cannot be read skips that day's run. Profiles never see each other's: `-c`, `--resume`, `/plans` and the jobs panel show only the active profile's. Install-wide files stay in `~/.mu`: `bin/`, `plugins/`, `logs/`, `models/`, the shared `themes/` and the shared `config.toml`. Two of those a profile can add to: `<profile home>/config.toml` is merged over `~/.mu/config.toml` (tables key by key, any other value or an array replaces the shared one; what mu saves itself, a theme choice or an "everywhere" permission grant, goes to the profile's file), and a theme in `<profile home>/themes/` shadows one of the same name in `~/.mu/themes`.
 
 Before this split, mu kept that state in `~/.mu` for every profile. `mu migrate-profile NAME` moves it into `NAME`'s profile home once: close every mu first (it refuses while a session in `~/.mu` is open), and `--dry-run` lists what would move. Where the profile already has a file of the same name, the profile's copy wins: identical files are dropped, prompt history is joined (older lines first) and any other clash stays in place and is reported (exit 1). Session headers, plans and deliveries name sessions by absolute path; those paths are rewritten to the new location so subagent and fork links survive.
 
-Thinking levels are `off`, `low`, `medium`, `high`, `xhigh` and `max` (`minimal` reads as `low`). Through the gateway, `xhigh` and `max` send the matching `output_config.effort`. An effort the model does not serve goes to the tier the model maps it to, if any (a route serving only low/high/max takes `medium` as `high`), otherwise to the nearest lower tier it serves. On a native provider (a key added with `/login` or `mu auth`, or a ChatGPT sign-in; see [Providers](providers.md)) each level maps to the nearest effort in the model's own ladder instead, and what is sent differs per provider and model kind (adaptive, budget, effort).
+Thinking levels are `off`, `low`, `medium`, `high`, `xhigh` and `max` (`minimal` is an alias for `low`). Models that advertise `persistent` also offer that mode (`∞` in the status line). Select it with `--thinking persistent`, `/thinking persistent` or a `:persistent` model suffix. See [thinking per provider](providers.md#thinking-per-provider) for how mu maps levels to model efforts.
 
 `-p` runs one prompt and prints the answer. `--agent` runs it as a [custom agent](custom-agents.md); `--max-cost` aborts once the session has cost more than that many USD and always prints `mu: cost $X` to stderr. Exit codes, interrupting and taking over a `-p` run are in [Detached runs](detached-runs.md).
 
-While a turn runs, Enter steers (the message is delivered after the current tool call), Ctrl+Q queues a follow-up, Esc aborts and returns queued text to the composer. After a turn fails or is aborted, `/retry` resends its request as it was, without recording the prompt a second time; once a turn has its reply, `/retry` says there is nothing to retry.
+`--no-tools` disables all tools for `-p`, overriding a custom agent's tool list. With `--output-schema`, `yield` is the only tool it leaves enabled. The local Codex and Antigravity runtimes do not support `--no-tools`: mu cannot disable their native tools.
+
+`--output-schema` makes the answer structured, for scripts. Its value is a [JSON Schema](https://json-schema.org) (the subset subagents' `outputSchema` takes: no `$ref`) or a JTD document, inline when it starts with `{`, otherwise a file path. The model submits the result with the `yield` tool, which `-p` then offers even when the agent's `tools` list is empty, and stdout is only the result as one line of JSON.
+
+The model gets up to three schema-mismatch errors to correct. If the next result still mismatches, `--output-schema-mode strict` (the default) exits 4; `permissive` prints the result and warns on stderr. Six consecutive rejected `yield` calls (for example, calls missing both `data` and `error`) end the run in either mode. If an otherwise successful run ends without a result, mu asks once more. If it still has no result to print, stdout stays empty and it exits 4. An unreadable, invalid or empty (`{}`) schema exits 1 before the run starts.
+
+```sh
+mu -p 'How many TODOs are in src?' --output-schema '{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}'
+```
+
+While a turn runs, Enter steers (the message is delivered after the current tool call), Ctrl+Q queues a follow-up, and Esc [aborts](keys.md) and returns queued text to the composer. After a failed or aborted turn, `/retry` resends the request as it was without recording the prompt a second time. A withdrawn prompt must be sent from the composer instead.
 
 When the model asks for several tools in one message, calls that only read and need no approval run at the same time (at most 8): `read`, `grep`, `glob`, `present`, `bash` lines made only of read-only commands (no `cd`, assignment, redirect, `pty` or `async`), and plugin tools whose manifest says `tier = "read"`. Anything else (a write, a call that asks for approval or is denied, `task`, `ask`, `chart`, `web_search`, `todo`) waits for the calls before it, runs alone, and the calls after it wait for it. Start and end events and the results follow the order of the calls whatever order they finish in, `tool_call` hooks still run call by call in that order, and Esc aborts every call in flight. In a headless run (no background jobs) `bash` lines share one shell and still run one at a time.
 
@@ -61,7 +103,7 @@ The shortcuts named here and elsewhere are defaults: every one can be rebound in
 
 On Linux, `bash` subprocesses and their descendants get an `oom_score_adj` of 1000 so the kernel prefers them over mu when it runs out of memory. Builtins run inside mu and are not covered. The system prompt includes detected cgroup memory and CPU limits below the system totals.
 
-File tools (`read`, `write`, `edit`, `grep`, `glob`) resolve relative paths against the session's directory, not against wherever a `cd` in `bash` has moved the shell. When the shell is elsewhere and a call used a relative path, the result ends with a note naming both directories, so a mistaken edit shows on the first call. In `edit`'s `sloppy` mode, a line that starts with `@@:` but is not a header, such as `@@:replace` or `@@:find all`, is refused instead of being written into the file. An `@@:before` or `@@:after` whose body repeats its `@@:find` lines (the find is only the anchor) is refused too, unless the anchor is under 8 characters. The persistent shell keeps `export`s between `bash` calls, so a call that sets or changes an exported variable ends with a reminder naming it (never its value).
+File tools (`read`, `write`, `edit`, `grep`, `glob`) resolve relative paths against the session's directory, not against wherever a `cd` in `bash` has moved the shell. When the shell is elsewhere and a call used a relative path, the result ends with a note naming both directories, so a mistaken edit shows on the first call. `read` takes ranges inline in `path` (`a.rs:10-20`). It also accepts range arguments such as `offset`/`limit` and `start_line`/`end_line`, but rejects invalid ranges or arguments that disagree. `raw: true` is equivalent to the `:raw` suffix. See [configuration](config.md) for the `edit` format. In `sloppy` mode, a line that starts with `@@:` but is not a header, such as `@@:replace` or `@@:find all`, is refused instead of being written into the file. An `@@:before` or `@@:after` whose body repeats its `@@:find` lines (the find is only the anchor) is refused too, unless the anchor is under 8 characters. The persistent shell keeps `export`s between `bash` calls, so a call that sets or changes an exported variable ends with a reminder naming it (never its value).
 
 Besides the built-in slash commands, mu-native project custom agents are in `.mu/agents`, and profile agents are in `<profileHome>/agents`; project MCP config is `.mu/mcp.json` and user MCP config is `<profileHome>/mcp.json`. Existing `.omp` and pi sources remain readable but mu writes only its own config files. Prompt templates from `.mu/commands`, `.omp/commands`, `<profileHome>/commands`, `<ompAgentDir>/commands`, `.claude/commands`, `.omp/prompts`, pi's `.pi/prompts` and `~/.pi/agent/prompts`, and the harness-neutral `.agent/commands` and `.agents/commands` (in the project and in `~`) run as slash commands, and skills as `/skill:<name>`. On a name clash the earlier directory in that list wins. A pi template keeps pi's argument syntax: `"…"` or `'…'` quoting where an argument starts, `$10`, `${1:-default}`, `${@:-default}`, `${@:N}` and `${@:N:L}` (other templates take `$1`..`$9`, `$@`, `$ARGUMENTS` and double quotes).
 

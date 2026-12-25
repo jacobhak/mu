@@ -208,7 +208,7 @@ pub(crate) fn append(e: ProviderError, tail: &str) -> ProviderError {
         ProviderError::Overflow(m) => ProviderError::Overflow(m + tail),
         ProviderError::Fatal(m) => ProviderError::Fatal(m + tail),
         ProviderError::Dropped(m) => ProviderError::Dropped(m + tail),
-        ProviderError::Aborted => ProviderError::Aborted,
+        ProviderError::Aborted | ProviderError::ReasoningRefusal => e,
     }
 }
 

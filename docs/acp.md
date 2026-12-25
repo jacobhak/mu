@@ -8,6 +8,8 @@
 
 Each session runs its own agent in the `cwd` it was opened with.
 
+ACP cancellation stops the turn and retains the user message. Recovering a withdrawn prompt in the composer is a mu client feature, not part of ACP cancellation.
+
 `mu --acp` speaks **ACP v1 and ACP v2** side by side. `initialize` negotiates the protocol version per connection (selecting v1 for v1 clients and v2 for v2 or newer clients) and routes subsequent traffic to that version's handlers.
 
 ## Sessions

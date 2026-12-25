@@ -1,6 +1,7 @@
 app.quit: Ctrl+C
 chat.queue: Ctrl+Q
 chat.abort: Esc
+chat.restart_request: F5, Alt+r
 chat.pop_queue: Shift+Up
 chat.cycle_thinking: Shift+Tab
 chat.toggle_thinking: Ctrl+T

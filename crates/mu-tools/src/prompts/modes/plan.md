@@ -69,12 +69,7 @@ Choose short kebab-case task `<slug>`; create `{{file}}` (e.g. slug `auth-token-
 `edit`: incremental edits only. `write`: create/full replacement only. MUST record findings as learned; NEVER defer all writing to the end.
 
 
-Use `##`/`###` sections. In `edit`, heading locator `N*`: whole section, including deeper nested headings, through next same-or-higher heading. Compose locators without rewriting the file:
-- `PUT N*:` on heading: replace section.
-- `CUT N*` on heading: remove section.
-- `PUT >N*:` on heading: append section; inserted body MUST end blank line, separating next heading.
-
-Write each section with body: `N*` requires multiline section; bare heading → plain `PUT >N:`/`CUT N`/`PUT N:`.
+{{sections}}
 
 
 ## Ground every claim

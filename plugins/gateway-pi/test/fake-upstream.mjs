@@ -1,5 +1,5 @@
-// A scripted Anthropic Messages upstream for exercising pi's real anthropic adapter without
-// credentials. A system prompt starting `FAIL:<status>|<type>|<message>` answers that error;
+// A scripted upstream for exercising pi's real provider adapters without credentials.
+// A system prompt starting `FAIL:<status>|<type>|<message>` answers that error;
 // `HANG` streams one text delta and then holds the connection open. A `SLOW ` prefix on the system prompt
 // holds the answer back for 800 ms first.
 import http from "node:http";
@@ -20,11 +20,22 @@ export async function startFakeUpstream() {
   const requests = [];
   const closed = [];
   const server = http.createServer((req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(404);
+      return res.end();
+    }
     let raw = "";
     req.on("data", (d) => (raw += d));
     req.on("end", async () => {
       const body = JSON.parse(raw);
       requests.push({ url: req.url, headers: req.headers, body });
+      if (req.url === "/chat/completions") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = { id: "chat_up", object: "chat.completion.chunk", model: body.model, choices: [
+          { index: 0, delta: { content: "pong" }, finish_reason: "stop" },
+        ] };
+        return res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+      }
       let sys = systemText(body);
       if (sys.startsWith("SLOW ")) {
         sys = sys.slice(5);

@@ -298,12 +298,12 @@ mod tests {
 
     #[test]
     fn a_rebinding_replaces_the_defaults() {
-        let f5 = Key::plain(KeyCode::F(5));
+        let f6 = Key::plain(KeyCode::F(6));
         let defaults = Keymap::defaults();
         assert!(defaults.hit(&TOGGLE_THINKING, &ctrl('t')));
-        let km = Keymap::with_overrides(&[("chat", "toggle_thinking", &["f5"])]);
+        let km = Keymap::with_overrides(&[("chat", "toggle_thinking", &["f6"])]);
         assert!(!km.hit(&TOGGLE_THINKING, &ctrl('t')));
-        assert!(km.hit(&TOGGLE_THINKING, &f5));
+        assert!(km.hit(&TOGGLE_THINKING, &f6));
         assert!(defaults.hit(&TOGGLE_THINKING, &ctrl('t')), "the override is another value");
     }
 

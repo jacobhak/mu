@@ -28,6 +28,30 @@ pub(crate) fn approved(yes: bool, answer: Option<String>) -> Result<()> {
     bail!("approval needed: rerun with --yes after reading the text above")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum SchemaMode {
+    #[default]
+    Strict,
+    Permissive,
+}
+
+/// The `--output-schema` value as a checked JSON Schema.
+pub fn output_schema(value: &str) -> Result<serde_json::Value> {
+    let value = value.trim();
+    let text = if value.starts_with('{') {
+        value.to_string()
+    } else {
+        std::fs::read_to_string(value).map_err(|e| anyhow::anyhow!("--output-schema: cannot read {value}: {e}"))?
+    };
+    let parsed = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("--output-schema: invalid JSON: {e}"))?;
+    let schema = mu_base::jtd::output_schema(&parsed)
+        .map_err(|e| anyhow::anyhow!("--output-schema: invalid output schema: {e}"))?;
+    if schema.as_object().is_some_and(|s| s.is_empty()) {
+        bail!("--output-schema: the schema does not constrain the result");
+    }
+    Ok(schema)
+}
+
 #[derive(Parser)]
 #[command(name = "mu", version = env!("MU_VERSION"))]
 pub struct Cli {
@@ -62,6 +86,17 @@ pub struct Cli {
     /// Abort `-p` once the session has cost more than this many USD.
     #[arg(long, requires = "print")]
     pub max_cost: Option<f64>,
+    /// Disable all tools for `-p` except `yield` when `--output-schema` is set.
+    #[arg(long, requires = "print", conflicts_with = "headless")]
+    pub no_tools: bool,
+    /// With `-p`: print only a result that matches this JSON Schema or JTD, given inline (starting with `{`)
+    /// or as a file path. The model submits it with `yield`; a run without a valid result exits 4.
+    #[arg(long, value_name = "JSON|PATH", requires = "print")]
+    pub output_schema: Option<String>,
+    /// How a result that still does not match after three rejections ends the run: `strict` (the default)
+    /// exits 4, `permissive` prints it with a warning.
+    #[arg(long, value_name = "MODE", value_enum, requires = "output_schema")]
+    pub output_schema_mode: Option<SchemaMode>,
     /// Run the UI as a client of the `mu agent` that this shell command's stdin and stdout reach, for example
     /// `ssh host mu attach --stdio ID`. The command is run again when it drops. See docs/remote.md.
     #[arg(long, value_name = "COMMAND", conflicts_with_all = ["resume", "continue_latest", "print", "headless", "acp"])]
@@ -158,6 +193,9 @@ pub enum Sub {
         #[arg(long)]
         markdown: bool,
     },
+    /// Print the system prompt a fresh session in this directory would send, or its tool prompts. Nothing is
+    /// saved or sent to a model.
+    RenderSystem(crate::run::render::RenderArgs),
     /// Run an agent without a terminal. It prints `{"session":ID,"socket":PATH}`. Multiple clients can
     /// share the session over that Unix socket (see docs/remote.md). The agent keeps running when they leave.
     /// `mu agent list` lists the agents running here.

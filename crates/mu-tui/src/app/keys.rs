@@ -243,7 +243,12 @@ impl App {
             Action::Jobs => self.open_jobs(),
             Action::Submit(t) => self.submit(t, false),
             Action::QueueFollowUp(t) => self.submit(t, true),
-            Action::Abort => self.send(Command::Cancel),
+            Action::Abort => self.send(Command::Withdraw),
+            Action::RestartRequest => {
+                if self.agent.request.trace.as_ref().is_some_and(|t| t.live()) && !self.agent.catching_up {
+                    self.send(Command::RestartRequest);
+                }
+            }
             Action::CycleThinking if self.cold.is_some() => self.notice(super::cold::NEEDS_OPEN),
             Action::CycleThinking => self.send(Command::CycleThinking),
             Action::ToggleThinking => {
@@ -1586,6 +1591,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn request_restart_keys_resend_only_a_live_model_request() {
+        use mu_base::request::RequestUpdate;
+        let (mut app, mut commands) = test_app_with_commands(std::env::temp_dir().join("mu-unused-history.jsonl"));
+        app.on_agent(AgentEvent::TurnStart);
+        app.on_terminal(press(KeyCode::F(5), KeyModifiers::NONE));
+        assert!(commands.try_recv().is_err(), "a running turn alone is not enough");
+        app.on_agent(AgentEvent::Request(RequestUpdate::Sent { model: "test/model".into() }));
+        for (code, mods) in [(KeyCode::F(5), KeyModifiers::NONE), (KeyCode::Char('r'), KeyModifiers::ALT)] {
+            app.on_terminal(press(code, mods));
+            assert!(matches!(commands.try_recv(), Ok(Command::RestartRequest)));
+        }
+        app.on_agent(AgentEvent::Request(RequestUpdate::Ended));
+        app.on_terminal(press(KeyCode::F(5), KeyModifiers::NONE));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn compact_queues_when_busy() {
         let (mut app, mut commands) = test_app_with_commands(std::env::temp_dir().join("mu-unused-history.jsonl"));
         app.submit(UserInput::from("/compact"), false);
@@ -1596,6 +1618,16 @@ pub(super) mod tests {
         assert!(matches!(commands.try_recv(), Ok(Command::Compact(Some(f))) if f == "keep x"));
         assert!(transcript_text(&app).contains("compaction queued for the next step"));
         assert!(!transcript_text(&app).contains("busy"));
+    }
+
+    #[test]
+    fn handoff_needs_local() {
+        let (mut app, mut commands) = test_app_with_commands(std::env::temp_dir().join("mu-unused-history.jsonl"));
+        app.submit(UserInput::from("/handoff"), false);
+        assert!(commands.try_recv().is_err());
+        assert!(transcript_text(&app).contains("usage: /handoff --local"));
+        app.submit(UserInput::from("/handoff --local"), false);
+        assert!(matches!(commands.try_recv(), Ok(Command::Handoff)));
     }
 
     #[test]

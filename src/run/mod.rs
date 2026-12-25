@@ -8,6 +8,7 @@ mod headless;
 pub mod host;
 mod hosted;
 pub mod migration;
+pub mod render;
 mod serve;
 pub mod setup;
 mod signals;
@@ -15,8 +16,8 @@ mod state;
 #[cfg(test)]
 mod unlock;
 
-use crate::cli::Cli;
 use crate::cli::select::{agent_selector, pick_model, pick_model_or_none};
+use crate::cli::{Cli, SchemaMode};
 use crate::workflow::{deliver, plans_cli::PlanRun};
 use anyhow::{Result, anyhow, bail};
 use mu_agent::agent;
@@ -44,10 +45,16 @@ enum Mode {
     Agent { resumed: bool },
 }
 
+/// Schema mismatches a `-p --output-schema` run's `yield` rejects before taking the data as invalid.
+const SCHEMA_RETRIES: u32 = 3;
+const YIELD_ERROR_LIMIT: u32 = 6;
+
 struct PrintRun {
     first: events::Command,
     expect_park: bool,
     max_cost: Option<f64>,
+    /// Set when `--output-schema` asks for a structured result.
+    schema: Option<SchemaMode>,
 }
 
 /// A mode whose signal handlers are installed.
@@ -70,9 +77,10 @@ impl Mode {
                 first: events::Command::Prompt(prompt.clone().into()),
                 expect_park: false,
                 max_cost: cli.max_cost,
+                schema: cli.output_schema.as_ref().map(|_| cli.output_schema_mode.unwrap_or_default()),
             })
         } else if let Some(r) = plan {
-            Self::Print(PrintRun { first: r.first, expect_park: r.expect_park, max_cost: None })
+            Self::Print(PrintRun { first: r.first, expect_park: r.expect_park, max_cost: None, schema: None })
         } else {
             Self::Tui { pick_session: matches!(cli.resume, Some(None)) && !cli.continue_latest }
         }
@@ -182,7 +190,24 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
         }
         resume = view.take();
     }
-    let Setup { cfgs, ctx, host, providers, notice_tx, notice_rx } = setup::setup(&cwd);
+    // Read before anything starts, so a bad schema costs nothing.
+    let cli_schema = cli.output_schema.as_deref().map(crate::cli::output_schema).transpose()?;
+    let mut loaded = setup::load(&cwd);
+    // Read before the plugin host exists: the agent limits which MCP servers it has.
+    let mut agent_def = named_agent(cli, loaded.context())?;
+    let task = if cli.headless {
+        let (payload, def) = read_task(loaded.context())?;
+        if def.is_some() {
+            agent_def = def;
+        }
+        Some(payload)
+    } else {
+        None
+    };
+    let scope =
+        if cli.no_tools { Some(Vec::new()) } else { mcp_scope(loaded.configs(), agent_def.as_ref(), task.as_ref()) };
+    loaded.set_mcp_scope(scope);
+    let Setup { cfgs, ctx, host, providers, notice_tx, notice_rx } = setup::build(&cwd, loaded);
     // Before anything reads a credential: a sealed store opens only with the key.
     if agent {
         state::start(&cfgs.mu.agent, &paths::profile_home()).map_err(|e| anyhow!("mu agent: {e}"))?;
@@ -197,16 +222,6 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
         });
     }
 
-    let mut agent_def = named_agent(cli, &ctx)?;
-    let task = if cli.headless {
-        let (payload, def) = read_task(&ctx)?;
-        if def.is_some() {
-            agent_def = def;
-        }
-        Some(payload)
-    } else {
-        None
-    };
     // `task` with `resume`: the subagent continues an earlier session of its parent.
     let task_resume = task.as_ref().and_then(|t| t["resume"].as_str()).map(std::path::PathBuf::from);
     if task_resume.is_some() {
@@ -252,6 +267,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
         model_selector: crate::cli::select::selector_provenance(&cfgs, role_sel.as_deref()),
         pin_thinking: cli_thinking.is_some() && (resume.is_some() || view.is_some()),
         permission_mode: permissions,
+        no_tools: cli.no_tools,
         disable_task_model_override: std::env::var_os("MU_DISABLE_TASK_MODEL_OVERRIDE").is_some(),
         ..Default::default()
     };
@@ -262,13 +278,17 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
     if let Some(d) = &agent_def {
         apply_agent(&mut run, d);
     }
-    let output_schema = task.as_ref().and_then(|p| task_output_schema(p, agent_def.as_ref()));
+    if cli_schema.is_some() {
+        run.schema_retries = Some(SCHEMA_RETRIES);
+        run.yield_error_limit = Some(YIELD_ERROR_LIMIT);
+    }
+    let output_schema = cli_schema.or_else(|| task.as_ref().and_then(|p| task_output_schema(p, agent_def.as_ref())));
     if let Some(s) = &output_schema {
         require_output_schema(&mut run, s)?;
     }
     if !interactive {
         // No one can answer or approve in a headless run, or see a chart or a gallery.
-        for tool in ["ask", "enter_mode", "chart", "present"] {
+        for tool in agent::HEADLESS_EXCLUDED {
             if !run.excluded.contains(&tool) {
                 run.excluded.push(tool);
             }
@@ -488,6 +508,23 @@ fn apply_task(run: &mut agent::RunConfig, p: &Value, cfgs: &mu_base::config::Con
     run.parent_arm = p["toolArm"].as_str().map(mu_base::config::ToolArm::parse);
 }
 
+/// The MCP servers a run may use: what its parent may (the payload's `mcpServers`), narrowed by its
+/// agent's `[task.agent_mcp]` entry or else the agent file's `mcp:`.
+fn mcp_scope(
+    cfgs: &mu_base::config::Configs,
+    def: Option<&context::AgentDef>,
+    task: Option<&Value>,
+) -> Option<Vec<String>> {
+    use mu_base::mcp::{narrow_scope, server_scope};
+    let inherited = task.and_then(|p| p.get("mcpServers")).and_then(server_scope);
+    let name = def.map(|d| d.name.as_str()).or(task.map(|p| p["agent"].as_str().unwrap_or(context::TASK)));
+    let declared = match name.and_then(|n| cfgs.mu.task.agent_mcp.get(n)) {
+        Some(v) => server_scope(v),
+        None => def.and_then(|d| d.mcp.clone()),
+    };
+    narrow_scope(inherited, declared)
+}
+
 /// The one thread that reads stdin; the receiver gets each line the parent sends after the task.
 fn spawn_reader() -> UnboundedReceiver<String> {
     use std::io::BufRead;
@@ -579,7 +616,7 @@ async fn print(
     cmd: UnboundedSender<events::Command>,
     ev: UnboundedReceiver<events::AgentEvent>,
 ) -> i32 {
-    headless::print_mode(run.first, run.expect_park, cmd, ev, run.max_cost, stop).await
+    headless::print_mode(run.first, run.expect_park, cmd, ev, run.max_cost, run.schema, stop).await
 }
 
 /// `--headless`: the task's prompt runs as a subagent.
@@ -680,6 +717,7 @@ mod tests {
             tools: None,
             model: vec![],
             thinking: None,
+            mcp: None,
             prompt: String::new(),
             output: Some(json!({"type":"object"})),
         };

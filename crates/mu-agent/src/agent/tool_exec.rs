@@ -107,6 +107,12 @@ impl Agent {
     pub fn policy(&self) -> ToolPolicy {
         let mut allow = self.run.allow.clone();
         let mut excluded = self.run.excluded.clone();
+        if self.run.no_tools {
+            allow = Some(Vec::new());
+            if self.tools.output_schema.borrow().is_none() {
+                excluded.push("yield");
+            }
+        }
         if self.run.subagent {
             excluded.push("name_session");
         }
@@ -331,7 +337,7 @@ impl Agent {
             self.turn_msgs.clear(); // not a model turn: no `turn_end` hook for it
         }
         self.emit_tool_end(&id, "bash", out, finished_at);
-        self.emit_turn_end(clock, cancel.is_cancelled());
+        self.emit_turn_end(clock, cancel.is_cancelled(), false);
     }
 
     /// Puts one tool call to the user. A cancelled turn, or a front end that drops the dialog,
@@ -671,6 +677,22 @@ impl Agent {
         }
         if name == "todo" && !out.is_error {
             self.emit(AgentEvent::Todo(self.tools.todo_json()));
+        }
+        if name == "yield"
+            && let Some(limit) = self.run.yield_error_limit
+        {
+            let inbox = self.ports.inbox.borrow();
+            if !out.is_error {
+                self.yield_errors = 0;
+            } else if !inbox.cancel.is_cancelled() && !inbox.stop {
+                self.yield_errors += 1;
+                if self.yield_errors >= limit {
+                    out.details = Some(
+                        json!({"yieldErrorLimit": format!("the model's yield was rejected {limit} times; last error: {}", out.text)}),
+                    );
+                    inbox.cancel.cancel();
+                }
+            }
         }
         self.emit_tool_end(
             id,

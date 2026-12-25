@@ -68,6 +68,8 @@ pub struct ModelsRoleTable {
     pub roles: Vec<ModelsRoleRow>,
     /// The global failover wait threshold, as written.
     pub wait_threshold: String,
+    /// The `provider/model` ids that take the `persistent` thinking level.
+    pub persistent: Vec<String>,
 }
 
 /// One assignable model with what the host says beside it.
@@ -169,8 +171,8 @@ pub fn models_unsaved_role(name: String) -> ModelsRoleRow {
 }
 
 #[uniffi::export]
-pub fn models_thinking_levels() -> Vec<String> {
-    Thinking::NAMES.iter().map(|n| (*n).to_owned()).collect()
+pub fn models_thinking_levels(persistent: bool) -> Vec<String> {
+    Thinking::levels(persistent).iter().map(|n| (*n).to_owned()).collect()
 }
 
 fn role_row(v: RoleView, chain: Vec<String>) -> ModelsRoleRow {
@@ -240,6 +242,7 @@ impl HostChannel {
             path: table.path.display().to_string(),
             roles,
             wait_threshold: table.wait_threshold,
+            persistent: table.persistent,
         })
     }
 
@@ -394,7 +397,8 @@ mod tests {
         assert!(catalogue.entries.iter().any(|e| e.id == "demo/mini"));
         assert_eq!(models_split_role_model("demo/standard:medium".into()).level.as_deref(), Some("medium"));
         assert_eq!(models_join_role_model("a/b".into(), Some("high".into())), "a/b:high");
-        assert_eq!(models_thinking_levels().first().map(String::as_str), Some("off"));
+        assert_eq!(models_thinking_levels(false).first().map(String::as_str), Some("off"));
+        assert_eq!(models_thinking_levels(true).last().map(String::as_str), Some("persistent"));
     }
 
     #[test]

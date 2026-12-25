@@ -50,6 +50,99 @@ fn invalid_fallback_is_skipped_and_thinking_is_committed_on_success() {
     });
 }
 
+fn requests(a: &Agent) -> Vec<(String, Thinking)> {
+    a.ports.providers.scripted_requests.borrow().clone()
+}
+
+#[test]
+fn a_repeated_reasoning_refusal_tries_the_chain_then_one_lower_effort_request() {
+    run(async {
+        let (mut a, mut rx) = agent(vec![
+            Err(ProviderError::ReasoningRefusal),
+            Err(ProviderError::ReasoningRefusal),
+            Err(ProviderError::ReasoningRefusal),
+            Ok(assistant(vec![call("c1", "read")], StopReason::ToolUse)),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ]);
+        a.title.requested = true; // the title request would take a scripted reply
+        a.set_thinking(Thinking::High);
+        let original = a.model.model.id.clone();
+        a.model.chain = Some(ModelChain {
+            models: vec![original.clone(), "example/fallback".into()],
+            index: 0,
+            threshold_ms: 30_000,
+        });
+        a.turn(Some("go".into())).await;
+        let want = [
+            (original.clone(), Thinking::High),
+            (original.clone(), Thinking::High),
+            ("example/fallback".into(), Thinking::High),
+            (original.clone(), Thinking::Low),
+            (original.clone(), Thinking::High),
+        ];
+        assert_eq!(requests(&a), want);
+        assert_eq!(a.model.model.id, original);
+        assert_eq!(a.model.live_thinking.get(), Thinking::High);
+        assert_eq!(a.messages.len(), 4, "only the prompt, tool call, tool result and final answer are saved");
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Failover { .. })));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::FailoverEnd { success: false, .. })));
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::Retry { .. })).count(), 2);
+    });
+}
+
+#[test]
+fn a_fallback_that_answers_a_refusal_is_committed() {
+    run(async {
+        let (mut a, _rx) = agent(vec![
+            Err(ProviderError::ReasoningRefusal),
+            Err(ProviderError::ReasoningRefusal),
+            Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+        ]);
+        a.title.requested = true;
+        let original = a.model.model.id.clone();
+        a.model.chain =
+            Some(ModelChain { models: vec![original, "example/fallback".into()], index: 0, threshold_ms: 30_000 });
+        a.turn(Some("go".into())).await;
+        assert_eq!(a.model.model.id, "example/fallback");
+        assert_eq!(requests(&a).len(), 3);
+    });
+}
+
+#[test]
+fn a_further_refusal_at_lower_effort_ends_recovery() {
+    run(async {
+        let (mut a, _rx) = agent(vec![
+            Err(ProviderError::ReasoningRefusal),
+            Err(ProviderError::ReasoningRefusal),
+            Err(ProviderError::ReasoningRefusal),
+            Ok(assistant(vec![Block::text("unused")], StopReason::Stop)),
+        ]);
+        a.title.requested = true;
+        a.set_thinking(Thinking::High);
+        a.turn(Some("go".into())).await;
+        let levels: Vec<_> = requests(&a).into_iter().map(|r| r.1).collect();
+        assert_eq!(levels, [Thinking::High, Thinking::High, Thinking::Low]);
+        assert!(a.retry_due(), "the refused request is still unanswered");
+    });
+}
+
+#[test]
+fn a_refusal_at_the_minimum_effort_gets_only_a_resample() {
+    run(async {
+        let (mut a, _rx) = agent(vec![
+            Err(ProviderError::ReasoningRefusal),
+            Err(ProviderError::ReasoningRefusal),
+            Ok(assistant(vec![Block::text("unused")], StopReason::Stop)),
+        ]);
+        a.title.requested = true;
+        a.set_thinking(Thinking::Low);
+        a.turn(Some("go".into())).await;
+        assert_eq!(requests(&a).len(), 2);
+        assert!(a.retry_due(), "the refused request is still unanswered");
+    });
+}
+
 #[test]
 fn a_cut_stream_moves_to_the_next_model_of_the_chain() {
     run(async {
@@ -643,6 +736,82 @@ fn stop_plus_cancel_is_an_abort_and_stays_paired() {
 }
 
 #[test]
+fn restart_request_skips_backoff_and_resends_the_same_request_in_the_same_turn() {
+    use mu_provider::provider::custom::{AuthMode, CustomModel, CustomProvider};
+    use mu_provider::provider::endpoint::GatewaySource;
+    use mu_testutil::{Reply, fake_server};
+    use std::time::Duration;
+
+    run(async {
+        let chunk = json!({"choices": [{"delta": {"content": "retried reply"}, "finish_reason": "stop"}]});
+        let (base, seen) = fake_server(vec![
+            Reply::new(429, "slow down").header("retry-after", "15"),
+            Reply::new(200, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).header("content-type", "text/event-stream"),
+        ])
+        .await;
+        let dir = mu_testutil::tmp();
+        let (mut a, mut rx) = agent(vec![]);
+        a.ports.providers = Rc::new(Providers::for_tests_with_auth(
+            a.ports.providers.cfg(),
+            GatewaySource::new(a.ports.plugins.gateway_start()),
+            dir.path().join("auth.json"),
+        ));
+        let mut provider = CustomProvider::new(&format!("{base}/v1"));
+        provider.auth = AuthMode::None;
+        provider.discover = false;
+        provider.models.insert("m".into(), CustomModel { context_window: Some(10_000), ..Default::default() });
+        a.ports.providers.custom_registry().add("test-restart", provider).unwrap();
+        a.set_model("test-restart/m");
+        a.title.requested = true;
+        let inbox = a.ports.inbox.clone();
+        let events = a.ports.events.clone();
+        let control = async {
+            let mut began = 0;
+            let mut restarted = false;
+            let mut answer = false;
+            let mut note = false;
+            while let Some(e) = rx.recv().await {
+                match e {
+                    AgentEvent::TurnStart => began += 1,
+                    AgentEvent::Retry { delay, .. } => {
+                        assert_eq!(delay, Duration::from_secs(15));
+                        assert!(inbox_cmd(Command::RestartRequest, None, &inbox, &events).is_ok());
+                    }
+                    AgentEvent::Request(RequestUpdate::Restarted) => restarted = true,
+                    AgentEvent::Text(text) => answer |= text == "retried reply",
+                    AgentEvent::Notice(s) => note |= s.contains("restarted by you"),
+                    AgentEvent::TurnEnd { aborted } => {
+                        assert!(!aborted);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(began, 1);
+            assert!(restarted && answer && note);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(a.turn(Some("go".into())), control);
+        })
+        .await
+        .expect("an explicit restart skips the provider's 15-second backoff");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].split_once("\r\n\r\n").unwrap().1, seen[1].split_once("\r\n\r\n").unwrap().1);
+        assert_eq!(a.messages.entries().iter().filter(|e| matches!(e.msg, Message::User { .. })).count(), 1);
+        let (history, _) = mu_session::session::format::timed_history_page(
+            &a.session.as_ref().unwrap().path,
+            None,
+            10_000,
+            mu_base::wire::events_size,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(history.iter().any(|e| matches!(e, AgentEvent::Notice(s) if s.contains("restarted by you"))));
+    });
+}
+
+#[test]
 fn kill_jobs_is_handled_mid_turn_and_other_commands_queue() {
     run(async {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -657,6 +826,7 @@ fn kill_jobs_is_handled_mid_turn_and_other_commands_queue() {
             jobs: None,
             events: etx,
             live,
+            persistent: Default::default(),
             perms: Rc::default(),
             reload: None,
             config_changes: None,
@@ -666,6 +836,38 @@ fn kill_jobs_is_handled_mid_turn_and_other_commands_queue() {
         assert!(matches!(erx.try_recv(), Ok(AgentEvent::Notice(m)) if m.contains("killed")));
         assert_eq!(q.backlog.len(), 1);
         assert!(matches!(q.backlog.pop_front(), Some(Command::NewSession)));
+    });
+}
+
+#[test]
+fn the_usage_line_under_an_answer_is_the_same_when_the_session_is_read_again() {
+    run(async {
+        let mut reply = assistant(vec![Block::text("done")], StopReason::Stop);
+        if let Message::Assistant { usage, timestamp, .. } = &mut reply {
+            (usage.input, usage.output) = (2_000, 500);
+            // Far ahead of the prompt, so the turn's time reads the same however long the run takes.
+            *timestamp = now_ms() + 4_000_000;
+        }
+        let (mut a, mut rx) = agent(vec![Ok(reply)]);
+        a.turn(Some("go".into())).await;
+        let lines = |events: &[AgentEvent]| -> Vec<String> {
+            let text = |e: &AgentEvent| match e {
+                AgentEvent::UsageLine { text } => Some(text.clone()),
+                _ => None,
+            };
+            events.iter().filter_map(text).collect()
+        };
+        let live = lines(&drain(&mut rx));
+        assert_eq!(live, ["1h 6m · 2.5K tok this turn"]);
+        let (history, _) = mu_session::session::format::history_page(
+            &a.session.as_ref().unwrap().path,
+            None,
+            10_000,
+            mu_base::wire::events_size,
+            mu_base::usage_line::UsageItems::TURN,
+        )
+        .unwrap();
+        assert_eq!(lines(&history), live);
     });
 }
 
@@ -682,6 +884,7 @@ fn reconnect_replays_quota_failure_before_the_turn_duration() {
             None,
             10_000,
             mu_base::wire::events_size,
+            mu_base::usage_line::UsageItems::TURN,
         )
         .unwrap();
         let mut catchup = mu_base::catchup::Catchup::new();
@@ -2169,6 +2372,39 @@ fn fork_continues_in_a_copy_and_leaves_the_original_alone() {
         a.turn(Some("only in the fork".to_string().into())).await;
         assert_eq!(mu_session::session::format::load(&forked).unwrap().messages.len(), 4);
         assert_eq!(mu_session::session::format::load(&original).unwrap().messages.len(), 2);
+    });
+}
+
+#[test]
+fn a_local_handoff_after_a_provider_error_starts_fresh_without_another_request() {
+    run(async {
+        let (mut a, mut rx) = agent(vec![
+            Err(ProviderError::Fatal("provider offline".into())),
+            Ok(assistant(vec![Block::text("unused")], StopReason::Stop)),
+        ]);
+        a.handoff(None).await;
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Error(m) if m.contains("nothing to hand off"))));
+
+        a.ensure_session().await;
+        a.turn(Some("fix the lexer".to_string().into())).await;
+        let original = a.session.as_ref().unwrap().path.clone();
+        let saved = std::fs::read(&original).unwrap();
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Error(m) if m.contains("provider offline"))));
+        a.handoff(Some(3)).await;
+        assert!(a.session.is_none() && a.messages.is_empty());
+        assert_eq!(a.ports.providers.scripted.borrow().len(), 1, "no request was made");
+        let brief = drain(&mut rx)
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::To { origin: 3, event } => match *event {
+                    AgentEvent::QueuePopped(draft) => Some(draft.text),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the brief goes to the composer of the client that asked");
+        assert!(brief.contains("fix the lexer") && !brief.contains("provider offline"), "{brief}");
+        assert_eq!(std::fs::read(&original).unwrap(), saved);
     });
 }
 

@@ -1,5 +1,6 @@
-// Test-only pi extension: points pi's built-in anthropic provider (catalog kept) at the fake
-// upstream named by MU_FAKE_UPSTREAM, with a dummy key.
+// Test-only pi extension: points built-in providers at the fake upstream.
 export default function (pi) {
-  pi.registerProvider("anthropic", { baseUrl: process.env.MU_FAKE_UPSTREAM, apiKey: "k" });
+  for (const provider of ["anthropic", "openrouter"]) {
+    pi.registerProvider(provider, { baseUrl: process.env.MU_FAKE_UPSTREAM, apiKey: "k" });
+  }
 }

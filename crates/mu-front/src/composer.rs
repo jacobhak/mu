@@ -20,6 +20,7 @@ pub enum Action {
     QueueFollowUp(UserInput),
     PasteImage,
     Abort,
+    RestartRequest,
     CycleThinking,
     ToggleThinking,
     ToggleExpanded,
@@ -231,6 +232,8 @@ fn plain_step(key: &Key, cur: &Cursor, g: &Gate, running: bool, km: &Keymap) -> 
         } else {
             out(A::None)
         }
+    } else if km.hit(&k::RESTART_REQUEST, key) && running && !locked && !g.masked {
+        out(A::RestartRequest)
     } else if km.hit(&k::CYCLE_THINKING, key) {
         out(A::CycleThinking)
     } else if km.hit(&k::TOGGLE_THINKING, key) {

@@ -62,9 +62,18 @@ pub struct Choices {
     pub roles: usize,
     pub thinking: Vec<String>,
     pub modes: Vec<String>,
+    /// The model takes `persistent`; without it that level is not listed.
+    pub persistent: bool,
 }
 
 impl Choices {
+    /// The levels the model takes.
+    pub fn thinking_offered(&self) -> &[String] {
+        match self.thinking.split_last() {
+            Some((last, rest)) if !self.persistent && last == "persistent" => rest,
+            _ => &self.thinking,
+        }
+    }
     /// The choices the host's completion list holds: the arguments of `/model` (roles, `@name`, first),
     /// `/thinking` and `/permissions`.
     pub fn of(entries: &[Entry]) -> Choices {
@@ -74,7 +83,7 @@ impl Choices {
         // Roles first, as `/model` lists them.
         models.sort_by_key(|m| !m.starts_with('@'));
         let roles = models.iter().take_while(|m| m.starts_with('@')).count();
-        Choices { models, roles, thinking: args("thinking"), modes: args("permissions") }
+        Choices { models, roles, thinking: args("thinking"), modes: args("permissions"), persistent: false }
     }
 
     /// The model chip's rows as `/model` lists them: the roles that are set (`@name`), then the models.
@@ -128,6 +137,7 @@ pub struct ComposerView {
     input: Input,
     commands: Vec<Entry>,
     pub(crate) choices: Choices,
+    persistent_models: Vec<String>,
     /// Configured `provider/model[:level]` for each `@role` from the host's model list.
     role_values: std::collections::HashMap<String, String>,
     km: Rc<Keymap>,
@@ -207,6 +217,7 @@ impl ComposerView {
             input,
             commands: vec![],
             choices: Choices::default(),
+            persistent_models: Vec::new(),
             role_values: std::collections::HashMap::new(),
             km,
             weak,
@@ -281,6 +292,7 @@ impl ComposerView {
             choices.models = std::mem::take(&mut self.choices.models);
             choices.roles = self.choices.roles;
         }
+        choices.persistent = self.choices.persistent;
         self.choices = choices;
     }
 
@@ -289,6 +301,7 @@ impl ComposerView {
         let (models, roles) = Choices::models_of(rows);
         self.choices.models = models;
         self.choices.roles = roles;
+        self.persistent_models.clone_from(&rows.persistent);
         self.role_values =
             rows.roles.iter().filter_map(|r| r.value.as_ref().map(|v| (format!("@{}", r.name), v.clone()))).collect();
     }
@@ -297,6 +310,7 @@ impl ComposerView {
     pub fn forget_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.choices = Choices::default();
         self.role_values.clear();
+        self.persistent_models.clear();
         self.chip = None;
         self.pending_chip = None;
         self.chip_query.clear();
@@ -318,6 +332,10 @@ impl ComposerView {
         self.role_values.get(role).map(String::as_str)
     }
 
+    pub fn model_takes_persistent(&self, id: &str) -> bool {
+        self.persistent_models.iter().any(|m| m == id)
+    }
+
     /// Records the directory each prompt is written to the history with.
     pub fn set_cwd(&mut self, cwd: &std::path::Path) {
         self.composer.set_cwd(cwd);
@@ -336,6 +354,8 @@ impl ComposerView {
     ) {
         self.running = agent.running;
         self.has_queue = !agent.queued.steer.is_empty() || !agent.queued.follow_up.is_empty();
+        self.composer.persistent_thinking = agent.status.persistent;
+        self.choices.persistent = agent.status.persistent;
         self.model_chosen = !agent.status.model_id.is_empty();
         self.current = [
             agent.status.model_id.clone(),
@@ -397,7 +417,7 @@ impl ComposerView {
     fn list(&self, which: Chip) -> &[String] {
         match which {
             Chip::Model => &self.choices.models,
-            Chip::Thinking => &self.choices.thinking,
+            Chip::Thinking => self.choices.thinking_offered(),
             Chip::Mode => &self.choices.modes,
         }
     }
@@ -811,7 +831,7 @@ pub fn chip_items(choices: &Choices, which: Chip, current: &str, at: usize) -> V
 pub fn chip_items_filtered(choices: &Choices, which: Chip, current: &str, query: &str, at: usize) -> Vec<PickItem> {
     let list = match which {
         Chip::Model => &choices.models,
-        Chip::Thinking => &choices.thinking,
+        Chip::Thinking => choices.thinking_offered(),
         Chip::Mode => &choices.modes,
     };
     let terms: Vec<String> =
@@ -976,7 +996,7 @@ fn ctx_colour(t: &Theme, used: u64, size: u32) -> Hsla {
 }
 
 /// The composer's element tree: queue rows, the input card, and the `/` menu over the block.
-pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> AnyElement {
+pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request: Option<String>) -> AnyElement {
     let t = c.t;
     let rows = queue_rows(&agent.queued);
     let mut block = div()
@@ -994,7 +1014,7 @@ pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> A
     if !rows.is_empty() {
         block = block.child(queue(t, &rows, crate::keys::primary(&view.km, &keymap::POP_QUEUE)));
     }
-    block = block.child(input_card(c, view, agent));
+    block = block.child(input_card(c, view, agent, request));
     if let Some(m) = &view.composer.menu {
         block = block.child(slash_menu(c, m));
     }
@@ -1035,7 +1055,7 @@ fn capitalised(s: &str) -> String {
 /// The input card: the field (or the external editor's row) and the session bar. It floats over the transcript
 /// (the owner's decision): its own layer, a border, the overlay shadow. The border is the focus ring while it has
 /// the keys; while a request waits it recedes.
-fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
+fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request: Option<String>) -> Div {
     let t = c.t;
     let keys = c.focused && !view.receded && view.editing.is_none();
     let content: AnyElement = match view.editing {
@@ -1057,7 +1077,7 @@ fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
         .when(view.grown, |d| d.flex_1().min_h_0())
         .children((!images.is_empty()).then(|| attachments(c, view)))
         .child(content)
-        .child(session_bar(c, view, agent))
+        .child(session_bar(c, view, agent, request))
 }
 
 /// The attached pictures as a row of tiles above the field. A click opens one (`ComposerEvent::Preview`); the ×
@@ -1208,25 +1228,47 @@ fn editing_row(t: &Theme, app: &'static str) -> Div {
         ))
 }
 
-/// The session bar in small text: the turn timer, then the model, thinking and mode chips and the branch with its
-/// git counts on the left; the context share, cost and the stop control on the right. Hue marks only the state.
-pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
+/// The session bar in small text: activity, model, thinking, mode, branch and git counts on the left; the
+/// context share and cost on the right.
+pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request: Option<String>) -> Div {
     let t = c.t;
     let f = bar_facts(agent, Instant::now());
-    let mut left = div().flex().flex_wrap().items_center().gap_x(pt(metrics::GRID)).gap_y(pt(2.0)).min_w_0();
-    if let Some(timer) = f.timer {
-        left = left.child(
+    let mut left = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(pt(metrics::GRID))
+        .gap_y(pt(2.0))
+        .min_w_0()
+        .when(request.is_some(), |d| d.max_w_full());
+    if f.timer.is_some() || request.is_some() {
+        let timer = f.timer.map(|timer| {
             tabular(div().flex().flex_none().whitespace_nowrap().items_center().gap(pt(metrics::GRID)))
                 .text_color(t.accent)
                 .child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent))
-                .child(timer),
+                .child(timer)
+        });
+        left = left.child(
+            div().flex().items_center().gap(pt(metrics::GRID)).min_w_0().max_w_full().children(timer).when_some(
+                request,
+                |d, line| {
+                    let phase = line
+                        .strip_prefix(&agent.status.model_id)
+                        .and_then(|rest| rest.strip_prefix(" · "))
+                        .unwrap_or(&line);
+                    let label =
+                        div().debug_selector(|| "request-phase".into()).child(copy::sentence(phase).into_owned());
+                    d.child(press::truncated("request-phase", label, line)).child(restart_request(c, view))
+                },
+            ),
         );
     }
     let show_mode =
         agent.status.permissions != mu_base::permissions::PermissionMode::default() || view.chip == Some(Chip::Mode);
+    let thinking = if f.thinking == "persistent" { "∞".into() } else { f.thinking.clone() };
     left = left
         .child(chip(c, view, Chip::Model, f.model, agent.status.model_id.clone()))
-        .child(chip(c, view, Chip::Thinking, f.thinking.clone(), f.thinking))
+        .child(chip(c, view, Chip::Thinking, thinking, f.thinking))
         .when(show_mode, |d| d.child(chip(c, view, Chip::Mode, f.mode.clone(), f.mode)))
         .child(
             div()
@@ -1305,8 +1347,35 @@ pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
             }
         });
     }
-    // The stop control is not drawn until it has a click (Phase 6); Esc stops the turn.
     bar
+}
+
+fn restart_request(c: &ViewCtx, view: &ComposerView) -> impl IntoElement {
+    const LABEL: &str = "Abort & Retry";
+    let t = c.t;
+    let bind = &keymap::RESTART_REQUEST;
+    let weak = view.weak.clone();
+    let button = press::pressable_fill(
+        "restart-request",
+        small(t)
+            .flex_none()
+            .whitespace_nowrap()
+            .px(pt(metrics::GRID))
+            .rounded(pt(metrics::RADIUS))
+            .bg(t.fill)
+            .text_color(t.label)
+            .debug_selector(|| "restart-request".into())
+            .child(LABEL),
+        Some(t.sunk),
+        press::KeyRoute::Bind(bind),
+        move |_, _, cx| {
+            ux::gone::update(&weak, cx, |_, cx| cx.emit(ComposerEvent::Key(Action::RestartRequest)));
+        },
+    );
+    match c.hint_label(bind) {
+        Some(key) => press::tip(button, format!("{LABEL}  {key}")),
+        None => button,
+    }
 }
 
 /// The width of `text` in the bar's small text, as the text system shapes it, in points at 100%.
@@ -1542,6 +1611,7 @@ mod tests {
     #[test]
     fn the_chip_pickers_list_the_choices_with_the_current_one_on() {
         let c = Choices {
+            persistent: false,
             models: vec!["@smol".into(), "@fast".into(), "opus-5".into()],
             roles: 2,
             thinking: vec!["off".into(), "high".into()],
@@ -1569,9 +1639,13 @@ mod tests {
                 "anthropic/claude-opus-5-5".into(),
             ],
             roles: 2,
-            thinking: vec!["low".into(), "high".into()],
+            thinking: vec!["low".into(), "high".into(), "persistent".into()],
             modes: vec!["ask".into()],
+            persistent: false,
         };
+        assert_eq!(chip_items(&c, Chip::Thinking, "high", 0).len(), 2, "persistent is not listed without support");
+        let offered = Choices { persistent: true, ..c.clone() };
+        assert_eq!(chip_items(&offered, Chip::Thinking, "persistent", 0)[2].label, "persistent");
         let items = chip_items_filtered(&c, Chip::Model, "antigravity/gemini-4-neon", "ANTI neon", 0);
         assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["antigravity/gemini-4-neon"]);
         assert!(items[0].on && items[0].selected && !items[0].separator);
@@ -1612,6 +1686,7 @@ mod tests {
         let mut set = roles::unsaved("fast");
         set.value = Some("a/b".into());
         let rows = ModelRows {
+            persistent: Vec::new(),
             roles: vec![set, roles::unsaved("slow")],
             rows: vec![ModelRow { id: "a/b".into(), kind: ModelKind::Listed }],
             error: None,
@@ -1678,6 +1753,7 @@ mod headless {
                 &ViewCtx { t: &self.t, focused: true, dimmed: false, hints: None },
                 self.view.read(cx),
                 &self.agent,
+                None,
             )
         }
     }

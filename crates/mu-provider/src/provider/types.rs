@@ -49,8 +49,14 @@ pub struct Request<'a> {
     pub tools: &'a [ToolDef],
     pub messages: &'a [Message],
     pub max_tokens: Option<u32>,
-    /// Stable for the whole session; wires use it as a prompt-cache key.
+    /// Session used for prompt-cache routing, normally the conversation's id.
     pub session_id: Option<&'a str>,
+}
+
+impl Request<'_> {
+    pub(super) fn cache_session(&self) -> Option<&str> {
+        self.session_id.filter(|id| !id.is_empty())
+    }
 }
 
 pub enum StreamEvent<'a> {
@@ -73,6 +79,12 @@ pub enum StreamEvent<'a> {
     },
     /// A note for the user about the reply (e.g. the model declined to continue).
     Notice(String),
+    /// The response headers of a successful request arrived.
+    Headers {
+        status: u16,
+    },
+    /// Data arrived that produced no other event; at most once a second.
+    Progress,
     /// Tokens a failed attempt was billed for before it failed; the retry is billed separately.
     FailedAttemptUsage(Usage),
 }
@@ -91,6 +103,9 @@ pub enum ProviderError {
     Fatal(String),
     /// The stream was cut and the failover chain's next model should take over.
     Dropped(String),
+    /// Anthropic stopped after streaming reasoning, with no text or tool calls. Other classifier
+    /// refusals are fatal, not candidates for recovery.
+    ReasoningRefusal,
     Aborted,
 }
 
@@ -102,6 +117,7 @@ impl std::fmt::Display for ProviderError {
             | Self::Overflow(msg)
             | Self::Fatal(msg)
             | Self::Dropped(msg) => f.write_str(msg),
+            Self::ReasoningRefusal => f.write_str("the model refused after reasoning only"),
             Self::Aborted => f.write_str("aborted"),
         }
     }
@@ -112,6 +128,7 @@ impl std::error::Error for ProviderError {}
 /// Turns the bytes of one response stream into events and, at the end, the assistant message.
 pub(crate) trait Decoder {
     fn feed(&mut self, chunk: &[u8], ev: &mut dyn FnMut(StreamEvent)) -> Result<Option<Message>, ProviderError>;
+    fn saw_data(&self) -> bool;
     /// The message when the stream ended without its own end marker, if the content is complete enough.
     fn finish(&mut self) -> Option<Message> {
         None

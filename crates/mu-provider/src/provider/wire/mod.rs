@@ -8,6 +8,7 @@ pub mod openai_responses;
 pub mod usage;
 
 use super::client::Route;
+use super::refusal_dump::RefusalDump;
 use super::sse::SseDecoder;
 use super::types::{Decoder, ProviderError, Request, StreamEvent};
 use mu_base::config::CacheRetention;
@@ -25,7 +26,7 @@ pub trait WireFormat {
     }
     fn body(&self, req: &Request) -> Value;
     /// The stream decoder. It maps in-stream error frames to their retry class itself.
-    fn decoder(&self, req: &Request) -> Box<dyn Decoder>;
+    fn decoder(&self, req: &Request, dump: Option<RefusalDump>) -> Box<dyn Decoder>;
 }
 
 /// The wire for `model` over `route`. A direct anthropic request sends its own body and betas, and

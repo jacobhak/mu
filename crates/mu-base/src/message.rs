@@ -2,6 +2,7 @@ use crate::ask_nudge;
 use crate::events::AgentEvent;
 use crate::models::{Api, ModelSpec, same_origin};
 use crate::tool::ToolOutput;
+use crate::usage_line::{UsageItems, history_extras};
 /// Divides a system prompt into the part every session of a project shares and the part that varies
 /// per run (date, directory, mode), so a wire can cache the first on its own.
 pub const SYSTEM_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
@@ -57,6 +58,11 @@ pub struct Usage {
     pub cache_write: u64,
     pub total_tokens: u64,
     pub cost: Cost,
+    /// How long the request ran, and to its first output; unset where mu did not time it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +479,15 @@ fn starts_turn(m: &Message) -> bool {
     matches!(m, Message::User { content, synthetic: false, .. } if !is_hidden_reminder(&text_of(content)))
 }
 
+/// A prompt someone wrote: not mu's own, a reminder or a delivery of job results or notifications.
+pub(crate) fn is_prompt(m: &Message) -> bool {
+    starts_turn(m) && matches!(m, Message::User { content, .. } if injected_events(&text_of(content)).is_none())
+}
+
+pub(crate) fn is_reminder_message(m: &Message) -> bool {
+    matches!(m, Message::User { content, .. } if ask_nudge::is_reminder(&text_of(content)))
+}
+
 /// The page of stored history that ends before message index `before`: where it starts. It reaches back until the wire
 /// lines of its events are `budget` bytes or more, then on to the user message that began the turn it stopped in, so a
 /// page never starts in the middle of a turn. `size` gives the bytes of a message's events in the caller's wire
@@ -509,6 +524,7 @@ pub fn history_page(
     upto: Option<&str>,
     budget: usize,
     size: impl Fn(&[AgentEvent]) -> usize,
+    usage: UsageItems,
 ) -> (Vec<AgentEvent>, Option<String>) {
     let end = match upto {
         None => messages.len(),
@@ -517,7 +533,8 @@ pub fn history_page(
     let from = page_back(messages, end, budget, size);
     let earlier = entry_before(ids, from);
     let ids = &ids[from.min(ids.len())..end.min(ids.len())];
-    (events_of(&messages[from..end], Some((ids, earlier.as_deref())), Vec::new()), earlier)
+    let page = &messages[from..end];
+    (events_of(page, Some((ids, earlier.as_deref())), history_extras(page, usage)), earlier)
 }
 
 /// Replaces secrets in the text, typed command and result details of a user message or tool result, for what is
@@ -885,9 +902,10 @@ mod estimate_tests {
             details: Some(serde_json::json!({"diff": format!("+{token}"), "note": token})),
         };
         let messages = [prompt.clone(), command, result.clone()];
-        let shown =
-            serde_json::to_string(&history_page(&messages, &["1".into(), "2".into(), "3".into()], None, 1, |_| 1).0)
-                .unwrap();
+        let shown = serde_json::to_string(
+            &history_page(&messages, &["1".into(), "2".into(), "3".into()], None, 1, |_| 1, Default::default()).0,
+        )
+        .unwrap();
         assert!(!shown.contains(&token), "{shown}");
         assert!(shown.contains("[REDACTED:"), "{shown}");
 

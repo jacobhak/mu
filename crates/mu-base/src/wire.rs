@@ -84,10 +84,15 @@ use tokio::sync::{mpsc, oneshot};
 /// 53: the `session_list` and `session_action` host calls (`lifecycle`).
 /// 54: optional post-hello wire stream codec (`codec: "deflate-v1"`) combining structural compact framing and
 /// continuous RFC 7692 raw deflate with a shared preset dictionary.
+/// 55: usage lines; persistent thinking capability on status, `role_table` and `model_rows`;
+/// local handoff; `Withdraw` and `Withdrawn`; request milestones and `RestartRequest`.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 54;
+pub const WIRE: u32 = 55;
+
+pub const HANDOFF_WIRE: u32 = 55;
+pub const REQUEST_WIRE: u32 = 55;
 
 /// First wire that supports post-hello stream codec negotiation (`ClientLine::Hello.codec`).
 pub const CODEC_WIRE: u32 = 54;
@@ -143,6 +148,8 @@ pub fn is_sensitive_client_line(line: &ClientLine) -> bool {
 pub const DEFERRED_TOOLS_WIRE: u32 = 52;
 
 pub const TIMING_WIRE: u32 = 42;
+/// The first wire that reads `AgentEvent::UsageLine` inside a page of events.
+pub const USAGE_WIRE: u32 = 55;
 
 pub const HISTORY_CHECKPOINT_WIRE: u32 = 39;
 pub const HISTORY_CHECKPOINT: &str = "history_checkpoint";
@@ -1254,6 +1261,7 @@ mod tests {
             Command::RefreshTools,
             Command::ReloadContext,
             Command::ReloadConfig,
+            Command::Handoff,
             Command::Exit,
             Command::ListPlans,
             Command::OpenPlan("p".into()),
@@ -1264,6 +1272,8 @@ mod tests {
             Command::FollowUp("f".into()),
             Command::PopQueue,
             Command::Cancel,
+            Command::Withdraw,
+            Command::RestartRequest,
             Command::Stop,
         ];
         for c in cmds {
@@ -1394,6 +1404,8 @@ mod tests {
             AgentEvent::Status(status()),
             AgentEvent::TurnEnd { aborted: true },
             AgentEvent::TurnFailed,
+            AgentEvent::Withdrawn,
+            AgentEvent::Request(crate::request::RequestUpdate::Restarted),
             AgentEvent::Queue(QueueState { steer: vec!["a".into()], follow_up: vec!["b".into()] }),
             AgentEvent::QueuePopped("q".into()),
             AgentEvent::RewindPoints(vec![RewindPoint { id: "e".into(), text: "t".into(), reply: true }]),

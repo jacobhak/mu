@@ -282,6 +282,9 @@ impl Tools {
                 "toolArm": super::arm_payload(self.tool_arm.get())
             });
             p["permissions"] = self.permissions.inherit_json();
+            if let Some(s) = self.plugins.mcp_scope() {
+                p["mcpServers"] = json!(s);
+            }
             if let Some(s) = schema {
                 p["outputSchema"] = s.clone();
             }

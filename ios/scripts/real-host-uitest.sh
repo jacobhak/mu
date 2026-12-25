@@ -22,6 +22,10 @@ elif [[ ${1:-} == --lifecycle ]]; then
     shift
     required="LifecycleUITests testArchiveReadContinueAndAcceptTheOffer"
     set -- LifecycleUITests "$@"
+elif [[ ${1:-} == --request ]]; then
+    shift
+    required="RealHostUITests testStalledRequestCanBeRestartedFromTheComposer"
+    set -- "${required/ /\/}" "$@"
 else
     set -- RealHostUITests "$@"
 fi

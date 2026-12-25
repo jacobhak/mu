@@ -158,12 +158,16 @@ pub struct Snapshot {
     /// The model takes thinking levels; `thinking` is the current one (`off`, `low`, …).
     pub reasoning: bool,
     pub thinking: String,
+    /// The model takes the `persistent` level.
+    pub persistent: bool,
     /// The session's own tool-permission mode (`ask`, `edits`, `yolo`); empty until the agent has reported.
     pub permissions: String,
     /// The agent's active mode, such as `plan`; empty when none is on.
     pub mode: String,
     /// The last turn failed or was aborted and nothing has run since: `/retry` applies.
     pub can_retry: bool,
+    /// An HTTP request is active on this connection, not a tool or a runtime turn.
+    pub request_active: bool,
     /// The session file on the agent's host, once the agent has said.
     pub session_path: String,
     pub session_id: String,
@@ -443,6 +447,7 @@ impl MobileClient {
                 s.control = false;
                 s.approval = None;
                 s.request = None;
+                s.request_active = false;
                 s.running = false;
                 s.status = match result {
                     Ok(()) => "Detached".into(),
@@ -467,7 +472,7 @@ impl MobileClient {
             let load = async {
                 let args = serde_json::json!({
                     "session": path, "upto": null, "budget": mu_front::limits::PAGE_BYTES,
-                    "timings": true, "compact": true,
+                    "timings": true, "compact": true, "usage": true,
                 });
                 let answer = lifecycle::host_call(&host, mu_front::host::history::HISTORY_PAGE, args).await?;
                 Ok(serde_json::from_value::<mu_front::host::history::Page>(answer)?)

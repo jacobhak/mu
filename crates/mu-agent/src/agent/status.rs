@@ -111,7 +111,7 @@ impl Agent {
     /// are for gateway models only.
     fn reasoning_capable(&self) -> bool {
         let m = &self.model.model;
-        if m.native {
+        if m.native || m.takes_persistent() {
             return !matches!(m.thinking.mode, ThinkingMode::None | ThinkingMode::Gateway);
         }
         pricing::reasoning(&m.id).unwrap_or(true)
@@ -138,7 +138,8 @@ impl Agent {
             model_id: self.model.model.id.clone(),
             model_name: if none { "no model".into() } else { pricing::display_name(&self.model.model.id) },
             reasoning: !none && self.reasoning_capable(),
-            thinking: self.model.live_thinking.get().as_str().into(),
+            thinking: self.model.live_thinking.get().effective(self.model.model.takes_persistent()).as_str().into(),
+            persistent: self.model.model.takes_persistent(),
             subscription: self.on_chatgpt_plan()
                 || (!self.quota_idle() && self.costs.quota.borrow().is_subscription(&self.quota_key())),
             native: self.model.model.native,
@@ -303,6 +304,7 @@ impl Agent {
     /// Native models pause quota polling. The gateway plugin's price list is read only once a gateway model
     /// is in use, so a native-only session never starts the gateway.
     pub(super) fn sync_model_state(&mut self) {
+        self.model.live_persistent.set(self.model.model.takes_persistent());
         {
             let mut quota = self.costs.quota.borrow_mut();
             let key = self.quota_key();

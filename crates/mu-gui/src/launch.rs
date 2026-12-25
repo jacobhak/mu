@@ -287,7 +287,7 @@ pub fn host_link(mu: &Mu) -> Link {
 
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
 pub fn link_to(mu: &Mu, id: &str) -> Link {
-    Link::new(&mu.home, format!("{} attach --stdio {}", shell_quote(&mu.bin.to_string_lossy()), shell_quote(id)), None)
+    Link::to_agent(&mu.home, &mu.bin, id)
 }
 
 fn shell_quote(s: &str) -> String {
@@ -374,6 +374,17 @@ impl Started {
         Self::update(path, |ids| {
             if !ids.iter().any(|i| i == id) {
                 ids.push(id.to_string());
+            }
+        })
+    }
+
+    /// Follows an owned agent across a session change without taking ownership of another agent.
+    pub fn moved(path: &Path, old: &str, new: &str) -> std::io::Result<()> {
+        Self::update(path, |ids| {
+            let ours = ids.iter().any(|id| id == old);
+            ids.retain(|id| id != old);
+            if ours && !ids.iter().any(|id| id == new) {
+                ids.push(new.to_string());
             }
         })
     }
@@ -541,8 +552,8 @@ mod tests {
     fn the_link_quotes_a_binary_path_with_spaces_and_runs_attach_stdio() {
         let home = Home::from_env();
         let l = link_to(&Mu::with_bin("/Applications/Mu App/mu", &home), "abc");
-        assert_eq!(l.command, "'/Applications/Mu App/mu' attach --stdio abc");
-        assert_eq!(link_to(&Mu::with_bin("mu", &home), "abc").command, "mu attach --stdio abc");
+        assert_eq!(l.command, "'/Applications/Mu App/mu' attach --stdio 'abc'");
+        assert_eq!(link_to(&Mu::with_bin("mu", &home), "abc").command, "'mu' attach --stdio 'abc'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 

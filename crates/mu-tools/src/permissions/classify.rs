@@ -17,10 +17,15 @@ pub(super) struct Call {
     pub bash_dir: PathBuf,
 }
 
-/// The subjects of one call; `Err(())` when the arguments do not fit the tool, which is the tool's
-/// own error to report. A tool declares whether it only reads, may change things, or is judged from
-/// its arguments.
-pub(super) fn classify(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Call, ()> {
+pub(super) enum CallError {
+    /// The tool will report arguments that do not fit it.
+    Args,
+    Refused(&'static str),
+}
+
+/// The subjects of one call. A tool declares whether it only reads, may change things, or is judged
+/// from its arguments.
+pub(super) fn classify(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Call, CallError> {
     let access = tools.access(name);
     if access == Access::ByArgs
         && let Some(call) = by_args(tools, gate, name, args)?
@@ -83,10 +88,10 @@ impl Tools {
 }
 
 /// The file and shell tools, judged from their arguments; `None` for a name that is not one of them.
-fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Option<Call>, ()> {
+fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Option<Call>, CallError> {
     let mut call = Call { subjects: Vec::new(), bash: None, bash_dir: tools.cwd.clone() };
     if name == "bash" {
-        let Some(cmd) = args["command"].as_str() else { return Err(()) };
+        let Some(cmd) = args["command"].as_str() else { return Err(CallError::Args) };
         let pty = args["pty"].as_bool() == Some(true);
         let dir = tools.bash_dir(args["cwd"].as_str(), pty, args["async"].as_bool() == Some(true));
         let analysis = analyze(cmd);
@@ -134,7 +139,7 @@ fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Optio
         return Ok(Some(call));
     }
     if name == "write" {
-        let a: crate::tools::write::Args = serde_json::from_value(args.clone()).map_err(|_| ())?;
+        let a: crate::tools::write::Args = serde_json::from_value(args.clone()).map_err(|_| CallError::Args)?;
         for raw in a.paths() {
             call.subjects.push(match tools.resolve(&raw) {
                 Ok(r) if r.scheme.is_some() => Subject::new(name, raw, Capability::ReadProject),
@@ -145,7 +150,7 @@ fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Optio
         return Ok(Some(call));
     }
     if name == "edit" {
-        let a: crate::tools::edit::Args = serde_json::from_value(args.clone()).map_err(|_| ())?;
+        let a: crate::tools::edit::Args = serde_json::from_value(args.clone()).map_err(|_| CallError::Args)?;
         let targets = a.targets(tools).unwrap_or_default();
         call.subjects.extend(targets.into_iter().map(|target| edit_subject(gate, target)));
         if call.subjects.is_empty() {
@@ -154,13 +159,33 @@ fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Optio
         }
         return Ok(Some(call));
     }
-    if matches!(name, "read" | "grep" | "glob") {
-        let raw = match name {
-            "read" => {
-                let a: crate::tools::read::Args = serde_json::from_value(args.clone()).map_err(|_| ())?;
-                tools.read_file(a.path()).path
+    let read = if name == "read" {
+        Some(serde_json::from_value::<crate::tools::read::Args>(args.clone()).map_err(|_| CallError::Args)?)
+    } else {
+        None
+    };
+    if let Some(url) = read.as_ref().and_then(crate::tools::read::Args::git_url) {
+        use crate::tools::git::Reach;
+        let mut subject = match tools.git_reach(url) {
+            Some(Reach::Report(root)) => {
+                gate.check_git_report(&root).map_err(CallError::Refused)?;
+                gate.read_subject(name, &root)
             }
-            _ => args["path"].as_str().unwrap_or(".").to_string(),
+            Some(Reach::Entry(p)) => gate.read_subject(name, &p),
+            // The tool refuses it, so there is nothing to disclose.
+            None => Subject::new(name, url, Capability::ReadProject),
+        };
+        subject.also.push(url.to_string());
+        if let Some(authored) = args["path"].as_str().filter(|&p| p != url) {
+            subject.also.push(authored.to_string());
+        }
+        call.subjects.push(subject);
+        return Ok(Some(call));
+    }
+    if matches!(name, "read" | "grep" | "glob") {
+        let raw = match read {
+            Some(a) => tools.read_file(a.path()).path,
+            None => args["path"].as_str().unwrap_or(".").to_string(),
         };
         call.subjects.push(match tools.resolve(&raw) {
             Ok(r) if r.scheme.is_some() => Subject::new(name, raw, Capability::ReadProject),
@@ -171,7 +196,7 @@ fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Optio
     }
     if name == "present" {
         // Each item is a read of its file; the pictures a report embeds are judged when the tool runs.
-        let a: crate::tools::present::Args = serde_json::from_value(args.clone()).map_err(|_| ())?;
+        let a: crate::tools::present::Args = serde_json::from_value(args.clone()).map_err(|_| CallError::Args)?;
         for raw in a.paths() {
             call.subjects.push(match tools.resolve_read(&raw) {
                 Ok(r) if r.scheme.is_some() => Subject::new("read", raw, Capability::ReadProject),
@@ -182,7 +207,7 @@ fn by_args(tools: &Tools, gate: &Gate, name: &str, args: &Value) -> Result<Optio
         return Ok(Some(call));
     }
     if name == "set_cwd" {
-        let raw = args["path"].as_str().ok_or(())?;
+        let raw = args["path"].as_str().ok_or(CallError::Args)?;
         // The tool's own rule applies in every mode; a target outside the project root is also a write there.
         call.subjects.push(Subject::new(name, raw, Capability::ReadProject));
         if let Ok(target) = tools.set_cwd_target(raw)

@@ -186,6 +186,7 @@ impl Sample {
             failover: failover.collect(),
             roles,
             wait_threshold: self.threshold.clone(),
+            persistent: Vec::new(),
         }
     }
 

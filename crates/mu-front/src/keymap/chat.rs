@@ -3,6 +3,7 @@
 binds! {
     QUEUE = "chat", "queue", ["ctrl+q"];
     ABORT = "chat", "abort", ["esc"];
+    RESTART_REQUEST = "chat", "restart_request", ["f5", "alt+r"];
     POP_QUEUE = "chat", "pop_queue", ["shift+up"];
     CYCLE_THINKING = "chat", "cycle_thinking", ["shift+tab"];
     TOGGLE_THINKING = "chat", "toggle_thinking", ["ctrl+t"];

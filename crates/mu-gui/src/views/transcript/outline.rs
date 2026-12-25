@@ -186,7 +186,8 @@ impl Node {
         // The retry notice can wrap differently as the clock advances.
         let left = v.retry_countdown().filter(|(block, _)| *block == id).map(|(_, left)| left);
         let mut node = Self::new(What::Entry(id, e.generation, left));
-        node.row = Some(row);
+        // Usage describes a reply; it isn't a separate stop when browsing and copying the transcript.
+        node.row = (!matches!(e.block, Block::Usage { .. })).then_some(row);
         node.own.push(id);
         node.prompt = matches!(&e.block, Block::UserPrompt { .. });
         node.required = required;

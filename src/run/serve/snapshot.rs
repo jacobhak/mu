@@ -1,7 +1,9 @@
 use mu_base::catchup::Catchup;
 use mu_base::events::AgentEvent;
+use mu_base::usage_line::UsageItems;
 use mu_base::wire::{
-    DEFERRED_TOOLS_WIRE, SnapshotPage, TIMING_WIRE, compact_tools, conversation_size, events_size, without_image_data,
+    DEFERRED_TOOLS_WIRE, REQUEST_WIRE, SnapshotPage, TIMING_WIRE, USAGE_WIRE, compact_tools, conversation_size,
+    events_size, without_image_data,
 };
 use mu_session::session::format;
 use serde_json::Value;
@@ -32,27 +34,32 @@ struct Held {
 }
 
 impl Pages {
-    pub(super) fn attach(catchup: &Catchup, path: Option<&Path>, wire: u32) -> (Self, Value) {
+    pub(super) fn attach(catchup: &Catchup, path: Option<&Path>, wire: u32, usage: UsageItems) -> (Self, Value) {
         let timings = wire >= TIMING_WIRE;
+        // A page is read whole, so an older peer must not find an event it cannot name in it.
+        let usage = if wire >= USAGE_WIRE { usage } else { UsageItems::default() };
         let compact = wire >= DEFERRED_TOOLS_WIRE;
         let size = if compact { conversation_size } else { events_size };
         let (mut history, earlier) = match (path, catchup.turn_base()) {
             (None, _) | (_, Some(None)) => (Vec::new(), None),
             (Some(path), base) => if timings {
-                format::timed_history_page(path, base.flatten(), PAGE_BYTES, size)
+                format::timed_history_page(path, base.flatten(), PAGE_BYTES, size, usage)
             } else {
-                format::history_page(path, base.flatten(), PAGE_BYTES, size)
+                format::history_page(path, base.flatten(), PAGE_BYTES, size, usage)
             }
             .unwrap_or_default(),
         };
         history.iter_mut().for_each(without_image_data);
         let mut blocks = catchup.snapshot_blocks(history);
-        if !timings {
-            blocks.retain_mut(|block| {
-                block.retain(|e| !matches!(e, AgentEvent::Timing(_)));
-                !block.is_empty()
+        blocks.retain_mut(|block| {
+            block.retain(|e| match e {
+                AgentEvent::Timing(_) => timings,
+                AgentEvent::UsageLine { .. } => wire >= USAGE_WIRE,
+                AgentEvent::Request(_) => wire >= REQUEST_WIRE,
+                _ => true,
             });
-        }
+            !block.is_empty()
+        });
         let tools = if compact { defer_tools(&mut blocks) } else { HashMap::new() };
         Self::paginate(sized(blocks), earlier, compact, tools)
     }
@@ -233,7 +240,7 @@ mod tests {
         for _ in 0..PAGE_BLOCKS {
             catchup.event(AgentEvent::Notice("progress".into()));
         }
-        let (pages, latest) = Pages::attach(&catchup, None, TIMING_WIRE);
+        let (pages, latest) = Pages::attach(&catchup, None, TIMING_WIRE, Default::default());
         let page: SnapshotPage = serde_json::from_value(latest).unwrap();
         assert_eq!(catchup.turn_started_ms(), Some(100));
         assert!(matches!(page.blocks.last().unwrap().as_slice(), [AgentEvent::Notice(_)]));
@@ -245,12 +252,28 @@ mod tests {
         assert!(
             matches!(older.blocks[1].last(), Some(AgentEvent::Timing(Timing::Tool { id, duration_ms: None, .. })) if id == "second")
         );
-        let (legacy, latest) = Pages::attach(&catchup, None, TIMING_WIRE - 1);
+        let (legacy, latest) = Pages::attach(&catchup, None, TIMING_WIRE - 1, Default::default());
         assert!(!latest.to_string().contains("Timing"));
         assert!(legacy.0.older.values().all(|page| !page.to_string().contains("Timing")));
         catchup.event(AgentEvent::TurnEnd { aborted: false });
         assert_eq!(catchup.turn_started_ms(), None);
-        assert_eq!(Pages::attach(&catchup, None, TIMING_WIRE).1["blocks"], serde_json::json!([]));
+        assert_eq!(Pages::attach(&catchup, None, TIMING_WIRE, Default::default()).1["blocks"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn request_restart_markers_only_reach_snapshots_that_can_decode_them() {
+        use mu_base::request::RequestUpdate;
+        let mut catchup = Catchup::new();
+        catchup.event(AgentEvent::TurnMark { leaf: None });
+        catchup.event(AgentEvent::Request(RequestUpdate::Restarted));
+        for wire in [REQUEST_WIRE - 1, REQUEST_WIRE] {
+            let (_, latest) = Pages::attach(&catchup, None, wire, Default::default());
+            let page: SnapshotPage = serde_json::from_value(latest).unwrap();
+            assert_eq!(
+                page.blocks.iter().flatten().any(|e| matches!(e, AgentEvent::Request(RequestUpdate::Restarted))),
+                wire >= REQUEST_WIRE
+            );
+        }
     }
 
     #[test]
@@ -276,7 +299,7 @@ mod tests {
         }
         catchup.event(AgentEvent::Text("the answer".into()));
 
-        let (pages, mut data) = Pages::attach(&catchup, None, DEFERRED_TOOLS_WIRE);
+        let (pages, mut data) = Pages::attach(&catchup, None, DEFERRED_TOOLS_WIRE, Default::default());
         let (mut prompts, mut answers, mut results, mut read) = (0, 0, 0, 0);
         loop {
             read += 1;
@@ -304,7 +327,7 @@ mod tests {
         assert!(read <= 2, "{read} pages for one question and its answer");
 
         // A peer that does not know the stubs still gets the outputs themselves.
-        let (legacy, latest) = Pages::attach(&catchup, None, DEFERRED_TOOLS_WIRE - 1);
+        let (legacy, latest) = Pages::attach(&catchup, None, DEFERRED_TOOLS_WIRE - 1, Default::default());
         let previous = legacy.read(&serde_json::json!({"upto": latest["earlier"]})).unwrap();
         assert!(previous.to_string().contains(&output(59)));
     }

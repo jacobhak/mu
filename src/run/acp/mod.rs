@@ -48,6 +48,7 @@ pub fn run(model: Option<String>, thinking: Option<Thinking>, permissions: Optio
 struct Advertised {
     model: String,
     thinking: String,
+    persistent: bool,
     mode: Option<String>,
 }
 
@@ -123,7 +124,7 @@ impl Session {
             &self.providers,
             &self.models,
             &self.advertised.model,
-            &self.advertised.thinking,
+            (&self.advertised.thinking, self.advertised.persistent),
             self.advertised.mode.as_deref(),
         )
     }
@@ -134,7 +135,7 @@ impl Session {
             &self.providers,
             &self.models,
             &self.advertised.model,
-            &self.advertised.thinking,
+            (&self.advertised.thinking, self.advertised.persistent),
             self.advertised.mode.as_deref(),
         )
     }
@@ -818,13 +819,15 @@ impl Server {
                     }
                 }
             }
-            "thinking" => match Thinking::parse(value) {
-                Some(t) => Command::SetThinking(t),
-                None => {
-                    reply.fail(err_msg(ErrorCode::INVALID_PARAMS, format!("unknown thinking level {value}")));
-                    return;
+            "thinking" => {
+                match Thinking::parse(value).filter(|t| *t != Thinking::Persistent || s.advertised.persistent) {
+                    Some(t) => Command::SetThinking(t),
+                    None => {
+                        reply.fail(err_msg(ErrorCode::INVALID_PARAMS, format!("unknown thinking level {value}")));
+                        return;
+                    }
                 }
-            },
+            }
             "mode" => {
                 if !modes(&s.ctx).iter().any(|m| m.0 == value) {
                     reply.fail(err_msg(ErrorCode::INVALID_PARAMS, format!("unknown mode {value}")));
@@ -1112,8 +1115,12 @@ impl Server {
                 if !s.models.contains(&st.model_id) {
                     s.models.push(st.model_id.clone());
                 }
-                let cur =
-                    Advertised { model: st.model_id.clone(), thinking: st.thinking.clone(), mode: st.mode.clone() };
+                let cur = Advertised {
+                    model: st.model_id.clone(),
+                    thinking: st.thinking.clone(),
+                    persistent: st.persistent,
+                    mode: st.mode.clone(),
+                };
                 let changed = s.advertised != cur;
                 let mode_changed = s.advertised.mode != cur.mode;
                 let satisfied = s.pending_cfg.as_ref().is_some_and(|p| match p.config.as_str() {
@@ -1353,8 +1360,12 @@ impl Server {
                 if !s.models.contains(&st.model_id) {
                     s.models.push(st.model_id.clone());
                 }
-                let cur =
-                    Advertised { model: st.model_id.clone(), thinking: st.thinking.clone(), mode: st.mode.clone() };
+                let cur = Advertised {
+                    model: st.model_id.clone(),
+                    thinking: st.thinking.clone(),
+                    persistent: st.persistent,
+                    mode: st.mode.clone(),
+                };
                 let changed = s.advertised != cur;
                 let satisfied = s.pending_cfg.as_ref().is_some_and(|p| match p.config.as_str() {
                     "model" => cur.model == p.value || s.advertised.model != cur.model,
@@ -1796,7 +1807,7 @@ async fn open_session(
         streamed: false,
         pending_cfg: None,
         models,
-        advertised: Advertised { model: st.model_id, thinking: st.thinking, mode: st.mode },
+        advertised: Advertised { model: st.model_id, thinking: st.thinking, persistent: st.persistent, mode: st.mode },
         providers: providers.clone(),
         used: st.context_tokens,
         title: st.title,

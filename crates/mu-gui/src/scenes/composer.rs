@@ -39,6 +39,8 @@ struct Spec {
     commands: bool,
     running: bool,
     queue: bool,
+    /// The model takes `persistent`, which is the level chosen.
+    persistent: bool,
 }
 
 pub fn scenes() -> Vec<Scene> {
@@ -47,6 +49,14 @@ pub fn scenes() -> Vec<Scene> {
         Scene { area: "Composer", name: "typed", width: 480.0, height: 120.0, light: true, build: typed },
         Scene { area: "Composer", name: "grown", width: 480.0, height: 320.0, light: false, build: grown },
         Scene { area: "Composer", name: "slash menu", width: 480.0, height: 200.0, light: false, build: slash_menu },
+        Scene {
+            area: "Composer",
+            name: "handoff command",
+            width: 480.0,
+            height: 200.0,
+            light: false,
+            build: handoff_command,
+        },
         Scene {
             area: "Composer",
             name: "paste token and image",
@@ -88,6 +98,14 @@ pub fn scenes() -> Vec<Scene> {
         Scene { area: "Composer", name: "mode picker", width: 480.0, height: 200.0, light: false, build: mode_picker },
         Scene {
             area: "Composer",
+            name: "thinking picker persistent",
+            width: 480.0,
+            height: 280.0,
+            light: false,
+            build: thinking_picker,
+        },
+        Scene {
+            area: "Composer",
             name: "Session bar PR badge",
             width: 760.0,
             height: 460.0,
@@ -112,7 +130,8 @@ fn bar_row(t: &Theme, w: &mut Window, cx: &mut App, label: &'static str, pr: Opt
         v.set_pr(pr, cx);
         v.set_compact(compact);
     });
-    let bar = session_bar(&ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }, view.read(cx), &agent);
+    let bar =
+        session_bar(&ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }, view.read(cx), &agent, None);
     div().flex().flex_col().gap(pt(metrics::GRID)).child(small(t).text_color(t.tertiary).child(label)).child(bar)
 }
 
@@ -154,6 +173,10 @@ fn grown(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
 
 fn slash_menu(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
     show(t, w, cx, Spec { text: "/m", commands: true, ..Spec::default() })
+}
+
+fn handoff_command(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { text: "/handoff ", commands: true, ..Spec::default() })
 }
 
 fn paste(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
@@ -201,6 +224,10 @@ fn mode_picker(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
     show(t, w, cx, Spec { chip: Some(Chip::Mode), ..Spec::default() })
 }
 
+fn thinking_picker(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    show(t, w, cx, Spec { chip: Some(Chip::Thinking), persistent: true, ..Spec::default() })
+}
+
 /// The composer in the state `spec` describes, as the session shows it in a tile.
 fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement {
     let agent = agent(&spec);
@@ -231,17 +258,27 @@ fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement 
         v.open_chip(spec.chip, cx);
     });
     // A tile gives the composer its height and its room above for the pickers: the scene does the same.
-    let el =
-        render_composer(&ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }, view.read(cx), &agent);
+    let el = render_composer(
+        &ViewCtx { t, focused: true, dimmed: false, hints: super::hints() },
+        view.read(cx),
+        &agent,
+        None,
+    );
     div().size_full().flex().flex_col().justify_end().child(el).into_any_element()
 }
 
 /// The session the composer reads: a model, git counts, some context used, and the queue or a running turn.
 fn agent(spec: &Spec) -> AgentView {
     let mut agent = fixtures::view(Vec::new());
-    agent.status.model_id = "anthropic/haiku-5.5".into();
-    agent.status.model_name = "Haiku 5.5".into();
-    agent.status.thinking = "high".into();
+    let (id, name, thinking) = if spec.persistent {
+        ("codex/gpt-6.3-astra", "GPT-6.3 Astra", "persistent")
+    } else {
+        ("anthropic/haiku-5.5", "Haiku 5.5", "high")
+    };
+    agent.status.model_id = id.into();
+    agent.status.model_name = name.into();
+    agent.status.thinking = thinking.into();
+    agent.status.persistent = spec.persistent;
     agent.status.permissions = PermissionMode::Ask;
     agent.status.context_window = 1_000_000;
     agent.status.context_tokens = Some(410_000);
@@ -265,8 +302,9 @@ fn choices() -> Choices {
     Choices {
         models: ["@smol", "@fast", "anthropic/opus-5", "anthropic/haiku-5.5"].map(String::from).to_vec(),
         roles: 2,
-        thinking: ["off", "low", "medium", "high"].map(String::from).to_vec(),
+        thinking: mu_base::models::Thinking::NAMES.map(String::from).to_vec(),
         modes: ["ask", "edits", "yolo"].map(String::from).to_vec(),
+        persistent: false,
     }
 }
 
@@ -274,13 +312,14 @@ fn commands(spec: &Spec) -> Vec<Entry> {
     if !spec.commands {
         return vec![];
     }
-    [("model", "switch model"), ("mcp", "MCP servers"), ("memory", "memory history")]
+    let handoff = mu_front::commands::find("handoff").expect("built-in handoff command");
+    [("model", "switch model"), ("mcp", "MCP servers"), ("memory", "memory history"), (handoff.name, handoff.desc)]
         .into_iter()
         .map(|(name, desc)| Entry {
             name: name.into(),
             desc: desc.into(),
-            needs_arg: false,
-            args: vec![],
+            needs_arg: name == handoff.name,
+            args: if name == handoff.name { vec!["--local".into()] } else { vec![] },
             arg_descs: vec![],
             paths: false,
             sub: vec![],

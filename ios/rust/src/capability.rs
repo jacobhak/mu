@@ -492,6 +492,7 @@ fn classify_wire_command(cmd: &Command) -> &'static str {
         | Command::ExitMode
         | Command::Resume(_)
         | Command::Fork
+        | Command::Handoff
         | Command::ListRewind
         | Command::Rewind(_)
         | Command::Rename(_)
@@ -511,6 +512,8 @@ fn classify_wire_command(cmd: &Command) -> &'static str {
         | Command::TakeNewestQueued(_)
         | Command::AcceptQueuedDraft(_)
         | Command::Cancel
+        | Command::Withdraw
+        | Command::RestartRequest
         | Command::Stop
         | Command::Bash { .. }
         | Command::From { .. } => "supported",

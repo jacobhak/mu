@@ -101,8 +101,16 @@ pub fn thought_text_and_tool_reply(thought: &str, text: &str, id: &str, name: &s
     events.iter().map(|(name, data)| format!("event: {name}\ndata: {data}\n\n")).collect()
 }
 
-/// A fake model API on a port of its own, answering each request with `say(body)` as a server-sent stream.
-fn serve(say: Say) -> String {
+fn write_events(sock: &mut std::net::TcpStream, body: &str, len: usize) -> std::io::Result<()> {
+    write!(
+        sock,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}"
+    )
+}
+
+/// A fake model API on a port of its own, answering each request as a server-sent stream.
+fn serve(say: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static) -> String {
+    let say = Arc::new(say);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port for the fake model");
     let base = format!("http://{}", listener.local_addr().expect("its address"));
     std::thread::spawn(move || {
@@ -131,12 +139,7 @@ fn serve(say: Say) -> String {
                         break;
                     }
                 }
-                let body = say(&String::from_utf8_lossy(&buf));
-                let out = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(out.as_bytes());
+                say(&String::from_utf8_lossy(&buf), &mut sock);
             });
         }
     });
@@ -175,6 +178,13 @@ const VARS: [&str; 9] =
 impl Env {
     /// `config` is the text of `config.toml`; `say` answers the fake model.
     pub fn new(config: &str, say: Say) -> Self {
+        Self::streaming(config, move |request, sock| {
+            let events = say(request);
+            let _ = write_events(sock, &events, events.len());
+        })
+    }
+
+    fn streaming(config: &str, say: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static) -> Self {
         let turn = ENV.write().unwrap_or_else(|e| e.into_inner());
         let mu = mu_bin();
         let home = mu_testutil::tmp();

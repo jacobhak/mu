@@ -125,6 +125,7 @@ fn facts() -> Facts {
         error: None,
     };
     let roles = RoleTable {
+        persistent: Vec::new(),
         set: "main".into(),
         path: PathBuf::from("models.toml"),
         roles: vec![

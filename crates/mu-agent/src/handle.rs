@@ -1,7 +1,7 @@
 //! A front end's handle on a running agent: commands in, events out, and the task. `build_agent` is
 //! the one place an agent is wired up.
 
-use crate::agent::{Agent, AgentInit, DeliverFn, RunConfig};
+use crate::agent::{Agent, AgentInit, DeliverFn, Rendered, RunConfig};
 use mu_base::events::{AgentEvent, Command};
 use mu_base::message::UserInput;
 use mu_base::models::{ModelSpec, Thinking};
@@ -76,10 +76,9 @@ impl AgentHandle {
     }
 }
 
-/// Builds an agent for `cwd` and spawns it on the current `LocalSet`.
-pub fn build_agent(s: AgentSetup, cwd: PathBuf, mode: Mode) -> AgentHandle {
+/// An agent with the features of `mode` that decide what it sends.
+fn wire(s: AgentSetup, cwd: PathBuf, mode: Mode) -> (Agent, UnboundedReceiver<AgentEvent>) {
     let (events, ev) = unbounded_channel();
-    let (cmd, cmd_rx) = unbounded_channel();
     let mut agent = Agent::new(AgentInit {
         providers: s.providers,
         plugins: s.plugins,
@@ -92,11 +91,24 @@ pub fn build_agent(s: AgentSetup, cwd: PathBuf, mode: Mode) -> AgentHandle {
         run: s.run,
     });
     agent.set_output_schema(s.output_schema);
-    let mut wake = None;
     if mode != Mode::Headless {
         agent.enable_jobs();
         agent.enable_lifecycle();
     }
+    (agent, ev)
+}
+
+/// What the first request of a fresh session in `cwd` would send. Nothing is saved or sent to a model.
+pub async fn render_fresh(s: AgentSetup, cwd: PathBuf, mode: Mode) -> Rendered {
+    let (mut agent, _events) = wire(s, cwd, mode);
+    agent.render_fresh().await
+}
+
+/// Builds an agent for `cwd` and spawns it on the current `LocalSet`.
+pub fn build_agent(s: AgentSetup, cwd: PathBuf, mode: Mode) -> AgentHandle {
+    let (cmd, cmd_rx) = unbounded_channel();
+    let (mut agent, ev) = wire(s, cwd, mode);
+    let mut wake = None;
     if mode == Mode::Tui {
         wake = agent.enable_notify();
         agent.watch_git(GIT_POLL);
