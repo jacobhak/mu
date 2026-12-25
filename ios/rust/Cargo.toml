@@ -53,3 +53,6 @@ debug = 0
 # sccache cannot cache incremental builds; disabling it shares Rust artifacts across CI slots and offload runs.
 incremental = false
 codegen-units = 64
+
+[profile.dev.package."*"]
+codegen-units = 16
