@@ -14,16 +14,18 @@ use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus, Timin
 use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, PermissionMode};
+use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
-    AgentLine, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role as WireRole, SNAPSHOT_PAGE, SNAPSHOT_WIRE,
-    SnapshotPage, WIRE, WireCommand, WireEvent, decode_line, hello_range, negotiate_wire, to_line,
+    AgentLine, CODEC_V1, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role as WireRole, SNAPSHOT_PAGE,
+    SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand, WireEvent, decode_line, hello_range, negotiate_codec,
+    negotiate_wire, to_line,
 };
 use mu_front::block::parts::skill_call;
 use mu_front::host::schedule::{self, Request as ScheduleRequest, Row as ScheduleRow};
 use mu_front::host::sessions::{Spend, SubagentRef, TREE_COST, TreeArgs};
 use mu_front::host::work_inspection::{CHILD_TRANSCRIPT, CHILD_TRANSCRIPT_WIRE, ChildArgs};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
@@ -400,6 +402,7 @@ where
             history: History::Recent(0),
             snapshot: true,
             history_checkpoint: None,
+            codec: Some(CODEC_V1.into()),
         };
         let mut line = to_line(&hello).into_bytes();
         line.push(b'\n');
@@ -475,12 +478,13 @@ async fn drive(
     max_frame: usize,
     hello_wait: Duration,
 ) -> Result<Ended, Failure> {
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = Lines::new(reader, max_frame);
+    let (reader, writer) = tokio::io::split(stream);
+    let mut lines = WireReader::new(reader, max_frame);
+    let mut writer = WireWriter::new(writer);
 
     model.begin_connection();
 
-    let answer = match serving(tokio::time::timeout(hello_wait, lines.next()), actions, model, state).await {
+    let answer = match serving(tokio::time::timeout(hello_wait, lines.next_frame()), actions, model, state).await {
         Wait::Done(answer) => answer,
         Wait::Closed => return Ok(Ended::Done),
         Wait::Suspend => {
@@ -492,23 +496,30 @@ async fn drive(
         .map_err(|_| Failure::Lost(anyhow!("no agent answered within {}s", hello_wait.as_secs())))?
         .map_err(|e| Failure::Lost(anyhow::Error::new(e).context("reading from the agent")))?
     {
-        Frame::Line(l) => l,
-        Frame::Oversized => return Err(Failure::Fatal(anyhow!("the agent's first line is too large"))),
-        Frame::Eof => return Err(Failure::Lost(anyhow!("the stream ended before an agent answered"))),
+        ReadFrame::Value(v) => v,
+        ReadFrame::Bad(_) => return Err(Failure::Fatal(anyhow!("the stream is not from a mu agent"))),
+        ReadFrame::Oversized => return Err(Failure::Fatal(anyhow!("the agent's first line is too large"))),
+        ReadFrame::Eof => return Err(Failure::Lost(anyhow!("the stream ended before an agent answered"))),
     };
-    match decode(&first) {
-        Some(AgentLine::Hello { wire, min_wire, host, .. }) => {
+    let use_deflate = match decode_value(first) {
+        Some(AgentLine::Hello { wire, min_wire, host, codec, .. }) => {
             let (min, max) = hello_range(wire, min_wire);
             let wire = negotiate_wire(min, max, CLIENT_MIN, WIRE).map_err(|m| Failure::Fatal(anyhow!("{m}")))?;
+            let use_deflate = negotiate_codec(wire, codec.as_deref()).as_deref() == Some(CODEC_V1);
             let token = host["process_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
             model.hello(wire, token);
             if let Some(cwd) = host["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
                 model.cwd = cwd.to_owned();
             }
+            use_deflate
         }
         Some(AgentLine::Busy { .. }) => return Err(Failure::Busy),
         Some(AgentLine::Error(e)) => return Err(Failure::Fatal(anyhow!("the agent refused the connection: {e}"))),
         _ => return Err(Failure::Fatal(anyhow!("the stream is not from a mu agent"))),
+    };
+    if use_deflate {
+        lines.enable_deflate_v1(Direction::AgentToClient);
+        writer.enable_deflate_v1();
     }
     model.connected = true;
     model.publish(state);
@@ -520,13 +531,13 @@ async fn drive(
 
     loop {
         tokio::select! {
-            frame = lines.next() => {
+            frame = lines.next_frame() => {
                 let was_ready = model.ready;
                 match frame.context("reading from the agent").map_err(Failure::Lost)? {
-                    Frame::Eof => return Err(Failure::Lost(anyhow!("connection lost"))),
-                    Frame::Oversized => model.skipped_oversized(),
-                    Frame::Line(l) if l.is_empty() => {}
-                    Frame::Line(l) => match decode(&l) {
+                    ReadFrame::Eof => return Err(Failure::Lost(anyhow!("connection lost"))),
+                    ReadFrame::Oversized => model.skipped_oversized(),
+                    ReadFrame::Bad(_) => model.unreadable(),
+                    ReadFrame::Value(v) => match decode_value(v) {
                         Some(AgentLine::HostReply { id, result }) => {
                             if let Some((_, reply)) = model.schedule_request.take_if(|(pending, _)| *pending == id) {
                                 let rows = result.and_then(|rows| serde_json::from_value(rows)
@@ -563,7 +574,7 @@ async fn drive(
                     if let Some(line) = model.request_spend() {
                         send(&mut writer, &line).await.map_err(Failure::Lost)?;
                     }
-                    if !was_ready || !lines.has_line_buffered() {
+                    if !was_ready || !lines.has_buffered() {
                         model.publish(state);
                     }
                 }
@@ -593,80 +604,19 @@ async fn drive(
     }
 }
 
-async fn send<W: AsyncWrite + Unpin>(w: &mut W, line: &ClientLine) -> Result<()> {
-    let mut text = Zeroizing::new(to_line(line));
-    text.push('\n');
-    tokio::time::timeout(WRITE_WAIT, async {
-        w.write_all(text.as_bytes()).await?;
-        w.flush().await
-    })
-    .await
-    .map_err(|_| anyhow!("writing to the agent timed out"))?
-    .context("writing to the agent")
+async fn send<W: AsyncWrite + Unpin>(w: &mut WireWriter<W>, line: &ClientLine) -> Result<()> {
+    tokio::time::timeout(WRITE_WAIT, w.send_client_line(line))
+        .await
+        .map_err(|_| anyhow!("writing to the agent timed out"))?
+        .context("writing to the agent")
 }
 
-/// `None`: not JSON or malformed. A variant this build lacks reads as an ignored `Pushed`.
-fn decode(line: &[u8]) -> Option<AgentLine> {
-    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+/// `None`: malformed. A variant this build lacks reads as an ignored `Pushed`.
+fn decode_value(value: serde_json::Value) -> Option<AgentLine> {
     match decode_line::<AgentLine>(value) {
         Decoded::Line(l) => Some(l),
         Decoded::Unknown => Some(AgentLine::Pushed { name: String::new(), data: serde_json::Value::Null }),
         Decoded::Malformed(_) => None,
-    }
-}
-
-enum Frame {
-    Line(Vec<u8>),
-    Oversized,
-    Eof,
-}
-
-/// Newline-delimited reads that never hold more than `max` bytes of one line. Cancel safe: state lives here.
-struct Lines<R> {
-    reader: BufReader<R>,
-    buf: Vec<u8>,
-    skipping: bool,
-    max: usize,
-}
-
-impl<R: AsyncRead + Unpin> Lines<R> {
-    fn new(reader: R, max: usize) -> Self {
-        Self { reader: BufReader::new(reader), buf: Vec::new(), skipping: false, max }
-    }
-
-    fn has_line_buffered(&self) -> bool {
-        self.reader.buffer().contains(&b'\n')
-    }
-
-    async fn next(&mut self) -> std::io::Result<Frame> {
-        loop {
-            let avail = self.reader.fill_buf().await?;
-            if avail.is_empty() {
-                return Ok(Frame::Eof);
-            }
-            if let Some(end) = avail.iter().position(|b| *b == b'\n') {
-                let frame = if self.skipping || self.buf.len() + end > self.max {
-                    Frame::Oversized
-                } else {
-                    self.buf.extend_from_slice(&avail[..end]);
-                    Frame::Line(std::mem::take(&mut self.buf))
-                };
-                self.buf.clear();
-                self.skipping = false;
-                self.reader.consume(end + 1);
-                return Ok(frame);
-            }
-            let n = avail.len();
-            if !self.skipping {
-                if self.buf.len() + n > self.max {
-                    self.skipping = true;
-                    self.buf.clear();
-                } else {
-                    self.buf.extend_from_slice(avail);
-                }
-            }
-            self.reader.consume(n);
-        }
     }
 }
 
@@ -2595,6 +2545,7 @@ fn clip(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use mu_base::permissions::SecretRequest;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
     mod pty;
@@ -2648,7 +2599,8 @@ mod tests {
         /// A hello at `wire` from the agent process `token`; `None` and `""` say nothing about the process.
         async fn hello_as(&mut self, wire: u32, token: Option<&str>) {
             let host = token.map_or_else(|| serde_json::json!({}), |t| serde_json::json!({ "process_token": t }));
-            self.send(AgentLine::Hello { wire, min_wire: Some(MIN_WIRE), version: "test".into(), host }).await;
+            self.send(AgentLine::Hello { wire, min_wire: Some(MIN_WIRE), version: "test".into(), host, codec: None })
+                .await;
         }
 
         /// The catch-up of an idle session that this client controls.
@@ -3310,9 +3262,70 @@ mod tests {
     async fn refuses_a_peer_without_a_common_wire() {
         let mut rig = Rig::start(false).await;
         rig.agent
-            .send(AgentLine::Hello { wire: 3, min_wire: Some(3), version: "old".into(), host: serde_json::json!({}) })
+            .send(AgentLine::Hello {
+                wire: 3,
+                min_wire: Some(3),
+                version: "old".into(),
+                host: serde_json::json!({}),
+                codec: None,
+            })
             .await;
         assert!(within(rig.done).await.unwrap().unwrap_err().to_string().contains("behind"));
+    }
+
+    #[tokio::test]
+    async fn negotiates_deflate_v1_codec_and_exchanges_compressed_events_and_commands() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let mut agent_in = WireReader::new(sr, 4 * 1024 * 1024);
+        let mut agent_out = WireWriter::new(sw);
+
+        let (actions_tx, mut actions_rx) = mpsc::channel(16);
+        let (state_tx, mut state_rx) = watch::channel(Snapshot::default());
+        let mut model = Model::new();
+        let driver = tokio::spawn(async move {
+            drive(client_io, &mut actions_rx, &state_tx, &mut model, 4 * 1024 * 1024, Duration::from_secs(5)).await
+        });
+
+        // `drive` expects the client hello to be sent before calling it; reply with a plain-JSON agent hello
+        // negotiating `deflate-v1`, then switch both ends to compressed framing.
+        agent_out
+            .send_line(&AgentLine::Hello {
+                wire: WIRE,
+                min_wire: Some(MIN_WIRE),
+                version: "test".into(),
+                host: json!({"cwd": "/work"}),
+                codec: Some(CODEC_V1.into()),
+            })
+            .await
+            .unwrap();
+        agent_out.enable_deflate_v1();
+        agent_in.enable_deflate_v1(Direction::ClientToAgent);
+
+        agent_out
+            .send_line(&AgentLine::Event(WireEvent::Event(AgentEvent::Role { control: true, controller: None })))
+            .await
+            .unwrap();
+        agent_out.send_line(&AgentLine::Event(WireEvent::CaughtUp)).await.unwrap();
+        agent_out
+            .send_line(&AgentLine::Event(WireEvent::Event(AgentEvent::Text("compressed hello".into()))))
+            .await
+            .unwrap();
+        agent_out.send_line(&AgentLine::Event(WireEvent::Event(AgentEvent::BlockEnd))).await.unwrap();
+
+        within(async {
+            while !state_rx.borrow().rows.iter().any(|r| r.text.contains("compressed hello")) {
+                state_rx.changed().await.unwrap();
+            }
+        })
+        .await;
+
+        drop(actions_tx);
+        let ReadFrame::Value(v) = within(agent_in.next_frame()).await.unwrap() else {
+            panic!("expected compressed detach")
+        };
+        assert!(matches!(serde_json::from_value::<ClientLine>(v).unwrap(), ClientLine::Detach));
+        assert!(matches!(within(driver).await.unwrap(), Ok(Ended::Done)));
     }
 
     #[tokio::test]
@@ -3580,7 +3593,7 @@ mod tests {
             AgentLine::Event(WireEvent::Event(AgentEvent::QueueTaken { id: u64::MAX, input: Some(near_limit) }));
         let frame = to_line(&taken);
         assert!(frame.len() <= MAX_FRAME);
-        model.agent_line(decode(frame.as_bytes()).unwrap()).unwrap();
+        model.agent_line(decode_value(serde_json::from_slice(frame.as_bytes()).unwrap()).unwrap()).unwrap();
         assert_eq!(model.snapshot().restored_drafts[0].pasted, [crate::PasteRange { start: 0, end }]);
 
         let mut escaped = pasted_input("\u{1b}".repeat(300 << 10));

@@ -146,6 +146,7 @@ mod tests {
             min_wire: None,
             version: "test".into(),
             host: serde_json::to_value(HostInfo { profile, ..Default::default() }).unwrap(),
+            codec: None,
         };
         format!(
             "IFS= read -r hello; case $hello in *'\"host_only\":true'*) ;; *) exit 1;; esac; printf '%s\\n' {};",

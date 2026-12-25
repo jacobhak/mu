@@ -2242,7 +2242,7 @@ impl Workspace {
             "home": HOME, "profile_home": format!("{HOME}/.mu"), "tmp": "/tmp", "cwd": cwd, "profile": "demo",
             "process_token": token,
         });
-        to_line(&AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "demo".into(), host })
+        to_line(&AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "demo".into(), host, codec: None })
     }
 
     async fn host_stream(&self, lines: &mut Lines, out: &Out, cwd: &str) -> Result<()> {

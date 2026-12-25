@@ -24,6 +24,7 @@ fn usage_is_operable_by_keyboard_and_shows_a_sessionless_hosts_usage(cx: &mut Te
         min_wire: None,
         version: "test".into(),
         host: encode(&HostInfo::default()),
+        codec: None,
     });
     let reply = |id| {
         to_line(&AgentLine::HostReply {
@@ -1321,6 +1322,7 @@ fn a_tile_stays_a_controller_when_another_connection_joins(cx: &mut TestAppConte
         history: History::None,
         snapshot: false,
         history_checkpoint: None,
+        codec: None,
     };
     let line = to_line(&hello) + "\n";
     other.stdin.as_mut().expect("its stdin").write_all(line.as_bytes()).expect("the hello");
@@ -2158,7 +2160,7 @@ while IFS= read -r ignored; do :; done
     );
     let host = json!({"home": "/tmp", "profile_home": "/tmp", "tmp": "/tmp", "cwd": "/tmp"});
     let line = |message| to_line(&message) + "\n";
-    write("hello", &line(AgentLine::Hello { wire: WIRE, min_wire: None, version: "test".into(), host }));
+    write("hello", &line(AgentLine::Hello { wire: WIRE, min_wire: None, version: "test".into(), host, codec: None }));
     write("settle", &line(AgentLine::HostReply { id: u64::MAX - 1, result: Err("no such call".into()) }));
     for (file, text) in [("replay-first", "original history"), ("replay-again", "history from reconnect")] {
         let prompt = WireEvent::Event(AgentEvent::user_prompt(text));

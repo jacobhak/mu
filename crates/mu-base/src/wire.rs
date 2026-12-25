@@ -1,4 +1,5 @@
-//! The agent <-> front end protocol as lines of JSON, for a front end that is not in the agent's process.
+//! The agent <-> front end protocol as JSON messages (plain lines, or negotiated `deflate-v1` frames after the hello),
+//! for a front end that is not in the agent's process.
 //!
 //! In one process the two talk through `Command` and `AgentEvent`. Both are serialisable except for the
 //! five events that carry an in-process reply handle; across a wire those become a request with an id on
@@ -6,6 +7,9 @@
 //! (next to the UI) convert, so neither the agent's tools nor the UI's handlers change.
 //!
 //! Not `mu-provider`'s `provider/wire`, which is about model APIs.
+
+pub mod codec;
+pub mod stream;
 
 use crate::events::{ActionChoice, AgentEvent, Answer, AskQuestion, Command, PtyInput, QueueState, ReviewRequest};
 use crate::image;
@@ -78,10 +82,63 @@ use tokio::sync::{mpsc, oneshot};
 /// 51: `pasted` on a user input, the byte ranges the host may move to a file.
 /// 52: deferred tool results on snapshots and compact `history_page` requests.
 /// 53: the `session_list` and `session_action` host calls (`lifecycle`).
+/// 54: optional post-hello wire stream codec (`codec: "deflate-v1"`) combining structural compact framing and
+/// continuous RFC 7692 raw deflate with a shared preset dictionary.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 53;
+pub const WIRE: u32 = 54;
+
+/// First wire that supports post-hello stream codec negotiation (`ClientLine::Hello.codec`).
+pub const CODEC_WIRE: u32 = 54;
+
+/// Streaming compact-frame + RFC 7692 raw-deflate codec name negotiated in `Hello`.
+pub const CODEC_V1: &str = "deflate-v1";
+
+/// Negotiates the post-hello stream codec for a connection settled at `wire`.
+/// Returns `None` (plain JSON lines) when `wire < CODEC_WIRE` or the peer did not offer a known codec.
+pub fn negotiate_codec(wire: u32, requested: Option<&str>) -> Option<String> {
+    (wire >= CODEC_WIRE && requested == Some(CODEC_V1)).then(|| CODEC_V1.to_owned())
+}
+
+/// Removes any `codec` field from a JSON `ClientLine::Hello` so a line-framed tunnel stays plain NDJSON
+/// (the outer connection already compresses the tunnel frames).
+pub fn strip_hello_codec(line: String) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return line;
+    };
+    if let Some(hello) = v.get_mut("hello").and_then(serde_json::Value::as_object_mut)
+        && hello.remove("codec").is_some()
+    {
+        return v.to_string();
+    }
+    line
+}
+
+/// Whether a client wire line may carry a secret (credential, OAuth redirect, or unlock key)
+/// that must bypass reusable buffers and deflate compression history.
+pub fn is_sensitive_client_line(line: &ClientLine) -> bool {
+    match line {
+        ClientLine::Command(WireCommand::Approval {
+            decision: ApprovalDecision::Allow { secret: Some(_), .. },
+            ..
+        }) => true,
+        ClientLine::Host { call, .. } => matches!(
+            call.as_str(),
+            "state_unlock"
+                | "save_key"
+                | "check_key"
+                | "custom_save"
+                | "custom_probe"
+                | "gateway_login_input"
+                | "chatgpt_paste"
+                | "mcp_login_paste"
+                | "mcp_add"
+                | "mcp_edit"
+        ),
+        _ => false,
+    }
+}
 
 pub const DEFERRED_TOOLS_WIRE: u32 = 52;
 
@@ -317,6 +374,9 @@ pub enum ClientLine {
         /// completed catch-up. Older agents ignore this and send the usual history.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         history_checkpoint: Option<String>,
+        /// Optional post-hello wire stream codec (`CODEC_V1`). Older peers ignore this and stay on JSON lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
     },
     Command(WireCommand),
     /// Ordered user input (`Prompt`, `FollowUp`, `Steer`, or `Interrupt`). The hello's nonempty `client`
@@ -333,9 +393,10 @@ pub enum ClientLine {
     },
     /// Leave the agent running and close the connection.
     Detach,
-    /// Opens a byte-for-byte tunnel to the agent of `session` that runs on the same host (a session taken
-    /// over from a `-p` run): what the client sends as `TunnelLine` goes to that agent's socket, and what
-    /// the agent writes comes back as `AgentLine::TunnelLine`. The tunnel's lines do not enter the turn log.
+    /// Opens a line-framed tunnel to the agent of `session` that runs on the same host (a session taken
+    /// over from a `-p` run): what the client sends as `TunnelLine` goes to that agent's socket (with any
+    /// hello codec stripped so the tunnel stays line-framed), and what the agent writes comes back as
+    /// `AgentLine::TunnelLine`. The tunnel's lines do not enter the turn log.
     TunnelOpen {
         id: u64,
         session: String,
@@ -363,6 +424,9 @@ pub enum AgentLine {
         version: String,
         /// What the client needs to know about the host (`HostInfo`, in the UI crate's terms).
         host: serde_json::Value,
+        /// Negotiated post-hello wire stream codec (`CODEC_V1`); absent means plain JSON lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
     },
     Event(WireEvent),
     /// Whether the running agent enqueued this message or already accepted its ID.
@@ -691,8 +755,10 @@ impl AgentAdapter {
                 WireEvent::PtyOpen { id, tool }
             }
             mut ev => {
-                if let AgentEvent::ToolEnd { id, .. } = &ev {
+                if let AgentEvent::ToolEnd { id, output, .. } = &mut ev {
                     self.parked.retain(|_, p| !matches!(p, Parked::Pty { tool, .. } if tool == id));
+                    // `FileChange` holds full before/after file contents for in-process ACP diffs; no wire client reads it.
+                    output.changes.clear();
                 }
                 event_inputs(&mut ev, &Carry::inline(&Home::from_env()));
                 WireEvent::Event(ev)
@@ -1080,6 +1146,42 @@ mod tests {
     }
 
     #[test]
+    fn tool_end_drops_file_changes_on_the_wire() {
+        let mut agent = AgentAdapter::new();
+        let ev = AgentEvent::ToolEnd {
+            id: "e1".into(),
+            name: "edit".into(),
+            output: ToolOutput {
+                text: "Edited a.rs".into(),
+                is_error: false,
+                display: Some("-old\n+new\n".into()),
+                details: None,
+                meta: None,
+                images: vec![],
+                changes: vec![FileChange {
+                    path: "/repo/a.rs".into(),
+                    old: Some("old\n".repeat(1000)),
+                    new: Some("new\n".repeat(1000)),
+                }],
+            },
+        };
+        let wire = agent.event(ev);
+        let WireEvent::Event(AgentEvent::ToolEnd { output, .. }) = through(&wire) else {
+            panic!("expected ToolEnd");
+        };
+        assert!(output.changes.is_empty(), "FileChange is ACP-only and must not cross the wire");
+        assert_eq!(output.display.as_deref(), Some("-old\n+new\n"));
+    }
+
+    #[test]
+    fn codec_negotiation_requires_codec_wire_and_known_name() {
+        assert_eq!(negotiate_codec(CODEC_WIRE, Some(CODEC_V1)).as_deref(), Some(CODEC_V1));
+        assert_eq!(negotiate_codec(CODEC_WIRE - 1, Some(CODEC_V1)), None);
+        assert_eq!(negotiate_codec(CODEC_WIRE, Some("unknown")), None);
+        assert_eq!(negotiate_codec(CODEC_WIRE, None), None);
+    }
+
+    #[test]
     fn a_hello_without_min_wire_speaks_one_wire() {
         let old: ClientLine = from_line(r#"{"hello":{"wire":26,"version":"1"}}"#).unwrap();
         let ClientLine::Hello { wire, min_wire, .. } = old else { panic!() };
@@ -1275,7 +1377,7 @@ mod tests {
                     details: Some(json!({"a": 1})),
                     meta: None,
                     images: vec![],
-                    changes: vec![FileChange { path: "/a".into(), old: None, new: Some("n".into()) }],
+                    changes: vec![],
                 },
             },
             AgentEvent::Retry { attempt: 2, max_attempts: 5, delay: Duration::from_millis(1500), reason: "r".into() },

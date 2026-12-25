@@ -376,7 +376,7 @@ async fn script(
     });
     // The scripted host keeps no lifecycle state, so its host calls present a wire that predates it.
     let wire = if host_only { mu_base::lifecycle::LIFECYCLE_WIRE - 1 } else { WIRE };
-    let hello = AgentLine::Hello { wire, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
+    let hello = AgentLine::Hello { wire, min_wire: Some(MIN_WIRE), version: "smoke".into(), host, codec: None };
     send(handle, channel, to_line(&hello)).await?;
     if host_only {
         loop {
@@ -416,7 +416,7 @@ async fn echo_script(
         "home": "/home/smoke", "profile_home": "/home/smoke/.mu", "tmp": "/tmp", "cwd": "/home/smoke/work",
         "profile": null,
     });
-    let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
+    let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host, codec: None };
     send(handle, channel, to_line(&hello)).await?;
     send(handle, channel, status(name, "Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     send(handle, channel, event_line(WireEvent::Event(AgentEvent::Role { control: true, controller: None }))).await?;
@@ -497,7 +497,7 @@ async fn resume_script(
         "home": "/home/smoke", "profile_home": "/home/smoke/.mu", "tmp": "/tmp", "cwd": "/home/smoke/work",
         "profile": null, "process_token": RESUME_TOKEN,
     });
-    let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
+    let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "smoke".into(), host, codec: None };
     send(handle, channel, to_line(&hello)).await?;
     send(handle, channel, event_line(WireEvent::Event(AgentEvent::Role { control: true, controller: None }))).await?;
     let blocks = history.into_iter().map(|text| vec![AgentEvent::user_prompt(text)]).collect();
@@ -633,7 +633,13 @@ async fn legacy_script(
         "home": "/home/smoke", "profile_home": "/home/smoke/.mu", "tmp": "/tmp", "cwd": "/home/smoke/work",
         "profile": null, "process_token": RESUME_TOKEN,
     });
-    let hello = AgentLine::Hello { wire: SNAPSHOT_WIRE - 1, min_wire: Some(MIN_WIRE), version: "smoke".into(), host };
+    let hello = AgentLine::Hello {
+        wire: SNAPSHOT_WIRE - 1,
+        min_wire: Some(MIN_WIRE),
+        version: "smoke".into(),
+        host,
+        codec: None,
+    };
     send(handle, channel, to_line(&hello)).await?;
     send(handle, channel, status(name, "Sonnet", "anthropic/claude-sonnet-5-5", "medium")).await?;
     let controller = mu_base::live::ClientInfo { host: "desk".into(), since: 1, client_id: None, observer: false };

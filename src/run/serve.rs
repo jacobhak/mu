@@ -3,8 +3,9 @@
 //!
 //! The socket sits beside the session's owner record (`<profile home>/run/<session id>.sock`, mode 0600) and
 //! there is no network listener: reaching a remote agent is `ssh host mu attach --stdio ID` or
-//! `kubectl exec -i pod -- mu attach --stdio ID`, a raw pipe to this socket. Every line is plain JSON, so the
-//! stream is as private as the pipe that carries it (see docs/remote.md). A connection starts with the
+//! `kubectl exec -i pod -- mu attach --stdio ID`, a raw pipe to this socket. The stream is unencrypted (plain
+//! JSON lines, or negotiated `deflate-v1` frames after the hello), so it is as private as the pipe that carries
+//! it (see docs/remote.md). A connection starts with the
 //! client's hello (the wire number, so a mismatch gets a readable answer, who the client is, and its role) and
 //! the agent's hello back. Interactive clients feed one command queue. Any connection may answer a request.
 //! The agent keeps running when its connections go away (`mu_base::catchup::Catchup` keeps what a connection
@@ -18,13 +19,15 @@ use mu_base::events::{AgentEvent, Command, LifecycleCall, SubmitCall, Timing};
 use mu_base::lifecycle::{ActionArgs, ActionReply, LIFECYCLE_WIRE, Refusal, SESSION_ACTION, SESSION_CHANGED};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
+use mu_base::wire::codec::is_coalesceable_json;
+use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
-    AgentLine, ClientLine, DEFERRED_TOOLS_WIRE, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History,
-    MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, TIMING_WIRE, WIRE, WireCommand, WireEvent, decode_line,
-    event_line, hello_range, negotiate_wire, to_line,
+    AgentLine, CODEC_V1, ClientLine, DEFERRED_TOOLS_WIRE, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE,
+    History, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, TIMING_WIRE, WIRE, WireCommand, WireEvent,
+    decode_line, event_line, hello_range, negotiate_codec, negotiate_wire, to_line,
 };
 use mu_common::paths;
-use mu_common::rpc::{Framed, Line};
+use mu_common::rpc::MAX_LINE;
 use mu_session::session::format;
 use mu_session::session::lifecycle::Store;
 use mu_session::session::list;
@@ -52,6 +55,10 @@ pub static DETACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// How long the connections get to write what they hold when the agent ends.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// Micro-coalescing window for consecutive live streaming deltas on compressed connections (~1 60Hz frame).
+const STREAM_COALESCE: Duration = Duration::from_millis(16);
+const COALESCE_MAX_BYTES: usize = 4096;
+const BURST_FLUSH_BYTES: usize = 64 * 1024;
 
 pub struct Init {
     pub host: Rc<dyn Host>,
@@ -89,6 +96,7 @@ struct Hello {
     history: History,
     snapshot: bool,
     history_checkpoint: Option<String>,
+    codec: Option<String>,
 }
 
 /// The stored prefix depends on both the file and where the live turn starts.
@@ -574,8 +582,9 @@ impl Server {
         }
     }
 
-    /// A tunnel to the agent of `session`, which runs on this host: its lines go both ways untouched. `out` is
-    /// the connection that opened it.
+    /// A tunnel to the agent of `session`, which runs on this host: its lines go both ways (stripping any
+    /// hello codec so the tunnel stays line-framed while the outer connection compresses it). `out` is the
+    /// connection that opened it.
     fn open_tunnel(&mut self, conn_id: u64, id: u64, session: &str, out: UnboundedSender<String>) {
         let lines_out = out.clone();
         let closed = move |error: Option<String>| {
@@ -594,7 +603,12 @@ impl Server {
             };
             let (read, mut write) = stream.into_split();
             tokio::task::spawn_local(async move {
-                while let Some(line) = to_socket.recv().await {
+                let mut first = true;
+                while let Some(mut line) = to_socket.recv().await {
+                    if first && !line.trim().is_empty() {
+                        first = false;
+                        line = mu_base::wire::strip_hello_codec(line);
+                    }
                     if write.write_all(line.as_bytes()).await.is_err() || write.write_all(b"\n").await.is_err() {
                         return;
                     }
@@ -857,8 +871,13 @@ impl Server {
         if recent.as_ref().is_some_and(|(_, _, retained)| *retained) {
             host["history_retained"] = serde_json::Value::Bool(true);
         }
-        let greeting =
-            AgentLine::Hello { wire: hello.wire, min_wire: Some(MIN_WIRE), version: env!("MU_VERSION").into(), host };
+        let greeting = AgentLine::Hello {
+            wire: hello.wire,
+            min_wire: Some(MIN_WIRE),
+            version: env!("MU_VERSION").into(),
+            host,
+            codec: hello.codec,
+        };
         let _ = conn.writer.send(to_line(&greeting));
         let control = conn.role == Role::Control;
         let controller = if control { None } else { self.controller_info() };
@@ -1322,10 +1341,10 @@ async fn close(conns: Vec<Conn>) {
 /// otherwise it says who the client is. Lines go to the loop; writes come from a channel.
 async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) {
     let (read, mut write) = stream.into_split();
-    let mut lines = Framed::new(BufReader::new(read));
+    let mut lines = WireReader::new(read, MAX_LINE);
     let limit = std::time::Duration::from_secs(10);
-    let hello = tokio::time::timeout(limit, lines.next_line()).await;
-    let Ok(Some(Line::Value(v))) = hello else { return };
+    let hello = tokio::time::timeout(limit, lines.next_frame()).await;
+    let Ok(Ok(ReadFrame::Value(v))) = hello else { return };
     let hello = match serde_json::from_value::<ClientLine>(v) {
         Ok(ClientLine::Hello {
             wire,
@@ -1338,6 +1357,7 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
             history,
             snapshot,
             history_checkpoint,
+            codec,
             ..
         }) => {
             let (client_min, client_max) = hello_range(wire, min_wire);
@@ -1351,6 +1371,7 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
                     history,
                     snapshot: snapshot && wire >= SNAPSHOT_WIRE,
                     history_checkpoint: history_checkpoint.filter(|_| wire >= HISTORY_CHECKPOINT_WIRE),
+                    codec: negotiate_codec(wire, codec.as_deref()),
                 }),
                 Ok(_) => {
                     Err("this is an agent, not a host process: connect to `mu host --stdio` for host calls".to_string())
@@ -1364,7 +1385,10 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
                     // Closing with the client's next bytes unread would reset the connection and could drop the answer.
                     let _ = write.shutdown().await;
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                        while lines.next_line().await.is_some() {}
+                        while matches!(
+                            lines.next_frame().await,
+                            Ok(ReadFrame::Value(_) | ReadFrame::Bad(_) | ReadFrame::Oversized)
+                        ) {}
                     })
                     .await;
                     return;
@@ -1373,23 +1397,73 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
         }
         _ => return,
     };
+    let use_deflate = hello.codec.as_deref() == Some(CODEC_V1);
+    if use_deflate {
+        lines.enable_deflate_v1(Direction::ClientToAgent);
+    }
     let (writer, mut out) = unbounded_channel::<String>();
     let (done, written) = oneshot::channel();
     if inbox.send(Inbox::Joined { id, hello, writer, written }).is_err() {
         return;
     }
     tokio::task::spawn_local(async move {
-        while let Some(line) = out.recv().await {
-            if write.write_all(line.as_bytes()).await.is_err() || write.write_all(b"\n").await.is_err() {
+        let mut wire = WireWriter::new(write);
+        if use_deflate {
+            let Some(first) = out.recv().await else {
+                let _ = wire.shutdown().await;
+                let _ = done.send(());
+                return;
+            };
+            if wire.send_json(&first).await.is_err() {
+                let _ = wire.shutdown().await;
+                let _ = done.send(());
+                return;
+            }
+            wire.enable_deflate_v1();
+        }
+        'send: while let Some(line) = out.recv().await {
+            let mut coalesce = wire.is_compressed() && is_coalesceable_json(&line);
+            wire.queue_json(&line);
+            while wire.pending_bytes() < BURST_FLUSH_BYTES {
+                match out.try_recv() {
+                    Ok(next) => {
+                        coalesce = wire.is_compressed() && is_coalesceable_json(&next);
+                        wire.queue_json(&next);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if coalesce && wire.pending_bytes() < COALESCE_MAX_BYTES {
+                let deadline = tokio::time::Instant::now() + STREAM_COALESCE;
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => break,
+                        next = out.recv() => match next {
+                            Some(next) => {
+                                let keep = is_coalesceable_json(&next);
+                                wire.queue_json(&next);
+                                if !keep || wire.pending_bytes() >= COALESCE_MAX_BYTES {
+                                    break;
+                                }
+                            }
+                            None => {
+                                let _ = wire.flush().await;
+                                break 'send;
+                            }
+                        }
+                    }
+                }
+            }
+            if wire.flush().await.is_err() {
                 break;
             }
         }
-        let _ = write.shutdown().await;
+        let _ = wire.shutdown().await;
         let _ = done.send(());
     });
-    while let Some(next) = lines.next_line().await {
-        match next {
-            Line::Value(v) => match decode_line::<ClientLine>(v) {
+    loop {
+        match lines.next_frame().await {
+            Ok(ReadFrame::Value(v)) => match decode_line::<ClientLine>(v) {
                 Decoded::Line(line) => {
                     if inbox.send(Inbox::Line(id, line)).is_err() {
                         return;
@@ -1398,7 +1472,15 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
                 Decoded::Unknown => {}
                 Decoded::Malformed(e) => eprintln!("mu agent: unreadable line from the client: {e}"),
             },
-            Line::Bad(e) => eprintln!("mu agent: unreadable line from the client: {e}"),
+            Ok(ReadFrame::Bad(e)) => eprintln!("mu agent: unreadable line from the client: {e}"),
+            Ok(ReadFrame::Oversized) => {
+                eprintln!("mu agent: line longer than {} MiB dropped", MAX_LINE >> 20);
+            }
+            Ok(ReadFrame::Eof) => break,
+            Err(e) => {
+                eprintln!("mu agent: unreadable stream from the client: {e}");
+                break;
+            }
         }
     }
     let _ = inbox.send(Inbox::Closed(id));
@@ -1589,6 +1671,7 @@ mod tests {
                     history: History::None,
                     snapshot: false,
                     history_checkpoint: None,
+                    codec: None,
                 };
                 server.join(1, hello, writer, oneshot::channel().1);
                 let job = SubagentStatus {
@@ -1653,6 +1736,7 @@ mod tests {
                     history: History::None,
                     snapshot: false,
                     history_checkpoint: None,
+                    codec: None,
                 };
                 server.join(1, hello, writer, oneshot::channel().1);
                 while reader.try_recv().is_ok() {}
@@ -1701,6 +1785,7 @@ mod tests {
                 history: History::None,
                 snapshot: false,
                 history_checkpoint: None,
+                codec: None,
             };
             server.join(id, hello, writer, oneshot::channel().1);
             reader
@@ -1749,6 +1834,7 @@ mod tests {
                         history: History::None,
                         snapshot: true,
                         history_checkpoint: None,
+                        codec: None,
                     };
                     server.join(id, hello, writer, oneshot::channel().1);
                     while reader.try_recv().is_ok() {}

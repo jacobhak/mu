@@ -5,13 +5,15 @@ use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
-    AgentLine, ClientLine, Decoded, History, MIN_WIRE, Role, WIRE, decode_line, hello_range, negotiate_wire, to_line,
+    AgentLine, CODEC_V1, ClientLine, Decoded, History, MIN_WIRE, Role, WIRE, decode_line, hello_range, negotiate_codec,
+    negotiate_wire,
 };
 use mu_front::host::sessions::{LOCAL_NEW_AGENT_WIRE, NEW_AGENT, StartedLocalAgent};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 
 use crate::{Agent, Host, MobileClient, MobileError, PrLinkRow, failed, ssh};
@@ -254,11 +256,8 @@ pub(crate) async fn observer_call(host: &Host, command: &str, call: &str, args: 
     .map_err(|_| anyhow!("{call} timed out after {}s", CALL_TIMEOUT.as_secs()))?
 }
 
-async fn send<W: AsyncWrite + Unpin>(w: &mut W, line: &ClientLine) -> Result<()> {
-    let mut text = to_line(line);
-    text.push('\n');
-    w.write_all(text.as_bytes()).await.context("writing to the host process")?;
-    w.flush().await.context("writing to the host process")
+async fn send<W: AsyncWrite + Unpin>(w: &mut WireWriter<W>, line: &ClientLine) -> Result<()> {
+    w.send_client_line(line).await.context("writing to the host process")
 }
 
 /// How the hello presents the client: to a host process, or as a non-attending observer of an agent.
@@ -286,8 +285,8 @@ pub(crate) struct PushedLine {
 /// One open host-call stream after its hello: later calls may depend on earlier answers, and the host remembers
 /// what an earlier call listed or started. Never carries a command line, only call names and arguments.
 pub(crate) struct HostLink<S> {
-    lines: tokio::io::Lines<BufReader<tokio::io::Take<tokio::io::ReadHalf<S>>>>,
-    writer: tokio::io::WriteHalf<S>,
+    lines: WireReader<tokio::io::ReadHalf<S>>,
+    writer: WireWriter<tokio::io::WriteHalf<S>>,
     next_id: u64,
     pub(crate) pushed: Vec<PushedLine>,
     /// The stream failed (write, read or close), so it cannot carry another call. A refusal by the host does not.
@@ -300,36 +299,39 @@ pub(crate) struct HostLink<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> HostLink<S> {
     pub(crate) async fn open(stream: S, via: Via) -> Result<Self> {
-        let (reader, mut writer) = tokio::io::split(stream);
-        let mut lines = BufReader::new(reader.take(REPLY_MAX_BYTES)).lines();
+        let (reader, writer) = tokio::io::split(stream);
+        let mut lines = WireReader::new(reader, REPLY_MAX_BYTES as usize);
+        let mut writer = WireWriter::new(writer);
         send(&mut writer, &hello_line(via)).await?;
-        let (version, wire, host) = match Self::read(&mut lines).await? {
-            AgentLine::Hello { wire, min_wire, version, host } => {
+        let (version, wire, host, use_deflate) = match Self::read(&mut lines).await? {
+            AgentLine::Hello { wire, min_wire, version, host, codec } => {
                 let (min, max) = hello_range(wire, min_wire);
                 let wire = negotiate_wire(min, max, MIN_WIRE, WIRE).map_err(|m| anyhow!("{m}"))?;
-                (version, wire, host)
+                let use_deflate = negotiate_codec(wire, codec.as_deref()).as_deref() == Some(CODEC_V1);
+                (version, wire, host, use_deflate)
             }
             AgentLine::Error(e) => bail!("the host process refused the connection: {e}"),
             _ => bail!("the stream is not from a mu host process"),
         };
+        if use_deflate {
+            lines.enable_deflate_v1(Direction::AgentToClient);
+            writer.enable_deflate_v1();
+        }
         Ok(Self { lines, writer, next_id: 1, pushed: Vec::new(), broken: false, version, wire, host })
     }
 
-    async fn read(
-        lines: &mut tokio::io::Lines<BufReader<tokio::io::Take<tokio::io::ReadHalf<S>>>>,
-    ) -> Result<AgentLine> {
-        // The limit is per reply, so a stream that stays open for a whole flow is not cut off.
-        lines.get_mut().get_mut().set_limit(REPLY_MAX_BYTES);
+    async fn read(lines: &mut WireReader<tokio::io::ReadHalf<S>>) -> Result<AgentLine> {
         loop {
-            let line = lines.next_line().await.context("reading from the host process")?;
-            let line = line.ok_or_else(|| anyhow!("the host process closed the connection before answering"))?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let value: Value = serde_json::from_str(&line).context("the host process sent an unreadable line")?;
-            match decode_line::<AgentLine>(value) {
-                Decoded::Line(l) => return Ok(l),
-                Decoded::Unknown | Decoded::Malformed(_) => {}
+            match lines.next_frame().await.context("reading from the host process")? {
+                ReadFrame::Eof => bail!("the host process closed the connection before answering"),
+                ReadFrame::Oversized => {
+                    bail!("the host process sent a reply larger than {} MiB", REPLY_MAX_BYTES >> 20)
+                }
+                ReadFrame::Bad(e) => bail!("the host process sent an unreadable line: {e}"),
+                ReadFrame::Value(value) => match decode_line::<AgentLine>(value) {
+                    Decoded::Line(l) => return Ok(l),
+                    Decoded::Unknown | Decoded::Malformed(_) => {}
+                },
             }
         }
     }
@@ -416,6 +418,7 @@ fn hello_line(via: Via) -> ClientLine {
         history: History::None,
         snapshot: false,
         history_checkpoint: None,
+        codec: Some(CODEC_V1.into()),
     }
 }
 
@@ -582,7 +585,8 @@ impl MobileClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{DuplexStream, duplex};
+    use mu_base::wire::to_line;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 
     #[test]
     fn mobile_listing_is_limited_to_fields_used_by_the_screen() {
@@ -715,6 +719,7 @@ mod tests {
             min_wire: Some(MIN_WIRE),
             version: "t".into(),
             host: json!({}),
+            codec: None,
         });
         let refused = matches!(hello, AgentLine::Error(_));
         w.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await.unwrap();
@@ -755,6 +760,7 @@ mod tests {
             min_wire: Some(MIN_WIRE),
             version: "old".into(),
             host: Value::Null,
+            codec: None,
         };
         let host = tokio::spawn(peer(server, Ok(Value::Null), Some(old)));
         let error = start_with_options(client, options).await.unwrap_err();
@@ -774,6 +780,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_link_negotiates_deflate_v1_codec_and_exchanges_compressed_calls() {
+        let (client, server) = duplex(1 << 16);
+        let peer = tokio::spawn(async move {
+            let (r, w) = tokio::io::split(server);
+            let mut reader = WireReader::new(r, REPLY_MAX_BYTES as usize);
+            let mut writer = WireWriter::new(w);
+            let ReadFrame::Value(v) = reader.next_frame().await.unwrap() else { panic!("no hello") };
+            let ClientLine::Hello { codec, host_only: true, .. } = serde_json::from_value(v).unwrap() else {
+                panic!("not host hello")
+            };
+            assert_eq!(codec.as_deref(), Some(CODEC_V1));
+            writer
+                .send_line(&AgentLine::Hello {
+                    wire: WIRE,
+                    min_wire: Some(MIN_WIRE),
+                    version: "t".into(),
+                    host: json!({}),
+                    codec: Some(CODEC_V1.into()),
+                })
+                .await
+                .unwrap();
+            writer.enable_deflate_v1();
+            reader.enable_deflate_v1(Direction::ClientToAgent);
+            let ReadFrame::Value(v) = reader.next_frame().await.unwrap() else { panic!("no call") };
+            let ClientLine::Host { id, call, .. } = serde_json::from_value(v).unwrap() else { panic!("not host call") };
+            assert_eq!(call, "complete_dirs");
+            writer.send_line(&AgentLine::HostReply { id, result: Ok(json!(["~/code/mu/"])) }).await.unwrap();
+            let ReadFrame::Value(v) = reader.next_frame().await.unwrap() else { panic!("no detach") };
+            assert!(matches!(serde_json::from_value::<ClientLine>(v).unwrap(), ClientLine::Detach));
+        });
+        let value = exchange(client, Via::Host, "complete_dirs", json!("~/c")).await.unwrap();
+        assert_eq!(value, json!(["~/code/mu/"]));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn one_stream_carries_dependent_calls_keeps_pushes_and_survives_a_refused_call() {
         let (client, server) = duplex(1 << 16);
         let peer = tokio::spawn(async move {
@@ -785,6 +827,7 @@ mod tests {
                 min_wire: Some(MIN_WIRE),
                 version: "9.9".into(),
                 host: json!({"profile": "work"}),
+                codec: None,
             };
             w.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await.unwrap();
             let mut seen = Vec::new();
@@ -817,8 +860,13 @@ mod tests {
             let (r, mut w) = tokio::io::split(&mut server);
             let mut lines = BufReader::new(r).lines();
             lines.next_line().await.unwrap().unwrap();
-            let hello =
-                AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "test".into(), host: Value::Null };
+            let hello = AgentLine::Hello {
+                wire: WIRE,
+                min_wire: Some(MIN_WIRE),
+                version: "test".into(),
+                host: Value::Null,
+                codec: None,
+            };
             w.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await.unwrap();
             while let Some(line) = lines.next_line().await.unwrap() {
                 let ClientLine::Host { id, .. } = serde_json::from_str(&line).unwrap() else { break };
@@ -867,7 +915,7 @@ mod tests {
         peer2.await.unwrap();
 
         let (client, server) = duplex(1 << 16);
-        let old = AgentLine::Hello { wire: 1, min_wire: Some(1), version: "old".into(), host: json!({}) };
+        let old = AgentLine::Hello { wire: 1, min_wire: Some(1), version: "old".into(), host: json!({}), codec: None };
         let peer3 = tokio::spawn(peer(server, Ok(Value::Null), Some(old)));
         assert!(exchange(client, Via::Host, "x", Value::Null).await.is_err());
         peer3.await.unwrap();
@@ -931,7 +979,8 @@ mod archive {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use tokio::io::duplex;
+        use mu_base::wire::to_line;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
 
         #[tokio::test]
         async fn the_archive_call_requires_the_negotiated_capability() {
@@ -945,8 +994,13 @@ mod archive {
                         serde_json::from_str::<ClientLine>(&line).unwrap(),
                         ClientLine::Hello { host_only: true, .. }
                     ));
-                    let hello =
-                        AgentLine::Hello { wire, min_wire: Some(MIN_WIRE), version: "test".into(), host: Value::Null };
+                    let hello = AgentLine::Hello {
+                        wire,
+                        min_wire: Some(MIN_WIRE),
+                        version: "test".into(),
+                        host: Value::Null,
+                        codec: None,
+                    };
                     w.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await.unwrap();
                     let mut line = lines.next_line().await.unwrap().unwrap();
                     if has_archive {

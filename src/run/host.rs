@@ -10,14 +10,15 @@
 
 use super::setup::{self, Setup};
 use anyhow::Result;
+use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
-    AgentLine, ClientLine, Decoded, MIN_WIRE, WIRE, decode_line, hello_range, negotiate_wire, to_line,
+    AgentLine, CODEC_V1, ClientLine, Decoded, MIN_WIRE, WIRE, decode_line, hello_range, negotiate_codec,
+    negotiate_wire, to_line,
 };
-use mu_common::rpc::{Framed, Line};
+use mu_common::rpc::MAX_LINE;
 use mu_tools::plugin;
 use mu_tui::host::{Answer, Host, local::LocalHost};
 use std::rc::Rc;
-use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::unbounded_channel;
 
 /// `sources`: also run the configured `[sessions] sources` for the session-list calls. Off by default: a desktop
@@ -48,27 +49,23 @@ pub fn run(sources: bool) -> Result<i32> {
 pub async fn serve<H: Host + 'static>(
     host: Rc<H>,
     input: impl tokio::io::AsyncRead + Unpin,
-    mut output: impl tokio::io::AsyncWrite + Unpin + 'static,
+    output: impl tokio::io::AsyncWrite + Unpin + 'static,
 ) -> i32 {
-    let mut lines = Framed::new(BufReader::new(input));
+    let mut lines = WireReader::new(input, MAX_LINE);
+    let mut wire_out = WireWriter::new(output);
     let (out, mut out_rx) = unbounded_channel::<String>();
     // Replies go through the loop, so everything a call pushed before it ended is sent first.
     let (replies_tx, mut replies) = unbounded_channel::<String>();
-    let writer = tokio::task::spawn_local(async move {
-        while let Some(line) = out_rx.recv().await {
-            if output.write_all(line.as_bytes()).await.is_err() || output.write_all(b"\n").await.is_err() {
-                break;
-            }
-            let _ = output.flush().await;
-        }
-    });
 
-    let negotiated = match lines.next_line().await {
-        Some(Line::Value(v)) => match serde_json::from_value::<ClientLine>(v) {
-            Ok(ClientLine::Hello { wire, min_wire, host_only: true, role, .. }) => {
+    let negotiated = match lines.next_frame().await {
+        Ok(ReadFrame::Value(v)) => match serde_json::from_value::<ClientLine>(v) {
+            Ok(ClientLine::Hello { wire, min_wire, host_only: true, role, codec, .. }) => {
                 let (client_min, client_max) = hello_range(wire, min_wire);
                 negotiate_wire(MIN_WIRE, WIRE, client_min, client_max)
-                    .map(|wire| (wire, role))
+                    .map(|wire| {
+                        let codec = negotiate_codec(wire, codec.as_deref());
+                        (wire, role, codec)
+                    })
                     .map_err(|e| e.to_string().replacen("the agent speaks", "this host process speaks", 1))
             }
             Ok(ClientLine::Hello { .. }) => {
@@ -78,12 +75,10 @@ pub async fn serve<H: Host + 'static>(
         },
         _ => Err("no hello".to_string()),
     };
-    let (wire, role) = match negotiated {
+    let (wire, role, codec) = match negotiated {
         Ok(negotiated) => negotiated,
         Err(why) => {
-            let _ = out.send(to_line(&AgentLine::Error(why)));
-            drop(out);
-            let _ = writer.await;
+            let _ = wire_out.send_line(&AgentLine::Error(why)).await;
             return 1;
         }
     };
@@ -92,16 +87,45 @@ pub async fn serve<H: Host + 'static>(
         min_wire: Some(MIN_WIRE),
         version: env!("MU_VERSION").into(),
         host: serde_json::to_value(host.info()).unwrap_or_default(),
+        codec: codec.clone(),
     };
-    let _ = out.send(to_line(&greeting));
+    if wire_out.send_line(&greeting).await.is_err() {
+        return 0;
+    }
+    if codec.as_deref() == Some(CODEC_V1) {
+        wire_out.enable_deflate_v1();
+        lines.enable_deflate_v1(Direction::ClientToAgent);
+    }
+    const HOST_BATCH_BYTES: usize = 64 * 1024;
+    let writer = tokio::task::spawn_local(async move {
+        while let Some(line) = out_rx.recv().await {
+            wire_out.queue_json(&line);
+            while wire_out.pending_bytes() < HOST_BATCH_BYTES {
+                match out_rx.try_recv() {
+                    Ok(next) => wire_out.queue_json(&next),
+                    Err(_) => break,
+                }
+            }
+            if wire_out.flush().await.is_err() {
+                break;
+            }
+        }
+    });
 
     let mut pushed = host.pushed();
     let mut transfer = super::migration::Transfer::default();
     loop {
         tokio::select! {
-            next = lines.next_line() => match next {
-                None => break,
-                Some(Line::Value(v)) => match decode_line::<ClientLine>(v) {
+            next = lines.next_frame() => match next {
+                Ok(ReadFrame::Eof) => break,
+                Err(e) => {
+                    eprintln!("mu host: unreadable stream from the client: {e}");
+                    break;
+                }
+                Ok(ReadFrame::Oversized) => {
+                    eprintln!("mu host: line longer than {} MiB dropped", MAX_LINE >> 20);
+                }
+                Ok(ReadFrame::Value(v)) => match decode_line::<ClientLine>(v) {
                     Decoded::Line(ClientLine::Detach) => break,
                     Decoded::Line(ClientLine::Host { id, call, args }) => {
                         let reply = move |result| to_line(&AgentLine::HostReply { id, result });
@@ -177,7 +201,7 @@ pub async fn serve<H: Host + 'static>(
                     Decoded::Line(_) | Decoded::Unknown => {}
                     Decoded::Malformed(e) => eprintln!("mu host: unreadable line from the client: {e}"),
                 },
-                Some(Line::Bad(e)) => eprintln!("mu host: unreadable line from the client: {e}"),
+                Ok(ReadFrame::Bad(e)) => eprintln!("mu host: unreadable line from the client: {e}"),
             },
             Some(p) = async { match pushed.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
                 let _ = out.send(to_line(&AgentLine::Pushed { name: p.name, data: p.data }));

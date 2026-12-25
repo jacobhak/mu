@@ -168,6 +168,7 @@ mod tests {
                 min_wire: None,
                 version: "test".into(),
                 host: encode(&HostInfo { profile: home.profile().map(String::from), ..Default::default() }),
+                codec: None,
             };
             let reply = |id, total| {
                 to_line(&AgentLine::HostReply {

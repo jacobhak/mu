@@ -398,7 +398,13 @@ mod tests {
         let (r, mut w) = tokio::io::split(server);
         let mut lines = BufReader::new(r).lines();
         lines.next_line().await.unwrap();
-        let hello = AgentLine::Hello { wire: WIRE, min_wire: Some(MIN_WIRE), version: "t".into(), host: Value::Null };
+        let hello = AgentLine::Hello {
+            wire: WIRE,
+            min_wire: Some(MIN_WIRE),
+            version: "t".into(),
+            host: Value::Null,
+            codec: None,
+        };
         w.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await.unwrap();
         let mut asked = Vec::new();
         while let Ok(Some(line)) = lines.next_line().await {

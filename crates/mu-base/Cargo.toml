@@ -14,6 +14,7 @@ notify.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+flate2.workspace = true
 serde_yaml_ng.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "sync", "time", "net", "fs", "signal"] }
@@ -22,6 +23,7 @@ toml_edit.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 mu-testutil.workspace = true

@@ -1,8 +1,9 @@
 //! The client's half of an attach to a `mu agent` that a `Link` reaches: the shell command of
 //! `mu --attach COMMAND`, or of a take-over's nested client.
 //!
-//! The command's process has stdin and stdout piped: they carry the wire lines (see `mu_base::wire`),
-//! plain JSON behind the hello, so the stream is as private as whatever the command runs over. stderr
+//! The command's process has stdin and stdout piped: they carry the wire stream (see `mu_base::wire`),
+//! plain JSON lines or negotiated `deflate-v1` frames after the hello, unencrypted, so the stream is as
+//! private as whatever the command runs over. stderr
 //! lines are shown as notices. The UI runs as it does in one process, over a `RemoteHost` and the
 //! client adapter. When the connection drops the UI stays up and says so; the command is run again
 //! at once, backing off on repeated loss. The agent's catch-up repaints the conversation. The agent ending and
@@ -16,12 +17,14 @@ use crate::unlock::{self, Calls, Terminal};
 use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command};
 use mu_base::live::ClientInfo;
 use mu_base::message::UserInput;
+use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
-    AgentLine, ClientAdapter, ClientLine, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History, Incoming,
-    MIN_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand, WireMismatch, decode_line, hello_range, negotiate_wire, to_line,
+    AgentLine, CODEC_V1, ClientAdapter, ClientLine, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History,
+    Incoming, MIN_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand, WireMismatch, decode_line, hello_range, negotiate_codec,
+    negotiate_wire,
 };
 use mu_common::paths::Home;
-use mu_common::rpc::{Framed, Line};
+use mu_common::rpc::MAX_LINE;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -215,7 +218,7 @@ async fn connect_with_history(
 ) -> Result<(Conn, HostInfo), Refused> {
     let command = link.describe();
     let mut child = link.process().spawn().map_err(|e| format!("cannot run {command}: {e}"))?;
-    let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         return Err("cannot reach the command's streams".to_string().into());
     };
@@ -233,6 +236,8 @@ async fn connect_with_history(
         }
     });
 
+    let mut wire_in = WireReader::new(stdout, MAX_LINE);
+    let mut wire_out = WireWriter::new(stdin);
     let hello = ClientLine::Hello {
         wire: WIRE,
         min_wire: Some(MIN_WIRE),
@@ -247,37 +252,42 @@ async fn connect_with_history(
         history: join.history,
         snapshot: false,
         history_checkpoint: checkpoint.map(str::to_owned),
+        codec: Some(CODEC_V1.into()),
     };
-    if let Err(e) = stdin.write_all(format!("{}\n", to_line(&hello)).as_bytes()).await {
+    if let Err(e) = wire_out.send_line(&hello).await {
         return Err(ended(&mut child, stderr_task, &seen, format!("{command}: {e}")).await);
     }
-    let mut framed = Framed::new(BufReader::new(stdout));
-    let answer = tokio::time::timeout(HELLO_WAIT, framed.next_line())
+    let answer = tokio::time::timeout(HELLO_WAIT, wire_in.next_frame())
         .await
         .map_err(|_| format!("{command} did not answer within {}s", HELLO_WAIT.as_secs()))?;
     let value = match answer {
-        Some(Line::Value(v)) => v,
+        Ok(ReadFrame::Value(v)) => v,
         _ => {
             let none = format!("{command} ended without an answer from an agent");
             return Err(ended(&mut child, stderr_task, &seen, none).await);
         }
     };
-    let (info, wire, process_token, history_retained) = match serde_json::from_value::<AgentLine>(value) {
-        Ok(AgentLine::Hello { wire, min_wire, host, .. }) => {
+    let (info, wire, process_token, history_retained, use_deflate) = match serde_json::from_value::<AgentLine>(value) {
+        Ok(AgentLine::Hello { wire, min_wire, host, codec, .. }) => {
             let (agent_min, agent_max) = hello_range(wire, min_wire);
             let wire = negotiate_wire(agent_min, agent_max, MIN_WIRE, WIRE).map_err(Refused::Wire)?;
+            let use_deflate = negotiate_codec(wire, codec.as_deref()).as_deref() == Some(CODEC_V1);
             let process_token = host["process_token"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
             let history_retained = wire >= HISTORY_CHECKPOINT_WIRE
                 && checkpoint.is_some_and(|s| !s.is_empty())
                 && host["history_retained"].as_bool() == Some(true);
             let info = serde_json::from_value::<HostInfo>(host)
                 .map_err(|e| format!("the agent's host facts are unreadable: {e}"))?;
-            (info, wire, process_token, history_retained)
+            (info, wire, process_token, history_retained, use_deflate)
         }
         Ok(AgentLine::Busy { host, since }) => return Err(Refused::Busy { host, since }),
         Ok(AgentLine::Error(e)) => return Err(e.into()),
         _ => return Err(format!("{command} is not an agent's stream").into()),
     };
+    if use_deflate {
+        wire_in.enable_deflate_v1(Direction::AgentToClient);
+        wire_out.enable_deflate_v1();
+    }
     {
         let mut k = seen.borrow_mut();
         for l in k.0.drain(..) {
@@ -290,8 +300,8 @@ async fn connect_with_history(
     let broken = notices.clone();
     tokio::task::spawn_local(async move {
         loop {
-            match framed.next_line().await {
-                Some(Line::Value(v)) => {
+            match wire_in.next_frame().await {
+                Ok(ReadFrame::Value(v)) => {
                     // A line of a newer agent that this build lacks is skipped, not a broken stream.
                     if let Decoded::Line(line) = decode_line::<AgentLine>(v)
                         && lines_tx.send(line).is_err()
@@ -299,10 +309,17 @@ async fn connect_with_history(
                         return;
                     }
                 }
-                Some(Line::Bad(e)) => {
+                Ok(ReadFrame::Bad(e)) => {
                     let _ = broken.send(format!("a line of the stream from the agent is unreadable: {e}"));
                 }
-                None => return,
+                Ok(ReadFrame::Oversized) => {
+                    let _ = broken.send(format!("a line of the stream from the agent exceeded {} MiB", MAX_LINE >> 20));
+                }
+                Ok(ReadFrame::Eof) => return,
+                Err(e) => {
+                    let _ = broken.send(format!("the stream from the agent is unreadable: {e}"));
+                    return;
+                }
             }
         }
     });
@@ -314,7 +331,7 @@ async fn connect_with_history(
             if matches!(line, ClientLine::Detach) {
                 marked.set(true);
             }
-            if stdin.write_all(to_line(&line).as_bytes()).await.is_err() || stdin.write_all(b"\n").await.is_err() {
+            if wire_out.send_client_line(&line).await.is_err() {
                 return;
             }
         }
@@ -978,10 +995,17 @@ pub async fn bridge(listener: tokio::net::UnixListener, mut tunnel: Tunnel, sock
     if let Ok(Ok((stream, _))) = tokio::time::timeout(Duration::from_secs(30), listener.accept()).await {
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
+        let mut first = true;
         loop {
             tokio::select! {
                 line = lines.next_line() => match line {
-                    Ok(Some(l)) => tunnel.send(l),
+                    Ok(Some(mut l)) => {
+                        if first && !l.trim().is_empty() {
+                            first = false;
+                            l = mu_base::wire::strip_hello_codec(l);
+                        }
+                        tunnel.send(l);
+                    }
                     _ => break,
                 },
                 from_agent = tunnel.rx.recv() => match from_agent {
@@ -1010,7 +1034,7 @@ fn remove_socket(sock: &Path) {
 mod tests {
     use super::*;
     use crate::host::{Answer as Call, Host};
-    use mu_base::wire::{WireEvent, from_line};
+    use mu_base::wire::{WireEvent, from_line, to_line};
     use serde_json::json;
 
     /// Runs `f` on a current-thread runtime with a `LocalSet`, as a front end does.
@@ -1046,7 +1070,7 @@ mod tests {
 
     fn hello(wire: u32) -> AgentLine {
         let host = json!({"home": "/h", "profile_home": "/p", "tmp": "/t", "cwd": "/work"});
-        AgentLine::Hello { wire, min_wire: None, version: "x".into(), host }
+        AgentLine::Hello { wire, min_wire: None, version: "x".into(), host, codec: None }
     }
 
     /// A link that reads the client's hello, then prints `answer` (a line of JSON) and `then`.
@@ -1348,7 +1372,8 @@ mod tests {
             let e = failed(refused(&link(&hello(MIN_WIRE - 1), "true")).await);
             assert!(e.contains("the agent is behind") && e.contains("update mu on the remote"), "{e}");
 
-            let facts = AgentLine::Hello { wire: WIRE, min_wire: None, version: "x".into(), host: json!(5) };
+            let facts =
+                AgentLine::Hello { wire: WIRE, min_wire: None, version: "x".into(), host: json!(5), codec: None };
             let e = failed(refused(&link(&facts, "true")).await);
             assert!(e.starts_with("the agent's host facts are unreadable"), "{e}");
 
@@ -1439,7 +1464,7 @@ mod tests {
             send(AgentLine::TunnelLine { id: tunnel_id, line: "t".into() });
             send(AgentLine::TunnelClose { id: tunnel_id, error: Some("gone".into()) });
             send(AgentLine::Error("oops".into()));
-            send(AgentLine::Hello { wire: WIRE, min_wire: None, version: "x".into(), host: json!(null) });
+            send(AgentLine::Hello { wire: WIRE, min_wire: None, version: "x".into(), host: json!(null), codec: None });
             send(AgentLine::Event(WireEvent::Detached { reason: "taken".into() }));
             send(notice_line("never"));
 
