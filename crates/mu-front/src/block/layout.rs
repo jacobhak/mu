@@ -50,6 +50,7 @@ impl Block {
             Block::Prose { md, linked } => md.render(cx, *linked),
             Block::Thinking { md, secs } => thinking(md, *secs, cx),
             Block::Notice { text, tone } => notice(text, *tone),
+            Block::Usage { text } => notice(text, NoticeTone::Info),
             Block::Answered { host, answer, .. } => notice(&format!("answered on {host}: {answer}"), NoticeTone::Info),
             Block::Woken { .. } | Block::Todo { .. } => Vec::new(),
             Block::Retry { attempt, max, reason, delay } => {

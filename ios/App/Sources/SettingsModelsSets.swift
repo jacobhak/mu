@@ -37,7 +37,7 @@ private func setSections(_ row: ModelsSetRow, host: SettingsHost, screen: Models
                     screen.reload()
                     return
                 }
-                let editor = makeRoleEditor(host: host, set: table.set, role: role, roles: table.roles)
+                let editor = makeRoleEditor(host: host, table: table, role: role)
                 screen.navigationController?.pushViewController(editor, animated: true)
             }
         })

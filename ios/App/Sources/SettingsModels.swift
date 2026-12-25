@@ -137,7 +137,7 @@ enum ModelsHome {
         }
         var roles = table.roles.map { role in
             ModelsRow(title: "@\(role.name)", detail: roleSummary(role), identifier: "settingsRole-\(role.name)", chevron: true) {
-                push(makeRoleEditor(host: host, set: table.set, role: role, roles: table.roles))
+                push(makeRoleEditor(host: host, table: table, role: role))
             }
         }
         roles.append(ModelsRow(title: "New role…", detail: "A custom role of your own", identifier: "settingsRoleNew") { [weak screen] in
@@ -150,7 +150,7 @@ enum ModelsHome {
                     return
                 }
                 let role = table.roles.first { $0.name == name } ?? modelsUnsavedRole(name: name)
-                push(makeRoleEditor(host: host, set: table.set, role: role, roles: table.roles))
+                push(makeRoleEditor(host: host, table: table, role: role))
             }
         })
         roles.append(ModelsRow(title: "Failover wait threshold", detail: table.waitThreshold, identifier: "settingsThreshold") { [weak screen] in

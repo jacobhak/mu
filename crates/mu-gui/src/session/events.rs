@@ -430,6 +430,11 @@ impl SessionView {
                 });
                 match rows {
                     Ok(rows) => {
+                        if this.draft.is_some() {
+                            let id = &this.agent.status.model_id;
+                            this.agent.status.persistent = rows.persistent.contains(id);
+                            this.settle(window, cx);
+                        }
                         let (listed, opened) = this.composer.update(cx, |c, cx| {
                             c.set_models(&rows);
                             let listed = !c.choices.models.is_empty();
@@ -579,7 +584,8 @@ impl SessionView {
         let caught_up = matches!(e, AgentEvent::Replay(false));
         let replay = matches!(e, AgentEvent::Replay(_) | AgentEvent::ReplayRetained);
         let new_root = matches!(&e, AgentEvent::Status(s) if s.session_path != self.agent.status.session_path);
-        if matches!(e, AgentEvent::Replay(true) | AgentEvent::ReplayRetained) {
+        let cleared = new_root && matches!(&e, AgentEvent::Status(s) if s.session_path.is_none());
+        if cleared || matches!(e, AgentEvent::Replay(true) | AgentEvent::ReplayRetained) {
             self.paging = false;
             self.history_generation += 1;
         }
@@ -587,9 +593,25 @@ impl SessionView {
             *self.transcript.live.borrow_mut() = None;
             self.reply = None;
         }
-        if matches!(e, AgentEvent::Replay(true)) {
-            self.reset_outline();
-            self.child_usage.clear();
+        if cleared {
+            self.agent.clear_conversation();
+            self.apply(Effect::Restarted, window, cx);
+            self.membership = None;
+            self.resume_session = None;
+        }
+        if new_root
+            && !self.agent.catching_up
+            && let AgentEvent::Status(s) = &e
+            && let Some(path) = s.session_path.as_deref()
+            && let Some(old) = self.agent_id()
+            && self.agent.status.session_path.as_deref().is_none_or(|p| mu_base::live::id_of(Path::new(p)) == old)
+        {
+            let id = mu_base::live::id_of(Path::new(path));
+            if old != id {
+                let from = old.to_string();
+                self.set_agent_id(id.clone());
+                cx.emit(SessionEvent::LocalSessionMoved { from, to: id });
+            }
         }
         if matches!(e, AgentEvent::UserPrompt { .. }) {
             self.first_echoed();

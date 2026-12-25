@@ -1,4 +1,5 @@
-//! `mu session list`, `archive` and `unarchive`: which of this profile's sessions are Active or Archived.
+//! `mu session list`, `archive` and `unarchive` (which of this profile's sessions are Active or Archived),
+//! and `handoff`.
 
 use anyhow::Result;
 use mu_base::lifecycle::{
@@ -48,6 +49,32 @@ pub enum Cmd {
         /// Session id (prefix).
         id: String,
     },
+    /// Print a brief of a session to start a fresh one with. The session is only read.
+    Handoff {
+        /// Session id (prefix).
+        id: String,
+        /// Build it from the session file, without a model (the only kind there is).
+        #[arg(long, required = true)]
+        local: bool,
+    },
+}
+
+pub fn handoff(id: &str) -> Result<i32> {
+    let brief = std::env::current_dir()
+        .map_err(anyhow::Error::from)
+        .and_then(|cwd| mu_session::session::handoff::brief(&list::find_id(&cwd, id)?));
+    match brief {
+        Ok(Some(brief)) => print!("{brief}"),
+        Ok(None) => {
+            eprintln!("mu session handoff: no recorded task to hand off");
+            return Ok(1);
+        }
+        Err(e) => {
+            eprintln!("mu session handoff: {e:#}");
+            return Ok(1);
+        }
+    }
+    Ok(0)
 }
 
 #[derive(Clone, Copy)]

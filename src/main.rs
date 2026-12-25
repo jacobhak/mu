@@ -28,6 +28,9 @@ fn dispatch() -> Result<i32> {
     secrets::set_stored_refresh(mu_provider::auth::store::sync_redaction).map_err(anyhow::Error::msg)?;
     cli::docs::register()?;
     let mut cli = Cli::parse();
+    if cli.no_tools && cli.command.is_some() {
+        anyhow::bail!("--no-tools is only available with mu -p");
+    }
     if let Some(p) = &cli.profile {
         // Single-threaded here: no runtime or plugin has started yet.
         unsafe { std::env::set_var("MU_PROFILE", p) };
@@ -82,6 +85,7 @@ fn dispatch() -> Result<i32> {
             }
             run::open(&cli, id.into())
         }
+        Some(Sub::RenderSystem(args)) => run::render::run(&cli, args),
         Some(sub) => subcommand(sub),
     }
 }
@@ -114,6 +118,7 @@ fn subcommand(sub: Sub) -> Result<i32> {
         Sub::Host { sources, .. } => run::host::run(sources),
         Sub::Move { id, destination, from, attach, json } => run::migration::run(from, id, destination, attach, json),
         Sub::Plan { .. } => unreachable!("`mu plan` is routed in dispatch"),
+        Sub::RenderSystem(_) => unreachable!("`mu render-system` is routed in dispatch"),
         Sub::Agent { .. } => unreachable!("`mu agent` is routed in dispatch"),
     }
 }
@@ -139,6 +144,7 @@ fn session(cmd: cli::session::Cmd) -> Result<i32> {
             cli::session::change(&id, change)
         }
         Cmd::Unarchive { id } => cli::session::change(&id, Change::Unarchive),
+        Cmd::Handoff { id, .. } => cli::session::handoff(&id),
         Cmd::Open { .. } => unreachable!("`mu session open` is routed in dispatch"),
     }
 }

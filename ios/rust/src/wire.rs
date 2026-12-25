@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -14,11 +14,12 @@ use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus, Timin
 use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, PermissionMode};
+use mu_base::request::{RequestUpdate, RequestWatch};
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
-    AgentLine, CODEC_V1, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, Role as WireRole, SNAPSHOT_PAGE,
-    SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand, WireEvent, decode_line, hello_range, negotiate_codec,
-    negotiate_wire, to_line,
+    AgentLine, CODEC_V1, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, REQUEST_WIRE, Role as WireRole,
+    SNAPSHOT_PAGE, SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand, WireEvent, decode_line, hello_range,
+    negotiate_codec, negotiate_wire, to_line,
 };
 use mu_front::block::parts::skill_call;
 use mu_front::host::schedule::{self, Request as ScheduleRequest, Row as ScheduleRow};
@@ -76,6 +77,9 @@ pub enum Action {
     /// No replies dismiss the request.
     Respond(u64, Vec<ReplyChoice>),
     Retry,
+    RestartRequest(BranchReply<()>),
+    DebugRequest(BranchReply<()>),
+    ReadRequestLine(oneshot::Sender<Option<String>>),
     /// Stops the running job called so.
     StopJob(String),
     Schedule {
@@ -296,6 +300,10 @@ pub(crate) async fn run_cold(
         match action {
             Action::Suspend => model.link = Link::Paused,
             Action::Resume => model.link = Link::Live,
+            Action::ReadRequestLine(reply) => {
+                let _ = reply.send(None);
+                continue;
+            }
             action => {
                 model.action(action);
             }
@@ -340,6 +348,7 @@ async fn serving<T>(
             action = actions.recv() => match action {
                 None => return Wait::Closed,
                 Some(Action::Suspend) => return Wait::Suspend,
+                Some(Action::ReadRequestLine(reply)) => { let _ = reply.send(None); }
                 Some(action) => {
                     model.action(action);
                     model.publish(state);
@@ -372,6 +381,9 @@ where
             loop {
                 match actions.recv().await {
                     None => break,
+                    Some(Action::ReadRequestLine(reply)) => {
+                        let _ = reply.send(None);
+                    }
                     Some(Action::Resume) => {
                         failures = 0;
                         model.link = Link::Reconnecting { attempt: 0, max: retry.attempts };
@@ -528,15 +540,16 @@ async fn drive(
     spend_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // First tick fires immediately; skip it so we only poll after SPEND_POLL.
     spend_tick.tick().await;
+    let mut snapshot_dirty = false;
 
     loop {
         tokio::select! {
             frame = lines.next_frame() => {
                 let was_ready = model.ready;
-                match frame.context("reading from the agent").map_err(Failure::Lost)? {
+                let changed = match frame.context("reading from the agent").map_err(Failure::Lost)? {
                     ReadFrame::Eof => return Err(Failure::Lost(anyhow!("connection lost"))),
-                    ReadFrame::Oversized => model.skipped_oversized(),
-                    ReadFrame::Bad(_) => model.unreadable(),
+                    ReadFrame::Oversized => { model.skipped_oversized(); true }
+                    ReadFrame::Bad(_) => { model.unreadable(); true }
                     ReadFrame::Value(v) => match decode_value(v) {
                         Some(AgentLine::HostReply { id, result }) => {
                             if let Some((_, reply)) = model.schedule_request.take_if(|(pending, _)| *pending == id) {
@@ -557,6 +570,11 @@ async fn drive(
                             } else if model.snapshot_reply(id, result, state) {
                                 continue;
                             }
+                            true
+                        }
+                        Some(AgentLine::Event(WireEvent::Event(e @ AgentEvent::Request(RequestUpdate::Progress)))) => {
+                            model.event(e);
+                            false
                         }
                         Some(line) => {
                             let (out, flow) = model.agent_line(line).map_err(Failure::Fatal)?;
@@ -566,16 +584,19 @@ async fn drive(
                             if flow == Flow::Done {
                                 return Ok(Ended::Done);
                             }
+                            true
                         }
-                        None => model.unreadable(),
+                        None => { model.unreadable(); true }
                     },
-                }
+                };
+                snapshot_dirty |= changed;
                 if model.ready {
                     if let Some(line) = model.request_spend() {
                         send(&mut writer, &line).await.map_err(Failure::Lost)?;
                     }
-                    if !was_ready || !lines.has_buffered() {
+                    if !was_ready || (snapshot_dirty && !lines.has_buffered()) {
                         model.publish(state);
+                        snapshot_dirty = false;
                     }
                 }
             }
@@ -595,10 +616,14 @@ async fn drive(
                     let _ = send(&mut writer, &ClientLine::Detach).await;
                     return Ok(Ended::Suspended);
                 }
+                let read_only = matches!(action, Action::ReadRequestLine(_));
                 for l in model.action(action) {
                     send(&mut writer, &l).await.map_err(Failure::Lost)?;
                 }
-                model.publish(state);
+                if !read_only {
+                    model.publish(state);
+                    snapshot_dirty = false;
+                }
             }
         }
     }
@@ -802,6 +827,9 @@ struct Model {
     history_preview: Option<String>,
     /// The last turn failed or was aborted and nothing has run since.
     failed: bool,
+    request_watch: RequestWatch,
+    /// First row of this HTTP attempt; older rows survive a request restart.
+    attempt_start: Option<usize>,
     terminal: terminal::Pane,
 }
 
@@ -857,9 +885,11 @@ impl Model {
             model_id: status.map(|s| s.model_id.clone()).unwrap_or_default(),
             reasoning: status.is_some_and(|s| s.reasoning),
             thinking: status.map(|s| s.thinking.clone()).unwrap_or_default(),
+            persistent: status.is_some_and(|s| s.persistent),
             permissions: self.permissions.map(|m| m.as_str().to_owned()).unwrap_or_default(),
             mode: status.and_then(|s| s.mode.as_deref()).map(|m| plain(m, 60)).unwrap_or_default(),
             can_retry: self.failed && !self.running && self.ready && self.control,
+            request_active: self.request_active(),
             session_path: status.and_then(|s| s.session_path.clone()).unwrap_or_default(),
             session_id: status
                 .and_then(|s| s.session_path.as_deref())
@@ -898,6 +928,22 @@ impl Model {
             todo: self.todo_view(),
             terminal: self.terminal.state(self.terminal_live()),
         }
+    }
+
+    fn request_active(&self) -> bool {
+        self.ready
+            && self.running
+            && self.wire >= REQUEST_WIRE
+            && self.request_watch.trace.as_ref().is_some_and(|t| t.live())
+    }
+
+    fn request_line(&self, now: Instant) -> Option<String> {
+        if self.request_active() { self.request_watch.line(now) } else { None }
+    }
+
+    fn clear_request_trace(&mut self) {
+        self.request_watch.trace = None;
+        self.attempt_start = None;
     }
 
     fn terminal_live(&self) -> terminal::Live {
@@ -1049,6 +1095,7 @@ impl Model {
             s.approval = None;
             s.request = None;
             s.can_retry = false;
+            s.request_active = false;
             s.earlier = None;
             s.history_preview = None;
             s.terminal = terminal;
@@ -1059,6 +1106,7 @@ impl Model {
     /// A new connection starts; what the last one showed stays readable until this one has caught up.
     fn begin_connection(&mut self) {
         self.connection_generation += 1;
+        self.clear_request_trace();
         self.connected = false;
         self.ready = false;
         self.ready_since = None;
@@ -1104,6 +1152,7 @@ impl Model {
     /// The connection is gone. Requests cannot be answered any more and are shown again only if the agent still
     /// has them; messages without a receipt wait for the next connection to decide.
     fn connection_lost(&mut self) {
+        self.clear_request_trace();
         self.branch.disconnect();
         self.page_request = None;
         self.schedule_request = None;
@@ -1369,6 +1418,7 @@ impl Model {
             }
             drop += 1;
         }
+        self.attempt_start = self.attempt_start.map(|start| start.saturating_sub(drop));
         for row in self.rows.drain(..drop) {
             if let Some(run) = row.tool {
                 self.calls.remove(&run.id);
@@ -1406,6 +1456,7 @@ impl Model {
     }
 
     fn finish(&mut self, error: Option<String>, state: &watch::Sender<Snapshot>) {
+        self.clear_request_trace();
         self.branch.disconnect();
         self.ended = Some(error.unwrap_or_else(|| "session ended".into()));
         if !self.ready {
@@ -1490,6 +1541,10 @@ impl Model {
                     Err("Not in control of a connected session".into())
                 } else if matches!(command, Command::SetCwd(_)) && (self.running || self.compacting) {
                     Err("Finish or interrupt the running turn before changing directory".into())
+                } else if matches!(command, Command::Handoff) && (self.running || self.compacting) {
+                    Err("Finish or interrupt the running turn before handing off".into())
+                } else if matches!(command, Command::Handoff) && self.wire < mu_base::wire::HANDOFF_WIRE {
+                    Err("Update and restart the host agent to use /handoff --local".into())
                 } else if matches!(command, Command::ReloadConfig) && self.wire < 35 {
                     Err("Update and restart the host agent to reload its configuration".into())
                 } else {
@@ -1500,6 +1555,31 @@ impl Model {
             Action::Rename(title) => self.control_command(Command::Rename(title)),
             Action::Respond(id, replies) => self.respond(id, replies),
             Action::Retry => self.retry(),
+            Action::RestartRequest(reply) => {
+                let result = if !self.control || !self.request_active() {
+                    Err("No active model request to abort and retry".into())
+                } else {
+                    Ok(Command::RestartRequest)
+                };
+                Self::branch_command(result, reply)
+            }
+            Action::DebugRequest(reply) => {
+                let result = if !self.ready {
+                    Err("Not connected to a session".into())
+                } else if self.wire < REQUEST_WIRE {
+                    Err("Update and restart the host agent to see request diagnostics".into())
+                } else {
+                    let report = self.request_watch.toggle_follow(Instant::now());
+                    self.row("notice", report);
+                    Ok(())
+                };
+                let _ = reply.send(result);
+                None
+            }
+            Action::ReadRequestLine(reply) => {
+                let _ = reply.send(self.request_line(Instant::now()));
+                None
+            }
             Action::StopJob(name) => self.stop_job(name),
             Action::Schedule { request, reply } => self.request_schedule(request, reply),
             Action::ChildTranscript { name, started_ms, reply } => self.request_child(name, started_ms, reply),
@@ -1840,16 +1920,24 @@ impl Model {
             self.missed.clear();
             self.bytes += OLDER_NOT_SHOWN.len();
             self.rows.insert(0, Row::text("notice", OLDER_NOT_SHOWN));
+            self.attempt_start = self.attempt_start.map(|start| start + 1);
             return;
         }
+        let mut i = 0;
+        let mut removed_before_attempt = 0;
         self.rows.retain(|r| {
             let keep = !stale(r);
+            if !keep && self.attempt_start.is_some_and(|start| i < start) {
+                removed_before_attempt += 1;
+            }
+            i += 1;
             if !keep && let Some(token) = r.tool.as_ref().and_then(|t| t.deferred.as_deref()) {
                 self.deferred_calls.remove(token);
             }
             keep
         });
         self.bytes = self.bytes - bytes + page.bytes;
+        self.attempt_start = self.attempt_start.map(|start| start - removed_before_attempt + page.rows.len());
         self.rows.splice(0..0, page.rows);
         self.trim_images();
         for (id, call) in page.calls {
@@ -1886,7 +1974,8 @@ impl Model {
             self.note = Some("nothing is running".into());
             return None;
         }
-        self.control_command(Command::Cancel)
+        let withdraws = self.wire >= mu_base::events::WITHDRAW_WIRE;
+        self.control_command(if withdraws { Command::Withdraw } else { Command::Cancel })
     }
 
     fn clear_queue(&mut self) -> Vec<ClientLine> {
@@ -2055,7 +2144,33 @@ impl Model {
         Ok((out, flow))
     }
 
+    fn discard_attempt(&mut self) {
+        let Some(start) = self.attempt_start else { return };
+        let mut i = 0;
+        self.rows.retain(|row| {
+            let in_attempt = i >= start;
+            i += 1;
+            if !in_attempt {
+                return true;
+            }
+            let partial_call =
+                row.tool.as_ref().is_some_and(|t| matches!(self.calls.get(&t.id), Some(OpenCall::Preparing { .. })));
+            let discard = partial_call || matches!(row.role.as_str(), "assistant" | "thinking");
+            if discard {
+                if let Some(t) = &row.tool {
+                    self.calls.remove(&t.id);
+                    self.missed.remove(&t.id);
+                }
+                self.bytes -= row.weight();
+            }
+            !discard
+        });
+        self.attempt_start = Some(self.rows.len());
+        self.open = false;
+    }
+
     fn replace_rewind(&mut self, page: SnapshotPage) {
+        self.clear_request_trace();
         self.branch.invalidate();
         self.page_request = None;
         self.rows.clear();
@@ -2176,6 +2291,11 @@ impl Model {
     }
 
     fn event(&mut self, e: AgentEvent) -> Flow {
+        self.event_at(e, Instant::now())
+    }
+
+    fn event_at(&mut self, e: AgentEvent, now: Instant) -> Flow {
+        self.request_watch.on_event(&e, now);
         if let Some(compacting) = e.compaction_activity() {
             self.compacting = compacting;
         }
@@ -2378,7 +2498,15 @@ impl Model {
                     self.miss(id.clone(), AgentEvent::ToolEnd { id, name, output });
                 }
             }
+            AgentEvent::Request(RequestUpdate::Sent { .. }) => {
+                self.attempt_start = Some(self.rows.len());
+                self.open = false;
+            }
+            AgentEvent::Request(RequestUpdate::Restarted) => self.discard_attempt(),
+            AgentEvent::Request(RequestUpdate::Ended) => self.attempt_start = None,
+            AgentEvent::Request(_) => {}
             AgentEvent::Notice(n) if !n.is_empty() => self.row("notice", clip(&n, 1000)),
+            AgentEvent::UsageLine { text } => self.row("usage", clip(&text, 1000)),
             AgentEvent::Error(e) => {
                 self.failed = true;
                 self.row("error", clip(&e, 2000))
@@ -2397,6 +2525,7 @@ impl Model {
                 }
             }
             AgentEvent::TurnEnd { aborted } => {
+                self.attempt_start = None;
                 if self.ready {
                     self.terminal.ended_all("The turn ended");
                 }
@@ -2441,7 +2570,8 @@ impl Model {
             | AgentEvent::Answered { .. } => {}
             AgentEvent::PlanParked { .. } | AgentEvent::PlanList(_) => {}
             AgentEvent::TurnFailed => {}
-            AgentEvent::Rewound => {}
+            // A `rewind_snapshot` follows either.
+            AgentEvent::Rewound | AgentEvent::Withdrawn => {}
             AgentEvent::To { .. } => {}
             // Only a headless subagent run sends these, to its parent.
             AgentEvent::ClaimCacheHead { .. } | AgentEvent::CacheHeadSettled { .. } => {}
@@ -3408,6 +3538,16 @@ mod tests {
     }
 
     #[test]
+    fn a_usage_line_is_a_row_under_the_reply() {
+        let mut model = Model::default();
+        model.event(AgentEvent::Text("done".into()));
+        model.event(AgentEvent::UsageLine { text: "4.0s · 3K tok this turn".into() });
+        let rows = model.snapshot().rows;
+        let shown: Vec<_> = rows.iter().map(|r| (r.role.as_str(), r.text.as_str())).collect();
+        assert_eq!(shown, [("assistant", "done"), ("usage", "4.0s · 3K tok this turn")]);
+    }
+
+    #[test]
     fn a_long_running_tool_finishes_in_place_after_other_work() {
         let mut model = Model::default();
         model.event(AgentEvent::ToolStart {
@@ -3950,6 +4090,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_withdrawn_prompt_leaves_the_transcript_and_returns_as_a_draft() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(WIRE, None).await;
+        rig.agent.snapshot(Vec::new(), None).await;
+        rig.agent.control().await;
+        rig.until(|s| s.ready).await;
+        let prompt = "check the attached photo";
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.agent.event(AgentEvent::user_prompt(prompt)).await;
+        rig.until(|s| s.running && s.rows.iter().any(|r| r.text == prompt)).await;
+        rig.act(Action::Interrupt).await;
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::Withdraw))));
+        rig.agent.event(AgentEvent::Withdrawn).await;
+        rig.agent.event(AgentEvent::TurnEnd { aborted: true }).await;
+        rig.agent
+            .send(AgentLine::Pushed {
+                name: mu_base::events::REWIND_SNAPSHOT.into(),
+                data: json!({"blocks": [[AgentEvent::Text("earlier reply".into())]], "earlier": null}),
+            })
+            .await;
+        let image =
+            mu_base::message::Image { data: "aGk=".into(), mime_type: "image/png".into(), ..Default::default() };
+        let draft = UserInput { text: prompt.into(), images: vec![image], ..Default::default() };
+        rig.agent.event(AgentEvent::QueuePopped(draft)).await;
+        let s = rig.until(|s| !s.restored_drafts.is_empty()).await;
+        assert!(!s.running);
+        assert_eq!(roles(&s), [("assistant", "earlier reply")]);
+        assert_eq!(s.restored_drafts[0].text, prompt);
+        assert_eq!(s.restored_drafts[0].images[0].data, b"hi");
+    }
+
+    #[tokio::test]
     async fn queue_is_listed_and_cleared_one_pop_per_entry() {
         use mu_base::events::QueueState;
         let mut rig = Rig::ready().await;
@@ -4368,6 +4540,83 @@ mod tests {
         rig.act(Action::Prepend { upto: "e3".into(), events, earlier: Some("e1".into()) }).await;
         let s = rig.until(|s| s.rows.first().is_some_and(|r| r.text.starts_with("Older history is not shown"))).await;
         assert_eq!((s.earlier, s.rows.len()), (None, 2));
+    }
+
+    #[tokio::test]
+    async fn request_retry_replaces_partial_output_without_restarting_the_turn() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(REQUEST_WIRE, Some("same")).await;
+        rig.agent.control().await;
+        rig.agent.event(AgentEvent::TurnStart).await;
+        rig.agent.event(AgentEvent::user_prompt("hello")).await;
+        rig.agent.event(AgentEvent::Text("earlier reply".into())).await;
+        rig.agent.event(AgentEvent::Request(RequestUpdate::Sent { model: "m".into() })).await;
+        rig.agent.event(AgentEvent::Thinking("abandoned thought".into())).await;
+        rig.agent.event(AgentEvent::Text("abandoned answer".into())).await;
+        rig.agent.event(AgentEvent::ToolCallStart { id: "old".into(), name: "bash".into(), builtin: true }).await;
+        let partial = rig.until(|s| s.rows.iter().any(|r| r.tool.is_some())).await;
+        assert!(partial.request_active && partial.running && !partial.can_retry);
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::ReadRequestLine(reply)).await;
+        assert_eq!(within(result).await.unwrap(), None);
+        assert!(!rig.state.has_changed().unwrap(), "sampling the clock must not publish a transcript snapshot");
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::RestartRequest(reply)).await;
+        within(result).await.unwrap().unwrap();
+        assert!(matches!(rig.agent.recv().await, ClientLine::Command(WireCommand::Command(Command::RestartRequest))));
+        rig.agent.event(AgentEvent::Request(RequestUpdate::Restarted)).await;
+        rig.agent.event(AgentEvent::Text("new answer".into())).await;
+        rig.agent.event(AgentEvent::Request(RequestUpdate::Ended)).await;
+        rig.agent.event(AgentEvent::Notice("Request: 1 retry (restarted by you)".into())).await;
+        let s = rig.until(|s| s.rows.iter().any(|r| r.text.starts_with("Request: 1 retry"))).await;
+        assert!(!s.request_active && s.running && !s.can_retry);
+        assert_eq!(
+            s.rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["hello", "earlier reply", "new answer", "Request: 1 retry (restarted by you)"],
+        );
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::RestartRequest(reply)).await;
+        assert!(within(result).await.unwrap().is_err(), "a running turn without a request cannot restart");
+    }
+
+    #[test]
+    fn request_status_uses_its_own_clock_and_follows_without_waiting_for_more_events() {
+        let mut model = Model { wire: REQUEST_WIRE, ready: true, control: true, running: true, ..Default::default() };
+        let t = Instant::now();
+        model.event_at(AgentEvent::Request(RequestUpdate::Sent { model: "m".into() }), t);
+        let at = |s| t + Duration::from_secs(s);
+        assert!(model.snapshot().request_active);
+        assert_eq!(model.request_line(at(19)), None);
+        assert_eq!(model.request_line(at(20)).as_deref(), Some("m · waiting for a response 20s"));
+        model.event_at(AgentEvent::Request(RequestUpdate::Headers { status: 200 }), at(21));
+        assert_eq!(model.request_line(at(22)).as_deref(), Some("m · 200 · waiting for the first event 1s"));
+        model.event_at(AgentEvent::Request(RequestUpdate::Progress), at(23));
+        assert_eq!(model.request_line(at(24)), None);
+
+        let (reply, result) = oneshot::channel();
+        assert!(model.action(Action::DebugRequest(reply)).is_empty());
+        assert!(result.blocking_recv().unwrap().is_ok());
+        let debug = &model.snapshot().rows[0].text;
+        assert!(debug.contains("Following requests") && debug.contains("headers 200"), "{debug}");
+        assert_eq!(model.request_line(at(24)).as_deref(), Some("m · receiving"));
+        let (reply, result) = oneshot::channel();
+        model.action(Action::DebugRequest(reply));
+        assert!(result.blocking_recv().unwrap().is_ok());
+        assert_eq!(model.request_line(at(24)), None);
+        assert_eq!(model.snapshot().rows.last().unwrap().text, "Stopped following requests");
+
+        model.control = false;
+        let (reply, result) = oneshot::channel();
+        assert!(model.action(Action::RestartRequest(reply)).is_empty());
+        assert!(result.blocking_recv().unwrap().is_err(), "observers cannot restart the request");
+        model.control = true;
+        model.wire = REQUEST_WIRE - 1;
+        assert!(!model.snapshot().request_active);
+        let (reply, result) = oneshot::channel();
+        assert!(model.action(Action::RestartRequest(reply)).is_empty());
+        assert!(result.blocking_recv().unwrap().is_err(), "older peers never receive RestartRequest");
     }
 
     #[tokio::test]

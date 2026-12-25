@@ -3,6 +3,7 @@
 use super::local::{Local, Registry};
 use super::{Answer, pending};
 use mu_base::tool::ToolOutput;
+use mu_base::usage_line::UsageItems;
 use mu_front::host::history::{PAGE_MAX, Page, PageArgs};
 use mu_session::session::format::{compact_history_page, history_page, stored_tool_result, timed_history_page};
 use std::rc::Rc;
@@ -33,14 +34,15 @@ enum Reply {
 }
 
 pub(super) fn register(r: &mut Registry) {
-    r.add(HISTORY_PAGE, |_: &Rc<Local>, args| -> Answer {
-        pending(args, |a: Args| async move {
-            tokio::task::spawn_blocking(move || read(&a)).await.map_err(|e| e.to_string())?
+    r.add(HISTORY_PAGE, |local: &Rc<Local>, args| -> Answer {
+        let usage = local.providers.cfg().mu.display.usage.shown();
+        pending(args, move |a: Args| async move {
+            tokio::task::spawn_blocking(move || read(&a, usage)).await.map_err(|e| e.to_string())?
         })
     });
 }
 
-fn read(a: &Args) -> Result<Reply, String> {
+fn read(a: &Args, usage: UsageItems) -> Result<Reply, String> {
     let failed = |e| format!("cannot read the session: {e}");
     let Args { page, timings, compact, tool } = a;
     if let Some(call) = tool {
@@ -52,11 +54,12 @@ fn read(a: &Args) -> Result<Reply, String> {
         return Ok(Reply::Tool(Box::new(output)));
     }
     let upto = page.upto.as_deref();
+    let usage = if page.usage { usage } else { UsageItems::default() };
     let (mut events, earlier) = if *compact {
-        compact_history_page(&page.session, upto, page.budget.min(COMPACT_BUDGET), *timings)
+        compact_history_page(&page.session, upto, page.budget.min(COMPACT_BUDGET), *timings, usage)
     } else {
         let read = if *timings { timed_history_page } else { history_page };
-        read(&page.session, upto, page.budget.min(PAGE_MAX), mu_base::wire::events_size)
+        read(&page.session, upto, page.budget.min(PAGE_MAX), mu_base::wire::events_size, usage)
     }
     .map_err(failed)?;
     // Call arguments are only redacted as events, and the session's own `.env` files count for them too.
@@ -77,7 +80,9 @@ mod tests {
     use serde_json::{Value, json};
 
     fn page(raw: Value) -> Page {
-        let Ok(Reply::Page(page)) = read(&serde_json::from_value(raw).unwrap()) else { panic!("expected a page") };
+        let Ok(Reply::Page(page)) = read(&serde_json::from_value(raw).unwrap(), UsageItems::TURN) else {
+            panic!("expected a page")
+        };
         page
     }
 
@@ -120,12 +125,12 @@ mod tests {
             let mut ask = raw.clone();
             ask["upto"] = json!(token);
             ask["tool"] = json!("c");
-            let Ok(Reply::Tool(output)) = read(&serde_json::from_value(ask.clone()).unwrap()) else {
+            let Ok(Reply::Tool(output)) = read(&serde_json::from_value(ask.clone()).unwrap(), UsageItems::TURN) else {
                 panic!("expected a result")
             };
             assert_eq!(&output.text, text);
             ask["tool"] = json!("other");
-            assert!(read(&serde_json::from_value(ask).unwrap()).is_err());
+            assert!(read(&serde_json::from_value(ask).unwrap(), UsageItems::TURN).is_err());
         }
     }
 
@@ -156,7 +161,9 @@ mod tests {
         let mut ask = raw;
         ask["upto"] = json!(deferred_tool(results(&compacted)[0]).unwrap());
         ask["tool"] = json!("c");
-        let Ok(Reply::Tool(output)) = read(&serde_json::from_value(ask).unwrap()) else { panic!("expected a result") };
+        let Ok(Reply::Tool(output)) = read(&serde_json::from_value(ask).unwrap(), UsageItems::TURN) else {
+            panic!("expected a result")
+        };
         clean(&output.text);
     }
 

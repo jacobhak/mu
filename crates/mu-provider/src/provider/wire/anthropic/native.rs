@@ -31,6 +31,7 @@ fn adaptive(m: &ModelSpec) -> bool {
 /// effort too. "Off" is never `disabled` on a model that rejects it. A model that requires thinking
 /// is never switched off: it thinks with no effort set.
 pub fn thinking_params(m: &ModelSpec, level: Thinking, max_tokens: u32) -> ThinkingParams {
+    let level = level.effective(false);
     let q = &m.anthropic;
     match m.thinking.mode {
         ThinkingMode::None => return ThinkingParams::default(),

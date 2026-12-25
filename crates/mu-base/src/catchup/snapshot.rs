@@ -135,6 +135,11 @@ impl Transcript {
                 let bytes = s.len();
                 self.push(AgentEvent::Error(s), bytes);
             }
+            AgentEvent::Request(
+                crate::request::RequestUpdate::Sent { .. } | crate::request::RequestUpdate::Restarted,
+            ) => {
+                self.push(e, 64);
+            }
             AgentEvent::Retry { attempt, max_attempts, delay, reason } => {
                 let reason = head(reason, 800);
                 let bytes = reason.len();
@@ -147,6 +152,10 @@ impl Transcript {
                 self.push(AgentEvent::Notice(s), bytes);
             }
             AgentEvent::Woken { .. } => self.push(e, 0),
+            AgentEvent::UsageLine { ref text } => {
+                let bytes = text.len();
+                self.push(e, bytes);
+            }
             _ => {}
         }
     }

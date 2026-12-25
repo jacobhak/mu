@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use mu_base::events::{AgentEvent, Timing};
 use mu_base::message::{Message, Usage};
 use mu_base::tool::ToolOutput;
+use mu_base::usage_line::{UsageItems, history_extras};
 use mu_common::time::iso_ms;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -330,7 +331,7 @@ impl Scan {
                 (custom("claude_runtime_v1"), custom("antigravity_runtime_v1"), custom("codex_runtime_v1"));
             let (cwd_change, model_chain) = (custom(super::file::CWD_CHANGE), custom("model_chain"));
             let tool_arm = custom(super::file::TOOL_ARM);
-            let transcript_extra = custom("muTiming") || custom("muTurnError");
+            let transcript_extra = custom("muTiming") || custom("muTurnError") || custom("muRequestNote");
             self.by_id.insert(id.clone(), self.index.len());
             self.last = Some(self.index.len());
             self.index.push(Index {
@@ -411,6 +412,26 @@ pub(super) fn chain_lines(path: &Path) -> Result<Vec<(String, Option<String>, u6
         .collect())
 }
 
+/// Visits the active branch, including messages a compaction summarized away, returning its last working directory.
+pub(super) fn visit_chain_messages(path: &Path, mut visit: impl FnMut(Message)) -> Result<PathBuf> {
+    let scan = scan(path)?;
+    let mut rd = std::io::BufReader::new(File::open(path)?);
+    let chain = scan.chain();
+    let dirs = work_dirs(&mut rd, &scan, &chain);
+    for i in chain.into_iter().filter(|&i| scan.index[i].kind == "message") {
+        if let Some(mut v) = read_at(&mut rd, scan.index[i].offset)
+            && let Some(message) = v.get_mut("message")
+            && let Ok(mut m) = serde_json::from_value::<Message>(message.take())
+        {
+            if matches!(m, Message::User { .. }) {
+                redact_messages(std::slice::from_mut(&mut m), &dirs);
+            }
+            visit(m);
+        }
+    }
+    Ok(dirs.into_iter().last().unwrap_or_default())
+}
+
 /// Reads line by line and keeps only an index.
 fn scan(path: &Path) -> Result<Scan> {
     let mut scan = Scan::new();
@@ -484,8 +505,9 @@ pub fn history_page(
     upto: Option<&str>,
     budget: usize,
     size: impl Fn(&[AgentEvent]) -> usize,
+    usage: UsageItems,
 ) -> Result<(Vec<AgentEvent>, Option<String>)> {
-    read_page(path, upto, budget, size, false, false)
+    read_page(path, upto, budget, size, false, false, usage)
 }
 
 /// The same page as `history_page`, with completed timings and turn errors from the stored active chain.
@@ -494,8 +516,9 @@ pub fn timed_history_page(
     upto: Option<&str>,
     budget: usize,
     size: impl Fn(&[AgentEvent]) -> usize,
+    usage: UsageItems,
 ) -> Result<(Vec<AgentEvent>, Option<String>)> {
-    read_page(path, upto, budget, size, true, false)
+    read_page(path, upto, budget, size, true, false, usage)
 }
 
 /// Budget by conversation and leave a reference to the stored entry in place of each tool result.
@@ -504,8 +527,9 @@ pub fn compact_history_page(
     upto: Option<&str>,
     budget: usize,
     timings: bool,
+    usage: UsageItems,
 ) -> Result<(Vec<AgentEvent>, Option<String>)> {
-    read_page(path, upto, budget, mu_base::wire::conversation_size, timings, true)
+    read_page(path, upto, budget, mu_base::wire::conversation_size, timings, true, usage)
 }
 
 /// The result of the tool call `call` that the entry `entry` stores, `None` if it stores no such result.
@@ -540,6 +564,7 @@ fn read_page(
     size: impl Fn(&[AgentEvent]) -> usize,
     timings: bool,
     compact: bool,
+    usage: UsageItems,
 ) -> Result<(Vec<AgentEvent>, Option<String>)> {
     with_index(path, |scan| {
         let chain = scan.chain();
@@ -568,12 +593,14 @@ fn read_page(
             if lo == 0 || from > 0 {
                 let earlier = mu_base::message::entry_before(&ids, from);
                 let (messages, ids) = (&messages[from..], &ids[from..]);
-                let extras = if timings {
+                let mut extras = if timings {
                     let begin = earlier.as_deref().map_or(0, |id| page_end(&scan.index, chain, id, true));
                     read_transcript_extras(&mut rd, &scan.index, &chain[begin..through], messages, ids)
                 } else {
                     Vec::new()
                 };
+                extras.extend(history_extras(messages, usage));
+                extras.sort_by_key(|(after, _)| *after);
                 let mut events = mu_base::message::events_of(messages, Some((ids, earlier.as_deref())), extras);
                 if compact {
                     // Call ids may repeat. Pair in message order, leaving synthetic results without an entry intact.
@@ -646,6 +673,10 @@ fn read_transcript_extras(
         if v["customType"] == "muTurnError" {
             if let Some(message) = v["data"].as_str() {
                 extras.push((after, AgentEvent::Error(message.to_owned())));
+            }
+        } else if v["customType"] == "muRequestNote" {
+            if let Some(note) = v["data"].as_str() {
+                extras.push((after, AgentEvent::Notice(note.to_owned())));
             }
         } else if let Ok(timing) = serde_json::from_value::<Timing>(v["data"].clone()) {
             // Tool IDs can repeat; the preceding result identifies the call.
@@ -1001,9 +1032,10 @@ mod tests {
                     upto.as_deref(),
                     budget,
                     mu_base::wire::events_size,
+                    Default::default(),
                 )
             } else {
-                history_page(path, upto.as_deref(), budget, mu_base::wire::events_size).unwrap()
+                history_page(path, upto.as_deref(), budget, mu_base::wire::events_size, Default::default()).unwrap()
             };
             out.push((serde_json::to_string(&events).unwrap(), earlier.clone()));
             let Some(e) = earlier else { return out };
@@ -1039,7 +1071,7 @@ mod tests {
         let mark = w.entry(json!({"type":"model_change","model":"p/m"}));
         w.turn(2, 200);
         w.write(&p);
-        let (page, _) = history_page(&p, Some(&mark), 4096, mu_base::wire::events_size).unwrap();
+        let (page, _) = history_page(&p, Some(&mark), 4096, mu_base::wire::events_size, Default::default()).unwrap();
         let text = serde_json::to_string(&page).unwrap();
         assert!(text.contains("a1 "));
         assert!(!text.contains("q2"));
@@ -1068,8 +1100,9 @@ mod tests {
         w.timing(Timing::Turn { started_ms: 100, duration_ms: None });
         w.write(&p);
 
-        let read =
-            |upto: Option<&str>, budget| timed_history_page(&p, upto, budget, mu_base::wire::events_size).unwrap();
+        let read = |upto: Option<&str>, budget| {
+            timed_history_page(&p, upto, budget, mu_base::wire::events_size, Default::default()).unwrap()
+        };
         let (full, _) = read(None, 10_000);
         assert_eq!(timings_in(&full), [turn.clone(), job("before malformed"), job("after malformed")]);
         let end = full.iter().position(|event| matches!(event, AgentEvent::BlockEnd)).unwrap();
@@ -1086,7 +1119,7 @@ mod tests {
         assert_eq!(serde_json::to_value(previous).unwrap(), serde_json::to_value(full).unwrap());
         let (at_mark, _) = read(Some(mark.as_str()), 10_000);
         assert_eq!(timings_in(&at_mark), [turn]);
-        let (legacy, _) = history_page(&p, None, 10_000, mu_base::wire::events_size).unwrap();
+        let (legacy, _) = history_page(&p, None, 10_000, mu_base::wire::events_size, Default::default()).unwrap();
         assert!(timings_in(&legacy).is_empty());
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -1107,7 +1140,7 @@ mod tests {
         w.turn_with_tool(3, 30, "same", |_| {});
         w.write(&p);
 
-        let (page, _) = timed_history_page(&p, None, 10_000, mu_base::wire::events_size).unwrap();
+        let (page, _) = timed_history_page(&p, None, 10_000, mu_base::wire::events_size, Default::default()).unwrap();
         let durations: Vec<_> = page
             .windows(2)
             .filter_map(|pair| match pair {
@@ -1123,7 +1156,8 @@ mod tests {
             })
             .collect();
         assert_eq!(durations, [(10, None), (20, Some(42)), (30, None)]);
-        let (result_page, _) = timed_history_page(&p, Some(&w.results[1]), 1, mu_base::wire::events_size).unwrap();
+        let (result_page, _) =
+            timed_history_page(&p, Some(&w.results[1]), 1, mu_base::wire::events_size, Default::default()).unwrap();
         assert!(matches!(
             result_page.as_slice(),
             [.., AgentEvent::ToolEnd { .. }, AgentEvent::Timing(t), AgentEvent::Timing(Timing::Job { .. })]
@@ -1152,7 +1186,7 @@ mod tests {
         w.timing(active.clone());
         w.write(&p);
 
-        let (page, _) = timed_history_page(&p, None, 10_000, mu_base::wire::events_size).unwrap();
+        let (page, _) = timed_history_page(&p, None, 10_000, mu_base::wire::events_size, Default::default()).unwrap();
         assert_eq!(timings_in(&page), [active]);
         assert!(!page.iter().any(|e| matches!(e, AgentEvent::ToolEnd { id, .. } if id == "orphan")));
         std::fs::remove_dir_all(d).unwrap();
@@ -1221,7 +1255,7 @@ mod tests {
         (11..=16).for_each(|i| w.turn(i, 300));
         w.write(&p);
         assert_eq!(pages(&p, 2_000, false), pages(&p, 2_000, true));
-        let last = history_page(&p, None, usize::MAX / 4, mu_base::wire::events_size).unwrap().0;
+        let last = history_page(&p, None, usize::MAX / 4, mu_base::wire::events_size, Default::default()).unwrap().0;
         assert!(serde_json::to_string(&last).unwrap().contains("a16"));
         // a line written in two parts: what is there is read, and the rest is read once it is written
         let mut file = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
@@ -1253,7 +1287,7 @@ mod tests {
         let budget = 128 * 1024;
         let read = |upto: Option<&str>| {
             let before = (READ_BYTES.with(|c| c.get()), READ_ENTRIES.with(|c| c.get()));
-            let (_, earlier) = history_page(&p, upto, budget, mu_base::wire::events_size).unwrap();
+            let (_, earlier) = history_page(&p, upto, budget, mu_base::wire::events_size, Default::default()).unwrap();
             let after = (READ_BYTES.with(|c| c.get()), READ_ENTRIES.with(|c| c.get()));
             (earlier, after.0 - before.0, after.1 - before.1)
         };

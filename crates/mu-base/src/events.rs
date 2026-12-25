@@ -62,6 +62,9 @@ pub enum Command {
     Resume(PathBuf),
     /// `/fork`: continue in a new session file holding a copy of this conversation.
     Fork,
+    /// `/handoff --local`: start a new session with a brief of this one, built without a provider,
+    /// sent back as `QueuePopped` for review.
+    Handoff,
     /// `/rewind`: list the prompts that can be taken back and the replies that can be returned to,
     /// as `RewindPoints`.
     ListRewind,
@@ -82,6 +85,8 @@ pub enum Command {
     ReloadContext,
     /// Reload `config.toml` and `models.toml` from disk (`/reload`).
     ReloadConfig,
+    /// Abort the model request in flight and send it again; the turn goes on.
+    RestartRequest,
     Exit,
     /// List the repository's pending plans.
     ListPlans,
@@ -112,8 +117,11 @@ pub enum Command {
     TakeNewestQueued(u64),
     /// A client has saved the returned draft. The session server handles this without an agent turn.
     AcceptQueuedDraft(u64),
-    /// Abort the in-flight turn (Esc, quit, plan review cancel, ACP cancel, SIGUSR1).
+    /// Abort the in-flight turn (quit, plan review cancel, ACP cancel, SIGUSR1).
     Cancel,
+    /// The person's interrupt (Esc, Stop): `Cancel`, and a prompt the model has not answered yet (no text,
+    /// thinking or tool call) is taken out of the conversation: `Withdrawn`, `Rewound` and `QueuePopped`.
+    Withdraw,
     /// Finish at the next tool/turn boundary, leaving the session resumable (headless first Ctrl-C).
     Stop,
     /// In-process only: `command` as sent by connection `origin`. What it hands back to a composer or
@@ -169,7 +177,8 @@ impl Command {
                 | Self::PopQueue
                 | Self::TakeNewestQueued(_)
                 | Self::ListRewind
-                | Self::Rewind(_)),
+                | Self::Rewind(_)
+                | Self::Handoff),
             ) => Self::From { origin, command: Box::new(command) },
             (_, command) => command,
         }
@@ -186,6 +195,9 @@ impl Command {
 /// First wire that refreshes the transcript and its page cursors after a successful rewind.
 pub const REWIND_WIRE: u32 = 45;
 pub const REWIND_SNAPSHOT: &str = "rewind_snapshot";
+
+/// First wire with `Command::Withdraw`; an older agent is sent `Cancel`.
+pub const WITHDRAW_WIRE: u32 = 55;
 
 /// A prompt `Command::Rewind` can go back before, or an agent reply it can go back to just after.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -212,8 +224,11 @@ pub struct StatusSnapshot {
     pub model_name: String,
     /// The model supports thinking levels.
     pub reasoning: bool,
-    /// `off|low|medium|high`.
+    /// `off|low|medium|high|xhigh|max|persistent`.
     pub thinking: String,
+    /// The model takes the `persistent` level.
+    #[serde(default)]
+    pub persistent: bool,
     /// Served through the gateway, so spend is subscription-billed (shown as `S`, not `$`).
     pub subscription: bool,
     /// Routed to the provider's own API with a key mu holds (shown as `· key`).
@@ -804,6 +819,8 @@ pub enum AgentEvent {
         delay: Duration,
         reason: String,
     },
+    /// Where the running model request is (`crate::request`).
+    Request(crate::request::RequestUpdate),
     Failover {
         from: String,
         to: String,
@@ -819,6 +836,10 @@ pub enum AgentEvent {
     /// is timed by the view.
     Thought {
         secs: u64,
+    },
+    /// A usage line for the reply just sent (`[display.usage]` of the host).
+    UsageLine {
+        text: String,
     },
     Error(String),
     Compacting,
@@ -914,9 +935,11 @@ pub enum AgentEvent {
     },
     /// The prompts and closing replies of the conversation that `Command::Rewind` can go back to, oldest first.
     RewindPoints(Vec<RewindPoint>),
-    /// In-process only: the session was reopened after rewind; attached snapshot clients need a fresh page.
+    /// In-process only: the session was rewound; attached snapshot clients need a fresh page.
     #[serde(skip)]
     Rewound,
+    /// The running turn's prompt was taken back (`Command::Withdraw`). Sent before its `TurnEnd`.
+    Withdrawn,
     /// Queued input a finished turn did not take. Sent after its `TurnEnd`; the front end restores it.
     QueuedDropped(Vec<UserInput>),
     Exit,

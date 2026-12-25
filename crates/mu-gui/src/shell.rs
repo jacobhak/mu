@@ -1526,6 +1526,21 @@ impl Shell {
                 self.start_setup(key, setup::Start::Web, None, window, cx);
             }
             SessionEvent::Connected => self.connected_session(key, window, cx),
+            SessionEvent::LocalSessionMoved { from, to } => {
+                let path = Started::path(&self.home);
+                let (from, to) = (from.clone(), to.clone());
+                cx.spawn(async move |this, cx| {
+                    let saved = guard::spawn(cx.background_executor(), move || Started::moved(&path, &from, &to)).await;
+                    if let Err(why) = saved {
+                        ux::gone::update(&this, cx, |this, cx| {
+                            this.note = Some(format!("Cannot track the agent's new session: {why}").into());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                self.poll(cx);
+            }
             SessionEvent::CloseTile => self.close_session_tile(key, window, cx),
             SessionEvent::NewAgent => self.new_agent_in_tile(key, window, cx),
             SessionEvent::RestartAgent => self.restart_agent(key, window, cx),

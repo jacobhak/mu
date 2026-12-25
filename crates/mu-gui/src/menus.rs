@@ -333,6 +333,7 @@ pub const MENUS: &[Menu] = &[
         title: "Session",
         items: &[
             i("Stop Turn", k("chat", "abort")),
+            i("Abort & Retry Request", k("chat", "restart_request")),
             i("Stop Agent", k("window", "stop_agent")),
             i("Rename Session…", Target::Slash("rename")),
             i("Fork Session", Target::Slash("fork")),

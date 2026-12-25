@@ -22,7 +22,7 @@ other_histories = true  # also learn from omp's history.db and Claude Code's his
 nudge = true         # when a turn ends with a decision question in prose, remind the model to use `ask` instead
 
 [edit]
-mode = "hashline"     # or "sloppy": find/replace by text, no line tags
+mode = "sloppy"       # find/replace by text; or "hashline": edits by line number under the tag `read` prints
 
 [retry]               # waiting out a provider's Retry-After (a 429, mostly); a request is retried when either holds
 max_wait = "2m"       # Retry-After up to this: "90s", "30m", "2h", "1d", "1h30m". Longer fails at once
@@ -47,7 +47,13 @@ err_tokens = 500000
 # auto_file_threshold = 2000   # replace pastes above this line count with a private session file reference on send; 0 keeps all pastes inline
 
 # [providers]
-# cache_retention = "long"  # OpenAI GPT-5.6+ with an API key: request 12 h for the shared tools and static system prompt; default "short" uses the provider's 30 min. Conversation retention is unchanged
+# cache_retention = "short"  # OpenAI-compatible requests: side calls share the conversation's cache route by default.
+# "none" isolates side calls and omits explicit Responses cache fields on direct requests.
+# "long" requests 12 h (vs 30 min) for the shared tools and static system prompt on OpenAI GPT-5.6+ with an API key.
+
+# [providers.anthropic]
+# dump_refusals = false    # save refused Anthropic Messages requests, partial replies and event timing to $MU_HOME/logs/refusals/ (shared by profiles)
+#                         # on save, prune logs older than 7 days or over a 64 MiB budget, keeping the new file. Logs can contain conversation text despite redaction
 
 # [images]             # leave old images out of requests as needed, but keep them in history. Omissions last until compaction or cache expiry, per model
 # eviction_step = 25   # omit images in steps of this percent of the limit to preserve the cached prefix. 0 omits only the excess. Applies to provider API requests, not external runtimes
@@ -86,6 +92,13 @@ attention = true      # a running turn asks you something or needs an approval o
 # error_lines = 10            # the lines of an error
 # job_tail = 8                # the last lines of a bash job's output under its row in the jobs list
 # diff_cut = 40               # the rows of a diff
+
+# [display.usage]             # host setting for usage lines in the transcript
+# enabled = true
+# items = ["turn.time", "turn.tokens", "turn.cost"]  # default: e.g. "4.0s · 3K tok · $0.02 this turn"
+#                             # for per-request lines: "request.stamp" (end time), "request.delta" (since prompt), "request.duration",
+#                             # "request.input", "request.output", "request.cache" (tokens), "request.ttft" (time to first output), "request.cost", "request.rate" (tok/s)
+#                             # duration, ttft and rate require timing data from a request made by mu
 
 # [gui]                       # the desktop app's agent list (left bar) and its number keys
 # agent_group = "none"        # "none" (default): one list of sessions, newest activity first; "project": folders by project, with "Show more" after project_rows
@@ -127,6 +140,7 @@ lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"
 soft_request_budget = 200  # a scout is capped at 100 however high this is
 budget_notice = true       # the wrap-up notice at the budget
 prompt_cache_fanout = false  # OpenAI GPT-5.6+ with an API key: subagents with a matching cache prefix wait for the first request to produce output before sending theirs
+# agent_mcp = { task = ["linear"] }  # per agent name, replaces the agent file's `mcp:` or the built-in default; scouts default to none (custom-agents.md#mcp-servers)
 
 # [agent]                # `mu agent` with no client attached (see remote.md#when-nobody-is-attached)
 # notify_command = "notify-send \"mu $1\" \"$2\""  # run under sh -c when a question or approval starts waiting; $1 is the session id, $2 a one-line summary

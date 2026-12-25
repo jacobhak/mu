@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 pub struct Responses {
     /// Custom endpoints do not receive OpenAI's cache breakpoint fields.
     pub official: bool,
-    /// Requested lifetime of the shared prefix, not of the conversation.
     pub retention: CacheRetention,
 }
 
@@ -35,12 +34,8 @@ fn gpt_version(id: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-/// Marks the static part of the system prompt as the cached head, sends the rest after it, and drops
-/// the per-session key, which would keep other sessions from reading the head.
+/// Marks the static part of the system prompt as the cached head and sends the rest after it.
 fn share_head(body: &mut Value, system: &str, retention: CacheRetention) {
-    if let Some(map) = body.as_object_mut() {
-        map.remove("prompt_cache_key");
-    }
     if system.is_empty() {
         return;
     }
@@ -69,25 +64,32 @@ impl WireFormat for Responses {
     }
 
     fn headers(&self, req: &Request) -> Vec<(&'static str, String)> {
-        // Sign in with ChatGPT keys prompt-cache affinity on the `session_id` header rather than
-        // the body's `prompt_cache_key`.
-        if req.model.provider == chatgpt::PROVIDER_ID
-            && let Some(key) = req.session_id.filter(|k| !k.is_empty())
-        {
-            return vec![("session_id", key.to_string())];
-        }
-        Vec::new()
+        let Some(id) = req.cache_session() else { return Vec::new() };
+        let name = match req.model.provider.as_str() {
+            chatgpt::PROVIDER_ID => "session_id",
+            "openai" => "session-id",
+            _ => "x-session-id",
+        };
+        vec![(name, id.to_string())]
     }
 
     fn body(&self, req: &Request) -> Value {
         let mut body = body(req);
-        if self.official && shares_prompt_cache_head(req.model) {
-            share_head(&mut body, req.system, self.retention);
+        if self.retention != CacheRetention::None {
+            if self.official && shares_prompt_cache_head(req.model) {
+                // A per-session key would keep other sessions from reading the shared head.
+                share_head(&mut body, req.system, self.retention);
+            } else if let Some(id) = req.cache_session() {
+                body["prompt_cache_key"] = json!(id);
+                if req.model.provider == "openrouter" {
+                    body["session_id"] = json!(id);
+                }
+            }
         }
         body
     }
 
-    fn decoder(&self, req: &Request) -> Box<dyn Decoder> {
+    fn decoder(&self, req: &Request, _dump: Option<super::RefusalDump>) -> Box<dyn Decoder> {
         Box::new(Assembler::new(req.model))
     }
 }
@@ -96,6 +98,9 @@ impl WireFormat for Responses {
 fn reasoning_effort(model: &ModelSpec, level: Thinking) -> Option<&str> {
     if model.thinking.mode != ThinkingMode::Effort {
         return None;
+    }
+    if !model.native && level == Thinking::Off {
+        return Some("none");
     }
     clamp_effort(level, &model.thinking.efforts)
 }
@@ -125,12 +130,8 @@ pub fn body(req: &Request) -> Value {
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    // Encrypted reasoning only exists for reasoning models; the key is omitted when there is no session.
     if req.model.thinking.mode == ThinkingMode::Effort {
         body["include"] = json!(["reasoning.encrypted_content"]);
-    }
-    if let Some(key) = req.session_id.filter(|k| !k.is_empty()) {
-        body["prompt_cache_key"] = json!(key);
     }
     if let Some(effort) = reasoning_effort(req.model, req.thinking.get()) {
         body["reasoning"] = json!({"effort": effort, "summary": "auto"});
@@ -442,6 +443,10 @@ impl Decoder for Assembler {
         Assembler::feed(self, chunk, ev)
     }
 
+    fn saw_data(&self) -> bool {
+        self.sse.saw_data
+    }
+
     fn usage(&self) -> Usage {
         self.usage.clone()
     }
@@ -581,7 +586,7 @@ mod tests {
             url: PROXIED.url(&route.base),
             headers: PROXIED.headers(req),
             body: PROXIED.body(req),
-            decoder: PROXIED.decoder(req),
+            decoder: PROXIED.decoder(req, None),
         })
     }
 
@@ -696,9 +701,23 @@ mod tests {
             assert_eq!(body.to_string().matches("prompt_cache_breakpoint").count(), 1, "{body}");
             assert!(body.get("prompt_cache_options").is_none(), "the conversation keeps the default lifetime");
         }
-        // Anywhere else the two parts go as one message, without the marker.
-        let body = PROXIED.body(&req);
-        assert_eq!(body["input"][0], developer("rules\n\n\n\ncwd: /a"));
+        // A proxy or disabled retention sends one message without a breakpoint.
+        for wire in [PROXIED, Responses { retention: CacheRetention::None, ..OFFICIAL }] {
+            let body = wire.body(&req);
+            assert_eq!(body["input"][0], developer("rules\n\n\n\ncwd: /a"));
+        }
+    }
+
+    #[test]
+    fn openrouter_responses_sends_its_sticky_route_in_the_body() {
+        let m = ModelSpec { provider: "openrouter".into(), ..model(true) };
+        let msgs = [Message::user("hi")];
+        let req = request(&m, Thinking::Off, &msgs, &[]);
+        assert_eq!(PROXIED.headers(&req), vec![("x-session-id", "sess-1".to_string())]);
+        assert_eq!(PROXIED.body(&req)["session_id"], "sess-1");
+        let uncached = Responses { retention: CacheRetention::None, ..PROXIED }.body(&req);
+        assert!(uncached.get("session_id").is_none());
+        assert!(uncached.get("prompt_cache_key").is_none());
     }
 
     #[test]
@@ -706,7 +725,7 @@ mod tests {
         let m = model(true);
         let msgs = [Message::user("hi")];
         let tools = [read_tool()];
-        let body = body(&request(&m, Thinking::High, &msgs, &tools));
+        let body = PROXIED.body(&request(&m, Thinking::High, &msgs, &tools));
         assert_eq!(
             body,
             json!({
@@ -735,7 +754,7 @@ mod tests {
         let m = model(true);
         let mut req = request(&m, Thinking::Off, &msgs, &[]);
         req.session_id = None;
-        let out = body(&req);
+        let out = PROXIED.body(&req);
         assert!(out.get("reasoning").is_none());
         assert!(out.get("tools").is_none());
         assert!(out.get("prompt_cache_key").is_none());
@@ -775,11 +794,11 @@ mod tests {
         let unsupported = "data: {\"type\":\"error\",\"error\":{\"code\":\"subscription_sharing_unsupported_capability\",\"param\":\"tools[0].type\",\"message\":\"no\"}}\n\n";
         let err = Assembler::new(&m).feed(unsupported.as_bytes(), &mut |_: StreamEvent| {}).unwrap_err().to_string();
         assert!(err.contains("tools[0].type"), "{err}");
-        // An API-key route keeps its limit field and omits the ChatGPT session affinity header.
+        // An API-key route keeps its limit field and uses the hyphenated routing header.
         let api_model = model(true);
         let api_req = request(&api_model, Thinking::High, &msgs, &[]);
         assert!(body(&api_req).get("max_output_tokens").is_some());
-        assert!(OFFICIAL.headers(&api_req).is_empty());
+        assert_eq!(OFFICIAL.headers(&api_req), vec![("session-id", "sess-1".to_string())]);
     }
 
     #[test]
@@ -946,7 +965,7 @@ mod tests {
         };
         let w = wire(&request(&m, Thinking::Off, &msgs, &[]), &route).unwrap();
         assert_eq!(w.url, "https://api.openai.com/v1/responses");
-        assert!(w.headers.is_empty());
+        assert_eq!(w.headers, vec![("session-id", "sess-1".to_string())]);
     }
 
     type Log = Vec<String>;
@@ -958,7 +977,10 @@ mod tests {
             StreamEvent::ToolCallStart { id, name } => format!("start:{id}:{name}"),
             StreamEvent::ToolCallDelta { id, json } => format!("delta:{id}:{json}"),
             StreamEvent::Retry { .. } => "retry".into(),
-            StreamEvent::Notice(_) | StreamEvent::FailedAttemptUsage(_) => "other".into(),
+            StreamEvent::Notice(_)
+            | StreamEvent::FailedAttemptUsage(_)
+            | StreamEvent::Headers { .. }
+            | StreamEvent::Progress => "other".into(),
         }
     }
 
@@ -1187,7 +1209,7 @@ mod tests {
         let reasoning = model(true);
         let mut req = request(&reasoning, Thinking::Off, &msgs, &[]);
         req.session_id = Some("");
-        assert!(body(&req).get("prompt_cache_key").is_none());
+        assert!(PROXIED.body(&req).get("prompt_cache_key").is_none());
     }
 
     #[test]

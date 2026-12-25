@@ -144,6 +144,8 @@ pub struct Composer {
     masked: bool,
     /// Whose blob store a pasted image file is kept in.
     blobs: Home,
+    /// The model takes `persistent`, so `/thinking` completes it.
+    pub persistent_thinking: bool,
 }
 
 impl Composer {
@@ -181,6 +183,7 @@ impl Composer {
             closed: false,
             masked: false,
             blobs: Home::from_env(),
+            persistent_thinking: false,
         }
     }
 
@@ -496,8 +499,10 @@ impl Composer {
                     None => return None,
                 };
                 let lower = partial.to_lowercase();
-                let hits: Vec<usize> =
-                    (0..args.len()).filter(|&i| args[i].to_lowercase().starts_with(&lower)).collect();
+                let offered = |a: &str| cmd != "thinking" || a != "persistent" || self.persistent_thinking;
+                let hits: Vec<usize> = (0..args.len())
+                    .filter(|&i| args[i].to_lowercase().starts_with(&lower) && offered(&args[i]))
+                    .collect();
                 let items: Vec<String> = hits.iter().map(|&i| args[i].clone()).collect();
                 let descs: Vec<String> = hits.iter().map(|&i| arg_descs.get(i).cloned().unwrap_or_default()).collect();
                 let n = items.len();

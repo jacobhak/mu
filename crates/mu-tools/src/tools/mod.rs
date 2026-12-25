@@ -6,6 +6,7 @@ pub mod diff;
 pub mod docs;
 pub mod edit;
 mod enter_mode;
+pub(crate) mod git;
 mod glob;
 pub(crate) mod grep;
 mod job_cancel;
@@ -74,6 +75,9 @@ pub struct Tools {
     session: ToolSession,
     /// Set in a subagent started with an `outputSchema`: it must finish through `yield`.
     pub output_schema: std::cell::RefCell<Option<Value>>,
+    /// Schema mismatches `yield` still rejects before it takes the data and marks it invalid;
+    /// `None` is unlimited.
+    pub schema_retries: std::cell::Cell<Option<u32>>,
     /// The `@role`s the last advertised `task` def offered, which a task's `model` may name.
     pub delegated: std::cell::RefCell<Vec<String>>,
     /// Each mode's name, how the model may enter it, its description and whether it is read-only;
@@ -126,6 +130,7 @@ impl Tools {
             home: mu_common::paths::Home::from_env(),
             session: Default::default(),
             output_schema: Default::default(),
+            schema_retries: Default::default(),
             delegated: Default::default(),
             mode_entry: Default::default(),
             mode_tools: Default::default(),
@@ -603,9 +608,9 @@ fn read_desc() -> &'static str {
     if edit::is_hashline() { READ_DESC } else { READ_DESC_PLAIN }
 }
 
-const READ_DESC_PLAIN: &str = "Read a file or list a directory. Text files are returned as `N:TEXT` rows, where `N:` is a line number and not part of the file. Images (png, jpeg, gif, webp, up to 5 MB) are returned as images you can see. Default: first 300 lines. Selectors: `path:N` from line N, `path:N-M` range (with 1 line before, 3 after), `path:N+K` K lines from N, `path:-K` last K lines. Long lines are cut at 768 chars; add `:raw` (e.g. `path:N-M:raw`, or a list `path:3,10-12:raw`) to see them in full.";
+const READ_DESC_PLAIN: &str = "Read a file or list a directory. Text files are returned as `N:TEXT` rows, where `N:` is a line number and not part of the file. Images (png, jpeg, gif, webp, up to 5 MB) are returned as images you can see. Default: first 300 lines. Selectors: `path:N` from line N, `path:N-M` range (with 1 line before, 3 after), `path:N+K` K lines from N, `path:-K` last K lines. Long lines are cut at 768 chars; add `:raw` (e.g. `path:N-M:raw`, or a list `path:3,10-12:raw`) to see them in full. Read-only git views of this repository: `git://status`, `git://log[/<rev>|<a..b>]` (`?limit=&path=&grep=`), `git://diff[/staged|/unstaged|/<base>|/<a..b>|/<a...b>]` (`?stat=1&path=`) and `git://show/<rev>:<path>` (file or directory at a revision, path from the repository root).";
 
-const READ_DESC: &str = "Read a file or list a directory. Text files are returned as `N:TEXT` rows under a `[path#TAG]` header; the header and line numbers are what `edit` anchors on. Images (png, jpeg, gif, webp, up to 5 MB) are returned as images you can see. Default: first 300 lines. Selectors: `path:N` from line N, `path:N-M` range (with 1 line before, 3 after), `path:N+K` K lines from N, `path:-K` last K lines. Long lines are cut at 768 chars and cannot be edited until seen in full; add `:raw` (e.g. `path:N-M:raw`, or a list `path:3,10-12:raw`) to see them in full.";
+const READ_DESC: &str = "Read a file or list a directory. Text files are returned as `N:TEXT` rows under a `[path#TAG]` header; the header and line numbers are what `edit` anchors on. Images (png, jpeg, gif, webp, up to 5 MB) are returned as images you can see. Default: first 300 lines. Selectors: `path:N` from line N, `path:N-M` range (with 1 line before, 3 after), `path:N+K` K lines from N, `path:-K` last K lines. Long lines are cut at 768 chars and cannot be edited until seen in full; add `:raw` (e.g. `path:N-M:raw`, or a list `path:3,10-12:raw`) to see them in full. Read-only git views of this repository: `git://status`, `git://log[/<rev>|<a..b>]` (`?limit=&path=&grep=`), `git://diff[/staged|/unstaged|/<base>|/<a..b>|/<a...b>]` (`?stat=1&path=`) and `git://show/<rev>:<path>` (file or directory at a revision, path from the repository root).";
 
 fn parse<A: DeserializeOwned>(name: &str, args: &Value) -> Result<A, Box<ToolOutput>> {
     serde_json::from_value(args.clone())
@@ -628,6 +633,9 @@ mod path_tests {
         let mut defs = Tools::definitions();
         defs.push(Tools::bash_def(true));
         defs.push(Tools::task_def(false, &[], &[]));
+        // The `edit` rewrites are for the hashline description.
+        let hashline = super::edit::description(omp_edit::EditMode::Hashline);
+        defs.iter_mut().find(|d| d.name == "edit").unwrap().description = hashline;
         for (tool, from, _) in super::SHELL_ARM_DESCRIPTIONS {
             let d = defs.iter().find(|d| d.name == tool).unwrap();
             assert!(d.description.contains(from), "{tool}: {}", d.description);

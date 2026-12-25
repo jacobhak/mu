@@ -20,6 +20,8 @@ struct Held {
     coordinator: Option<Coordinator>,
     /// A front end a person drives: the only kind that may offer to archive itself.
     interactive: bool,
+    /// No session is held, but the tools are listed as if one were.
+    preview: bool,
     /// The current turn's input is already recorded.
     admitted: bool,
     events: Option<EventTx>,
@@ -61,7 +63,11 @@ impl Lifecycle {
     /// Whether the agent's own `archive` tool may be offered.
     pub fn tool_available(&self) -> bool {
         let held = self.0.borrow();
-        held.interactive && held.coordinator.is_some()
+        held.interactive && (held.coordinator.is_some() || held.preview)
+    }
+
+    pub fn preview(&self) {
+        self.0.borrow_mut().preview = true;
     }
 
     /// Takes on a session this process just locked. A print run's new session is left out of lists

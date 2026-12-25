@@ -1052,7 +1052,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":54,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":55,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -1206,6 +1206,31 @@ fn an_agent_stays_listed_and_reachable_after_new_gives_it_a_fresh_session() {
     let mut again = Client::connect(&home.join("run").join(format!("{id}.sock")));
     again.hello();
     again.until(caught_up);
+}
+
+#[test]
+fn a_local_handoff_returns_the_same_brief_as_the_cli_and_leaves_a_fresh_session() {
+    let (home, cwd) = fixture();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut c = control(&agent, "laptop", false);
+    c.command(AgentCommand::Prompt("sort the socks".into()));
+    c.until(|v| event_is(v, "TurnEnd"));
+    let subdir = cwd.join("worktree");
+    std::fs::create_dir(&subdir).unwrap();
+    c.command(AgentCommand::SetCwd(subdir.clone()));
+    c.until(|v| event_is(v, "Cwd"));
+    let (code, brief, err) = session(&home, &cwd, &["handoff", &agent.session, "--local"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(brief.contains("sort the socks") && brief.contains(subdir.to_str().unwrap()), "{brief}");
+    c.command(AgentCommand::Handoff);
+    let events = c.until(|v| event_is(v, "QueuePopped"));
+    assert!(!events.iter().any(|e| event_is(e, "TurnStart")), "{events:?}");
+    assert_eq!(events.last().unwrap()["event"]["Event"]["QueuePopped"]["text"], brief);
+    wait_until("the agent has a fresh session in the same directory", || {
+        let rows = agent_list(&home, &cwd);
+        rows.len() == 1 && rows[0]["id"] != agent.session && rows[0]["cwd"] == subdir.to_str().unwrap()
+    });
+    assert_eq!(session(&home, &cwd, &["handoff", &agent.session, "--local"]).1, brief);
 }
 
 /// A client that dies between starting an agent and recording it finds the agent again by its owner name.
@@ -3380,7 +3405,7 @@ fn a_model_switch_takes_effect_idle_and_at_the_next_step_of_a_turn() {
 #[test]
 fn deflate_v1_negotiates_over_a_real_agent_socket_and_cuts_wire_bytes() {
     use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
-    use mu_base::wire::{AgentLine, CODEC_V1, ClientLine, History, MIN_WIRE, Role, WIRE, WireCommand};
+    use mu_base::wire::{AgentLine, CODEC_V1, CODEC_WIRE, ClientLine, History, MIN_WIRE, Role, WIRE, WireCommand};
     use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3600,13 +3625,13 @@ fn deflate_v1_negotiates_over_a_real_agent_socket_and_cuts_wire_bytes() {
             reduction * 100.0
         );
 
-        // Also verify a wire-53 client offering codec stays on plain JSON lines.
+        // Also verify a client too old for the codec that offers it stays on plain JSON lines.
         let (lr, lw) = tokio::net::UnixStream::connect(&agent.socket).await.unwrap().into_split();
         let mut leg_in = WireReader::new(lr, 4 * 1024 * 1024);
         let mut leg_out = WireWriter::new(lw);
         leg_out
             .send_line(&ClientLine::Hello {
-                wire: WIRE - 1,
+                wire: CODEC_WIRE - 1,
                 min_wire: Some(MIN_WIRE),
                 version: "old".into(),
                 reconnect: false,
@@ -3625,7 +3650,7 @@ fn deflate_v1_negotiates_over_a_real_agent_socket_and_cuts_wire_bytes() {
             .unwrap();
         let ReadFrame::Value(lh) = leg_in.next_frame().await.unwrap() else { panic!("legacy hello") };
         let Ok(AgentLine::Hello { wire, codec, .. }) = serde_json::from_value(lh) else { panic!("not hello") };
-        assert_eq!(wire, WIRE - 1);
+        assert_eq!(wire, CODEC_WIRE - 1);
         assert_eq!(codec, None);
     });
 }

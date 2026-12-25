@@ -3,6 +3,7 @@
 use super::client::Providers;
 use super::types::{ProviderError, Request};
 use anyhow::{Result, anyhow};
+use mu_base::config::CacheRetention;
 use mu_base::message::{Block, Message};
 use mu_base::models::{self, Thinking};
 use std::cell::Cell;
@@ -32,12 +33,14 @@ impl Providers {
     /// One-shot completion without tools or thinking. `role_or_model` is a model id, or a role
     /// (optionally `@`-prefixed) whose fallback chain is tried until one model answers.
     /// A failed request's error downcasts to its `ProviderError`.
+    /// `session_id` is the parent conversation's, so the request takes its prompt-cache route.
     pub async fn complete(
         &self,
         role_or_model: &str,
         system: &str,
         prompt: &str,
         max_tokens: u32,
+        session_id: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<String> {
         let sels: Vec<String> = if role_or_model.contains('/') {
@@ -53,6 +56,10 @@ impl Providers {
         if sels.is_empty() {
             return Err(NoModel(role_or_model.to_string()).into());
         }
+        let session_id = session_id.filter(|id| !id.is_empty());
+        let isolated = (session_id.is_some() && self.cfg().mu.providers.cache_retention == CacheRetention::None)
+            .then(|| uuid::Uuid::new_v4().to_string());
+        let session_id = isolated.as_deref().or(session_id);
         let limit = ceiling(max_tokens);
         let mut last = anyhow!("no model");
         for sel in sels {
@@ -71,7 +78,7 @@ impl Providers {
                 tools: &[],
                 messages: &msgs,
                 max_tokens: Some(max_tokens.min(spec.max_output)),
-                session_id: None,
+                session_id,
             };
             let attempt = tokio::time::timeout(limit, self.stream_unwatched(&req, cancel));
             let attempt = attempt.await.unwrap_or_else(|_| {

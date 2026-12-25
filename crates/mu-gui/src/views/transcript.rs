@@ -890,7 +890,7 @@ fn one_line(e: &Entry) -> bool {
         Block::Thinking { md, secs } => md.src.trim().is_empty() || secs.is_some() && !e.fold.expanded(),
         // gate: allow(shared-text) measures the text to size the row and draws nothing
         Block::Notice { text, .. } => !text.contains('\n'),
-        Block::Retry { .. } | Block::Compaction(_) => true,
+        Block::Retry { .. } | Block::Compaction(_) | Block::Usage { .. } => true,
         Block::Answered { answer, .. } => !answer.contains('\n'),
         _ => false,
     }
@@ -911,6 +911,9 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here, retry_left: Option<Duration>) -> A
         Block::Prose { md, linked } => prose(cx, Some(e.id), md, *linked),
         Block::Thinking { md, secs } => thinking(cx, e, md, *secs, here),
         Block::Notice { text, tone } => notice(cx, e.id, Sentence::new(text), *tone),
+        Block::Usage { text } => {
+            meta(cx.t).child(sentences(Sentence::new(text))).debug_selector(|| "usage-line".into()).into_any_element()
+        }
         Block::Woken { jobs, notify } => woken(cx, *jobs, *notify),
         Block::Retry { attempt, max, reason, delay } => retry(cx, *attempt, *max, reason, *delay, retry_left),
         Block::Compaction(c) => compaction(cx, *c),
@@ -1387,7 +1390,7 @@ fn stream_preview(cx: &Cx<'_>, here: &Here, name: &str, body: &str) -> Div {
 fn edit_line_color(t: &Theme, l: &str) -> Hsla {
     if l.starts_with('+') {
         t.ok
-    } else if l.starts_with("PUT") || l.starts_with("CUT") || l.starts_with('[') || l.starts_with("***") {
+    } else if ["@@:", "PUT", "CUT", "[", "***"].iter().any(|marker| l.starts_with(marker)) {
         t.label
     } else {
         t.secondary
@@ -1865,6 +1868,13 @@ fn sentences(text: impl Into<Sentence>) -> Div {
 mod tests {
     use super::*;
     use mu_base::events::AgentEvent;
+
+    #[test]
+    fn streamed_sloppy_headers_stand_out_from_escaped_source() {
+        let t = Theme::build(0);
+        assert_eq!(edit_line_color(&t, "@@:open file"), t.label);
+        assert_eq!(edit_line_color(&t, r"\@@:find"), t.secondary);
+    }
 
     #[test]
     fn thinking_shown_as_it_streamed_stays_one_cursor_stop() {

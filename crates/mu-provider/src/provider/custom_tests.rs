@@ -152,6 +152,8 @@ async fn run(
             StreamEvent::Thinking(t) => format!("thinking:{t}"),
             StreamEvent::ToolCallStart { name, .. } => format!("call:{name}"),
             StreamEvent::ToolCallDelta { json, .. } => format!("args:{json}"),
+            StreamEvent::Headers { status } => format!("headers:{status}"),
+            StreamEvent::Progress => return,
             _ => "other".into(),
         })
     };
@@ -182,7 +184,7 @@ fn a_bearer_endpoint_is_called_at_its_own_v1_path_with_the_key_and_never_the_gat
         let m = run(&s.p, "vllm/org/model", Thinking::Medium, &[Message::user("ping")], &mut events).await.unwrap();
         let Message::Assistant { provider, model, api, .. } = &m else { panic!() };
         assert_eq!((provider.as_str(), model.as_str(), api.as_str()), ("vllm", "vllm/org/model", "openai-completions"));
-        assert_eq!(events, ["text:pong"]);
+        assert_eq!(events, ["headers:200", "text:pong"]);
         let raw = seen.lock().unwrap()[0].clone();
         let h = head(&raw);
         assert!(h.starts_with("post /v1/chat/completions "), "{h}");
@@ -268,9 +270,16 @@ fn effort_models_clamp_and_internal_completions_use_the_off_template() {
         run(&s.p, "vllm/org/effort", Thinking::Max, &[Message::user("hi")], &mut Vec::new()).await.unwrap();
         assert_eq!(body(&seen.lock().unwrap()[0])["reasoning_effort"], "high");
         // Role-fallback completions ask for thinking off.
-        let out = s.p.complete("vllm/org/model", "sys", "title this", 64, &CancellationToken::new()).await.unwrap();
+        let out =
+            s.p.complete("vllm/org/model", "sys", "title this", 64, Some("s1"), &CancellationToken::new())
+                .await
+                .unwrap();
         assert_eq!(out, "pong");
-        let b = body(&seen.lock().unwrap()[1]);
+        let requests = seen.lock().unwrap();
+        for raw in requests.iter() {
+            assert!(head(raw).contains("\r\nx-session-id: s1\r\n"));
+        }
+        let b = body(&requests[1]);
         assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
         assert!(b.get("tools").is_none());
         assert!(!s.gateway_started());
@@ -285,7 +294,10 @@ fn a_tool_turn_replays_reasoning_as_configured_and_survives_a_restart() {
         let mut events = Vec::new();
         let first =
             run(&s.p, "vllm/org/model", Thinking::High, &[Message::user("read a.rs")], &mut events).await.unwrap();
-        assert_eq!(events, ["thinking:think ", "thinking:hard", "call:read", "args:{\"pa", "args:th\":\"a.rs\"}"]);
+        assert_eq!(
+            events,
+            ["headers:200", "thinking:think ", "thinking:hard", "call:read", "args:{\"pa", "args:th\":\"a.rs\"}"]
+        );
         let Message::Assistant { content, .. } = &first else { panic!() };
         assert!(content.iter().any(
             |b| matches!(b, Block::ToolCall { id, arguments, .. } if id == "call_1" && arguments["path"] == "a.rs")

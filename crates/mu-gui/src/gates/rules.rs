@@ -685,6 +685,7 @@ copy_gate! {
 /// clearing a key binding. Matched in code, as whole words.
 const DESTRUCTIVE_PRIMITIVES: &[&str] = &[
     "Command::Cancel",
+    "Command::Withdraw",
     "Command::Stop",
     "Command::Interrupt",
     "Command::KillJobs",

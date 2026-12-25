@@ -7256,6 +7256,7 @@ dependencies = [
  "omp-diff",
  "omp-edit",
  "omp-shell",
+ "omp-vcs",
  "omp-xfs",
  "regex",
  "serde",

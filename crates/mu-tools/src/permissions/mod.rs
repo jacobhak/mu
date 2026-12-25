@@ -270,7 +270,8 @@ impl Permissions {
         let gate = self.gate(&tools.cwd);
         let call = match classify::classify(tools, &gate, name, args) {
             Ok(c) => c,
-            Err(_) => return Verdict::Allow,
+            Err(classify::CallError::Args) => return Verdict::Allow,
+            Err(classify::CallError::Refused(e)) => return Verdict::Deny(e.into()),
         };
         if let Some(a) = &call.bash
             && guard::removes_root_or_home(a, grant::home_dir().as_deref().and_then(Path::to_str))
@@ -722,7 +723,7 @@ mod tests {
         let Verdict::Ask(req) = p.check(&t, "write", &json!({"path": "a/b.txt", "content": "x"})) else { panic!() };
         p.remember(&req.grant.unwrap(), ApprovalScope::Session, false).unwrap();
         assert!(matches!(p.check(&t, "write", &json!({"path": "a/b.txt", "content": "y"})), Verdict::Allow));
-        let edit = |path: &str| json!({"input": format!("[{path}#1A2B]\nPUT 1:\n+x")});
+        let edit = |path: &str| json!({"input": format!("@@:open {path}\n@@:find\na\n@@:rep\nb")});
         assert!(matches!(p.check(&t, "edit", &edit("a/b.txt")), Verdict::Allow), "editing the file the grant names");
         assert!(matches!(p.check(&t, "edit", &edit("a/c.txt")), Verdict::Ask(_)), "another file");
     }
@@ -746,7 +747,7 @@ mod tests {
     fn an_enveloped_edit_header_is_gated_by_the_file_it_targets() {
         let (p, t) = setup(PermissionMode::Edits);
         let outside = outside("envelope").join("zz");
-        let input = format!("[*** Begin Patch] [{}#1A2B]\nPUT 1:\n+x", outside.display());
+        let input = format!("*** Begin Patch\n*** Update File: {}\n@@\n-a\n+b\n*** End Patch", outside.display());
         assert!(matches!(p.check(&t, "edit", &json!({"input": input})), Verdict::Ask(_)));
         let v = p.check(&t, "edit", &json!({"input": "nothing recognisable"}));
         assert!(matches!(v, Verdict::Ask(_)), "a payload with no target fails closed");
@@ -759,16 +760,12 @@ mod tests {
         let out = outside.display();
         let (p, t) = setup(PermissionMode::Edits);
         let edit = |input: String| p.check(&t, "edit", &json!({"input": input}));
-        for header in [format!("file://{out}/zz#1A2B"), format!("@{out}/zz"), format!(":{out}/zz")] {
-            let v = edit(format!("[{header}]\nPUT 1:\n+x"));
-            assert!(matches!(v, Verdict::Ask(_)), "{header}");
+        let open = |path: &str| format!("@@:open {path}\n@@:find\na\n@@:rep\nb");
+        for path in [format!("file://{out}/zz"), format!("@{out}/zz"), format!(":{out}/zz")] {
+            assert!(matches!(edit(open(&path)), Verdict::Ask(_)), "{path}");
         }
-        let v = edit("[a.txt#1A2B]\nMV ../moved.txt".into());
-        assert!(matches!(v, Verdict::Ask(_)), "a move out of the project");
-        let v = edit("[a.txt#1A2B]\nMV b.txt".into());
-        assert!(matches!(v, Verdict::Allow), "a move inside it");
-        let v = edit("[a.txt#1A2B]\nPUT 1:\n+x".into());
-        assert!(matches!(v, Verdict::Allow));
+        assert!(matches!(edit(open("../moved.txt")), Verdict::Ask(_)), "a file out of the project");
+        assert!(matches!(edit(open("a.txt")), Verdict::Allow), "a file inside it");
         std::fs::remove_dir_all(&outside).ok();
     }
 

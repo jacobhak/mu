@@ -57,7 +57,7 @@ impl Sub {
 
 /// The tail of a subagent's session file, read from the host: the events of its last turns.
 pub async fn load(host: &HostProxy, path: PathBuf) -> Result<Vec<AgentEvent>, String> {
-    let args = PageArgs { session: path, upto: None, budget: CATCHUP_BYTES };
+    let args = PageArgs { session: path, upto: None, budget: CATCHUP_BYTES, usage: true };
     let page: Page = call(host, HISTORY_PAGE, &args).await?;
     Ok(page.events)
 }

@@ -2,7 +2,7 @@
 
 ## Interrupting a `-p` run
 
-`mu -p` prints `session: <path>` to stderr as soon as the session exists. Exit codes: 0 done, 1 error, abort or cost cap, 3 interrupted and resumable. `kill -USR1 <pid>` (never a process group) asks a `-p` run to stop: it finishes the running tool, skips the rest of that batch, ends the turn, releases the session and exits 3 with `mu: interrupted; resume with: mu --resume <path>`. A second `SIGUSR1` cancels the current step. Either way the session loads without repair.
+`mu -p` prints `session: <path>` to stderr as soon as the session exists. Exit codes: 0 done, 1 error, abort or cost cap, 3 interrupted and resumable, 4 missing or rejected [`--output-schema`](usage.md) result. `kill -USR1 <pid>` (never a process group) asks a `-p` run to stop: it finishes the running tool, skips the rest of that batch, ends the turn, releases the session and exits 3 with `mu: interrupted; resume with: mu --resume <path>`. A second `SIGUSR1` cancels the current step. Either way the session loads without repair.
 
 Stop details: a stop that arrives before the next tool starts skips every call of that batch, so the run ends at once; one that arrives during a tool lets that tool finish. Any second `SIGUSR1` cancels the current step, including one sent by `mu take` after a manual `kill -USR1` (or by two takes). A fatal error (such as a failed provider request) exits 1 even after a stop; non-fatal errors (a truncated reply, a failed auto-compaction) do not change exit 3.
 

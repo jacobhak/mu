@@ -112,6 +112,20 @@ describe("gateway-pi against real pi", { skip: !PI && "MU_GATEWAY_PI not set" },
     assert.equal(typeof u.generatedAt, "number");
   });
 
+  it("forwards OpenRouter session affinity upstream", async () => {
+    const models = (await (await call("/v1/models")).json()).data;
+    const model = models.find((m) => m.id.startsWith("openrouter/openai/"));
+    assert.ok(model, "the fake OpenRouter has an OpenAI model");
+    const r = await call("/v1/messages", {
+      method: "POST",
+      body: msg({ model: model.id, thinking: { type: "disabled" } }),
+      headers: { "x-session-id": "parent-1" },
+    });
+    assert.equal(r.status, 200);
+    assert.ok(sseEvents(await r.text()).some((e) => e.delta?.text === "pong"));
+    assert.equal(up.requests.at(-1).headers["x-session-id"], "parent-1");
+  });
+
   it("round-trips a thinking + tool-call turn and replays the signature", async () => {
     up.requests.length = 0;
     const r = await call("/v1/messages", { method: "POST", body: msg() });

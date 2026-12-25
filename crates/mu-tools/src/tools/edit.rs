@@ -214,14 +214,10 @@ pub const SHELL_ARM_NEW_FILE: &str = "Create a new file with a quoted heredoc th
 static MODE: std::sync::OnceLock<EditMode> = std::sync::OnceLock::new();
 
 /// Set the edit format once at startup from `[edit] mode` (`MU_EDIT_MODE` overrides). Only the
-/// formats that take a single `input` string are offered: `hashline` (default) and `sloppy`.
+/// formats that take a single `input` string are offered: `sloppy` (default) and `hashline`.
 pub fn set_mode(configured: &str) -> Result<(), String> {
     let name = std::env::var("MU_EDIT_MODE").unwrap_or_else(|_| configured.to_string());
-    let m = match name.trim() {
-        "" | "hashline" => EditMode::Hashline,
-        "sloppy" => EditMode::Sloppy,
-        other => return Err(format!("unknown edit mode {other:?}; use \"hashline\" or \"sloppy\"")),
-    };
+    let m = parse_mode(&name)?;
     match MODE.set(m) {
         Ok(()) => Ok(()),
         Err(again) if MODE.get() == Some(&again) => Ok(()),
@@ -230,7 +226,15 @@ pub fn set_mode(configured: &str) -> Result<(), String> {
 }
 
 pub fn mode() -> EditMode {
-    *MODE.get().unwrap_or(&EditMode::Hashline)
+    *MODE.get().unwrap_or(&EditMode::Sloppy)
+}
+
+fn parse_mode(name: &str) -> Result<EditMode, String> {
+    match name.trim() {
+        "" | "sloppy" => Ok(EditMode::Sloppy),
+        "hashline" => Ok(EditMode::Hashline),
+        other => Err(format!("unknown edit mode {other:?}; use \"sloppy\" or \"hashline\"")),
+    }
 }
 
 pub fn is_hashline() -> bool {
@@ -485,7 +489,11 @@ impl Tools {
     }
 
     pub async fn edit(&self, a: Args, plan: bool) -> ToolOutput {
-        let mut out = self.edit_files_in(mode(), &a.input, plan).await;
+        self.edit_files_in(mode(), &a.input, plan).await
+    }
+
+    pub(super) async fn edit_files_in(&self, mode: EditMode, input: &str, plan: bool) -> ToolOutput {
+        let mut out = self.apply_edit(mode, input, plan).await;
         if self.tool_arm.get() == Some(mu_base::config::ToolArm::Shell) {
             // omp-edit's own message names a tool this arm does not offer.
             out.text = out.text.replace("Use the write tool to create new files.", SHELL_ARM_NEW_FILE);
@@ -493,7 +501,7 @@ impl Tools {
         out
     }
 
-    async fn edit_files_in(&self, mode: EditMode, input: &str, plan: bool) -> ToolOutput {
+    async fn apply_edit(&self, mode: EditMode, input: &str, plan: bool) -> ToolOutput {
         let policy = self.edit_policy(plan);
         match sloppy_deletions(mode, input, &self.cwd) {
             Ok(Some(paths)) => return self.delete_files(&policy, paths).await,
@@ -786,6 +794,43 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn the_default_edit_mode_is_sloppy() {
+        // An unset `[edit] mode` is the empty string.
+        assert_eq!(parse_mode(""), Ok(EditMode::Sloppy));
+        assert_eq!(mode(), EditMode::Sloppy);
+        assert_eq!(parse_mode("hashline"), Ok(EditMode::Hashline));
+        assert!(parse_mode("patch").is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_shell_arm_names_a_heredoc_instead_of_the_write_tool() {
+        let d = mu_testutil::tmp();
+        let t = tools_in(d.path());
+        t.tool_arm.set(Some(mu_base::config::ToolArm::Shell));
+        let out = t.edit_files_in(EditMode::Hashline, "[no-such-file#0000]\nPUT 1:\n+x\n", false).await;
+        assert!(out.is_error && out.text.contains(SHELL_ARM_NEW_FILE), "{}", out.text);
+        assert!(!out.text.contains("write tool"), "{}", out.text);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stale_hashline_edit_is_refused_with_the_surrounding_lines() {
+        let d = mu_testutil::tmp();
+        let t = tools_in(d.path());
+        let file = d.path().join("f.txt");
+        let text = |fourth: &str| format!("one\ntwo\nthree\n{fourth}\nfive\nsix\nseven\n");
+        std::fs::write(&file, text("four")).unwrap();
+        let read = t.read(serde_json::from_value(json!({"path": "f.txt"})).unwrap()).await;
+        let tag = read.text.split(['#', ']']).nth(1).unwrap();
+        std::fs::write(&file, text("changed")).unwrap();
+        let out = t.edit_files_in(EditMode::Hashline, &format!("[f.txt#{tag}]\nPUT 4.=4:\n+4\n"), false).await;
+        assert!(out.is_error, "{}", out.text);
+        for row in ["3:three", "4:changed", "5:five"] {
+            assert!(out.text.contains(row), "{row}: {}", out.text);
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text("changed"));
     }
 
     #[test]

@@ -310,6 +310,7 @@ impl Stream {
         self.live_text.clear();
         self.live_gen += 1;
         self.block_text.clear();
+        self.md_refs.clear();
         self.thinking = None;
         self.thinking_gen += 1;
         self.thinking_shown = false;

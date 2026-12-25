@@ -79,6 +79,8 @@ pub struct RoleEditor {
     /// The edit screen's rows, in the order they are shown.
     rows: Vec<EditRow>,
     models: Vec<String>,
+    /// The models that take `persistent`.
+    persistent: Vec<String>,
     /// The role named by each row of the fallback screen.
     choices: Vec<String>,
     request: Option<u64>,
@@ -109,6 +111,7 @@ impl RoleEditor {
             select: Select::new("Model roles", vec![]),
             rows: Vec::new(),
             models: Vec::new(),
+            persistent: Vec::new(),
             choices: Vec::new(),
             request: None,
             message: String::new(),
@@ -126,6 +129,10 @@ impl RoleEditor {
             _ => editor.open_roles(),
         }
         Ok(editor)
+    }
+
+    pub fn set_persistent(&mut self, models: Vec<String>) {
+        self.persistent = models;
     }
 
     pub fn set_failover_config(
@@ -535,15 +542,16 @@ impl RoleEditor {
 
     fn show_thinking(&mut self) {
         self.screen = Screen::Thinking;
-        let level = self.draft.as_deref().and_then(|v| split_level(v).1);
+        let (model, level) = self.draft.as_deref().map(split_level).unwrap_or_default();
+        let levels = Thinking::levels(self.persistent.contains(&model));
         let items = std::iter::once("No override")
-            .chain(Thinking::NAMES)
+            .chain(levels.iter().copied())
             .map(|s| Item {
                 label: s.into(),
                 detail: if s == "No override" { "Do not force a thinking level".into() } else { String::new() },
             })
             .collect();
-        let selected = level.and_then(|t| Thinking::NAMES.iter().position(|s| *s == t.as_str())).map_or(0, |i| i + 1);
+        let selected = level.and_then(|t| levels.iter().position(|s| *s == t.as_str())).map_or(0, |i| i + 1);
         self.select = Select::new("Choose thinking level", items)
             .context("Saved configuration draft")
             .back_keys(true)

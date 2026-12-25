@@ -30,6 +30,8 @@ pub struct PromptInput<'a> {
     pub bash: bool,
     /// The shell arm of the `[experiment] tools` test: no `grep`, `glob` or `write`.
     pub shell_arm: bool,
+    /// A template rendered in place of the bundled `system.md`.
+    pub template: Option<&'a str>,
 }
 
 const TOOL_RULES: &str = "MUST use the specialized tool over its shell equivalent. `bash` is for real binaries (builds, tests, git, package managers) and short fact pipelines such as counts or checksums.\n\
@@ -160,11 +162,19 @@ fn os_release() -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn system_prompt(i: &PromptInput) -> String {
-    // The kernel release does not change under a running process: read it once.
+fn workstation(text: &str, i: &PromptInput) -> String {
     static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let os = OS.get_or_init(os_release);
     let date = jiff::Zoned::now().strftime("%Y-%m-%d");
+    text.replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
+        .replace("{arch}", std::env::consts::ARCH)
+        .replace("{limits}", mu_base::cgroup::workstation_lines())
+        .replace("{date}", &date.to_string())
+        .replace("{model}", i.model)
+        .replace("{cwd}", &i.cwd.display().to_string())
+}
+
+fn template_text(text: &str, i: &PromptInput) -> String {
     let bash_wait_rule = if !i.bash {
         NO_SHELL_RULE
     } else if i.jobs {
@@ -172,14 +182,11 @@ pub(crate) fn system_prompt(i: &PromptInput) -> String {
     } else {
         BASH_ASYNC_RULE
     };
-    let mut s = tool_text(SYSTEM, i)
-        .replace("{bash_wait_rule}", bash_wait_rule)
-        .replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
-        .replace("{arch}", std::env::consts::ARCH)
-        .replace("{limits}", mu_base::cgroup::workstation_lines())
-        .replace("{date}", &date.to_string())
-        .replace("{model}", i.model)
-        .replace("{cwd}", &i.cwd.display().to_string());
+    tool_text(text, i).replace("{bash_wait_rule}", bash_wait_rule)
+}
+
+pub(crate) fn system_prompt(i: &PromptInput) -> String {
+    let mut s = workstation(&template_text(i.template.unwrap_or(SYSTEM), i), i);
     append_decisions(&mut s, i);
     append_delegation(&mut s, i, false);
     if i.subagent {
@@ -231,6 +238,15 @@ pub(crate) fn system_prompt(i: &PromptInput) -> String {
     s
 }
 
+/// The template's static part and its `<workstation>` block, which changes with the run.
+fn split_template<'a>(i: &PromptInput<'a>) -> (&'a str, &'a str) {
+    // Only the bundled template guarantees a static prefix.
+    match i.template {
+        Some(template) => ("", template),
+        None => SYSTEM.split_at(SYSTEM.find("<workstation>").unwrap_or(SYSTEM.len())),
+    }
+}
+
 /// Marker that tells Claude Code where the cacheable static prefix ends and per-run context starts.
 pub(crate) use mu_base::message::SYSTEM_DYNAMIC_BOUNDARY as CLAUDE_DYNAMIC_BOUNDARY;
 
@@ -247,21 +263,8 @@ pub(crate) fn system_prompt_split(i: &PromptInput) -> String {
 }
 
 fn arranged(i: &PromptInput, claude_note: bool) -> String {
-    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let os = OS.get_or_init(os_release);
-    let date = jiff::Zoned::now().strftime("%Y-%m-%d");
-    let bash_wait_rule = if !i.bash {
-        NO_SHELL_RULE
-    } else if i.jobs {
-        BASH_WAIT_RULE
-    } else {
-        BASH_ASYNC_RULE
-    };
-    let (static_base, workstation_tpl) = match SYSTEM.find("<workstation>") {
-        Some(pos) => (&SYSTEM[..pos], &SYSTEM[pos..]),
-        None => (SYSTEM, ""),
-    };
-    let mut s = tool_text(static_base, i).replace("{bash_wait_rule}", bash_wait_rule);
+    let (static_base, workstation_tpl) = split_template(i);
+    let mut s = template_text(static_base, i);
     append_decisions(&mut s, i);
     append_delegation(&mut s, i, claude_note);
     if i.subagent {
@@ -301,15 +304,7 @@ fn arranged(i: &PromptInput, claude_note: bool) -> String {
     s.insert_str(boundary, &format!("\n\n{CLAUDE_DYNAMIC_BOUNDARY}\n\n"));
 
     if !workstation_tpl.is_empty() {
-        s.push_str(
-            &workstation_tpl
-                .replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
-                .replace("{arch}", std::env::consts::ARCH)
-                .replace("{limits}", mu_base::cgroup::workstation_lines())
-                .replace("{date}", &date.to_string())
-                .replace("{model}", i.model)
-                .replace("{cwd}", &i.cwd.display().to_string()),
-        );
+        s.push_str(&workstation(&template_text(workstation_tpl, i), i));
     }
     if let Some(p) = i.mode {
         s.push('\n');
@@ -369,20 +364,7 @@ When the `task` tool is available, SHOULD use it instead of doing everything inl
 /// `mu`'s project context, rules, skills, active mode, plugin context, and workstation metadata.
 /// Keep tool descriptions in eager MCP declarations: the hashline rules in this field trigger a 429.
 pub fn system_prompt_antigravity(i: &PromptInput<'_>) -> String {
-    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let os = OS.get_or_init(os_release);
-    let date = jiff::Zoned::now().strftime("%Y-%m-%d");
-    let bash_wait_rule = if !i.bash {
-        NO_SHELL_RULE
-    } else if i.jobs {
-        BASH_WAIT_RULE
-    } else {
-        BASH_ASYNC_RULE
-    };
-    let (static_base, workstation_tpl) = match SYSTEM.find("<workstation>") {
-        Some(pos) => (&SYSTEM[..pos], &SYSTEM[pos..]),
-        None => (SYSTEM, ""),
-    };
+    let (static_base, workstation_tpl) = split_template(i);
     let mut s = String::from(
         "# mu Runtime\n\
 You are running inside `mu`, which provides all tools through the `mu` MCP server.\n\
@@ -396,7 +378,7 @@ You are running inside `mu`, which provides all tools through the `mu` MCP serve
         );
     }
     s.push('\n');
-    s.push_str(tool_text(static_base, i).replace("{bash_wait_rule}", bash_wait_rule).trim_end());
+    s.push_str(template_text(static_base, i).trim_end());
     s.push('\n');
     append_decisions(&mut s, i);
     append_delegation(&mut s, i, false);
@@ -435,15 +417,7 @@ You are running inside `mu`, which provides all tools through the `mu` MCP serve
     }
     if !workstation_tpl.is_empty() {
         s.push('\n');
-        s.push_str(
-            &workstation_tpl
-                .replace("{os}", format!("{} {}", std::env::consts::OS, os.trim()).trim_end())
-                .replace("{arch}", std::env::consts::ARCH)
-                .replace("{limits}", mu_base::cgroup::workstation_lines())
-                .replace("{date}", &date.to_string())
-                .replace("{model}", i.model)
-                .replace("{cwd}", &i.cwd.display().to_string()),
-        );
+        s.push_str(&workstation(&template_text(workstation_tpl, i), i));
     }
     if let Some(p) = i.mode {
         s.push('\n');
@@ -515,6 +489,7 @@ mod tests {
             plugin_ctx: &Default::default(),
             mcp_instructions: None,
             roles: &[],
+            template: None,
         });
         assert!(sp.contains("- alpha: first\n") && !sp.contains("- hid:") && sp.contains("<rules>\nuser rule"));
         assert!(sp.contains("never changes what the user asked for") && !sp.contains("Matching skill → MUST"));
@@ -549,6 +524,7 @@ mod tests {
             plugin_ctx: &Default::default(),
             mcp_instructions: None,
             roles: &[],
+            template: None,
         });
         assert!(sp.contains("<dir-context>\nSome directories may have rules; deeper rules override higher ones.\nBefore changes in these directories, MUST read:\n- a/AGENTS.md\n- a/b/c/d/AGENTS.md\n</dir-context>"));
     }
@@ -573,6 +549,7 @@ mod tests {
             plugin_ctx: &plugins,
             mcp_instructions: None,
             roles: &[],
+            template: None,
         };
         let sp = system_prompt(&input(true));
         assert!(sp.contains("NEVER use `sed`, `perl`") && sp.contains("NEVER `cat`"));
@@ -607,6 +584,7 @@ mod tests {
                 plugin_ctx,
                 mcp_instructions: mcp,
                 roles: &[],
+                template: None,
             })
         };
         let a = build("m-one", "/tmp/a", None, &empty, None);
@@ -639,6 +617,7 @@ mod tests {
             plugin_ctx: &plugins,
             mcp_instructions: None,
             roles: &[],
+            template: None,
         };
         let on = system_prompt(&input(true));
         assert!(on.contains("every command in its own shell") && on.contains("use `wait`"));
@@ -671,6 +650,7 @@ mod tests {
             plugin_ctx: &plugins,
             mcp_instructions: None,
             roles: &[],
+            template: None,
         };
         let sp = system_prompt(&input(false));
         assert!(sp.contains("This run has no shell"), "{sp}");
@@ -699,6 +679,7 @@ mod tests {
             plugin_ctx: &plugins,
             mcp_instructions: None,
             roles: &[],
+            template: None,
         };
         assert!(system_prompt(&input(true, false)).contains("# Delegation"));
         assert!(!system_prompt(&input(false, false)).contains("# Delegation"));
@@ -723,6 +704,7 @@ mod tests {
             ask: false,
             task,
             roles: &roles,
+            template: None,
             agent_prompt: None,
             plugin_ctx: &plugins,
             mcp_instructions: None,
@@ -752,6 +734,7 @@ mod tests {
             plugin_ctx: &plugins,
             mcp_instructions: None,
             roles: &[],
+            template: None,
         };
         let on = system_prompt(&input(true));
         assert!(on.contains("# Decisions") && on.contains("MUST be asked with `ask`"));
@@ -781,6 +764,7 @@ mod tests {
             plugin_ctx: &plugins,
             mcp_instructions: None,
             roles: &roles,
+            template: None,
         };
         let control = system_prompt_antigravity(&input(false));
         assert!(control.contains("# mu Runtime"), "{control}");

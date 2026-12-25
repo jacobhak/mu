@@ -140,6 +140,10 @@ impl Tools {
 
     /// Maps a user-supplied path or internal URL to a filesystem path.
     pub fn resolve(&self, p: &str) -> Result<Resolved, String> {
+        // Not a file: `read` handles it before resolving.
+        if p.starts_with(super::git::PREFIX) {
+            return Err("git:// URLs are read-only and work only with `read`".into());
+        }
         let Some((scheme, rest)) = split_scheme(p) else {
             return Ok(Resolved { path: self.abs(p), scheme: None });
         };

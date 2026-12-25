@@ -22,11 +22,15 @@ impl WireFormat for Completions {
         format!("{base}/chat/completions")
     }
 
+    fn headers(&self, req: &Request) -> Vec<(&'static str, String)> {
+        req.cache_session().map(|id| ("x-session-id", id.to_string())).into_iter().collect()
+    }
+
     fn body(&self, req: &Request) -> Value {
         body(req)
     }
 
-    fn decoder(&self, req: &Request) -> Box<dyn Decoder> {
+    fn decoder(&self, req: &Request, _dump: Option<super::RefusalDump>) -> Box<dyn Decoder> {
         Box::new(Assembler::new(req.model))
     }
 }
@@ -34,6 +38,10 @@ impl WireFormat for Completions {
 impl Decoder for Assembler {
     fn feed(&mut self, chunk: &[u8], ev: &mut dyn FnMut(StreamEvent)) -> Result<Option<Message>, ProviderError> {
         Assembler::feed(self, chunk, ev)
+    }
+
+    fn saw_data(&self) -> bool {
+        self.sse.saw_data
     }
 
     fn finish(&mut self) -> Option<Message> {
@@ -549,7 +557,11 @@ mod tests {
     }
 
     fn wire(req: &Request, route: &Route) -> Result<Built, ProviderError> {
-        Ok(Built { url: Completions.url(&route.base), body: Completions.body(req), decoder: Completions.decoder(req) })
+        Ok(Built {
+            url: Completions.url(&route.base),
+            body: Completions.body(req),
+            decoder: Completions.decoder(req, None),
+        })
     }
 
     const INTERLEAVED: &[u8] = include_bytes!("testdata/completions/interleaved.sse");
@@ -692,6 +704,22 @@ mod tests {
         let b = body(&request(&hacked, Thinking::High, &[], &[]));
         assert_eq!(b["stream"], true);
         assert_eq!(b["opts"]["model"], "inner");
+    }
+
+    #[test]
+    fn persistent_is_sent_only_where_the_ladder_lists_it() {
+        let ladder = |efforts: &str| {
+            custom(
+                &format!(
+                    "base_url = \"https://x.test/v1\"\n[models.\"org/e\"]\nreasoning = \"effort\"\nefforts = {efforts}"
+                ),
+                "org/e",
+            )
+        };
+        let long = ladder(r#"["low", "high", "persistent"]"#);
+        assert_eq!(effort(&long, Thinking::Persistent).as_deref(), Some("persistent"));
+        assert_eq!(effort(&long, Thinking::Max).as_deref(), Some("high"));
+        assert_eq!(effort(&ladder(r#"["low", "high"]"#), Thinking::Persistent).as_deref(), Some("high"));
     }
 
     #[test]
@@ -1094,7 +1122,11 @@ mod tests {
             StreamEvent::Thinking(t) => Seen::Thinking(t.into()),
             StreamEvent::ToolCallStart { id, name } => Seen::Start(id.into(), name.into()),
             StreamEvent::ToolCallDelta { id, json } => Seen::Delta(id.into(), json.into()),
-            StreamEvent::Retry { .. } | StreamEvent::Notice(_) | StreamEvent::FailedAttemptUsage(_) => return None,
+            StreamEvent::Retry { .. }
+            | StreamEvent::Notice(_)
+            | StreamEvent::FailedAttemptUsage(_)
+            | StreamEvent::Headers { .. }
+            | StreamEvent::Progress => return None,
         })
     }
 
@@ -1286,6 +1318,7 @@ data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}
             ProviderError::Fatal(_) => "fatal",
             ProviderError::Dropped(_) => "dropped",
             ProviderError::Aborted => "aborted",
+            ProviderError::ReasoningRefusal => "refusal",
         };
         assert_eq!(class(json!({"message":"slow down","code":"rate_limit_exceeded"})), "retry");
         assert_eq!(class(json!({"message":"busy","code":503})), "retry");

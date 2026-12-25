@@ -157,6 +157,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let contextButton = UIButton(type: .system)
     private let recoveredButton = UIButton(type: .system)
     private let activitySpinner = UIActivityIndicatorView(style: .medium)
+    private var requestTimer: Timer?
+    private var requestLineTask: Task<Void, Never>?
+    private var requestLine: String?
     private let activity = UIStackView()
     private let prChipRow = UIStackView(arrangedSubviews: [UIView()])
 
@@ -650,7 +653,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
         retryButton.setTitle("Retry", for: .normal)
         retryButton.accessibilityIdentifier = "retry"
-        retryButton.accessibilityHint = "Resends the last request after a failed or stopped turn"
+        retryButton.titleLabel?.numberOfLines = 0
         retryButton.addAction(UIAction { [weak self] _ in self?.retry() }, for: .touchUpInside)
 
         historyStack.axis = .vertical
@@ -993,6 +996,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         linkTask?.cancel()
         timer?.invalidate()
+        requestTimer?.invalidate()
+        requestLineTask?.cancel()
     }
 
     /// Ends this session's attachment and keeps its unsent text; the workspace calls it when the pane goes away.
@@ -1154,6 +1159,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func stopPolling() {
+        stopRequestClock()
         linkTask?.cancel()
         linkTask = nil
         timer?.invalidate()
@@ -1697,7 +1703,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 table.tableHeaderView = nil
             }
         }
-        retryButton.isEnabled = controlling && (snap?.canRetry ?? false)
+        let canRestart = snap?.requestActive == true
+        retryButton.setTitle(canRestart ? "Abort & Retry" : "Retry", for: .normal)
+        retryButton.accessibilityHint = canRestart ? "Restarts the current model request without stopping the turn"
+            : "Resends the last request after a failed or stopped turn"
+        retryButton.isEnabled = controlling && (canRestart || snap?.canRetry == true)
         retryButton.isHidden = !retryButton.isEnabled
 
         let modelName = snap?.model ?? ""
@@ -1706,7 +1716,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         modelButton.isEnabled = controlling
         let level = snap?.thinking ?? ""
         thinkingButton.isHidden = snap?.reasoning != true
-        thinkingButton.configuration?.title = TranscriptSetting.showThinkingLevel.enabled ? level : nil
+        thinkingButton.configuration?.title = TranscriptSetting.showThinkingLevel.enabled ? (level == "persistent" ? "∞" : level) : nil
         thinkingButton.accessibilityLabel = "Thinking: \(level)"
         thinkingButton.isEnabled = controlling
         let mode = snap?.mode ?? ""
@@ -1849,7 +1859,43 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         activity.isHidden = requestVisible || (!hasStatus && progressButton.isHidden && (prChip.isHidden || separate))
     }
 
+    private func syncRequestClock() {
+        guard !detached, !suspended, !resumed, snap?.requestActive == true else {
+            stopRequestClock()
+            return
+        }
+        guard requestTimer == nil else { return }
+        let next = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshRequestLine() }
+        }
+        requestTimer = next
+        RunLoop.main.add(next, forMode: .common)
+        refreshRequestLine()
+    }
+
+    private func stopRequestClock() {
+        requestTimer?.invalidate()
+        requestTimer = nil
+        requestLineTask?.cancel()
+        requestLineTask = nil
+        requestLine = nil
+    }
+
+    private func refreshRequestLine() {
+        guard requestLineTask == nil else { return }
+        let client = model.client
+        requestLineTask = Task { [weak self] in
+            let line = await client.requestLine()
+            guard !Task.isCancelled, let self else { return }
+            requestLineTask = nil
+            guard line != requestLine else { return }
+            requestLine = line
+            updateActivity()
+        }
+    }
+
     private func updateActivity() {
+        syncRequestClock()
         guard !detached, !suspended else {
             activitySpinner.stopAnimating()
             updateActivityBarVisibility()
@@ -1870,7 +1916,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             else if s.compacting {
                 operation = "Compacting context"
                 status = status ?? operation
-            } else if s.running, s.approval == nil, s.request == nil { operation = "Working" }
+            } else if s.running, s.approval == nil, s.request == nil {
+                operation = "Working"
+                if status == nil || status == "observing" { status = requestLine ?? status }
+            }
         } else if let s = snap, !s.status.isEmpty {
             operation = s.status.prefix(1).uppercased() + s.status.dropFirst()
             // Routine progress uses the named spinner without adding a row above the composer.
@@ -2913,9 +2962,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         case "compact": askCommandArgument("compact", title: "Compact Context", placeholder: "Focus (optional)", action: "Compact")
         default:
             if !command.args.isEmpty {
+                let args = name == "thinking" ? model.client.thinkingLevels() : command.args
                 let picker = PickerViewController(
                     title: "/\(name)", noun: "options",
-                    items: command.args.map { PickerItem(id: $0, title: $0.capitalized, selected: $0 == snap?.thinking && name == "thinking") },
+                    items: args.map { PickerItem(id: $0, title: $0.capitalized, selected: $0 == snap?.thinking && name == "thinking") },
                     searchable: false
                 ) { [weak self] item in self?.runSlash("/\(name) \(item.id)") }
                 presentSheet(picker, from: self, medium: true)
@@ -3122,9 +3172,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func retry() {
-        guard controlling, snap?.canRetry == true else { return }
+        let restart = snap?.requestActive == true
+        guard controlling, restart || snap?.canRetry == true else { return }
         wake()
-        model.run({ try $0.retry() }) { [weak self] error in
+        model.run({ client in
+            if restart { try client.restartRequest() } else { try client.retry() }
+        }) { [weak self] error in
             if let self, let error { presentError(error, from: self, title: "Retry failed") }
         }
     }
@@ -3755,7 +3808,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             findBar.update(current: nil, total: 0, query: "")
             return
         }
-        for (i, row) in rows.enumerated() {
+        for (i, row) in rows.enumerated() where outline.owner[i] != nil {
             var n = 0
             for text in segments(row) { n += FindMark.ranges(of: findQuery, in: text).count }
             matches.append(contentsOf: (0..<n).map { (i, $0) })

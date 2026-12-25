@@ -118,7 +118,7 @@ impl App {
 
     /// Reads one page: the newest without `upto`, else the one before it.
     fn read_cold(&mut self, read: u64, path: PathBuf, upto: Option<String>) {
-        let args = PageArgs { session: path, upto, budget: PAGE_BYTES };
+        let args = PageArgs { session: path, upto, budget: PAGE_BYTES, usage: true };
         self.host_call(HISTORY_PAGE, &args, move |app, r: Result<Value, String>| {
             let Some(cold) = app.cold.as_mut().filter(|c| c.read == read) else { return };
             let older = std::mem::take(&mut cold.paging);

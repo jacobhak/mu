@@ -88,7 +88,7 @@ async fn dispatch(req: Request) -> Result<Value, RpcError> {
 async fn prompt_submit(p: &Value) -> Value {
     let c = ctx::get();
     let cfg = Config::load();
-    if cfg.review && !c.subagent {
+    if cfg.review && !c.subagent && c.session_file.is_some() {
         review::spawn_drain_once(cfg.clone());
     }
     if p["userTurn"].as_u64() != Some(1) || p["resumed"].as_bool().unwrap_or(false) {

@@ -10,10 +10,22 @@ pub enum Thinking {
     High,
     XHigh,
     Max,
+    /// Codex's long-running mode, not a deeper effort: only models that advertise `persistent` take it.
+    Persistent,
 }
 
 impl Thinking {
-    pub const NAMES: [&'static str; 6] = ["off", "low", "medium", "high", "xhigh", "max"];
+    pub const NAMES: [&'static str; 7] = ["off", "low", "medium", "high", "xhigh", "max", "persistent"];
+
+    /// The level names to offer for a model that does or does not take `persistent`.
+    pub fn levels(persistent: bool) -> &'static [&'static str] {
+        &Self::NAMES[..Self::NAMES.len() - usize::from(!persistent)]
+    }
+
+    /// The level in effect on a model that does or does not take `persistent`.
+    pub fn effective(self, persistent: bool) -> Self {
+        if self == Self::Persistent && !persistent { Self::Max } else { self }
+    }
 
     pub fn as_str(self) -> &'static str {
         Self::NAMES[self as usize]
@@ -27,18 +39,21 @@ impl Thinking {
             "high" => Self::High,
             "xhigh" => Self::XHigh,
             "max" => Self::Max,
+            "persistent" => Self::Persistent,
             _ => return None,
         })
     }
 
-    pub fn cycle(self) -> Self {
+    /// The next level; `persistent` says whether the model takes it.
+    pub fn cycle(self, persistent: bool) -> Self {
         match self {
             Self::Off => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
             Self::High => Self::XHigh,
             Self::XHigh => Self::Max,
-            Self::Max => Self::Off,
+            Self::Max if persistent => Self::Persistent,
+            Self::Max | Self::Persistent => Self::Off,
         }
     }
 
@@ -50,6 +65,7 @@ impl Thinking {
             Self::High => Some(16384),
             Self::XHigh => Some(32768),
             Self::Max => Some(64000),
+            Self::Persistent => None,
         }
     }
 }
@@ -141,10 +157,14 @@ fn effort_rank(name: &str) -> Option<i32> {
 }
 
 /// The effort in `efforts` nearest to mu's `level` (ties go to the lower one). `None` for
-/// `Off`, or when the ladder is empty.
+/// `Off`, or when the ladder is empty. `Persistent` is itself when listed, else the highest effort.
 pub fn clamp_effort(level: Thinking, efforts: &[String]) -> Option<&str> {
     if level == Thinking::Off {
         return None;
+    }
+    if level == Thinking::Persistent {
+        let listed = efforts.iter().find(|e| *e == "persistent").map(String::as_str);
+        return listed.or_else(|| clamp_effort(Thinking::Max, efforts));
     }
     let want = level as i32;
     efforts
@@ -152,6 +172,17 @@ pub fn clamp_effort(level: Thinking, efforts: &[String]) -> Option<&str> {
         .filter_map(|e| Some((e.as_str(), effort_rank(e)?)))
         .min_by_key(|(_, r)| ((r - want).abs(), *r))
         .map(|(e, _)| e)
+}
+
+/// The lowest effort the model offers, when that asks for less reasoning than `level`.
+pub fn lower_effort(spec: &ThinkingSpec, level: Thinking) -> Option<Thinking> {
+    if level == Thinking::Off || spec.mode == ThinkingMode::None {
+        return None;
+    }
+    let floor =
+        spec.efforts.iter().filter_map(|e| Thinking::parse(e)).min_by_key(|t| *t as usize).unwrap_or(Thinking::Low);
+    let distinct = spec.efforts.is_empty() || clamp_effort(level, &spec.efforts) != clamp_effort(floor, &spec.efforts);
+    ((floor as usize) < level as usize && distinct).then_some(floor)
 }
 
 /// Per-model flags for Chat Completions servers, as omp resolves them in its catalog.
@@ -269,6 +300,10 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
+    pub fn takes_persistent(&self) -> bool {
+        self.thinking.efforts.iter().any(|e| e == "persistent")
+    }
+
     /// Stands in while no model is chosen (the TUI before `/model`). No request goes out with it.
     pub fn unselected() -> Self {
         Self::gateway("", DEFAULT_WINDOW, DEFAULT_MAX_OUT)
@@ -384,6 +419,22 @@ pub struct GatewayModel {
     pub id: String,
     pub context_length: Option<u32>,
     pub max_output_tokens: Option<u32>,
+    /// Gateway-advertised effort ladder for Codex models that take `persistent` on Responses.
+    pub codex_efforts: Vec<String>,
+}
+
+impl GatewayModel {
+    /// Gateway Codex routes that advertise `persistent` need the Responses transport.
+    pub fn apply_codex_efforts(&self, spec: &mut ModelSpec) {
+        if self.codex_efforts.iter().any(|e| e == "persistent") {
+            spec.api = Api::OpenAiResponses;
+            spec.wire_id.clone_from(&self.id);
+            spec.thinking = ThinkingSpec { mode: ThinkingMode::Effort, efforts: self.codex_efforts.clone() };
+        } else if spec.api == Api::OpenAiResponses {
+            spec.api = Api::AnthropicMessages;
+            spec.thinking = ThinkingSpec::default();
+        }
+    }
 }
 
 pub const DEFAULT_WINDOW: u32 = 200_000;
@@ -494,7 +545,13 @@ pub fn resolve(
     let gw = gateway_models.and_then(|g| g.iter().find(|m| m.id == base));
     let mut spec = match native_spec(provider, model) {
         Some(s) => s,
-        None => ModelSpec::gateway(&base, DEFAULT_WINDOW, DEFAULT_MAX_OUT),
+        None => {
+            let mut s = ModelSpec::gateway(&base, DEFAULT_WINDOW, DEFAULT_MAX_OUT);
+            if let Some(g) = gw {
+                g.apply_codex_efforts(&mut s);
+            }
+            s
+        }
     };
     // Explicit models.toml limits win, then what the catalog or gateway reports.
     let known = spec.native.then_some((spec.context_window, spec.max_output));
@@ -534,19 +591,25 @@ mod tests {
 
     #[test]
     fn levels_parse_cycle_and_budget() {
-        for t in [Thinking::Off, Thinking::Low, Thinking::Medium, Thinking::High, Thinking::XHigh, Thinking::Max] {
+        for t in Thinking::NAMES.map(|n| Thinking::parse(n).unwrap()) {
             assert_eq!(Thinking::parse(t.as_str()), Some(t));
         }
         assert_eq!(Thinking::parse("ultra"), None);
         let mut t = Thinking::Off;
         let order: Vec<&str> = (0..7)
             .map(|_| {
-                t = t.cycle();
+                t = t.cycle(false);
                 t.as_str()
             })
             .collect();
         assert_eq!(order, ["low", "medium", "high", "xhigh", "max", "off", "low"]);
         assert_eq!((Thinking::XHigh.budget(), Thinking::Max.budget()), (Some(32768), Some(64000)));
+        assert_eq!(Thinking::Persistent.budget(), None);
+        assert_eq!(Thinking::Max.cycle(true), Thinking::Persistent);
+        assert_eq!(Thinking::Persistent.cycle(true), Thinking::Off);
+        assert_eq!(Thinking::levels(true).last(), Some(&"persistent"));
+        assert_eq!(Thinking::levels(false).last(), Some(&"max"));
+        assert_eq!(split_level("codex/a:persistent"), ("codex/a".into(), Some(Thinking::Persistent)));
     }
 
     fn no_native(_: &str, _: &str) -> Option<ModelSpec> {
@@ -566,6 +629,7 @@ mod tests {
             id: "anthropic/claude-sonnet-5-5".into(),
             context_length: Some(500),
             max_output_tokens: Some(9),
+            codex_efforts: Vec::new(),
         }];
         let (m, l) = resolve("@default:low", &c, Some(&gw), &no_native).unwrap();
         assert_eq!((m.context_window, m.max_output, l), (500, 9, Some(Thinking::Low)));
@@ -585,6 +649,11 @@ mod tests {
         assert_eq!(clamp_effort(Thinking::Max, &ladder), Some("max"));
         assert_eq!(clamp_effort(Thinking::Low, &l(&["minimal", "low"])), Some("low"));
         assert_eq!(clamp_effort(Thinking::Low, &[]), None);
+        let long = l(&["low", "max", "persistent"]);
+        assert_eq!(clamp_effort(Thinking::Persistent, &long), Some("persistent"));
+        assert_eq!(clamp_effort(Thinking::Max, &long), Some("max"));
+        assert_eq!(clamp_effort(Thinking::Persistent, &ladder), Some("max"));
+        assert_eq!(clamp_effort(Thinking::Persistent, &l(&["low", "high"])), Some("high"));
     }
 
     #[test]

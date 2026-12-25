@@ -25,6 +25,7 @@ fn table(roles: Vec<RoleView>) -> Value {
         roles,
         failover: Default::default(),
         wait_threshold: String::new(),
+        persistent: Vec::new(),
     })
     .unwrap()
 }
@@ -156,6 +157,7 @@ fn model_picker_refreshes_sources_and_adds_discovered_runtime_models() {
     assert_eq!(only_call(&reload).1, MODEL_ROWS);
 
     let updated = serde_json::to_value(mu_front::host::models::ModelRows {
+        persistent: Vec::new(),
         roles: Vec::new(),
         rows: vec![
             mu_front::host::models::ModelRow {

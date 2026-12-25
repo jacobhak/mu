@@ -605,7 +605,7 @@ impl Session {
                 self.cancel();
                 self.queue.push_front(Work::Prompt(i, serial));
             }
-            Command::Cancel => self.cancel(),
+            Command::Cancel | Command::Withdraw => self.cancel(),
             Command::Mode { name, prompt } => {
                 if self.mode.as_deref() == Some(name.as_str()) && prompt.is_none() {
                     self.mode = None;

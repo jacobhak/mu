@@ -123,6 +123,10 @@ impl Catchup {
             }
             return line;
         }
+        // A heartbeat only times the live request; replaying it would say nothing.
+        if let AgentEvent::Request(crate::request::RequestUpdate::Progress) = ev {
+            return event_line(WireEvent::Event(ev));
+        }
         let boundary = is_boundary(&ev);
         let state = state_of(&ev);
         let mark = if let AgentEvent::TurnMark { leaf } = &ev { Some(leaf.clone()) } else { None };
@@ -145,6 +149,9 @@ impl Catchup {
                     | AgentEvent::ToolStart { .. }
                     | AgentEvent::Failover { .. }
                     | AgentEvent::FailoverEnd { .. }
+                    | AgentEvent::Request(
+                        crate::request::RequestUpdate::Restarted | crate::request::RequestUpdate::Ended
+                    )
                     | AgentEvent::Error(_)
                     | AgentEvent::Exit
             )

@@ -25,7 +25,7 @@ pub const RESERVED_BODY_KEYS: [&str; 11] = [
 ];
 
 /// The effort names a model's ladder may use, lowest first.
-pub const EFFORT_LADDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+pub const EFFORT_LADDER: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"];
 
 /// The fields a Chat Completions server may carry its reasoning text in.
 pub const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];

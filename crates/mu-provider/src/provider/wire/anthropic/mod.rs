@@ -3,6 +3,7 @@ pub mod native;
 use super::convert::{normalize_id, paired, tool_list, unavailable};
 use super::usage;
 use super::{SseFrames, WireFormat};
+use crate::provider::refusal_dump::RefusalDump;
 use crate::provider::retry;
 use crate::provider::sse::SseDecoder;
 use crate::provider::types::{Decoder, ProviderError, Request, StreamEvent};
@@ -29,6 +30,10 @@ impl WireFormat for Anthropic {
             if !betas.is_empty() {
                 headers.push(("anthropic-beta", betas.join(",")));
             }
+        } else if matches!(req.model.provider.as_str(), "openai" | "openai-codex" | "openrouter")
+            && let Some(id) = req.cache_session()
+        {
+            headers.push(("x-session-id", id.to_string()));
         }
         headers
     }
@@ -37,14 +42,18 @@ impl WireFormat for Anthropic {
         if self.direct { native::body(req).0 } else { body(req) }
     }
 
-    fn decoder(&self, req: &Request) -> Box<dyn Decoder> {
-        Box::new(Assembler::new(req.model))
+    fn decoder(&self, req: &Request, dump: Option<RefusalDump>) -> Box<dyn Decoder> {
+        Box::new(Assembler { dump, ..Assembler::new(req.model) })
     }
 }
 
 impl Decoder for Assembler {
     fn feed(&mut self, chunk: &[u8], ev: &mut dyn FnMut(StreamEvent)) -> Result<Option<Message>, ProviderError> {
         Assembler::feed(self, chunk, ev)
+    }
+
+    fn saw_data(&self) -> bool {
+        self.sse.saw_data
     }
 
     fn usage(&self) -> Usage {
@@ -100,7 +109,8 @@ pub(super) fn tools_json(tools: &[ToolDef]) -> Vec<Value> {
 /// The gateway takes the full `provider/model` id and adds prompt caching itself.
 pub fn body(req: &Request) -> Value {
     let max_tokens = output_cap(req);
-    let level = req.thinking.get();
+    // The gateway's Anthropic route has no `persistent`.
+    let level = req.thinking.get().effective(false);
     let budget = clamp_budget(level.budget(), max_tokens);
     let th = match budget {
         Some(b) => json!({"type":"enabled","budget_tokens":b}),
@@ -210,6 +220,11 @@ pub struct Assembler {
     usage: Usage,
     stop: StopReason,
     response_id: Option<String>,
+    refusal: Option<bool>,
+    /// Tracks content even when the stream didn't close a block, or mu doesn't render its type.
+    reasoning: bool,
+    replay_safe: bool,
+    dump: Option<RefusalDump>,
 }
 
 impl Assembler {
@@ -224,11 +239,18 @@ impl Assembler {
             usage: Usage::default(),
             stop: StopReason::Stop,
             response_id: None,
+            refusal: None,
+            reasoning: false,
+            replay_safe: true,
+            dump: None,
         }
     }
 
     fn frame(&mut self, data: &str, ev: &mut dyn FnMut(StreamEvent)) -> Result<Option<Message>, ProviderError> {
         let v: Value = serde_json::from_str(data).map_err(|e| ProviderError::Fatal(format!("bad stream json: {e}")))?;
+        if let Some(dump) = &mut self.dump {
+            dump.event(&v);
+        }
         let idx = v["index"].as_u64().unwrap_or(0);
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
@@ -238,16 +260,31 @@ impl Assembler {
             "content_block_start" => {
                 let cb = &v["content_block"];
                 let open = match cb["type"].as_str() {
-                    Some("text") => Open::Text(String::new()),
-                    Some("thinking") => Open::Thinking(String::new(), None),
-                    Some("redacted_thinking") => Open::Redacted(cb["data"].as_str().unwrap_or_default().into()),
+                    Some("text") => {
+                        let text = cb["text"].as_str().unwrap_or_default();
+                        self.replay_safe &= text.trim().is_empty();
+                        Open::Text(text.into())
+                    }
+                    Some("thinking") => {
+                        let thinking = cb["thinking"].as_str().unwrap_or_default();
+                        self.reasoning |= !thinking.trim().is_empty();
+                        Open::Thinking(thinking.into(), None)
+                    }
+                    Some("redacted_thinking") => {
+                        self.reasoning = true;
+                        Open::Redacted(cb["data"].as_str().unwrap_or_default().into())
+                    }
                     Some("tool_use") => {
+                        self.replay_safe = false;
                         let id: String = cb["id"].as_str().unwrap_or("").into();
                         let name: String = cb["name"].as_str().unwrap_or("").into();
                         ev(StreamEvent::ToolCallStart { id: &id, name: &name });
                         Open::Tool { id, name, json: String::new() }
                     }
-                    _ => Open::Ignored,
+                    _ => {
+                        self.replay_safe = false;
+                        Open::Ignored
+                    }
                 };
                 self.blocks.insert(idx, open);
             }
@@ -256,10 +293,12 @@ impl Assembler {
                 let s = |k: &str| d[k].as_str().unwrap_or("");
                 match (self.blocks.get_mut(&idx), d["type"].as_str()) {
                     (Some(Open::Text(t)), Some("text_delta")) => {
+                        self.replay_safe &= s("text").trim().is_empty();
                         t.push_str(s("text"));
                         ev(StreamEvent::Text(s("text")));
                     }
                     (Some(Open::Thinking(t, _)), Some("thinking_delta")) => {
+                        self.reasoning |= !s("thinking").trim().is_empty();
                         t.push_str(s("thinking"));
                         ev(StreamEvent::Thinking(s("thinking")));
                     }
@@ -290,24 +329,37 @@ impl Assembler {
             "message_delta" => {
                 if let Some(r) = v["delta"]["stop_reason"].as_str() {
                     self.stop = usage::anthropic_stop(r);
-                    if r == "refusal" {
-                        ev(StreamEvent::Notice("the model declined to continue (stop reason: refusal)".into()));
-                    }
+                    self.refusal =
+                        (r == "refusal").then(|| v["delta"]["stop_details"]["category"] == "reasoning_extraction");
                 }
                 usage::anthropic_usage(&mut self.usage, &v["usage"]);
             }
             "message_stop" => {
-                return Ok(Some(Message::Assistant {
+                let reply = Message::Assistant {
                     content: std::mem::take(&mut self.done),
                     api: self.api.into(),
                     provider: self.provider.clone(),
                     model: self.model.clone(),
                     usage: self.usage.clone(),
-                    stop_reason: self.stop,
+                    stop_reason: if self.refusal.is_some() { StopReason::Error } else { self.stop },
                     timestamp: now_ms(),
                     response_id: self.response_id.clone(),
-                    error_message: None,
-                }));
+                    error_message: self.refusal.map(|_| "stop reason: refusal".into()),
+                };
+                if let Some(reasoning_extraction) = self.refusal {
+                    if let Some(dump) = self.dump.take() {
+                        ev(StreamEvent::Notice(match dump.save(&reply) {
+                            Ok(path) => format!("refused request saved to {}", path.display()),
+                            Err(e) => format!("could not save the refused request: {e}"),
+                        }));
+                    }
+                    return Err(if reasoning_extraction && self.reasoning && self.replay_safe {
+                        ProviderError::ReasoningRefusal
+                    } else {
+                        ProviderError::Fatal("the model declined to continue (stop reason: refusal)".into())
+                    });
+                }
+                return Ok(Some(reply));
             }
             "error" => {
                 return Err(stream_error(
@@ -542,19 +594,38 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_emits_a_notice() {
+    fn a_refusal_without_reasoning_is_fatal() {
         let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n\
             event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":2}}\n\n\
             event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-        let mut notices = Vec::new();
         let mut a = Assembler::new(&gw());
-        a.feed(sse.as_bytes(), &mut |e| {
-            if let StreamEvent::Notice(n) = e {
-                notices.push(n);
-            }
-        })
-        .unwrap();
-        assert_eq!(notices, ["the model declined to continue (stop reason: refusal)"]);
+        let result = a.feed(sse.as_bytes(), &mut |_| {});
+        assert!(matches!(result, Err(ProviderError::Fatal(e)) if e.contains("refusal")));
+    }
+
+    #[test]
+    fn a_reasoning_extraction_refusal_with_only_thinking_is_recognised() {
+        let reply = |extra: Option<Value>| {
+            let mut ev = vec![
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}),
+                json!({"type":"content_block_stop","index":0}),
+            ];
+            ev.extend(extra);
+            ev.push(json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"reasoning_extraction"}}}));
+            ev.push(json!({"type":"message_stop"}));
+            let sse: String = ev.iter().map(|e| format!("data: {e}\n\n")).collect();
+            Assembler::new(&gw()).feed(sse.as_bytes(), &mut |_| {})
+        };
+        assert!(matches!(reply(None), Err(ProviderError::ReasoningRefusal)));
+        for block in [
+            json!({"type":"tool_use","id":"t","name":"read"}),
+            json!({"type":"server_tool_use","id":"s","name":"web_search"}),
+            json!({"type":"text","text":"partial reply"}),
+        ] {
+            let result = reply(Some(json!({"type":"content_block_start","index":1,"content_block":block})));
+            assert!(matches!(result, Err(ProviderError::Fatal(_))), "{result:?}");
+        }
     }
 
     #[test]
@@ -604,6 +675,7 @@ mod effort_tests {
         let m = wire(Thinking::Max, 100_000);
         assert_eq!(m["output_config"], json!({"effort": "max"}));
         assert_eq!(m["thinking"], json!({"type":"enabled","budget_tokens":64000}));
+        assert_eq!(wire(Thinking::Persistent, 100_000), m, "the gateway route has no persistent");
         assert_eq!(wire(Thinking::Off, 100_000)["thinking"], json!({"type":"disabled"}));
         assert!(wire(Thinking::Off, 100_000).get("output_config").is_none());
     }

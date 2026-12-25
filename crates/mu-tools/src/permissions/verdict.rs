@@ -158,6 +158,47 @@ impl Gate {
         }
     }
 
+    /// A report can disclose repository paths beyond its filter (e.g. the source of a rename).
+    pub(crate) fn check_git_report(&self, root: &Path) -> Result<(), &'static str> {
+        let absolute = format!("{}/", root.to_string_lossy().trim_end_matches('/'));
+        let relative = match root.strip_prefix(&self.root) {
+            Ok(p) if p.as_os_str().is_empty() => Some(String::new()),
+            Ok(p) => Some(format!("{}/", p.display())),
+            Err(_) if self.root.starts_with(root) => Some(String::new()),
+            Err(_) => None,
+        };
+        let restricted = self.rules.iter().any(|(set, _)| {
+            set.0.iter().any(|(tool, rule)| {
+                // Repository paths cannot contain `//`; such rules can still match the URL itself.
+                if rule.action == Action::Allow || !glob_match(tool, "read") || rule.pattern.contains("//") {
+                    return false;
+                }
+                // A match must share the directory prefix up to the rule's first wildcard.
+                let literal = rule.pattern.split(['*', '?']).next().unwrap_or_default();
+                let overlaps = |prefix: &str| {
+                    literal.starts_with(prefix) || (literal != rule.pattern && prefix.starts_with(literal))
+                };
+                overlaps(&absolute) || relative.as_deref().is_some_and(|p| !literal.starts_with('/') && overlaps(p))
+            })
+        });
+        if restricted {
+            return Err(
+                "Not run: a read permission rule may restrict files in this Git report. Read individual files with git://show/<rev>:<path> instead.",
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_git_dir_entry(&self, p: &Path) -> Result<(), &'static str> {
+        if matches!(self.decide(&[self.read_subject("read", p)]).0, Outcome::Allow) {
+            Ok(())
+        } else {
+            Err(
+                "Not shown: a read permission rule or mode restricts an entry in this Git directory. Read individual files instead.",
+            )
+        }
+    }
+
     /// Whether a write of the physical path `p` by `tool` runs without asking.
     pub fn allows_write(&self, tool: &str, p: &Path) -> bool {
         matches!(self.decide(&[self.write_subject(tool, p)]).0, Outcome::Allow)

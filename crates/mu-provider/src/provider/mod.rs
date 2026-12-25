@@ -13,6 +13,7 @@ pub mod endpoint;
 pub(crate) mod gateway_models;
 pub mod image_budget;
 pub mod providers;
+mod refusal_dump;
 pub(crate) mod retry;
 pub use retry::overflows;
 pub(crate) mod sse;

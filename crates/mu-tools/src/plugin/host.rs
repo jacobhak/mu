@@ -177,6 +177,8 @@ pub struct PluginHost {
     pub(super) seen: RefCell<std::collections::HashSet<String>>,
     /// The lifetime of an MCP server added after startup.
     pub(super) mcp_lifetime: Cell<Lifetime>,
+    /// The MCP servers this session may use; `None` is every configured one.
+    pub(super) mcp_scope: RefCell<Option<Vec<String>>>,
     /// Built-in tool names: a plugin or MCP tool may not take one.
     pub(super) reserved: fn(&str) -> bool,
 }
@@ -251,6 +253,7 @@ impl PluginHost {
             warnings,
             seen: RefCell::new(seen),
             mcp_lifetime: Cell::new(mcp_lifetime),
+            mcp_scope: RefCell::new(None),
             reserved,
         })
     }

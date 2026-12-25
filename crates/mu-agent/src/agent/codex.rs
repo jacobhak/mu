@@ -114,12 +114,16 @@ fn codex_effort(level: Thinking, supported: &[String]) -> Option<String> {
         Thinking::High => "high",
         Thinking::XHigh => "xhigh",
         Thinking::Max => "max",
+        Thinking::Persistent => "persistent",
     };
-    if supported.is_empty() || supported.iter().any(|s| s == raw) {
-        Some(raw.to_string())
-    } else {
-        supported.last().cloned()
+    if supported.iter().any(|s| s == raw) {
+        return Some(raw.to_string());
     }
+    let level = level.effective(false).as_str();
+    if supported.is_empty() {
+        return Some(level.to_string());
+    }
+    supported.iter().rfind(|s| *s != "persistent").cloned()
 }
 
 fn stored_paste_path(local_root: &Path, name: &str) -> Option<PathBuf> {
@@ -263,7 +267,7 @@ impl Agent {
     }
 
     /// Build MCP tool definitions for Codex: expose mu's tools except those Codex ships natively.
-    fn codex_mcp_tool_defs(&self) -> Vec<Value> {
+    pub(super) fn codex_mcp_tool_defs(&self) -> Vec<Value> {
         self.tool_defs()
             .into_iter()
             .filter(|d| !CODEX_NATIVE_TOOLS.contains(&d.name.as_str()))
@@ -303,7 +307,7 @@ impl Agent {
         })
     }
 
-    fn codex_developer_instructions(&self) -> String {
+    pub(super) fn codex_developer_instructions(&self) -> String {
         let prompt = self.system();
         format!(
             "You are running inside `mu` with Codex's native file/shell/search tools and `mu`'s MCP server (`mu`) for mu-specific tools (such as `ask`, `todo`, `memory`, `task`, `pr_link`, `chart`, `name_session`, `enter_mode`). Use your native tools for files and shell commands, and `mu`'s MCP tools for user questions, todos, memory, and subagents.\n\n{prompt}"
@@ -343,6 +347,16 @@ impl Agent {
         let mut client = Client::spawn(opts).await.map_err(|e| format!("failed to start `codex app-server`: {e:#}"))?;
         let events = client.take_events().ok_or_else(|| "codex event receiver missing".to_string())?;
         let handle = client.handle();
+
+        // A fresh `--thinking persistent` invocation may not have opened the model picker.
+        if self.model.live_thinking.get() == Thinking::Persistent
+            && let Ok(Ok(models)) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), handle.model_list(true)).await
+            && !models.is_empty()
+        {
+            mu_provider::model::codex_models::save_models(&self.ports.providers.cfg().mu.codex, &models);
+            self.refresh_model_meta();
+        }
 
         let dev_instructions = self.codex_developer_instructions();
         let approval_policy = self.codex_approval_policy().to_string();
@@ -738,7 +752,7 @@ impl Agent {
                                     cache_read: cached,
                                     cache_write: cw,
                                     total_tokens: total_in.saturating_add(out),
-                                    cost: mu_base::message::Cost::default(),
+                                    ..Usage::default()
                                 };
                                 if let Some(rt) = self.codex.as_mut() {
                                     rt.context_used = Some((total_in.saturating_add(out), self.messages.len()));
@@ -901,6 +915,43 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
+    fn turn_start_carries_persistent_as_the_effort() {
+        mu_testutil::block_on_local(async {
+            let dir = crate::testing::tmp_dir();
+            let (codex, log) = (dir.join("fake-codex"), dir.join("turn"));
+            mu_testutil::write_executable(
+                &codex,
+                format!(
+                    r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"model/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[{{"id":"gpt-6.3-astra","supportedReasoningEfforts":[{{"reasoningEffort":"max"}},{{"reasoningEffort":"persistent"}}]}}]}}}}\n' "$id" ;;
+    *'"method":"thread/start"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"t"}}}}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' "$line" > '{}'
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-1,"message":"refused"}}}}\n' "$id" ;;
+  esac
+done
+"#,
+                    log.display()
+                ),
+            );
+            let mut cfg = Configs::default();
+            cfg.mu.codex.enabled = true;
+            cfg.mu.codex.command = Some(codex.display().to_string());
+            let (mut agent, _events) = crate::testing::agent_with(Vec::new(), cfg);
+            agent.model.model = mu_base::models::ModelSpec::codex("gpt-6.3-astra");
+            agent.set_thinking(Thinking::Persistent);
+            agent.turn(Some("hi".into())).await;
+            let sent: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
+            assert_eq!(sent["params"]["effort"], "persistent");
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
     fn codex_receives_the_host_path_to_a_stored_paste() {
         mu_testutil::block_on_local(async {
             let mut cfg = Configs::default();
@@ -965,6 +1016,11 @@ mod tests {
         assert_eq!(codex_effort(Thinking::Medium, &supported).as_deref(), Some("medium"));
         assert_eq!(codex_effort(Thinking::High, &supported).as_deref(), Some("high"));
         assert_eq!(codex_effort(Thinking::XHigh, &supported).as_deref(), Some("xhigh"));
+        assert_eq!(codex_effort(Thinking::Persistent, &supported).as_deref(), Some("xhigh"));
+        assert_eq!(codex_effort(Thinking::Persistent, &[]).as_deref(), Some("max"));
+        let long: Vec<String> = vec!["low".into(), "high".into(), "persistent".into()];
+        assert_eq!(codex_effort(Thinking::Persistent, &long).as_deref(), Some("persistent"));
+        assert_eq!(codex_effort(Thinking::Max, &long).as_deref(), Some("high"));
     }
 
     #[test]

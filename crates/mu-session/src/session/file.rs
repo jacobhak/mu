@@ -15,6 +15,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Where a session can drop its unanswered tail, without leaving an abandoned branch.
+pub struct Tail {
+    len: u64,
+    leaf: Option<String>,
+}
+
 pub struct SessionFile {
     pub path: PathBuf,
     file: Option<File>,
@@ -290,6 +296,32 @@ impl SessionFile {
         }
         self.ids.insert(id.into(), parent.map(String::from));
         self.leaf = Some(id.into());
+        Ok(())
+    }
+
+    /// Marks the end of the session before an unanswered prompt is appended under this writer's lock.
+    pub fn mark_tail(&self) -> Option<Tail> {
+        let len = self.file.as_ref()?.metadata().ok()?.len();
+        Some(Tail { len, leaf: self.leaf.clone() })
+    }
+
+    /// Removes the entries written after `tail`, including their JSON lines.
+    pub fn discard_tail(&mut self, tail: Tail) -> Result<()> {
+        let mut drop = Vec::new();
+        let mut id = self.leaf.as_deref();
+        while id != tail.leaf.as_deref() {
+            let entry = id.context("withdrawal point is no longer in the session")?;
+            drop.push(entry.to_owned());
+            id = self.ids.get(entry).context("withdrawal point is no longer in the session")?.as_deref();
+        }
+        let file = self.file.as_ref().context("session file is closed")?;
+        file.set_len(tail.len).context("could not remove the unanswered prompt from the session")?;
+        for id in drop {
+            self.ids.remove(&id);
+        }
+        self.leaf = tail.leaf;
+        self.torn = false;
+        self.sync();
         Ok(())
     }
 

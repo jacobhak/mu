@@ -33,6 +33,7 @@ fn queue(a: &Agent) -> Queue {
         jobs: None,
         events: a.ports.events.clone(),
         live: a.model.live_thinking.clone(),
+        persistent: a.model.live_persistent.clone(),
         perms: a.tools.permissions.clone(),
         reload: None,
         config_changes: None,

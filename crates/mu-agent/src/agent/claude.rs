@@ -326,7 +326,7 @@ impl Agent {
     }
 
     /// Build the redacted Claude system prompt with `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`.
-    fn system_claude(&self) -> String {
+    pub(super) fn system_claude(&self) -> String {
         let mcp = self.ports.plugins.mcp_instructions();
         let roles = self.delegated_roles();
         let mode = self.active_mode().map(|m| {
@@ -346,6 +346,7 @@ impl Agent {
             ask: self.policy().permits("ask"),
             task: self.policy().permits("task"),
             roles: &roles,
+            template: self.run.prompt_template.as_deref(),
             agent_prompt: self.run.agent_prompt.as_deref(),
             plugin_ctx: &self.plugin_ctx,
             mcp_instructions: mcp.as_deref(),
@@ -510,7 +511,7 @@ impl Agent {
 
         let defs = self.tool_defs();
         let mut allowed: Vec<String> = defs.iter().map(|d| format!("{MCP_PREFIX}{}", d.name)).collect();
-        let agents = self.native_claude_agents();
+        let agents = (!self.run.no_tools).then(|| self.native_claude_agents()).flatten();
         let mut opts = SpawnOpts::new(command.clone(), self.cwd.clone(), &want_model);
         opts.system_prompt_file = Some(prompt_file.path().to_path_buf());
         opts.config_dir = config_dir.clone();
@@ -611,7 +612,7 @@ impl Agent {
         cancel: &CancellationToken,
         estimate: &mut live_cost::LiveCost,
     ) -> Result<Flow, String> {
-        if self.run.allow.as_ref().is_none_or(|a| a.iter().any(|n| n.starts_with("mcp__"))) {
+        if self.run.may_use_mcp() {
             self.ports.plugins.list_missing_until(cancel).await;
         }
         if cancel.is_cancelled() {
@@ -1214,6 +1215,7 @@ mod tests {
             ask: true,
             task: true,
             roles: &[],
+            template: None,
             agent_prompt: None,
             plugin_ctx: &plugin_ctx,
             mcp_instructions: None,

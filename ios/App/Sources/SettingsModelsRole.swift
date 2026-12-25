@@ -2,8 +2,8 @@ import UIKit
 
 /// One role's editor: a draft of its model, thinking level, failover chain and, for a custom role, its metadata.
 /// Nothing is written until Save; Save sends one host edit, and the list it returns to reads the host again.
-func makeRoleEditor(host: SettingsHost, set: String, role: ModelsRoleRow, roles: [ModelsRoleRow]) -> UIViewController {
-    let editor = ModelsRoleEditor(host: host, set: set, role: role, roles: roles)
+func makeRoleEditor(host: SettingsHost, table: ModelsRoleTable, role: ModelsRoleRow) -> UIViewController {
+    let editor = ModelsRoleEditor(host: host, set: table.set, role: role, roles: table.roles, persistent: table.persistent)
     let screen = ModelsTableViewController(title: "@\(role.name)", identifier: "settingsRoleEditor") { _, done in
         done(.success(editor.sections()))
     }
@@ -32,8 +32,10 @@ private final class ModelsRoleEditor {
     private let original: RoleDraft
     private var draft: RoleDraft
     private var saving = false
+    private let persistent: [String]
 
-    init(host: SettingsHost, set: String, role: ModelsRoleRow, roles: [ModelsRoleRow]) {
+    init(host: SettingsHost, set: String, role: ModelsRoleRow, roles: [ModelsRoleRow], persistent: [String]) {
+        self.persistent = persistent
         self.host = host
         self.set = set
         self.role = role
@@ -157,7 +159,9 @@ private final class ModelsRoleEditor {
             changed()
         }
         alert.addAction(UIAlertAction(title: "No override", style: .default) { _ in pick(nil) })
-        for level in modelsThinkingLevels() { alert.addAction(UIAlertAction(title: level, style: .default) { _ in pick(level) }) }
+        for level in modelsThinkingLevels(persistent: persistent.contains(parts.model)) {
+            alert.addAction(UIAlertAction(title: level, style: .default) { _ in pick(level) })
+        }
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         screen.present(alert, animated: true)
     }

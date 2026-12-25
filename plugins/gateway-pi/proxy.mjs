@@ -67,6 +67,7 @@ async function messages(req, res, reg) {
   try {
     stream = reg.streamSimple(model, context, {
       ...options,
+      sessionId: req.headers["x-session-id"],
       signal: ac.signal,
       onPayload: (p) => clampPayload(p, { maxTokens: options.maxTokens, budget }),
     });

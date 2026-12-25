@@ -59,7 +59,7 @@ impl Agent {
         self.ports.inbox.borrow_mut().cancel = cancel.clone();
         let clock = self.emit_turn_start();
         let sent = self.review_run(focus, &cancel).await;
-        self.emit_turn_end(clock, cancel.is_cancelled());
+        self.emit_turn_end(clock, cancel.is_cancelled(), false);
         // Input typed while the reviewer ran goes back to the composer, not into the fix turn.
         report_dropped(&self.ports.inbox, &self.ports.events);
         if let Some(msg) = sent {
@@ -193,7 +193,7 @@ impl Agent {
                 return None;
             }
         };
-        let payload = json!({
+        let mut payload = json!({
             "task": scope.request,
             "agent": context::REVIEW_LEAD,
             "outputSchema": review::report::report_schema(),
@@ -201,6 +201,9 @@ impl Agent {
             "permissions": self.tools.permissions.inherit_json(),
             "toolArm": mu_tools::tools::arm_payload(self.tools.tool_arm.get()),
         });
+        if let Some(s) = self.tools.plugins.mcp_scope() {
+            payload["mcpServers"] = json!(s);
+        }
         // A job when the UI keeps them: listed in the jobs panel, which opens its transcript and
         // cancels it with `x`.
         let job = self.tools.jobs.as_ref().map(|j| j.unique_id("review"));
@@ -399,6 +402,7 @@ mod tests {
             jobs: None,
             events: etx,
             live,
+            persistent: Default::default(),
             perms: Rc::default(),
             reload: None,
             config_changes: None,

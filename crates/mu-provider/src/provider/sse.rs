@@ -10,6 +10,8 @@ pub struct SseDecoder {
     pending_cr: bool,
     /// Set when a frame outgrew `MAX_FRAME`.
     pub overflow: bool,
+    /// Whether the last chunk completed a frame other than a keepalive.
+    pub saw_data: bool,
 }
 
 impl SseDecoder {
@@ -28,6 +30,7 @@ impl SseDecoder {
             }
         }
         let mut out = Vec::new();
+        self.saw_data = false;
         while let Some(pos) = self.buf.windows(2).position(|w| w == b"\n\n") {
             let frame: Vec<u8> = self.buf.drain(..pos + 2).collect();
             let text = String::from_utf8_lossy(&frame[..pos]);
@@ -41,6 +44,7 @@ impl SseDecoder {
                 }
             }
             if !data.is_empty() {
+                self.saw_data |= event.as_deref() != Some("ping");
                 out.push((event, data.join("\n")));
             }
         }

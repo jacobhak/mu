@@ -12,10 +12,12 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Window, div};
 use mu_base::events::{AgentEvent, GitInfo, StatusSnapshot};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, PermissionMode};
+use mu_base::request::{RequestUpdate, STALL_AFTER};
 use mu_base::wire::WireMismatch;
+use mu_front::agent_view::AgentView;
 use mu_front::keymap::Keymap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 pub fn scenes() -> Vec<Scene> {
@@ -38,6 +40,23 @@ pub fn scenes() -> Vec<Scene> {
             build: client_behind,
         },
         Scene { area: "Session", name: "mid-turn", width: 960.0, height: 600.0, light: false, build: mid_turn },
+        Scene {
+            area: "Session",
+            name: "prompt taken back",
+            width: 960.0,
+            height: 600.0,
+            light: false,
+            build: prompt_taken_back,
+        },
+        Scene { area: "Session", name: "request waiting", width: 960.0, height: 600.0, light: false, build: stalled },
+        Scene {
+            area: "Session",
+            name: "request waiting, narrow",
+            width: 360.0,
+            height: 520.0,
+            light: true,
+            build: stalled,
+        },
         Scene { area: "Session", name: "approval waiting", width: 960.0, height: 600.0, light: false, build: approval },
         Scene {
             area: "Session",
@@ -207,11 +226,15 @@ pub(super) fn status() -> StatusSnapshot {
 
 /// A tile shown the `events`, drawn in the palette `t`, with the window's focus and no timers.
 fn tile(t: &Theme, window: &mut Window, cx: &mut App, events: Vec<AgentEvent>) -> AnyElement {
+    tile_with(t, window, cx, fixtures::view(Vec::new()), events)
+}
+
+fn tile_with(t: &Theme, window: &mut Window, cx: &mut App, agent: AgentView, events: Vec<AgentEvent>) -> AnyElement {
     let t = t.clone();
     // Made once: a scene is drawn again until it settles, and a new view each time would never settle.
     let view = window.use_keyed_state("scene-tile", cx, move |window, cx| {
         let home = mu_common::paths::Home::from_env();
-        let mut v = SessionView::new(fixtures::view(Vec::new()), Rc::new(Keymap::defaults()), t, home, window, cx);
+        let mut v = SessionView::new(agent, Rc::new(Keymap::defaults()), t, home, window, cx);
         v.still = true;
         for e in events {
             v.on_out(crate::bridge::SessionOut::Event(e), window, cx);
@@ -280,6 +303,33 @@ fn mid_turn(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
     let mut events = turn();
     events.push(AgentEvent::Text("Two connections race on `take()`; checking the order of the hello".into()));
     tile(t, window, cx, events)
+}
+
+fn prompt_taken_back(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let mut events = turn();
+    let draft = "Check whether the attached client receives responses in order after reconnecting";
+    events.extend([
+        AgentEvent::TurnStart,
+        AgentEvent::user_prompt(draft),
+        AgentEvent::Withdrawn,
+        AgentEvent::TurnEnd { aborted: true },
+        AgentEvent::QueuePopped(draft.into()),
+    ]);
+    tile(t, window, cx, events)
+}
+
+fn stalled(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let model = status();
+    let sent = Instant::now() - STALL_AFTER - Duration::from_secs(8);
+    let mut agent = fixtures::view([AgentEvent::UserPrompt {
+        text: "Find the reconnect handler and explain which session state it preserves after a lost connection.".into(),
+        images: Vec::new(),
+        command: None,
+    }]);
+    agent.on_event_at(AgentEvent::TurnStart, sent - Duration::from_secs(1));
+    agent.on_event_at(AgentEvent::Request(RequestUpdate::Sent { model: model.model_id.clone() }), sent);
+    agent.on_event_at(AgentEvent::Request(RequestUpdate::Headers { status: 200 }), sent + Duration::from_secs(2));
+    tile_with(t, window, cx, agent, vec![AgentEvent::Status(model)])
 }
 
 fn approval(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {

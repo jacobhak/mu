@@ -48,6 +48,10 @@ impl History {
         self.0.clear();
     }
 
+    pub fn truncate(&mut self, n: usize) {
+        self.0.truncate(n);
+    }
+
     /// Drops the first `n` entries.
     pub fn drain_front(&mut self, n: usize) {
         self.0.drain(..n);

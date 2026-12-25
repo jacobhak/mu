@@ -224,8 +224,21 @@ pub(super) fn inbox_cmd(c: Command, origin: Option<u64>, inbox: &SharedInbox, ev
             });
             let _ = events.send(AgentEvent::QueueTaken { id, input }.to_origin(origin));
         }
-        Command::Cancel => {
-            inbox.borrow().cancel.cancel();
+        Command::Cancel | Command::Withdraw => {
+            let mut ib = inbox.borrow_mut();
+            if matches!(c, Command::Withdraw) {
+                ib.withdraw = Some(origin);
+            }
+            ib.cancel.cancel();
+            return Ok(());
+        }
+        Command::RestartRequest => {
+            match &inbox.borrow().restart {
+                Some(request) => request.cancel(),
+                None => {
+                    let _ = events.send(AgentEvent::Notice("no model request is in flight".into()).to_origin(origin));
+                }
+            }
             return Ok(());
         }
         Command::Stop => {

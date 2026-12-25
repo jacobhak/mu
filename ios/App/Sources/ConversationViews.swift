@@ -285,7 +285,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         case "assistant": return "Assistant"
         case "tool": return "Tool"
         case "error": return "Error"
-        case "notice", "woken", "job", "timing", "jobTiming": return nil
+        case "notice", "woken", "job", "timing", "jobTiming", "usage": return nil
         default: return role.capitalized
         }
     }
@@ -383,6 +383,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             pad = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
         case "thinking":
             color = secondary
+        case "usage":
+            color = secondary
+            small = true
         case "notice", "woken":
             color = secondary
             small = true

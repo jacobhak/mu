@@ -202,6 +202,30 @@ impl PluginHost {
         })
     }
 
+    /// Limits the session to the MCP servers in `scope`: the others are dropped, so they are never
+    /// started, listed or described, and `mcp_sync` does not bring them back. Call before any starts.
+    pub fn set_mcp_scope(&self, scope: Option<Vec<String>>) {
+        if let Some(allowed) = &scope {
+            let mut seen = self.seen.borrow_mut();
+            self.slots.borrow_mut().retain(|s| {
+                let Some(m) = s.as_mcp() else { return true };
+                let keep = allowed.contains(&m.name());
+                if !keep {
+                    for t in m.tools.borrow().iter() {
+                        seen.remove(&t.spec.name);
+                    }
+                }
+                keep
+            });
+        }
+        *self.mcp_scope.borrow_mut() = scope;
+    }
+
+    /// The limit `set_mcp_scope` set, which subagents inherit.
+    pub fn mcp_scope(&self) -> Option<Vec<String>> {
+        self.mcp_scope.borrow().clone()
+    }
+
     /// Names of the configured MCP servers.
     pub fn mcp_names(&self) -> Vec<String> {
         self.slots.borrow().iter().filter_map(|s| s.as_mcp().map(|m| m.name())).collect()
@@ -225,7 +249,10 @@ impl PluginHost {
     /// server is dropped, a changed one stops and restarts on its new config, a new one is added.
     /// Tools come from the cache; a server without a cached list is listed by the next
     /// `list_missing_until`. The caller refreshes the agent's tool list when anything changed.
-    pub async fn mcp_sync(&self, servers: Vec<mcp::config::McpServer>) -> McpSync {
+    pub async fn mcp_sync(&self, mut servers: Vec<mcp::config::McpServer>) -> McpSync {
+        if let Some(allowed) = self.mcp_scope() {
+            servers.retain(|s| allowed.contains(&s.name));
+        }
         let cwd = self.shared.init.borrow().cwd.clone();
         let mut out = McpSync::default();
         let mut warnings = Vec::new();

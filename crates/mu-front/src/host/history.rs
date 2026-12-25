@@ -19,6 +19,9 @@ pub struct PageArgs {
     pub upto: Option<String>,
     /// Roughly how much the page holds, in bytes of wire lines: it goes on to the start of the turn it stopped in.
     pub budget: usize,
+    /// Include the usage lines; a client that cannot read them leaves this out.
+    #[serde(default)]
+    pub usage: bool,
 }
 
 /// The events that show the messages of the page, with a `TurnMark` before each turn, and where the history before

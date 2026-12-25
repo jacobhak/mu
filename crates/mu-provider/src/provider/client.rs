@@ -2,6 +2,7 @@ use super::custom::{self, Registry};
 use super::endpoint;
 use super::gateway_models::load_cache;
 use super::providers::{Credential, DirectProvider, direct_spec, native_def};
+use super::refusal_dump;
 use super::retry;
 use super::types::{Auth, Decoder, ProviderError, Request, StreamEvent};
 use super::wire::{self, WireFormat};
@@ -9,7 +10,7 @@ use crate::auth::chatgpt::{self, oauth::RefreshError};
 use crate::net::{self, host_of};
 use anyhow::Result;
 use futures_util::StreamExt;
-use mu_base::config::Configs;
+use mu_base::config::{CacheRetention, Configs};
 #[cfg(any(test, feature = "test-support"))]
 use mu_base::message::Block;
 use mu_base::message::Message;
@@ -108,6 +109,12 @@ pub struct Providers {
     /// Test seam: scripted replies, popped in order by `stream`.
     #[cfg(any(test, feature = "test-support"))]
     pub scripted: RefCell<std::collections::VecDeque<Result<Message, ProviderError>>>,
+    /// The model and thinking level of each request a scripted reply answered.
+    #[cfg(any(test, feature = "test-support"))]
+    pub scripted_requests: RefCell<Vec<(String, Thinking)>>,
+    /// Test seam: once the scripted replies are exhausted, wait for a cancel.
+    #[cfg(any(test, feature = "test-support"))]
+    pub scripted_wait_for_cancel: std::cell::Cell<bool>,
     /// Overrides the shared prompt-cache key in tests.
     #[cfg(any(test, feature = "test-support"))]
     pub scripted_head_key: RefCell<Option<String>>,
@@ -173,6 +180,10 @@ impl Providers {
             #[cfg(any(test, feature = "test-support"))]
             scripted: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
+            scripted_requests: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            scripted_wait_for_cancel: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
             scripted_head_key: Default::default(),
         }
     }
@@ -214,7 +225,16 @@ impl Providers {
                 return crate::model::catalog::antigravity_spec(m);
             }
             if p == models::CODEX_PROVIDER {
-                return crate::model::catalog::codex_spec(m);
+                let mut spec = crate::model::catalog::codex_spec(m).unwrap_or_else(|| ModelSpec::codex(m));
+                if let Some(listed) =
+                    crate::model::codex_models::models(&cfg.mu.codex).iter().find(|x| x.id == m || x.model == m)
+                {
+                    let efforts = listed.efforts();
+                    if !efforts.is_empty() {
+                        spec.thinking.efforts = efforts;
+                    }
+                }
+                return Some(spec);
             }
             // A locked key store cannot say whether this provider has a key, so it must not fall through to the gateway.
             if native_def(p).is_some() && self.store.is_locked() {
@@ -324,7 +344,8 @@ impl Providers {
             }
             other => other,
         })?;
-        Ok(Route { base: ep.base, auth: Auth::Bearer(ep.token), def: None })
+        let base = if m.api == models::Api::OpenAiResponses { format!("{}/v1", ep.base) } else { ep.base };
+        Ok(Route { base, auth: Auth::Bearer(ep.token), def: None })
     }
 
     /// A custom endpoint's route, from its definition as the file holds it now. Never the gateway:
@@ -352,6 +373,16 @@ impl Providers {
         self.stream_inner(req, cancel, ev, None, Replay::Watched { next_model: false }).await
     }
 
+    /// One inference without further transport retries, e.g. for a temporary effort override.
+    pub async fn stream_once(
+        &self,
+        req: &Request<'_>,
+        cancel: &CancellationToken,
+        ev: &mut dyn FnMut(StreamEvent),
+    ) -> Result<Message, ProviderError> {
+        self.stream_inner(req, cancel, ev, None, Replay::Once).await
+    }
+
     /// `stream` for a caller that shows nothing until the reply is whole, so that any failed attempt
     /// can be replayed.
     pub(crate) async fn stream_unwatched(
@@ -368,7 +399,9 @@ impl Providers {
         if let Some(key) = self.scripted_head_key.borrow().clone() {
             return Some(key);
         }
-        if !wire::openai_responses::shares_prompt_cache_head(req.model) {
+        if self.cfg().mu.providers.cache_retention == CacheRetention::None
+            || !wire::openai_responses::shares_prompt_cache_head(req.model)
+        {
             return None;
         }
         if !self.route(req.model, false).await.ok()?.is_openai() {
@@ -398,16 +431,24 @@ impl Providers {
         replay: Replay,
     ) -> Result<Message, ProviderError> {
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(r) = self.scripted.borrow_mut().pop_front() {
-            // Streams text blocks as the real provider does, so rendering can be tested.
-            if let Ok(Message::Assistant { content, .. }) = &r {
-                for b in content {
-                    if let Block::Text { text } = b {
-                        ev(StreamEvent::Text(text));
+        {
+            let next = self.scripted.borrow_mut().pop_front();
+            if let Some(r) = next {
+                self.scripted_requests.borrow_mut().push((req.model.id.clone(), req.thinking.get()));
+                // Streams text blocks as the real provider does, so rendering can be tested.
+                if let Ok(Message::Assistant { content, .. }) = &r {
+                    for b in content {
+                        if let Block::Text { text } = b {
+                            ev(StreamEvent::Text(text));
+                        }
                     }
                 }
+                return r;
             }
-            return r;
+            if self.scripted_wait_for_cancel.get() {
+                cancel.cancelled().await;
+                return Err(ProviderError::Aborted);
+            }
         }
         if req.model.is_unselected() {
             return Err(ProviderError::Fatal("no model chosen: pick one with /model".into()));
@@ -418,8 +459,24 @@ impl Providers {
                 _ = cancel.cancelled() => return Err(ProviderError::Aborted),
             }
         }
+        // The first request may have just discovered (or lost) the gateway's Codex ladder.
+        let mut model;
+        let updated;
+        let req = if !req.model.native && req.model.provider == "openai-codex" {
+            model = req.model.clone();
+            // A successful refresh can also drop the model from the list entirely.
+            if let Some(row) = self.gw_models.borrow().as_ref().and_then(|r| r.iter().find(|g| g.id == model.id)) {
+                row.apply_codex_efforts(&mut model);
+            } else {
+                model.api = models::Api::AnthropicMessages;
+            }
+            updated = Request { model: &model, thinking: req.thinking.clone(), ..*req };
+            &updated
+        } else {
+            req
+        };
         let cfg = self.cfg();
-        let max_attempts = cfg.mu.retry.max_attempts();
+        let max_attempts = if matches!(replay, Replay::Once) { 1 } else { cfg.mu.retry.max_attempts() };
         let mut attempt = 1;
         let mut rekeyed = false;
         let mut drop_retried = false;
@@ -514,7 +571,8 @@ impl Providers {
         dump_request(req, &tree);
         // The JSON tree is a second copy of the whole history: drop it before the request is sent.
         let body = tree.to_string();
-        drop(tree);
+        let dump = (req.model.api == models::Api::AnthropicMessages && self.cfg().mu.providers.anthropic.dump_refusals)
+            .then(|| refusal_dump::RefusalDump::new(tree, &route.auth));
         let rb = self.build(req, &route, format.as_ref(), body)?;
         let resp = send(rb, &route, cancel).await?;
         // Decided per request: the policy of this provider, and how full the context is right now.
@@ -524,7 +582,8 @@ impl Providers {
             self.cfg().mu.retry.policy(&req.model.provider).limit(retry::context_fill(req))
         };
         let resp = check_status(resp, &route, self.store.path(), rekeyed, limit, cancel, failover).await?;
-        let result = pump_sse(resp, format.decoder(req), &route, cancel, ev).await;
+        ev(StreamEvent::Headers { status: resp.status().as_u16() });
+        let result = pump_sse(resp, format.decoder(req, dump), &route, cancel, ev).await;
         match result {
             Err(ProviderError::RateLimit { msg, retry_after }) if !failover => {
                 Err(ProviderError::Retryable { msg, retry_after })
@@ -553,6 +612,7 @@ impl Providers {
 /// Whether retrying a failed request can repeat output the caller already saw.
 #[derive(Clone, Copy)]
 pub(crate) enum Replay {
+    Once,
     Free,
     Watched { next_model: bool },
 }
@@ -701,6 +761,7 @@ async fn pump(
     ev: &mut dyn FnMut(StreamEvent),
 ) -> Result<Message, ProviderError> {
     let mut bytes = resp.bytes_stream();
+    let mut reported = None::<tokio::time::Instant>;
     loop {
         let chunk = tokio::select! {
             c = tokio::time::timeout(STREAM_IDLE, bytes.next()) => match c {
@@ -716,8 +777,17 @@ async fn pump(
         };
         match chunk {
             Some(Ok(c)) => {
-                if let Some(msg) = dec.feed(&c, ev)? {
+                let mut emitted = false;
+                let mut seen = |e: StreamEvent| {
+                    emitted = true;
+                    ev(e);
+                };
+                if let Some(msg) = dec.feed(&c, &mut seen)? {
                     return Ok(msg);
+                }
+                if dec.saw_data() && !emitted && reported.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                    reported = Some(tokio::time::Instant::now());
+                    ev(StreamEvent::Progress);
                 }
             }
             Some(Err(e)) => {
@@ -835,6 +905,8 @@ mod chatgpt_route_tests {
             events.push(match e {
                 StreamEvent::Text(t) => format!("text:{t}"),
                 StreamEvent::Retry { reason, .. } => format!("retry:{reason}"),
+                StreamEvent::Headers { status } => format!("headers:{status}"),
+                StreamEvent::Progress => return,
                 _ => "other".into(),
             })
         };
@@ -947,7 +1019,7 @@ mod chatgpt_route_tests {
             let m = turn(&p, &mut events).await.unwrap();
             let Message::Assistant { provider, api: wire, .. } = &m else { panic!() };
             assert_eq!((provider.as_str(), wire.as_str()), ("openai-chatgpt", "openai-responses"));
-            assert_eq!(events, ["text:pong"]);
+            assert_eq!(events, ["headers:200", "text:pong"]);
             let raw = seen.lock().unwrap()[0].clone();
             let head = raw.split("\r\n\r\n").next().unwrap().to_lowercase();
             assert!(head.starts_with("post /responses "), "{head}");
@@ -964,6 +1036,45 @@ mod chatgpt_route_tests {
                 assert!(body.get(field).is_none(), "{field}");
             }
             assert!(hits.lock().unwrap().is_empty(), "a token that is not due is not refreshed");
+            let _ = std::fs::remove_dir_all(d);
+        });
+    }
+
+    #[test]
+    fn a_side_request_takes_the_parent_sessions_cache_route() {
+        block_on(async {
+            let (api, seen) = fake_server(vec![ok(), ok(), ok(), ok()]).await;
+            let (auth, _) = fake_server(vec![refresh_reply()]).await;
+            let (p, d) = plan(&auth, &api);
+            let cancel = CancellationToken::new();
+            for parent in [Some("parent-1"), None] {
+                let out = p.complete("openai-chatgpt/gpt-5.5", "title it", "ping", 64, parent, &cancel).await.unwrap();
+                assert_eq!(out, "pong");
+            }
+            p.set_cfg(Rc::new(Configs {
+                mu: toml::from_str("[providers]\ncache_retention = 'none'\n").unwrap(),
+                ..Default::default()
+            }));
+            for _ in 0..2 {
+                p.complete("openai-chatgpt/gpt-5.5", "title it", "ping", 64, Some("parent-1"), &cancel).await.unwrap();
+            }
+            let requests = seen.lock().unwrap();
+            let sessions: Vec<_> = requests
+                .iter()
+                .map(|raw| {
+                    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+                    let sid = head.lines().find_map(|line| line.strip_prefix("session_id: "));
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    (sid, body.get("prompt_cache_key").cloned())
+                })
+                .collect();
+            assert_eq!(sessions[0], (Some("parent-1"), Some(json!("parent-1"))));
+            assert_eq!(sessions[1], (None, None));
+            for (id, key) in &sessions[2..] {
+                assert!(uuid::Uuid::parse_str(id.unwrap()).is_ok());
+                assert!(key.is_none());
+            }
+            assert_ne!(sessions[2].0, sessions[3].0, "uncached side calls get separate routes");
             let _ = std::fs::remove_dir_all(d);
         });
     }
@@ -1038,6 +1149,50 @@ mod native_route_tests {
         Reply::new(200, SSE).header("content-type", "text/event-stream")
     }
 
+    #[test]
+    fn openrouter_side_requests_share_the_gateway_route_unless_isolated() {
+        rt(async {
+            let (base, seen) = fake_server(vec![ok(), ok(), ok()]).await;
+            let gateway = endpoint::GatewaySource::new(endpoint::start_fn(move || {
+                let base = base.clone();
+                async move { Ok((base, "test-token".into())) }
+            }));
+            let p = Providers::for_tests(Rc::new(Configs::default()), gateway);
+            p.gw_fresh.set(true);
+            let sel = "openrouter/openai/gpt-5.5";
+            let (model, _) = p.resolve(sel).unwrap();
+            let msgs = [Message::user("ping")];
+            let req = Request {
+                model: &model,
+                thinking: Rc::new(Cell::new(Thinking::Off)),
+                system: "be brief",
+                tools: &[],
+                messages: &msgs,
+                max_tokens: None,
+                session_id: Some("parent-1"),
+            };
+            let cancel = CancellationToken::new();
+            p.stream(&req, &cancel, &mut |_| {}).await.unwrap();
+            p.complete(sel, "title it", "ping", 64, req.session_id, &cancel).await.unwrap();
+            let mut cfg = Configs::default();
+            cfg.mu.providers.cache_retention = CacheRetention::None;
+            p.set_cfg(Rc::new(cfg));
+            p.complete(sel, "title it", "ping", 64, req.session_id, &cancel).await.unwrap();
+
+            let requests = seen.lock().unwrap();
+            let sessions: Vec<_> = requests
+                .iter()
+                .map(|raw| {
+                    let (head, _) = raw.split_once("\r\n\r\n").unwrap();
+                    assert!(head.starts_with("POST /v1/messages "), "{head}");
+                    head.lines().find_map(|line| line.strip_prefix("x-session-id: ")).unwrap()
+                })
+                .collect();
+            assert_eq!(sessions[..2], ["parent-1", "parent-1"]);
+            assert!(uuid::Uuid::parse_str(sessions[2]).is_ok());
+        });
+    }
+
     /// Providers over a private store whose `anthropic` entry points at `base`, with no gateway.
     fn providers(entry: Entry) -> (Providers, PathBuf) {
         let d = std::env::temp_dir().join(format!("mu-route-{}", uuid::Uuid::new_v4()));
@@ -1069,6 +1224,8 @@ mod native_route_tests {
             events.push(match e {
                 StreamEvent::Text(t) => format!("text:{t}"),
                 StreamEvent::Retry { delay, reason, .. } => format!("retry:{}ms:{reason}", delay.as_millis()),
+                StreamEvent::Headers { status } => format!("headers:{status}"),
+                StreamEvent::Progress => return,
                 _ => "other".into(),
             })
         };
@@ -1077,6 +1234,83 @@ mod native_route_tests {
 
     fn body_of(raw: &str) -> Value {
         serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_refused_request_is_saved_without_secrets_only_when_asked() {
+        const REFUSED: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_dump\"}}\n\n\
+            event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+            event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"weighing it\"}}\n\n\
+            event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+            event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"reasoning_extraction\"}},\"usage\":{\"output_tokens\":3}}\n\n\
+            event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let secret = format!("sk-ant-api03-{}", "a1B2c3D4".repeat(10));
+        let credential = "opaque-test-credential";
+        let prompt = format!("refusal-dump-test {secret} {credential}");
+        let dumps = || -> Vec<(PathBuf, String)> {
+            let dir = mu_testutil::home().join("logs").join("refusals");
+            let Ok(files) = std::fs::read_dir(dir) else { return Vec::new() };
+            files
+                .flatten()
+                .filter_map(|f| {
+                    let content = std::fs::read_to_string(f.path()).ok()?;
+                    content.contains("refusal-dump-test").then(|| (f.path(), content))
+                })
+                .collect()
+        };
+        rt(async {
+            mu_testutil::home();
+            for enabled in [false, true] {
+                let reply = Reply::new(200, REFUSED).header("content-type", "text/event-stream");
+                let (url, _) = fake_server(vec![reply]).await;
+                let (p, d) = providers(entry(credential, &url));
+                let mut cfg = Configs::default();
+                if enabled {
+                    cfg.mu.providers.anthropic = toml::from_str("dump_refusals = true").unwrap();
+                }
+                p.set_cfg(Rc::new(cfg));
+                let (spec, _) = p.resolve("anthropic/claude-sonnet-5-5").unwrap();
+                let msgs = [Message::user(&prompt)];
+                let req = Request {
+                    model: &spec,
+                    thinking: Rc::new(Cell::new(Thinking::High)),
+                    system: "s",
+                    tools: &[],
+                    messages: &msgs,
+                    max_tokens: None,
+                    session_id: None,
+                };
+                let reply = p.stream(&req, &CancellationToken::new(), &mut |_| {}).await;
+                assert!(matches!(reply, Err(ProviderError::ReasoningRefusal)), "{reply:?}");
+                let saved = dumps();
+                assert_eq!(saved.len(), usize::from(enabled));
+                if let Some((path, dump)) = saved.first() {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                    assert!(!dump.contains(&secret) && !dump.contains(credential), "{dump}");
+                    let v: Value = serde_json::from_str(dump).unwrap();
+                    assert_eq!(v["reply"]["content"][0]["thinking"], "weighing it");
+                    let events: Vec<_> = v["events"].as_array().unwrap().iter().map(|e| e["event"].clone()).collect();
+                    assert_eq!(
+                        events,
+                        [
+                            "message_start",
+                            "content_block_start",
+                            "content_block_delta",
+                            "content_block_stop",
+                            "message_delta",
+                            "message_stop"
+                        ]
+                        .map(|s| json!(s))
+                    );
+                    assert_eq!(v["events"][4]["category"], "reasoning_extraction");
+                    assert_eq!(v["events"][4]["output_tokens"], 3);
+                    assert!(v.get("headers").is_none());
+                    std::fs::remove_file(path).unwrap();
+                }
+                let _ = std::fs::remove_dir_all(d);
+            }
+        });
     }
 
     #[test]
@@ -1090,7 +1324,7 @@ mod native_route_tests {
             assert_eq!((api.as_str(), provider.as_str()), ("anthropic-messages", "anthropic"));
             assert!(matches!(&content[0], Block::Text { text } if text == "pong"));
             assert_eq!((usage.input, usage.cache_read), (10, 4));
-            assert_eq!(events, ["text:pong"]);
+            assert_eq!(events, ["headers:200", "text:pong"]);
 
             let raw = seen.lock().unwrap()[0].clone();
             let head = raw.split("\r\n\r\n").next().unwrap().to_lowercase();
@@ -1326,7 +1560,12 @@ mod native_route_tests {
             let mut events = Vec::new();
             turn(&p, Thinking::Off, &mut events).await.unwrap();
             assert_eq!(seen.lock().unwrap().len(), 2);
-            assert!(events[0].starts_with("retry:7ms:"), "{events:?}");
+            assert!(
+                matches!(events.as_slice(), [first, retry, second, text]
+                    if first == "headers:200" && retry.starts_with("retry:7ms:") && second == "headers:200" && text == "text:pong"
+                ),
+                "{events:?}"
+            );
 
             let (base, seen) = fake_server(vec![event(301_000)]).await;
             let (p, d2) = providers(entry("test-key", &base));
@@ -1619,6 +1858,54 @@ mod other_native_route_tests {
             assert_eq!(body["prompt_cache_key"], "sess-1");
             assert_eq!(body["reasoning"]["effort"], "high");
             let _ = std::fs::remove_dir_all(d);
+        });
+    }
+
+    #[test]
+    fn gateway_advertised_persistent_is_sent_on_the_first_responses_request() {
+        let _home = mu_testutil::home();
+        rt(async {
+            let (base, seen) = fake_server(vec![
+                Reply::new(200, r#"{"data":[{"id":"openai-codex/gpt-6.3-astra"}]}"#),
+                Reply::new(200, r#"{"models":[{"provider":"openai-codex","id":"gpt-6.3-astra","api":"openai-codex-responses","thinking":{"efforts":["high","max","persistent"]}}]}"#),
+                Reply::new(200, include_str!("wire/testdata/responses/text.sse")),
+            ]).await;
+            let gateway = endpoint::GatewaySource::new(endpoint::start_fn(move || {
+                let base = base.clone();
+                async move { Ok((base, "fake-gateway-bearer".into())) }
+            }));
+            let p = Providers::with_store(
+                Rc::new(Configs::default()),
+                gateway,
+                Store::at(mu_common::paths::profile_home().join("auth.json")),
+            );
+            let (spec, _) = p.resolve("openai-codex/gpt-6.3-astra").unwrap();
+            assert!(!spec.takes_persistent(), "before discovery");
+            let msg = p
+                .stream(
+                    &Request {
+                        model: &spec,
+                        thinking: Rc::new(Cell::new(Thinking::Persistent)),
+                        system: "sys",
+                        tools: &[],
+                        messages: &[Message::user("hi")],
+                        max_tokens: None,
+                        session_id: None,
+                    },
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            assert!(matches!(msg, Message::Assistant { api, .. } if api == "openai-responses"));
+            assert!(p.resolve(&spec.id).unwrap().0.takes_persistent(), "after discovery");
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].starts_with("GET /v1/models "));
+            assert!(seen[1].starts_with("GET /v1/pi/models "));
+            assert!(seen[2].starts_with("POST /v1/responses "));
+            let body: Value = serde_json::from_str(seen[2].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body["model"], "openai-codex/gpt-6.3-astra");
+            assert_eq!(body["reasoning"]["effort"], "persistent");
         });
     }
 

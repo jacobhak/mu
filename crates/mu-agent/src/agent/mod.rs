@@ -11,6 +11,7 @@ mod history;
 mod images;
 mod mcp_http_loopback;
 mod state;
+pub use render::Rendered;
 use state::{
     CompactionFlow, Costs, Mailbox, Memo, ModelChain, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox,
 };
@@ -33,6 +34,7 @@ mod plan;
 mod prs;
 #[cfg(test)]
 mod queue_tests;
+mod render;
 mod review;
 mod rewind;
 mod session;
@@ -53,11 +55,13 @@ use mu_base::events::{AgentEvent, Command, EventTx, ModeAction, PlanMeta, QueueS
 use mu_base::git;
 use mu_base::mem;
 use mu_base::message::UserInput;
-use mu_base::message::{Block, Message, StopReason, history_events, is_dismissal, now_ms, text_of, tool_calls};
+use mu_base::message::{Block, Message, StopReason, events_of, is_dismissal, now_ms, text_of, tool_calls};
 use mu_base::models::{ModelSpec, Thinking};
 use mu_base::permissions::PermissionMode;
+use mu_base::request::{RequestTrace, RequestUpdate};
 use mu_base::secrets;
 use mu_base::tool::{ToolDef, ToolMeta, ToolOutput};
+use mu_base::usage_line::{UsageTally, history_extras};
 use mu_common::paths::Home;
 use mu_provider::model::cost::CostLedger;
 use mu_provider::model::pricing;
@@ -105,7 +109,15 @@ pub struct Agent {
     user_turn: u32,
     turn_msgs: Vec<Value>,
     pass_error: Cell<Option<String>>,
+    yield_errors: u32,
+    /// The model produced something for the pass's prompt.
+    produced: Cell<bool>,
+    /// The prompt of the running pass, while it could still be withdrawn.
+    unanswered: Option<rewind::Unanswered>,
+    /// An interactive prompt as typed, before `accept_prompt` moved its pastes to files.
+    typed: Option<(UserInput, Option<u64>)>,
     tool_clocks: BTreeMap<String, (Clock, Option<u64>)>,
+    usage_tally: UsageTally,
     /// A subagent's soft request budget; `None` on every other run.
     budget: Option<budget::Budget>,
     /// Warm local Claude Code CLI subprocess, when driving a `claude-code/...` model.
@@ -125,6 +137,8 @@ pub struct Agent {
     /// Test seam: the executable `/review` runs as its child instead of this mu.
     #[cfg(test)]
     review_child: Option<PathBuf>,
+    /// What the last streamed request's stalls and retries leave on its reply.
+    request_note: Option<String>,
 }
 
 struct Clock {
@@ -165,6 +179,9 @@ struct ExecPlan {
     /// The id of the plan in the store, when it has one.
     stored: Option<String>,
 }
+
+/// The session entry keeping the note on a reply that stalled or retried.
+const REQUEST_NOTE: &str = "muRequestNote";
 
 /// How a turn begins.
 enum Start {
@@ -266,6 +283,7 @@ struct Queue {
     jobs: Option<Rc<JobsHandle>>,
     events: EventTx,
     live: Rc<std::cell::Cell<Thinking>>,
+    persistent: Rc<std::cell::Cell<bool>>,
     perms: Rc<Permissions>,
     reload: Option<ConfigReload>,
     config_changes: Option<UnboundedReceiver<()>>,
@@ -373,7 +391,7 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                 Some((_, Command::SetModel(sel))) => {
                     q.inbox.borrow_mut().model = Some(sel);
                 }
-                Some((_, Command::Cancel)) => {
+                Some((origin, c @ (Command::Cancel | Command::Withdraw))) => {
                     // Esc drops a compaction queued for this turn along with the turn itself.
                     let n = q.backlog.len();
                     q.backlog.retain(|c| !matches!(c, Command::Compact(_)));
@@ -381,18 +399,18 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                     if dropped {
                         let _ = q.events.send(AgentEvent::Notice("queued compaction dropped".into()));
                     }
-                    q.inbox.borrow().cancel.cancel();
+                    let _ = inbox_cmd(c, origin, &q.inbox, &q.events);
                 }
                 Some((_, c @ (Command::SetThinking(_) | Command::CycleThinking))) => {
                     let t = match c {
                         Command::SetThinking(t) => t,
-                        Command::CycleThinking => q.live.get().cycle(),
+                        Command::CycleThinking => q.live.get().cycle(q.persistent.get()),
                         _ => unreachable!(),
                     };
                     // Takes effect on the next request (including retries); also queued so the
                     // session records it once the turn ends.
                     q.live.set(t);
-                    let _ = q.events.send(AgentEvent::ThinkingLevel(t));
+                    let _ = q.events.send(AgentEvent::ThinkingLevel(t.effective(q.persistent.get())));
                     q.backlog.push_back(Command::SetThinking(t));
                 }
                 Some((origin, c @ (Command::Prompt(_)
@@ -473,6 +491,7 @@ impl Agent {
                 model: i.model,
                 thinking: i.thinking,
                 live_thinking: Rc::new(Cell::new(i.thinking)),
+                live_persistent: Default::default(),
                 pricing_checked: false,
                 chain,
             },
@@ -510,7 +529,12 @@ impl Agent {
             user_turn: 0,
             turn_msgs: Vec::new(),
             pass_error: Cell::default(),
+            yield_errors: 0,
+            produced: Cell::default(),
+            unanswered: None,
+            typed: None,
             tool_clocks: BTreeMap::new(),
+            usage_tally: Default::default(),
             budget,
             claude: None,
             claude_checkpoint: None,
@@ -521,6 +545,7 @@ impl Agent {
             codex_checkpoint: None,
             #[cfg(test)]
             review_child: None,
+            request_note: None,
         }
     }
 
@@ -548,6 +573,7 @@ impl Agent {
     /// Structured-output schema for `yield`; set by a front end before the run starts.
     pub fn set_output_schema(&self, schema: Option<serde_json::Value>) {
         *self.tools.output_schema.borrow_mut() = schema;
+        self.tools.schema_retries.set(self.run.schema_retries);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -562,8 +588,11 @@ impl Agent {
     }
 
     pub fn emit(&self, e: AgentEvent) {
-        if let AgentEvent::Error(message) = &e {
-            self.pass_error.set(Some(message.clone()));
+        match &e {
+            AgentEvent::Error(message) => self.pass_error.set(Some(message.clone())),
+            AgentEvent::Text(t) | AgentEvent::Thinking(t) if !t.trim().is_empty() => self.produced.set(true),
+            AgentEvent::ToolCallStart { .. } | AgentEvent::ToolStart { .. } => self.produced.set(true),
+            _ => {}
         }
         let _ = self.ports.events.send(e);
     }
@@ -577,12 +606,15 @@ impl Agent {
         clock
     }
 
-    fn emit_turn_end(&mut self, clock: Clock, aborted: bool) {
+    fn emit_turn_end(&mut self, clock: Clock, aborted: bool, withdrawn: bool) {
         let timing =
             Timing::Turn { started_ms: clock.started_ms, duration_ms: Some(clock.duration_ms(Instant::now())) };
         self.tool_clocks.clear();
         self.flush_job_timings();
-        self.persist_timing(&timing);
+        // A withdrawn turn leaves no time behind: it would be stored against the turn before.
+        if !withdrawn {
+            self.persist_timing(&timing);
+        }
         if let Some(s) = &self.session {
             s.sync();
         }
@@ -664,6 +696,7 @@ impl Agent {
             ask: self.policy().permits("ask"),
             task: self.policy().permits("task"),
             roles: &roles,
+            template: self.run.prompt_template.as_deref(),
             agent_prompt: self.run.agent_prompt.as_deref(),
             plugin_ctx: &self.plugin_ctx,
             mcp_instructions: mcp.as_deref(),
@@ -721,6 +754,7 @@ impl Agent {
             jobs: self.tools.jobs.clone(),
             events: self.ports.events.clone(),
             live: self.model.live_thinking.clone(),
+            persistent: self.model.live_persistent.clone(),
             inbox: self.ports.inbox.clone(),
             perms: self.tools.permissions.clone(),
             reload: Some(self.config_reload(home)),
@@ -748,7 +782,7 @@ impl Agent {
                     continue;
                 }
                 Some(()) = recv_opt(&mut wake_rx) => {
-                    drive(self.turn(None), &mut q).await;
+                    drive(Box::pin(self.turn(None)), &mut q).await;
                     continue;
                 }
                 changed = recv_opt(&mut q.config_changes) => {
@@ -806,7 +840,9 @@ impl Agent {
             | Command::PopQueue
             | Command::TakeNewestQueued(_)
             | Command::Cancel
-            | Command::Stop => {
+            | Command::Withdraw
+            | Command::Stop
+            | Command::RestartRequest => {
                 unreachable!("queue and stop commands are handled above")
             }
             Command::From { .. } | Command::Submit(_) => unreachable!("split above"),
@@ -822,6 +858,7 @@ impl Agent {
                 }
             }
             Command::Prompt(t) => {
+                self.typed = Some((t.clone(), origin));
                 // Before the turn reads more commands: an action already queued must lose to this input.
                 let input = if self.lifecycle.interactive() {
                     self.accept_prompt(t).await
@@ -839,6 +876,7 @@ impl Agent {
                         drive(self.turn(Some(input)), q).await;
                     }
                     Err(draft) => {
+                        self.typed = None;
                         if let Some(reply) = reply {
                             let _ = reply.send(false);
                         } else {
@@ -868,19 +906,15 @@ impl Agent {
             }
             Command::SetCwd(p) => self.user_set_cwd(p).await,
             Command::SetThinking(t) => self.set_thinking(t),
-            Command::CycleThinking => self.set_thinking(self.model.live_thinking.get().cycle()),
+            Command::CycleThinking => {
+                self.set_thinking(self.model.live_thinking.get().cycle(self.model.model.takes_persistent()))
+            }
             Command::SetPermissionMode(m) => {
                 self.tools.permissions.set_mode(m);
                 announce_mode(&self.ports.events, m);
                 self.emit_status();
             }
-            Command::NewSession => {
-                self.end_session().await;
-                self.reset_conversation();
-                self.restore_origin_cwd().await;
-                self.notice("new session");
-                self.emit_status();
-            }
+            Command::NewSession => self.new_conversation(true, "new session").await,
             Command::Resume(p) => {
                 // A `-p` run that asked for a session must not quietly run in another one.
                 if !self.load_session(&p).await && self.run.exit_on_resume_failure {
@@ -888,6 +922,7 @@ impl Agent {
                 }
             }
             Command::Fork => self.fork().await,
+            Command::Handoff => self.handoff(origin).await,
             Command::ListRewind => self.list_rewind(origin),
             Command::Rewind(id) => self.rewind(&id, origin).await,
             Command::Mode { name, prompt } => {

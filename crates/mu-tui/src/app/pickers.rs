@@ -224,6 +224,7 @@ impl App {
             Ok(t) => match RoleEditor::new(t.set, t.path, t.roles, role.as_deref()) {
                 Ok(mut st) => {
                     st.set_failover_config(t.failover, t.wait_threshold);
+                    st.set_persistent(t.persistent);
                     app.open_overlay(Overlay::ModelRoles { st: Box::new(st) });
                 }
                 Err(e) => app.error(&e),
@@ -503,6 +504,7 @@ impl App {
                     if let Some(Overlay::ModelRoles { st }) = &mut app.dialogs.shown {
                         st.saved(t.set, t.roles);
                         st.set_failover_config(t.failover, t.wait_threshold);
+                        st.set_persistent(t.persistent);
                     }
                 }
                 Err(e) => app.error(&format!("cannot read the model roles: {e}")),

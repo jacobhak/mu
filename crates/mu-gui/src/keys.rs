@@ -169,6 +169,7 @@ pub const APP_ACTIONS: &[&str] =
 /// The `chat` actions a session carries out on top of the composer's own keys (`session.rs` `on_run`).
 pub const CHAT_ACTIONS: &[&str] = &[
     "abort",
+    "restart_request",
     "cycle_thinking",
     "pop_queue",
     "toggle_thinking",

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::handle::AgentHandle;
-use crate::testing::drain;
+use crate::testing::{assistant, call, drain};
 use mu_testutil::block_on_local as run;
 use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
@@ -16,6 +16,7 @@ fn queue(rx: UnboundedReceiver<Command>, inbox: &SharedInbox, events: EventTx) -
         jobs: None,
         events,
         live: Rc::new(Cell::new(Thinking::Off)),
+        persistent: Rc::default(),
         perms: Rc::default(),
         reload: None,
         config_changes: None,
@@ -96,8 +97,12 @@ fn rapid_thinking_cycles_follow_command_order_during_a_turn() {
             tx.send(Command::CycleThinking).unwrap();
             tx.send(Command::SetThinking(Thinking::High)).unwrap();
             tx.send(Command::CycleThinking).unwrap();
-            let expected =
-                [Thinking::Off.cycle(), Thinking::Off.cycle().cycle(), Thinking::High, Thinking::High.cycle()];
+            let expected = [
+                Thinking::Off.cycle(false),
+                Thinking::Off.cycle(false).cycle(false),
+                Thinking::High,
+                Thinking::High.cycle(false),
+            ];
             for level in expected {
                 assert!(matches!(events.recv().await, Some(AgentEvent::ThinkingLevel(t)) if t == level));
             }
@@ -112,12 +117,17 @@ fn rapid_thinking_cycles_follow_command_order_during_a_turn() {
             ),
             observer
         );
-        for level in [Thinking::Off.cycle(), Thinking::Off.cycle().cycle(), Thinking::High, Thinking::High.cycle()] {
+        for level in [
+            Thinking::Off.cycle(false),
+            Thinking::Off.cycle(false).cycle(false),
+            Thinking::High,
+            Thinking::High.cycle(false),
+        ] {
             let cmd = q.backlog.pop_front().unwrap();
             assert!(matches!(cmd, Command::SetThinking(t) if t == level));
             assert!(a.command(cmd, &mut q).await);
         }
-        assert_eq!(a.snapshot().thinking, Thinking::High.cycle().as_str());
+        assert_eq!(a.snapshot().thinking, Thinking::High.cycle(false).as_str());
     });
 }
 
@@ -191,6 +201,25 @@ fn a_finished_quota_fetch_reaches_the_status_with_no_reply() {
         .await
         .expect("the driver applies the fetch and reports it");
         assert_eq!(seen.usage.unwrap().windows[0].label, "5h");
+    });
+}
+
+#[test]
+fn persistent_is_kept_but_shown_as_max_on_a_model_without_it() {
+    run(async {
+        let (mut a, _events) = crate::testing::agent(vec![]);
+        let mut spec = mu_base::models::ModelSpec::codex("gpt-6.3-astra");
+        spec.thinking.efforts.push("persistent".into());
+        a.model.model = spec.clone();
+        a.sync_model_state();
+        a.set_thinking(Thinking::Persistent);
+        assert_eq!((a.snapshot().thinking.as_str(), a.snapshot().persistent), ("persistent", true));
+        a.model.model = mu_base::models::ModelSpec::codex("gpt-6.2-astra");
+        a.sync_model_state();
+        assert_eq!((a.snapshot().thinking.as_str(), a.snapshot().persistent), ("max", false));
+        a.model.model = spec;
+        a.sync_model_state();
+        assert_eq!(a.snapshot().thinking, "persistent");
     });
 }
 
@@ -290,7 +319,7 @@ fn idle_thinking_cycles_ignore_intervening_status_events() {
             .collect();
         assert_eq!(
             snapshots,
-            [Thinking::Off, Thinking::Off.cycle(), Thinking::High, Thinking::High.cycle()]
+            [Thinking::Off, Thinking::Off.cycle(false), Thinking::High, Thinking::High.cycle(false)]
                 .map(|t| t.as_str().to_string())
         );
     });
@@ -325,6 +354,123 @@ fn cancel_closes_an_open_plan_dialog_without_a_decision() {
         assert!(a.plan.mode.is_none());
         let (meta, _) = store.load("t").unwrap();
         assert_eq!(meta.status, mu_base::events::Status::Pending);
+    });
+}
+
+/// Runs `prompt` on `a` and sends `interrupt` once an event matches `when`.
+async fn interrupted(
+    a: &mut Agent,
+    rx: &mut UnboundedReceiver<AgentEvent>,
+    prompt: UserInput,
+    when: fn(&AgentEvent) -> bool,
+    interrupt: Command,
+) -> Vec<AgentEvent> {
+    let (tx, crx) = unbounded_channel();
+    let inbox = a.ports.inbox.clone();
+    let mut q = queue(crx, &inbox, a.ports.events.clone());
+    let feeder = async {
+        let mut evs = Vec::new();
+        let mut interrupt = Some(interrupt);
+        while let Some(e) = rx.recv().await {
+            if when(&e)
+                && let Some(c) = interrupt.take()
+            {
+                tx.send(c).unwrap();
+            }
+            let end = matches!(e, AgentEvent::TurnEnd { .. });
+            evs.push(e);
+            if end {
+                break;
+            }
+        }
+        evs
+    };
+    let (_, mut evs) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(a.command(Command::Prompt(prompt), &mut q), feeder)
+    })
+    .await
+    .expect("the interrupted turn ends");
+    evs.extend(drain(rx));
+    evs
+}
+
+fn stored_texts(a: &Agent) -> Vec<String> {
+    let loaded = mu_session::session::format::load(&a.session.as_ref().unwrap().path).unwrap();
+    loaded
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User { content, .. } | Message::Assistant { content, .. } => {
+                Some(mu_base::message::text_of(content))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn withdrawing_an_unanswered_prompt_removes_the_turn_and_hands_the_prompt_back() {
+    run(async {
+        let reply = |t: &str| Ok(assistant(vec![Block::text(t)], StopReason::Stop));
+        let (mut a, mut rx) = crate::testing::agent(vec![reply("r1")]);
+        a.ports.providers.scripted_wait_for_cancel.set(true);
+        a.title.requested = true;
+        a.ensure_session().await;
+        a.turn(Some("first".to_string().into())).await;
+        drain(&mut rx);
+
+        let image =
+            mu_base::message::Image { data: "aGk=".into(), mime_type: "image/png".into(), ..Default::default() };
+        let prompt = UserInput { text: "oops".into(), images: vec![image.clone()], ..Default::default() };
+        let started = |e: &AgentEvent| matches!(e, AgentEvent::UserPrompt { .. });
+        let evs = interrupted(&mut a, &mut rx, prompt, started, Command::Withdraw).await;
+
+        let at = |f: fn(&AgentEvent) -> bool| evs.iter().position(f).unwrap();
+        let withdrawn = at(|e| matches!(e, AgentEvent::Withdrawn));
+        let end = at(|e| matches!(e, AgentEvent::TurnEnd { aborted: true }));
+        let rewound = at(|e| matches!(e, AgentEvent::Rewound));
+        assert!(withdrawn < end && end < rewound);
+        assert!(
+            evs[rewound..]
+                .iter()
+                .any(|e| matches!(e, AgentEvent::QueuePopped(p) if p.text == "oops" && p.images == [image.clone()]))
+        );
+        assert_eq!(a.messages.len(), 2);
+        assert_eq!(stored_texts(&a), ["first", "r1"]);
+        let raw = std::fs::read_to_string(&a.session.as_ref().unwrap().path).unwrap();
+        assert!(!raw.contains("oops"));
+        assert!(!a.retry_due(), "nothing is left to resend");
+
+        a.ports.providers.scripted.borrow_mut().push_back(reply("r2"));
+        a.turn(Some("again".to_string().into())).await;
+        assert_eq!(stored_texts(&a), ["first", "r1", "again", "r2"]);
+    });
+}
+
+#[test]
+fn an_interrupt_after_output_keeps_the_turn() {
+    run(async {
+        let answer = assistant(vec![Block::text("working"), call("c1", "nope")], StopReason::ToolUse);
+        let (mut a, mut rx) = crate::testing::agent(vec![Ok(answer)]);
+        a.ports.providers.scripted_wait_for_cancel.set(true);
+        a.title.requested = true;
+        let done = |e: &AgentEvent| matches!(e, AgentEvent::ToolEnd { .. });
+        let evs = interrupted(&mut a, &mut rx, "keep me".to_string().into(), done, Command::Withdraw).await;
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Withdrawn | AgentEvent::QueuePopped(_))));
+        assert_eq!(stored_texts(&a), ["keep me", "working"]);
+    });
+}
+
+#[test]
+fn a_plain_cancel_keeps_an_unanswered_prompt() {
+    run(async {
+        let (mut a, mut rx) = crate::testing::agent(vec![]);
+        a.ports.providers.scripted_wait_for_cancel.set(true);
+        let started = |e: &AgentEvent| matches!(e, AgentEvent::UserPrompt { .. });
+        let evs = interrupted(&mut a, &mut rx, "stays".to_string().into(), started, Command::Cancel).await;
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::Withdrawn)));
+        assert_eq!(stored_texts(&a), ["stays"]);
+        assert!(a.retry_due());
     });
 }
 

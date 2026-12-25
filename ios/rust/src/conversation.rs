@@ -67,8 +67,20 @@ impl MobileClient {
     }
 }
 
-const AGENT_COMMANDS: &[&str] =
-    &["retry", "model", "thinking", "rename", "permissions", "compact", "cd", "refresh", "reload", "fork"];
+const AGENT_COMMANDS: &[&str] = &[
+    "retry",
+    "model",
+    "thinking",
+    "rename",
+    "permissions",
+    "compact",
+    "cd",
+    "refresh",
+    "reload",
+    "fork",
+    "debug",
+    "handoff",
+];
 const NATIVE_COMMANDS: &[(&str, &str)] = &[
     ("session", "Show the session details and estimated context usage"),
     ("rewind", "Return to a point in the conversation"),
@@ -195,8 +207,9 @@ pub fn builtin_suggestions() -> Vec<Suggestion> {
 
 fn command_args(name: &str) -> Vec<String> {
     match name {
-        "thinking" => Thinking::NAMES.iter().map(|n| (*n).to_owned()).collect(),
+        "thinking" => Thinking::levels(false).iter().map(|n| (*n).to_owned()).collect(),
         "permissions" => PermissionMode::NAMES.iter().map(|n| (*n).to_owned()).collect(),
+        "debug" => vec!["request".into()],
         _ => Vec::new(),
     }
 }
@@ -254,6 +267,8 @@ fn session_command(name: &str, arg: String) -> Result<mu_base::events::Command, 
         "cd" if !arg.is_empty() && !hidden(&arg) => Command::SetCwd(arg.into()),
         "refresh" if arg.is_empty() || arg == "status" => Command::RefreshStatus,
         "reload" if arg.is_empty() => Command::ReloadConfig,
+        "handoff" if arg == "--local" => Command::Handoff,
+        "handoff" => return Err(failed("usage: /handoff --local")),
         "cd" => return Err(failed("usage: /cd <directory>")),
         "refresh" => return Err(failed("usage: /refresh [status]")),
         "reload" => return Err(failed("usage: /reload")),
@@ -320,8 +335,10 @@ impl MobileClient {
         if session_path.is_empty() {
             return Err(failed("The agent has not said where its session is stored"));
         }
-        let args =
-            json!({"session": session_path, "upto": upto, "budget": PAGE_BYTES, "timings": true, "compact": true});
+        let args = json!({
+            "session": session_path, "upto": upto, "budget": PAGE_BYTES, "timings": true, "compact": true,
+            "usage": true,
+        });
         let page: Page = self.host_answer(HISTORY_PAGE, args)?;
         input
             .try_send(Action::Prepend { upto: upto.clone(), events: page.events, earlier: page.earlier })
@@ -396,6 +413,15 @@ impl MobileClient {
             }
             return match name.as_str() {
                 "retry" => self.retry(),
+                "debug" if arg == "request" => {
+                    let (reply, result) = oneshot::channel();
+                    self.control_session(Action::DebugRequest(reply))?;
+                    result
+                        .blocking_recv()
+                        .map_err(|_| failed("Session ended before running /debug request"))?
+                        .map_err(failed)
+                }
+                "debug" => Err(failed("usage: /debug request")),
                 "model" => self.set_model(arg),
                 "thinking" => self.set_thinking(arg),
                 "permissions" if arg.is_empty() => self.dispatch(Action::ShowPermissions, None),
@@ -447,6 +473,20 @@ impl MobileClient {
         self.dispatch(Action::Retry, None)
     }
 
+    /// Resends only the active HTTP request, without aborting the turn or interrupting a tool.
+    pub fn restart_request(&self) -> Result<(), MobileError> {
+        let (reply, result) = oneshot::channel();
+        self.dispatch(Action::RestartRequest(reply), None)?;
+        result.blocking_recv().map_err(|_| failed("Session ended before restarting the request"))?.map_err(failed)
+    }
+
+    /// Samples the live request clock without reading or publishing a transcript snapshot.
+    pub async fn request_line(&self) -> Option<String> {
+        let (reply, result) = oneshot::channel();
+        self.control_session(Action::ReadRequestLine(reply)).ok()?;
+        result.await.ok().flatten()
+    }
+
     pub fn set_model(&self, id: String) -> Result<(), MobileError> {
         let id = id.trim().to_owned();
         if id.is_empty() {
@@ -460,7 +500,7 @@ impl MobileClient {
 
     /// The levels a model with thinking takes, lowest first.
     pub fn thinking_levels(&self) -> Vec<String> {
-        Thinking::NAMES.iter().map(|n| (*n).to_owned()).collect()
+        Thinking::levels(self.snapshot().persistent).iter().map(|n| (*n).to_owned()).collect()
     }
 
     pub fn set_thinking(&self, level: String) -> Result<(), MobileError> {
@@ -620,6 +660,8 @@ mod tests {
         assert!(matches!(session_command("refresh", "status".into()).unwrap(), Command::RefreshStatus));
         assert!(session_command("refresh", "context".into()).is_err());
         assert!(matches!(session_command("reload", String::new()).unwrap(), Command::ReloadConfig));
+        assert!(matches!(session_command("handoff", "--local".into()).unwrap(), Command::Handoff));
+        assert!(session_command("handoff", String::new()).is_err());
     }
 
     #[test]

@@ -325,11 +325,34 @@ struct OutlineBuilder {
         return out
     }
 
+    private func redundantTurnTimings() -> Set<Int> {
+        // Live turns emit usage first; stored history can place the timing first. Request-only usage isn't a turn summary.
+        var unmatched: Int?
+        var redundant: Set<Int> = []
+        for (i, row) in rows.enumerated() {
+            let timing = row.role == "timing" && row.text == "Turn"
+            if timing || (row.role == "usage" && row.text.hasSuffix(" this turn")) {
+                if let previous = unmatched, rows[previous].role != row.role {
+                    redundant.insert(timing ? i : previous)
+                    unmatched = nil
+                } else {
+                    unmatched = i
+                }
+            } else if !["notice", "jobTiming", "usage"].contains(row.role) {
+                unmatched = nil
+            }
+        }
+        return redundant
+    }
+
     private func leaves() -> [Node] {
+        let redundant = redundantTurnTimings()
         var nodes: [Node] = []
         var i = 0
         while i < rows.count {
-            if rows[i].role == "thinking" {
+            if redundant.contains(i) {
+                i += 1
+            } else if rows[i].role == "thinking" {
                 let start = i
                 while i < rows.count, rows[i].role == "thinking" { i += 1 }
                 nodes.append(.thought(Array(start..<i), key: keys[start], folds: !showThinking))

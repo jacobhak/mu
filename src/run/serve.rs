@@ -19,12 +19,13 @@ use mu_base::events::{AgentEvent, Command, LifecycleCall, SubmitCall, Timing};
 use mu_base::lifecycle::{ActionArgs, ActionReply, LIFECYCLE_WIRE, Refusal, SESSION_ACTION, SESSION_CHANGED};
 use mu_base::live::ClientInfo;
 use mu_base::permissions::ApprovalDecision;
+use mu_base::usage_line::{UsageItems, history_extras};
 use mu_base::wire::codec::is_coalesceable_json;
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
     AgentLine, CODEC_V1, ClientLine, DEFERRED_TOOLS_WIRE, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE,
-    History, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, TIMING_WIRE, WIRE, WireCommand, WireEvent,
-    decode_line, event_line, hello_range, negotiate_codec, negotiate_wire, to_line,
+    History, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, TIMING_WIRE, USAGE_WIRE, WIRE, WireCommand,
+    WireEvent, decode_line, event_line, hello_range, negotiate_codec, negotiate_wire, to_line,
 };
 use mu_common::paths;
 use mu_common::rpc::MAX_LINE;
@@ -707,11 +708,12 @@ impl Server {
         use mu_base::events::{REWIND_SNAPSHOT, REWIND_WIRE};
 
         self.history_checkpoint = None;
-        // One snapshot for the peers that take tool stubs, one for those that do not.
-        let mut made = [None, None];
+        let usage = self.usage_items();
+        let mut made = [None, None, None];
         for conn in self.conns.iter_mut().filter(|c| c.wire >= REWIND_WIRE && c.snapshot.is_some()) {
-            let (pages, line) = made[usize::from(conn.wire >= DEFERRED_TOOLS_WIRE)].get_or_insert_with(|| {
-                let (pages, data) = snapshot::Pages::attach(&self.catchup, self.session.as_deref(), conn.wire);
+            let format = usize::from(conn.wire >= DEFERRED_TOOLS_WIRE) + usize::from(conn.wire >= USAGE_WIRE);
+            let (pages, line) = made[format].get_or_insert_with(|| {
+                let (pages, data) = snapshot::Pages::attach(&self.catchup, self.session.as_deref(), conn.wire, usage);
                 (pages, to_line(&AgentLine::Pushed { name: REWIND_SNAPSHOT.into(), data }))
             });
             conn.snapshot = Some(pages.clone());
@@ -744,6 +746,11 @@ impl Server {
         }
     }
 
+    /// What the host's usage lines hold, for stored history.
+    fn usage_items(&self) -> UsageItems {
+        self.providers.as_ref().map(|p| p.cfg().mu.display.usage.shown()).unwrap_or_default()
+    }
+
     /// The stored conversation up to where the turn in progress began, as lines: all of it, or (`Recent`) its tail
     /// with `Earlier` first when there is more.
     fn history(&self, how: History) -> Option<Vec<String>> {
@@ -765,6 +772,7 @@ impl Server {
             mu_base::wire::without_image_data(&mut e);
             event_line(WireEvent::Event(e))
         };
+        let usage = self.usage_items();
         Some(match how {
             History::Recent(budget) => {
                 let (events, earlier) = mu_base::message::history_page(
@@ -773,6 +781,7 @@ impl Server {
                     None,
                     budget,
                     mu_base::wire::events_size,
+                    usage,
                 );
                 earlier
                     .map(|upto| event_line(WireEvent::Event(AgentEvent::Earlier { upto })))
@@ -780,7 +789,11 @@ impl Server {
                     .chain(events.into_iter().map(strip))
                     .collect()
             }
-            _ => mu_base::message::history_events(&loaded.messages[..upto]).into_iter().map(strip).collect(),
+            _ => {
+                let messages = &loaded.messages[..upto];
+                let events = mu_base::message::events_of(messages, None, history_extras(messages, usage));
+                events.into_iter().map(strip).collect()
+            }
         })
     }
 
@@ -884,7 +897,8 @@ impl Server {
         let _ = conn.writer.send(event_line(WireEvent::Event(AgentEvent::Role { control, controller })));
         let skip_terminal = !control || self.first_interactive().is_some();
         let lines = if hello.snapshot {
-            let (pages, data) = snapshot::Pages::attach(&self.catchup, self.session.as_deref(), conn.wire);
+            let (pages, data) =
+                snapshot::Pages::attach(&self.catchup, self.session.as_deref(), conn.wire, self.usage_items());
             conn.snapshot = Some(pages);
             let _ = conn.writer.send(to_line(&AgentLine::Pushed { name: SNAPSHOT_PAGE.into(), data }));
             if conn.wire >= TIMING_WIRE
@@ -1809,20 +1823,35 @@ mod tests {
 
     #[test]
     fn rewind_refreshes_attached_snapshots_without_sharing_the_restored_draft() {
+        use mu_base::config::Configs;
         use mu_base::events::{REWIND_SNAPSHOT, REWIND_WIRE};
         use mu_base::message::Message;
         use mu_base::wire::{SnapshotPage, from_line};
+        use mu_provider::provider::{
+            client::Providers,
+            endpoint::{GatewaySource, start_fn},
+        };
         use mu_session::session::file::SessionFile;
 
         let mut file = SessionFile::create(mu_testutil::home(), None).unwrap();
         file.message(&Message::user("kept"));
+        let reply = serde_json::from_value(serde_json::json!({
+            "role": "assistant", "content": [{"type": "text", "text": "reply"}],
+            "api": "a", "provider": "p", "model": "m", "stopReason": "stop", "timestamp": 0,
+            "usage": {"input": 10}
+        }))
+        .unwrap();
+        file.message(&reply);
         let point = file.message(&Message::user("returned only to the initiating client")).unwrap();
         let (cmd, mut commands) = unbounded_channel();
         let host = RemoteHost::new(HostInfo::default());
+        let gateway = GatewaySource::new(start_fn(|| async { Err("no gateway in tests".into()) }));
+        let providers = Providers::for_tests(Rc::new(Configs::default()), gateway);
         let mut server = Server::new(host, cmd, MuAgent::default(), MuNotify::default());
+        server.providers = Some(Rc::new(providers));
         server.session = Some(file.path.clone());
         let [mut control, mut observer, mut older] =
-            [(1, Role::Control, REWIND_WIRE), (2, Role::Observe, REWIND_WIRE), (3, Role::Observe, REWIND_WIRE - 1)]
+            [(1, Role::Control, USAGE_WIRE), (2, Role::Observe, USAGE_WIRE - 1), (3, Role::Observe, REWIND_WIRE - 1)]
                 .map(|(id, role, wire)| {
                     let (writer, mut reader) = unbounded_channel();
                     let hello = Hello {
@@ -1850,11 +1879,12 @@ mod tests {
         server.on_event(AgentEvent::Rewound);
         server.on_event(AgentEvent::QueuePopped("returned only to the initiating client".into()).to_origin(Some(1)));
 
-        for reader in [&mut control, &mut observer] {
+        for (reader, shows_usage) in [(&mut control, true), (&mut observer, false)] {
             let line = from_line::<AgentLine>(&reader.try_recv().unwrap()).unwrap();
             let AgentLine::Pushed { name, data } = line else { panic!("expected a replacement snapshot") };
             assert_eq!(name, REWIND_SNAPSHOT);
             let page: SnapshotPage = serde_json::from_value(data).unwrap();
+            assert_eq!(page.blocks.iter().flatten().any(|e| matches!(e, AgentEvent::UsageLine { .. })), shows_usage);
             let prompts = page.blocks.into_iter().flatten().filter_map(|event| match event {
                 AgentEvent::UserPrompt { text, .. } => Some(text),
                 _ => None,

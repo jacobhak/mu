@@ -56,7 +56,7 @@ impl SessionView {
         }
         self.paging = true;
         let generation = self.history_generation;
-        let args = PageArgs { session: session.into(), upto: Some(upto.clone()), budget: PAGE_BYTES };
+        let args = PageArgs { session: session.into(), upto: Some(upto.clone()), budget: PAGE_BYTES, usage: true };
         cx.spawn(async move |this, cx| {
             let reply = host.call(HISTORY_PAGE, encode(&args)).await;
             ux::gone::update(&this, cx, |this, cx| {

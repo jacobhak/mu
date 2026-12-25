@@ -31,11 +31,21 @@ pub(super) struct Roles {
     failover: std::collections::BTreeMap<String, Vec<String>>,
     threshold: String,
     edit: Option<Edit>,
+    /// The models that take `persistent`.
+    persistent: Vec<String>,
 }
 
 impl From<RoleTable> for Roles {
     fn from(t: RoleTable) -> Self {
-        Self { set: t.set, path: t.path, roles: t.roles, failover: t.failover, threshold: t.wait_threshold, edit: None }
+        Self {
+            set: t.set,
+            path: t.path,
+            roles: t.roles,
+            failover: t.failover,
+            threshold: t.wait_threshold,
+            edit: None,
+            persistent: t.persistent,
+        }
     }
 }
 
@@ -388,10 +398,11 @@ impl Setup {
 
     fn show_thinking(&mut self) {
         let Some((r, e)) = self.roles.as_ref().and_then(|r| r.edit.as_ref().map(|e| (r, e))) else { return };
-        let level = e.draft.as_deref().and_then(|v| split_level(v).1);
+        let Some((model, level)) = e.draft.as_deref().map(split_level) else { return };
+        let levels = Thinking::levels(r.persistent.contains(&model));
         let mut rows = vec![row("No override", "Do not force a thinking level", false)];
-        rows.extend(Thinking::NAMES.iter().map(|n| row(n, "", false)));
-        let at = level.and_then(|t| Thinking::NAMES.iter().position(|s| *s == t.as_str())).map_or(0, |i| i + 1);
+        rows.extend(levels.iter().map(|n| row(n, "", false)));
+        let at = level.and_then(|t| levels.iter().position(|s| *s == t.as_str())).map_or(0, |i| i + 1);
         let name = format!("@{}", r.roles[e.at].name);
         self.show(models::thinking(&name, rows, at, None), Pick::Models(Screen::Thinking));
     }

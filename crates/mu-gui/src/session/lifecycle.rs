@@ -92,7 +92,7 @@ impl SessionView {
         self.host = Some(host.clone());
         self.forget_lists(window, cx);
         let (generation, id) = (self.history_generation, row.id.0.clone());
-        let args = PageArgs { session: row.path.clone(), upto: None, budget: CATCHUP_BYTES };
+        let args = PageArgs { session: row.path.clone(), upto: None, budget: CATCHUP_BYTES, usage: true };
         cx.spawn_in(window, async move |this, cx| {
             let reply = host.call(HISTORY_PAGE, encode(&args)).await;
             ux::gone::update_in(&this, cx, |this, window, cx| {

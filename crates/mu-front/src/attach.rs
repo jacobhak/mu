@@ -14,7 +14,7 @@
 use crate::host::remote::{RemoteHost, Wish};
 use crate::host::{HostInfo, Tunnel, TunnelIn};
 use crate::unlock::{self, Calls, Terminal};
-use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command};
+use mu_base::events::{AgentEvent, Answer, AskOption, AskQuestion, Command, WITHDRAW_WIRE};
 use mu_base::live::ClientInfo;
 use mu_base::message::UserInput;
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
@@ -102,12 +102,28 @@ pub struct Link {
     pub state_key: PathBuf,
     /// The profile the command runs under, whatever the process's environment says.
     pub home: Home,
+    agent_command: Option<String>,
 }
 
 impl Link {
     pub fn new(home: &Home, command: String, state_key: Option<PathBuf>) -> Self {
         let state_key = state_key.unwrap_or_else(|| mu_common::paths::home().join(".ssh/id_ed25519"));
-        Self { command, state_key, home: home.clone() }
+        Self { command, state_key, home: home.clone(), agent_command: None }
+    }
+
+    /// A known `mu` executable's attach link follows the session a running agent moves to.
+    pub fn to_agent(home: &Home, executable: &Path, id: &str) -> Self {
+        let prefix = format!("{} attach --stdio", mu_common::text::sh_quote(&executable.to_string_lossy()));
+        let mut link = Self::new(home, String::new(), None);
+        link.agent_command = Some(prefix);
+        link.retarget(id);
+        link
+    }
+
+    fn retarget(&mut self, id: &str) {
+        if let Some(prefix) = &self.agent_command {
+            self.command = format!("{prefix} {}", mu_common::text::sh_quote(id));
+        }
     }
 
     fn describe(&self) -> String {
@@ -165,6 +181,7 @@ pub struct Conn {
     history_checkpoint: Option<String>,
     history_retained: bool,
     caught_up: bool,
+    session_id: Option<String>,
     /// The connection that controls the session, as the agent last said.
     pub controller: Option<ClientInfo>,
 }
@@ -351,6 +368,7 @@ async fn connect_with_history(
             history_checkpoint: checkpoint.map(|s| if history_retained { s } else { "" }.to_owned()),
             history_retained,
             caught_up: false,
+            session_id: None,
             controller: None,
         },
         info,
@@ -370,6 +388,7 @@ fn takes_control(c: &Command) -> bool {
     !matches!(
         c,
         Command::Cancel
+            | Command::Withdraw
             | Command::Stop
             | Command::Exit
             | Command::EnsureSession
@@ -457,6 +476,21 @@ impl Outbox {
     }
 
     fn send(&mut self, c: Command, conn: &Conn, w: &Wires) -> bool {
+        let c = match c {
+            Command::Handoff if conn.wire < mu_base::wire::HANDOFF_WIRE => {
+                let notice = "Update and restart the host agent to use /handoff --local";
+                let _ = w.events.send(AgentEvent::Notice(notice.into()));
+                return true;
+            }
+            Command::Withdraw if conn.wire < WITHDRAW_WIRE => Command::Cancel,
+            Command::RestartRequest if conn.wire < mu_base::wire::REQUEST_WIRE => {
+                let _ = w
+                    .events
+                    .send(AgentEvent::Notice("Update and restart the host agent to retry a request in flight".into()));
+                return true;
+            }
+            c => c,
+        };
         let line = match Message::split(c) {
             Ok(m) if conn.wire >= RECEIPT_WIRE => {
                 let id = self.push(m);
@@ -519,6 +553,17 @@ fn pushed(conn: &mut Conn, w: &Wires, name: String, data: serde_json::Value) {
     }
 }
 
+fn forward_event(conn: &mut Conn, w: &Wires, e: AgentEvent) -> bool {
+    if let AgentEvent::Status(status) = &e
+        && let Some(path) = status.session_path.as_deref()
+    {
+        conn.session_id = Some(mu_base::live::id_of(Path::new(path)));
+    }
+    let exit = matches!(e, AgentEvent::Exit);
+    let _ = w.events.send(e);
+    exit
+}
+
 async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
     let replay = if conn.history_retained { AgentEvent::ReplayRetained } else { AgentEvent::Replay(true) };
     let _ = w.events.send(replay);
@@ -532,9 +577,7 @@ async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
                             conn.role = if *control { Role::Control } else { Role::Observe };
                             conn.controller = controller.clone();
                         }
-                        let exit = matches!(e, AgentEvent::Exit);
-                        let _ = w.events.send(e);
-                        if exit {
+                        if forward_event(conn, w, e) {
                             return End::Over;
                         }
                     }
@@ -608,9 +651,7 @@ async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
                     match line {
                         AgentLine::Event(wire) => match w.adapter.incoming(wire) {
                             Incoming::Event(e) => {
-                                let exit = matches!(e, AgentEvent::Exit);
-                                let _ = w.events.send(e);
-                                if exit {
+                                if forward_event(conn, w, e) {
                                     return End::Over;
                                 }
                             }
@@ -814,7 +855,7 @@ pub async fn drive(link: Link, who: Who, first: Conn, mut w: Wires, notices: Unb
 }
 
 async fn run_connections(
-    link: Link,
+    mut link: Link,
     who: Who,
     first: Conn,
     w: &mut Wires,
@@ -856,7 +897,7 @@ async fn run_connections(
                                             let _ = w.events.send(AgentEvent::Exit);
                                             return;
                                         }
-                                        Some(Command::Cancel) => {}
+                                        Some(Command::Cancel | Command::Withdraw) => {}
                                         Some(c) => outbox.offline(c, &w.events),
                                     },
                                     wish = w.host.wished() => match wish {
@@ -927,6 +968,9 @@ async fn run_connections(
         let since = tokio::time::Instant::now();
         let end = connected(&mut conn, w, outbox).await;
         w.host.disconnect();
+        if let Some(id) = &conn.session_id {
+            link.retarget(id);
+        }
         // A dropped live-state replay doesn't invalidate a previously completed stored prefix.
         checkpoint = conn
             .history_checkpoint
@@ -977,7 +1021,7 @@ async fn connect_unless_quit(
             r = &mut attempt => return Attempt::Done(Box::new(r)),
             c = commands.recv() => match c {
                 None | Some(Command::Exit) => return Attempt::Quit,
-                Some(Command::Cancel) => {}
+                Some(Command::Cancel | Command::Withdraw) => {}
                 Some(c) => outbox.offline(c, events),
             },
             wish = host.wished() => return match wish {
@@ -1172,6 +1216,7 @@ mod tests {
             history_checkpoint: None,
             history_retained: false,
             caught_up: false,
+            session_id: None,
             controller: None,
         };
         let host = RemoteHost::new(HostInfo::default());
@@ -1218,6 +1263,22 @@ mod tests {
             }
         }
         (notice.unwrap(), popped.unwrap())
+    }
+
+    #[test]
+    fn a_legacy_agent_can_cancel_but_cannot_restart_a_request() {
+        local(async {
+            let (mut conn, w, mut rig) = rig();
+            conn.wire = WIRE - 1;
+            let mut outbox = Outbox::default();
+            assert!(outbox.send(Command::Withdraw, &conn, &w));
+            assert!(matches!(rig.sent.try_recv(), Ok(ClientLine::Command(WireCommand::Command(Command::Cancel)))));
+            assert!(outbox.send(Command::RestartRequest, &conn, &w));
+            assert!(rig.sent.try_recv().is_err());
+            assert!(
+                matches!(rig.events.try_recv(), Ok(AgentEvent::Notice(t)) if t.contains("retry a request in flight"))
+            );
+        });
     }
 
     #[test]

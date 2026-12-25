@@ -47,6 +47,8 @@ pub struct RunConfig {
     pub excluded: Vec<&'static str>,
     /// Only these tools are offered when set.
     pub allow: Option<Vec<String>>,
+    /// Disable all tools except `yield` when an output schema is set.
+    pub no_tools: bool,
     /// Custom-agent instructions, appended verbatim to the system prompt.
     pub agent_prompt: Option<String>,
     pub parent_session: Option<PathBuf>,
@@ -77,6 +79,19 @@ pub struct RunConfig {
     pub parent_arm: Option<Option<mu_base::config::ToolArm>>,
     /// Client-provided system prompt (ACP `systemPrompt`): appended to or replacing mu's prompt.
     pub system_prompt: Option<SystemPromptOverride>,
+    /// Mismatching `yield` calls rejected before the next one is taken and marked invalid;
+    /// `None` rejects every one.
+    pub schema_retries: Option<u32>,
+    /// `render-system --system-prompt-template`: rendered in place of the bundled prompt.
+    pub prompt_template: Option<String>,
+    /// Stop the turn after this many consecutive rejected `yield` calls.
+    pub yield_error_limit: Option<u32>,
+}
+
+impl RunConfig {
+    pub(super) fn may_use_mcp(&self) -> bool {
+        !self.no_tools && self.allow.as_ref().is_none_or(|a| a.iter().any(|n| n.starts_with("mcp__")))
+    }
 }
 
 /// Messages queued while a turn runs, plus the turn's cancellation token. Only the agent loop touches it;
@@ -85,6 +100,10 @@ pub(super) struct Inbox {
     pub(super) steer: VecDeque<Queued>,
     pub(super) follow_up: VecDeque<Queued>,
     pub(super) cancel: CancellationToken,
+    /// A `Withdraw` cancelled the running turn; holds its sender, who gets the prompt back.
+    pub(super) withdraw: Option<Option<u64>>,
+    /// The model request in flight; cancelling it alone aborts and resends it.
+    pub(super) restart: Option<CancellationToken>,
     /// Set by a headless run when asked to stop: finish at the next tool/turn boundary.
     pub(super) stop: bool,
     /// Cancels the tool call running now (an `Interrupt`); each call takes a fresh child token.
@@ -120,6 +139,8 @@ pub(super) fn new_inbox() -> SharedInbox {
         steer: VecDeque::new(),
         follow_up: VecDeque::new(),
         cancel: CancellationToken::new(),
+        withdraw: None,
+        restart: None,
         stop: false,
         tool_cancel: CancellationToken::new(),
         urgent: false,
@@ -152,6 +173,8 @@ pub(super) struct ModelState {
     /// Mirror of `thinking` that the request reads, so a level set mid-turn (or during retries)
     /// applies to the next attempt.
     pub(super) live_thinking: Rc<Cell<Thinking>>,
+    /// Whether the model takes `persistent`, for cycling mid-turn.
+    pub(super) live_persistent: Rc<Cell<bool>>,
     pub(super) pricing_checked: bool,
     pub(super) chain: Option<ModelChain>,
 }

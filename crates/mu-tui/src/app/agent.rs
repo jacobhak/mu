@@ -16,7 +16,7 @@ use mu_base::events::{AgentEvent, JobKind, SubagentState, SubagentStatus};
 use mu_base::text::truncate_text as trunc;
 use mu_base::todo::{Status, Task};
 use mu_front::agent_view::{AgentView, Change, Effect};
-use mu_front::block::{Block, CallState};
+use mu_front::block::{Block, CallState, ImageRef};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
@@ -28,6 +28,34 @@ pub(super) struct Agent {
     show_images: bool,
     /// A thinking chunk was printed and its block may go on: the blank row after it waits for what follows.
     thinking_open: bool,
+    /// The running turn's prompt and what was committed after it, until the model answers: scrollback
+    /// cannot take a withdrawn prompt back, so until then only the live rows show them.
+    held: Vec<Held>,
+    /// The model produced something in this turn.
+    answered: bool,
+}
+
+/// One block's rows, as they will be committed.
+struct Held {
+    /// The prompt or a retry row of its request: dropped when the prompt is withdrawn.
+    withdrawable: bool,
+    gap_before: bool,
+    lines: Vec<Line>,
+    images: Vec<ImageRef>,
+    gap_after: bool,
+}
+
+impl Held {
+    fn commit(self, tr: &mut Transcript) {
+        if self.gap_before {
+            tr.commit(vec![Line::new()]);
+        }
+        tr.commit(self.lines);
+        tr.commit_images(&self.images);
+        if self.gap_after {
+            tr.commit(vec![Line::new()]);
+        }
+    }
 }
 
 impl Deref for Agent {
@@ -46,7 +74,14 @@ impl DerefMut for Agent {
 
 impl Agent {
     pub(super) fn new(view: AgentView) -> Self {
-        Self { view, tr: Transcript::default(), show_images: false, thinking_open: false }
+        Self {
+            view,
+            tr: Transcript::default(),
+            show_images: false,
+            thinking_open: false,
+            held: Vec::new(),
+            answered: false,
+        }
     }
 
     pub(super) fn with_images(mut self, enabled: bool) -> Self {
@@ -57,21 +92,44 @@ impl Agent {
     /// Applies one agent event; what it commits is laid out at `w` columns.
     pub(super) fn on_event(&mut self, e: AgentEvent, w: usize) -> Vec<Effect> {
         let restarts = matches!(e, AgentEvent::Replay(true));
+        match &e {
+            AgentEvent::TurnStart => self.answered = false,
+            AgentEvent::Text(t) | AgentEvent::Thinking(t) if !t.trim().is_empty() => self.answered = true,
+            AgentEvent::ToolCallStart { .. } | AgentEvent::ToolStart { .. } => self.answered = true,
+            _ => {}
+        }
+        let withdrawn = matches!(e, AgentEvent::Withdrawn);
         let fx = self.view.on_event(e);
         if restarts {
             self.tr = Transcript::default();
             self.thinking_open = false;
+            self.held.clear();
+        }
+        if withdrawn {
+            self.held.retain(|h| !h.withdrawable);
+            self.release();
         }
         self.lay_out(w);
         fx
     }
 
+    /// Commits what is held back.
+    fn release(&mut self) {
+        for h in std::mem::take(&mut self.held) {
+            h.commit(&mut self.tr);
+        }
+    }
+
     fn lay_out(&mut self, w: usize) {
         let home = self.view.home().map(str::to_string);
+        if self.answered || !self.view.running {
+            self.release();
+        }
         for change in self.view.take_changes() {
             if change == Change::Reset {
                 self.tr = Transcript::default();
                 self.thinking_open = false;
+                self.held.clear();
             }
             // The terminal prints a block once, when it closes.
             let Change::Closed(id) = change else { continue };
@@ -92,17 +150,23 @@ impl Agent {
                     self.tr.commit(vec![Line::new()]);
                 }
             }
-            if kind_gaps.0 {
-                self.tr.commit(vec![Line::new()]);
-            }
-            self.tr.commit(blocks::entry_lines(e, w, home.as_deref()));
-            if self.show_images
-                && let Block::UserPrompt { images, .. } | Block::Result { images, .. } = &e.block
-            {
-                self.tr.commit_images(images);
-            }
-            if kind_gaps.1 {
-                self.tr.commit(vec![Line::new()]);
+            let images = match &e.block {
+                Block::UserPrompt { images, .. } | Block::Result { images, .. } if self.show_images => images.clone(),
+                _ => Vec::new(),
+            };
+            let prompt = matches!(e.block, Block::UserPrompt { .. });
+            let block = Held {
+                withdrawable: prompt || matches!(e.block, Block::Retry { .. }),
+                gap_before: kind_gaps.0,
+                lines: blocks::entry_lines(e, w, home.as_deref()),
+                images,
+                gap_after: kind_gaps.1,
+            };
+            let holds = prompt && self.view.running && !self.answered;
+            if holds || !self.held.is_empty() {
+                self.held.push(block);
+            } else {
+                block.commit(&mut self.tr);
             }
             self.thinking_open |= shown_thinking;
         }
@@ -142,6 +206,15 @@ impl Agent {
         let v = &self.view;
         let mut pty_cursor = None;
         let mut out: Vec<Line> = Vec::new();
+        for h in &self.held {
+            if h.gap_before {
+                out.push(Line::new());
+            }
+            out.extend(h.lines.iter().cloned());
+            if h.gap_after {
+                out.push(Line::new());
+            }
+        }
         out.extend(self.tr.live_lines(&v.stream, w, spin));
         let calls = v.open_calls();
         let mut cards = self.tr.cards.borrow_mut();
@@ -180,6 +253,16 @@ impl Agent {
             let left = mu_base::events::wait_text(left);
             let text = format!("{spin} Retrying in {left} (attempt {attempt}/{max}) · Esc cancels");
             out.push(styled(trunc(&text, w), |_| theme::get().fg(Role::Warn)));
+        } else if let Some(phase) = v.request.line(Instant::now()) {
+            let retry = km.label(&crate::keymap::RESTART_REQUEST);
+            let hint = if retry == "unbound" || v.observing { String::new() } else { format!(" · {retry} retries") };
+            let text = format!("{spin} {phase}{hint}");
+            let mut shown = trunc(&text, w);
+            if shown != text && !hint.is_empty() {
+                let detail = phase.split_once(" · ").map_or(phase.as_str(), |(_, detail)| detail);
+                shown = trunc(&format!("{spin} {retry} retries · {detail}"), w);
+            }
+            out.push(styled(shown, |_| theme::get().fg(Role::Warn)));
         }
         (out, pty_cursor)
     }
@@ -224,6 +307,7 @@ impl App {
             self.apply(effect);
         }
         if status {
+            self.prompt.composer.persistent_thinking = self.agent.status.persistent;
             self.note_opened_session();
         }
         if lifecycle {
@@ -593,12 +677,58 @@ mod tests {
         assert!(!live(&a).contains("Hello"));
     }
 
+    fn prompt_turn(a: &mut Agent, text: &str) {
+        a.on_event(AgentEvent::TurnStart, W);
+        a.on_event(AgentEvent::UserPrompt { text: text.into(), images: Vec::new(), command: None }, W);
+    }
+
+    #[test]
+    fn an_unanswered_prompt_reaches_scrollback_only_once_answered() {
+        let mut a = agent();
+        prompt_turn(&mut a, "hello there");
+        assert!(live(&a).contains("hello there"), "{}", live(&a));
+        assert!(!pending(&a).contains("hello there"));
+        a.on_event(AgentEvent::Text("Hi".into()), W);
+        assert!(pending(&a).contains("hello there"));
+        assert!(!live(&a).contains("hello there"));
+    }
+
+    #[test]
+    fn a_withdrawn_prompt_never_reaches_scrollback() {
+        let mut a = agent();
+        prompt_turn(&mut a, "hello there");
+        a.on_event(AgentEvent::Withdrawn, W);
+        a.on_event(AgentEvent::TurnEnd { aborted: true }, W);
+        assert!(!pending(&a).contains("hello there") && !pending(&a).contains("[aborted]"), "{}", pending(&a));
+        assert!(!live(&a).contains("hello there"));
+    }
+
+    #[test]
+    fn a_cancelled_prompt_that_is_not_withdrawn_is_printed() {
+        let mut a = agent();
+        prompt_turn(&mut a, "hello there");
+        a.on_event(AgentEvent::TurnEnd { aborted: true }, W);
+        let out = pending(&a);
+        assert!(out.find("hello there").unwrap() < out.find("[aborted]").unwrap(), "{out}");
+    }
+
     #[test]
     fn a_replay_start_drops_what_was_committed_before() {
         let mut a = agent();
         a.on_event(AgentEvent::Notice("old".into()), W);
         a.on_event(AgentEvent::Replay(true), W);
         assert!(a.tr.pending.is_empty());
+    }
+
+    #[test]
+    fn a_narrow_stall_row_keeps_the_retry_key_and_phase() {
+        use mu_base::request::{RequestUpdate, STALL_AFTER};
+        let mut a = agent();
+        let sent = RequestUpdate::Sent { model: "anthropic/claude-haiku-5-5".into() };
+        a.view.on_event_at(AgentEvent::Request(sent), Instant::now() - STALL_AFTER);
+        let rows = a.live_lines(56, '*', &Keymap::defaults()).0;
+        let text = rows.iter().map(line_text).collect::<String>();
+        assert!(text.contains("F5 retries") && text.contains("waiting for a response"), "{text}");
     }
 
     #[test]

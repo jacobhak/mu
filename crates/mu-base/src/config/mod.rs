@@ -20,7 +20,9 @@ pub use mu::{
     Cards, DisplayFold, KeySpec, MuBell, MuConfig, MuDisplay, MuKeys, MuNotify, MuPermissions, MuStatus, MuTheme,
     NotifyKind,
 };
-use mu::{MuPredict, check_autocompact, check_predict, check_status, load_permissions, parse_remotes};
+use mu::{
+    MuPredict, check_autocompact, check_predict, check_status, check_usage_items, load_permissions, parse_remotes,
+};
 use retry::check_retry;
 #[cfg(test)]
 use retry::{DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_WAIT, RetryPolicy};
@@ -373,6 +375,7 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
     }
     let autocompact: MuAutocompact = parse(section("autocompact"), "autocompact", warn);
     check_autocompact(&autocompact, warn);
+    check_usage_items(&section("display"), warn);
     MuConfig {
         predict,
         ask: parse(section("ask"), "ask", warn),
@@ -1122,6 +1125,10 @@ mod tests {
     fn display_cut_offs_and_fold_are_optional_and_a_bad_fold_reads_as_unset() {
         let d = toml::from_str::<MuConfig>("").unwrap().display;
         assert_eq!((d.fold, d.smooth_streaming, d.bash_tail, d.diff_cut), (None, None, None, None));
+        let usage = |text: &str| toml::from_str::<MuConfig>(text).unwrap().display.usage.shown();
+        assert_eq!(usage(""), crate::usage_line::UsageItems::TURN, "on by default");
+        assert!(usage("[display.usage]\nenabled = false\nitems = [\"turn.cost\"]").is_empty());
+        assert_eq!(usage("[display.usage]\nitems = [\"turn.cost\"]"), crate::usage_line::UsageItems::of(["turn.cost"]));
         let text = "[display]\nfold = \"expanded\"\nsmooth_streaming = false\nbash_tail = 30\ndiff_cut = 100\n";
         let d = toml::from_str::<MuConfig>(text).unwrap().display;
         assert_eq!((d.fold, d.smooth_streaming), (Some(DisplayFold::Expanded), Some(false)));

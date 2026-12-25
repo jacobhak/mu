@@ -1228,6 +1228,43 @@ fn scheduled_prompt_waits_for_turn_end_then_is_sent_once(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn stalled_model_diagnostics_disappear_when_the_request_makes_progress_or_ends(cx: &mut TestAppContext) {
+    use crate::bridge::SessionIn;
+    use mu_base::request::{RequestUpdate, STALL_AFTER};
+
+    let (view, vcx) = setup(cx);
+    let (session, mut rx) = Session::channel();
+    view.update(vcx, |v, _| {
+        v.session = Some(session);
+        v.still = true;
+    });
+    event(vcx, &view, AgentEvent::TurnStart);
+    view.update(vcx, |v, cx| {
+        let at = Instant::now() - STALL_AFTER;
+        let sent = AgentEvent::Request(RequestUpdate::Sent { model: "anthropic/test".into() });
+        v.agent.on_event_at(sent, at);
+        cx.notify();
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("request-phase").is_some());
+    let retry = vcx.debug_bounds("restart-request").unwrap();
+    vcx.simulate_click(retry.center(), gpui::Modifiers::none());
+    assert!(matches!(rx.try_recv(), Ok(SessionIn::Command(Command::RestartRequest))));
+
+    event(vcx, &view, AgentEvent::Request(RequestUpdate::Progress));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("request-phase").is_none());
+    assert!(vcx.debug_bounds("restart-request").is_none());
+
+    event(vcx, &view, AgentEvent::Request(RequestUpdate::Ended));
+    view.update_in(vcx, |v, window, cx| {
+        assert!(v.running());
+        v.on_run(&Run { ctx: "chat", name: "restart_request" }, window, cx);
+    });
+    assert!(rx.try_recv().is_err(), "retry must do nothing while only the turn is still running");
+}
+
+#[gpui::test]
 fn model_retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAppContext) {
     use crate::bridge::SessionIn;
     use mu_base::events::{PlanMeta, Status};
@@ -1252,13 +1289,16 @@ fn model_retry_review_deliver_cd_and_refresh_send_their_commands(cx: &mut TestAp
     view.update_in(vcx, |v, window, cx| v.slash("retry", window, cx));
     assert!(matches!(next_cmd(&mut rx), Command::Retry));
 
+    view.update_in(vcx, |v, window, cx| v.slash("handoff --local", window, cx));
+    assert!(matches!(next_cmd(&mut rx), Command::Handoff));
+
     view.update_in(vcx, |v, window, cx| v.slash("review check edge cases", window, cx));
     assert!(matches!(next_cmd(&mut rx), Command::Review(Some(f)) if f == "check edge cases"));
     view.read_with(vcx, |v, _| assert!(v.agent.running, "/review starts a turn"));
 
     // Non-busy_ok commands are refused while a turn runs; /model and /refresh queue with a notice,
     // and bare /cd prints the working directory.
-    for cmd in ["retry", "review", "deliver p1", "cd /tmp", "fork", "rewind"] {
+    for cmd in ["retry", "review", "deliver p1", "cd /tmp", "fork", "rewind", "handoff --local"] {
         let before = view.read_with(vcx, |v, _| notices(v).len());
         view.update_in(vcx, |v, window, cx| v.slash(cmd, window, cx));
         let said = view.read_with(vcx, |v, _| notices(v).split_off(before));
@@ -2121,6 +2161,7 @@ fn a_chip_opens_its_picker_and_a_choice_changes_the_drafts_settings(cx: &mut Tes
                 roles: 1,
                 thinking: vec!["off".into(), "high".into()],
                 modes: vec!["ask".into(), "yolo".into()],
+                persistent: false,
             })
         });
     });
@@ -2178,6 +2219,7 @@ fn picking_a_model_role_in_a_draft_resolves_immediately(cx: &mut TestAppContext)
         other_sets: Vec::new(),
     };
     let rows = ModelRows {
+        persistent: Vec::new(),
         roles: vec![role("default", "anthropic/claude-opus-4-6:high"), role("smol", "anthropic/claude-haiku-4-5")],
         rows: vec![
             ModelRow { id: "anthropic/claude-opus-4-6".into(), kind: ModelKind::Listed },
@@ -2270,6 +2312,7 @@ fn bare_model_command_retries_the_model_list_and_opens_the_picker(cx: &mut TestA
 
     open(vcx);
     let rows = ModelRows {
+        persistent: Vec::new(),
         roles: Vec::new(),
         rows: vec![ModelRow { id: "anthropic/claude-opus-5-5".into(), kind: ModelKind::Listed }],
         error: None,
@@ -2402,6 +2445,7 @@ fn opening_the_model_picker_reads_the_list_and_refreshes_the_sources_once(cx: &m
     let mut first = host_calls(vcx, &mut calls);
     assert_eq!(names(&first), [MODEL_ROWS]);
     let rows = ModelRows {
+        persistent: Vec::new(),
         roles: Vec::new(),
         rows: vec![ModelRow { id: "anthropic/claude-opus-5-5".into(), kind: ModelKind::Listed }],
         error: None,
@@ -2437,6 +2481,7 @@ fn opening_empty_model_picker_refreshes_model_sources_before_giving_up(cx: &mut 
     });
     let empty = serde_json::to_value(ModelRows::default()).unwrap();
     let populated = serde_json::to_value(ModelRows {
+        persistent: Vec::new(),
         roles: Vec::new(),
         rows: vec![ModelRow { id: "claude-code/sonnet".into(), kind: ModelKind::Listed }],
         error: None,
@@ -2610,6 +2655,7 @@ fn opening_a_chip_picker_takes_the_focus_for_its_keys(cx: &mut TestAppContext) {
                 roles: 0,
                 thinking: vec!["off".into(), "low".into(), "high".into()],
                 modes: vec!["ask".into()],
+                persistent: false,
             })
         });
         window.focus(&v.focus, cx);
@@ -2640,6 +2686,7 @@ fn a_chip_picker_is_chosen_from_with_the_keys(cx: &mut TestAppContext) {
                 roles: 0,
                 thinking: vec!["off".into(), "low".into(), "high".into()],
                 modes: vec!["ask".into(), "yolo".into()],
+                persistent: false,
             });
             c.open_chip(Some(Chip::Thinking), cx);
         });

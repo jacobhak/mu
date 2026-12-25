@@ -356,6 +356,22 @@ fn cancelling_a_listing_stops_the_server_and_leaves_it_unlisted() {
 }
 
 #[test]
+fn a_server_outside_the_mcp_scope_is_dropped_and_a_sync_does_not_bring_it_back() {
+    run(async {
+        let fx = McpFx::new();
+        let (h, _n) = fx.host("", "");
+        h.set_mcp_scope(Some(vec!["other".into()]));
+        h.list_missing().await;
+        assert!(h.mcp_names().is_empty() && h.tool_defs().is_empty() && h.mcp_instructions().is_none());
+
+        let (servers, _) = mcp::config::load_with(&fx.dir, &fx.dir.join("agent"), &|_| None);
+        assert!(h.mcp_sync(servers).await.is_empty());
+        assert!(h.mcp_names().is_empty());
+        assert_eq!(fx.log(), "", "never started");
+    });
+}
+
+#[test]
 fn login_hint_differs_for_interactive_and_headless() {
     run(async {
         let fx = McpFx::new();

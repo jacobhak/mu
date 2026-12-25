@@ -361,12 +361,18 @@ impl Render for SessionView {
                 cx.listener(|_, _, _, cx| cx.emit(SessionEvent::OpenView("jobs"))),
             )
         });
+        let request = self.can_restart_request().then(|| self.agent.request.line(Instant::now())).flatten();
         let floating = dim(
             &c,
             div()
                 .flex()
                 .items_center()
-                .child(div().flex_1().min_w_0().child(render_composer(&c, self.composer.read(cx), &self.agent)))
+                .child(div().flex_1().min_w_0().child(render_composer(
+                    &c,
+                    self.composer.read(cx),
+                    &self.agent,
+                    request,
+                )))
                 .children(badge),
         );
         let strip = self.membership_strip(&c, cx);

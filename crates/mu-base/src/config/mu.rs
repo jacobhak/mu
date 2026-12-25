@@ -2,6 +2,7 @@
 
 use super::retry::MuRetry;
 use crate::permissions::{PermissionMode, RuleSet};
+use crate::usage_line::{ITEM_NAMES, UsageItems};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -350,6 +351,15 @@ impl MuAutocompact {
     }
 }
 
+pub(super) fn check_usage_items(display: &toml::Value, warn: &mut Vec<String>) {
+    let items = display.get("usage").and_then(|u| u.get("items")).and_then(|i| i.as_array());
+    for name in items.into_iter().flatten().filter_map(|n| n.as_str()) {
+        if !ITEM_NAMES.contains(&name) {
+            warn.push(format!("config.toml: [display.usage] items has no {name:?}"));
+        }
+    }
+}
+
 pub(super) fn check_autocompact(a: &MuAutocompact, warn: &mut Vec<String>) {
     if let Some(v) = &a.after_idle
         && v.trim() != "off"
@@ -397,14 +407,24 @@ impl Default for MuPaste {
 #[serde(default)]
 pub struct MuProviders {
     pub cache_retention: CacheRetention,
+    pub anthropic: MuAnthropic,
 }
 
-/// How long the provider is asked to keep the shared prompt-cache head (the tools and the static
-/// system prompt). The conversation always keeps the provider's default.
+/// `[providers.anthropic]`: the Anthropic Messages wire, direct or through the gateway.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MuAnthropic {
+    /// Save each refused request and its reply under `~/.mu/logs/refusals/`.
+    pub dump_refusals: bool,
+}
+
+/// Prompt-cache routing and retention for OpenAI-compatible requests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheRetention {
-    /// 30 minutes.
+    /// Isolate side requests and omit explicit Responses cache directives.
+    None,
+    /// 30 minutes for the shared prompt-cache head.
     #[default]
     Short,
     /// 12 hours, on OpenAI GPT-5.6+ with an API key.
@@ -773,11 +793,14 @@ pub struct MuTask {
     /// Subagents started together write a shared prompt-cache head once: the first sends, its
     /// siblings wait for its first output.
     pub prompt_cache_fanout: bool,
+    /// Agent name → the MCP servers it and its descendants may use (`mcp::server_scope`); an entry
+    /// replaces the agent file's `mcp:`.
+    pub agent_mcp: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for MuTask {
     fn default() -> Self {
-        Self { soft_request_budget: 200, budget_notice: true, prompt_cache_fanout: false }
+        Self { soft_request_budget: 200, budget_notice: true, prompt_cache_fanout: false, agent_mcp: BTreeMap::new() }
     }
 }
 
@@ -833,7 +856,7 @@ pub struct MuGateway {
     pub plugin: Option<String>,
 }
 
-/// `[edit]`: `mode = "hashline"` (default) or `"sloppy"` (find/replace by text, no tags).
+/// `[edit]`: `mode = "sloppy"` (default, find/replace by text) or `"hashline"` (line numbers under a tag).
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuEdit {
@@ -943,6 +966,29 @@ pub struct MuDisplay {
     pub job_tail: Option<usize>,
     /// The rows of a diff (default 40).
     pub diff_cut: Option<usize>,
+    /// `[display.usage]`: the usage lines under replies.
+    pub usage: MuUsageLines,
+}
+
+/// `[display.usage]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MuUsageLines {
+    pub enabled: bool,
+    pub items: UsageItems,
+}
+
+impl Default for MuUsageLines {
+    fn default() -> Self {
+        Self { enabled: true, items: UsageItems::TURN }
+    }
+}
+
+impl MuUsageLines {
+    /// What the lines hold; nothing while they are off.
+    pub fn shown(self) -> UsageItems {
+        if self.enabled { self.items } else { UsageItems::default() }
+    }
 }
 
 impl Default for MuDisplay {
@@ -958,6 +1004,7 @@ impl Default for MuDisplay {
             error_lines: None,
             job_tail: None,
             diff_cut: None,
+            usage: MuUsageLines::default(),
         }
     }
 }

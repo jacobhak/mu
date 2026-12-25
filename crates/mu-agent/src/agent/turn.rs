@@ -1,4 +1,5 @@
 use super::*;
+use mu_base::models::lower_effort;
 use mu_session::session::lifecycle::{Interruption, Unfinished};
 use mu_tools::permissions::{ToolEffect, Verdict};
 
@@ -75,6 +76,7 @@ impl Agent {
         if let Message::Assistant { usage, provider, model, .. } = &mut m {
             self.costs.cost.record(provider, model, usage);
         }
+        let lines = self.usage_tally.observe(&m, self.ports.providers.cfg().mu.display.usage.shown());
         let plugin_view =
             if m.image_stats().0 > 0 { serde_json::to_value(m.without_images()) } else { serde_json::to_value(&m) };
         if let Ok(v) = plugin_view {
@@ -84,6 +86,9 @@ impl Agent {
         // A reply's status goes out from `record_reply`, once its quota is applied.
         let reply = matches!(m, Message::Assistant { .. });
         self.messages.push(m, id, reminder);
+        for text in lines {
+            self.emit(AgentEvent::UsageLine { text });
+        }
         self.compaction.since += 1;
         if !reply {
             self.emit_status();
@@ -135,7 +140,13 @@ impl Agent {
             return;
         }
         let cancel = CancellationToken::new();
-        self.ports.inbox.borrow_mut().cancel = cancel.clone();
+        {
+            let mut inbox = self.ports.inbox.borrow_mut();
+            inbox.cancel = cancel.clone();
+            inbox.withdraw = None;
+        }
+        let mut withdrawn = None;
+        self.produced.set(false);
         let clock = self.emit_turn_start();
         let mut aborted = false;
         // What the last pass that ran came to: its stored final reply, or why it has none.
@@ -165,14 +176,17 @@ impl Agent {
             }
             self.pass_error.set(None);
             let before = self.last_reply();
-            let flow = self.run_loop(&cancel).await;
+            let flow = Box::pin(self.run_loop(&cancel)).await;
             let error = self.pass_error.take();
             match flow {
                 Flow::Aborted => {
                     aborted = true;
                     interrupted = Some(Interruption::Stopped);
                     self.plan.exec_plan = None;
-                    self.turn_end_hook().await;
+                    withdrawn = self.withdraw().await;
+                    if withdrawn.is_none() || !self.turn_msgs.is_empty() {
+                        self.turn_end_hook().await;
+                    }
                     break;
                 }
                 Flow::Failed => {
@@ -245,7 +259,13 @@ impl Agent {
             interrupted = Some(Interruption::Stopped);
         }
         self.conclude_work(interrupted, reply);
-        self.emit_turn_end(clock, aborted);
+        self.unanswered = None;
+        self.emit_turn_end(clock, aborted, withdrawn.is_some());
+        // After `TurnEnd`, so that a fresh page no longer holds the turn's events.
+        if let Some((input, origin)) = withdrawn {
+            self.emit(AgentEvent::Rewound);
+            self.emit(AgentEvent::QueuePopped(input).to_origin(origin));
+        }
     }
 
     /// The newest reply that is not a dismissal: its entry id and how it stopped.
@@ -292,9 +312,15 @@ impl Agent {
 
     /// Readies one pass: the session, the prompt or wake-up messages, and compaction. `false` ends the turn.
     async fn begin_pass(&mut self, mut step: Step, cancel: &CancellationToken) -> bool {
+        self.unanswered = None;
+        let typed = self.typed.take();
         if !self.ensure_session().await {
             return false;
         }
+        let typed = typed.or_else(|| match &step {
+            Step::Prompt { input, synthetic: false } if !self.produced.get() => Some((input.clone(), None)),
+            _ => None,
+        });
         match &step {
             Step::Prompt { synthetic: false, .. } | Step::Retry => {
                 if !self.admit() {
@@ -320,18 +346,8 @@ impl Agent {
                 if !*synthetic {
                     self.emit(AgentEvent::prompt_of(input));
                 }
-                self.user_turn += 1;
                 self.compaction.failed_at = None;
-                let prompt = secrets::redact(&input.text, &self.cwd).text;
-                let res = self
-                    .ports
-                    .plugins
-                    .hook(
-                        "prompt_submit",
-                        json!({"prompt": prompt, "userTurn": self.user_turn, "resumed": self.resumed}),
-                    )
-                    .await;
-                self.apply_plugin_context(res);
+                self.prompt_submit_hook(&input.text).await;
                 estimate_tokens(&input.text) + 1600 * input.images.len() as u64
             }
             Step::Wake => 0,
@@ -354,8 +370,15 @@ impl Agent {
                 if synthetic {
                     self.push(Message::synthetic_user(&input.text));
                 } else {
+                    let hook_mark = self.turn_msgs.len();
+                    let since = self.compaction.since;
+                    let tail = typed.as_ref().and_then(|_| self.session.as_ref()?.mark_tail());
                     self.push(Message::user_input(&input));
                     self.user_input_delivered(&input);
+                    self.unanswered =
+                        self.messages.last_id().zip(typed).zip(tail).map(|((id, (input, owner)), tail)| {
+                            rewind::Unanswered { id: id.into(), input, hook_mark, since, tail, owner }
+                        });
                 }
             }
             Step::Wake => {
@@ -379,6 +402,25 @@ impl Agent {
             Step::Retry => {}
         }
         true
+    }
+
+    pub(super) async fn prompt_submit_hook(&mut self, input: &str) {
+        self.user_turn += 1;
+        let prompt = secrets::redact(input, &self.cwd).text;
+        let res = self
+            .ports
+            .plugins
+            .hook("prompt_submit", json!({"prompt": prompt, "userTurn": self.user_turn, "resumed": self.resumed}))
+            .await;
+        self.apply_plugin_context(res);
+    }
+
+    /// Readies uncached MCP tools, unless this run has an allowlist that excludes them.
+    pub(super) async fn discover_turn_tools(&mut self, cancel: &CancellationToken) {
+        if self.run.may_use_mcp() {
+            self.ports.plugins.list_missing_until(cancel).await;
+            self.refresh_tool_defs();
+        }
     }
 
     /// Saves the plan a `propose_plan` result describes into the repository's store.
@@ -419,6 +461,13 @@ impl Agent {
         loop {
             self.apply_pending_model();
             self.retire_runtimes();
+            if self.run.no_tools && (self.model.model.is_codex() || self.model.model.is_antigravity()) {
+                self.error(format!(
+                    "--no-tools cannot disable native tools for {}; choose a different model",
+                    self.model.model.id
+                ));
+                return Flow::Failed;
+            }
             let runtime_limit = if self.model.model.is_claude_code() {
                 Some(self.run_claude_loop(cancel).await)
             } else if self.model.model.is_antigravity() {
@@ -443,12 +492,7 @@ impl Agent {
                 self.compact_reporting(cancel).await;
             }
             st.compaction = CompactionCheck::Due;
-            // MCP servers without a cached tool list are started and listed once, before the first request.
-            // A subagent restricted to named tools that include no MCP tool never needs the listing.
-            if self.run.allow.as_ref().is_none_or(|a| a.iter().any(|n| n.starts_with("mcp__"))) {
-                self.ports.plugins.list_missing_until(cancel).await;
-                self.refresh_tool_defs();
-            }
+            self.discover_turn_tools(cancel).await;
             if cancel.is_cancelled() {
                 return Flow::Aborted;
             }
@@ -554,6 +598,11 @@ impl Agent {
         let mut index = chain.as_ref().map_or(0, |c| c.index);
         let mut switched = false;
         let mut override_level: Option<(Thinking, Thinking)> = None;
+        // Recovery from a reasoning-only refusal: one resample, then the chain, then one request
+        // of the refusing model at a lower effort.
+        let mut resampled = false;
+        let mut refused = None;
+        let mut lowered = None;
         loop {
             if cancel.is_cancelled() {
                 if let Some((old, level)) = override_level
@@ -571,7 +620,7 @@ impl Agent {
                 Some(msg) => (Err(ProviderError::RateLimit { msg, retry_after: None }), false),
                 None => {
                     let next_model = chain.as_ref().is_some_and(|c| index + 1 < c.models.len());
-                    self.stream_reply(cancel, answering_reminder, &candidate, threshold, next_model).await
+                    self.stream_reply(cancel, answering_reminder, &candidate, threshold, next_model, lowered).await
                 }
             };
             if cancel.is_cancelled() {
@@ -584,6 +633,14 @@ impl Agent {
                     self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
                 }
                 return (Err(ProviderError::Aborted), false);
+            }
+            if lowered.is_none() && refused.is_none() && matches!(result.0, Err(ProviderError::ReasoningRefusal)) {
+                if !resampled {
+                    resampled = true;
+                    self.emit_refusal_retry(ProviderError::ReasoningRefusal.to_string());
+                    continue;
+                }
+                refused = Some((candidate.clone(), index, override_level.map(|(_, level)| level)));
             }
             if switched
                 && let Ok(Message::Assistant { stop_reason, error_message, usage, .. }) = &result.0
@@ -630,8 +687,12 @@ impl Agent {
             {
                 self.model.live_thinking.set(old);
             }
-            if !matches!(result.0, Err(ProviderError::RateLimit { .. } | ProviderError::Dropped(_))) || chain.is_none()
-            {
+            let advance = lowered.is_none()
+                && matches!(
+                    result.0,
+                    Err(ProviderError::RateLimit { .. } | ProviderError::Dropped(_) | ProviderError::ReasoningRefusal)
+                );
+            if !advance {
                 if switched {
                     self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
                     // An overflow from an uncommitted candidate must not compact the original
@@ -642,62 +703,102 @@ impl Agent {
                 }
                 return result;
             }
-            let c = chain.as_ref().expect("failover requires a chain");
-            if let Err(ProviderError::Dropped(why)) = &result.0 {
-                self.notice(why.clone());
-            }
-            let mut found = None;
-            while index + 1 < c.models.len() {
-                if cancel.is_cancelled() {
-                    if switched {
-                        self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
-                    }
-                    return (Err(ProviderError::Aborted), false);
+            if let Some(c) = chain.as_ref() {
+                if let Err(ProviderError::Dropped(why)) = &result.0 {
+                    self.notice(why.clone());
                 }
-                index += 1;
-                let next = &c.models[index];
-                let (spec, level) = match self.ports.providers.resolve(next) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.notice(format!("skipping failover {next}: {e}"));
-                        continue;
+                if let Some((spec, level)) = self.next_candidate(c, &mut index, &candidate, cancel) {
+                    switched = true;
+                    if let Some(level) = level {
+                        override_level = Some((self.model.live_thinking.replace(level), level));
                     }
-                };
-                let wire = self.wire_messages();
-                let overhead = self.system_tokens() + mu_base::tool::tool_tokens(&self.tool_defs());
-                if let Err(reason) = failover_compatibility(&spec, &wire, overhead) {
-                    self.notice(format!("skipping failover {next}: {reason}"));
+                    candidate = spec;
+                    resampled = false;
                     continue;
                 }
-                self.emit(AgentEvent::Failover {
-                    from: candidate.id.clone(),
-                    to: spec.id.clone(),
-                    attempt: index,
-                    total: c.models.len() - 1,
-                });
-                switched = true;
-                if let Some(level) = level {
-                    let old = self.model.live_thinking.replace(level);
-                    override_level = Some((old, level));
-                }
-                found = Some(spec);
-                break;
             }
-            match found {
-                Some(spec) => candidate = spec,
-                None => {
-                    if switched {
+            if let Some((model, at, level)) = refused.take()
+                && let Some(effort) =
+                    lower_effort(&model.thinking, level.unwrap_or_else(|| self.model.live_thinking.get()))
+                && !cancel.is_cancelled()
+            {
+                let was_fallback = chain.as_ref().is_some_and(|c| c.index != at);
+                if let Some(chain) = chain.as_ref().filter(|_| switched) {
+                    if !was_fallback {
                         self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+                    } else if candidate.id != model.id {
+                        self.emit(AgentEvent::Failover {
+                            from: candidate.id.clone(),
+                            to: model.id.clone(),
+                            attempt: at,
+                            total: chain.models.len() - 1,
+                        });
                     }
-                    self.notice("no compatible failover models remain");
-                    return result;
                 }
+                (candidate, index, switched) = (model, at, was_fallback);
+                if let Some(level) = level {
+                    override_level = Some((self.model.live_thinking.replace(level), level));
+                }
+                lowered = Some(effort);
+                self.emit_refusal_retry(format!("the model refused again; one request at {} effort", effort.as_str()));
+                continue;
             }
+            if switched {
+                self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: false });
+            }
+            if cancel.is_cancelled() {
+                return (Err(ProviderError::Aborted), false);
+            }
+            if chain.is_some() {
+                self.notice("no compatible failover models remain");
+            }
+            return result;
         }
+    }
+
+    /// The chain's next usable model after `index`, announced as taking over from `from`.
+    fn next_candidate(
+        &mut self,
+        chain: &ModelChain,
+        index: &mut usize,
+        from: &ModelSpec,
+        cancel: &CancellationToken,
+    ) -> Option<(ModelSpec, Option<Thinking>)> {
+        while *index + 1 < chain.models.len() && !cancel.is_cancelled() {
+            *index += 1;
+            let next = &chain.models[*index];
+            let (spec, level) = match self.ports.providers.resolve(next) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.notice(format!("skipping failover {next}: {e}"));
+                    continue;
+                }
+            };
+            let wire = self.wire_messages();
+            let overhead = self.system_tokens() + mu_base::tool::tool_tokens(&self.tool_defs());
+            if let Err(reason) = failover_compatibility(&spec, &wire, overhead) {
+                self.notice(format!("skipping failover {next}: {reason}"));
+                continue;
+            }
+            self.emit(AgentEvent::Failover {
+                from: from.id.clone(),
+                to: spec.id.clone(),
+                attempt: *index,
+                total: chain.models.len() - 1,
+            });
+            return Some((spec, level));
+        }
+        None
+    }
+
+    /// Tells front ends to drop the refused attempt's partial reply.
+    fn emit_refusal_retry(&self, reason: String) {
+        self.emit(AgentEvent::Retry { attempt: 1, max_attempts: 1, delay: std::time::Duration::ZERO, reason });
     }
 
     /// One streamed request over the current history. A reply that answers the ask reminder is held
     /// back while it streams; `dismissed` says it was a dismissal, so the held events are dropped.
+    /// `effort` replaces the session's thinking level for this request only.
     async fn stream_reply(
         &mut self,
         cancel: &CancellationToken,
@@ -705,6 +806,7 @@ impl Agent {
         model: &ModelSpec,
         threshold: Option<std::time::Duration>,
         next_model: bool,
+        effort: Option<Thinking>,
     ) -> (Result<Message, ProviderError>, bool) {
         let system = self.system_for(model);
         let sid = self.session_id();
@@ -716,14 +818,22 @@ impl Agent {
         debug_assert!(mu_base::message::check_tool_pairs(&wire).is_ok(), "unpaired tool calls in the request");
         let mut held = Vec::new();
         let mut failed = Vec::new();
+        let produced = &self.produced;
         // How long each stretch of thinking took, for the reply's thinking blocks.
         let mut thinking = (None::<std::time::Instant>, Vec::<u64>::new());
+        let sent = std::time::Instant::now();
+        let mut first_output = None;
         // Coordinate only the subagent's first request.
         let fanout = std::mem::take(&mut self.run.prompt_cache_fanout);
+        let mut trace = RequestTrace::new(&model.id, std::time::Instant::now());
+        self.emit(AgentEvent::Request(RequestUpdate::Sent { model: model.id.clone() }));
         let reply = {
             let req = Request {
                 model,
-                thinking: self.model.live_thinking.clone(),
+                thinking: effort.map_or_else(
+                    || self.model.live_thinking.clone(),
+                    |level| std::rc::Rc::new(std::cell::Cell::new(level)),
+                ),
                 system: &system,
                 tools: &defs,
                 messages: &wire,
@@ -733,54 +843,104 @@ impl Agent {
             let mut claimed = fanout && self.claim_cache_head(&req, cancel).await;
             let tx = self.ports.events.clone();
             let tools = &self.tools;
-            let mut ev = |e: StreamEvent| {
-                if claimed
-                    && matches!(e, StreamEvent::Text(_) | StreamEvent::Thinking(_) | StreamEvent::ToolCallStart { .. })
-                {
-                    claimed = false;
-                    let _ = tx.send(AgentEvent::CacheHeadSettled { written: true });
-                }
-                match (&e, thinking.0) {
-                    (StreamEvent::Thinking(_), None) => thinking.0 = Some(std::time::Instant::now()),
-                    (StreamEvent::Thinking(_), Some(_)) => {}
-                    (_, Some(began)) => {
-                        thinking.1.push(began.elapsed().as_secs());
-                        thinking.0 = None;
+            let reply = loop {
+                let mut ev = |e: StreamEvent| {
+                    let now = std::time::Instant::now();
+                    match e {
+                        StreamEvent::Headers { status } => {
+                            trace.headers(status, now);
+                            let _ = tx.send(AgentEvent::Request(RequestUpdate::Headers { status }));
+                            return;
+                        }
+                        StreamEvent::Progress => {
+                            trace.data(now);
+                            let _ = tx.send(AgentEvent::Request(RequestUpdate::Progress));
+                            return;
+                        }
+                        StreamEvent::Text(_)
+                        | StreamEvent::Thinking(_)
+                        | StreamEvent::ToolCallStart { .. }
+                        | StreamEvent::ToolCallDelta { .. } => trace.data(now),
+                        StreamEvent::Retry { delay, ref reason, .. } => trace.retry(reason, delay, now),
+                        StreamEvent::Notice(_) | StreamEvent::FailedAttemptUsage(_) => {}
                     }
-                    (_, None) => {}
-                }
-                let e = match e {
-                    StreamEvent::Text(t) => AgentEvent::Text(t.into()),
-                    StreamEvent::Thinking(t) => AgentEvent::Thinking(t.into()),
-                    StreamEvent::ToolCallStart { id, name } => AgentEvent::ToolCallStart {
-                        id: id.into(),
-                        name: name.into(),
-                        builtin: tools.runs_builtin(name),
-                    },
-                    StreamEvent::ToolCallDelta { id, json } => {
-                        AgentEvent::ToolCallDelta { id: id.into(), json: json.into() }
+                    let output = matches!(
+                        e,
+                        StreamEvent::Text(_) | StreamEvent::Thinking(_) | StreamEvent::ToolCallStart { .. }
+                    );
+                    if output {
+                        first_output.get_or_insert(now);
                     }
-                    StreamEvent::Retry { attempt, max_attempts, delay, reason } => {
-                        AgentEvent::Retry { attempt, max_attempts, delay, reason }
+                    if claimed && output {
+                        claimed = false;
+                        let _ = tx.send(AgentEvent::CacheHeadSettled { written: true });
                     }
-                    StreamEvent::Notice(m) => AgentEvent::Notice(m),
-                    StreamEvent::FailedAttemptUsage(u) => {
-                        failed.push(u);
-                        return;
+                    if matches!(&e, StreamEvent::Text(t) | StreamEvent::Thinking(t) if !t.trim().is_empty())
+                        || matches!(e, StreamEvent::ToolCallStart { .. })
+                    {
+                        produced.set(true);
+                    }
+                    match (&e, thinking.0) {
+                        (StreamEvent::Thinking(_), None) => thinking.0 = Some(std::time::Instant::now()),
+                        (StreamEvent::Thinking(_), Some(_)) => {}
+                        (_, Some(began)) => {
+                            thinking.1.push(began.elapsed().as_secs());
+                            thinking.0 = None;
+                        }
+                        (_, None) => {}
+                    }
+                    let e = match e {
+                        StreamEvent::Text(t) => AgentEvent::Text(t.into()),
+                        StreamEvent::Thinking(t) => AgentEvent::Thinking(t.into()),
+                        StreamEvent::ToolCallStart { id, name } => AgentEvent::ToolCallStart {
+                            id: id.into(),
+                            name: name.into(),
+                            builtin: tools.runs_builtin(name),
+                        },
+                        StreamEvent::ToolCallDelta { id, json } => {
+                            AgentEvent::ToolCallDelta { id: id.into(), json: json.into() }
+                        }
+                        StreamEvent::Retry { attempt, max_attempts, delay, reason } => {
+                            AgentEvent::Retry { attempt, max_attempts, delay, reason }
+                        }
+                        StreamEvent::Notice(m) => AgentEvent::Notice(m),
+                        StreamEvent::FailedAttemptUsage(u) => {
+                            failed.push(u);
+                            return;
+                        }
+                        StreamEvent::Headers { .. } | StreamEvent::Progress => unreachable!("sent above"),
+                    };
+                    if answering_reminder {
+                        held.push(e);
+                    } else {
+                        let _ = tx.send(e);
                     }
                 };
-                if answering_reminder {
-                    held.push(e);
-                } else {
-                    let _ = tx.send(e);
+                // Cancelled alone to abort and resend this request (`Command::RestartRequest`).
+                let attempt = cancel.child_token();
+                self.ports.inbox.borrow_mut().restart = Some(attempt.clone());
+                let reply = match (effort, threshold) {
+                    (Some(_), _) => self.ports.providers.stream_once(&req, &attempt, &mut ev).await,
+                    (None, Some(limit)) => {
+                        self.ports.providers.stream_with_rate_limit(&req, &attempt, &mut ev, limit, next_model).await
+                    }
+                    (None, None) => self.ports.providers.stream(&req, &attempt, &mut ev).await,
+                };
+                let restarted =
+                    matches!(reply, Err(ProviderError::Aborted)) && attempt.is_cancelled() && !cancel.is_cancelled();
+                if !restarted {
+                    break reply;
                 }
+                // The aborted attempt's output is discarded.
+                thinking = (None, Vec::new());
+                first_output = None;
+                held.clear();
+                trace.restarted(std::time::Instant::now());
+                let _ = tx.send(AgentEvent::Request(RequestUpdate::Restarted));
             };
-            let reply = match threshold {
-                Some(limit) => {
-                    self.ports.providers.stream_with_rate_limit(&req, cancel, &mut ev, limit, next_model).await
-                }
-                None => self.ports.providers.stream(&req, cancel, &mut ev).await,
-            };
+            self.ports.inbox.borrow_mut().restart = None;
+            trace.end(std::time::Instant::now());
+            let _ = tx.send(AgentEvent::Request(RequestUpdate::Ended));
             if claimed {
                 let _ = tx.send(AgentEvent::CacheHeadSettled { written: reply.is_ok() });
             }
@@ -789,8 +949,14 @@ impl Agent {
         if let Some(began) = thinking.0 {
             thinking.1.push(began.elapsed().as_secs());
         }
+        self.request_note = if reply.is_ok() { trace.note() } else { None };
+        let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let reply = reply.map(|mut m| {
             mu_base::message::stamp_thinking(&mut m, &thinking.1);
+            if let Message::Assistant { usage, .. } = &mut m {
+                usage.duration_ms = Some(millis(sent.elapsed()));
+                usage.ttft_ms = first_output.map(|at| millis(at - sent));
+            }
             m
         });
         if !failed.is_empty() {
@@ -823,10 +989,20 @@ impl Agent {
     /// Stores an assistant reply and refreshes the status line. Context, cost and quota move with
     /// every response, not just at turn end.
     pub(super) fn record_reply(&mut self, msg: Message, stop: StopReason) {
+        if matches!(&msg, Message::Assistant { content, .. } if !content.is_empty()) {
+            self.produced.set(true);
+        }
         let naming = stop == StopReason::ToolUse
             && matches!(&msg, Message::Assistant { content, .. }
             if content.iter().any(|b| matches!(b, Block::ToolCall { name, .. } if name == "name_session")));
         self.push(msg);
+        if let Some(note) = self.request_note.take() {
+            let note = secrets::redact(&note, &self.cwd).text;
+            if let Some(s) = &mut self.session {
+                s.custom(REQUEST_NOTE, Value::String(note.clone()));
+            }
+            self.notice(note);
+        }
         if !naming {
             self.request_title();
         }

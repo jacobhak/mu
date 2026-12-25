@@ -126,7 +126,7 @@ fn complete_theme(_: &CompleteCtx) -> (Vec<String>, Vec<String>) {
         .unzip()
 }
 
-pub(super) static HANDLERS: [Handler; 48] = [
+pub(super) static HANDLERS: [Handler; 50] = [
     cmd("exit", |a, _| a.quit()),
     cmd("quit", |a, _| a.quit()),
     cmd("detach", |a, _| a.cmd_detach()),
@@ -144,6 +144,8 @@ pub(super) static HANDLERS: [Handler; 48] = [
     cmd("fork", |a, _| a.send(Command::Fork)),
     cmd("rewind", |a, _| a.send(Command::ListRewind)),
     cmd("retry", App::cmd_retry),
+    cmd("debug", App::cmd_debug).complete(|_| names(["request".to_owned()])),
+    cmd("handoff", App::cmd_handoff).complete(|_| strings(&["--local"])),
     cmd("roles", App::cmd_roles).complete(complete_roles),
     cmd("model", App::cmd_model),
     cmd("modelset", App::modelset_cmd).complete(complete_modelset),

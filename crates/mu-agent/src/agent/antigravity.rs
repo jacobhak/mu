@@ -319,7 +319,7 @@ fn map_thought_level(thinking: Thinking, config_options: &[ConfigOption]) -> Opt
         Thinking::Medium => &["medium", "low"],
         Thinking::High => &["high", "medium"],
         Thinking::XHigh => &["xhigh", "high"],
-        Thinking::Max => &["max", "xhigh", "high"],
+        Thinking::Max | Thinking::Persistent => &["max", "xhigh", "high"],
     };
 
     if offered.is_empty() {
@@ -399,7 +399,7 @@ impl Agent {
     }
 
     /// Build the redacted Antigravity system prompt addendum (`_meta.antigravity.systemPrompt.append`).
-    fn system_antigravity(&self) -> String {
+    pub(super) fn system_antigravity(&self) -> String {
         let mcp = self.ports.plugins.mcp_instructions();
         let roles = self.delegated_roles();
         let mode = self.active_mode().map(|m| {
@@ -426,12 +426,13 @@ impl Agent {
             task: self.policy().permits("task"),
             subagent: self.run.subagent,
             roles: &roles,
+            template: self.run.prompt_template.as_deref(),
         });
         let prompt = super::apply_system_prompt(prompt, self.run.system_prompt.as_ref());
         secrets::redact(&prompt, &self.cwd).text
     }
 
-    fn antigravity_mcp_tool_defs(&self) -> Vec<Value> {
+    pub(super) fn antigravity_mcp_tool_defs(&self) -> Vec<Value> {
         self.tool_defs().into_iter().map(|d| mcp_declaration(d, &self.cwd)).collect()
     }
 

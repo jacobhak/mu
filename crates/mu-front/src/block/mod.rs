@@ -270,6 +270,10 @@ pub enum Block {
     Error {
         text: String,
     },
+    /// The usage line under a reply.
+    Usage {
+        text: String,
+    },
     /// A question or approval was answered: `answered on <host>: <answer>`.
     Answered {
         approval: bool,
@@ -526,7 +530,7 @@ impl Block {
             + match self {
                 Block::UserPrompt { text, .. } => text.len(),
                 Block::Prose { md, .. } | Block::Thinking { md, .. } => md.src.len(),
-                Block::Notice { text, .. } | Block::Error { text } => text.len(),
+                Block::Notice { text, .. } | Block::Error { text } | Block::Usage { text } => text.len(),
                 Block::Tool(b) => b.weight(),
                 Block::Result { blocks, .. } => blocks.iter().map(ToolBlock::weight).sum(),
                 Block::Job(JobBlock::BashResult { command, output, .. }) => command.len() + lines_weight(output),

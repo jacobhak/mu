@@ -3,6 +3,7 @@ use encoding_rs::{CoderResult, Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252
 use mu_base::tool::{FileMeta, ToolMeta, ToolOutput};
 use omp_edit::{Location, path_policy::canonical_key, store::MAX_SNAPSHOT_FILE_BYTES, text};
 use serde::Deserialize;
+use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::fs::File;
@@ -14,17 +15,32 @@ pub struct Args {
     path: String,
 }
 
-/// The keys models pass instead of an inline selector. They are folded into `path` when the call is
-/// read, so that one form reaches the tool: a bare `selector`/`offset`/`limit` used to be dropped
-/// silently, which returned the whole file when a range was asked for.
+/// The keys models pass instead of an inline selector (mu's own and other harnesses'). They are
+/// folded into `path` when the call is read, so that one form reaches the tool.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
     path: String,
     selector: Option<String>,
-    offset: Option<u64>,
-    limit: Option<u64>,
-    raw: Option<bool>,
+    offset: Option<Value>,
+    limit: Option<Value>,
+    start_line: Option<Value>,
+    end_line: Option<Value>,
+    #[serde(rename = "startLine")]
+    start_line_camel: Option<Value>,
+    #[serde(rename = "endLine")]
+    end_line_camel: Option<Value>,
+    from: Option<Value>,
+    to: Option<Value>,
+    view_range: Option<Value>,
+    #[serde(rename = "viewRange")]
+    view_range_camel: Option<Value>,
+    line_range: Option<Value>,
+    #[serde(rename = "lineRange")]
+    line_range_camel: Option<Value>,
+    range: Option<Value>,
+    lines: Option<Value>,
+    raw: Option<Value>,
 }
 
 impl<'de> Deserialize<'de> for Args {
@@ -34,36 +50,289 @@ impl<'de> Deserialize<'de> for Args {
     }
 }
 
-/// `path` with a `selector`, an `offset`+`limit` pair or `raw` folded into its inline selector. An
-/// inline selector in `path` wins: it is the documented form, and a caller that wrote both meant it.
-fn fold(a: Raw) -> Result<String, String> {
-    if super::uri::split_selector(&a.path).is_some() || a.path.ends_with(":raw") {
-        return Ok(a.path);
+/// The lines a range names, comparable across the ways of writing it. An open end is `None`.
+#[derive(PartialEq)]
+enum Span {
+    Tail(usize),
+    Ranges(Vec<(usize, Option<usize>)>),
+}
+
+/// A range argument as the inline selector it becomes.
+struct Sel {
+    span: Span,
+    text: String,
+}
+
+impl Sel {
+    fn one(start: usize, end: Option<usize>, text: String) -> Self {
+        Self { span: Span::Ranges(vec![(start, end)]), text }
     }
-    let sel = match a.selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => {
-            let s = s.strip_prefix(':').unwrap_or(s);
-            if !s.chars().any(|c| c.is_ascii_digit())
-                || !s.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | ','))
-            {
-                return Err(format!("invalid selector `{s}`: use `:N`, `:N-M`, `:N+K` or `:-K`"));
-            }
-            Some(s.to_string())
-        }
-        None => match (a.offset, a.limit) {
-            (None, None) => None,
-            (_, Some(0)) => return Err("`limit` must be at least 1".into()),
-            (Some(o), Some(k)) => Some(format!("{}+{k}", o.max(1))),
-            (Some(o), None) => Some(o.max(1).to_string()),
-            (None, Some(k)) => Some(format!("1+{k}")),
-        },
+}
+
+/// Stands in for an open end inside a list, where mu reads a lone `N` as that one line.
+const LIST_OPEN_END: usize = 999_999_999;
+
+/// `N`, `N-`, `N-M`, `N+K`, `-K` or a comma list of the first four; `..` for `-` and an `L` before
+/// a number are accepted.
+fn parse_sel(s: &str) -> Option<Sel> {
+    let s = s.trim();
+    let s = s.strip_prefix(':').unwrap_or(s);
+    let num = |t: &str| -> Option<usize> {
+        let t = t.trim();
+        let t = t.strip_prefix(['L', 'l']).unwrap_or(t);
+        t.bytes().all(|b| b.is_ascii_digit()).then(|| t.parse().ok().filter(|&n| n > 0))?
     };
-    let mut p = a.path;
-    if let Some(s) = sel {
-        p.push(':');
-        p.push_str(&s);
+    if let Some(k) = s.trim().strip_prefix('-') {
+        let k = num(k)?;
+        return Some(Sel { span: Span::Tail(k), text: format!("-{k}") });
     }
-    if a.raw == Some(true) {
+    let list = s.contains(',');
+    let mut ranges = Vec::new();
+    let mut texts = Vec::new();
+    for chunk in s.split(',') {
+        let split = ["..", "-", "+"].iter().find_map(|sep| chunk.split_once(sep).map(|(a, b)| (a, *sep, b.trim())));
+        let (start, end, text) = match split {
+            None => {
+                let n = num(chunk)?;
+                (n, list.then_some(n), n.to_string())
+            }
+            Some((n, "+", k)) => {
+                let (n, k) = (num(n)?, num(k)?);
+                let end = n.saturating_add(k - 1);
+                (n, Some(end), if list { format!("{n}-{end}") } else { format!("{n}+{k}") })
+            }
+            Some((n, _, "")) => {
+                let n = num(n)?;
+                (n, None, if list { format!("{n}-{LIST_OPEN_END}") } else { n.to_string() })
+            }
+            Some((n, _, m)) => {
+                let (n, m) = (num(n)?, num(m)?);
+                if m < n {
+                    return None;
+                }
+                (n, Some(m), format!("{n}-{m}"))
+            }
+        };
+        ranges.push((start, end));
+        texts.push(text);
+    }
+    ranges.sort_unstable_by_key(|r| r.0);
+    let mut merged: Vec<(usize, Option<usize>)> = Vec::new();
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some((_, last)) if last.is_none_or(|l| start <= l.saturating_add(1)) => {
+                *last = last.zip(end).map(|(l, e)| l.max(e));
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    Some(Sel { span: Span::Ranges(merged), text: texts.join(",") })
+}
+
+/// An integer sent as a number or a numeric string.
+fn int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn positive(v: &Value) -> Option<usize> {
+    int(v).filter(|&n| n > 0).and_then(|n| usize::try_from(n).ok())
+}
+
+/// A start and end line; an end of -1, or none, reads onward.
+fn bounds(start: Option<&Value>, end: Option<&Value>) -> Option<Sel> {
+    if start.is_none() && end.is_none() {
+        return None;
+    }
+    let start = start.map_or(Some(1), positive)?;
+    let end = match end {
+        Some(v) if int(v) != Some(-1) => Some(positive(v).filter(|&e| e >= start)?),
+        _ => None,
+    };
+    let text = end.map_or_else(|| start.to_string(), |e| format!("{start}-{e}"));
+    Some(Sel::one(start, end, text))
+}
+
+/// An `offset`/`limit` pair; a negative offset on its own is a tail.
+fn offset_limit(offset: Option<&Value>, limit: Option<&Value>) -> Option<Sel> {
+    let offset = match offset {
+        Some(v) => Some(int(v)?),
+        None => None,
+    };
+    let limit = match limit {
+        Some(v) => Some(positive(v)?),
+        None => None,
+    };
+    if let Some(o) = offset.filter(|&o| o < 0) {
+        let k = usize::try_from(o.unsigned_abs()).ok()?;
+        return limit.is_none().then(|| Sel { span: Span::Tail(k), text: format!("-{k}") });
+    }
+    let start = usize::try_from(offset.unwrap_or(1).max(1)).ok()?;
+    Some(match limit {
+        Some(k) => Sel::one(start, Some(start.saturating_add(k - 1)), format!("{start}+{k}")),
+        None => Sel::one(start, None, start.to_string()),
+    })
+}
+
+fn object_range(o: &serde_json::Map<String, Value>) -> Option<Sel> {
+    let (mut start, mut end, mut limit) = (None, None, None);
+    let one = Value::from(1);
+    for (name, value) in o {
+        let (slot, value) = match name.as_str() {
+            "start" | "start_line" | "startLine" | "from" => {
+                if !value.is_null() {
+                    positive(value)?;
+                }
+                (&mut start, value)
+            }
+            "offset" if int(value) == Some(0) => (&mut start, &one),
+            "offset" => (&mut start, value),
+            "end" | "end_line" | "endLine" | "to" => (&mut end, value),
+            "limit" => (&mut limit, value),
+            _ => return None,
+        };
+        if !value.is_null() {
+            let n = int(value)?;
+            if slot.is_some_and(|old| int(old) != Some(n)) {
+                return None;
+            }
+            *slot = Some(value);
+        }
+    }
+    match (end, limit) {
+        (None, Some(limit)) => offset_limit(start, Some(limit)),
+        (Some(end), Some(limit)) => {
+            let bounded = bounds(start, Some(end))?;
+            let counted = offset_limit(start, Some(limit))?;
+            (bounded.span == counted.span).then_some(bounded)
+        }
+        (_, None) => bounds(start, end),
+    }
+}
+
+/// A `view_range`-like value: a selector string, `[start]`, `[start, end]` or `{start, end}`.
+fn range_value(v: &Value) -> Option<Sel> {
+    let set = |v: &'_ Value| (!v.is_null()).then_some(v).cloned();
+    match v {
+        Value::String(s) => parse_sel(s),
+        Value::Array(a) => match a.as_slice() {
+            [n] => bounds(set(n).as_ref(), set(n).as_ref()),
+            [start, end] => bounds(set(start).as_ref(), set(end).as_ref()),
+            _ => None,
+        },
+        Value::Object(o) => object_range(o),
+        _ => None,
+    }
+}
+
+/// `path` as the file part, its inline line selector and whether it asks for `:raw`.
+fn split_inline(path: &str) -> (&str, Option<&str>, bool) {
+    if let Some(rest) = path.strip_suffix(":raw") {
+        return match super::uri::split_selector(rest) {
+            Some((h, s)) => (h, Some(s), true),
+            None => (rest, None, true),
+        };
+    }
+    if let Some((h, s)) = path.rsplit_once(":raw:")
+        && parse_sel(s).is_some()
+    {
+        return (h, Some(s), true);
+    }
+    match super::uri::split_selector(path) {
+        Some((h, s)) => match h.strip_suffix(":raw") {
+            Some(h) => (h, Some(s), true),
+            None => (h, Some(s), false),
+        },
+        None => (path, None, false),
+    }
+}
+
+/// `path` with the range arguments and `raw` folded into its inline selector. Arguments that are
+/// malformed, or that name different lines from each other or from `path`, are refused.
+fn fold(a: Raw) -> Result<String, String> {
+    let want_raw = match &a.raw {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("true") => true,
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("false") => false,
+        Some(_) => return Err(format!("`raw` is true or false; or write it in path: `{}:raw`", a.path)),
+    };
+    let mut names: Vec<&str> = Vec::new();
+    let mut found: Vec<Option<Sel>> = Vec::new();
+    if let Some(s) = a.selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let sel = parse_sel(s).ok_or_else(|| format!("invalid selector `{s}`: use `:N`, `:N-M`, `:N+K` or `:-K`"))?;
+        names.push("selector");
+        found.push(Some(sel));
+    }
+    for (name, value) in [
+        ("view_range", &a.view_range),
+        ("viewRange", &a.view_range_camel),
+        ("line_range", &a.line_range),
+        ("lineRange", &a.line_range_camel),
+        ("range", &a.range),
+        ("lines", &a.lines),
+    ] {
+        if let Some(v) = value {
+            names.push(name);
+            found.push(range_value(v));
+        }
+    }
+    let present = |args: [(&'static str, &'_ Option<Value>); 3]| -> Vec<(&'static str, Value)> {
+        args.into_iter().filter_map(|(n, v)| v.clone().map(|v| (n, v))).collect()
+    };
+    let starts = present([("start_line", &a.start_line), ("startLine", &a.start_line_camel), ("from", &a.from)]);
+    let ends = present([("end_line", &a.end_line), ("endLine", &a.end_line_camel), ("to", &a.to)]);
+    // `start_line` with a `limit` and no end counts lines from the start.
+    let start_with_limit = !starts.is_empty() && ends.is_empty() && a.offset.is_none() && a.limit.is_some();
+    if !starts.is_empty() || !ends.is_empty() {
+        names.extend(starts.iter().chain(&ends).map(|(n, _)| *n));
+        let same = |v: &[(&str, Value)]| v.windows(2).all(|w| int(&w[0].1) == int(&w[1].1));
+        let (start, end) = (starts.first().map(|s| &s.1), ends.first().map(|e| &e.1));
+        found.push(match () {
+            () if !same(&starts) || !same(&ends) => None,
+            () if start_with_limit => offset_limit(start, a.limit.as_ref()),
+            () => bounds(start, end),
+        });
+    }
+    names.extend(a.offset.iter().map(|_| "offset").chain(a.limit.iter().map(|_| "limit")));
+    if !start_with_limit && (a.offset.is_some() || a.limit.is_some()) {
+        found.push(offset_limit(a.offset.as_ref(), a.limit.as_ref()));
+    }
+
+    let (file, inline, inline_raw) = split_inline(&a.path);
+    let refuse = |example: &str| {
+        let names = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        format!("invalid or conflicting line range in {names}: put one range in path instead, as `{file}:{example}`")
+    };
+    let mut sel: Option<Sel> = None;
+    for next in found {
+        let Some(next) = next else { return Err(refuse(sel.as_ref().map_or("N-M", |s| &s.text))) };
+        match &sel {
+            Some(first) if first.span != next.span => return Err(refuse(&first.text)),
+            Some(_) => {}
+            None => sel = Some(next),
+        }
+    }
+    if let (Some(new), Some(inline)) = (&sel, inline) {
+        if parse_sel(inline).is_none_or(|old| old.span != new.span) {
+            return Err(refuse(&new.text));
+        }
+        sel = None;
+    }
+    let mut p = a.path.clone();
+    match sel {
+        // `path:raw` takes its range before the suffix.
+        Some(s) if inline_raw => p = format!("{file}:{}:raw", s.text),
+        Some(s) => {
+            p.push(':');
+            p.push_str(&s.text);
+        }
+        None => {}
+    }
+    if want_raw && !inline_raw {
         p.push_str(":raw");
     }
     Ok(p)
@@ -74,9 +343,13 @@ impl Args {
         vec![self.path.clone()]
     }
 
-    /// The path as the model wrote it, selector and all.
+    /// The path with any separate selector arguments folded in.
     pub(crate) fn path(&self) -> &str {
         &self.path
+    }
+
+    pub(crate) fn git_url(&self) -> Option<&str> {
+        self.path.starts_with(super::git::PREFIX).then_some(self.path())
     }
 }
 
@@ -347,7 +620,32 @@ impl Tools {
         super::uri::read_target(raw, |p| self.resolve_read(p).is_ok_and(|r| r.path.exists()))
     }
 
+    async fn read_git(&self, input: &str) -> ToolOutput {
+        let url = match super::git::parse(input) {
+            Ok(u) => u,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let (cwd, artifacts) = (self.cwd.clone(), self.artifact_dir());
+        let gate = self.permissions.gate(&cwd);
+        let page = tokio::task::spawn_blocking(move || {
+            let page = super::git::resolve(&url, &cwd, &artifacts, &gate);
+            (url, page)
+        })
+        .await;
+        match page {
+            Ok((_, Ok(super::git::Page::Dir(names)))) => listing(names),
+            Ok((url, Ok(super::git::Page::Bytes(raw)))) => {
+                self.bytes_output(raw, &url.url, input, url.sel.as_deref(), url.raw, None)
+            }
+            Ok((_, Err(e))) => ToolOutput::err(e),
+            Err(e) => ToolOutput::err(format!("read failed: {e}")),
+        }
+    }
+
     pub async fn read(&self, a: Args) -> ToolOutput {
+        if let Some(url) = a.git_url() {
+            return self.read_git(url).await;
+        }
         let exists = |p: &str| self.resolve_read(p).is_ok_and(|r| r.path.exists());
         let super::uri::ReadTarget { path: authored, sel, raw: raw_mode } = self.read_file(&a.path);
         let res = match self.resolve_read(&authored) {
@@ -392,9 +690,24 @@ impl Tools {
             Ok(Source::File(Err(e))) => return ToolOutput::err(format!("Cannot read {disp}: {e}")),
             Err(e) => return ToolOutput::err(format!("read failed: {e}")),
         };
+        let key = Location::Disk(canonical_key(&abs));
+        self.bytes_output(raw, &disp, &a.path, sel.as_deref(), raw_mode, Some(key))
+    }
+
+    /// Renders the content of a file, or of a page shaped like one. `key` is where an edit may
+    /// anchor on it; `None` for read-only content.
+    fn bytes_output(
+        &self,
+        raw: Vec<u8>,
+        disp: &str,
+        input: &str,
+        sel: Option<&str>,
+        raw_mode: bool,
+        key: Option<Location>,
+    ) -> ToolOutput {
         // Images go to the model as image blocks; the text names what it is looking at.
         if let Some(mime) = mu_base::image::sniff(&raw) {
-            return image_output(raw, &disp, mime);
+            return image_output(raw, disp, mime);
         }
         let head = &raw[..raw.len().min(8192)];
         let (decoded_src, decoded) = match std::str::from_utf8(&raw) {
@@ -407,16 +720,18 @@ impl Tools {
         // Borrowed all the way unless the file has CRLFs: no copy of a large file just to read it.
         let norm = text::normalize_to_lf(text::strip_bom(&decoded_src).1);
         let total = line_count(&norm);
-        let key = Location::Disk(canonical_key(&abs));
-        let (head_line, tag) = match decoded {
-            Some(name) => (format!("[{disp}] (decoded from {name}; read-only view, edit anchors not available)"), None),
-            None => {
-                let tag = self.edit_store.record(&key, &norm, None);
+        let (head_line, tag) = match (decoded, &key) {
+            (Some(name), _) => {
+                (format!("[{disp}] (decoded from {name}; read-only view, edit anchors not available)"), None)
+            }
+            (None, None) => (format!("[{disp}]"), None),
+            (None, Some(key)) => {
+                let tag = self.edit_store.record(key, &norm, None);
                 (format!("[{disp}#{tag}]"), Some(tag))
             }
         };
-        let Some(ranges) = selection(sel.as_deref(), total) else {
-            return ToolOutput::err(format!("Invalid selector in {}", a.path));
+        let Some(ranges) = selection(sel, total) else {
+            return ToolOutput::err(format!("Invalid selector in {input}"));
         };
         if total == 0 {
             return ToolOutput::ok(format!("{head_line}\n(empty file)"));
@@ -431,16 +746,16 @@ impl Tools {
                 break;
             }
         }
-        let (out, seen) = render(&head_line, &disp, sel.as_deref(), raw_mode, &ranges, picker.finish(), Some(total));
-        if let Some(tag) = &tag {
-            self.edit_store.record_seen_lines(&key, tag, &seen);
+        let (out, seen) = render(&head_line, disp, sel, raw_mode, &ranges, picker.finish(), Some(total));
+        if let (Some(tag), Some(key)) = (&tag, &key) {
+            self.edit_store.record_seen_lines(key, tag, &seen);
         }
         let mut result = ToolOutput::ok(out);
-        if let Some(note) = self.repeated_read(&a.path, &result.text) {
+        if let Some(note) = self.repeated_read(input, &result.text) {
             result.text.push_str(&note);
         }
         let lines = Some(result.text.lines().count().saturating_sub(1));
-        result.meta = Some(ToolMeta::File(FileMeta { path: disp.clone(), tag, lines, ..Default::default() }));
+        result.meta = Some(ToolMeta::File(FileMeta { path: disp.to_string(), tag, lines, ..Default::default() }));
         result
     }
 
@@ -654,7 +969,7 @@ fn line_count(s: &str) -> usize {
 }
 
 fn list_dir(p: &std::path::Path) -> ToolOutput {
-    let mut names: Vec<String> = match std::fs::read_dir(p) {
+    let names: Vec<String> = match std::fs::read_dir(p) {
         Ok(rd) => rd
             .filter_map(|e| e.ok())
             .map(|e| {
@@ -667,6 +982,10 @@ fn list_dir(p: &std::path::Path) -> ToolOutput {
             .collect(),
         Err(e) => return ToolOutput::err(format!("Cannot read directory: {e}")),
     };
+    listing(names)
+}
+
+fn listing(mut names: Vec<String>) -> ToolOutput {
     if names.is_empty() {
         return ToolOutput::ok("(empty directory)");
     }
@@ -716,13 +1035,133 @@ mod tests {
         assert_eq!(ok(serde_json::json!({"path":"a.rs","offset":0,"limit":1})), "a.rs:1+1");
         assert_eq!(ok(serde_json::json!({"path":"a.rs","limit":10})), "a.rs:1+10");
         assert_eq!(ok(serde_json::json!({"path":"a.rs","offset":40})), "a.rs:40");
-        assert_eq!(ok(serde_json::json!({"path":"a.rs:1-5","selector":"9-10"})), "a.rs:1-5", "the inline form wins");
         assert_eq!(ok(serde_json::json!({"path":"a.rs","raw":true})), "a.rs:raw");
         let e = path(serde_json::json!({"path":"a.rs","selector":":285:345"})).unwrap_err();
         assert!(e.contains("invalid selector"), "{e}");
         assert!(path(serde_json::json!({"path":"a.rs","limit":0})).is_err());
-        let e = path(serde_json::json!({"path":"a.rs","lines":"1-5"})).unwrap_err();
+        let e = path(serde_json::json!({"path":"a.rs","pages":"1-5"})).unwrap_err();
         assert!(e.contains("unknown field"), "{e}");
+    }
+
+    #[test]
+    fn foreign_range_arguments_fold_into_the_path() {
+        use serde_json::json;
+        let fold = |mut args: Value, path: &str| {
+            args["path"] = json!(path);
+            serde_json::from_value::<Args>(args).map(|a| a.path).map_err(|e| e.to_string())
+        };
+        for (args, sel) in [
+            (json!({"offset":"20","limit":"5"}), "20+5"),
+            (json!({"offset":-3}), "-3"),
+            (json!({"start_line":3,"end_line":6}), "3-6"),
+            (json!({"startLine":"3","endLine":"5"}), "3-5"),
+            (json!({"from":3,"to":5}), "3-5"),
+            (json!({"start_line":3}), "3"),
+            (json!({"end_line":5}), "1-5"),
+            (json!({"start_line":3,"end_line":-1}), "3"),
+            (json!({"start_line":20,"limit":3}), "20+3"),
+            (json!({"view_range":[10,12]}), "10-12"),
+            (json!({"viewRange":[38,-1]}), "38"),
+            (json!({"view_range":[10]}), "10-10"),
+            (json!({"line_range":[10,12]}), "10-12"),
+            (json!({"lineRange":"10 - 12"}), "10-12"),
+            (json!({"range":"L20..L22"}), "20-22"),
+            (json!({"range":"20+3"}), "20+3"),
+            (json!({"range":"-2"}), "-2"),
+            (json!({"range":{"start":20,"end":22}}), "20-22"),
+            (json!({"range":{"offset":20,"limit":3}}), "20+3"),
+            (json!({"lines":"20-21, 39-40"}), "20-21,39-40"),
+            (json!({"lines":[4,8]}), "4-8"),
+            (json!({"offset":20,"limit":3,"range":"20-22"}), "20-22"),
+            (json!({"from":3,"start_line":"3","to":5}), "3-5"),
+            (json!({"range":"2-4","raw":"true"}), "2-4:raw"),
+            (json!({"offset":null,"limit":null,"raw":false}), ""),
+        ] {
+            let want = if sel.is_empty() { "a.rs".to_string() } else { format!("a.rs:{sel}") };
+            assert_eq!(fold(args.clone(), "a.rs"), Ok(want), "{args}");
+        }
+        for (args, path, want) in [
+            (json!({"offset":20,"limit":3}), "a.rs:raw", "a.rs:20+3:raw"),
+            (json!({"offset":20,"limit":3}), "a.rs:20-22", "a.rs:20-22"),
+            (json!({"start_line":20,"end_line":22,"raw":true}), "a.rs:20-22", "a.rs:20-22:raw"),
+            (json!({"raw":true}), "a.rs:raw:1-5", "a.rs:raw:1-5"),
+        ] {
+            assert_eq!(fold(args.clone(), path), Ok(want.to_string()), "{args} {path}");
+        }
+    }
+
+    #[test]
+    fn malformed_or_conflicting_ranges_are_refused() {
+        use serde_json::json;
+        for (args, path) in [
+            (json!({"limit":"all"}), "a.rs"),
+            (json!({"offset":0.5}), "a.rs"),
+            (json!({"offset":-4,"limit":2}), "a.rs"),
+            (json!({"start_line":10,"end_line":5}), "a.rs"),
+            (json!({"start_line":0}), "a.rs"),
+            (json!({"start_line":1,"startLine":5}), "a.rs"),
+            (json!({"from":1,"to":4,"end_line":6}), "a.rs"),
+            (json!({"view_range":[1,2,3]}), "a.rs"),
+            (json!({"view_range":[5,0]}), "a.rs"),
+            (json!({"range":"10-5"}), "a.rs"),
+            (json!({"lines":7}), "a.rs"),
+            (json!({"range":{}}), "a.rs"),
+            (json!({"offset":1,"limit":5,"start_line":10,"end_line":15}), "a.rs"),
+            (json!({"range":"1-5","view_range":[1,6]}), "a.rs"),
+            (json!({"selector":"1-5","offset":2}), "a.rs"),
+            (json!({"offset":20,"limit":3}), "a.rs:5-10"),
+            (json!({"raw":"yes"}), "a.rs"),
+        ] {
+            let mut args = args;
+            args["path"] = json!(path);
+            assert!(serde_json::from_value::<Args>(args.clone()).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn object_range_aliases_must_agree() {
+        use serde_json::json;
+        let parse = |range| serde_json::from_value::<Args>(json!({"path": "a.rs", "range": range}));
+        for range in [
+            json!({"start":10,"from":30,"end":40}),
+            json!({"start":10,"from":false,"end":40}),
+            json!({"start":0,"limit":2}),
+            json!({"start":10,"end":40,"to":50}),
+            json!({"start":10,"end":40,"to":"last"}),
+            json!({"start":10,"end":40,"other":2}),
+        ] {
+            assert!(parse(range.clone()).is_err(), "accepted invalid object range {range}");
+        }
+        let args = parse(json!({"start":10,"from":"10","offset":10,"end":40,"to":"40"})).unwrap();
+        assert_eq!(args.path(), "a.rs:10-40");
+        let args = parse(json!({"start":1,"offset":0,"end":3,"to":null})).unwrap();
+        assert_eq!(args.path(), "a.rs:1-3");
+    }
+
+    #[test]
+    fn object_range_end_and_limit_must_agree() {
+        use serde_json::json;
+        let parse = |range| serde_json::from_value::<Args>(json!({"path": "a.rs", "range": range}));
+        for limit in [json!(2), json!(false), json!(0)] {
+            let range = json!({"start":10,"end":40,"limit":limit});
+            assert!(parse(range.clone()).is_err(), "accepted invalid object range {range}");
+        }
+        let args = parse(json!({"start":10,"end":40,"limit":"31"})).unwrap();
+        assert_eq!(args.path(), "a.rs:10-40");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_foreign_range_reads_only_those_lines() {
+        let d = mu_testutil::tmp();
+        let mut t = Tools::for_test();
+        t.cwd = d.path().to_path_buf();
+        let body: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(d.path().join("n.txt"), body).unwrap();
+        let args = serde_json::json!({"path": "n.txt", "lines": "20-21, 39-40"});
+        let out = t.read(serde_json::from_value(args).unwrap()).await;
+        assert!(!out.is_error, "{}", out.text);
+        let rows: Vec<&str> = out.text.lines().skip(1).collect();
+        assert_eq!(rows, ["20:line 20", "21:line 21", "...", "39:line 39", "40:line 40"]);
     }
 
     /// omp's loop breaker: the third identical read of one path and selector says so.
@@ -798,7 +1237,7 @@ mod tests {
         // A plain read leaves the line unseen; the edit is refused and points at `:raw`.
         let tag = o.text[o.text.find('#').unwrap() + 1..o.text.find(']').unwrap()].to_string();
         let input = format!("[l.md#{tag}]\nPUT 2.=2:\n+short\n");
-        let o = t.edit(super::super::edit::Args::for_test(input.clone()), false).await;
+        let o = hashline(&t, &input).await;
         assert!(o.is_error, "{}", o.text);
         assert!(o.text.contains(":raw"), "{}", o.text);
         for p in ["l.md:2:raw", "l.md:2-2:raw", "l.md:raw"] {
@@ -807,7 +1246,7 @@ mod tests {
             assert!(o.text.contains(&format!("2:{long}")), "{p}");
         }
         // Same content, same tag: the raw read made the line seen.
-        let o = t.edit(super::super::edit::Args::for_test(input), false).await;
+        let o = hashline(&t, &input).await;
         assert!(!o.is_error, "{}", o.text);
         assert_eq!(std::fs::read_to_string(d.join("l.md")).unwrap(), "a\nshort\nb\n");
     }
@@ -822,7 +1261,7 @@ mod tests {
         let o = t.read(Args { path: "f.txt".into() }).await;
         let tag = o.text[o.text.find('#').unwrap() + 1..o.text.find(']').unwrap()].to_string();
         let input = format!("[f.txt#{tag}]\nPUT 2.=2:\n+B\n");
-        let o = t.edit(super::super::edit::Args::for_test(input), false).await;
+        let o = hashline(&t, &input).await;
         assert!(!o.is_error, "{}", o.text);
         assert_eq!(o.changes.len(), 1);
         let c = &o.changes[0];
@@ -842,7 +1281,7 @@ mod tests {
         assert!(o.text.contains("l.md:2,6:raw"), "cut notice: {}", o.text);
         let tag = o.text[o.text.find('#').unwrap() + 1..o.text.find(']').unwrap()].to_string();
         let input = format!("[l.md#{tag}]\nPUT 2.=6:\n+short\n");
-        let o = t.edit(super::super::edit::Args::for_test(input.clone()), false).await;
+        let o = hashline(&t, &input).await;
         assert!(o.is_error, "{}", o.text);
         let from = o.text.find("Read `").expect(&o.text) + "Read `".len();
         let path = &o.text[from..from + o.text[from..].find('`').unwrap()];
@@ -851,7 +1290,7 @@ mod tests {
         assert!(!o.is_error, "{path}: {}", o.text);
         assert!(o.text.contains(&format!("2:{l1}\n")) && o.text.contains(&format!("6:{l2}")), "{}", o.text);
         assert!(o.text.contains("\n...\n"), "{}", o.text);
-        let o = t.edit(super::super::edit::Args::for_test(input), false).await;
+        let o = hashline(&t, &input).await;
         assert!(!o.is_error, "{}", o.text);
         assert_eq!(std::fs::read_to_string(d.join("l.md")).unwrap(), "a\nshort\ne\n");
         // Reversed alias.
@@ -872,13 +1311,11 @@ mod tests {
         let o = t.read(Args { path: "c.txt".into() }).await;
         assert!(!o.text.contains(&wide));
         let tag0 = o.text[o.text.find('#').unwrap() + 1..o.text.find(']').unwrap()].to_string();
-        let o = t
-            .edit(super::super::edit::Args::for_test(format!("[c.txt#{tag0}]\nPUT <1:\n+head a\n+head b\n")), false)
-            .await;
+        let o = hashline(&t, &format!("[c.txt#{tag0}]\nPUT <1:\n+head a\n+head b\n")).await;
         assert!(!o.is_error, "{}", o.text);
         let before = std::fs::read_to_string(d.join("c.txt")).unwrap();
         let stale = format!("[c.txt#{tag0}]\nPUT 1.=1:\n+NOTE: {}\n", &wide[6..768]);
-        let e = t.edit(super::super::edit::Args::for_test(stale), false).await;
+        let e = hashline(&t, &stale).await;
         assert!(e.is_error, "{}", e.text);
         assert_eq!(std::fs::read_to_string(d.join("c.txt")).unwrap(), before, "refused edits write nothing");
         let from = e.text.find("Read `").expect(&e.text) + "Read `".len();
@@ -890,8 +1327,7 @@ mod tests {
         assert!(o.text.contains(&format!("[c.txt#{live}]")), "read tag differs from the reply's: {}", o.text);
         assert!(o.text.contains(&format!("3:{wide}")), "{}", o.text);
         let full = wide.replacen("note:", "NOTE:", 1);
-        let o =
-            t.edit(super::super::edit::Args::for_test(format!("[c.txt#{live}]\nPUT 3.=3:\n+{full}\n")), false).await;
+        let o = hashline(&t, &format!("[c.txt#{live}]\nPUT 3.=3:\n+{full}\n")).await;
         assert!(!o.is_error, "{}", o.text);
         assert_eq!(std::fs::read_to_string(d.join("c.txt")).unwrap(), format!("head a\nhead b\n{full}\ntwo\nthree\n"));
     }
@@ -917,8 +1353,12 @@ mod tests {
         // Neither unshown line was recorded as seen, so an edit touching them is refused.
         let tag = o.text[o.text.find('#').unwrap() + 1..o.text.find(']').unwrap()].to_string();
         let input = format!("[w.md#{tag}]\nPUT 5.=5:\n+x\n");
-        let e = t.edit(super::super::edit::Args::for_test(input), false).await;
+        let e = hashline(&t, &input).await;
         assert!(e.is_error, "{}", e.text);
+    }
+
+    async fn hashline(t: &Tools, input: &str) -> ToolOutput {
+        t.edit_files_in(omp_edit::EditMode::Hashline, input, false).await
     }
 
     #[test]
