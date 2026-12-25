@@ -34,6 +34,7 @@ pub struct TreeCost {
     scanned: Option<Instant>,
     /// The children the last scan was made for.
     scanned_for: Vec<PathBuf>,
+    running: HashSet<String>,
     total: f64,
 }
 
@@ -52,14 +53,18 @@ pub fn session_cost(path: &Path) -> f64 {
 }
 
 impl TreeCost {
-    /// Dollars spent by the descendants of the root session, not counting the root itself.
+    /// Dollars spent by the descendants of the root session, including estimates for running jobs.
     pub fn total(&self) -> f64 {
         self.total
     }
 
-    /// What each descendant session has cost on its own, as of the last `poll`.
+    /// What each descendant session has cost on its own, including its running estimate, if any.
     pub fn costs(&self) -> HashMap<PathBuf, f64> {
-        self.tails.iter().map(|(p, t)| (p.clone(), t.cost())).collect()
+        self.tails.iter().map(|(p, t)| (p.clone(), self.cost_for(p, t))).collect()
+    }
+
+    fn cost_for(&self, path: &Path, tail: &Tail) -> f64 {
+        tail.cost() + if self.running.contains(&id_of(path)) { tail.live_cost() } else { 0.0 }
     }
 
     /// Whether `poll` has something to do now: the root changed, a child is new or finished and not
@@ -68,9 +73,11 @@ impl TreeCost {
         if self.root.as_deref() != root {
             return true;
         }
-        if children
-            .iter()
-            .any(|(path, running)| !self.tails.contains_key(path) || (!running && !self.settled.contains(path)))
+        let running = running_ids(children);
+        if self.running != running
+            || children.iter().any(|(path, _)| {
+                !self.tails.contains_key(path) || (!running.contains(&id_of(path)) && !self.settled.contains(path))
+            })
         {
             return true;
         }
@@ -89,16 +96,22 @@ impl TreeCost {
             self.scan(paths);
         }
         let members = self.members(children);
-        let finished: HashSet<&PathBuf> = children.iter().filter(|(_, running)| !running).map(|(p, _)| p).collect();
+        let known: HashSet<_> = children.iter().map(|(path, _)| id_of(path)).collect();
+        self.running = running_ids(children);
         for path in &members {
-            if self.settled.contains(path) {
+            let id = id_of(path);
+            let running = self.running.contains(&id);
+            let finished = !running && known.contains(&id);
+            if running {
+                self.settled.remove(path);
+            } else if self.settled.contains(path) {
                 continue;
             }
             let t = self.tails.entry(path.clone()).or_insert_with(|| Tail::new(path.clone(), 0));
             let mut progressed = true;
             let mut passes = 0;
             // A finished child's file is final: read it to the end now.
-            let max_passes = if finished.contains(path) { CATCH_UP } else { 1 };
+            let max_passes = if finished { CATCH_UP } else { 1 };
             while progressed && passes < max_passes {
                 let before = t.offset();
                 t.poll();
@@ -110,11 +123,11 @@ impl TreeCost {
             }
             // A last line without its newline (a child killed mid-write) never completes: no
             // progress on a finished child means there is nothing more to read.
-            if finished.contains(path) && (t.caught_up() || !progressed) {
+            if finished && (t.caught_up() || !progressed) {
                 self.settled.insert(path.clone());
             }
         }
-        self.total = members.iter().filter_map(|p| self.tails.get(p)).map(Tail::cost).sum();
+        self.total = members.iter().filter_map(|p| self.tails.get(p).map(|t| self.cost_for(p, t))).sum();
         self.polled = Some(Instant::now());
     }
 
@@ -172,6 +185,10 @@ impl TreeCost {
     }
 }
 
+fn running_ids(children: &[Child]) -> HashSet<String> {
+    children.iter().filter(|(_, running)| *running).map(|(path, _)| id_of(path)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +220,12 @@ mod tests {
         writeln!(f, "{}", json!({"type":"message","id":"x","parentId":null,"message":m})).unwrap();
     }
 
+    fn estimate(p: &Path, cost: f64) {
+        use super::super::tail::LIVE_COST_ENTRY;
+        let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+        writeln!(f, "{}", json!({"type":"custom","customType":LIVE_COST_ENTRY,"data":cost})).unwrap();
+    }
+
     fn child(path: &Path, running: bool) -> Child {
         (path.to_path_buf(), running)
     }
@@ -219,6 +242,48 @@ mod tests {
         reply(&a, 0.25);
         t.poll(Some(&root), &[child(&a, true), child(&b, false)]);
         assert!((t.total() - 1.0).abs() < 1e-9, "a running child is read again: {}", t.total());
+    }
+
+    #[test]
+    fn only_known_running_children_show_estimates_and_finishing_uses_actual_cost() {
+        let d = dir();
+        let root = session(&d, 0, "root", None, 5.0);
+        let active = session(&d, 1, "active", Some(&root), 0.25);
+        let done = session(&d, 2, "done", Some(&root), 0.5);
+        let historical = session(&d, 3, "historical", Some(&root), 0.125);
+        for path in [&active, &done, &historical] {
+            estimate(path, 1.0);
+        }
+
+        let mut t = TreeCost::default();
+        t.poll(Some(&root), &[child(&active, true), child(&done, false)]);
+        let costs = t.costs();
+        assert_eq!((costs[&active], costs[&done], costs[&historical]), (1.25, 0.5, 0.125));
+        assert_eq!(t.total(), 1.875);
+        assert_eq!(session_cost(&active), 0.25);
+
+        // The child can finish without clearing the last estimate (e.g. killed mid-query).
+        reply(&active, 0.125);
+        let children = [child(&active, false), child(&done, false)];
+        assert!(t.due(Some(&root), &children));
+        t.poll(Some(&root), &children);
+        assert_eq!(t.costs()[&active], 0.375);
+        assert_eq!(t.total(), 1.0);
+
+        // A resumed job reads new entries despite the old job still listing the same session.
+        estimate(&active, 0.25);
+        let resumed = [child(&active, false), child(&active, true), child(&done, false)];
+        assert!(t.due(Some(&root), &resumed));
+        t.poll(Some(&root), &resumed);
+        assert_eq!(t.costs()[&active], 0.625);
+        assert_eq!(t.total(), 1.25);
+
+        // If a job leaves the list altogether, historical discovery must not retain its estimate.
+        let children = [child(&done, false)];
+        assert!(t.due(Some(&root), &children));
+        t.poll(Some(&root), &children);
+        assert_eq!(t.costs()[&active], 0.375);
+        assert_eq!(t.total(), 1.0);
     }
 
     #[test]
@@ -292,6 +357,8 @@ mod tests {
         t.poll(Some(&root), &kids);
         assert!((t.total() - 0.25).abs() < 1e-9);
         let running = [child(&done, true)];
+        assert!(t.due(Some(&root), &running), "resume is due immediately");
+        t.poll(Some(&root), &running);
         assert!(!t.due(Some(&root), &running), "just polled");
         t.polled = Some(Instant::now() - POLL_EVERY * 2);
         assert!(t.due(Some(&root), &running));

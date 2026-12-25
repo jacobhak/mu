@@ -112,6 +112,46 @@ fn headless_runs_the_task_payload_and_reports_its_result() {
 }
 
 #[test]
+fn running_claude_task_shows_streamed_cost_until_the_result_settles_it() {
+    let home = mu_testutil::tmp();
+    let cwd = mu_testutil::tmp();
+    let cli = home.join("claude");
+    mu_testutil::write_executable(
+        &cli,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      id=${line#*'"request_id":"'}
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "${id%%\"*}" ;;
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"system","subtype":"init","session_id":"cli","mcp_servers":[{"name":"mu","status":"connected"}]}'
+      printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1","model":"claude-sonnet-5-6","usage":{"input_tokens":10000}}}}'
+      printf '%s\n' '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":1000}}}'
+      printf '%s\n' '{"type":"control_request","request_id":"read1","request":{"subtype":"mcp_message","server_name":"mu","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.txt"},"_meta":{"claudecode/toolUseId":"tu1"}}}}}' ;;
+    *'"request_id":"read1"'*)
+      /bin/cp "$HOME"/sessions/*/*.jsonl "$HOME/running.jsonl" || exit 1
+      printf '%s\n' '{"type":"result","subtype":"success","total_cost_usd":0.02,"result":"done"}' ;;
+  esac
+done
+"#,
+    );
+    std::fs::write(cwd.join("sample.txt"), "sample").unwrap();
+    std::fs::write(home.join("config.toml"), format!("[claude]\nenabled=true\ncommand='{}'\n", cli.display())).unwrap();
+    let payload = json!({"agent":"task", "task":"read the sample"}).to_string();
+    let o = run_with_stdin(mu(&home, &cwd).args(["--headless", "--model", "claude-code/sonnet"]), &payload);
+    assert!(o.status.success(), "{} {}", stdout(&o), stderr(&o));
+    let result: serde_json::Value = serde_json::from_str(stdout(&o).lines().last().unwrap()).unwrap();
+    let path = Path::new(result["session"].as_str().unwrap());
+    let mut tree = mu_session::session::tree_cost::TreeCost::default();
+    tree.poll(None, &[(home.join("running.jsonl"), true)]);
+    assert!((tree.total() - 0.03).abs() < 1e-9, "during tool: {}", tree.total());
+    tree.poll(None, &[(path.to_owned(), true)]);
+    assert!((tree.total() - 0.02).abs() < 1e-9, "after result: {}", tree.total());
+    assert_eq!(result["cost"], 0.02);
+}
+
+#[test]
 fn task_continues_on_its_fallback_after_claude_code_hits_the_session_limit() {
     let (base, seen) = serve_recording(vec![sse(ANSWER)]);
     let home = home_with_key(&base);
@@ -129,7 +169,7 @@ while IFS= read -r line; do
       printf '%s\n' '{"type":"system","subtype":"init","session_id":"cli","mcp_servers":[{"name":"mu","status":"connected"}]}'
       printf '%s\n' '{"type":"control_request","request_id":"read1","request":{"subtype":"mcp_message","server_name":"mu","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.txt"},"_meta":{"claudecode/toolUseId":"tu1"}}}}}' ;;
     *'"request_id":"read1"'*)
-      printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"You've hit your 5-hour limit · resets 9pm (UTC)\"}" ;;
+      printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"total_cost_usd\":0.05,\"result\":\"You've hit your 5-hour limit · resets 9pm (UTC)\"}" ;;
   esac
 done
 "#,
@@ -147,6 +187,7 @@ done
     let output = stdout(&o);
     let events: Vec<serde_json::Value> = output.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(events.last().unwrap()["text"], "hello from the fake");
+    assert!(events.last().unwrap()["cost"].as_f64().unwrap() >= 0.05);
     assert_eq!(events.iter().filter(|e| e["type"] == "tool" && e["name"] == "read").count(), 1);
     let models: Vec<_> = events.iter().filter(|e| e["type"] == "model").map(|e| e["label"].as_str().unwrap()).collect();
     assert_eq!(models, ["task · claude-code/sonnet", &format!("task · {MODEL}")]);
