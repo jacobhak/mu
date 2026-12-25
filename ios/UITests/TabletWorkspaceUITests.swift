@@ -10,6 +10,36 @@ final class TabletWorkspaceUITests: XCTestCase {
         beside.tap()
     }
 
+    func testSidebarRefreshUpdatesOpenTranscriptBadge() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-MuSamplePendingChecks", "YES"]
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let docs = app.cells["agent-release-docs"]
+        let chip = app.buttons["sessionPrChip"]
+        func expectStatus(_ status: String) {
+            let label = "Pull request 305, checks \(status)"
+            let row = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label ENDSWITH %@", label), object: docs)
+            XCTAssertEqual(XCTWaiter().wait(for: [row], timeout: 10), .completed, "Expected \(label), got \(docs.label), chip \(chip.label)")
+            XCTAssertTrue(chip.wait(for: \.label, toEqual: label, timeout: 5), chip.label)
+        }
+        XCTAssertTrue(docs.waitForExistence(timeout: 10))
+        shot("agents")
+        docs.tap()
+        expectStatus("running")
+        shot("conversation")
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+        app.activate()
+        expectStatus("passing")
+        shot("conversation-updated")
+        app.textViews["input"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        shot("conversation-keyboard")
+    }
+
     func testAccessibleTextExpandsRows() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
         continueAfterFailure = false

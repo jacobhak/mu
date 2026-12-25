@@ -456,15 +456,10 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         }
     }
 
-    private var prStates: [String: (time: TimeInterval, state: PrPart)] = [:]
+    let prBadges = PrBadges()
     private var prRequest = 0
     private var prLinks: [PrLinkRow] = []
     private let prRefresh = PrRefresh()
-
-    func updatePullRequest(_ row: PullRequestRow) {
-        prStates[row.badgeKey] = (ProcessInfo.processInfo.systemUptime, row.badge)
-        reconfigurePullRequests()
-    }
 
     private func reconfigurePullRequests() {
         let paths = (tableView.indexPathsForVisibleRows ?? []).filter { agent(at: $0)?.prLinks.isEmpty == false }
@@ -484,18 +479,13 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         prRequest += 1
         let request = prRequest
         guard !links.isEmpty, let client = try? AppModel.shared.makeClient() else {
-            prStates = [:]
+            prBadges.update([], started: now, replacingList: true)
             return
         }
         SettingsHost(client: client, scope: scope).load({ try $0.githubPullRequestSummaries(links: links) }) {
             [weak self] result in
-            guard let self, request == prRequest else { return }
-            // A conversation in the iPad detail pane may have refreshed its chip during the batch.
-            prStates = prStates.filter { $0.value.time > now }
-            for row in (try? result.get()) ?? [] where prStates[row.badgeKey] == nil {
-                prStates[row.badgeKey] = (now, row.badge)
-            }
-            reconfigurePullRequests()
+            guard let self, request == prRequest, case .success(let rows) = result else { return }
+            prBadges.update(rows, started: now, replacingList: true)
         }
     }
 
@@ -760,6 +750,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         navigationItem.hidesSearchBarWhenScrolling = false
         definesPresentationContext = true
         tableView.keyboardDismissMode = .interactive
+        prBadges.onChange = { [weak self] in self?.reconfigurePullRequests() }
         refreshControl = UIRefreshControl()
         refreshControl?.addAction(UIAction { [weak self] _ in self?.reload() }, for: .valueChanged)
         alertBanner.onOpen = { [weak self] agent in self?.open(agent, smoke: false) }
@@ -1233,9 +1224,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
                 .compactMap { $0 }.joined(separator: ", ")
             let project = a.agent.projectName
             let location = [project.nilIfEmpty, a.controller.nilIfEmpty].compactMap { $0 }.joined(separator: " · ")
-            let pr = a.prLinks.last(where: \.isGitHub).map { link in
-                LinkedPrBadge(link: link, state: prStates[link.badgeKey]?.state)
-            }
+            let pr = a.prLinks.last(where: \.isGitHub).map { prBadges.badge(for: $0) }
             cell.configure(id: a.listRowID, name: a.listTitle, cwd: a.cwd, project: location.nilIfEmpty ?? "—",
                            detail: detail, spokenDetail: spoken, color: badge.color,
                            muted: a.listTitle == Agent.firstMessageTitle, progress: pendingRows[a.listRowID], pr: pr)
