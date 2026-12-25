@@ -21,9 +21,12 @@ const MAX_TITLE: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Question {
+    pub header: String,
+    pub context: String,
     pub text: String,
     pub options: Vec<String>,
     pub multi: bool,
+    pub skippable: bool,
     /// What each option offers to inspect before choosing it, parallel to `options`.
     pub artifacts: Vec<Option<ArtifactRef>>,
 }
@@ -123,12 +126,9 @@ pub(super) fn offer_ask(id: u64, questions: Vec<AskQuestion>) -> Result<Offered,
     let shown = questions
         .iter()
         .map(|q| {
-            let mut text = String::new();
-            if let Some(c) = q.context.as_deref().filter(|c| !c.trim().is_empty()) {
-                text.push_str(c);
-                text.push_str("\n\n");
-            }
-            text.push_str(&q.question);
+            let header = q.header.as_deref().map(str::trim).unwrap_or("").to_owned();
+            let context = q.context.as_deref().map(str::trim).unwrap_or("").to_owned();
+            let text = q.question.clone();
             let options = q
                 .options
                 .iter()
@@ -151,9 +151,12 @@ pub(super) fn offer_ask(id: u64, questions: Vec<AskQuestion>) -> Result<Offered,
                 })
                 .collect();
             Question {
+                header,
+                context,
                 text,
                 options,
                 multi: q.multi,
+                skippable: q.skippable,
                 artifacts: q.options.iter().map(|o| o.artifact.as_ref().map(ArtifactRef::of)).collect(),
             }
         })
@@ -172,12 +175,9 @@ pub(super) fn offer_review(id: u64, r: ReviewRequest) -> Result<Offered, &'stati
     let mut parts = vec![r.header.as_str(), r.title.as_str(), r.content.as_str(), r.note.as_deref().unwrap_or("")];
     parts.extend(r.actions.iter().map(|a| a.label.as_str()));
     visible(&parts)?;
-    let mut text = String::new();
-    if let Some(n) = r.note.as_deref().filter(|n| !n.trim().is_empty()) {
-        text.push_str(n);
-        text.push_str("\n\n");
-    }
-    text.push_str(&r.content);
+    let header = r.header.trim().to_owned();
+    let context = r.note.as_deref().map(str::trim).unwrap_or("").to_owned();
+    let text = r.content.clone();
     let options = r
         .actions
         .iter()
@@ -190,7 +190,11 @@ pub(super) fn offer_review(id: u64, r: ReviewRequest) -> Result<Offered, &'stati
     let title =
         [r.header.as_str(), r.title.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ");
     let artifacts = vec![None; r.actions.len()];
-    let view = Request { id, title, questions: vec![Question { text, options, multi: false, artifacts }] };
+    let view = Request {
+        id,
+        title,
+        questions: vec![Question { header, context, text, options, multi: false, skippable: false, artifacts }],
+    };
     Ok(Offered { view, pending: Pending::Review(r.actions) })
 }
 

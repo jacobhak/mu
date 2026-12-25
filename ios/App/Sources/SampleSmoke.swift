@@ -89,7 +89,8 @@ enum SampleSmoke {
                 return
             }
             if !submitted {
-                guard let choice = pane.view.findButton("option-0-0"), let submit = pane.view.findButton("submitRequest") else { return }
+                let surface = pane.presentedViewController?.view ?? pane.view
+                guard let choice = surface?.findButton("option-0-0"), let submit = surface?.findButton("submitRequest") else { return }
                 if stage == "ask" { finish("decision in \(selected)"); return }
                 choice.sendActions(for: .touchUpInside)
                 guard submit.isEnabled else { timer.invalidate(); SmokeConfig.fail("choice did not enable Submit"); return }

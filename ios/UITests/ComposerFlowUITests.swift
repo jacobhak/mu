@@ -24,25 +24,23 @@ final class ComposerFlowUITests: XCTestCase {
         XCTAssertTrue(app.buttons["thinking"].exists)
     }
 
-    private func tapAboveQuestion() {
-        let table = app.tables["transcript"]
-        let top = app.otherElements["request"].frame.minY
-        XCTAssertGreaterThanOrEqual(top - table.frame.minY, 44)
-        table.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: table.frame.width / 2, dy: top - table.frame.minY - 44)).tap()
+    private func minimizeQuestion() {
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 10))
+        minimize.tap()
     }
 
     func testDockAnswerFieldAndComposerShareTheKeyboard() {
         openAgent("notes-sync")
         let dockField = app.textFields["answer-0"]
-        XCTAssertTrue(dockField.waitForExistence(timeout: 20), "Conflict handling dock has no answer field")
-        let input = app.textViews["input"]
-        XCTAssertFalse(input.exists)
-        XCTAssertFalse(app.buttons["todoProgress"].exists)
-        XCTAssertFalse(app.buttons["waitingBanner"].exists)
+        XCTAssertTrue(dockField.waitForExistence(timeout: 20), "Conflict handling sheet has no answer field")
+        XCTAssertTrue(app.otherElements["questionSheet"].exists)
         XCTAssertTrue(app.buttons["option-0-2"].isHittable)
-        shot("10-dock")
+        XCTAssertTrue(app.buttons["skipQuestion"].isHittable)
+        shot("10-question-sheet")
 
-        tapAboveQuestion()
+        minimizeQuestion()
+        let input = app.textViews["input"]
         XCTAssertTrue(input.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["showPending"].exists)
         shot("10-minimized")
@@ -57,42 +55,78 @@ final class ComposerFlowUITests: XCTestCase {
         XCTAssertTrue(dockField.wait(for: \.isHittable, toEqual: true, timeout: 5))
         dockField.tap()
         dockField.typeText("dock note")
-        XCTAssertEqual(dockField.value as? String, "dock note", "dock answer field did not take typed text")
+        XCTAssertEqual(dockField.value as? String, "dock note", "sheet answer field did not take typed text")
         let screen = app.frame
         XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "No keyboard after typing in the answer field")
         XCTAssertTrue(screen.intersects(keyboard.frame),
                       "Keyboard frames: \(app.keyboards.allElementsBoundByIndex.map(\.frame)), screen: \(screen), field: \(dockField.frame)")
         XCTAssertTrue(dockField.isHittable, "typing left the answer outside the scroll viewport")
-        XCTAssertFalse(input.exists)
         let submit = app.buttons["submitRequest"]
         XCTAssertTrue(submit.isHittable, "Submit is covered while the keyboard is up")
         if keyboard.exists, submit.exists {
             XCTAssertLessThanOrEqual(submit.frame.maxY, keyboard.frame.minY + 1, "Submit sits under the keyboard")
         }
-        shot("12-dock-keyboard")
-        if UIDevice.current.userInterfaceIdiom == .phone {
-            let request = app.otherElements["request"]
-            request.swipeDown()
-            XCTAssertTrue(app.buttons["minimizeQuestion"].wait(for: \.isHittable, toEqual: true, timeout: 5))
-            XCTAssertTrue(submit.isHittable && screen.intersects(keyboard.frame))
-            shot("12-review-choices")
-            let start = request.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-            let end = request.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05))
-            start.press(forDuration: 0.05, thenDragTo: end)
-            XCTAssertTrue(dockField.wait(for: \.isHittable, toEqual: true, timeout: 5))
-        }
+        XCTAssertTrue(app.buttons["minimizeQuestion"].isHittable, "Minimize button scrolled out of reach")
+        shot("12-sheet-keyboard")
 
-        tapAboveQuestion()
-        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "tapping the transcript did not dismiss the keyboard")
+        minimizeQuestion()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "dismissing the sheet did not dismiss the keyboard")
         XCTAssertEqual(input.value as? String, "composer text", "composer text lost on dismiss")
         shot("13-dismissed")
         app.buttons["showPending"].tap()
-        XCTAssertEqual(dockField.value as? String, "dock note", "dock text lost on dismiss")
+        XCTAssertTrue(dockField.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(dockField.value as? String, "dock note", "sheet text lost on dismiss")
         submit.tap()
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         XCTAssertEqual(input.value as? String, "composer text")
         XCTAssertTrue(submit.waitForNonExistence(timeout: 10))
         shot("14-answered")
+    }
+
+    func testMultiQuestionSheetStepsThroughQuestionsAndSkips() {
+        openAgent("release-docs")
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        input.tap()
+        input.typeText("release questions")
+        app.buttons["send"].tap()
+
+        let step0 = app.buttons["questionStep-0"]
+        XCTAssertTrue(step0.waitForExistence(timeout: 20), "multi-question sheet did not open")
+        XCTAssertTrue(app.buttons["option-0-0"].isHittable)
+        XCTAssertFalse(app.buttons["prevQuestion"].isEnabled)
+        XCTAssertTrue(app.buttons["nextQuestion"].isHittable)
+        XCTAssertFalse(app.buttons["submitRequest"].exists)
+        shot("20-multi-step-1")
+
+        app.buttons["option-0-0"].tap()
+        app.buttons["nextQuestion"].tap()
+
+        XCTAssertTrue(app.buttons["option-1-0"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["prevQuestion"].isEnabled)
+        app.buttons["option-1-0"].tap()
+        app.buttons["option-1-2"].tap()
+        shot("21-multi-step-2")
+
+        app.buttons["nextQuestion"].tap()
+        let submit = app.buttons["submitRequest"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 5))
+        XCTAssertFalse(submit.isEnabled, "Submit enabled before final skippable question is answered or skipped")
+        XCTAssertTrue(app.buttons["skipQuestion"].isHittable)
+        shot("22-multi-step-3")
+
+        app.buttons["skipQuestion"].tap()
+        XCTAssertTrue(submit.isEnabled, "Skip did not mark final skippable question complete")
+        shot("23-multi-skipped-ready")
+
+        submit.tap()
+        XCTAssertTrue(submit.waitForNonExistence(timeout: 10))
+        let expected = "Release checklist recorded: Stable; Unit tests + Docs build; skipped."
+        let recorded = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", expected, expected)
+        ).firstMatch
+        XCTAssertTrue(recorded.waitForExistence(timeout: 10))
+        shot("24-multi-answered")
     }
 
     private func openAgent(_ id: String) {

@@ -665,7 +665,15 @@ mod tests {
         let request = wire_view::Request {
             id: 9,
             title: "t".into(),
-            questions: vec![wire_view::Question { text: "q".into(), options, multi: false, artifacts }],
+            questions: vec![wire_view::Question {
+                header: String::new(),
+                context: String::new(),
+                text: "q".into(),
+                options,
+                multi: false,
+                skippable: false,
+                artifacts,
+            }],
         };
         let client = pending(request);
         let link = client.open_artifact(9, 0, 0).unwrap();

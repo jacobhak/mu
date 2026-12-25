@@ -1147,41 +1147,153 @@ final class RequestDock: UIView {
     private var displayed: Request?
     var requestID: UInt64? { displayed?.id }
     var onSubmit: (([ReplyChoice]) -> Void)?
-    var onMinimize: (() -> Void)?
-    /// The user asked for the request in a full sheet.
-    var onExpand: (() -> Void)?
-    /// The request is shown whole, in a sheet, rather than in the conversation's few lines.
-    private(set) var expanded = false
-    private var fit: NSLayoutConstraint!
-    private var headerButtons: [UIButton] = []
     /// The user asked to look at the artifact of an option: question and option, zero-based.
     var onInspect: ((Int, Int) -> Void)?
+    /// Fires when the navigation title should refresh.
+    var onHeaderChange: ((String) -> Void)?
 
+    private let stepBar = UIView()
+    private let stepScroll = UIScrollView()
+    private let stepStack = UIStackView()
+    private let stepSeparator = UIView()
     private let scroll = UIScrollView()
     private let content = UIStackView()
+    private let footer = UIView()
+    private let footerSeparator = UIView()
+    private let footerStack = UIStackView()
+    private let missingButton = UIButton(type: .system)
+    private let prevButton = UIButton(type: .system)
+    private let skipButton = UIButton(type: .system)
+    private let nextButton = UIButton(type: .system)
     private let submitButton = UIButton(type: .system)
+
     private var questions: [Question] = []
+    private var questionPages: [UIView] = []
+    private var skippedLabels: [UILabel] = []
+    private var stepButtons: [UIButton] = []
     private var optionButtons: [[UIButton]] = []
     private var fields: [UITextField] = []
+    private var skipped: Set<Int> = []
+    private(set) var currentIndex = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        layer.cornerCurve = .continuous
-        layer.masksToBounds = true
-        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self, ThemeTrait.self]) { (self: Self, _) in
-            self.updateSurface()
-        }
-        updateSurface()
+        backgroundColor = .themeBackground
         accessibilityIdentifier = "request"
-        submitButton.addAction(UIAction { [weak self] _ in self?.submit() }, for: .touchUpInside)
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self, ThemeTrait.self]) { (self: Self, _) in
+            self.refreshChrome()
+        }
+
+        stepScroll.showsHorizontalScrollIndicator = false
+        stepScroll.alwaysBounceHorizontal = true
+        stepScroll.translatesAutoresizingMaskIntoConstraints = false
+        stepStack.axis = .horizontal
+        stepStack.spacing = 8
+        stepStack.alignment = .center
+        stepStack.isLayoutMarginsRelativeArrangement = true
+        stepStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+        stepStack.translatesAutoresizingMaskIntoConstraints = false
+        stepScroll.addSubview(stepStack)
+        stepSeparator.backgroundColor = .themeSeparator
+        stepSeparator.translatesAutoresizingMaskIntoConstraints = false
+        stepBar.backgroundColor = .themeBackground
+        stepBar.translatesAutoresizingMaskIntoConstraints = false
+        stepBar.addSubview(stepScroll)
+        stepBar.addSubview(stepSeparator)
+        NSLayoutConstraint.activate([
+            stepScroll.topAnchor.constraint(equalTo: stepBar.topAnchor),
+            stepScroll.leadingAnchor.constraint(equalTo: stepBar.leadingAnchor),
+            stepScroll.trailingAnchor.constraint(equalTo: stepBar.trailingAnchor),
+            stepScroll.bottomAnchor.constraint(equalTo: stepSeparator.topAnchor),
+            stepStack.topAnchor.constraint(equalTo: stepScroll.contentLayoutGuide.topAnchor),
+            stepStack.bottomAnchor.constraint(equalTo: stepScroll.contentLayoutGuide.bottomAnchor),
+            stepStack.leadingAnchor.constraint(equalTo: stepScroll.contentLayoutGuide.leadingAnchor),
+            stepStack.trailingAnchor.constraint(equalTo: stepScroll.contentLayoutGuide.trailingAnchor),
+            stepStack.heightAnchor.constraint(equalTo: stepScroll.frameLayoutGuide.heightAnchor),
+            stepSeparator.leadingAnchor.constraint(equalTo: stepBar.leadingAnchor),
+            stepSeparator.trailingAnchor.constraint(equalTo: stepBar.trailingAnchor),
+            stepSeparator.bottomAnchor.constraint(equalTo: stepBar.bottomAnchor),
+            stepSeparator.heightAnchor.constraint(equalToConstant: 1 / max(1, traitCollection.displayScale)),
+        ])
+
         content.axis = .vertical
         content.spacing = 10
         content.isLayoutMarginsRelativeArrangement = true
-        content.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 10, trailing: 16)
+        content.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 16, trailing: 16)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        scroll.keyboardDismissMode = .interactive
+        scroll.contentInsetAdjustmentBehavior = .never
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        fit = scroll.fitPrompt(content)
+        scroll.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            content.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+        ])
         NotificationCenter.default.addObserver(self, selector: #selector(revealAnswer),
                                                name: UIResponder.keyboardDidShowNotification, object: nil)
+
+        var missing = UIButton.Configuration.plain()
+        missing.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
+        missing.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = MobileStyle.secondary
+            return attrs
+        }
+        missingButton.configuration = missing
+        missingButton.contentHorizontalAlignment = .leading
+        missingButton.accessibilityIdentifier = "missingQuestion"
+        missingButton.isHidden = true
+        missingButton.addAction(UIAction { [weak self] _ in self?.jumpToFirstIncomplete() }, for: .touchUpInside)
+
+        var prev = UIButton.Configuration.tinted()
+        prev.title = "Back"
+        prev.image = UIImage(systemName: "chevron.left")
+        prev.imagePadding = 4
+        prev.baseBackgroundColor = .themeStrongFill
+        prev.baseForegroundColor = .themeLabel
+        prev.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = MobileStyle.emphasis
+            return attrs
+        }
+        prevButton.configuration = prev
+        prevButton.accessibilityIdentifier = "prevQuestion"
+        prevButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        prevButton.addAction(UIAction { [weak self] _ in self?.step(by: -1) }, for: .touchUpInside)
+
+        var skip = UIButton.Configuration.plain()
+        skip.title = "Skip"
+        skip.baseForegroundColor = .themeSecondaryLabel
+        skip.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = MobileStyle.summary
+            return attrs
+        }
+        skipButton.configuration = skip
+        skipButton.accessibilityIdentifier = "skipQuestion"
+        skipButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        skipButton.addAction(UIAction { [weak self] _ in self?.skipCurrent() }, for: .touchUpInside)
+
+        var next = UIButton.Configuration.filled()
+        next.title = "Next"
+        next.image = UIImage(systemName: "chevron.right")
+        next.imagePlacement = .trailing
+        next.imagePadding = 6
+        next.baseBackgroundColor = .themeLabel
+        next.baseForegroundColor = .themeBackground
+        next.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = MobileStyle.emphasis
+            return attrs
+        }
+        nextButton.configuration = next
+        nextButton.accessibilityIdentifier = "nextQuestion"
+        nextButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        nextButton.addAction(UIAction { [weak self] _ in self?.step(by: 1) }, for: .touchUpInside)
+
         var submit = UIButton.Configuration.filled()
         submit.title = "Submit"
         submit.baseBackgroundColor = .themeLabel
@@ -1194,112 +1306,123 @@ final class RequestDock: UIView {
         submitButton.configuration = submit
         submitButton.accessibilityIdentifier = "submitRequest"
         submitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
-        submitButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(submitButton)
-        addSubview(scroll)
+        submitButton.addAction(UIAction { [weak self] _ in self?.submit() }, for: .touchUpInside)
+
+        let actions = UIStackView(arrangedSubviews: [prevButton, UIView(), skipButton, nextButton, submitButton])
+        actions.axis = .horizontal
+        actions.spacing = 8
+        actions.alignment = .center
+
+        footerStack.axis = .vertical
+        footerStack.spacing = 6
+        footerStack.addArrangedSubview(missingButton)
+        footerStack.addArrangedSubview(actions)
+        footerStack.translatesAutoresizingMaskIntoConstraints = false
+
+        footerSeparator.backgroundColor = .themeSeparator
+        footerSeparator.translatesAutoresizingMaskIntoConstraints = false
+        footer.backgroundColor = .themeBackground
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        footer.addSubview(footerSeparator)
+        footer.addSubview(footerStack)
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: submitButton.topAnchor, constant: -6),
-            submitButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-            submitButton.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
-            submitButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            footerSeparator.topAnchor.constraint(equalTo: footer.topAnchor),
+            footerSeparator.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
+            footerSeparator.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
+            footerSeparator.heightAnchor.constraint(equalToConstant: 1 / max(1, traitCollection.displayScale)),
+            footerStack.topAnchor.constraint(equalTo: footerSeparator.bottomAnchor, constant: 10),
+            footerStack.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 16),
+            footerStack.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -16),
+            footerStack.bottomAnchor.constraint(equalTo: footer.bottomAnchor, constant: -10),
+        ])
+
+        let root = UIStackView(arrangedSubviews: [stepBar, scroll, footer])
+        root.axis = .vertical
+        root.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(root)
+        NSLayoutConstraint.activate([
+            root.topAnchor.constraint(equalTo: topAnchor),
+            root.leadingAnchor.constraint(equalTo: leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: trailingAnchor),
+            root.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
-
-    /// A request that does not fit a few lines: several questions, a long plan or many options.
-    static func wantsRoom(_ request: Request) -> Bool {
-        request.questions.count > 1 || showsDocument(request) || request.questions.contains { $0.options.count > 4 }
-    }
 
     private static func showsDocument(_ request: Request) -> Bool {
         guard request.questions.count == 1, let text = request.questions.first?.text else { return false }
         return text.count > 280 || text.hasPrefix("# ") || text.contains("\n# ")
     }
 
-    /// In a sheet the request takes the sheet's height, and its header buttons give way to the sheet's own.
-    func setExpanded(_ on: Bool) {
-        expanded = on
-        // The sheet sets the viewport height. Matching it would stretch short questions to fill an iPad.
-        fit.isActive = !on
-        headerButtons.forEach { $0.isHidden = on }
-        updateSurface()
+    var currentHeaderTitle: String {
+        guard let displayed, questions.indices.contains(currentIndex) else { return "Question" }
+        let header = questions[currentIndex].header
+        if questions.count <= 1 {
+            return displayed.title.isEmpty ? (header.isEmpty ? "Question" : header) : displayed.title
+        }
+        let position = "\(currentIndex + 1) of \(questions.count)"
+        return header.isEmpty ? "Question \(position)" : "\(position) · \(header)"
     }
 
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        updateSurface()
-    }
-
-    private func updateSurface() {
-        backgroundColor = expanded ? .themeBackground : .themeSurface
-        layer.cornerRadius = expanded ? 0 : 16
-        layer.borderWidth = expanded ? 0 : 1 / max(1, traitCollection.displayScale)
-        layer.borderColor = UIColor.themeSeparator.resolvedColor(with: traitCollection).cgColor
+    var returnButtonTitle: String {
+        guard questions.count > 1 else { return "Return to question" }
+        let done = questions.indices.filter { isAnswered($0) }.count
+        return "Return to questions (\(done)/\(questions.count))"
     }
 
     func configure(_ request: Request) {
         guard request != displayed else { return }
         displayed = request
         questions = request.questions
+        questionPages = []
+        skippedLabels = []
+        stepButtons = []
         optionButtons = []
         fields = []
+        skipped = []
+        currentIndex = 0
         content.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let title = UILabel.themed()
-        title.text = request.title
-        title.accessibilityIdentifier = "requestTitle"
+        stepStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
         let document = Self.showsDocument(request)
-        title.font = document ? MobileStyle.heading : MobileStyle.summary
-        title.textColor = document ? .themeLabel : .themeSecondaryLabel
-        title.adjustsFontForContentSizeCategory = true
-        title.numberOfLines = 0
-        title.accessibilityTraits.insert(.header)
-        let minimize = UIButton(type: .system)
-        minimize.tintColor = .themeSecondaryLabel
-        minimize.setImage(UIImage(systemName: "chevron.down"), for: .normal)
-        minimize.accessibilityLabel = "Minimize question"
-        minimize.accessibilityIdentifier = "minimizeQuestion"
-        minimize.addAction(UIAction { [weak self] _ in self?.onMinimize?() }, for: .touchUpInside)
-        let minimizeWidth = minimize.widthAnchor.constraint(equalToConstant: 48)
-        minimizeWidth.priority = UILayoutPriority(999)
-        minimizeWidth.isActive = true
-        minimize.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
-        headerButtons = [minimize]
-        var headerViews: [UIView] = [title]
-        if Self.wantsRoom(request) {
-            let expand = UIButton(type: .system)
-            expand.tintColor = .themeSecondaryLabel
-            expand.setImage(UIImage(systemName: "arrow.up.left.and.arrow.down.right"), for: .normal)
-            expand.accessibilityLabel = request.questions.count > 1
-                ? "Answer \(request.questions.count) questions in full screen" : "Read in full screen"
-            expand.accessibilityIdentifier = "expandQuestion"
-            expand.addAction(UIAction { [weak self] _ in self?.onExpand?() }, for: .touchUpInside)
-            let expandWidth = expand.widthAnchor.constraint(equalToConstant: 48)
-            expandWidth.priority = UILayoutPriority(999)
-            expandWidth.isActive = true
-            expand.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
-            headerButtons.append(expand)
-            headerViews.append(expand)
-        }
-        headerViews.append(minimize)
-        headerButtons.forEach { $0.isHidden = expanded }
-        let header = UIStackView(arrangedSubviews: headerViews)
-        header.alignment = .center
-        content.addArrangedSubview(header)
+        stepBar.isHidden = request.questions.count <= 1
         for (q, question) in request.questions.enumerated() {
             if request.questions.count > 1 {
-                let caption = UILabel.themed()
-                caption.text = "Question \(q + 1) of \(request.questions.count)"
-                caption.font = MobileStyle.secondary
-                caption.textColor = .themeSecondaryLabel
-                caption.adjustsFontForContentSizeCategory = true
-                content.addArrangedSubview(caption)
-                if q > 0 { content.setCustomSpacing(20, after: content.arrangedSubviews[content.arrangedSubviews.count - 2]) }
+                let pill = UIButton(type: .system)
+                pill.accessibilityIdentifier = "questionStep-\(q)"
+                pill.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+                pill.addAction(UIAction { [weak self] _ in self?.showStep(q) }, for: .touchUpInside)
+                stepButtons.append(pill)
+                stepStack.addArrangedSubview(pill)
             }
-            content.addArrangedSubview(questionBody(question.text, document: document))
+
+            let page = UIStackView()
+            page.axis = .vertical
+            page.spacing = 10
+
+            if !question.context.isEmpty {
+                page.addArrangedSubview(contextBody(question.context))
+            }
+            page.addArrangedSubview(questionBody(question.text, document: document))
+            if question.multi {
+                let hint = UILabel.themed()
+                hint.text = "Select all that apply"
+                hint.font = MobileStyle.secondary
+                hint.textColor = .themeSecondaryLabel
+                hint.adjustsFontForContentSizeCategory = true
+                page.addArrangedSubview(hint)
+            }
+            let skippedLabel = UILabel.themed()
+            skippedLabel.text = "Skipped — choose an option or type below to answer"
+            skippedLabel.font = MobileStyle.secondary
+            skippedLabel.textColor = .themeSecondaryLabel
+            skippedLabel.adjustsFontForContentSizeCategory = true
+            skippedLabel.numberOfLines = 0
+            skippedLabel.isHidden = true
+            skippedLabels.append(skippedLabel)
+            page.addArrangedSubview(skippedLabel)
+
             var buttons: [UIButton] = []
             for (o, option) in question.options.enumerated() {
                 var config = UIButton.Configuration.plain()
@@ -1312,7 +1435,7 @@ final class RequestDock: UIView {
                 config.subtitleLineBreakMode = .byWordWrapping
                 config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                     var attrs = attrs
-                    attrs.font = MobileStyle.body
+                    attrs.font = MobileStyle.emphasis
                     return attrs
                 }
                 config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
@@ -1325,9 +1448,12 @@ final class RequestDock: UIView {
                 config.titleLineBreakMode = .byWordWrapping
                 config.image = UIImage(systemName: question.multi ? "square" : "circle")
                 config.imagePadding = 10
-                config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
+                config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
                 config.baseForegroundColor = .themeLabel
-                config.background.cornerRadius = 8
+                config.background.cornerRadius = 12
+                config.background.backgroundColor = .themeSurface
+                config.background.strokeColor = .themeSeparator
+                config.background.strokeWidth = 1 / max(1, traitCollection.displayScale)
                 let button = UIButton(configuration: config)
                 button.contentHorizontalAlignment = .leading
                 button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
@@ -1337,15 +1463,16 @@ final class RequestDock: UIView {
                     self.toggle(q, button)
                 }, for: .touchUpInside)
                 buttons.append(button)
-                content.addArrangedSubview(button)
+                page.addArrangedSubview(button)
                 if question.artifacts.indices.contains(o), let artifact = question.artifacts[o] {
-                    content.setCustomSpacing(0, after: button)
-                    content.addArrangedSubview(inspectButton(q, o, artifact))
+                    page.setCustomSpacing(4, after: button)
+                    page.addArrangedSubview(inspectButton(q, o, artifact))
                 } else if o + 1 < question.options.count {
-                    content.setCustomSpacing(4, after: button)
+                    page.setCustomSpacing(8, after: button)
                 }
             }
             optionButtons.append(buttons)
+
             let field = UITextField()
             field.applyThemedBorder()
             field.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
@@ -1355,19 +1482,60 @@ final class RequestDock: UIView {
             field.accessibilityIdentifier = "answer-\(q)"
             field.returnKeyType = .done
             field.addAction(UIAction { [weak field] _ in field?.resignFirstResponder() }, for: .primaryActionTriggered)
-            field.addAction(UIAction { [weak self] _ in self?.refresh() }, for: .editingChanged)
+            field.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                self.skipped.remove(q)
+                self.refresh()
+            }, for: .editingChanged)
             field.addTarget(self, action: #selector(revealAnswer), for: [.editingDidBegin, .editingChanged])
             fields.append(field)
-            content.addArrangedSubview(field)
+            page.addArrangedSubview(field)
+
+            questionPages.append(page)
+            content.addArrangedSubview(page)
         }
-        scroll.contentOffset = .zero
-        refresh()
+        showStep(0)
+    }
+
+    private func contextBody(_ text: String) -> UIView {
+        if !text.contains("\n") && !text.contains("](") {
+            let label = UILabel.themed()
+            label.font = MobileStyle.secondary
+            label.textColor = .themeSecondaryLabel
+            label.adjustsFontForContentSizeCategory = true
+            label.numberOfLines = 0
+            label.text = text
+            return label
+        }
+        func richText(_ value: NSAttributedString) -> UITextView {
+            let view = messageTextView()
+            let styled = NSMutableAttributedString(attributedString: value)
+            let range = NSRange(location: 0, length: styled.length)
+            styled.addAttribute(.foregroundColor, value: UIColor.themeSecondaryLabel, range: range)
+            view.attributedText = styled
+            return view
+        }
+        func populate(_ stack: UIStackView) {
+            stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            for part in Markdown.parts(text) {
+                switch part {
+                case .text(let value): stack.addArrangedSubview(richText(value))
+                case .table(let rows): stack.addArrangedSubview(MarkdownGrid(rows, makeCell: richText))
+                }
+            }
+        }
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 8
+        populate(stack)
+        stack.registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (stack: UIStackView, _) in populate(stack) }
+        return stack
     }
 
     private func questionBody(_ text: String, document: Bool) -> UIView {
         if !document && !text.contains("\n") && !text.contains("](") {
             let view = messageTextView()
-            view.font = MobileStyle.emphasis
+            view.font = MobileStyle.heading
             view.text = text
             return view
         }
@@ -1405,7 +1573,7 @@ final class RequestDock: UIView {
         guard let active = fields.first(where: { $0.isFirstResponder }) else { return }
         layoutIfNeeded()
         let rect = active.convert(active.bounds, to: scroll)
-        scroll.scrollRectToVisible(rect.insetBy(dx: 0, dy: -4), animated: false)
+        scroll.scrollRectToVisible(rect.insetBy(dx: 0, dy: -8), animated: false)
     }
 
     /// What the artifact of an option offers, and why not when this device cannot show it.
@@ -1441,18 +1609,64 @@ final class RequestDock: UIView {
         return button
     }
 
-    /// Looks at the artifact of option `n` of the first question that has one there: the keyboard's way in.
+    /// Looks at the artifact of option `n` of the current question: the keyboard's way in.
     func inspectOption(_ n: Int) {
-        guard let q = questions.indices.first(where: {
-            questions[$0].artifacts.indices.contains(n) && questions[$0].artifacts[n] != nil
-        }), let artifact = questions[q].artifacts[n], Self.inspectTitle(artifact).viewable else { return }
-        onInspect?(q, n)
+        guard questions.indices.contains(currentIndex),
+              questions[currentIndex].artifacts.indices.contains(n),
+              let artifact = questions[currentIndex].artifacts[n],
+              Self.inspectTitle(artifact).viewable else { return }
+        onInspect?(currentIndex, n)
+    }
+
+    func showStep(_ index: Int) {
+        guard questions.indices.contains(index) else { return }
+        endEditing(true)
+        currentIndex = index
+        for (i, page) in questionPages.enumerated() {
+            page.isHidden = i != index
+        }
+        scroll.setContentOffset(.zero, animated: false)
+        refresh()
+        if stepButtons.indices.contains(index) {
+            layoutIfNeeded()
+            let rect = stepButtons[index].convert(stepButtons[index].bounds, to: stepScroll)
+            stepScroll.scrollRectToVisible(rect.insetBy(dx: -16, dy: 0), animated: true)
+        }
+    }
+
+    func step(by delta: Int) {
+        let target = currentIndex + delta
+        guard questions.indices.contains(target) else { return }
+        showStep(target)
+    }
+
+    private func skipCurrent() {
+        guard questions.indices.contains(currentIndex), questions[currentIndex].skippable else { return }
+        if questions.count == 1 {
+            onSubmit?([ReplyChoice(indices: [], text: "")])
+            return
+        }
+        let multi = questions[currentIndex].multi
+        optionButtons[currentIndex].forEach { setSelected($0, false, multi: multi) }
+        fields[currentIndex].text = nil
+        skipped.insert(currentIndex)
+        if currentIndex + 1 < questions.count {
+            showStep(currentIndex + 1)
+        } else {
+            refresh()
+        }
+    }
+
+    private func jumpToFirstIncomplete() {
+        guard let index = questions.indices.first(where: { !isAnswered($0) }) else { return }
+        showStep(index)
     }
 
     private func toggle(_ q: Int, _ button: UIButton) {
         let multi = questions[q].multi
         if !multi { optionButtons[q].filter { $0 !== button }.forEach { setSelected($0, false, multi: false) } }
         setSelected(button, !button.isSelected, multi: multi)
+        skipped.remove(q)
         refresh()
     }
 
@@ -1461,28 +1675,116 @@ final class RequestDock: UIView {
         var config = button.configuration
         config?.image = UIImage(systemName: on ? (multi ? "checkmark.square.fill" : "largecircle.fill.circle")
                                                : (multi ? "square" : "circle"))
-        config?.background.backgroundColor = on ? .themeStrongFill : .clear
+        config?.background.backgroundColor = on ? .themeStrongFill : .themeSurface
+        config?.background.strokeColor = on ? .themeLabel : .themeSeparator
+        config?.background.strokeWidth = on ? 1.5 : 1 / max(1, traitCollection.displayScale)
         button.configuration = config
         button.accessibilityTraits = on ? [.button, .selected] : .button
     }
 
+    private func choice(at q: Int) -> ReplyChoice {
+        let picked = optionButtons[q].enumerated().filter { $0.element.isSelected }.map { UInt32($0.offset) }
+        return ReplyChoice(indices: picked, text: (fields[q].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     private func choices() -> [ReplyChoice] {
-        questions.indices.map { q in
-            let picked = optionButtons[q].enumerated().filter { $0.element.isSelected }.map { UInt32($0.offset) }
-            return ReplyChoice(indices: picked, text: (fields[q].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        questions.indices.map { choice(at: $0) }
+    }
+
+    private func isAnswered(_ q: Int) -> Bool {
+        let c = choice(at: q)
+        return !c.indices.isEmpty || !c.text.isEmpty || (questions[q].skippable && skipped.contains(q))
+    }
+
+    var isComplete: Bool { !questions.isEmpty && questions.indices.allSatisfy { isAnswered($0) } }
+
+    private func refreshChrome() {
+        backgroundColor = .themeBackground
+        stepBar.backgroundColor = .themeBackground
+        footer.backgroundColor = .themeBackground
+        stepSeparator.backgroundColor = .themeSeparator
+        footerSeparator.backgroundColor = .themeSeparator
+        for (q, buttons) in optionButtons.enumerated() {
+            let multi = questions[q].multi
+            for button in buttons { setSelected(button, button.isSelected, multi: multi) }
+        }
+        refreshStepPills()
+    }
+
+    private func refreshStepPills() {
+        for (q, pill) in stepButtons.enumerated() {
+            let active = q == currentIndex
+            let answered = isAnswered(q)
+            let wasSkipped = skipped.contains(q)
+            let header = questions[q].header
+            var config = UIButton.Configuration.filled()
+            config.cornerStyle = .capsule
+            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+            config.title = header.isEmpty ? "\(q + 1)" : "\(q + 1) · \(header)"
+            config.imagePadding = 5
+            if wasSkipped {
+                config.image = UIImage(systemName: "forward.end")
+            } else if answered {
+                config.image = UIImage(systemName: "checkmark")
+            }
+            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+                var attrs = attrs
+                attrs.font = MobileStyle.secondary
+                return attrs
+            }
+            if active {
+                config.baseBackgroundColor = .themeLabel
+                config.baseForegroundColor = .themeBackground
+            } else if answered {
+                config.baseBackgroundColor = .themeStrongFill
+                config.baseForegroundColor = .themeLabel
+            } else {
+                config.baseBackgroundColor = .themeSurface
+                config.baseForegroundColor = .themeSecondaryLabel
+            }
+            pill.configuration = config
+            pill.accessibilityTraits = active ? [.button, .selected] : .button
         }
     }
 
-    var isComplete: Bool { choices().allSatisfy { !$0.indices.isEmpty || !$0.text.isEmpty } }
+    private func refresh() {
+        let multiStep = questions.count > 1
+        let isLast = !questions.isEmpty && currentIndex == questions.count - 1
+        prevButton.isHidden = !multiStep
+        prevButton.isEnabled = currentIndex > 0
+        skipButton.isHidden = !questions.indices.contains(currentIndex) || !questions[currentIndex].skippable
+        nextButton.isHidden = !multiStep || isLast
+        submitButton.isHidden = !isLast
+        submitButton.isEnabled = isComplete
+        for (q, label) in skippedLabels.enumerated() {
+            label.isHidden = !skipped.contains(q)
+        }
+        if multiStep, isLast, !isComplete,
+           let missing = questions.indices.first(where: { $0 != currentIndex && !isAnswered($0) }) {
+            let header = questions[missing].header
+            let name = header.isEmpty ? "Question \(missing + 1)" : "Question \(missing + 1) (\(header))"
+            missingButton.configuration?.title = "\(name) still needs an answer →"
+            missingButton.isHidden = false
+        } else {
+            missingButton.isHidden = true
+        }
+        refreshStepPills()
+        onHeaderChange?(currentHeaderTitle)
+    }
 
-    private func refresh() { submitButton.isEnabled = isComplete }
-
-    /// Selects option `n` (zero-based) of the first question that has no answer yet.
+    /// Selects option `n` (zero-based) of the current question.
     func selectOption(_ n: Int) {
-        let answers = choices()
-        guard let q = answers.firstIndex(where: { $0.indices.isEmpty && $0.text.isEmpty }) ?? answers.indices.first,
-              n < optionButtons[q].count else { return }
-        toggle(q, optionButtons[q][n])
+        guard optionButtons.indices.contains(currentIndex), n < optionButtons[currentIndex].count else { return }
+        toggle(currentIndex, optionButtons[currentIndex][n])
+    }
+
+    func primaryAction() {
+        if currentIndex + 1 < questions.count {
+            step(by: 1)
+        } else {
+            submit()
+        }
     }
 
     func submit() {
