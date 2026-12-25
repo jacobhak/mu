@@ -115,6 +115,8 @@ grep -q 'maint:s0' "$MAINT/gh"
 grep -q '^pr create .*maint:needs-review' "$MAINT/gh"
 run green 0
 grep -q '^pr merge .*--match-head-commit' "$MAINT/gh"
+# The merge deletes the branch; the next bump must still push.
+git -C "$tmp/origin" branch -qD maint/omp-bump
 for c in code smoke-bump missing pin; do
   run "$c" 0
   grep -q '^pr create .*maint:needs-review' "$MAINT/gh"
