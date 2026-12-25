@@ -567,6 +567,10 @@ impl Agent {
                 (res, false)
             };
 
+            mu_provider::model::antigravity_models::save_models(
+                &self.ports.providers.cfg().mu.antigravity,
+                &sess_res.available_models,
+            );
             let current_model = sess_res.current_model_id.clone().unwrap_or_default();
             let current_thought = sess_res
                 .config_options
@@ -2136,6 +2140,10 @@ done
             assert_eq!(snap.context_tokens, Some(120_000));
             // 100k input * $3/M ($0.30) + 20k output * $15/M ($0.30) = $0.60
             assert!((snap.cost - 0.60).abs() < 1e-6, "expected $0.60, got {}", snap.cost);
+            assert_eq!(
+                mu_provider::model::antigravity_models::models(&a.ports.providers.cfg().mu.antigravity)[0].id,
+                "gemini-4-neon"
+            );
 
             a.shutdown_antigravity().await;
             let _ = std::fs::remove_dir_all(&dir);

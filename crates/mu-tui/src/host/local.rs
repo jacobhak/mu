@@ -594,6 +594,48 @@ mod tests {
     }
 
     #[test]
+    fn model_rows_lists_persisted_antigravity_and_codex_caches_across_hosts() {
+        use crate::host::models::{MODEL_ROWS, ModelKind, ModelRows};
+        use mu_provider::model::{antigravity_models, codex_models};
+
+        let _home = mu_testutil::home();
+        let h1 = host();
+        antigravity_models::save_models(
+            &h1.local.providers.cfg().mu.antigravity,
+            &[mu_antigravity::ModelInfo {
+                id: "gemini-4-neon".into(),
+                name: "Gemini 4 Neon".into(),
+                description: None,
+            }],
+        );
+        codex_models::save_models(
+            &h1.local.providers.cfg().mu.codex,
+            &[mu_codex::protocol::ModelInfo {
+                id: "gpt-6.3-astra".into(),
+                model: "gpt-6.3-astra".into(),
+                display_name: "GPT-6.3 Astra".into(),
+                description: String::new(),
+                hidden: false,
+                supported_reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+                input_modalities: Vec::new(),
+            }],
+        );
+
+        // A fresh host sees both runtime lists from disk without probing either CLI.
+        let h2 = host();
+        let rows: ModelRows = serde_json::from_value(ready(&h2, MODEL_ROWS, Value::Null).unwrap()).unwrap();
+        assert!(rows.rows.iter().any(|r| {
+            r.id == "antigravity/gemini-4-neon"
+                && r.kind == ModelKind::Runtime { runtime: "Antigravity".into(), detail: "Gemini 4 Neon".into() }
+        }));
+        assert!(rows.rows.iter().any(|r| {
+            r.id == "codex/gpt-6.3-astra"
+                && r.kind == ModelKind::Runtime { runtime: "Codex".into(), detail: "GPT-6.3 Astra".into() }
+        }));
+    }
+
+    #[test]
     fn a_github_write_is_only_described_until_confirmed_and_a_bad_repository_never_reaches_github() {
         let h = host();
         let call = |args: Value| {
