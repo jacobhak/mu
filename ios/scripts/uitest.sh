@@ -5,8 +5,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 script=$root/scripts/$(basename "$0")
 cd "$root"
 case ${1:-iphone} in
-    iphone) device='iPhone 17'; out=build/uitest ;;
-    ipad) device='iPad Pro 11-inch (M5)'; out=build/uitest-ipad ;;
+    iphone) device='iPhone 17'; out=${MU_UITEST_OUT:-build/uitest} ;;
+    ipad) device='iPad Pro 11-inch (M5)'; out=${MU_UITEST_OUT:-build/uitest-ipad} ;;
     *) echo "usage: $0 [iphone|ipad] [test-class[/test-method] ...]" >&2; exit 2 ;;
 esac
 

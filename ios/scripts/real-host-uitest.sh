@@ -29,8 +29,13 @@ elif [[ ${1:-} == --request ]]; then
 else
     set -- RealHostUITests "$@"
 fi
-cargo run --locked --manifest-path rust/Cargo.toml --features simulator-journey --bin real-host -- \
-    iphone "$@"
+real_host_bin=${CARGO_TARGET_DIR:-rust/target}/debug/real-host
+if [[ ${MU_UITEST_SKIP_BUILD:-0} == 1 && -x $real_host_bin ]]; then
+    "$real_host_bin" iphone "$@"
+else
+    cargo run --locked --manifest-path rust/Cargo.toml --features simulator-journey --bin real-host -- \
+        iphone "$@"
+fi
 # An absent TEST_RUNNER_ variable or an obsolete test selector would otherwise turn a skip into a green build.
 method=${required#* }
-grep -Eq "($required\]|\.$method\(\))' passed" build/uitest/result.txt
+grep -Eq "($required\]|\.$method\(\))' passed" "${MU_UITEST_OUT:-build/uitest}/result.txt"

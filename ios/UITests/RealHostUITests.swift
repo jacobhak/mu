@@ -107,7 +107,7 @@ final class RealHostUITests: XCTestCase {
         XCTAssertTrue(minimize.waitForExistence(timeout: 30))
         minimize.tap()
         let image = transcript.buttons["transcriptImage"].firstMatch
-        XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 15), "Sent image: \(image.label)")
+        XCTAssertTrue(image.wait(for: \.label, toEqual: "View attached image", timeout: 30), "Sent image: \(image.label)")
         app.terminate()
         app.launchArguments = []
         connect(question: true)

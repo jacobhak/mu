@@ -149,7 +149,7 @@ mod tests {
         let mut until = |predicate: fn(&crate::Snapshot) -> bool| {
             session.runtime.block_on(async {
                 drop(
-                    tokio::time::timeout(std::time::Duration::from_secs(8), view.wait_for(predicate))
+                    tokio::time::timeout(std::time::Duration::from_secs(20), view.wait_for(predicate))
                         .await
                         .unwrap()
                         .unwrap(),

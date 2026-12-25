@@ -79,3 +79,8 @@ export -f xcodebuild
 MU_UITEST_PHASE='' MU_UITEST_SKIP_BUILD=1 MAC_SIMULATOR_SLOT=1 MU_UITEST_REUSE_SIM=1 \
     bash "$work/scripts/uitest.sh" iphone >/dev/null
 diff -u <(printf 'test-without-building\n') "$work/xcode_ops"
+
+# MU_UITEST_OUT isolates concurrent uitest.sh runs so they do not clobber build/uitest.
+MU_UITEST_OUT=build/uitest-custom MU_UITEST_REUSE_SIM=0 \
+    bash "$work/scripts/uitest.sh" iphone ComposerFlowUITests >/dev/null
+[[ -f $work/build/uitest-custom/result.txt ]]
