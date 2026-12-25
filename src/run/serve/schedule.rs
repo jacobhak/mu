@@ -64,6 +64,7 @@ mod tests {
                 history: History::None,
                 snapshot: false,
                 history_checkpoint: None,
+                codec: None,
             };
             server.join(id, hello, writer, tokio::sync::oneshot::channel().1);
             while reader.try_recv().is_ok() {}

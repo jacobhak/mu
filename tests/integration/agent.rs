@@ -234,6 +234,7 @@ fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> Clie
         history: mu_base::wire::History::All,
         snapshot: false,
         history_checkpoint: None,
+        codec: None,
     }
 }
 
@@ -447,6 +448,7 @@ fn a_host_only_hello_is_refused_by_an_agent() {
         history: mu_base::wire::History::All,
         snapshot: false,
         history_checkpoint: None,
+        codec: None,
     });
     let reply = c.next().unwrap();
     assert!(reply["error"].as_str().unwrap().contains("not a host process"), "{reply}");
@@ -1050,7 +1052,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":53,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":54,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -2881,6 +2883,7 @@ fn hello_history(host: &str, history: mu_base::wire::History, attend: bool) -> C
         history,
         snapshot: false,
         history_checkpoint: None,
+        codec: None,
     }
 }
 
@@ -3372,4 +3375,257 @@ fn a_model_switch_takes_effect_idle_and_at_the_next_step_of_a_turn() {
     c.send(&ClientLine::Command(allow()));
     let seen = c.until(|v| event_is(v, "TurnEnd"));
     assert_eq!(status_model(&seen).as_deref(), Some(MODEL), "model switched before TurnEnd: {seen:?}");
+}
+
+#[test]
+fn deflate_v1_negotiates_over_a_real_agent_socket_and_cuts_wire_bytes() {
+    use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
+    use mu_base::wire::{AgentLine, CODEC_V1, ClientLine, History, MIN_WIRE, Role, WIRE, WireCommand};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct CountRead<R> {
+        inner: R,
+        bytes: Arc<AtomicUsize>,
+    }
+    impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let p = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(p, Poll::Ready(Ok(()))) {
+                self.bytes.fetch_add(buf.filled().len() - before, Ordering::Relaxed);
+            }
+            p
+        }
+    }
+
+    // Drive a realistic multi-tool + prose turn: read a real source file, run bash output, then stream prose.
+    let cwd = mu_testutil::tmp();
+    let sample_src = include_str!("../../crates/mu-base/src/wire.rs");
+    std::fs::write(cwd.path().join("wire.rs"), &sample_src[..sample_src.floor_char_boundary(8000)]).unwrap();
+
+    let read_sse = tool_use_body("t_read", "read", &json!({"path": "wire.rs"}));
+    let bash_sse = tool_use_body(
+        "t_bash",
+        "bash",
+        &json!({"command": "for i in $(seq 1 30); do echo \"test wire::case_$i ... ok\"; done"}),
+    );
+    let prose = include_str!("../../DESIGN.md");
+    let reply_text = &prose[..prose.floor_char_boundary(6000.min(prose.len()))];
+    let mut prose_sse = String::from(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m3\"}}\n\n\
+         event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    );
+    // Stream ~10-byte token deltas (typical LLM SSE chunk size).
+    let mut pos = 0;
+    while pos < reply_text.len() {
+        let mut end = (pos + 10).min(reply_text.len());
+        while end < reply_text.len() && !reply_text.is_char_boundary(end) {
+            end += 1;
+        }
+        let delta = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": &reply_text[pos..end]}});
+        prose_sse.push_str(&format!("event: content_block_delta\ndata: {delta}\n\n"));
+        pos = end;
+    }
+    prose_sse.push_str(
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+         event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":1200}}\n\n\
+         event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    let home = home_with_key(&serve(vec![sse(&read_sse), sse(&bash_sse), sse(&prose_sse)]));
+    let agent = Agent::start(&home, &cwd, &[]);
+
+    let rt = mu_base::runtime::current_thread_runtime().unwrap();
+    rt.block_on(async {
+        let plain_bytes = Arc::new(AtomicUsize::new(0));
+        let comp_bytes = Arc::new(AtomicUsize::new(0));
+
+        // Connect two identical Observe clients (one plain, one deflate-v1) plus a Control client to drive the turn.
+        let (pr, pw) = tokio::net::UnixStream::connect(&agent.socket).await.unwrap().into_split();
+        let mut plain_in = WireReader::new(CountRead { inner: pr, bytes: plain_bytes.clone() }, 4 * 1024 * 1024);
+        let mut plain_out = WireWriter::new(pw);
+        plain_out
+            .send_line(&ClientLine::Hello {
+                wire: WIRE,
+                min_wire: Some(MIN_WIRE),
+                version: "test".into(),
+                reconnect: false,
+                host: "plain".into(),
+                client: "plain-c".into(),
+                take: false,
+                role: Role::Observe,
+                attend: false,
+                host_only: false,
+                history: History::All,
+                snapshot: false,
+                history_checkpoint: None,
+                codec: None,
+            })
+            .await
+            .unwrap();
+        let ReadFrame::Value(ph) = plain_in.next_frame().await.unwrap() else { panic!("plain hello") };
+        assert!(ph["hello"].get("codec").is_none(), "plain client must not receive codec: {ph}");
+        loop {
+            let ReadFrame::Value(v) = plain_in.next_frame().await.unwrap() else { panic!("plain catchup") };
+            if caught_up(&v) {
+                break;
+            }
+        }
+
+        let (cr, cw) = tokio::net::UnixStream::connect(&agent.socket).await.unwrap().into_split();
+        let mut comp_in = WireReader::new(CountRead { inner: cr, bytes: comp_bytes.clone() }, 4 * 1024 * 1024);
+        let mut comp_out = WireWriter::new(cw);
+        comp_out
+            .send_line(&ClientLine::Hello {
+                wire: WIRE,
+                min_wire: Some(MIN_WIRE),
+                version: "test".into(),
+                reconnect: false,
+                host: "comp".into(),
+                client: "comp-c".into(),
+                take: false,
+                role: Role::Observe,
+                attend: false,
+                host_only: false,
+                history: History::All,
+                snapshot: false,
+                history_checkpoint: None,
+                codec: Some(CODEC_V1.into()),
+            })
+            .await
+            .unwrap();
+        let ReadFrame::Value(ch) = comp_in.next_frame().await.unwrap() else { panic!("comp hello") };
+        assert_eq!(ch["hello"]["codec"], json!(CODEC_V1), "compressed client negotiates deflate-v1: {ch}");
+        comp_in.enable_deflate_v1(Direction::AgentToClient);
+        comp_out.enable_deflate_v1();
+        loop {
+            let ReadFrame::Value(v) = comp_in.next_frame().await.unwrap() else { panic!("comp catchup") };
+            if caught_up(&v) {
+                break;
+            }
+        }
+
+        let (dr, dw) = tokio::net::UnixStream::connect(&agent.socket).await.unwrap().into_split();
+        let mut ctrl_in = WireReader::new(dr, 4 * 1024 * 1024);
+        let mut ctrl_out = WireWriter::new(dw);
+        ctrl_out
+            .send_line(&ClientLine::Hello {
+                wire: WIRE,
+                min_wire: Some(MIN_WIRE),
+                version: "test".into(),
+                reconnect: false,
+                host: "ctrl".into(),
+                client: "ctrl-c".into(),
+                take: false,
+                role: Role::Control,
+                attend: true,
+                host_only: false,
+                history: History::None,
+                snapshot: false,
+                history_checkpoint: None,
+                codec: Some(CODEC_V1.into()),
+            })
+            .await
+            .unwrap();
+        let ReadFrame::Value(dh) = ctrl_in.next_frame().await.unwrap() else { panic!("ctrl hello") };
+        assert_eq!(dh["hello"]["codec"], json!(CODEC_V1));
+        ctrl_in.enable_deflate_v1(Direction::AgentToClient);
+        ctrl_out.enable_deflate_v1();
+        loop {
+            let ReadFrame::Value(v) = ctrl_in.next_frame().await.unwrap() else { panic!("ctrl catchup") };
+            if caught_up(&v) {
+                break;
+            }
+        }
+
+        // Reset counters after all three clients are attached, then drive the turn over the compressed control link.
+        plain_bytes.store(0, Ordering::Relaxed);
+        comp_bytes.store(0, Ordering::Relaxed);
+        ctrl_out
+            .send_client_line(&ClientLine::Command(WireCommand::Command(AgentCommand::Prompt(
+                "read wire.rs, run tests, and explain the design".into(),
+            ))))
+            .await
+            .unwrap();
+
+        let (mut plain_text, mut comp_text) = (String::new(), String::new());
+        let (mut plain_tool_ends, mut comp_tool_ends) = (Vec::new(), Vec::new());
+        let (mut plain_done, mut comp_done) = (false, false);
+        while !plain_done || !comp_done {
+            tokio::select! {
+                f = plain_in.next_frame(), if !plain_done => {
+                    let ReadFrame::Value(v) = f.unwrap() else { panic!("plain eof") };
+                    if let Some(t) = v["event"]["Event"]["Text"].as_str() {
+                        plain_text.push_str(t);
+                    }
+                    if let Some(te) = v["event"]["Event"].get("ToolEnd") {
+                        plain_tool_ends.push(te.clone());
+                    }
+                    if event_is(&v, "TurnEnd") {
+                        plain_done = true;
+                    }
+                }
+                f = comp_in.next_frame(), if !comp_done => {
+                    let ReadFrame::Value(v) = f.unwrap() else { panic!("comp eof") };
+                    if let Some(t) = v["event"]["Event"]["Text"].as_str() {
+                        comp_text.push_str(t);
+                    }
+                    if let Some(te) = v["event"]["Event"].get("ToolEnd") {
+                        comp_tool_ends.push(te.clone());
+                    }
+                    if event_is(&v, "TurnEnd") {
+                        comp_done = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(comp_text, plain_text);
+        assert_eq!(comp_text, reply_text);
+        assert_eq!(comp_tool_ends.len(), 2);
+        assert_eq!(comp_tool_ends, plain_tool_ends);
+        let p = plain_bytes.load(Ordering::Relaxed);
+        let c = comp_bytes.load(Ordering::Relaxed);
+        let reduction = 1.0 - (c as f64 / p as f64);
+        assert!(
+            reduction >= 0.80,
+            "expected >= 80% wire byte reduction on real multi-tool + prose agent turn: {:.1}% ({c} B vs plain {p} B)",
+            reduction * 100.0
+        );
+
+        // Also verify a wire-53 client offering codec stays on plain JSON lines.
+        let (lr, lw) = tokio::net::UnixStream::connect(&agent.socket).await.unwrap().into_split();
+        let mut leg_in = WireReader::new(lr, 4 * 1024 * 1024);
+        let mut leg_out = WireWriter::new(lw);
+        leg_out
+            .send_line(&ClientLine::Hello {
+                wire: WIRE - 1,
+                min_wire: Some(MIN_WIRE),
+                version: "old".into(),
+                reconnect: false,
+                host: "old".into(),
+                client: "old-c".into(),
+                take: false,
+                role: Role::Observe,
+                attend: false,
+                host_only: false,
+                history: History::None,
+                snapshot: false,
+                history_checkpoint: None,
+                codec: Some(CODEC_V1.into()),
+            })
+            .await
+            .unwrap();
+        let ReadFrame::Value(lh) = leg_in.next_frame().await.unwrap() else { panic!("legacy hello") };
+        let Ok(AgentLine::Hello { wire, codec, .. }) = serde_json::from_value(lh) else { panic!("not hello") };
+        assert_eq!(wire, WIRE - 1);
+        assert_eq!(codec, None);
+    });
 }

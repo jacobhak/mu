@@ -753,3 +753,153 @@ fn the_mobile_agent_list_is_one_object_with_only_what_a_row_shows() {
         .collect();
     assert_eq!(ordinary, [json!("idle"), json!("locked"), json!("jobs")]);
 }
+
+#[test]
+fn deflate_v1_negotiates_and_compresses_host_calls() {
+    use base64::Engine as _;
+    use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
+    use mu_base::wire::{AgentLine, CODEC_V1, ClientLine, History, MIN_WIRE, Role, WIRE};
+    use std::pin::Pin;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct CountRead<R> {
+        inner: R,
+        bytes: Arc<AtomicUsize>,
+    }
+    impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let p = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(p, Poll::Ready(Ok(()))) {
+                self.bytes.fetch_add(buf.filled().len() - before, Ordering::Relaxed);
+            }
+            p
+        }
+    }
+
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let sample = cwd.path().join("wire.rs");
+    let full = include_str!("../../crates/mu-base/src/wire.rs");
+    let body = &full[..full.floor_char_boundary(16_000.min(full.len()))];
+    std::fs::write(&sample, body).unwrap();
+
+    let rt = mu_base::runtime::current_thread_runtime().unwrap();
+    rt.block_on(async {
+        let run_host = |offer_codec: Option<&str>| {
+            let home_path = home.path().to_path_buf();
+            let cwd_path = cwd.path().to_path_buf();
+            let sample_path = sample.clone();
+            let offer = offer_codec.map(str::to_owned);
+            async move {
+                let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mu"))
+                    .args(["host", "--stdio"])
+                    .current_dir(&cwd_path)
+                    .env("MU_HOME", &home_path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let bytes = Arc::new(AtomicUsize::new(0));
+                let mut writer = WireWriter::new(child.stdin.take().unwrap());
+                let mut reader = WireReader::new(
+                    CountRead { inner: child.stdout.take().unwrap(), bytes: bytes.clone() },
+                    4 * 1024 * 1024,
+                );
+                writer
+                    .send_line(&ClientLine::Hello {
+                        wire: WIRE,
+                        min_wire: Some(MIN_WIRE),
+                        version: "test".into(),
+                        reconnect: false,
+                        host: "test".into(),
+                        client: "c".into(),
+                        take: false,
+                        role: Role::Control,
+                        attend: false,
+                        host_only: true,
+                        history: History::None,
+                        snapshot: false,
+                        history_checkpoint: None,
+                        codec: offer.clone(),
+                    })
+                    .await
+                    .unwrap();
+                let ReadFrame::Value(h) = reader.next_frame().await.unwrap() else { panic!("no host hello") };
+                let Ok(AgentLine::Hello { codec, .. }) = serde_json::from_value(h) else { panic!("not hello") };
+                assert_eq!(codec, offer);
+                if codec.as_deref() == Some(CODEC_V1) {
+                    writer.enable_deflate_v1();
+                    reader.enable_deflate_v1(Direction::AgentToClient);
+                }
+
+                // Measure post-hello RPC traffic across a real read_bytes call and a JSON-heavy models listing.
+                bytes.store(0, Ordering::Relaxed);
+                writer
+                    .send_client_line(&ClientLine::Host {
+                        id: 1,
+                        call: "read_bytes".into(),
+                        args: json!({"path": sample_path.to_string_lossy(), "max": 65536}),
+                    })
+                    .await
+                    .unwrap();
+                let ReadFrame::Value(r) = reader.next_frame().await.unwrap() else { panic!("no reply") };
+                let Ok(AgentLine::HostReply { id: 1, result: Ok(val) }) = serde_json::from_value(r) else {
+                    panic!("expected ok host reply");
+                };
+                let b64 = val["data_b64"].as_str().unwrap();
+                let decoded = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+                assert_eq!(decoded, body.as_bytes());
+                let read_bytes_wire = bytes.load(Ordering::Relaxed);
+
+                writer
+                    .send_client_line(&ClientLine::Host { id: 2, call: "model_rows".into(), args: Value::Null })
+                    .await
+                    .unwrap();
+                let ReadFrame::Value(r2) = reader.next_frame().await.unwrap() else { panic!("no model_rows reply") };
+                let Ok(AgentLine::HostReply { id: 2, result: Ok(models_val) }) = serde_json::from_value(r2) else {
+                    panic!("expected ok model_rows reply");
+                };
+                writer
+                    .send_client_line(&ClientLine::Host { id: 3, call: "key_rows".into(), args: Value::Null })
+                    .await
+                    .unwrap();
+                let ReadFrame::Value(r3) = reader.next_frame().await.unwrap() else { panic!("no key_rows reply") };
+                let Ok(AgentLine::HostReply { id: 3, result: Ok(keys_val) }) = serde_json::from_value(r3) else {
+                    panic!("expected ok key_rows reply");
+                };
+                let total_wire = bytes.load(Ordering::Relaxed);
+
+                writer.send_client_line(&ClientLine::Detach).await.unwrap();
+                let status = child.wait().await.unwrap();
+                assert!(status.success());
+                (read_bytes_wire, total_wire, models_val, keys_val)
+            }
+        };
+
+        let (plain_read, plain_total, plain_models, plain_keys) = run_host(None).await;
+        let (comp_read, comp_total, comp_models, comp_keys) = run_host(Some(CODEC_V1)).await;
+        assert_eq!(comp_models, plain_models);
+        assert_eq!(comp_keys, plain_keys);
+        let read_red = 1.0 - (comp_read as f64 / plain_read as f64);
+        assert!(
+            read_red >= 0.70,
+            "expected >= 70% wire reduction on single 16KB source read_bytes, got {:.1}% ({comp_read} B vs plain {plain_read} B)",
+            read_red * 100.0
+        );
+        let total_red = 1.0 - (comp_total as f64 / plain_total as f64);
+        assert!(
+            total_red >= 0.70,
+            "expected >= 70% combined host RPC wire reduction, got {:.1}% ({comp_total} B vs plain {plain_total} B)",
+            total_red * 100.0
+        );
+    });
+}

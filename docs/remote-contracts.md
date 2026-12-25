@@ -22,17 +22,19 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 53 | - |
+| - | wire | 54 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":53,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":54,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
-**The wire** is the protocol between an attached UI and its agent (`WireCommand`, `WireEvent`, the host calls). It is internal to mu and changes with every release that touches it. `wire` goes up on every additive change, so a capability is told by the number; `min_wire` (the oldest wire a build still speaks) goes up only for a change an older peer cannot ignore. Two ends settle on the highest wire both speak: with each side's range `min_wire..=wire`, the connection runs at `min(agent wire, client wire)` when `max(agent min_wire, client min_wire)` is not above it, and is refused otherwise. A peer that does not say `min_wire` (wire 26) speaks its `wire` only. A reader skips a line, event or command variant it does not know, and ignores fields it does not know. A transport carries it opaquely, line by line, and must not parse or buffer it. Only the first line of each side is stable:
+**The wire** is the protocol between an attached UI and its agent (`WireCommand`, `WireEvent`, the host calls). It is internal to mu and changes with every release that touches it. `wire` goes up on every additive change, so a capability is told by the number; `min_wire` (the oldest wire a build still speaks) goes up only for a change an older peer cannot ignore. Two ends settle on the highest wire both speak: with each side's range `min_wire..=wire`, the connection runs at `min(agent wire, client wire)` when `max(agent min_wire, client min_wire)` is not above it, and is refused otherwise. A peer that does not say `min_wire` (wire 26) speaks its `wire` only. A reader skips a line, event or command variant it does not know, and ignores fields it does not know. A transport carries it opaquely as a binary-clean pipe (starting as plain JSON lines, and optionally switching to compressed binary frames after the hello) and must not parse or buffer it. Only the first line of each side is stable:
 
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
+
+Wire 54 adds optional post-hello stream compression (`codec: "deflate-v1"` on `ClientLine::Hello` and `AgentLine::Hello`): after the plain-JSON hello line, peers that agree on `deflate-v1` switch both directions to structural compact framing over continuous RFC 7692 raw deflate with a shared preset dictionary. Older peers omit `codec` and stay on plain JSON lines.
 
 Wire 53 adds session lifecycle: whether a conversation is Active or Archived, independent of any process.
 
@@ -119,7 +121,7 @@ Connection objects in `client` and `clients` may include the attach hello's `cli
 
 `mu --attach COMMAND [--state-key PATH]` runs the usual terminal UI as the client of an agent over the pipe `COMMAND` gives. `COMMAND` runs under `/bin/sh -c`; its stdin and stdout are the stream, and each stderr line shows as a notice (before the first hello they are kept as the error text, so the program's diagnostics reach the user). mu waits 30 s for the agent's hello. When the command exits, mu says `connection lost; reconnecting` and runs it again immediately, then after 1 s, 2 s, 4 s … up to 30 s; the conversation is repainted from the agent's catch-up. `--state-key` is the SSH ed25519 private key that unlocks a sealed agent (`~/.ssh/id_ed25519` by default).
 
-**The stream is plain JSON lines.** mu does not encrypt it, so it is as private as `COMMAND`'s transport: ssh or `kubectl exec` hides it from the network, but a proxy or anything else in the path sees all of it, including a key saved with `/login`, a ChatGPT or MCP sign-in address pasted into the client, and the data key that unlocks a sealed agent.
+**mu does not encrypt the stream** (plain JSON lines, or deflate-compressed frames when negotiated), so it is as private as `COMMAND`'s transport: ssh or `kubectl exec` hides it from the network, but a proxy or anything else in the path sees all of it, including a key saved with `/login`, a ChatGPT or MCP sign-in address pasted into the client, and the data key that unlocks a sealed agent.
 
 ## D. Session sources (contract 2)
 

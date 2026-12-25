@@ -361,6 +361,7 @@ mod tests {
                             min_wire: Some(MIN_WIRE),
                             version: "t".into(),
                             host: serde_json::json!({}),
+                            codec: None,
                         };
                         let _ = send(to_line(&hello)).await;
                         if agent.is_none() {

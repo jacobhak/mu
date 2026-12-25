@@ -887,6 +887,7 @@ mod tests {
                             min_wire: Some(MIN_WIRE),
                             version: "t".into(),
                             host: json!({}),
+                            codec: None,
                         };
                         let _ = send(to_line(&hello)).await;
                         if role == Role::Control && !host_only {
