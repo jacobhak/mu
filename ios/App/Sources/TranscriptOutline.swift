@@ -60,7 +60,7 @@ struct OutlineItem: Equatable {
     enum Kind: Equatable {
         case group(Heading)
         case backgroundJobs(String)
-        case liveJob(String, Double?)
+        case liveJob(String, Double?, command: Bool)
         case row
         case thought
     }
@@ -96,7 +96,9 @@ struct Outline {
         for item in items[historyCount...] { index.removeValue(forKey: item.key) }
         items.removeSubrange(historyCount...)
         let commands = jobs.filter { !$0.isSubagent }
-        if !commands.isEmpty {
+        if commands.count == 1, let job = commands.first {
+            appendJob(job, depth: depth, folds: folds, ancestors: [], command: true)
+        } else if !commands.isEmpty {
             let key = Self.backgroundJobsKey
             let running = commands.count { $0.state == "running" }
             let queued = commands.count - running
@@ -109,18 +111,17 @@ struct Outline {
                 key: key, kind: .backgroundJobs(title), own: [], rows: [], all: [], ancestors: [],
                 indent: 0, open: open, required: false))
             if open {
-                for job in commands { appendJob(job, depth: depth, folds: folds, ancestors: [key]) }
+                for job in commands { appendJob(job, depth: depth, folds: folds, ancestors: [key], command: true) }
             }
         }
-        for job in jobs where job.isSubagent { appendJob(job, depth: depth, folds: folds, ancestors: []) }
+        for job in jobs where job.isSubagent { appendJob(job, depth: depth, folds: folds, ancestors: [], command: false) }
     }
 
-    private mutating func appendJob(_ job: JobDetail, depth: FoldDepth, folds: [String: Bool], ancestors: [String]) {
+    private mutating func appendJob(_ job: JobDetail, depth: FoldDepth, folds: [String: Bool], ancestors: [String], command: Bool) {
         let key = "live:\(job.started):\(job.name)"
         let title = [job.name, job.state.capitalized, job.model, job.tools == 0 ? "" : "\(job.tools) tools"]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         let open = folds[key] ?? (depth == .expanded)
-        let command = !ancestors.isEmpty
         var text = ""
         if !command || open {
             let tail = job.tail.suffix(open ? job.tail.count : 3)
@@ -132,7 +133,7 @@ struct Outline {
                       startedMs: job.startedMs, durationMs: job.durationMs)
         index[key] = items.count
         items.append(OutlineItem(
-            key: key, kind: .liveJob(title, job.cost), own: [], rows: [row], all: [], ancestors: ancestors,
+            key: key, kind: .liveJob(title, job.cost, command: command), own: [], rows: [row], all: [], ancestors: ancestors,
             indent: ancestors.count, open: command || job.tail.count > 3 || text.count > 120 ? open : nil, required: false))
     }
 }
