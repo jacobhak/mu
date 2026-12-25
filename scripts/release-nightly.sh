@@ -70,6 +70,10 @@ case "$1" in
     shopt -s nullglob
     assets=(dist/*.tar.gz dist/*.ipa dist/SHA256SUMS)
     shopt -u nullglob
+    if [ -f dist/mu-ios-unsigned.ipa ]; then
+      "$(dirname "$0")/ios-altstore-source.sh" generate "$sha" "$tag" dist/mu-ios-unsigned.ipa dist/altstore-source.json
+      assets+=(dist/altstore-source.json)
+    fi
     gh release upload "$tag" "${assets[@]}" --clobber
     gh release edit "$tag" --draft=false
     ;;
