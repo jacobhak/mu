@@ -30,7 +30,13 @@ staged="$tmp/Payload/MuSpike.app"
 mkdir -p "$tmp/Payload"
 ditto "$app" "$staged"
 
+read -r ios_version ios_build < <(cd "$root" && "$root/scripts/ios-altstore-source.sh" version "${GITHUB_REF_NAME:-}" HEAD)
+plutil -replace CFBundleShortVersionString -string "$ios_version" "$staged/Info.plist"
+plutil -replace CFBundleVersion -string "$ios_build" "$staged/Info.plist"
+
 [ ! -e "$staged/_CodeSignature" ] || { echo "package-ios: unexpected _CodeSignature in unsigned bundle" >&2; exit 1; }
+[ "$(plutil -extract CFBundleShortVersionString raw "$staged/Info.plist")" = "$ios_version" ] || { echo "package-ios: failed to set CFBundleShortVersionString" >&2; exit 1; }
+[ "$(plutil -extract CFBundleVersion raw "$staged/Info.plist")" = "$ios_build" ] || { echo "package-ios: failed to set CFBundleVersion" >&2; exit 1; }
 icon=$(plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$staged/Info.plist")
 [[ $icon == AppIcon && -s "$staged/Assets.car" ]] || { echo "package-ios: missing mu app icon" >&2; exit 1; }
 file "$staged/MuSpike" | grep -q 'arm64' || { echo "package-ios: MuSpike is not arm64" >&2; exit 1; }
