@@ -19,6 +19,13 @@
 			remoteGlobalIDString = A00000000000000000000050;
 			remoteInfo = MuSpike;
 		};
+		A00000000000000000000207 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000070 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A00000000000000000000050;
+			remoteInfo = MuSpike;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
@@ -28,11 +35,13 @@
 		A00000000000000000000013 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A00000000000000000000014 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		A00000000000000000000101 /* MuSpikeUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MuSpikeUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000201 /* MuSpikeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MuSpikeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		A00000000000000000000020 /* Sources */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Sources; sourceTree = "<group>"; };
 		A00000000000000000000102 /* UITests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = UITests; sourceTree = "<group>"; };
+		A00000000000000000000202 /* UnitTests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = UnitTests; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -50,6 +59,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A00000000000000000000204 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -59,6 +75,7 @@
 				A00000000000000000000041 /* App */,
 				A00000000000000000000014 /* Debug.xcconfig */,
 				A00000000000000000000102 /* UITests */,
+				A00000000000000000000202 /* UnitTests */,
 				A00000000000000000000010 /* mu_ios_spike.swift */,
 				A00000000000000000000042 /* Products */,
 			);
@@ -79,6 +96,7 @@
 			children = (
 				A00000000000000000000011 /* MuSpike.app */,
 				A00000000000000000000101 /* MuSpikeUITests.xctest */,
+				A00000000000000000000201 /* MuSpikeTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -126,6 +144,26 @@
 			productReference = A00000000000000000000101 /* MuSpikeUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		A00000000000000000000208 /* MuSpikeTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000209 /* Build configuration list for PBXNativeTarget "MuSpikeTests" */;
+			buildPhases = (
+				A00000000000000000000203 /* Sources */,
+				A00000000000000000000204 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A00000000000000000000206 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				A00000000000000000000202 /* UnitTests */,
+			);
+			name = MuSpikeTests;
+			productName = MuSpikeTests;
+			productReference = A00000000000000000000201 /* MuSpikeTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -136,6 +174,9 @@
 				LastUpgradeCheck = 2730;
 				TargetAttributes = {
 					A00000000000000000000108 = {
+						TestTargetID = A00000000000000000000050;
+					};
+					A00000000000000000000208 = {
 						TestTargetID = A00000000000000000000050;
 					};
 				};
@@ -155,6 +196,7 @@
 			targets = (
 				A00000000000000000000050 /* MuSpike */,
 				A00000000000000000000108 /* MuSpikeUITests */,
+				A00000000000000000000208 /* MuSpikeTests */,
 			);
 		};
 /* End PBXProject section */
@@ -186,6 +228,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A00000000000000000000203 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -193,6 +242,11 @@
 			isa = PBXTargetDependency;
 			target = A00000000000000000000050 /* MuSpike */;
 			targetProxy = A00000000000000000000107 /* PBXContainerItemProxy */;
+		};
+		A00000000000000000000206 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A00000000000000000000050 /* MuSpike */;
+			targetProxy = A00000000000000000000207 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -350,6 +404,42 @@
 			};
 			name = Release;
 		};
+		A00000000000000000000210 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.mu.spike.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/build/generated";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MuSpike.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MuSpike";
+			};
+			name = Debug;
+		};
+		A00000000000000000000211 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				"CODE_SIGNING_ALLOWED[sdk=iphoneos*]" = NO;
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.mu.spike.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/build/generated";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MuSpike.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MuSpike";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -376,6 +466,15 @@
 			buildConfigurations = (
 				A00000000000000000000110 /* Debug */,
 				A00000000000000000000111 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A00000000000000000000209 /* Build configuration list for PBXNativeTarget "MuSpikeTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A00000000000000000000210 /* Debug */,
+				A00000000000000000000211 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

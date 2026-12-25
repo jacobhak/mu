@@ -4,11 +4,11 @@ cd "$(dirname "$0")/.."
 cache_helper=$PWD/../scripts/ci-mac-target.sh
 if [[ -z ${MU_TEST_BINARY:-} ]]; then
     if [[ -n ${OFFLOAD_JOB_DIR:-} && -x $cache_helper ]]; then
-        "$cache_helper" restore || true
+        "$cache_helper" restore mu || true
     fi
     cargo build --locked --manifest-path ../Cargo.toml --bin mu --test integration
     if [[ -n ${OFFLOAD_JOB_DIR:-} && -x $cache_helper ]]; then
-        "$cache_helper" save || true
+        "$cache_helper" save mu || true
     fi
     export MU_TEST_BINARY="$PWD/../target/debug/mu"
 fi

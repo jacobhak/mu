@@ -54,7 +54,9 @@ ${icon:+  <key>CFBundleIconFile</key><string>$icon</string>}
 PLIST
     stage_gateways "$root" "$app/Contents/Resources/mu-gateways"
     codesign --force --deep -s - "$app"
-    tar -C "$root/dist" -czf "$root/dist/mu-gui-darwin-arm64.tar.gz" mu.app
+    if [ "${MU_PACKAGE_NO_TAR:-0}" != "1" ]; then
+      tar -C "$root/dist" -czf "$root/dist/mu-gui-darwin-arm64.tar.gz" mu.app
+    fi
     echo "dist/mu.app"
     ;;
   Linux/x86_64)

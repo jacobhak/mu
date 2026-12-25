@@ -177,6 +177,26 @@ final class InspectionUsageController: UIViewController, UITableViewDataSource, 
         }
     }
 
+    #if DEBUG
+    var smokeSummary: UsageSummary? { summary }
+    var smokeRowLabels: [String] {
+        sections.map { row in
+            switch row {
+            case .notice(let text): return "notice:\(text)"
+            case .limitsHeader: return "Account limits"
+            case .account(let account): return "\(account.provider) · \(account.plan ?? "")"
+            case .empty(let text): return "empty:\(text)"
+            case .costSummary: return "Estimated cost"
+            case .tokenSummary: return "Total tokens"
+            case .chart(let u, let metric):
+                let cadence = u.range == .hours24 ? "Hourly" : "Daily"
+                return metric == .cost ? "\(cadence) cost (USD) · UTC" : "\(cadence) tokens (millions) · UTC"
+            case .modelTable: return "By model"
+            }
+        }
+    }
+    #endif
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         becomeFirstResponder()

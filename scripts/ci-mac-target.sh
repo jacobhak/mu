@@ -3,14 +3,15 @@
 # never in the snapshot. For ios-derived, Build/Products is stripped so stale products never cross commits.
 set -u -o pipefail
 
-usage() { printf 'usage: %s restore|save [ios|ios-derived]\n' "$0" >&2; exit 2; }
+usage() { printf 'usage: %s restore|save [mu|ios|ios-derived]\n' "$0" >&2; exit 2; }
 case ${1:-} in
   restore|save) action=$1 ;;
   *) usage ;;
 esac
 case ${2:-} in
   '') kind=target subdir=target cache_name=.mu-pr-target-v1 max_gib=20 ;;
-  ios) kind=ios subdir=ios/rust/target cache_name=.mu-pr-ios-target-v1 max_gib=4 ;;
+  mu) kind=mu subdir=target cache_name=.mu-pr-mu-target-v1 max_gib=12 ;;
+  ios) kind=ios subdir=ios/rust/target cache_name=.mu-pr-ios-target-v1 max_gib=8 ;;
   ios-derived) kind=ios-derived subdir=ios/build/uitest-derived cache_name=.mu-pr-ios-derived-v1 max_gib=6 ;;
   *) usage ;;
 esac

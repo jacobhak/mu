@@ -939,9 +939,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     #if DEBUG
     /// UI tests cannot drive the system photo picker: this puts a picture through the same attachment path.
-    private func seedAttachment(wide: Bool) {
+    func seedAttachment(wide: Bool, large: Bool = ProcessInfo.processInfo.arguments.contains("-MuLargeAttachment")) {
         let size = wide ? CGSize(width: 1400, height: 600) : CGSize(width: 1200, height: 800)
-        let large = ProcessInfo.processInfo.arguments.contains("-MuLargeAttachment")
         let tile = large ? 5 : 200
         let columns = Int(size.width) / tile
         let rows = Int(size.height) / tile
@@ -2682,8 +2681,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard scrollView === table else { return }
         latest.isHidden = visibleTranscriptHeight < 100 || distanceFromLatest < 80
         for case let presentation as PresentationCell in table.visibleCells { presentation.loadVisible() }
+        if table.isDragging || table.isDecelerating {
+            maybePreloadEarlier()
+        }
+    }
+
+    private func maybePreloadEarlier() {
         // Re-arm only after insertion, so layout alone cannot walk through the entire session.
-        guard let start = pagingStart, !loadingEarlier, table.isDragging || table.isDecelerating,
+        guard let start = pagingStart, !loadingEarlier,
               table.contentOffset.y < start, table.contentOffset.y + table.adjustedContentInset.top <= 1.5 * visibleTranscriptHeight else { return }
         pagingStart = nil
         loadEarlier()
@@ -4151,6 +4156,19 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     func smokeSubmit() { submit() }
+    func smokeDetach() { detach() }
+    func smokeComposerMenu() -> [UIMenuElement] { composerMenu() }
+    func smokeCycleDepth() { cycleDepth() }
+    func smokeToggleShowThinking() { toggleShowThinking() }
+    func smokeOpenFind() { openFind() }
+    func smokeBeginSelecting() { beginSelecting() }
+    func smokeScrollTop() { scrollTop() }
+    func smokeScrollBottom() { scrollBottom() }
+    func smokeSimulateScrollTowardsTop(to y: CGFloat) {
+        scrollViewWillBeginDragging(table)
+        table.contentOffset = CGPoint(x: 0, y: y)
+        maybePreloadEarlier()
+    }
 
     func smokeAttachImage() {
         guard var next = snap, let data = UIImage(systemName: "iphone")?.pngData() else { return }
