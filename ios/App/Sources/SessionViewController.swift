@@ -1470,7 +1470,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             table.layoutIfNeeded()
             let path = IndexPath(row: at, section: 0)
             let visibleBottom = table.bounds.maxY - table.adjustedContentInset.bottom
-            let delegate: Bool = if case .liveJob = old[at].kind { old[at].ancestors.isEmpty } else { false }
+            let delegate: Bool = if case .liveJob(_, _, let command) = old[at].kind { !command } else { false }
             // Make room for the first revealed line if the disclosure was at the bottom of the viewport.
             if delegate || table.rectForRow(at: path).minY + 72 > visibleBottom {
                 table.scrollToRow(at: path, at: .top, animated: false)
@@ -3245,10 +3245,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             case .backgroundJobs(let title):
                 row.role = "job"
                 disclosure = Disclosure(title: title, open: item.open == true, identifier: "backgroundJobsToggle", compact: true)
-            case .liveJob(let title, let cost):
+            case .liveJob(let title, let cost, let command):
                 jobCost = cost
                 if let open = item.open {
-                    disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle", compact: !item.ancestors.isEmpty)
+                    disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle", compact: command)
                 } else if row.text != title {
                     jobTitle = title
                 }
@@ -3469,7 +3469,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         items.filter { selected.contains($0.key) }.map { item in
             if case .group(let heading) = item.kind { return heading.summary }
             switch item.kind {
-            case .backgroundJobs(let title), .liveJob(let title, _): return title
+            case .backgroundJobs(let title), .liveJob(let title, _, _): return title
             default: break
             }
             let text = item.rows.map(\.plainText).joined(separator: "\n\n")
@@ -3905,6 +3905,17 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
               let opened = outline.index[first], items[opened].rows.first?.text.hasSuffix("step 2") == true,
               items[opened].open == true, let closed = outline.index[second], items[closed].open == false else {
             return "Job streaming changed the reader's folds"
+        }
+        next.jobDetails = [next.jobDetails[1]]
+        apply(next, change: .between(rows, next.rows))
+        guard outline.index[summary] == nil, let solo = outline.index[second],
+              items[solo].indent == 0, items[solo].open == false else {
+            return "Single background job kept the group wrapper"
+        }
+        toggleFold(second)
+        guard let soloOpen = outline.index[second], items[soloOpen].open == true,
+              items[soloOpen].rows.first?.text.contains("$ make 2") == true else {
+            return "Single background job did not open directly"
         }
         let workRows = [
             Row(role: "tool", text: "", tool: ToolRun(

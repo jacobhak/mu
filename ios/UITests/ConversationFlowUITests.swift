@@ -241,13 +241,13 @@ final class ConversationFlowArtifactsUITests: ConversationFlowTestCase {
         app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
         app.launch()
         let transcript = app.tables["transcript"]
-        let summary = transcript.buttons["backgroundJobsToggle"]
+        let card = transcript.buttons["liveJobToggle"]
         let job = transcript.staticTexts.matching(NSPredicate(
             format: "identifier == 'liveJobElapsed' AND label CONTAINS 'dev-server'"
         )).firstMatch
-        XCTAssertTrue(summary.appears(timeout: 20))
-        reveal(summary, in: transcript, olderFirst: false)
-        summary.tap()
+        XCTAssertTrue(card.appears(timeout: 20))
+        XCTAssertFalse(transcript.buttons["backgroundJobsToggle"].exists)
+        reveal(card, in: transcript, olderFirst: false)
         XCTAssertTrue(job.waitForExistence(timeout: 10))
         XCTAssertFalse((job.value as? String ?? "").contains("Estimated"))
         XCTAssertTrue(app.buttons["interrupt"].isHittable)
@@ -599,12 +599,13 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         let summary = table.buttons["backgroundJobsToggle"]
         let card = table.buttons["liveJobToggle"]
         let output = table.textViews["transcriptJobOutput"]
-        XCTAssertTrue(summary.appears(timeout: 20))
-        reveal(summary, in: table, olderFirst: false)
-        summary.tap()
+        XCTAssertTrue(card.appears(timeout: 20))
+        XCTAssertFalse(summary.exists)
         reveal(card, in: table, olderFirst: false)
         XCTAssertTrue(card.label.contains("dev-server"))
+        XCTAssertEqual(card.value as? String, "collapsed")
         XCTAssertFalse(output.exists)
+        shot("34-live-job-collapsed")
         card.tap()
         XCTAssertEqual(card.value as? String, "expanded")
         XCTAssertTrue(output.appears(timeout: 5))
@@ -615,7 +616,7 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         shot("34-live-job")
         cycleDetail(keyboard: true)
         app.typeKey(.downArrow, modifierFlags: [.command, .control])
-        XCTAssertEqual(summary.value as? String, "expanded")
+        XCTAssertFalse(summary.exists)
         XCTAssertEqual(card.value as? String, "collapsed")
         XCTAssertFalse(output.exists)
         cycleDetail(keyboard: true)
@@ -624,8 +625,9 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         XCTAssertTrue(output.exists)
         cycleDetail(keyboard: true)
         app.typeKey(.downArrow, modifierFlags: [.command, .control])
-        XCTAssertEqual(summary.value as? String, "collapsed")
-        XCTAssertFalse(card.exists)
+        XCTAssertFalse(summary.exists)
+        XCTAssertEqual(card.value as? String, "collapsed")
+        XCTAssertFalse(output.exists)
     }
 
     func testFourBackgroundJobsStayCompact() {
