@@ -100,8 +100,8 @@ cat > "$tmp/bin/offload" <<'SH'
 #!/usr/bin/env bash
 set -eu
 [ "${DOWN:-0}" = 0 ] || exit 1
-[ "$1 $2 $3" = 'run --arch amd64' ]
-shift 3
+[ "$1 $2 $3 $4 $5" = 'run --os linux --arch amd64' ] || { echo "unexpected offload arguments: $*" >&2; exit 1; }
+shift 5
 while [ "$1" = --fetch ]; do touch "fetched-${2##*/}"; shift 2; done
 [ "$1" = -- ]; shift
 test ! -e target/maint-contracts/stale || test ! -f fetched-maint-contracts

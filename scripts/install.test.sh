@@ -110,4 +110,33 @@ rm -f "$tmp/home/bin/omp"
 if out=$(MU_HOME="$tmp/home" "$here/install.sh" --with-omp 2>&1); then fail "failed request: exited 0: $out"; fi
 case "$out" in *"installed mu"*) ;; *) fail "failed request: mu was not reported installed: $out" ;; esac
 case "$out" in *"mu dependencies install omp"*) ;; *) fail "failed request: no retry hint: $out" ;; esac
+
+# A source build must fetch a binary from a worker matching both the OS and architecture.
+src="$tmp/source"
+mkdir -p "$src/scripts"
+touch "$src/offload.toml"
+git -C "$src" init -q
+git -C "$src" -c user.name=test -c user.email=test@example.org -c commit.gpgsign=false commit -qm fixture --allow-empty
+cat > "$src/scripts/lib-layout.sh" <<'MOCK'
+stage_layout() {
+  mkdir -p "$3/mu/bin"
+  cp "$2/mu" "$3/mu/bin/"
+}
+MOCK
+cat > "$tmp/bin/uname" <<'MOCK'
+#!/bin/sh
+case "$1" in -s) echo Linux;; -m) echo x86_64;; esac
+MOCK
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$tmp/bin/cargo"
+cat > "$tmp/bin/offload" <<'MOCK'
+#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4 $5" = 'run --os linux --arch amd64' ] || { echo "unexpected offload arguments: $*" >&2; exit 1; }
+[ "$6 $7" = '--fetch target/release/mu' ]
+mkdir -p target/release
+cp "$TEST_TMP/rel/mu/bin/mu" target/release/
+MOCK
+chmod +x "$tmp/bin/"{uname,cargo,offload}
+out=$(MU_HOME="$tmp/source-home" MU_INSTALL_OFFLOAD=1 "$here/install.sh" --from-source "$src" 2>&1) || fail "source offload: install failed: $out"
+[ -x "$tmp/source-home/bin/mu" ] || fail "source offload: fetched binary was not installed"
 echo "install.test: ok"
