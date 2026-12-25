@@ -241,7 +241,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     var liveAgent: Agent { Agent(id: attachID, title: title ?? agent.title, cwd: cwd) }
     private var running: Bool { snap?.running ?? false }
     private var controlling: Bool { !detached && !resumed && !busy && (snap?.ready ?? false) && (snap?.control ?? false) }
-    var requestVisible: Bool { dock.requestID != nil && !pending.isHidden && !dock.isHidden }
+    var requestVisible: Bool { questionSheet != nil }
 
     override var canBecomeFirstResponder: Bool { true }
 
@@ -582,14 +582,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
         dock.isHidden = true
         dock.onSubmit = { [weak self] answers in self?.respond(answers) }
-        dock.onMinimize = { [weak self] in
-            guard let self else { return }
-            self.minimizedQuestion = self.dock.requestID
-            self.pending.endEditing(true)
-            self.updatePending()
-        }
         dock.onInspect = { [weak self] q, o in self?.inspectArtifact(q, o) }
-        dock.onExpand = { [weak self] in self?.expandQuestion() }
 
         retryButton.setTitle("Retry", for: .normal)
         retryButton.accessibilityIdentifier = "retry"
@@ -732,7 +725,6 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         pending.layoutMargins = UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 16)
         pending.spacing = 10
         pending.addArrangedSubview(approvalBox)
-        pending.addArrangedSubview(dock)
         showPending.isHidden = true
         showPending.titleLabel?.font = MobileStyle.summary
         showPending.titleLabel?.adjustsFontForContentSizeCategory = true
@@ -910,6 +902,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if !items.isEmpty {
             table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        presentQuestionIfNeeded()
     }
 
     override func viewDidLayoutSubviews() {
@@ -1177,8 +1174,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             dock.isHidden = true
         }
         queueBox.isHidden = s.queue.isEmpty
-        if dock.isHidden, questionSheet != nil, presentedViewController is UINavigationController {
-            presentedViewController?.dismiss(animated: true)
+        if dock.isHidden, let sheet = questionSheet {
+            sheet.dismiss(animated: true)
         }
         queueLabel.text = "Queued (\(s.queue.count)): " + s.queue.joined(separator: " · ")
         reportState(PaneState(s))
@@ -1806,28 +1803,30 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     private func updatePending() {
         let browsing = selecting || !findBar.isHidden
-        let composing = input.isFirstResponder && (!dock.isHidden || traitCollection.horizontalSizeClass == .compact)
+        let composing = input.isFirstResponder && traitCollection.horizontalSizeClass == .compact
         // The dock is temporarily hidden while the same request replays after a reconnect.
         if minimizedQuestion != dock.requestID { minimizedQuestion = nil }
-        pending.isHidden = browsing || composing || (!dock.isHidden && minimizedQuestion != nil)
-        showPending.isHidden = browsing || !pending.isHidden || (dock.isHidden && approvalBox.isHidden)
-        let title = dock.isHidden ? "Review pending approval" : "Return to question"
-        showPending.setTitle(!dock.isHidden && !approvalBox.isHidden ? "Review pending requests" : title, for: .normal)
+        pending.isHidden = browsing || composing || approvalBox.isHidden
+        let questionHidden = !dock.isHidden && questionSheet == nil
+        let approvalHidden = !approvalBox.isHidden && pending.isHidden
+        showPending.isHidden = browsing || (!questionHidden && !approvalHidden)
+        let title = questionHidden ? dock.returnButtonTitle : "Review pending approval"
+        showPending.setTitle(questionHidden && approvalHidden ? "Review pending requests" : title, for: .normal)
         if dockArea.isHidden != requestVisible {
             dockArea.isHidden = requestVisible
             updateActivityBarVisibility()
             updateSuggestions()
             onState?(lastState)
         }
+        presentQuestionIfNeeded()
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        requestVisible && otherGestureRecognizer is UITapGestureRecognizer
+        false
     }
 
     @objc private func transcriptTapped() {
-        if requestVisible { dock.onMinimize?() }
         dismissKeyboard()
     }
 
@@ -2683,17 +2682,22 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         presentSheet(sheet, from: self)
     }
 
-    private func expandQuestion() {
-        guard !dock.isHidden, questionSheet == nil, presentedViewController == nil else { return }
+    private func presentQuestionIfNeeded() {
+        guard !dock.isHidden, dock.requestID != nil, minimizedQuestion != dock.requestID,
+              questionSheet == nil, viewIfLoaded?.window != nil, presentedViewController == nil,
+              !selecting, findBar.isHidden else { return }
         dismissKeyboard()
-        let sheet = QuestionSheetViewController(dock: dock) { [weak self] dock in
+        let sheet = QuestionSheetViewController(dock: dock) { [weak self] _ in
             guard let self else { return }
             self.questionSheet = nil
-            self.pending.addArrangedSubview(dock)
+            if !self.dock.isHidden {
+                self.minimizedQuestion = self.dock.requestID
+            }
             self.updatePending()
         }
         questionSheet = sheet
         presentSheet(sheet, from: self)
+        updatePending()
     }
 
     private func previewAttachment(_ i: Int) {
@@ -2748,7 +2752,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             self.updateActivity()
             switch result {
             case .failure(let error):
-                presentError(error, from: self, title: "Artifact unavailable")
+                presentError(error, from: self.questionSheet ?? self, title: "Artifact unavailable")
                 completion?(error)
             case .success(let content): self.showArtifact(content) { completion?(nil) }
             }
@@ -2757,14 +2761,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     // A page opens only after the user confirms the address; images and documents come from the agent's host.
     private func showArtifact(_ content: ArtifactContent, shown: @escaping () -> Void) {
+        let host: UIViewController = questionSheet ?? self
         guard content.kind == .web else {
             let viewer = UINavigationController(rootViewController: ArtifactViewController(content: content))
-            present(viewer, animated: true, completion: shown)
+            host.present(viewer, animated: true, completion: shown)
             return
         }
         guard let text = content.text, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased()) else {
             presentError(NSError(domain: "mu", code: 4, userInfo: [NSLocalizedDescriptionKey: "This is not a web address."]),
-                         from: self, title: "Link unavailable")
+                         from: host, title: "Link unavailable")
             shown()
             return
         }
@@ -2772,7 +2777,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             title: "Open this link?", message: "\(text)\n\nIt opens outside mu, in the system's browser.", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Open", style: .default) { _ in UIApplication.shared.open(url) })
-        present(alert, animated: true, completion: shown)
+        host.present(alert, animated: true, completion: shown)
     }
 
     private let transcriptImages: NSCache<NSString, NSData> = {
@@ -3064,8 +3069,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard !detached, !busy, let r = snap?.request, r.id == dock.requestID else { return }
         dock.endEditing(true)
         dock.isHidden = true
+        if let sheet = questionSheet { sheet.dismiss(animated: true) }
         updatePending()
-        if questionSheet != nil { presentedViewController?.dismiss(animated: true) }
         model.run({ try $0.respond(id: r.id, answers: answers) }) { [weak self] error in
             if let self, let error {
                 if !self.detached, self.snap?.request?.id == r.id {
@@ -3129,7 +3134,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     @objc private func keyPalette() { chooseCommand() }
     @objc private func keyEditor() { openEditor() }
     @objc private func keyQueue() { showQueue() }
-    @objc private func keyExpand() { if requestVisible { expandQuestion() } }
+    @objc private func keyExpand() {
+        guard !dock.isHidden, questionSheet == nil else { return }
+        minimizedQuestion = nil
+        presentQuestionIfNeeded()
+    }
     @objc private func keyThinking() { cycleThinking() }
     @objc private func keyDepth() { cycleDepth() }
     @objc private func keyShowThinking() { toggleShowThinking() }
@@ -3148,7 +3157,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     @objc private func keyClearQueue() { clearQueue() }
     @objc private func keyRename() { promptRename() }
     @objc private func keyFocus() {
-        if requestVisible { dock.onMinimize?() }
+        if let sheet = questionSheet { sheet.dismiss(animated: true) }
         input.becomeFirstResponder()
     }
     @objc private func keyFind() { openFind() }
@@ -3580,16 +3589,19 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
             retry()
         case 8 where hasText("Retried OK") && !s.canRetry && s.request?.id == 44:
+            let surface = questionSheet?.view ?? view
+            guard let remote = surface?.findButton("artifact-0-3") else { return }
             smokeStage = 9
-            guard let remote = view.findButton("artifact-0-3"), !remote.isEnabled else {
+            guard !remote.isEnabled else {
                 SmokeConfig.fail("the agent-side file should be unavailable here")
                 return
             }
             if ProcessInfo.processInfo.arguments.contains("-MuDock") {
-                view.layoutIfNeeded()
+                surface?.layoutIfNeeded()
                 SmokeConfig.ok("question lists its artifacts")
                 return
             }
+            let host: UIViewController = questionSheet ?? self
             // Each artifact is opened by its own deliberate request and proven once it is on screen.
             inspectArtifact(0, 0) { [self] error in
                 guard error == nil, shownArtifact()?.content.image != nil else {
@@ -3600,20 +3612,20 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                     SmokeConfig.ok("artifact viewer shows the image")
                     return
                 }
-                dismiss(animated: false) { [self] in
+                host.dismiss(animated: false) { [self] in
                     inspectArtifact(0, 1) { [self] error in
                         guard error == nil, shownArtifact()?.content.text?.contains("Smoke notes") == true else {
                             SmokeConfig.fail("document artifact not shown: \(error.map { "\($0)" } ?? "no viewer")")
                             return
                         }
-                        dismiss(animated: false) { [self] in
+                        host.dismiss(animated: false) { [self] in
                             inspectArtifact(0, 2) { [self] error in
-                                let link = (presentedViewController as? UIAlertController)?.message ?? ""
+                                let link = (host.presentedViewController as? UIAlertController)?.message ?? ""
                                 guard error == nil, link.contains("https://example.com/mu-smoke") else {
                                     SmokeConfig.fail("link not confirmed first: \(error.map { "\($0)" } ?? link)")
                                     return
                                 }
-                                dismiss(animated: false) { [self] in
+                                host.dismiss(animated: false) { [self] in
                                     dock.selectOption(0)
                                     dock.submit()
                                 }
@@ -3935,7 +3947,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func shownArtifact() -> ArtifactViewController? {
-        (presentedViewController as? UINavigationController)?.topViewController as? ArtifactViewController
+        let presented = questionSheet?.presentedViewController ?? presentedViewController
+        return (presented as? UINavigationController)?.topViewController as? ArtifactViewController
     }
 
     #endif

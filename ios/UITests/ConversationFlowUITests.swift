@@ -425,9 +425,6 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         XCTAssertTrue(row.appears(timeout: 20))
         row.tap()
         XCTContext.runActivity(named: "Reconnect at the latest reply") { _ in reconnectAtLatest() }
-        let minimize = app.buttons["minimizeQuestion"]
-        XCTAssertTrue(minimize.appears(timeout: 20))
-        minimize.tap()
         XCTAssertTrue(app.buttons["showPending"].appears(timeout: 5))
         XCTAssertTrue(app.tables["transcript"].appears(timeout: 20))
         shot("19-opened")
@@ -552,25 +549,22 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
     }
 
     private func reconnectAtLatest() {
-        let table = app.tables["transcript"]
-        let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Which strategy'")).firstMatch
-        func checkReply() {
-            // The question can appear before the transcript has laid out its cells.
-            let visible = NSPredicate { _, _ in
-                guard let frame = try? reply.snapshot().frame else { return false }
-                return !frame.isEmpty && table.frame.intersects(frame) && frame.maxY <= table.frame.maxY + 1
-            }
-            let ready = XCTNSPredicateExpectation(predicate: visible, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, "the decision dock obscures the latest reply")
-            XCTAssertTrue(reply.isHittable)
-        }
-        XCTAssertTrue(app.buttons["minimizeQuestion"].waitForExistence(timeout: 20))
-        checkReply()
+        let minimize = app.buttons["minimizeQuestion"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 20))
         shot("35-initial")
         XCUIDevice.shared.press(.home)
         app.activate()
-        XCTAssertTrue(app.buttons["minimizeQuestion"].wait(for: \.isHittable, toEqual: true, timeout: 15))
-        checkReply()
+        XCTAssertTrue(minimize.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        minimize.tap()
+        let table = app.tables["transcript"]
+        let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Which strategy'")).firstMatch
+        let visible = NSPredicate { _, _ in
+            guard let frame = try? reply.snapshot().frame else { return false }
+            return !frame.isEmpty && table.frame.intersects(frame) && frame.maxY <= table.frame.maxY + 1
+        }
+        let ready = XCTNSPredicateExpectation(predicate: visible, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, "latest reply is not visible after minimizing the question")
+        XCTAssertTrue(reply.isHittable)
         XCTAssertFalse(app.buttons["latest"].exists)
         shot("35-reconnected")
     }

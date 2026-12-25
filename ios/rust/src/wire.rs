@@ -3877,12 +3877,16 @@ mod tests {
         assert_eq!(
             r.questions[0],
             Question {
-                text: "why\n\nWhich?".into(),
+                header: "Pick".into(),
+                context: "why".into(),
+                text: "Which?".into(),
                 options: vec!["a".into(), "b".into()],
                 multi: true,
+                skippable: false,
                 artifacts: vec![None, None]
             }
         );
+        assert!(r.questions[1].skippable);
 
         rig.act(Action::Respond(7, vec![reply(&[5], ""), reply(&[], "")])).await;
         rig.until(|s| s.status.contains("not sent")).await;

@@ -1317,46 +1317,60 @@ const STRATEGIES: [(&str, &str, &str); 3] = [
 ];
 
 fn checklist_ask() -> Step {
-    let question = |header: &str, text: &str, multi: bool, options: &[(&str, &str)]| AskQuestion {
-        question: text.into(),
-        header: Some(header.into()),
-        context: None,
-        options: options
-            .iter()
-            .map(|(label, why)| AskOption {
-                label: (*label).into(),
-                description: Some((*why).into()),
-                preview: None,
-                kind: None,
-                artifact: None,
-            })
-            .collect(),
-        multi,
-        recommended: None,
-        confirm: false,
-        skippable: false,
-    };
+    let question =
+        |header: &str, context: Option<&str>, text: &str, multi: bool, skippable: bool, options: &[(&str, &str)]| {
+            AskQuestion {
+                question: text.into(),
+                header: Some(header.into()),
+                context: context.map(str::to_owned),
+                options: options
+                    .iter()
+                    .map(|(label, why)| AskOption {
+                        label: (*label).into(),
+                        description: Some((*why).into()),
+                        preview: None,
+                        kind: None,
+                        artifact: None,
+                    })
+                    .collect(),
+                multi,
+                recommended: None,
+                confirm: false,
+                skippable,
+            }
+        };
     Step::AskMany {
         next: Next::Checklist,
         summary: "Release checklist".into(),
         questions: vec![
             question(
                 "Channel",
-                "Review the [release notes](https://example.com/releases).\n\nWhich channel does this release go to?",
+                Some("Review the [release notes](https://example.com/releases) before picking a rollout ring."),
+                "Which channel does this release go to?",
+                false,
                 false,
                 &[("Stable", "Everyone gets it."), ("Beta", "Opt-in testers only.")],
             ),
             question(
                 "Checks",
+                Some("Required gates run in CI before the tag is published."),
                 "Which checks must pass first?",
                 true,
+                false,
                 &[
                     ("Unit tests", "The fast suite."),
                     ("Shellcheck", "Lint every script."),
                     ("Docs build", "Render the release notes."),
                 ],
             ),
-            question("Notes", "Who signs off the release notes?", false, &[]),
+            question(
+                "Sign-off",
+                Some("Leave a reviewer name if the release notes need a second pair of eyes."),
+                "Who signs off the release notes?",
+                false,
+                true,
+                &[],
+            ),
         ],
     }
 }

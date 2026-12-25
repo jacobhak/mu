@@ -195,9 +195,9 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.HostFileWritten | excluded | The file viewer is read-only and has no write-back event. |
 | session.Remote | excluded | Connect directly instead of listing another host’s session sources. |
 | session.Move | SessionMove.presentMoveSession | Move an idle session between two saved direct SSH connections through this device. |
-| dock.Ask | SessionViewController.expandQuestion | Answer multiple pending questions in one sheet. |
+| dock.Ask | SessionViewController.presentQuestionIfNeeded | Answer pending questions one step at a time in a sheet. |
 | dock.Approve | SessionViewController.showApprovalDetails | Review the full command and approve once. |
-| dock.Review | SessionViewController.expandQuestion | Inspect the full plan before choosing an action. |
+| dock.Review | SessionViewController.presentQuestionIfNeeded | Inspect the full plan in a sheet before choosing an action. |
 | dock.Secret | AgentsViewController.confirmUnlock | Unlock a locked agent from the list. |
 | dock.CommandSecret | SessionViewController.answer | Submit a masked command secret once. |
 | dock.Connection | SessionViewController.updateControls | Display attachment and reconnection state in the conversation. |

@@ -395,8 +395,8 @@ final class ComposerEditorViewController: UIViewController {
     }
 }
 
-/// A request with several questions, or a long plan, answered with room to read and type. It hosts the very dock the
-/// conversation shows, so choices and typed notes carry over both ways, and gives it back when it goes.
+/// Hosts the session's `RequestDock` in a full sheet so questions have room to read and type,
+/// while preserving selections and typed notes when dismissed to peek at the transcript.
 final class QuestionSheetViewController: UIViewController {
     let dock: RequestDock
     private let onReturn: (RequestDock) -> Void
@@ -405,7 +405,7 @@ final class QuestionSheetViewController: UIViewController {
         self.dock = dock
         self.onReturn = onReturn
         super.init(nibName: nil, bundle: nil)
-        title = "Review and respond"
+        title = dock.currentHeaderTitle
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -415,8 +415,9 @@ final class QuestionSheetViewController: UIViewController {
         view.backgroundColor = .themeBackground
         view.accessibilityIdentifier = "questionSheet"
         dock.removeFromSuperview()
-        dock.setExpanded(true)
         dock.translatesAutoresizingMaskIntoConstraints = false
+        dock.onHeaderChange = { [weak self] header in self?.title = header }
+        title = dock.currentHeaderTitle
         view.addSubview(dock)
         NSLayoutConstraint.activate([
             dock.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
@@ -424,28 +425,57 @@ final class QuestionSheetViewController: UIViewController {
             dock.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             dock.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
-        navigationItem.leftBarButtonItem = UIBarButtonItem(
-            title: "Done", primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
-        navigationItem.leftBarButtonItem?.accessibilityIdentifier = "closeQuestion"
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = .themeBackground
+        appearance.shadowColor = .themeSeparator
+        navigationItem.standardAppearance = appearance
+        navigationItem.scrollEdgeAppearance = appearance
+        navigationItem.compactAppearance = appearance
+        let minimize = UIBarButtonItem(
+            image: UIImage(systemName: "chevron.down"),
+            primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) }
+        )
+        minimize.accessibilityLabel = "Minimize question"
+        minimize.accessibilityIdentifier = "minimizeQuestion"
+        navigationItem.leftBarButtonItem = minimize
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        guard isBeingDismissed || navigationController?.isBeingDismissed == true else { return }
         guard dock.superview === view else { return }
-        dock.setExpanded(false)
+        dock.onHeaderChange = nil
         dock.removeFromSuperview()
         onReturn(dock)
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        let list = [
-            UIKeyCommand(title: "Submit", action: #selector(submitKey), input: "\r", modifierFlags: .command),
+        var list: [UIKeyCommand] = [
+            DeviceShortcut.primary.command(action: #selector(primaryKey)),
+        ].compactMap { $0 }
+        let nav = [
+            UIKeyCommand(title: "Previous Question", action: #selector(prevKey), input: "[", modifierFlags: .command),
+            UIKeyCommand(title: "Next Question", action: #selector(nextKey), input: "]", modifierFlags: .command),
             UIKeyCommand(title: "Close", action: #selector(closeKey), input: UIKeyCommand.inputEscape, modifierFlags: []),
         ]
-        list.forEach { $0.wantsPriorityOverSystemBehavior = true }
+        nav.forEach { $0.wantsPriorityOverSystemBehavior = true }
+        list.append(contentsOf: nav)
+        list.append(contentsOf: DeviceShortcut.chooseOptions.compactMap { $0.command(action: #selector(optionKey(_:))) })
+        list.append(contentsOf: DeviceShortcut.inspectOptions.compactMap { $0.command(action: #selector(inspectKey(_:))) })
         return list
     }
 
-    @objc private func submitKey() { dock.submit() }
+    @objc private func primaryKey() { dock.primaryAction() }
+    @objc private func prevKey() { dock.step(by: -1) }
+    @objc private func nextKey() { dock.step(by: 1) }
     @objc private func closeKey() { dismiss(animated: true) }
+    @objc private func optionKey(_ command: UIKeyCommand) {
+        guard let index = DeviceShortcut.optionIndex(for: command) else { return }
+        dock.selectOption(index)
+    }
+    @objc private func inspectKey(_ command: UIKeyCommand) {
+        guard let index = DeviceShortcut.optionIndex(for: command) else { return }
+        dock.inspectOption(index)
+    }
 }
