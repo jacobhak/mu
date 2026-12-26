@@ -779,7 +779,12 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         NotificationCenter.default.addObserver(self, selector: #selector(returned), name: UIScene.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pauseWatch), name: UIScene.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refreshAlertBanner), name: DevicePreferences.changed, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionRowChanged), name: SessionRow.changed, object: nil)
         applyFilter()
+    }
+
+    @objc private func sessionRowChanged(_ note: Notification) {
+        if let row = SessionRow(note) { adopt(row) }
     }
 
     @objc private func returned() {
@@ -1320,7 +1325,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
                 self.setProgress(nil, row: id)
                 self.recordFailure(error, title: "\(action.kind.title) failed")
             case .success(let outcome):
-                if let row = outcome.row { self.adopt(row) }
+                outcome.row?.announce()
                 if let refusal = outcome.refusal {
                     self.setProgress(nil, row: id)
                     self.recordFailure(MobileError.Failed(message: refusal), title: "\(action.kind.title) failed")
@@ -1355,9 +1360,8 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         })
     }
 
-    /// A conversation was archived from its own screen.
+    /// A conversation was archived from its own screen, which then closed.
     func archived(_ row: SessionRow) {
-        adopt(row)
         showUndo(row)
     }
 

@@ -920,6 +920,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         observers.append(center.addObserver(
             forName: UIScene.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.foregrounded() })
+        observers.append(center.addObserver(forName: SessionRow.changed, object: nil, queue: .main) { [weak self] note in
+            guard let self, let row = SessionRow(note), row.id == self.attachID else { return }
+            self.rowGeneration += 1
+            self.sessionRow = row
+            self.updateArchiveViews()
+        })
 
         if let saved = drafts.takeTranscript(model.key) {
             cached = saved
@@ -2130,7 +2136,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 presentError(error, from: self, title: "\(action.kind.title) failed")
                 self.refreshRow()
             case .success(let outcome):
-                if let row = outcome.row { self.sessionRow = row }
+                if let row = outcome.row {
+                    self.sessionRow = row
+                    row.announce()
+                }
                 if let refusal = outcome.refusal {
                     self.showNote("\(action.kind.title) failed: \(refusal)")
                     self.refreshRow()

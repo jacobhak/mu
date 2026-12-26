@@ -25,8 +25,19 @@ final class LifecycleUITests: XCTestCase {
         shot("lifecycle-1-list")
 
         func swipeLeft(to x: CGFloat) {
-            let start = idle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
-            let end = idle.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5))
+            // A list refresh can replace the cell between resolving the two ends of the drag.
+            var frame = CGRect.null
+            let ready = NSPredicate { _, _ in
+                guard idle.isHittable, let rect = try? idle.snapshot().frame, !rect.isEmpty,
+                      rect.minX.isFinite, rect.maxX.isFinite, rect.midY.isFinite else { return false }
+                frame = rect
+                return true
+            }
+            let visible = XCTNSPredicateExpectation(predicate: ready, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 10), .completed, "Idle row is not ready to swipe")
+            let origin = app.coordinate(withNormalizedOffset: .zero)
+            let start = origin.withOffset(CGVector(dx: frame.minX + 0.9 * frame.width, dy: frame.midY))
+            let end = origin.withOffset(CGVector(dx: frame.minX + x * frame.width, dy: frame.midY))
             start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
         }
         swipeLeft(to: 0.65)
@@ -91,5 +102,51 @@ final class LifecycleUITests: XCTestCase {
         shot("lifecycle-7-filed")
         XCTAssertTrue(app.cells["ended-\(session)"].waitForExistence(timeout: 20))
         XCTAssertFalse(idle.exists)
+    }
+
+    /// The sidebar and the conversation beside it show one archive state, whichever side changed it.
+    func testSidebarAndConversationAgreeOnArchive() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar beside the conversation")
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard let journey = env["MU_LIFECYCLE"]?.split(separator: "|").map(String.init), journey.count == 2 else {
+            throw XCTSkip("Run with real-host ipad LifecycleUITests/testSidebarAndConversationAgreeOnArchive")
+        }
+        let session = journey[0]
+        let original = XCUIDevice.shared.orientation
+        defer { XCUIDevice.shared.orientation = original }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let app = XCUIApplication()
+        app.launchEnvironment["MU_REAL_HOST"] = try XCTUnwrap(env["MU_REAL_HOST"])
+        app.launchEnvironment["MU_SIM_IDENTITY"] = try XCTUnwrap(env["MU_SIM_IDENTITY"])
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
+        app.launch()
+        app.buttons["connect"].tap()
+
+        let idle = app.cells["agent-\(session)"]
+        XCTAssertTrue(idle.waitForExistence(timeout: 30))
+        idle.tap()
+        let archive = app.buttons["archiveSession"]
+        XCTAssertTrue(archive.waitForExistence(timeout: 30))
+        XCTAssertTrue(archive.wait(for: \.isEnabled, toEqual: true, timeout: 15))
+        archive.tap()
+        let unarchive = app.buttons["unarchive"]
+        XCTAssertTrue(unarchive.waitForExistence(timeout: 20))
+        XCTAssertTrue(idle.waitForNonExistence(timeout: 5), "archiving the conversation moves its sidebar row")
+        shot("lifecycle-ipad-archived-beside")
+
+        app.buttons["recentSectionToggle"].tap()
+        let archived = app.cells["ended-\(session)"]
+        XCTAssertTrue(archived.waitForExistence(timeout: 20))
+        archived.swipeLeft()
+        // The conversation's own buttons are labelled Unarchive too.
+        let sidebarUnarchive = app.buttons.matching(
+            NSPredicate(format: "label == 'Unarchive' AND NOT (identifier IN {'archiveSession', 'unarchive'})")).firstMatch
+        XCTAssertTrue(sidebarUnarchive.waitForExistence(timeout: 10))
+        sidebarUnarchive.tap()
+        XCTAssertTrue(idle.waitForExistence(timeout: 20))
+        XCTAssertTrue(unarchive.waitForNonExistence(timeout: 5), "unarchiving from the sidebar updates the conversation")
+        XCTAssertEqual(archive.label, "Archive")
+        shot("lifecycle-ipad-unarchived-beside")
     }
 }
