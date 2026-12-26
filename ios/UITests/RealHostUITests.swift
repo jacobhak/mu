@@ -26,14 +26,18 @@ final class RealHostUITests: XCTestCase {
         input.tap()
         input.typeText(prompt)
         send.tap()
-        let retry = app.buttons["retry"]
-        XCTAssertTrue(retry.wait(for: \.label, toEqual: "Abort & Retry", timeout: 10))
+        let stop = app.buttons["interrupt"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 10))
         transcript.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        let retry = app.buttons["retry"]
+        XCTAssertFalse(retry.waitForExistence(timeout: 2), "Abort & Retry must stay hidden before the request stalls")
         shot("request-01-working")
         let status = app.staticTexts["sessionStatus"]
         let stalled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS 'waiting for a response'"), object: status)
         XCTAssertEqual(XCTWaiter.wait(for: [stalled], timeout: 30), .completed)
+        XCTAssertTrue(retry.wait(for: \.label, toEqual: "Abort & Retry", timeout: 5))
+        XCTAssertTrue(retry.isHittable)
         shot("request-02-stalled")
         input.tap()
         input.typeText("Include the conflict resolution steps.")
