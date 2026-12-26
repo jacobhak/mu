@@ -300,10 +300,20 @@ mod tests {
         let session = root.session_client().unwrap();
         session.attach("release-docs".into(), false).unwrap();
         until(&session, |s| s.ready);
-        let models = session.open_host_channel("sample".into()).unwrap().model_choices(true).unwrap();
+        let channel = session.open_host_channel("sample".into()).unwrap();
+        let models = channel.model_choices(true).unwrap();
         assert!(models.len() > 40, "the whole catalogue is listed, not a prefix: {}", models.len());
+        assert_eq!(models[0].id, "@default");
         session.set_model("lab/model-57".into()).unwrap();
         assert_eq!(until(&session, |s| s.model_id == "lab/model-57").model, "Lab 57");
+        session.set_model("@smol".into()).unwrap();
+        until(&session, |s| s.model_id == "demo/mini");
+
+        let hidden = |id: &str| channel.model_choices(false).unwrap().iter().find(|m| m.id == id).unwrap().hidden;
+        channel.set_model_excluded("demo/mini".into(), true).unwrap();
+        assert_eq!((hidden("demo/mini"), hidden("@smol")), (Some(true), None));
+        channel.set_model_excluded("demo/mini".into(), false).unwrap();
+        assert_eq!(hidden("demo/mini"), Some(false));
 
         let commands = session.slash_suggestions(String::new());
         assert!(commands.iter().any(|c| c.name == "focus" && c.available));

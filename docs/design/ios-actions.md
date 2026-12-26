@@ -27,7 +27,8 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | chat.queue | SessionViewController.keyQueue | Queue a follow-up during a turn. |
 | chat.pop_queue composer.PopQueue | SessionViewController.takeNewestQueued | Take back the newest queued message without overwriting the unsent draft. |
 | chat.cycle_thinking composer.CycleThinking | SessionViewController.cycleThinking | Cycle the current reasoning level. |
-| chat.model_picker composer.ChipWanted chip.Model | SessionViewController.chooseModel | Search models and switch the session. |
+| chat.model_picker composer.ChipWanted chip.Model | SessionViewController.chooseModel | Search models and assigned roles and switch the session. |
+| composer.SetModelExcluded | SessionViewController.chooseModel | Use Edit to hide or restore a model in the session picker. |
 | chat.mode_picker chip.Mode | SettingsPermissions.chooseSessionMode | Choose the running session's tool permissions under Settings or with `/permissions`; no composer mode chip. |
 | chat.folder_picker | DraftAgentViewController.textChanged | Complete a remote working directory when starting an agent. |
 | chat.host_picker | ConnectViewController.fill | Choose a saved SSH connection before starting a draft. |

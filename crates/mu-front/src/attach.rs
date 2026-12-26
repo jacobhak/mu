@@ -1269,7 +1269,7 @@ mod tests {
     fn a_legacy_agent_can_cancel_but_cannot_restart_a_request() {
         local(async {
             let (mut conn, w, mut rig) = rig();
-            conn.wire = WIRE - 1;
+            conn.wire = WITHDRAW_WIRE - 1;
             let mut outbox = Outbox::default();
             assert!(outbox.send(Command::Withdraw, &conn, &w));
             assert!(matches!(rig.sent.try_recv(), Ok(ClientLine::Command(WireCommand::Command(Command::Cancel)))));

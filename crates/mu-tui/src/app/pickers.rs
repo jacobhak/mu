@@ -4,15 +4,17 @@ use super::child::ChildThen;
 use super::*;
 use crate::host::keys::KeyInfo;
 use crate::host::models::{self as models_host, ModelKind, ModelRow, ModelRows, RoleTable};
+use crate::host::models::{SET_MODEL_EXCLUDED, SetModelExcluded};
 use crate::host::sessions::{self, Live, TailDelta};
+use crate::keymap::{OVERLAY_MODEL_HIDE, OVERLAY_MODEL_SHOW_HIDDEN};
 use crate::panels::doc_review::Tier;
 use crate::panels::jobs_panel::{JobsPanel, Want};
 use crate::panels::model_roles::RoleEditor;
 use crate::panels::reply::ReplyPicker;
 use crate::text::markdown;
-use crate::widgets::overlay::{LoginTarget, OverlayEvent};
+use crate::widgets::overlay::{HiddenModels, LoginTarget, OverlayEvent};
 use crate::widgets::picker::Picker;
-use crate::widgets::select::{Item, Select};
+use crate::widgets::select::{Hint, Item, Row, Select};
 use crossterm::event::KeyEvent;
 use mu_base::events::{Answer, AskQuestion};
 use mu_base::model_config::RoleMeta;
@@ -172,8 +174,8 @@ impl App {
         });
     }
 
-    /// Lists the session's models for `request`, keeping the highlighted one when the list is
-    /// rebuilt by a refresh.
+    /// Lists the session's models for `request`. A rebuild keeps the search text and the
+    /// highlighted row, or its position when that row is gone.
     pub(super) fn open_session_model_picker(&mut self, request: u64) {
         self.host_call(models_host::MODEL_ROWS, &(), move |app, r: Result<ModelRows, String>| {
             app.fill_session_model_picker(request, r);
@@ -185,10 +187,24 @@ impl App {
             Ok(r) => r,
             Err(e) => return self.error(&format!("cannot list models: {e}")),
         };
-        let kept = match &self.dialogs.shown {
-            Some(Overlay::Model { pick, .. }) => pick.highlighted().cloned(),
-            _ => None,
+        let (filter, at, kept, shown) = match &mut self.dialogs.shown {
+            Some(Overlay::Model { pick, hidden, .. }) => {
+                let kept = pick.highlighted().cloned();
+                let shown = hidden.as_ref().is_some_and(|h| h.shown);
+                (std::mem::take(&mut pick.sel.filter), pick.sel.sel, kept, shown)
+            }
+            _ => Default::default(),
         };
+        let hidden = r.excluded.map(|ids| HiddenModels { ids: ids.into_iter().collect(), shown });
+        let mut models = r.rows;
+        let mut count = 0;
+        if let Some(h) = &hidden {
+            count = models.iter().filter(|m| h.ids.contains(&m.id)).count();
+            if !shown {
+                models.retain(|m| !h.ids.contains(&m.id));
+            }
+        }
+        let all_hidden = count > 0 && models.is_empty();
         let mut rows = Vec::new();
         let mut details = Vec::new();
         for role in r.roles {
@@ -199,24 +215,72 @@ impl App {
             rows.push((Item { label: id.clone(), detail: role.row() }, id));
             details.push(Some(format!("{}\nEnter switches this session to it.", role.detail())));
         }
-        let (concrete, concrete_ids) = model_items(r.rows);
+        let (mut concrete, concrete_ids) = model_items(models);
+        if let Some(h) = &hidden {
+            for item in &mut concrete {
+                let excluded = h.ids.contains(&item.label);
+                if excluded {
+                    item.detail =
+                        if item.detail.is_empty() { "hidden".into() } else { format!("hidden · {}", item.detail) };
+                }
+                details.push(excluded.then(|| item.label.clone()));
+            }
+        }
         rows.extend(concrete.into_iter().zip(concrete_ids));
         details.resize(rows.len(), None);
         let context = match r.error {
             Some(e) => e,
+            None if all_hidden => {
+                format!("All models are hidden; {} shows them", self.keys.label(&OVERLAY_MODEL_SHOW_HIDDEN))
+            }
             None if rows.is_empty() => "No models available; use /login to configure a provider".into(),
             None => "Session-only model switch".into(),
         };
-        let preselect = kept.and_then(|id| rows.iter().position(|(_, m)| *m == id));
-        let pick = Picker::from_rows(rows, |items| {
+        let hint = hidden.as_ref().map(|_| {
+            let hint =
+                Hint::default().then_action(&OVERLAY_MODEL_HIDE, if shown { "hide/restore" } else { "hide model" });
+            match (shown, count) {
+                (true, _) => hint.then_action(&OVERLAY_MODEL_SHOW_HIDDEN, "visible only"),
+                (false, 0) => hint,
+                (false, n) => hint.then_action(&OVERLAY_MODEL_SHOW_HIDDEN, &format!("show hidden ({n})")),
+            }
+        });
+        let kept = kept.and_then(|id| rows.iter().position(|(_, m)| *m == id));
+        let mut pick = Picker::from_rows(rows, |items| {
             let sel = Select::new("Switch model (this session)", items).context(&context).details(details);
             let sel = sel.back_keys(true);
-            match preselect {
-                Some(i) => sel.preselect(i),
+            match hint {
+                Some(h) => sel.hint(h),
                 None => sel,
             }
         });
-        self.open_overlay(Overlay::Model { pick, request });
+        pick.sel.filter = filter;
+        let visible = pick.sel.rows();
+        pick.sel.sel = kept
+            .and_then(|i| visible.iter().position(|r| *r == Row::Item(i)))
+            .unwrap_or_else(|| at.min(visible.len().saturating_sub(1)));
+        self.open_overlay(Overlay::Model { pick, request, hidden });
+    }
+
+    /// Hides `id` from the session picker or restores it, and rebuilds the picker if it is still up.
+    fn set_model_excluded(&mut self, id: String, excluded: bool) {
+        let Some(Overlay::Model { request, .. }) = &self.dialogs.shown else { return };
+        let request = *request;
+        if id.starts_with('@') {
+            return self.notice("roles stay listed; only models can be hidden");
+        }
+        let args = SetModelExcluded { id: id.clone(), excluded };
+        self.host_call(SET_MODEL_EXCLUDED, &args, move |app, r: Result<ModelRows, String>| match r {
+            Ok(rows) => {
+                if matches!(&app.dialogs.shown, Some(Overlay::Model { request: active, .. }) if *active == request) {
+                    app.fill_session_model_picker(request, Ok(rows));
+                }
+            }
+            Err(e) => {
+                let verb = if excluded { "hide" } else { "restore" };
+                app.error(&format!("could not {verb} {id}: {e}"));
+            }
+        });
     }
 
     pub(super) fn open_model_roles(&mut self, role: Option<String>) {
@@ -557,6 +621,8 @@ impl App {
                 }
                 self.send(Command::SetModel(id));
             }
+            OverlayEvent::SetModelExcluded { id, excluded } => self.set_model_excluded(id, excluded),
+            OverlayEvent::ReloadModels(request) => self.on_models_refreshed(request, None),
             OverlayEvent::LoadRoleModels => self.request_role_models(),
             OverlayEvent::SaveThreshold { threshold } => {
                 self.flows.model_request_seq += 1;
@@ -703,11 +769,11 @@ impl App {
 
 #[cfg(test)]
 mod session_tests {
-    use super::super::keys::tests::{in_local, test_app_with_commands, transcript_text};
+    use super::super::keys::tests::{in_local, test_app, test_app_with_commands, transcript_text};
     use super::*;
     use crate::host::local::LocalHost;
     use crate::host::sessions::Exists;
-    use crate::host::{self, Deferred};
+    use crate::host::{self, Deferred, Host, HostInfo, Pushed, decode, encode};
     use crate::text::line::line_text;
     use crate::widgets::overlay::OverlayEvent;
     use crossterm::event::KeyCode;
@@ -932,6 +998,152 @@ mod session_tests {
                 .await;
             });
         }
+    }
+
+    /// A host that lists two models, with an assigned role if `roles`, and keeps the hidden ids.
+    struct ModelHost {
+        info: HostInfo,
+        excluded: Excluded,
+        roles: bool,
+        fail_writes: bool,
+    }
+
+    impl ModelHost {
+        fn rows(&self) -> serde_json::Value {
+            let mut role = mu_base::roles::unsaved("fast");
+            role.value = Some("a/one".into());
+            let row = |id: &str| ModelRow { id: id.into(), kind: ModelKind::Listed };
+            encode(&ModelRows {
+                roles: if self.roles { vec![role] } else { Vec::new() },
+                rows: vec![row("a/one"), row("b/two")],
+                excluded: self.excluded.borrow().clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    impl Host for ModelHost {
+        fn info(&self) -> &HostInfo {
+            &self.info
+        }
+
+        fn call(&self, name: &str, args: serde_json::Value) -> host::Answer {
+            host::Answer::Ready(match name {
+                models_host::MODEL_ROWS => Ok(self.rows()),
+                models_host::REFRESH_SOURCES => Ok(serde_json::json!([])),
+                SET_MODEL_EXCLUDED if self.fail_writes => Err("disk full".into()),
+                SET_MODEL_EXCLUDED => {
+                    let set: SetModelExcluded = decode(Ok(args)).unwrap();
+                    let mut excluded = self.excluded.borrow_mut();
+                    let ids = excluded.as_mut().unwrap();
+                    ids.retain(|id| *id != set.id);
+                    if set.excluded {
+                        ids.push(set.id);
+                    }
+                    drop(excluded);
+                    Ok(self.rows())
+                }
+                _ => Err(format!("unexpected call {name}")),
+            })
+        }
+
+        fn pushed(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Pushed>> {
+            None
+        }
+    }
+
+    type Excluded = std::rc::Rc<std::cell::RefCell<Option<Vec<String>>>>;
+
+    fn model_picker(excluded: Option<&[&str]>, roles: bool, fail_writes: bool) -> (App, Excluded) {
+        let mut app = test_app(fresh_dir().join("history.jsonl"));
+        let excluded: Excluded =
+            std::rc::Rc::new(std::cell::RefCell::new(excluded.map(|e| e.iter().map(|s| s.to_string()).collect())));
+        app.host =
+            std::rc::Rc::new(ModelHost { info: HostInfo::default(), excluded: excluded.clone(), roles, fail_writes });
+        app.request_models();
+        (app, excluded)
+    }
+
+    fn screen(app: &mut App) -> String {
+        let Some(ov) = &mut app.dialogs.shown else { panic!("no picker") };
+        let lines = ov.render(80, 30, 0, &app.keys).0;
+        let text: Vec<String> = lines.iter().map(|l| crate::text::line::line_text(l).trim_end().to_string()).collect();
+        text.join("\n")
+    }
+
+    fn hide_key(app: &mut App) {
+        app.overlay_key(mu_testutil::key_mods(KeyCode::Char('x'), crossterm::event::KeyModifiers::CONTROL));
+    }
+
+    fn highlighted(app: &App) -> Option<&str> {
+        let Some(Overlay::Model { pick, .. }) = &app.dialogs.shown else { panic!("no picker") };
+        pick.highlighted().map(String::as_str)
+    }
+
+    #[test]
+    fn model_exclusions_hide_and_restore_while_roles_stay() {
+        let (mut app, excluded) = model_picker(Some(&[]), true, false);
+        assert!(screen(&mut app).contains("Ctrl+X hide"));
+        hide_key(&mut app);
+        assert_eq!(excluded.borrow().as_deref(), Some(&[][..]), "a role row is not hidden");
+
+        app.overlay_key(key(KeyCode::Down));
+        hide_key(&mut app);
+        assert_eq!(excluded.borrow().as_deref(), Some(&["a/one".to_string()][..]));
+        assert_eq!(highlighted(&app), Some("b/two"), "the highlight stays in place");
+        let drawn = screen(&mut app);
+        let Some(Overlay::Model { pick, .. }) = &app.dialogs.shown else { panic!("no picker") };
+        assert_eq!(pick.values(), ["@fast", "b/two"]);
+        assert!(drawn.contains("Ctrl+X hide model · Tab show hidden (1)"), "{drawn}");
+
+        for c in "models.toml".chars() {
+            app.overlay_key(key(KeyCode::Char(c)));
+        }
+        app.overlay_key(key(KeyCode::Tab));
+        let drawn = screen(&mut app);
+        assert!(drawn.contains("a/one  hidden"), "{drawn}");
+        assert!(drawn.contains("Ctrl+X hide/restore · Tab visible only"), "{drawn}");
+        app.overlay_key(key(KeyCode::Up));
+        assert_eq!(highlighted(&app), Some("a/one"));
+        hide_key(&mut app);
+        assert_eq!(excluded.borrow().as_deref(), Some(&[][..]));
+        assert!(screen(&mut app).contains("a/one  models.toml"));
+    }
+
+    #[test]
+    fn model_exclusions_restore_when_all_are_hidden_and_keep_the_search() {
+        let (mut app, excluded) = model_picker(Some(&["a/one", "b/two"]), false, false);
+        let drawn = screen(&mut app);
+        assert!(drawn.contains("All models are hidden; Tab shows them"), "{drawn}");
+        assert!(drawn.contains("Tab show hidden (2)"), "{drawn}");
+
+        app.overlay_key(key(KeyCode::Tab));
+        for c in "two".chars() {
+            app.overlay_key(key(KeyCode::Char(c)));
+        }
+        hide_key(&mut app);
+        assert_eq!(excluded.borrow().as_deref(), Some(&["a/one".to_string()][..]));
+        let request = app.flows.model_request_seq;
+        app.on_models_refreshed(request, None);
+        assert_eq!(highlighted(&app), Some("b/two"));
+        let drawn = screen(&mut app);
+        assert!(drawn.contains("› two") && !drawn.contains("a/one"), "{drawn}");
+    }
+
+    #[test]
+    fn model_exclusions_report_a_failed_write_and_are_absent_on_an_old_host() {
+        let (mut app, _) = model_picker(Some(&[]), false, true);
+        hide_key(&mut app);
+        let said = transcript_text(&app);
+        assert!(said.contains("could not hide a/one: disk full"), "{said}");
+        assert_eq!(highlighted(&app), Some("a/one"));
+
+        let (mut app, _) = model_picker(None, false, true);
+        hide_key(&mut app);
+        app.overlay_key(key(KeyCode::Tab));
+        let drawn = screen(&mut app);
+        assert!(!drawn.contains("Ctrl+X") && drawn.contains("a/one"), "{drawn}");
+        assert!(!transcript_text(&app).contains("could not"));
     }
 
     #[test]

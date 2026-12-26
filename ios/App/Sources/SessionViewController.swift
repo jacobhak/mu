@@ -2909,8 +2909,17 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         picker.showLoading()
         presentSheet(picker, from: self)
         let scope = model.key.scope
+        var listed: [ModelChoice] = []
+        // What the user chose in this sheet: a list read before the write must not undo it.
+        var chosen: [String: Bool] = [:]
+        var saving: Set<String> = []
         func items(_ choices: [ModelChoice]) -> [PickerItem] {
-            choices.map { PickerItem(id: $0.id, title: $0.id, subtitle: $0.detail, selected: $0.id == current) }
+            listed = choices
+            return choices.map { choice in
+                PickerItem(
+                    id: choice.id, title: choice.id, subtitle: choice.detail, selected: choice.id == current,
+                    enabled: !saving.contains(choice.id), hidden: choice.hidden.map { chosen[choice.id] ?? $0 })
+            }
         }
         model.call({ client in
             let channel = try client.openHostChannel(expectedScope: scope)
@@ -2921,6 +2930,22 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             case .failure(let error):
                 picker.setMessage("Models unavailable: \(inspectionMessage(error))")
             case .success(let (channel, cached)):
+                picker.onSetHidden = { [weak picker, weak self] item, hidden in
+                    guard let self else { return }
+                    guard saving.insert(item.id).inserted else { return }
+                    chosen[item.id] = hidden
+                    picker?.setItems(items(listed))
+                    self.model.call({ _ in try channel.setModelExcluded(id: item.id, excluded: hidden) }) { [weak picker, weak self] result in
+                        saving.remove(item.id)
+                        if case .failure = result { chosen[item.id] = !hidden }
+                        picker?.setItems(items(listed))
+                        guard case .failure(let error) = result else { return }
+                        let shown: UIViewController? = picker?.viewIfLoaded?.window != nil ? picker : self
+                        guard var top = shown else { return }
+                        while let next = top.presentedViewController { top = next }
+                        presentError(error, from: top, title: hidden ? "Couldn't hide model" : "Couldn't restore model")
+                    }
+                }
                 picker.setItems(items(cached), refreshing: true)
                 self.model.call({ _ in try channel.modelChoices(refresh: true) }) { [weak picker] refreshed in
                     switch refreshed {

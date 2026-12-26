@@ -49,7 +49,10 @@ use mu_front::composer::route::{Delivery, Route};
 use mu_front::dialogs::Dialogs;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded, PLUGINS, PluginRow, SKILLS, SkillRow};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
-use mu_front::host::models::{MODEL_ROWS, ModelRows, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, Tier, plan_tiers};
+use mu_front::host::models::{
+    MODEL_ROWS, ModelRows, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, SET_MODEL_EXCLUDED, SetModelExcluded, Tier,
+    plan_tiers,
+};
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::{HostInfo, Pushed};
 use mu_front::keymap::{self, Keymap};
@@ -2354,6 +2357,9 @@ impl SessionView {
             ComposerEvent::Error(e) => self.error(e),
             ComposerEvent::Preview(n) => self.preview_attachment(*n, cx),
             ComposerEvent::Chose(chip, value) => self.chose(*chip, value, window, cx),
+            ComposerEvent::SetModelExcluded { id, excluded } => {
+                self.set_model_excluded(id.clone(), *excluded, window, cx)
+            }
             // Nothing on screen changes until the reply, so there is nothing to settle.
             ComposerEvent::CommandsWanted => return self.want_commands(window, cx),
             ComposerEvent::ChipWanted(chip) => self.chip_wanted(*chip, window, cx),
@@ -2687,6 +2693,12 @@ impl SessionView {
     #[cfg(test)]
     pub(crate) fn model_choices(&self, cx: &App) -> Vec<String> {
         self.composer.read(cx).choices.models.clone()
+    }
+
+    /// The rows of the open chip picker.
+    #[cfg(test)]
+    pub(crate) fn picker_labels(&self, cx: &App) -> Vec<String> {
+        self.composer.read(cx).picker_labels()
     }
 
     /// The docked question's note or free-text row takes the keystrokes.

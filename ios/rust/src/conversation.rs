@@ -13,7 +13,7 @@ use mu_front::host::complete::score;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
 use mu_front::host::history::{HISTORY_PAGE, Page};
 use mu_front::host::images::{IMAGE_BYTES, ImageBytes, ImageReply};
-use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRows};
+use mu_front::host::models::{MODEL_ROWS, ModelKind, ModelRows, SET_MODEL_EXCLUDED, SetModelExcluded};
 use mu_front::limits::PAGE_BYTES;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -133,8 +133,11 @@ pub struct Suggestion {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ModelChoice {
+    /// `provider/model`, or `@role`.
     pub id: String,
     pub detail: String,
+    /// Whether the user took the model out of the switcher; `None` for a role and on a host that cannot hide.
+    pub hidden: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -305,7 +308,22 @@ impl HostChannel {
             self.models_refresh()?;
         }
         let rows: ModelRows = self.typed(MODEL_ROWS, &())?;
-        Ok(rows.rows.into_iter().map(|r| ModelChoice { detail: detail(&r.kind), id: r.id }).collect())
+        let roles = rows.roles.iter().filter(|r| r.value.is_some()).map(|r| ModelChoice {
+            id: format!("@{}", r.name),
+            detail: r.row(),
+            hidden: None,
+        });
+        let models = rows.rows.into_iter().map(|r| ModelChoice {
+            detail: detail(&r.kind),
+            hidden: rows.excluded.as_ref().map(|e| e.contains(&r.id)),
+            id: r.id,
+        });
+        Ok(roles.chain(models).collect())
+    }
+
+    /// Takes a concrete model out of the session switcher, or puts it back.
+    pub fn set_model_excluded(&self, id: String, excluded: bool) -> Result<(), MobileError> {
+        self.typed::<_, ModelRows>(SET_MODEL_EXCLUDED, &SetModelExcluded { id, excluded }).map(drop)
     }
 }
 
@@ -853,10 +871,15 @@ mod tests {
                 {"name": "theme", "desc": "Pick a theme", "needs_arg": false, "args": [], "arg_descs": []},
                 {"name": "deploy", "desc": "Ship it", "needs_arg": false, "args": [], "arg_descs": []},
             ], "error": null}),
-            "model_rows" => json!({"roles": [], "error": null, "rows": [
-                {"id": "anthropic/claude-sonnet-5-5", "kind": {"Direct": {"provider": "anthropic", "key": null}}},
-                {"id": "local/tiny", "kind": "Listed"},
-            ]}),
+            "model_rows" | "set_model_excluded" => {
+                let mut assigned = mu_base::roles::unsaved("smol");
+                assigned.value = Some("local/tiny".into());
+                json!({"roles": [assigned, mu_base::roles::unsaved("spare")], "error": null,
+                    "excluded": ["local/tiny"], "rows": [
+                    {"id": "anthropic/claude-sonnet-5-5", "kind": {"Direct": {"provider": "anthropic", "key": null}}},
+                    {"id": "local/tiny", "kind": "Listed"},
+                ]})
+            }
             "expand" if args[0] == "deploy" => json!({"Prompt": format!("deploy {}", args[1].as_str().unwrap())}),
             "expand" => json!("UnknownCommand"),
             "image_bytes" if args["blob"] == "img1" => json!({"data_b64": STANDARD.encode(PNG)}),
@@ -1105,16 +1128,20 @@ mod tests {
         assert!(client.set_thinking("loud".into()).is_err() && client.set_model("  ".into()).is_err());
         assert_eq!(client.thinking_levels().len(), 6);
         let channel = client.open_host_channel(format!("tester@127.0.0.1:{port}/")).unwrap();
-        assert_eq!(channel.model_choices(false).unwrap().len(), 2);
+        assert_eq!(channel.model_choices(false).unwrap().len(), 3);
         let models = channel.model_choices(true).unwrap();
+        // The assigned role comes first and stays listed though its model is hidden; an unset role is not offered.
         assert_eq!(
-            models.iter().map(|m| (m.id.as_str(), m.detail.as_str())).collect::<Vec<_>>(),
+            models.iter().map(|m| (m.id.as_str(), m.detail.as_str(), m.hidden)).collect::<Vec<_>>(),
             [
-                ("anthropic/claude-sonnet-5-5", "anthropic"),
-                ("local/tiny", "listed"),
-                ("claude-code/opus", "Claude Code"),
+                ("@smol", "local/tiny · custom role", None),
+                ("anthropic/claude-sonnet-5-5", "anthropic", Some(false)),
+                ("local/tiny", "listed", Some(true)),
+                ("claude-code/opus", "Claude Code", Some(false)),
             ]
         );
+        channel.set_model_excluded("local/tiny".into(), false).unwrap();
+        assert_eq!(calls("set_model_excluded"), [json!({"id": "local/tiny", "excluded": false})]);
 
         // Suggestions come from the host; what this client cannot run is listed as such and refused with a reason.
         let all = client.slash_suggestions(String::new());

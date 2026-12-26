@@ -25,11 +25,14 @@ Enter on a role in `/roles` opens its editor: **Model** (a concrete model; the l
 
 ## models.toml
 
+The session model picker in the terminal, desktop app and iOS shares the host profile’s `picker_exclude` list. Use exact `provider/model` IDs, without a thinking level. Hiding a model leaves the current session, assigned `@roles`, explicit model IDs and the role and failover editors unchanged.
+
 mu reads model config from `models.toml` in its profile home (`~/.mu/models.toml`, or `~/.mu/profiles/<name>/models.toml` under a profile), never from omp's files. It holds the roles, the plan-approval `cycle_order`, per-model limits (what `models.yml` did) and compaction thresholds:
 
 ```toml
 set = "openai"                        # the active set; optional
 cycle_order = ["smol", "default", "slow"]
+picker_exclude = ["modal/org/model"]
 
 [sets.main]
 default = "anthropic/claude-opus-5-5:high"

@@ -19,6 +19,8 @@ use mu_base::wire::{
     AgentLine, ClientLine, MIN_WIRE, Role, SNAPSHOT_PAGE, SnapshotPage, WIRE, WireCommand, WireEvent, compact_tools,
     event_line, from_line, to_line,
 };
+use mu_front::host::models::{MODEL_ROWS, SET_MODEL_EXCLUDED, SetModelExcluded};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
@@ -2492,6 +2494,7 @@ impl Workspace {
             ClientLine::Command(WireCommand::Command(Command::AcceptQueuedDraft(_))) => {}
             ClientLine::Command(c) => self.wire_command(id, conn, host, c),
             ClientLine::Message { id: message, command } => {
+                let command = self.resolve_role(command);
                 let accepted = {
                     let mut st = self.state();
                     match st.session_mut(id) {
@@ -2569,9 +2572,17 @@ impl Workspace {
         }
     }
 
+    /// `/model @role` as the model it stands for.
+    fn resolve_role(&self, command: Command) -> Command {
+        let Command::SetModel(id) = command else { return command };
+        let mut settings = self.0.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Command::SetModel(id.strip_prefix('@').and_then(|role| settings.models().role_model(role)).unwrap_or(id))
+    }
+
     fn wire_command(&self, id: &str, conn: u64, host: &str, cmd: WireCommand) {
         let answer = match cmd {
             WireCommand::Command(c) => {
+                let c = self.resolve_role(c);
                 let mut st = self.state();
                 if let Err(c) = plans::command(&mut st, id, conn, c)
                     && let Some(s) =
@@ -2851,13 +2862,21 @@ impl Workspace {
                     entry("focus", "Work on one task at a time [prompt]", true),
                 ]})
             }
-            "model_rows" => json!({"roles": [], "error": null, "rows": (0..MODELS.len() + LAB_MODELS)
-                .map(|i| {
-                    let id = model_at(i).1;
-                    let provider = id.split('/').next().unwrap_or("demo").to_owned();
-                    json!({"id": id, "kind": {"Direct": {"provider": provider, "key": null}}})
-                })
-                .collect::<Vec<_>>()}),
+            MODEL_ROWS | SET_MODEL_EXCLUDED => {
+                let rows = (0..MODELS.len() + LAB_MODELS)
+                    .map(|i| {
+                        let id = model_at(i).1;
+                        let provider = id.split('/').next().unwrap_or("demo").to_owned();
+                        json!({"id": id, "kind": {"Direct": {"provider": provider, "key": null}}})
+                    })
+                    .collect();
+                let mut settings = self.0.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if call == SET_MODEL_EXCLUDED {
+                    let a = SetModelExcluded::deserialize(args).map_err(|e| format!("bad arguments: {e}"))?;
+                    settings.models().set_excluded(a.id, a.excluded);
+                }
+                settings.models().model_rows(rows)
+            }
             "expand" => {
                 let name = args.get(0).and_then(Value::as_str).unwrap_or_default();
                 if name == "focus" {

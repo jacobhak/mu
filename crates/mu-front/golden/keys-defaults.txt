@@ -254,6 +254,8 @@ select.context_up: PageUp
 select.context_down: PageDown
 overlay.approval_pattern: e
 overlay.memory_revert: r
+overlay.model_hide: Ctrl+X
+overlay.model_show_hidden: Tab
 overlay.open_artifact: o
 window.agent_palette: Super+p, Ctrl+Shift+P, Ctrl+X b
 window.full_palette: Super+k, Ctrl+Shift+K, Alt+x

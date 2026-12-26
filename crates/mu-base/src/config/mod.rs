@@ -574,6 +574,19 @@ impl Configs {
         self.models.borrow().sets.keys().cloned().collect()
     }
 
+    /// Another host process for this profile may have edited the picker since startup.
+    pub fn picker_exclusions(&self) -> Vec<String> {
+        match std::fs::read_to_string(models_path()) {
+            Ok(text) => model_config::parse(&text).0.picker_exclude,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => self.models.borrow().picker_exclude.clone(),
+        }
+    }
+
+    pub fn set_model_excluded(&self, id: &str, excluded: bool) -> Result<(), String> {
+        self.edit_models(|text| model_config::write_picker_exclusion(text, id, excluded))
+    }
+
     pub fn active_set(&self) -> Option<String> {
         self.models.borrow().active().map(String::from)
     }

@@ -2,6 +2,7 @@
 //! A key never reaches into the app: it either keeps the overlay open, closes it, or hands the
 //! app an `OverlayEvent` saying what the user chose.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crossterm::event::KeyEvent;
@@ -81,6 +82,8 @@ pub enum Overlay {
     Model {
         pick: Picker<String>,
         request: u64,
+        /// `None` when the host cannot hide models.
+        hidden: Option<HiddenModels>,
     },
     ModelRoles {
         st: Box<RoleEditor>,
@@ -194,6 +197,12 @@ pub enum Overlay {
     },
 }
 
+/// The models the session picker leaves out, and whether it lists them anyway.
+pub struct HiddenModels {
+    pub ids: HashSet<String>,
+    pub shown: bool,
+}
+
 type Outcome = (Option<Overlay>, Option<OverlayEvent>);
 
 /// Runs a key on a picker whose choice is one value: the overlay stays while it is pending, and a
@@ -257,6 +266,13 @@ pub enum OverlayEvent {
     OpenArtifact(mu_base::events::Artifact),
     /// Switch this session to the model.
     SetModel(String),
+    /// Hide this row from the session picker, or restore it.
+    SetModelExcluded {
+        id: String,
+        excluded: bool,
+    },
+    /// Rebuild the session picker for this request.
+    ReloadModels(u64),
     LoadRoleModels,
     SaveThreshold {
         threshold: String,
@@ -522,8 +538,23 @@ impl Overlay {
     /// Handles one key. Returns the overlay if it stays open, and what the user chose, if anything.
     pub fn on_key(self, k: KeyEvent, km: &Keymap) -> (Option<Overlay>, Option<OverlayEvent>) {
         match self {
-            Overlay::Model { pick, request } => {
-                pick_one(pick, k, |pick| Overlay::Model { pick, request }, OverlayEvent::SetModel, km)
+            Overlay::Model { pick, request, mut hidden } => {
+                if let Some(h) = &mut hidden {
+                    if km.hit_event(&keymap::OVERLAY_MODEL_SHOW_HIDDEN, &k) {
+                        h.shown = !h.shown;
+                        return (
+                            Some(Overlay::Model { pick, request, hidden }),
+                            Some(OverlayEvent::ReloadModels(request)),
+                        );
+                    }
+                    if km.hit_event(&keymap::OVERLAY_MODEL_HIDE, &k) {
+                        let ev = pick
+                            .highlighted()
+                            .map(|id| OverlayEvent::SetModelExcluded { id: id.clone(), excluded: !h.ids.contains(id) });
+                        return (Some(Overlay::Model { pick, request, hidden }), ev);
+                    }
+                }
+                pick_one(pick, k, |pick| Overlay::Model { pick, request, hidden }, OverlayEvent::SetModel, km)
             }
             Overlay::ModelRoles { mut st } => match st.on_key(k, km) {
                 RoleEditorAction::Pending => (Some(Overlay::ModelRoles { st }), None),
@@ -734,7 +765,8 @@ mod tests {
 
     #[test]
     fn model_picker_switches_only_and_model_roles_expose_the_editor_select() {
-        let ov = Overlay::Model { pick: rows("m", &[("a/x", "a/x".into()), ("@smol", "@smol".into())]), request: 9 };
+        let pick = rows("m", &[("a/x", "a/x".into()), ("@smol", "@smol".into())]);
+        let ov = Overlay::Model { pick, request: 9, hidden: None };
         let (rest, event) = ov.on_key(key(KeyCode::Enter), &km());
         assert!(rest.is_none());
         assert!(matches!(event, Some(OverlayEvent::SetModel(id)) if id == "a/x"));
