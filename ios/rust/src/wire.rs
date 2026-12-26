@@ -938,7 +938,26 @@ impl Model {
     }
 
     fn request_line(&self, now: Instant) -> Option<String> {
-        if self.request_active() { self.request_watch.line(now) } else { None }
+        if !self.request_active() {
+            return None;
+        }
+        #[cfg(feature = "demo")]
+        {
+            static STALL_AFTER: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+            let stall_after = *STALL_AFTER.get_or_init(|| {
+                std::env::var("MU_TEST_STALL_AFTER_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&ms| ms > 0)
+                    .map(Duration::from_millis)
+                    .unwrap_or(mu_base::request::STALL_AFTER)
+            });
+            self.request_watch.line_with_stall_after(now, stall_after)
+        }
+        #[cfg(not(feature = "demo"))]
+        {
+            self.request_watch.line(now)
+        }
     }
 
     fn clear_request_trace(&mut self) {

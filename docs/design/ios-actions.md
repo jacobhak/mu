@@ -1,13 +1,13 @@
 # Desktop actions on iPhone and iPad
 
-See [mobile workflows](ios-parity.md). Each ID names one desktop action, command, pane, picker, view or transcript variant. The middle column names an iOS source file and symbol, a UI test, or an explicit exclusion. A source reference identifies the implementation; it is not an automated behavior check or a claim that the shortcut or layout is identical. Slash IDs refer to the literal command, even when a button does the same job.
+See [mobile workflows](ios-parity.md). Each ID names one desktop action, command, pane, picker, view or transcript variant. The middle column names an iOS source file and symbol, a UI or unit test, or an explicit exclusion. A source reference identifies the implementation; it is not an automated behavior check or a claim that the shortcut or layout is identical. Slash IDs refer to the literal command, even when a button does the same job.
 
 | Desktop IDs | Mobile implementation or UI test | Behavior or exact difference |
 | --- | --- | --- |
 | chat.toggle_expanded depth.Compact depth.Outline depth.Expanded | ConversationFlowUITests.testNotesConversation | Cycle from collapsed work to open groups to open details and back. |
 | row.Work row.Explore transcript.Group transcript.Entry | ConversationFlowUITests.testNotesConversation | Expand consecutive work or reads and searches without hiding messages. |
-| transcript.Job | ConversationFlowUITests.testFourBackgroundJobsStayCompact | Open the background command group for single-line rows and each command for output. The transcript detail cycle applies to both folds. |
-| transcript.JobGroup | ConversationFlowUITests.testSubagentsCollapseIntoGroup | Group active subagents or background commands under one collapsible row with running and queued counts, then expand compact rows and individual details. |
+| transcript.Job | ConversationFlowArtifactsUnitTests.testFourBackgroundJobsStayCompact | Open the background command group for single-line rows and each command for output. The transcript detail cycle applies to both folds. |
+| transcript.JobGroup | ConversationFlowArtifactsUnitTests.testSubagentsCollapseIntoGroup | Group active subagents or background commands under one collapsible row with running and queued counts, then expand compact rows and individual details. |
 | transcript.Chips | ConversationFlowUITests.testLiveJobTail | The jobs button opens the live inspector independently of transcript disclosure. |
 | transcript.Prose | ConversationFlowUITests.testNotesConversation | Read formatted assistant text and search it without markup. |
 | row.Agent | ConversationFlowUITests.testNotesConversation | Group calls for one job. |

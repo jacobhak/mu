@@ -104,3 +104,17 @@ grep -Fxq -- '-only-testing:MuSpikeTests/LayoutUnitTests' "$work/args"
 MU_UITEST_REUSE_SIM=1 bash "$work/scripts/uitest.sh" iphone MuSpikeTests ComposerFlowUITests >/dev/null
 grep -Fxq -- '-only-testing:MuSpikeTests' "$work/args"
 grep -Fxq -- '-only-testing:MuSpikeUITests/ComposerFlowUITests' "$work/args"
+
+# When build-for-testing produced an .xctestrun bundle, pass -xctestrun instead of -derivedDataPath.
+mkdir -p "$work/build/uitest-derived/Build/Products"
+touch "$work/build/uitest-derived/Build/Products/MuSpikeUITests_iphonesimulator27.0-arm64.xctestrun"
+MU_UITEST_REUSE_SIM=1 bash "$work/scripts/uitest.sh" iphone ComposerFlowUITests >/dev/null
+grep -Fxq -- '-xctestrun' "$work/args"
+grep -Fxq -- 'build/uitest-derived/Build/Products/MuSpikeUITests_iphonesimulator27.0-arm64.xctestrun' "$work/args"
+if grep -Fxq -- '-derivedDataPath' "$work/args"; then exit 1; fi
+
+# Multiple .xctestrun bundles are ambiguous (e.g. across SDK upgrades); fall back to -derivedDataPath.
+touch "$work/build/uitest-derived/Build/Products/MuSpikeUITests_iphonesimulator26.0-arm64.xctestrun"
+MU_UITEST_REUSE_SIM=1 bash "$work/scripts/uitest.sh" iphone ComposerFlowUITests >/dev/null
+grep -Fxq -- '-derivedDataPath' "$work/args"
+if grep -Fxq -- '-xctestrun' "$work/args"; then exit 1; fi

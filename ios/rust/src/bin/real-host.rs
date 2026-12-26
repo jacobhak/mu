@@ -13,18 +13,31 @@ fn main() -> ExitCode {
     let home = mu_testutil::tmp();
     let mut result = ExitCode::FAILURE;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let exec_mode = args.first().is_some_and(|a| a == "--exec");
+    if exec_mode && args.len() < 2 {
+        eprintln!("usage: real-host --exec <command> [args...]");
+        return ExitCode::from(2);
+    }
     // A device and no test names means every test.
-    let lifecycle = args.len() == 1 || args.iter().any(|a| a.to_string_lossy().contains("LifecycleUITests"));
+    let lifecycle =
+        exec_mode || args.len() == 1 || args.iter().any(|a| a.to_string_lossy().contains("LifecycleUITests"));
     live_test::real_hosts::with_simulator_host(home.path(), lifecycle, |port, pin, agent, journey, client| {
-        let mut command = Command::new("scripts/uitest.sh");
+        let mut command = if exec_mode {
+            let mut cmd = Command::new(&args[1]);
+            cmd.args(&args[2..]);
+            cmd
+        } else {
+            let mut cmd = Command::new("scripts/uitest.sh");
+            cmd.args(&args);
+            cmd
+        };
         command
-            .args(&args)
             .env("TEST_RUNNER_MU_REAL_HOST", format!("{port} {pin} {agent}"))
             .env("TEST_RUNNER_MU_SIM_IDENTITY", STANDARD.encode(client.private_key().unwrap()));
         if let Some(journey) = journey {
             command.env("TEST_RUNNER_MU_LIFECYCLE", journey);
         }
-        let status = command.status().expect("launch uitest.sh");
+        let status = command.status().expect("launch test command");
         if status.success() {
             result = ExitCode::SUCCESS;
         }

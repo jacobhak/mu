@@ -16,6 +16,7 @@ final class LifecycleUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["MU_REAL_HOST"] = try XCTUnwrap(env["MU_REAL_HOST"])
         app.launchEnvironment["MU_SIM_IDENTITY"] = try XCTUnwrap(env["MU_SIM_IDENTITY"])
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
         app.launch()
         app.buttons["connect"].tap()
 

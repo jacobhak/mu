@@ -97,7 +97,8 @@ fi
 if [ "$action" = save ] && [ "$kind" != ios-derived ]; then
   # Reap accumulated old Cargo build-dir hashes so snapshots stay below max_gib instead of skipping saves permanently.
   rm -rf "$source/tmp" "$source/cargo-timings" "$source"/*/incremental "$source"/*/*/incremental
-  max_hashes=${MU_MAC_TARGET_MAX_HASHES:-4}
+  # Keep enough hashes for crates with multiple active versions/host+target units (e.g. getrandom=8, libc=6).
+  max_hashes=${MU_MAC_TARGET_MAX_HASHES:-24}
   for build_dir in "$source"/*/build "$source"/*/*/build; do
     [ -d "$build_dir" ] || continue
     for crate_dir in "$build_dir"/*; do

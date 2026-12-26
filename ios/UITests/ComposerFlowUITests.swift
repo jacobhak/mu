@@ -7,10 +7,12 @@ final class ComposerFlowUITests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launch()
+        app.launchEnvironment["MU_DEMO_PACE_MS"] = "0"
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
     }
 
     func testDraftLaunchStartsCleanlyWithoutRedundantControls() {
+        app.launch()
         app.buttons["sampleWorkspace"].tap()
         let add = app.buttons["newAgent"]
         XCTAssertTrue(add.waitForExistence(timeout: 20))
@@ -31,7 +33,8 @@ final class ComposerFlowUITests: XCTestCase {
     }
 
     func testDockAnswerFieldAndComposerShareTheKeyboard() {
-        openAgent("notes-sync")
+        app.launchArguments = ["-MuSampleAgent", "notes-sync"]
+        app.launch()
         let dockField = app.textFields["answer-0"]
         XCTAssertTrue(dockField.waitForExistence(timeout: 20), "Conflict handling sheet has no answer field")
         XCTAssertTrue(app.otherElements["questionSheet"].exists)
@@ -84,6 +87,7 @@ final class ComposerFlowUITests: XCTestCase {
     }
 
     func testMultiQuestionSheetStepsThroughQuestionsAndSkips() {
+        app.launch()
         openAgent("release-docs")
         let input = app.textViews["input"]
         XCTAssertTrue(input.waitForExistence(timeout: 20))
