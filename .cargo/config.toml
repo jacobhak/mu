@@ -22,3 +22,9 @@ fingerprint = "content"
 # 1.5 GB, in half the time). cargo links five such binaries at once, so a 6 GiB build node ran out of memory.
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-Zunstable-options", "-Clink-self-contained=+linker", "-Clinker-features=+lld"]
+
+# Cranelift does not report `fp-armv8` on aarch64, so rustc warns that crates built with it and with LLVM mix
+# ABIs. They do not: both pass floats in FP registers. rust-lang/rustc_codegen_cranelift#1732 fixes only macOS;
+# drop this once the pinned toolchain reports the feature on both macOS and Linux.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-Cunsafe-allow-abi-mismatch=target-feature"]
