@@ -1700,12 +1700,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 table.tableHeaderView = nil
             }
         }
-        let canRestart = snap?.requestActive == true
-        retryButton.setTitle(canRestart ? "Abort & Retry" : "Retry", for: .normal)
-        retryButton.accessibilityHint = canRestart ? "Restarts the current model request without stopping the turn"
-            : "Resends the last request after a failed or stopped turn"
-        retryButton.isEnabled = controlling && (canRestart || snap?.canRetry == true)
-        retryButton.isHidden = !retryButton.isEnabled
+        updateRetryButton()
 
         let modelName = snap?.model ?? ""
         modelButton.configuration?.title = TranscriptSetting.showModel.enabled ? (modelName.isEmpty ? "Model" : modelName) : nil
@@ -1891,8 +1886,18 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
     }
 
+    private func updateRetryButton() {
+        let showRestart = snap?.requestActive == true && requestLine != nil
+        retryButton.setTitle(showRestart ? "Abort & Retry" : "Retry", for: .normal)
+        retryButton.accessibilityHint = showRestart ? "Restarts the current model request without stopping the turn"
+            : "Resends the last request after a failed or stopped turn"
+        retryButton.isEnabled = controlling && (showRestart || snap?.canRetry == true)
+        retryButton.isHidden = !retryButton.isEnabled
+    }
+
     private func updateActivity() {
         syncRequestClock()
+        updateRetryButton()
         guard !detached, !suspended else {
             activitySpinner.stopAnimating()
             updateActivityBarVisibility()
@@ -3178,6 +3183,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let restart = snap?.requestActive == true
         guard controlling, restart || snap?.canRetry == true else { return }
         wake()
+        if restart {
+            requestLineTask?.cancel()
+            requestLineTask = nil
+            requestLine = nil
+            updateActivity()
+        }
         model.run({ client in
             if restart { try client.restartRequest() } else { try client.retry() }
         }) { [weak self] error in
