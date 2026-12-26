@@ -7,11 +7,11 @@ mod tests;
 
 use super::{AGENT_NAME, API_BASE, Account, Endpoints, Known, Tokens};
 use anyhow::{Context, Result, anyhow, bail};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use callback::{Expect, Issued, Step};
 use reqwest::Url;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
