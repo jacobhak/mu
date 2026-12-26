@@ -2,12 +2,12 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Installs rustls' process-default crypto provider (ring). reqwest is built with
+/// Installs rustls' process-default crypto provider (aws-lc-rs). reqwest is built with
 /// `rustls-no-provider`, so a client built before this call panics. Idempotent.
 pub fn install_crypto() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 

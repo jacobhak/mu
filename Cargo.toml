@@ -89,7 +89,7 @@ anyhow = "1"
 libc = "0.2"
 vt100 = "0.18"
 reqwest = { version = "0.13.5", default-features = false, features = ["stream", "rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 unicode-segmentation = "1.13"
 sha2 = "0.11.1"
 ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "encryption"] }
@@ -99,7 +99,7 @@ hkdf = "0.12"
 sha2_10 = { package = "sha2", version = "0.10" }
 zeroize = "1"
 getrandom = "0.3"
-ring = "0.17"
+aws-lc-rs = "1.20"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSBitmapImageRep", "NSImageRep"] }
 

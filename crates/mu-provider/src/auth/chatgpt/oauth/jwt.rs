@@ -3,9 +3,9 @@
 use super::LEEWAY;
 use crate::auth::chatgpt::Endpoints;
 use anyhow::{Context, Result, anyhow, bail};
+use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;

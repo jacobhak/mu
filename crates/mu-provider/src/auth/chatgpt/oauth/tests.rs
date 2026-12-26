@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::auth::chatgpt::DIRECT_SCOPE;
+use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::engine::general_purpose::STANDARD;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -48,7 +48,7 @@ fn rsa_components(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn jwks() -> String {
-    let (n, e) = rsa_components(test_key().public().as_ref());
+    let (n, e) = rsa_components(test_key().public_key().as_ref());
     json!({"keys": [{
         "kty": "RSA", "kid": KID, "alg": "RS256", "use": "sig",
         "n": URL_SAFE_NO_PAD.encode(n), "e": URL_SAFE_NO_PAD.encode(e),
@@ -61,7 +61,7 @@ fn sign_jwt(header: Value, claims: &Value) -> String {
     let input =
         format!("{}.{}", URL_SAFE_NO_PAD.encode(header.to_string()), URL_SAFE_NO_PAD.encode(claims.to_string()));
     let key = test_key();
-    let mut sig = vec![0u8; key.public().modulus_len()];
+    let mut sig = vec![0u8; key.public_modulus_len()];
     key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), input.as_bytes(), &mut sig).unwrap();
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
 }

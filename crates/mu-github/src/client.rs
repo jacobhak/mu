@@ -118,7 +118,7 @@ impl Client {
     pub fn with_api(token: Token, api: &str) -> Result<Self> {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         });
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)

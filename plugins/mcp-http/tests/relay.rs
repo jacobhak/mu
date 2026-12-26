@@ -440,7 +440,7 @@ async fn finish_login(h: &mut Harness, mut on_url: impl AsyncFnMut(&mut Harness,
 
 /// A browser stand-in; reqwest needs the process-wide crypto provider before it builds a client.
 fn browser(follow: bool) -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let policy = if follow { reqwest::redirect::Policy::default() } else { reqwest::redirect::Policy::none() };
     reqwest::Client::builder().redirect(policy).build().unwrap()
 }
