@@ -176,7 +176,14 @@ impl SessionView {
             }
             Touch::ToggleJob(name) => {
                 let open = !transcript::job_expanded(&self.transcript, &name);
-                self.transcript.job_folds.insert(name.to_string(), open);
+                self.transcript.job_folds.insert(mu_front::live_jobs::job_key(&name), open);
+                self.sync_units();
+                cx.notify();
+                return;
+            }
+            Touch::ToggleJobGroup(kind) => {
+                let open = !transcript::job_group_expanded(&self.transcript, kind);
+                self.transcript.job_folds.insert(mu_front::live_jobs::group_key(kind).into(), open);
                 self.sync_units();
                 cx.notify();
                 return;

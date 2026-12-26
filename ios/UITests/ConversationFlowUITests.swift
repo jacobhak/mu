@@ -578,6 +578,46 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         XCTAssertGreaterThan(answer.frame.height, 40)
     }
 
+    func testSubagentsCollapseIntoGroup() {
+        app.launchArguments = ["-MuSampleAgent", "work-inspection"]
+        app.launch()
+        let table = app.tables["transcript"]
+        let summary = table.buttons["subagentsToggle"]
+        let jobs = table.buttons.matching(identifier: "liveJobToggle")
+        let output = table.textViews["transcriptJobOutput"]
+        XCTAssertTrue(summary.appears(timeout: 20))
+        XCTAssertEqual(summary.label, "Subagents · 2 running")
+        XCTAssertEqual(summary.value as? String, "collapsed")
+        XCTAssertLessThanOrEqual(summary.frame.height, 52)
+        XCTAssertEqual(jobs.count, 0)
+        XCTAssertFalse(output.exists)
+        shot("subagents-1-collapsed")
+
+        summary.tap()
+        XCTAssertEqual(summary.value as? String, "expanded")
+        XCTAssertEqual(jobs.count, 2)
+        for job in jobs.allElementsBoundByIndex {
+            XCTAssertEqual(job.value as? String, "collapsed")
+            XCTAssertLessThanOrEqual(job.frame.height, 52)
+        }
+        XCTAssertFalse(output.exists)
+        shot("subagents-2-list")
+
+        let second = jobs.matching(NSPredicate(format: "label BEGINSWITH 'ClientPhase'")).firstMatch
+        XCTAssertTrue(second.exists)
+        second.tap()
+        XCTAssertEqual(second.value as? String, "expanded")
+        XCTAssertTrue(output.appears(timeout: 5))
+        let detail = output.value as? String ?? ""
+        XCTAssertTrue(detail.contains("bash offload run --help"))
+        shot("subagents-3-detail")
+
+        summary.tap()
+        XCTAssertEqual(summary.value as? String, "collapsed")
+        XCTAssertEqual(jobs.count, 0)
+        XCTAssertFalse(output.exists)
+    }
+
 
     private func markdownTable() throws {
         menu("Find in Conversation")

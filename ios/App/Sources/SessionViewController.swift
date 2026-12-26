@@ -1539,6 +1539,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         let historyCount = outline.historyCount
         let activityChanged = activity != outlineActivity
         liveJobs = jobs
+        folds = retainLiveJobFolds(folds: folds, jobs: Outline.liveJobEntries(liveJobs))
         outlineActivity = activity
         if change == .unchanged && !activityChanged {
             outline.updateJobs(liveJobs, depth: depth, folds: folds)
@@ -3713,13 +3714,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             var jobTitle: String?
             var jobCost: Double?
             switch item.kind {
-            case .backgroundJobs(let title):
+            case .liveJobGroup(let title, let subagents):
                 row.role = "job"
-                disclosure = Disclosure(title: title, open: item.open == true, identifier: "backgroundJobsToggle", compact: true)
-            case .liveJob(let title, let cost, let command):
+                disclosure = Disclosure(
+                    title: title, open: item.open == true,
+                    identifier: subagents ? "subagentsToggle" : "backgroundJobsToggle", compact: true)
+            case .liveJob(let title, let cost, _):
                 jobCost = cost
                 if let open = item.open {
-                    disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle", compact: command)
+                    disclosure = Disclosure(title: title, open: open, identifier: "liveJobToggle", compact: true)
                 } else if row.text != title {
                     jobTitle = title
                 }
@@ -3940,7 +3943,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         items.filter { selected.contains($0.key) }.map { item in
             if case .group(let heading) = item.kind { return heading.summary }
             switch item.kind {
-            case .backgroundJobs(let title), .liveJob(let title, _, _): return title
+            case .liveJobGroup(let title, _), .liveJob(let title, _, _): return title
             default: break
             }
             let text = item.rows.map(\.plainText).joined(separator: "\n\n")
@@ -4364,7 +4367,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             apply(next, change: .between(rows, next.rows))
             let after = cells()
             let kept = before.keys.filter { after[$0] != nil }
-            guard kept.contains(where: { $0 == Outline.backgroundJobsKey || $0.hasPrefix("live:") }) else {
+            guard kept.contains(where: { $0 == Outline.backgroundJobsKey || $0 == Outline.subagentsKey || $0.hasPrefix("live:") }) else {
                 return "\(what): no job card stayed on screen"
             }
             let replaced = kept.filter { before[$0] !== after[$0] }.sorted()
@@ -4372,9 +4375,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         apply(next)
         let summary = Outline.backgroundJobsKey
-        let first = "live:1:bg_1"
-        let second = "live:2:bg_2"
-        guard let at = outline.index[summary], items[at].kind == .backgroundJobs("Background jobs · 2 running · 1 queued"),
+        let first = liveJobKey(name: "bg_1")
+        let second = liveJobKey(name: "bg_2")
+        guard let at = outline.index[summary], items[at].kind == .liveJobGroup("Background jobs · 2 running · 1 queued", subagents: false),
               items[at].open == false, outline.index[first] == nil else { return "Missing collapsed queued summary" }
         let before = table.reconfigured
         next.jobDetails[1].tail.append("step 2")
@@ -4384,12 +4387,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         toggleFold(first)
         let issue = update("job output") {
             next.jobDetails[0].state = "running"
+            next.jobDetails[0].started += 5
             next.jobDetails[0].tail.append("step 2")
         } ?? update("a new message") {
             next.rows.append(Row(role: "assistant", text: "Still building.", tool: nil, images: [], startedMs: nil, durationMs: nil))
         }
         if let issue { return issue }
-        guard let group = outline.index[summary], items[group].kind == .backgroundJobs("Background jobs · 3 running"),
+        guard let group = outline.index[summary], items[group].kind == .liveJobGroup("Background jobs · 3 running", subagents: false),
               let opened = outline.index[first], items[opened].rows.first?.text.hasSuffix("step 2") == true,
               items[opened].open == true, let closed = outline.index[second], items[closed].open == false else {
             return "Job streaming changed the reader's folds"
@@ -4404,6 +4408,51 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         guard let soloOpen = outline.index[second], items[soloOpen].open == true,
               items[soloOpen].rows.first?.text.contains("$ make 2") == true else {
             return "Single background job did not open directly"
+        }
+        next.jobDetails = [
+            JobDetail(
+                name: "Runner", kind: "task", isSubagent: true, state: "running", task: "Run tests",
+                output: "bash cargo test", note: "", model: "sonnet",
+                ports: [], tools: 10, started: 10, startedMs: nil, durationMs: nil, cost: 0.07, tail: [], result: ""),
+            JobDetail(
+                name: "Medical", kind: "task", isSubagent: true, state: "queued", task: "Check medical flow",
+                output: "", note: "", model: "",
+                ports: [], tools: 0, started: 11, startedMs: nil, durationMs: nil, cost: nil, tail: [], result: ""),
+        ]
+        apply(next, change: .between(rows, next.rows))
+        let subagents = Outline.subagentsKey
+        let runner = liveJobKey(name: "Runner")
+        let medical = liveJobKey(name: "Medical")
+        guard let subAt = outline.index[subagents],
+              items[subAt].kind == .liveJobGroup("Subagents · 1 running · 1 queued", subagents: true),
+              items[subAt].open == false, outline.index[runner] == nil else {
+            return "Missing collapsed subagents summary"
+        }
+        toggleFold(subagents)
+        guard let runnerAt = outline.index[runner], items[runnerAt].open == false, items[runnerAt].indent == 1,
+              items[runnerAt].rows.first?.text.isEmpty == true,
+              let medicalAt = outline.index[medical], items[medicalAt].open == false else {
+            return "Subagents did not expand into compact rows"
+        }
+        toggleFold(runner)
+        guard let runnerOpen = outline.index[runner], items[runnerOpen].open == true,
+              items[runnerOpen].rows.first?.text.contains("sonnet") == true,
+              items[runnerOpen].rows.first?.text.contains("bash cargo test") == true else {
+            return "Subagent row did not expand its model and activity"
+        }
+        let twoSubagents = next.jobDetails
+        next.jobDetails = [twoSubagents[0]]
+        apply(next, change: .between(rows, next.rows))
+        guard outline.index[subagents] == nil, let soloSub = outline.index[runner],
+              items[soloSub].indent == 0, items[soloSub].open == true else {
+            return "Single subagent kept group wrapper or lost its fold"
+        }
+        next.jobDetails = []
+        apply(next, change: .between(rows, next.rows))
+        next.jobDetails = twoSubagents
+        apply(next, change: .between(rows, next.rows))
+        guard let resetAt = outline.index[subagents], items[resetAt].open == false, outline.index[runner] == nil else {
+            return "New subagent group reused stale open fold"
         }
         let workRows = [
             Row(role: "tool", text: "", tool: ToolRun(

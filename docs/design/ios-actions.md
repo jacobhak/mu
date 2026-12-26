@@ -7,6 +7,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | chat.toggle_expanded depth.Compact depth.Outline depth.Expanded | ConversationFlowUITests.testNotesConversation | Cycle from collapsed work to open groups to open details and back. |
 | row.Work row.Explore transcript.Group transcript.Entry | ConversationFlowUITests.testNotesConversation | Expand consecutive work or reads and searches without hiding messages. |
 | transcript.Job | ConversationFlowUITests.testFourBackgroundJobsStayCompact | Open the background command group for single-line rows and each command for output. The transcript detail cycle applies to both folds. |
+| transcript.JobGroup | ConversationFlowUITests.testSubagentsCollapseIntoGroup | Group active subagents or background commands under one collapsible row with running and queued counts, then expand compact rows and individual details. |
 | transcript.Chips | ConversationFlowUITests.testLiveJobTail | The jobs button opens the live inspector independently of transcript disclosure. |
 | transcript.Prose | ConversationFlowUITests.testNotesConversation | Read formatted assistant text and search it without markup. |
 | row.Agent | ConversationFlowUITests.testNotesConversation | Group calls for one job. |

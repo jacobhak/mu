@@ -26,6 +26,7 @@ pub mod keymap;
 pub mod keys;
 pub mod layout;
 pub mod limits;
+pub mod live_jobs;
 pub mod mcp;
 pub mod migration;
 pub mod open;
