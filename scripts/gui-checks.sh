@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Set MU_GUI_CHECK_ONLY=1 on macOS PRs when only non-GUI Rust crates changed (gui-linux runs the full suite).
+# Set MU_GUI_CHECK_ONLY=1 on macOS PRs (gui-linux runs clippy, the full test suite, and shots).
 if [ "${MU_GUI_CHECK_ONLY:-0}" = "1" ]; then
   cargo check -p mu-gui --all-targets --locked
   exit 0

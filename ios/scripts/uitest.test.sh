@@ -17,7 +17,7 @@ xcrun() {
         create) printf 'temporary\n' ;;
         export) printf 'export\n' >>"$work/events" ;;
         boot|shutdown|delete) printf '%s %s\n' "$2" "$3" >>"$work/events" ;;
-        bootstatus) return 0 ;;
+        bootstatus|uninstall) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -84,3 +84,23 @@ diff -u <(printf 'test-without-building\n') "$work/xcode_ops"
 MU_UITEST_OUT=build/uitest-custom MU_UITEST_REUSE_SIM=0 \
     bash "$work/scripts/uitest.sh" iphone ComposerFlowUITests >/dev/null
 [[ -f $work/build/uitest-custom/result.txt ]]
+
+# MU_UITEST_SIM_NAME selects a dedicated reused simulator (created if absent) without touching the parallel template.
+: >"$work/events"
+MU_UITEST_REUSE_SIM=1 MU_UITEST_SIM_NAME=mu-ios-uitest-iPhone-17-serial MU_UITEST_OUT=build/uitest-serial \
+    bash "$work/scripts/uitest.sh" iphone ComposerFlowUITests >/dev/null
+diff -u <(printf 'boot temporary\nshutdown temporary\n') "$work/events"
+
+# unit mode targets the in-process MuSpikeTests bundle.
+xcodebuild() {
+    printf '%s\n' "$@" >"$work/args"
+    return 0
+}
+export -f xcodebuild
+MU_UITEST_REUSE_SIM=1 bash "$work/scripts/uitest.sh" unit >/dev/null
+grep -Fxq -- '-only-testing:MuSpikeTests' "$work/args"
+MU_UITEST_REUSE_SIM=1 bash "$work/scripts/uitest.sh" unit LayoutUnitTests >/dev/null
+grep -Fxq -- '-only-testing:MuSpikeTests/LayoutUnitTests' "$work/args"
+MU_UITEST_REUSE_SIM=1 bash "$work/scripts/uitest.sh" iphone MuSpikeTests ComposerFlowUITests >/dev/null
+grep -Fxq -- '-only-testing:MuSpikeTests' "$work/args"
+grep -Fxq -- '-only-testing:MuSpikeUITests/ComposerFlowUITests' "$work/args"

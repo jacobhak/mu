@@ -4,10 +4,12 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 script=$root/scripts/$(basename "$0")
 cd "$root"
-case ${1:-iphone} in
+mode=${1:-iphone}
+case $mode in
     iphone) device='iPhone 17'; out=${MU_UITEST_OUT:-build/uitest} ;;
     ipad) device='iPad Pro 11-inch (M5)'; out=${MU_UITEST_OUT:-build/uitest-ipad} ;;
-    *) echo "usage: $0 [iphone|ipad] [test-class[/test-method] ...]" >&2; exit 2 ;;
+    unit) device='iPhone 17'; out=${MU_UITEST_OUT:-build/unittest} ;;
+    *) echo "usage: $0 [iphone|ipad|unit] [test-class[/test-method] ...]" >&2; exit 2 ;;
 esac
 
 if [[ ${MU_UITEST_PHASE:-} != run ]]; then
@@ -32,7 +34,7 @@ if [[ ${MU_UITEST_PHASE:-} != run ]]; then
         if [[ $rc -eq 75 ]]; then
             while IFS= read -r stale; do
                 [[ -n $stale ]] && xcrun simctl shutdown "$stale" >/dev/null 2>&1 || true
-            done < <(xcrun simctl list devices booted -j 2>/dev/null                 | jq -r '.devices[][] | select(.name | startswith("mu-ios-uitest-")) | .udid' || true)
+            done < <(xcrun simctl list devices booted -j 2>/dev/null | jq -r '.devices[][] | select(.name | contains("mu-ios-uitest-")) | .udid' || true)
             MU_UITEST_PHASE=run exec /usr/local/bin/mac-heavy-slot simulator -- "$script" "$@"
         fi
         exit "$rc"
@@ -45,24 +47,35 @@ if [[ ${MU_UITEST_PARALLEL:-0} -gt 1 ]]; then
 else
     filters=(-parallel-testing-enabled NO)
 fi
-if [[ $# = 0 ]]; then
-    if [[ $out = build/uitest-ipad ]]; then
-        set -- TabletWorkspaceUITests LayoutUITests/testPreviewStaysInTheReadingColumn \
-            LayoutUITests/testHostActionsLeaveRoomForTheListTitle \
-            ConversationFlowArtifactsUITests/testWideScreenshotThumbnailUsesActualAspect
+if [[ $mode == unit ]]; then
+    if [[ $# = 0 ]]; then
+        filters+=(-only-testing:MuSpikeTests)
     else
-        filters+=(-skip-testing:MuSpikeUITests/TabletWorkspaceUITests)
-        if [[ -z ${TEST_RUNNER_MU_REAL_HOST:-} ]]; then
-            filters+=(-skip-testing:MuSpikeUITests/RealHostUITests -skip-testing:MuSpikeUITests/LifecycleUITests)
+        for test in "$@"; do filters+=("-only-testing:MuSpikeTests/$test"); done
+    fi
+else
+    if [[ $# = 0 ]]; then
+        if [[ $mode == ipad ]]; then
+            set -- TabletWorkspaceUITests
+        else
+            filters+=(-skip-testing:MuSpikeTests -skip-testing:MuSpikeUITests/TabletWorkspaceUITests)
+            if [[ -z ${TEST_RUNNER_MU_REAL_HOST:-} ]]; then
+                filters+=(-skip-testing:MuSpikeUITests/RealHostUITests -skip-testing:MuSpikeUITests/LifecycleUITests)
+            fi
         fi
     fi
+    for test in "$@"; do
+        case $test in
+            MuSpikeTests|MuSpikeTests/*) filters+=("-only-testing:$test") ;;
+            *) filters+=("-only-testing:MuSpikeUITests/$test") ;;
+        esac
+    done
 fi
-for test in "$@"; do filters+=("-only-testing:MuSpikeUITests/$test"); done
 
 rm -rf "$out"
 mkdir -p "$out"
 if [[ ${MU_UITEST_REUSE_SIM:-0} == 1 ]]; then
-    sim_name="mu-ios-uitest-${device// /-}"
+    sim_name=${MU_UITEST_SIM_NAME:-"mu-ios-uitest-${device// /-}"}
     udid=$(xcrun simctl list devices available -j | jq -r --arg name "$sim_name" '
         [.devices[] | .[] | select(.name == $name and .isAvailable == true) | .udid] | first // empty
     ')
@@ -78,6 +91,9 @@ fi
 if [[ ${MU_UITEST_PARALLEL:-0} -le 1 ]]; then
     xcrun simctl boot "$udid" >/dev/null 2>&1 || true
     xcrun simctl bootstatus "$udid" -b >/dev/null
+    if [[ ${MU_UITEST_REUSE_SIM:-0} == 1 ]]; then
+        xcrun simctl uninstall "$udid" dev.mu.spike >/dev/null 2>&1 || true
+    fi
 fi
 
 export TEST_RUNNER_MU_SHOTS=${MU_UITEST_SHOTS:-0}
@@ -85,7 +101,8 @@ export TEST_RUNNER_MU_SHOTS=${MU_UITEST_SHOTS:-0}
 rc=0
 xcodebuild test-without-building -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
     -destination "platform=iOS Simulator,id=$udid" -derivedDataPath build/uitest-derived \
-    -resultBundlePath "$out/MuSpikeUITests.xcresult" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES "${filters[@]}" \
+    -resultBundlePath "$out/MuSpikeUITests.xcresult" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+    -test-timeouts-enabled YES -default-test-execution-time-allowance 180 "${filters[@]}" \
     2>&1 | tee "$out/xcodebuild.log" | while IFS= read -r line; do
         case $line in
             *'Test Case '*|*'Test case '*|*'error:'*|*'** TEST'*) printf '%s\n' "$line" ;;

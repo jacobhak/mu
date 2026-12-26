@@ -139,4 +139,20 @@ rm -rf "$target"
 [ ! -e "$target/tmp" ]
 [ ! -e "$target/debug/incremental" ]
 
+# The mu-only snapshot (used by macos-ios) stays isolated from the full desktop target snapshot.
+checkout isolated
+mkdir -p "$target"
+printf 'gui\n' > "$target/marker"
+"$helper" save
+rm -rf "$target"
+mkdir -p "$target"
+printf 'mu-only\n' > "$target/marker"
+"$helper" save mu
+rm -rf "$target"
+"$helper" restore
+[ "$(cat "$target/marker")" = gui ]
+rm -rf "$target"
+"$helper" restore mu
+[ "$(cat "$target/marker")" = mu-only ]
+
 printf 'mac-target tests passed\n'

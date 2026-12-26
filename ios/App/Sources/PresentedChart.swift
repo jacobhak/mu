@@ -13,7 +13,20 @@ final class PresentedChartCell: UITableViewCell {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    #if DEBUG
+    private(set) var smokeChartKind: String?
+    #endif
+
     func configure(_ chart: NativeChart, timing: WorkTiming?) {
+        #if DEBUG
+        switch chart.kind {
+        case .line: smokeChartKind = "line"
+        case .scatter: smokeChartKind = "scatter"
+        case .time: smokeChartKind = "time"
+        case .bar: smokeChartKind = "bar"
+        case .spark: smokeChartKind = "spark"
+        }
+        #endif
         contentConfiguration = UIHostingConfiguration {
             PresentedChartView(chart: chart, timing: timing)
                 .frame(maxWidth: .infinity)

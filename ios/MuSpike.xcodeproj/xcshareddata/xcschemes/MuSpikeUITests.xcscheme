@@ -38,6 +38,16 @@
                ReferencedContainer = "container:MuSpike.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "A00000000000000000000208"
+               BuildableName = "MuSpikeTests.xctest"
+               BlueprintName = "MuSpikeTests"
+               ReferencedContainer = "container:MuSpike.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

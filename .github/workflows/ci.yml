@@ -245,8 +245,7 @@ jobs:
       - name: run gui checks
         if: needs.paths.outputs.gui_ui == 'true'
         env:
-          MU_GUI_SKIP_CLIPPY: "1"
-          MU_GUI_SKIP_SHOTS: "1"
+          MU_GUI_CHECK_ONLY: "1"
         run: scripts/gui-checks.sh
       # Verify the app bundle builds and its signature holds when packaging/bundle inputs change
       # (a debug build: the release one is the release job's).
@@ -255,7 +254,7 @@ jobs:
         run: |
           cargo build --locked -p mu-gui -p mu -p mu-gateway -p mu-web -p mu-predict -p mu-memory --bins
           MU_PACKAGE_PROFILE=debug scripts/build-mcp-http.sh build
-          MU_PACKAGE_PROFILE=debug scripts/package-gui.sh
+          MU_PACKAGE_PROFILE=debug MU_PACKAGE_NO_TAR=1 scripts/package-gui.sh
           codesign -v dist/mu.app
       - name: save Mac target snapshot
         if: success() && (needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true')
@@ -280,7 +279,7 @@ jobs:
       - name: restore Mac target snapshots
         run: |
           if [ "${{ needs.paths.outputs.iphone }}" = "true" ]; then
-            scripts/ci-mac-target.sh restore
+            scripts/ci-mac-target.sh restore mu
             scripts/ci-mac-target.sh restore ios-derived
           fi
           scripts/ci-mac-target.sh restore ios
@@ -310,20 +309,23 @@ jobs:
           export MU_TEST_BINARY="$PWD/target/debug/mu"
           export MU_UITEST_SKIP_BUILD=1
           run_suite() {
-            # Offline sample classes run in parallel across 3 simulator clones; ComposerFlowUITests and
-            # RealHostUITests assert the software keyboard and run on fresh simulators below.
+            # Run in-process MuSpikeTests alongside gesture/scrolling/selection XCUITests on parallel
+            # simulator clones; keyboard and real-host tests require a dedicated serial simulator below.
             MU_UITEST_REUSE_SIM=1 MU_UITEST_PARALLEL=3 ios/scripts/uitest.sh iphone \
-              PresentedArtifactsUITests ConversationFlowUITests HistoryScrollingUITests \
-              ConversationFlowArtifactsUITests ReviewFeedbackUITests LayoutUITests \
-              TranscriptContentUITests ComposerDecisionsUITests
+              MuSpikeTests ConversationFlowUITests HistoryScrollingUITests TranscriptContentUITests
+            for suite in ComposerDecisionsUnitTests LayoutUnitTests ReviewFeedbackUnitTests ConversationFlowArtifactsUnitTests PresentedArtifactsUnitTests; do
+              grep -Eq "${suite}.*passed" ios/build/uitest/result.txt
+            done
             tests=$(grep -oE 'ConversationFlowUITests\.test[[:alnum:]_]+' docs/design/ios-actions.md | sort -u)
             for test in $tests; do
               method=${test#*.}
               grep -Eq "(ConversationFlowUITests ${method}\]|\.${method}\(\))' passed" ios/build/uitest/result.txt
             done
-            # Run the fresh-simulator iPhone suite and the iPad suite concurrently (1 iPhone + 1 iPad).
-            MU_UITEST_OUT=build/uitest-real-host ios/scripts/real-host-uitest.sh --core \
-              ComposerFlowUITests RealHostUITests LifecycleUITests &
+            # Serial iPhone and iPad simulators can run concurrently; concurrent iPhone xcodebuild processes contend on CoreSimulator.
+            MU_UITEST_REUSE_SIM=1 MU_UITEST_SIM_NAME=mu-ios-uitest-iPhone-17-serial \
+              MU_UITEST_OUT=build/uitest-real-host ios/scripts/real-host-uitest.sh --core \
+              ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard \
+              RealHostUITests LifecycleUITests &
             pid_real=$!
             MU_UITEST_REUSE_SIM=1 ios/scripts/uitest.sh ipad &
             pid_ipad=$!
@@ -339,7 +341,7 @@ jobs:
             if [ "$rc" -eq 75 ]; then
               while IFS= read -r stale; do
                 [ -n "$stale" ] && xcrun simctl shutdown "$stale" >/dev/null 2>&1 || true
-              done < <(xcrun simctl list devices booted -j 2>/dev/null | jq -r '.devices[][] | select(.name | startswith("mu-ios-uitest-")) | .udid' || true)
+              done < <(xcrun simctl list devices booted -j 2>/dev/null | jq -r '.devices[][] | select(.name | contains("mu-ios-uitest-")) | .udid' || true)
               /usr/local/bin/mac-heavy-slot simulator -- bash -euo pipefail -c 'run_suite'
             else
               exit "$rc"
@@ -351,7 +353,7 @@ jobs:
         if: success()
         run: |
           if [ "${{ needs.paths.outputs.iphone }}" = "true" ]; then
-            scripts/ci-mac-target.sh save
+            scripts/ci-mac-target.sh save mu
             scripts/ci-mac-target.sh save ios-derived
           fi
           scripts/ci-mac-target.sh save ios
