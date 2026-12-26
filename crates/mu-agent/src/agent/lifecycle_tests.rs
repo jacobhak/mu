@@ -260,3 +260,38 @@ fn a_run_nobody_drives_is_not_offered_the_tool() {
         assert!(a.tool_defs().iter().all(|d| d.name != "archive"));
     });
 }
+
+#[test]
+fn a_resumed_print_run_stays_out_of_session_lists_until_used_interactively() {
+    use mu_base::lifecycle::{ListArgs, Scope};
+
+    run(async {
+        let cwd = tmp_dir();
+        let (mut first, _rx) = agent_in(vec![done()], Configs::default(), RunConfig::default(), &cwd);
+        let store = Store::new(Home::from_env());
+        let listed = |id: &str| {
+            let args = ListArgs { scope: Scope::All, query: id.to_string(), cursor: None };
+            store.list(&args).unwrap().rows.into_iter().any(|r| r.id.0 == id)
+        };
+        first.turn(Some("first print turn".into())).await;
+        let path = first.session.as_ref().unwrap().path.clone();
+        let id = first.session_id();
+        drop(first);
+        assert!(store.current_row(&path).is_none() && !listed(&id));
+
+        let (mut resumed, _rx) = agent_in(vec![done()], Configs::default(), RunConfig::default(), &cwd);
+        assert!(resumed.load_session(&path).await);
+        resumed.turn(Some("second print turn".into())).await;
+        drop(resumed);
+        assert!(
+            store.current_row(&path).is_none() && !listed(&id),
+            "resuming a print-run session with another print run must keep it out of lists"
+        );
+
+        let mut user = interactive(vec![done()], &cwd);
+        assert!(user.load_session(&path).await);
+        user.turn(Some("taken over interactively".into())).await;
+        drop(user);
+        assert!(store.current_row(&path).is_some() && listed(&id));
+    });
+}

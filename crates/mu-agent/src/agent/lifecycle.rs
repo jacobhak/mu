@@ -70,15 +70,20 @@ impl Lifecycle {
         self.0.borrow_mut().preview = true;
     }
 
-    /// Takes on a session this process just locked. A print run's new session is left out of lists
-    /// instead. An error means membership cannot be changed until the record is repaired, and an
-    /// interactive run admits nothing until then.
+    /// Takes on a session this process just locked. A print run's session is left out of lists
+    /// instead, including when another print run resumes it. An error means membership cannot be
+    /// changed until the record is repaired, and an interactive run admits nothing until then.
     pub fn attach(&self, session: &SessionFile, created: bool) -> std::io::Result<()> {
         self.close();
         let Some(writer) = session.writer() else { return Ok(()) };
         let store = Store::new(mu_common::paths::Home::from_env());
-        if created && !self.0.borrow().interactive {
-            return store.mark_transient(&writer);
+        if !self.0.borrow().interactive {
+            if created {
+                return store.mark_transient(&writer);
+            }
+            if store.is_transient(&session.path) {
+                return Ok(());
+            }
         }
         let mut coordinator = match Coordinator::open(store, &writer, &session.path) {
             Ok(c) => c,
