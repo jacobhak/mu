@@ -30,6 +30,7 @@ private final class CompactConversation: UIViewController {
 final class TabletWorkspace: UIViewController {
     let agents: AgentsViewController
     private let sidebar: UINavigationController
+    private let divider = UIView()
     private let placeholder = UILabel.themed()
     private(set) var detail: WorkspaceViewController?
     private var collapsed = false
@@ -48,10 +49,13 @@ final class TabletWorkspace: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .themeSeparator
+        view.backgroundColor = .themeBackground
         addChild(sidebar)
         view.addSubview(sidebar.view)
         sidebar.didMove(toParent: self)
+        divider.backgroundColor = .themeSeparator
+        divider.accessibilityIdentifier = "sidebarDivider"
+        view.addSubview(divider)
         placeholder.backgroundColor = .themeBackground
         placeholder.text = "Select an agent"
         placeholder.font = MobileStyle.heading
@@ -103,6 +107,8 @@ final class TabletWorkspace: UIViewController {
         let width = wide ? (collapsed && detail != nil ? 0 : sidebarWidth) : view.bounds.width
         sidebar.view.isHidden = width == 0
         if width > 0 { sidebar.view.frame = CGRect(x: 0, y: 0, width: width, height: view.bounds.height) }
+        divider.isHidden = !wide || width == 0
+        if !divider.isHidden { divider.frame = CGRect(x: width, y: 0, width: 1, height: view.bounds.height) }
         placeholder.isHidden = !wide || detail != nil
         let leading = min(view.bounds.width, width > 0 ? width + 1 : 0)
         let content = view.bounds.inset(by: UIEdgeInsets(top: 0, left: leading, bottom: 0, right: 0))

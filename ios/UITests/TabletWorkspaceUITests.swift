@@ -95,4 +95,53 @@ final class TabletWorkspaceUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter().wait(for: [empty], timeout: 5), .completed)
         XCTAssertEqual(right.value as? String, "unrelated draft")
     }
+
+    func testTokyoNightSidebarIsVisuallyDistinct() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-mu.device.theme", "Tokyo Night"]
+        app.launch()
+        app.buttons["sampleWorkspace"].tap()
+        let docs = app.cells["agent-release-docs"]
+        XCTAssertTrue(docs.waitForExistence(timeout: 10))
+        shot("tokyo-night-sidebar")
+        docs.tap()
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        shot("tokyo-night-conversation")
+
+        let divider = app.otherElements["sidebarDivider"]
+        XCTAssertTrue(divider.exists)
+        let image = XCUIScreen.main.screenshot().image
+        guard let cg = image.cgImage else { return XCTFail("Missing screenshot image") }
+        let scale = CGFloat(cg.width) / image.size.width
+        func pixel(at point: CGPoint) -> (r: Int, g: Int, b: Int) {
+            var rgba = [UInt8](repeating: 0, count: 4)
+            let space = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(
+                data: &rgba, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(cg, in: CGRect(x: -floor(point.x * scale), y: -(CGFloat(cg.height) - floor(point.y * scale) - 1),
+                                    width: CGFloat(cg.width), height: CGFloat(cg.height)))
+            return (Int(rgba[0]), Int(rgba[1]), Int(rgba[2]))
+        }
+        func distance(_ a: (r: Int, g: Int, b: Int), _ b: (r: Int, g: Int, b: Int)) -> Int {
+            abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b)
+        }
+        let sampleY = divider.frame.midY
+        let sidebarColor = pixel(at: CGPoint(x: divider.frame.minX - 6, y: sampleY))
+        let dividerColor = pixel(at: CGPoint(x: divider.frame.minX, y: sampleY))
+        let detailColor = pixel(at: CGPoint(x: divider.frame.maxX + 6, y: sampleY))
+        XCTAssertGreaterThan(distance(sidebarColor, detailColor), 12,
+                             "Sidebar \(sidebarColor) should contrast with detail \(detailColor)")
+        XCTAssertGreaterThan(distance(dividerColor, detailColor), 20,
+                             "Divider \(dividerColor) should contrast with detail \(detailColor)")
+        XCTAssertGreaterThan(distance(dividerColor, sidebarColor), 20,
+                             "Divider \(dividerColor) should contrast with sidebar \(sidebarColor)")
+
+        input.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        shot("tokyo-night-keyboard")
+    }
 }

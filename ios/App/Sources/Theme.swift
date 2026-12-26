@@ -35,7 +35,7 @@ extension UIColor {
     static let themeBackground = themed(.systemBackground) { $0.color(\.background) }
     static let themeSurface = themed(.secondarySystemBackground) { $0.color(\.raised) }
     static let themeInset = themed(.tertiarySystemBackground) { $0.color(\.background) }
-    static let themeGroupedBackground = themed(.systemGroupedBackground) { $0.color(\.background) }
+    static let themeGroupedBackground = themed(.systemGroupedBackground) { $0.color(\.sunk) }
     static let themeGroupedSurface = themed(.secondarySystemGroupedBackground) { $0.color(\.raised) }
 
     static let themeStrongFill = themed(.secondarySystemFill) { $0.color(\.ink, 0.16) }
