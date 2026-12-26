@@ -22,10 +22,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 56 | - |
+| - | wire | 57 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":56,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":57,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -33,6 +33,15 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
+
+Wire 57 adds interactive onboarding on the selected host and profile:
+
+The optional `permissions_flag` in readiness is the running agent's `--permissions` override. When present, save the onboarding choice for future runs without changing the running agent's mode.
+
+- `onboarding_readiness` (`null` or `{selector?}`) answers `{new_profile, permission_required, saved_permission, default_model, model}`. Call it before changing settings for first-task setup, and before sending the draft with the effective session model (omit `selector` to check the saved default). A profile with its own config or conversation history gets targeted recovery, not first-run setup. A newly enrolled profile stays eligible across disconnects, cancelled setup and partial writes. An inherited permission mode is not a saved choice; `permissions_set_mode {mode: "ask"|"edits"|"yolo"}` writes the active profile's choice. `saved_permission` and `default_model` can be `null`.
+- `model` is `{state: "no_model"}`, `{state: "ready", selector}`, or `{state: "blocked", issue, provider, message}`. Issues are `configuration`, `model`, `unlock`, `sign_in`, `gateway`, or `runtime`. The check resolves the actual route, confirms credential resolution, checks the gateway's model list or probes the selected runtime, and sends no prompt. It does not guarantee the provider will accept a generation request. If permission is required or the model is not ready, keep the draft in the client and offer recovery. The host does not change legacy command delivery or script behavior.
+- `onboarding_set_default {selector: "provider/model"}` checks the concrete selector (an effort suffix is allowed) and saves it to `@default` in the active set; it answers `null`. For session-only use, do not call it: use `SetModel` or the new-agent model option once preflight is ready. Both new calls require control and work on standalone and attached hosts. Older peers keep the existing setup surfaces.
+- `import_offers {include_runtimes: true}` also previews Claude Code and Codex model/effort settings, never their login. The existing `import_models` call takes an explicit `"omp"`, `"pi"`, `"claude-code"` or `"codex"`; none of these overwrite settings. `null` retains the old omp/pi behavior. An offer listed with `include_runtimes` carries an opaque `preview` token; send `{"source", "preview"}` instead of the source to copy only what was shown, or be refused if the source changed since. Preview MCP separately via `mcp_servers true` and import a selected zero-based `found` row on that same standalone host with `mcp_add ["User", "name", {"Previewed": {"preview", "row": 0}}]`, using that listing's `preview`; `{"Found": 0}` names a row of the last listing. No source project trust is copied.
 
 Wire 56 adds `excluded` to `model_rows` and `set_model_excluded` (`id`, `excluded`) to update one session picker exclusion and return the updated catalogue. Older hosts omit `excluded`; clients then omit visibility controls.
 

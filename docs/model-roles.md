@@ -8,7 +8,7 @@ Model and thinking changes apply on the next request. Switching back before then
 
 | Role | Used for | When unset |
 |---|---|---|
-| `default` | The model a session starts with; the keep-this-model choice when you approve a plan | mu picks a model itself |
+| `default` | The model a new session starts with unless a model is specified; a choice when you approve a plan | no automatic model selection |
 | `plan` | The built-in plan mode's `model: "@plan"` ([Modes](modes.md)) | the session keeps its model |
 | `task` | `task` subagents (they can edit and run commands), and agents whose `model:` names nothing you have set | `@default` |
 | `scout` | `scout` subagents: read-only research, plan-mode research, the `/review` scouts | `@smol`, then `@default` |
@@ -22,6 +22,8 @@ Roles in `cycle_order` are the ones offered when you approve a plan, and when yo
 Enter on a role in `/roles` opens its editor: **Model** (a concrete model; the list is fetched only then; unassigned, it names the role the chain reaches), **Thinking** (`No override`, or `off` to `max`), **Clear assignment** (only while a model is assigned; Save then removes the key, so the fallback chain applies again), **Save** and **Cancel**. A custom role also has **Fallbacks** — every other role, each one toggled into the chain in the order you add it, tried in that order before `@task`'s chain when the role has no model, and reflected in the **Model** row as you add them — **Description** (what the model reads when it may delegate the role; its first line is shown beside it), **Delegate** (whether the model may pick the role for a `task` subagent) and **Delete role…**, a confirmation that names the other sets that keep the role and the agents that use it before removing it from this set and dropping its `[roles.<name>]` settings. Nothing is written until Save, and Esc or Cancel discards the draft. Changing only the model keeps the role's existing thinking suffix. Saving writes to the set that was shown when the editor opened, and never switches the current session; running sessions keep their model, and later reads of the role see the new value. Roles your agents or `cycle_order` name but mu has no use for are listed as `custom role`; an agent whose role is unset takes the `task` model.
 
 `@role` that is not configured fails with a message that names what the role is for and its fallback chain.
+
+Signing in makes models available; it does not select one. In [first-session setup](usage.md#your-first-session), choose a model for this session only, or save it as `@default` for new sessions in this profile's active set. Later, use `/model` to switch the current session and `/roles @default` to change the saved default. Non-interactive runs need a model from an explicit selector, a configured agent or the saved default, not an interactive setup choice.
 
 ## models.toml
 
@@ -93,23 +95,45 @@ Role-selected subagents also use their role's chain. A direct model selection ha
 
 When Anthropic's Messages API stops with a `reasoning_extraction` refusal after streaming only reasoning, mu tries the same request once more. If it gets the same refusal, mu advances through compatible models in the role's failover chain. A model that answers becomes the session's model. If the chain is exhausted, the model that refused twice gets one more request at its lowest effort, if that effort is lower. The override applies only to that request. Other refusals, including those after reply text or a tool call, are not retried. Refused replies do not enter the conversation. To save them for diagnosis, see [`dump_refusals`](config.md).
 
+## Import settings from another tool
+
+First-session setup can offer to copy supported settings from omp, pi, Claude Code or Codex on the agent's host. Read the preview before confirming, or skip it and choose a model yourself. Imports write to the selected mu profile without changing the source files. They don't copy OAuth or CLI logins; pi can copy [supported API keys and endpoint credentials](providers.md#importing-pis-endpoints-and-keys). [MCP imports](mcp.md) are separate.
+
+From the shell on the host, pick `--from omp`, `--from pi`, `--from claude-code` or `--from codex`. For example:
+
+```sh
+mu models import --from codex --dry-run  # preview without writing
+mu models import --from codex            # preview, then ask before writing
+```
+
+`--yes` skips confirmation. Without `--from`, the CLI looks only for omp or pi and asks if both have something to copy; scripts should name the source. `/modelset import [omp|pi]` is the interactive omp/pi command outside setup.
+
 ### Importing omp's config
 
-mu copies omp's model config only when you say so: a dialog at startup while `models.toml` does not exist and omp has model config, `/modelset import`, or `mu models import [--yes] [--force]`. It copies `modelRoles` as set `main`, each `modelPresets.<name>.modelRoles` as set `<name>`, `cycleOrder`, the limits in omp's `models.yml`, `compaction.modelThresholds`, and thresholds from `[compaction.model_thresholds]` in mu's old `config.toml`. omp's files are never written.
+mu copies `modelRoles` as set `main`, each `modelPresets.<name>.modelRoles` as set `<name>`, `cycleOrder`, the limits in omp's `models.yml`, `compaction.modelThresholds`, and thresholds from `[compaction.model_thresholds]` in mu's old `config.toml`. If `models.toml` exists, only an explicit CLI `--force` replaces it.
 
 ### Importing pi's setup
 
-`mu models import --from pi` copies from pi's agent dir (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) the same one-time way: a startup row beside omp's (when `models.toml` is missing and pi has something to copy), `/modelset import [omp|pi]`, and `mu models import [--from omp|pi] [--yes] [--force]`. Without `--from` it uses the tool that has something and asks when both do (a script must pass `--from`). The listing before the approval shows what is copied and, one line each, what is skipped and why. pi's files are never written, and neither the listing nor the report shows a key. Each part goes in on its own:
+`mu models import --from pi` reads pi's agent directory (`~/.pi/agent` or `$PI_CODING_AGENT_DIR`). The preview shows what can be copied and why some items are skipped; it and the import report don't show key values. Each part goes in on its own:
 
 | pi | mu |
 |---|---|
 | `settings.json` `defaultProvider` + `defaultModel` | role `default` of set `main` (`provider/model`; pi and mu name providers alike). Skipped when one is missing or the provider is a `models.json` provider mu did not import |
 | `defaultThinkingLevel` | the role's `:level` suffix (`minimal` is `low`) |
 | `compaction.modelOverrides.<provider/model>.reserveTokens` | `[compaction.thresholds]` `"provider/model" = "f<window - reserve>"`, only for a `models.json` model, whose context window is known; `keepRecentTokens` has no equivalent. Other models are skipped: set the threshold by hand |
-| `models.json` providers with `api: "openai-completions"` | custom endpoints, see [providers.md](providers.md#importing-pi-endpoints-and-keys) |
-| `auth.json` `api_key` logins | keys, see [providers.md](providers.md#importing-pi-endpoints-and-keys) |
+| `models.json` providers with `api: "openai-completions"` | custom endpoints, see [providers.md](providers.md#importing-pis-endpoints-and-keys) |
+| `auth.json` `api_key` entries | keys, see [providers.md](providers.md#importing-pis-endpoints-and-keys) |
 | `theme` | `[theme] source`: `dark` is `tokyo-night`, `light` is `catppuccin-latte`, `system` is `terminal`; a custom pi theme is skipped |
 | `hideThinkingBlock` | `[display] hide_thinking_block` ([config.md](config.md)) |
 | `enabledModels` | not imported |
 
 An existing `models.toml`, a key mu already stores, a `[theme] source` or `[display] hide_thinking_block` in `config.toml` are kept and reported as skipped; `--force` replaces them (`--force` replaces the whole `models.toml`, as for omp). A custom endpoint is never replaced. The other parts still import when `models.toml` exists.
+
+### Importing Claude Code or Codex settings
+
+| Source | Reads | Writes |
+|---|---|---|
+| `claude-code` | `model` and `effortLevel` in `settings.json` under `[claude] config_dir`, `$CLAUDE_CONFIG_DIR` or `~/.claude`, in that order | `claude-code/<model>[:level]` as the `main` set's default |
+| `codex` | Top-level `model` and `model_reasoning_effort` in `config.toml` under `$CODEX_HOME` or `~/.codex` | `codex/<model>[:level]` as the `main` set's default |
+
+Only a compatible model and effort are copied. Other runtime settings and logins aren't copied, and an existing `models.toml` is never overwritten by these two imports (`--force` is only for omp and pi). The selected runtime still needs to be installed and signed in on the host; see [Providers](providers.md#connect-a-provider).

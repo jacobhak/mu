@@ -178,7 +178,10 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         let fingerprint = labeledField(pin, accessory: pinHelp)
         let stack = UIStackView(arrangedSubviews: [offlineBanner, saved])
         stack.setCustomSpacing(18, after: saved)
-        #if DEBUG
+        let guide = UIButton(type: .system)
+        configureAction(guide, title: "Set up a new host", icon: "checklist")
+        guide.accessibilityIdentifier = "setupGuide"
+        guide.addAction(UIAction { [weak self] _ in self?.showSetupGuide() }, for: .touchUpInside)
         var config = UIButton.Configuration.themedGray()
         config.title = "Explore sample workspace"
         config.subtitle = "Try mu offline"
@@ -201,12 +204,11 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         sample.addAction(UIAction { [weak self] _ in self?.explore() }, for: .touchUpInside)
         stack.addArrangedSubview(sample)
         stack.setCustomSpacing(18, after: sample)
-        #endif
         connectButton.configuration?.buttonSize = .medium
         connectButton.configuration?.cornerStyle = .medium
         reserveProgressSpace(in: connectButton, centered: true)
         connectButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
-        [heading, address, labeledField(user), fingerprint, labeledField(profile), connectButton, status, showKey, keys].forEach {
+        [heading, guide, address, labeledField(user), fingerprint, labeledField(profile), connectButton, status, showKey, keys].forEach {
             stack.addArrangedSubview($0)
         }
         stack.axis = .vertical
@@ -301,6 +303,24 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         present(alert, animated: true)
     }
 
+    private func showSetupGuide() {
+        guard !working else { return }
+        view.endEditing(true)
+        navigationController?.pushViewController(HostGuide.controller(), animated: true)
+    }
+
+    private func connectionFailed(_ error: Error, host: String) {
+        let description = inspectionMessage(error)
+        guard let recovery = HostGuide.recovery(for: description) else {
+            return presentError(error, from: self, title: "Cannot connect to \(host)")
+        }
+        let message = description.contains("host key mismatch") ? "\(recovery)\n\n\(description)" : recovery
+        let alert = UIAlertController(title: "Cannot connect to \(host)", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Setup Guide", style: .default) { [weak self] _ in self?.showSetupGuide() })
+        alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+        present(alert, animated: true)
+    }
+
     private func showFingerprintHelp() {
         let message = """
         Ask the server owner for the Ed25519 host fingerprint over a trusted channel. On the server, they can run:
@@ -381,7 +401,6 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
         present(ask, animated: true)
     }
 
-    #if DEBUG
     private func explore(opening agent: String? = nil) {
         guard !working else { return }
         view.endEditing(true)
@@ -393,13 +412,14 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
             case .success(let overview):
                 let list = AgentsViewController(agents: overview.agents, scope: "sample")
                 list.show(in: self.navigationController, animated: agent == nil)
+                #if DEBUG
                 if let agent { list.openSample(id: agent) }
+                #endif
             case .failure(let error):
                 presentError(error, from: self, title: "Could not open sample workspace")
             }
         }
     }
-    #endif
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -637,9 +657,12 @@ final class ConnectViewController: UIViewController, UIDocumentPickerDelegate {
                 }
                 #endif
                 list.show(in: self.navigationController, animated: true)
+                if let client = AppModel.shared.client {
+                    HostOnboarding.offerFirstRun(from: list, client: client, scope: scope)
+                }
             case .failure(let error):
-                self.status.text = "Failed: \(error)"
-                if !smoke { presentError(error, from: self, title: "Cannot connect to \(params.host)") }
+                self.status.text = nil
+                if !smoke { self.connectionFailed(error, host: params.host) }
                 #if DEBUG
                 if smoke { SmokeConfig.fail("connect: \(error)") }
                 #endif

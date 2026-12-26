@@ -2,6 +2,8 @@
 
 use super::dependencies::{exit_code, findings, print_findings};
 use anyhow::Result;
+use mu_base::config::Configs;
+use mu_base::dependencies::{Finding, Severity};
 use mu_common::paths;
 use mu_deps::Engine;
 use std::io::Write;
@@ -16,7 +18,18 @@ pub fn run(json: bool) -> Result<i32> {
     } else {
         engine.selected_gateway(&inputs).unwrap_or_else(|| NO_GATEWAY.into())
     };
-    let findings = findings(&engine, &inputs);
+    let mut findings = findings(&engine, &inputs);
+    if Configs::load().role("default").is_none() {
+        findings.push(Finding {
+            id: "default-model".into(),
+            severity: Severity::Warning,
+            message: "No default model is configured for this profile. `mu -p` needs a model.".into(),
+            fix: vec![
+                "Open `mu` in this profile, use `/login` if needed, then run `/roles @default`.".into(),
+                "For one run, use `mu --model provider/model -p \"your prompt\"` with your model ID.".into(),
+            ],
+        });
+    }
     let profile = paths::profile().unwrap_or_else(|| "default".into());
     let out = &mut std::io::stdout();
     if json {

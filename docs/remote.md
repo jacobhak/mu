@@ -1,8 +1,34 @@
 # Remote use: `mu agent`, `mu --attach`
 
-The agent and the terminal UI can run in two processes, on two machines. `mu agent` runs a session with no terminal and keeps running when you close the laptop; `mu --attach 'COMMAND'` runs the usual UI on your terminal as a client of it, over whatever pipe that command gives (`ssh host mu attach --stdio ID` is the plainest). Everything the UI does works the same attached: the transcript, approvals and questions, plan review, `/roles`, `/login`, custom providers, MCP servers, the Sessions tab, `$EDITOR` for a plan or a memory file, terminal (`pty`) tool calls, clickable links in replies, `/open` and `/upload` for files, and `o` in the jobs panel to reach the ports a job listens on.
+The agent and its clients can run on different machines. `mu agent --detach` runs a session without keeping a terminal or SSH connection open; the agent's machine must stay on. `mu --attach 'COMMAND'` runs the terminal UI as a client over the command's input and output (`ssh host mu attach --stdio ID` is the simplest example).
 
 `mu remote` keeps named remotes and reaches them over ssh (see [Named remotes](#named-remotes)). Any other transport is a program built on the contracts in [remote-contracts.md](remote-contracts.md): `mu --attach` takes any command that gives it a pipe.
+
+## Continue the same session from another device
+
+After your [first reply](usage.md#your-first-session), keep the session open. The next device must reach the **same host**, log in as the **same SSH account**, and select the **same mu profile**. For example, if the session used `mu --profile work`, use profile `work` on the next client. If you used the unnamed profile, leave the profile blank in iOS. Check the conversation title and checkout before sending a follow-up; don't start a new session.
+
+| From the second device | Open the existing conversation |
+|---|---|
+| iPhone or iPad | [Connect directly to the host](../ios/README.md#connect), then open the row in **Agents**. You can open a detached agent or a live terminal session. |
+| Desktop app | In a window on the matching profile, open a draft's host picker and choose [**Add Remote…**](desktop-app.md#how-it-starts-attaches-and-quits-agents) if the host isn't listed yet. Open the running detached agent in the sidebar. |
+| Terminal | For a detached agent on a [named remote](#named-remotes), use `mu remote open devbox --resume ID`. To join a live terminal session, use `mu --attach 'ssh you@devbox mu attach --stdio ID'` (for profile `work`, put `--profile work` before `attach` inside the quotes). |
+
+SSH connects the client to the agent; it does not copy your checkout, settings or conversation. Use [Move a session](#move-a-session) only to continue the work on a **different host**.
+
+**Keep it available.** Plain `mu` hosts the live session only while the original terminal stays open. To keep the conversation running without that terminal, finish the turn, find the session ID with `mu session list` on the host and profile, exit plain `mu`, then run `mu agent --detach --resume ID` on that same host and profile. That's a restart of the saved conversation, not a transfer of live jobs. In an attached terminal, `/detach` disconnects only your client; `/quit` ends a detached agent. On iOS, detaching also leaves the agent running. In the desktop app, choose **Keep Running** if closing a tile asks. Quitting the whole app can stop idle agents it started, so leave the app open or run the agent independently if you need it to survive quitting the app.
+
+### Check SSH and the host
+
+From the connecting computer, substitute the same user and address you'll use in mu:
+
+```sh
+ssh you@devbox 'command -v mu && mu --version'
+```
+
+- **Timeout or authentication failure:** Check the address, port, network and SSH service, then make sure the right public key is authorized for that account. The desktop and terminal named-remote commands need non-interactive SSH authentication (no password prompt). For iOS, follow the [host setup guide](../ios/README.md#set-up-a-host-for-ssh) for the device's key and the independently verified server fingerprint.
+- **SSH works but can't find mu:** Install on the host and make `~/.local/bin` available to the account's non-interactive shell; changing only the interactive terminal's PATH won't fix this check.
+- **The host works but the session is missing:** Confirm host, account and profile, and check that the original terminal or detached agent is still running. On the host, `mu session list` shows saved sessions; `mu agent list` lists running detached agents. `mu remote check devbox` diagnoses a configured remote. For protocol errors, update the side named in the error; a running agent on an old build may also need a [restart](#start-an-agent).
 
 ## Start an agent
 
@@ -20,7 +46,7 @@ It prints one line, `{"session":"<id>","socket":"<path>"}`, and serves a client 
 
 After installing a new `mu`, `mu agent restart --stale` (or `ID`, or `--all`) swaps running agents for the new build on the same sessions: an idle agent at once, a busy one when its turn ends, and one that waits for an approval or an answer stays as it is (`skipped_waiting`). Attached clients reconnect by themselves. Options given when an agent started (`--model`, `--permissions`) are not carried over.
 
-`/new`, `/resume` and `/fork` inside the session move the socket to the new session's id; the client stays connected. `--permissions` takes effect for tool calls as usual, so an unattended agent should not be in `ask` mode unless you will attach to answer.
+`/new`, `/resume` and `/fork` inside the session move the socket to the new session's id; the client stays connected. Set `--permissions` when starting the agent to override its profile mode for that run. If a tool needs approval while no one is attached, the agent waits for an answer (subject to any configured [timeout](#when-nobody-is-attached)).
 
 The agent ends on `/quit` or Ctrl-D in a client, on `SIGTERM`, `SIGHUP` or `SIGINT` (it ends the session's jobs and plugins first; a second signal exits at once), and from the Sessions tab (`S`). It does not end when a client goes away. `mu agent stop ID` on its machine does the same as `S`, and `mu agent cancel ID` cancels its turn as `s` does; `mu notify ID TEXT` leaves it a message. A program that reaches other machines offers the same for remote rows (see [remote-contracts.md](remote-contracts.md#d-session-sources-contract-2)).
 
@@ -36,7 +62,7 @@ The agent ends on `/quit` or Ctrl-D in a client, on `SIGTERM`, `SIGHUP` or `SIGI
 
 The iOS app can list, add, edit, remove and check these entries on the host it is connected to (wire 47 or later); it edits the host's `config.toml` only and never connects through them.
 
-Each host keeps its own checkouts, sign-ins and sessions. Subagents run on the same host as their parent. For builds and tests, run a tool such as `offload run -- cargo test` there; mu doesn't schedule compute or copy the checkout when it starts an agent.
+Each host keeps its own checkouts, sign-ins and sessions. `mu remote` uses the active profile name on both sides when one is set. Subagents run on the same host as their parent. For builds and tests, run a tool such as `offload run -- cargo test` there; mu doesn't schedule compute or copy the checkout when it starts an agent.
 
 ```toml
 [remote.devbox]
@@ -47,10 +73,11 @@ state_key = "~/.ssh/id_ed25519"  # optional: the SSH ed25519 private key that un
 The transport is trusted SSH only: `ssh` (or the program in `MU_SSH_PROGRAM`) runs `mu attach --stdio ID` and `mu host --stdio` on the remote, so `mu` must be on its non-interactive `PATH`. Nothing else is installed there, and the stream is as private as the ssh connection ([Privacy of the stream](#attach)).
 
 ```sh
-mu remote open devbox        # a new agent there, your terminal attached
-mu remote open devbox -c     # the latest agent there
-mu remote list               # the remotes, and whether they answer
-mu remote check devbox       # what fails, if something does
+mu remote open devbox                 # a new agent there, your terminal attached
+mu remote open devbox --resume ID     # join this agent, or resume its saved session
+mu remote open devbox -c              # join the newest agent, else continue from the remote start directory
+mu remote list                        # the remotes, and whether they answer
+mu remote check devbox                # what fails, if something does
 ```
 
 | Command | Does |
@@ -116,7 +143,7 @@ When a question or an approval is answered, the agent tells the client: the TUI 
 - **Attending.** A connection that `attend`s (the default; the TUI and the app do) says it notifies its user itself. While no connection attends, a question, an approval, a review or a web setup sets the owner record's `waiting`, and `[agent] notify_command` runs for it (and for the other events `[notify]` switches on, see [config](config.md)). A request nobody answers in `approval_timeout` is answered as before.
 - **Hosted sessions.** A terminal running a session listens on `<profile home>/run/<id>.sock` while the session is open. `mu attach` finds it by directory. Connected devices can send messages and answer requests just as on a detached agent. Interactive shells stay in the original terminal.
 - **Idle stop.** `[agent] idle_stop` (a duration such as `"10m"`) ends an agent once no turn runs, nothing waits and no connection is open for that long. The session resumes like any other.
-- **`/detach`** closes the client and leaves the agent running. `/quit` ends the agent. A plain `mu` answers `/detach` with `not attached`.
+- **`/detach`** closes the client and leaves the agent running. `/quit` ends a detached agent. If you're attached to a live terminal session, disconnecting doesn't exit its original terminal. A plain `mu` answers `/detach` with `not attached`.
 - **A lost connection** keeps the UI up, says `connection lost; reconnecting`, and runs the command again immediately, then after 1 s, 2 s, 4 s … up to 30 s. A connection that lasts at least 10 s resets the delay. When it connects, the screen is cleared and the conversation repainted from the agent's catch-up. Each failed attempt is one notice with its reason and the next delay. `/reconnect` does not wait out the delay: it cuts a pause or a hung attempt short and connects again now, and on a connection that looks fine it drops the link and joins afresh (for one that has silently died). Ctrl-C (twice) while reconnecting quits at once, even in the middle of an attempt; the agent keeps running, as with `/detach`, which also works while disconnected.
 - **Dialogs opened before the loss** stay on screen after a reconnect and are not opened a second time for the same request. The catch-up lists the requests the agent still waits for; a dialog for any other one was answered elsewhere and is closed.
 

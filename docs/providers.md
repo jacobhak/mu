@@ -1,5 +1,17 @@
 # Providers
 
+## Connect a provider
+
+Set up the provider on the **host and profile where the agent runs**. Use `/login` in the terminal or desktop app, or **Accounts** in iOS host setup or Settings. Choose the route that matches the account you want to use:
+
+- [Sign in with ChatGPT](#sign-in-with-chatgpt) or [add an API key](#adding-a-key) for direct access. The plan and the API key are separate model choices and billing routes.
+- Claude Code, Codex and Antigravity manage their own logins. In a shell on the host, as the account that will run the agent, run `claude auth login`, `codex login` or `antigravity` (also called `agy`). For these runtimes, `/login` checks readiness and `mu auth login` prints instructions. Importing a model doesn't install the CLI or copy its login.
+- For a provider served by omp or pi, [set up its gateway](#gateway-plugins) and [sign in through it](#signing-in-through-a-gateway). MCP server sign-ins are [separate](mcp.md).
+
+Then select a model. Setting up credentials doesn't select one. A readiness check can find a missing login or runtime before the first prompt, but doesn't guarantee a reply, quota or a working connection to every endpoint.
+
+## Provider routes
+
 mu reaches a model through a native API, a local runtime, or a gateway:
 
 - **Natively**, for Anthropic, OpenAI and Baseten, with an API key you add in mu. Requests go straight to the provider's API. No gateway runs.
@@ -9,9 +21,9 @@ mu reaches a model through a native API, a local runtime, or a gateway:
 - **Through the local Codex CLI (`codex app-server`)**, for `codex/*` models (`codex/gpt-6.3-astra`, `codex/gpt-6.2-sol`, etc.). mu drives `codex app-server --listen stdio://` over JSON-RPC 2.0, keeping Codex's native built-in tools and prompt caching while exposing mu-specific tools (`ask`, `todo`, `memory`, `task`, `pr_link`, etc.) over an in-process loopback HTTP MCP server. Codex owns its own ChatGPT login (`codex login`) and reports live `5h`/`7d` quota limits via `account/rateLimits/read` and `account/rateLimits/updated`; no gateway runs. The CLI's model list is cached per profile in `codex-models.json`.
 - **Through a gateway provider plugin** for everything else: subscription logins (Claude Pro/Max, Codex), every other provider omp supports, and any of the three providers you have not given a key to. The gateway holds those credentials. Two gateway plugins ship with mu, see [Gateway plugins](#gateway-plugins): `gateway` wraps omp's auth broker and gateway (it needs the omp CLI, 300 MB so opt-in: `mu dependencies install omp`, or `install.sh --with-omp`), and `gateway-pi` goes through the pi coding agent (`mu dependencies install pi`, or `install.sh --with-pi`; see [dependencies.md](dependencies.md)). You sign in to either from `/login`, which lists the gateway's providers ([Signing in](#signing-in-through-a-gateway)). mu itself runs neither. The gateway is optional: without one, these models are unavailable and mu says how to get one when you use them (in `-p`, `--headless` and ACP runs too, as an error naming the model); everything above works without it.
 
-How a gateway starts, is shared between mu processes and stops when idle is up to the plugin; see its README. mu starts it with the first request that needs it. Nothing else starts it: `/login` (its gateway sign-in rows) and the `/model` refresh ask a gateway only when one is chosen (below).
+How a gateway starts, is shared between mu processes and stops when idle is up to the plugin; see its README. mu can start it on a request that needs it, or when listing gateway models (including a readiness check for a gateway model). The gateway rows in `/login` only appear when a gateway is available.
 
-Model ids are omp's (`anthropic/claude-sonnet-5-5`, `openai/gpt-5.5`, `baseten/moonshotai/Kimi-K3`), so the roles you copy from omp (`mu models import`) work in both tools. Plan models are `openai-chatgpt/<model>` (`openai-chatgpt/gpt-6.1-sol`): the same models as `openai/<model>`, billed to your ChatGPT plan instead of a key.
+Model ids shared with omp use the same `provider/model` form (`anthropic/claude-sonnet-5-5`, `openai/gpt-5.5`, `baseten/moonshotai/Kimi-K3`), so imported roles keep their selectors. A selector still needs a working route in mu. ChatGPT plan models use `openai-chatgpt/<model>`; `openai/<model>` uses the configured OpenAI route, not the native ChatGPT sign-in.
 
 ## How routing is decided
 
@@ -199,7 +211,7 @@ Anthropic requests also carry 5-minute prompt-cache breakpoints on the last tool
 
 Context windows, output limits, prices, efforts and Chat Completions quirks come from a snapshot of omp's catalog (`crates/mu-provider/src/model/catalog.json`), still generated from oh-my-pi's sources at every crates bump by `scripts/maint/gen-catalog.sh`. Baseten also lists its models live (`GET /models`, at most daily, an hour after a failed attempt, cached in `native-models.json`) so new ids appear in `/model` and `/roles` with the provider's own limits and prices; listed prices win over the snapshot's. A discovered id without a snapshot row runs with reasoning off, because a new family's reasoning shape is not guessed. `models.toml` limits win over both. A [custom endpoint](#custom-endpoints-vllm-modal-any-openai-compatible-server)'s model is in neither catalogue, so its `cost` rates in `providers.toml` are its price, and only that.
 
-`/model` and the model list of the `/roles` editor mark native models `key` and plan models `ChatGPT plan`. mu never picks a model for you: with no `--model` and no `default` role (set with `/roles`, or in `models.toml`; `mu models import` copies omp's), `-p`, `--headless` and ACP runs stop with an error that says so, and the TUI starts with no model (the status line shows `no model · /model`), refuses prompts, and waits for you to `/login` and choose one with `/model` (`/roles` only edits the saved roles, so saving `@default` does not choose a model for the running session). A chosen model stays on its credential until you pick another; nothing falls back from one to another. A gateway model whose provider is native is routed natively and is marked `key` too.
+`/model` and the `/roles` editor mark models routed to a native API key `key` and models routed to a ChatGPT plan `ChatGPT plan`. With no explicit model or configured default, [interactive setup](usage.md#your-first-session) helps you select a model before sending. `-p`, `--headless` and ACP require a model from their options or configuration; they don't run the interactive setup. mu does not automatically pick another model or credential when a request fails; [role failover](model-roles.md#rate-limit-failover) is opt-in.
 
 ## Sessions
 
@@ -207,7 +219,7 @@ Messages store the same `api` strings as omp (`anthropic-messages`, `openai-resp
 
 ## What still needs a gateway
 
-- Subscription logins (Claude Pro/Max, Codex) and every provider other than Anthropic, OpenAI, Baseten and ChatGPT: they go through a [gateway plugin](#gateway-plugins). Sign in with ChatGPT itself needs no gateway.
+- Models served through an omp or pi account (including those gateways' subscription routes) need a [gateway plugin](#gateway-plugins) or a configured gateway URL. Native ChatGPT sign-in, direct API keys, custom endpoints and local CLI runtimes do not.
 - Nothing else. MCP OAuth is done by mu ([mcp.md](mcp.md)), and web search and fetch never needed omp ([web.md](web.md)).
 - Model roles and limits are mu's own `models.toml`; omp's `models.yml` only matters to the gateway.
 

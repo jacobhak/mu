@@ -12,6 +12,7 @@ pub mod dock;
 pub mod fixtures;
 pub mod floating;
 pub mod markdown;
+pub mod onboarding;
 pub mod palette;
 pub mod pr_kit;
 pub mod pr_panel;
@@ -67,5 +68,6 @@ pub fn all() -> Vec<Scene> {
     all.extend(setup::scenes());
     all.extend(usage::scenes());
     all.extend(archive::scenes());
+    all.extend(onboarding::scenes());
     all
 }

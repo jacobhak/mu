@@ -678,6 +678,7 @@ impl SessionView {
         }
         if matches!(e, AgentEvent::UserPrompt { .. }) {
             self.first_echoed();
+            self.held = None;
         }
         if matches!(e, AgentEvent::Exit) {
             self.agent.running = false;

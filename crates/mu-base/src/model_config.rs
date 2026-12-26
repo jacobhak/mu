@@ -61,11 +61,82 @@ pub struct ModelCompaction {
     pub thresholds: BTreeMap<String, toml::Value>,
 }
 
-/// What copying omp's model config would write, and a line per thing copied.
+/// What copying another tool's model config would write, and a line per thing copied.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Import {
     pub config: ModelConfig,
     pub lines: Vec<String>,
+}
+
+/// The external runtimes whose model settings can be copied without copying their login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeImport {
+    ClaudeCode,
+    Codex,
+}
+
+impl RuntimeImport {
+    pub fn provider(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => crate::models::CLAUDE_CODE_PROVIDER,
+            Self::Codex => crate::models::CODEX_PROVIDER,
+        }
+    }
+
+    /// Reads only the model and effort settings. Diagnostics never quote config values.
+    pub(crate) fn read(self, path: &std::path::Path) -> (Option<Import>, Vec<String>) {
+        let prefix = format!("{} ({})", self.provider(), path.display());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, vec![]),
+            Err(e) => return (None, vec![format!("skipped {prefix}: {}", e.kind())]),
+        };
+        let (model, effort, effort_set) = match self {
+            Self::ClaudeCode => {
+                let Ok(serde_json::Value::Object(doc)) = serde_json::from_str(&text) else {
+                    return (None, vec![format!("skipped {prefix}: expected a JSON object")]);
+                };
+                let effort = doc.get("effortLevel");
+                (
+                    doc.get("model").and_then(serde_json::Value::as_str).map(str::to_owned),
+                    effort.and_then(serde_json::Value::as_str).map(str::to_owned),
+                    effort.is_some(),
+                )
+            }
+            Self::Codex => {
+                let Ok(doc) = text.parse::<toml::Table>() else {
+                    return (None, vec![format!("skipped {prefix}: not valid TOML")]);
+                };
+                let effort = doc.get("model_reasoning_effort");
+                (
+                    doc.get("model").and_then(toml::Value::as_str).map(str::to_owned),
+                    effort.and_then(toml::Value::as_str).map(str::to_owned),
+                    effort.is_some(),
+                )
+            }
+        };
+        let Some(model) = model.as_deref().map(str::trim).filter(|m| {
+            !m.is_empty()
+                && m.as_bytes()[0].is_ascii_alphanumeric()
+                && m.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.[]".contains(&b))
+        }) else {
+            return (None, vec![format!("skipped {prefix}: no compatible model setting")]);
+        };
+        let mut role = format!("{}/{model}", self.provider());
+        let mut notes = Vec::new();
+        match (self, effort.as_deref().map(str::trim)) {
+            (_, Some(e @ ("low" | "medium" | "high" | "xhigh" | "max"))) | (Self::Codex, Some(e @ "persistent")) => {
+                role.push(':');
+                role.push_str(e);
+            }
+            _ if effort_set => notes.push(format!("skipped {prefix}: effort has no equivalent")),
+            _ => {}
+        }
+        let lines = vec![format!("set {MAIN_SET}: default = {role}")];
+        let mut cfg = ModelConfig::default();
+        cfg.sets.insert(MAIN_SET.into(), [("default".into(), role)].into());
+        (Some(Import { config: cfg, lines }), notes)
+    }
 }
 
 impl ModelConfig {

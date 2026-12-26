@@ -2,14 +2,14 @@
 //! and the plugin host, which are what the UI used to hold itself.
 
 use super::{Answer, Host, HostInfo, Pushed};
-use mu_common::paths;
+use mu_common::paths::Home;
 use mu_front::plans::HandedOut;
 use mu_provider::provider::client::Providers;
 use mu_tools::context::Context;
 use mu_tools::plugin::host::PluginHost;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -23,6 +23,8 @@ pub struct Local {
     /// Counts working-directory switches, so a slow context load that lost the race is dropped.
     cwd_seq: Cell<u64>,
     pub profile_home: PathBuf,
+    pub(super) home: Home,
+    pub(super) permissions_flag: Option<mu_base::permissions::PermissionMode>,
     /// The default for `Local::push`, which handlers use instead.
     push: UnboundedSender<Pushed>,
     /// The files this connection offered the UI for editing.
@@ -32,7 +34,36 @@ pub struct Local {
     pub(super) mcp_login: super::mcp_login::Held,
     pub(super) gateway: super::gateway_login::Held,
     pub(super) mcp: super::mcp::Held,
+    pub(super) imports: Previews<super::models::Preview>,
     pub(super) dependencies: super::dependencies::Held,
+}
+
+/// What recent listings showed, each under its own random token: a later listing replaces none, and
+/// only the oldest is dropped.
+pub(super) struct Previews<T>(RefCell<VecDeque<(String, T)>>);
+
+impl<T> Default for Previews<T> {
+    fn default() -> Self {
+        Self(RefCell::default())
+    }
+}
+
+impl<T: Clone> Previews<T> {
+    const KEPT: usize = 32;
+
+    pub fn hold(&self, shown: T) -> String {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let mut held = self.0.borrow_mut();
+        if held.len() == Self::KEPT {
+            held.pop_front();
+        }
+        held.push_back((token.clone(), shown));
+        token
+    }
+
+    pub fn get(&self, token: &str) -> Option<T> {
+        self.0.borrow().iter().find(|(t, _)| t == token).map(|(_, shown)| shown.clone())
+    }
 }
 
 impl Local {
@@ -103,18 +134,23 @@ pub struct LocalHost {
 
 impl LocalHost {
     pub fn new(providers: Rc<Providers>, ctx: Rc<Context>, plugins: Rc<PluginHost>, cwd: PathBuf) -> Self {
+        Self::new_in(Home::from_env(), providers, ctx, plugins, cwd)
+    }
+
+    fn new_in(home: Home, providers: Rc<Providers>, ctx: Rc<Context>, plugins: Rc<PluginHost>, cwd: PathBuf) -> Self {
         let (push, pushed) = unbounded_channel();
         let info = HostInfo {
-            home: paths::home(),
-            profile_home: paths::profile_home(),
+            home: home.dir().to_path_buf(),
+            profile_home: home.profile_home(),
             tmp: std::env::temp_dir(),
             cwd: cwd.clone(),
-            profile: paths::profile(),
+            profile: home.profile().map(str::to_owned),
         };
         let mut registry = Registry::default();
         super::startup::register(&mut registry);
         super::completion::register(&mut registry);
         super::models::register(&mut registry);
+        super::onboarding::register(&mut registry);
         super::keys::register(&mut registry);
         super::gateway_login::register(&mut registry);
         super::web::register(&mut registry);
@@ -147,6 +183,8 @@ impl LocalHost {
                 cwd: RefCell::new(cwd),
                 cwd_seq: Cell::new(0),
                 profile_home: info.profile_home.clone(),
+                home,
+                permissions_flag: None,
                 push,
                 handed_out: HandedOut::default(),
                 sessions: super::sessions::Held::new(Vec::new()),
@@ -154,12 +192,18 @@ impl LocalHost {
                 mcp_login: Default::default(),
                 gateway: Default::default(),
                 mcp: Default::default(),
+                imports: Default::default(),
                 dependencies: Default::default(),
             }),
             info,
             handlers: registry.0,
             pushed: RefCell::new(Some(pushed)),
         }
+    }
+
+    pub fn with_permissions_flag(mut self, flag: Option<mu_base::permissions::PermissionMode>) -> Self {
+        Rc::get_mut(&mut self.local).expect("the host is not shared yet").permissions_flag = flag;
+        self
     }
 
     /// Lists agents on other machines beside this host's (`[sessions] sources`); set before the first call.
@@ -255,25 +299,8 @@ mod tests {
         let auth = auth_dir.join("auth.json");
         let providers = Rc::new(Providers::for_tests_with_auth(Rc::new(Configs::default()), gateway, auth));
         let profile_dir = mu_testutil::tmp();
-        let mut h = LocalHost::new(providers, Rc::new(Context::default()), plugins, "/".into());
-        let l = &h.local;
-        // Its own profile, so the state calls never touch the test process's shared one.
-        h.local = Rc::new(Local {
-            providers: l.providers.clone(),
-            ctx: RefCell::new(l.ctx()),
-            plugins: l.plugins.clone(),
-            cwd: RefCell::new(l.cwd()),
-            cwd_seq: Cell::new(0),
-            profile_home: profile_dir.to_path_buf(),
-            push: l.push.clone(),
-            handed_out: HandedOut::default(),
-            sessions: crate::host::sessions::Held::new(Vec::new()),
-            chatgpt: Default::default(),
-            mcp_login: Default::default(),
-            gateway: Default::default(),
-            mcp: Default::default(),
-            dependencies: Default::default(),
-        });
+        let home = Home::at(profile_dir.to_path_buf()).with_mu_home(profile_dir.to_path_buf());
+        let h = LocalHost::new_in(home, providers, Rc::new(Context::default()), plugins, "/".into());
         TestHost { host: configure(h), _dirs: [auth_dir, profile_dir] }
     }
 

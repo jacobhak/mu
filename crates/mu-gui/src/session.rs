@@ -24,6 +24,7 @@ use crate::views::composer::{Chip, Choices, ComposerEvent, ComposerView, render_
 use crate::views::context;
 use crate::views::dock::{ConnState, Dock, ReviewDock, SecretState, SecretStatus};
 use crate::views::floating;
+use crate::views::onboarding::{self, Card};
 use crate::views::request::{self, Click, Press};
 use crate::views::session as tile;
 use crate::views::transcript::{self, RowId, Toggle, TranscriptState, UnitKey};
@@ -53,6 +54,7 @@ use mu_front::host::models::{
     MODEL_ROWS, ModelRows, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, SET_MODEL_EXCLUDED, SetModelExcluded, Tier,
     plan_tiers,
 };
+use mu_front::host::onboarding::Readiness;
 use mu_front::host::plans::{READ_FILE, ReadFile};
 use mu_front::host::{HostInfo, Pushed};
 use mu_front::keymap::{self, Keymap};
@@ -138,6 +140,8 @@ struct Draft {
     open: Option<tile::Open>,
     sel: usize,
     typing: Option<String>,
+    /// The permission mode was chosen for this draft, not inherited from the config.
+    mode_chosen: bool,
     /// Live directory candidates for the remote "Other Folder…" field.
     dir_complete: Option<DirCompletion>,
 }
@@ -278,6 +282,20 @@ fn settings_commands(start: &AgentStart) -> Vec<Command> {
     thinking.into_iter().chain(mode).collect()
 }
 
+/// Replaces the mode a draft inherited from this app's config with what the agent's host says applies.
+fn saved_mode_commands(before: &mut Vec<Command>, r: &Readiness, current: PermissionMode) {
+    if r.new_profile || r.permissions_flag.is_some() {
+        before.retain(|c| !matches!(c, Command::SetPermissionMode(_)));
+    }
+    if r.new_profile
+        && r.permissions_flag.is_none()
+        && let Some(mode) = r.saved_permission
+        && mode != current
+    {
+        before.push(Command::SetPermissionMode(mode));
+    }
+}
+
 /// The first message of a draft, from the send until the agent echoes it.
 struct First {
     input: UserInput,
@@ -308,6 +326,14 @@ pub enum SessionEvent {
         cwd: PathBuf,
         host: DraftHost,
     },
+    /// The host pop-up's `Add Remote…`: the window opens the form.
+    AddRemote,
+    /// A row of the setup checklist was pressed.
+    SetupStep(onboarding::Step),
+    /// Return on an empty message in a draft that shows the checklist: the checklist takes the keys.
+    FocusSetup,
+    /// A first task waits for the window to ask the agent's host whether it can go.
+    CheckFirst,
     /// The draft gave up waiting for its agent: whatever the start makes is not attached.
     CancelStart,
     /// The user confirmed a host in the draft's picker.
@@ -410,6 +436,17 @@ pub struct SessionView {
     first: Option<First>,
     /// The message of the last start that failed, for `Try Again`.
     failed_first: Option<UserInput>,
+    /// The first-run checklist, while this draft needs one (`shell/onboarding.rs`).
+    setup_card: Option<Card>,
+    /// The window checks a session's first task before it goes.
+    gate_first: bool,
+    /// The pending first task is unchecked; true when its permission mode was chosen for it.
+    unchecked: Option<bool>,
+    checking: bool,
+    /// A task was held back on an attached agent; the value is the agent's `--permissions` override.
+    held: Option<Option<PermissionMode>>,
+    /// A permission mode was chosen for the running agent.
+    mode_picked: bool,
     /// The `⋯` menu of the tile's header.
     menu: tile::Menu,
     /// When the menu last closed on a click outside it: the click on the `⋯` that closed it is not a reopening.
@@ -541,6 +578,12 @@ impl SessionView {
             draft: None,
             first: None,
             failed_first: None,
+            setup_card: None,
+            gate_first: false,
+            unchecked: None,
+            checking: false,
+            held: None,
+            mode_picked: false,
             menu: tile::Menu::default(),
             menu_closed: None,
             cwd: crate::launch::start_dir(),
@@ -652,6 +695,7 @@ impl SessionView {
             open: None,
             sel: 0,
             typing: None,
+            mode_chosen: false,
             dir_complete: None,
         });
         self.forget_lists(window, cx);
@@ -679,6 +723,7 @@ impl SessionView {
 
     /// The first message of a draft: it shows at once, and an agent starts for it.
     fn start_from_draft(&mut self, input: UserInput, cx: &mut Context<Self>) {
+        self.setup_card = None;
         let Some(draft) = &self.draft else { return };
         let (start, host, cwd) = (draft.settings.start.clone(), draft.host.clone(), draft.dir.clone());
         let (on, before) = match &host {
@@ -687,6 +732,7 @@ impl SessionView {
         };
         let shown = self.show_sending(&input);
         self.first = Some(First { input, shown: Some(shown), sent: false, before });
+        (self.unchecked, self.checking) = (None, false);
         self.conn = Some(ConnState::Starting { host: on });
         cx.emit(SessionEvent::StartAgent { start, cwd, host });
     }
@@ -893,7 +939,12 @@ impl SessionView {
         let Some(d) = &mut self.draft else { return };
         match d.open {
             Some(tile::Open::Host) => {
-                let Some(host) = d.places.hosts().into_iter().nth(n) else { return };
+                // The row after the hosts is `Add Remote…`.
+                let Some(host) = d.places.hosts().into_iter().nth(n) else {
+                    self.close_place(window, cx);
+                    cx.emit(SessionEvent::AddRemote);
+                    return;
+                };
                 d.dir = d.places.dir_on(&host, &d.local_dir);
                 d.host = host.clone();
                 cx.emit(SessionEvent::PickedHost(host));
@@ -1018,7 +1069,7 @@ impl SessionView {
             return true;
         }
         let count = match open {
-            tile::Open::Host => d.places.hosts().len(),
+            tile::Open::Host => d.places.hosts().len() + 1,
             tile::Open::Folder => d.places.folders(&d.host, &d.dir).len() + 1,
         };
         if keys::is(&key, Prim::Cancel) || self.km.hit(&keymap::MENU_CLOSE, &key) {
@@ -1090,6 +1141,169 @@ impl SessionView {
         cx.emit(SessionEvent::CancelStart);
     }
 
+    /// The first message is not sent yet (setup is unfinished): it goes back to the composer.
+    pub(crate) fn hold_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(first) = self.first.take() else { return };
+        if let Some(id) = first.shown {
+            self.agent.drop_local(id);
+        }
+        self.unchecked = None;
+        self.conn = None;
+        self.restore(vec![first.input], window, cx);
+        self.settle(window, cx);
+    }
+
+    /// What a draft will start with, where.
+    pub(crate) fn draft_start(&self) -> Option<(AgentStart, DraftHost)> {
+        self.draft.as_ref().map(|d| (d.settings.start.clone(), d.host.clone()))
+    }
+
+    /// The model setup chose: a draft's, or the one a held attached agent switches to.
+    pub(crate) fn set_draft_model(&mut self, selector: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.is_some() || self.held.is_some() {
+            self.chose(Chip::Model, selector, window, cx);
+        }
+        if self.draft.is_none() && self.held.is_some() {
+            self.agent.status.model_id = mu_base::models::split_level(selector).0;
+        }
+    }
+
+    /// The profile's saved mode, for a draft that did not choose its own.
+    pub(crate) fn inherit_draft_permissions(
+        &mut self,
+        mode: PermissionMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.draft.as_mut().filter(|d| !d.mode_chosen) else { return };
+        if draft.settings.start.permissions.as_deref() == Some(mode.as_str()) && self.agent.status.permissions == mode {
+            return;
+        }
+        draft.settings.start.permissions = Some(mode.as_str().to_string());
+        self.agent.status.permissions = mode;
+        self.composer.update(cx, |c, cx| c.sync(&self.agent, false, None, None, window, cx));
+    }
+
+    /// The setup checklist saved `mode`: it replaces a draft's choice, and a held agent without a `--permissions`
+    /// override takes it.
+    pub(crate) fn save_permissions(&mut self, mode: PermissionMode, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.mode_chosen = false;
+            self.inherit_draft_permissions(mode, window, cx);
+        } else if self.held == Some(None) {
+            self.mode_picked = false;
+            self.send(Command::SetPermissionMode(mode));
+        }
+    }
+
+    pub(crate) fn set_gate_first(&mut self, on: bool) {
+        self.gate_first = on;
+    }
+
+    /// The draft's host cannot be asked before the agent exists: the agent's is, before the first task goes.
+    pub(crate) fn check_on_attach(&mut self) {
+        self.unchecked = Some(self.draft.as_ref().is_some_and(|d| d.mode_chosen));
+    }
+
+    /// Brings options captured at send time up to date with a permission choice saved since.
+    pub(crate) fn refresh_captured(&mut self, start: &mut AgentStart) {
+        let Some(draft) = self.draft.as_ref().filter(|d| !d.mode_chosen) else { return };
+        start.permissions.clone_from(&draft.settings.start.permissions);
+        if matches!(draft.host, DraftHost::Remote(_))
+            && let Some(first) = self.first.as_mut()
+        {
+            first.before = settings_commands(start);
+        }
+    }
+
+    /// What setup is for: a draft's options and host, or those of an attached agent whose task was held.
+    pub(crate) fn setup_target(&self) -> Option<(AgentStart, DraftHost)> {
+        self.draft_start().or_else(|| {
+            self.held?;
+            let start = AgentStart { model: self.agent_model(), ..AgentStart::default() };
+            Some((start, self.attached_host()))
+        })
+    }
+
+    pub(crate) fn agent_model(&self) -> Option<String> {
+        Some(self.agent.status.model_id.clone()).filter(|m| !m.is_empty() && m != "default")
+    }
+
+    pub(crate) fn attached_host(&self) -> DraftHost {
+        match self.target() {
+            Some(Target::Remote { host, .. }) => DraftHost::Remote(host.clone()),
+            _ => DraftHost::Local,
+        }
+    }
+
+    pub(crate) fn is_checking(&self) -> bool {
+        self.checking && self.first.is_some()
+    }
+
+    /// The checked first task goes. `r` is `None` for a host that cannot be asked.
+    pub(crate) fn release_first(&mut self, r: Option<&Readiness>, window: &mut Window, cx: &mut Context<Self>) {
+        self.checking = false;
+        self.held = None;
+        let chosen = self.unchecked.take().unwrap_or(false) || self.mode_picked;
+        if let Some(first) = self.first.as_mut() {
+            if !chosen && let Some(r) = r {
+                saved_mode_commands(&mut first.before, r, self.agent.status.permissions);
+            }
+            if let Some(id) = first.shown.take() {
+                self.agent.drop_local(id);
+            }
+        }
+        self.send_first(window, cx);
+        self.settle(window, cx);
+    }
+
+    /// The first task of an attached agent cannot go yet: it returns to the composer. The agent keeps the settings
+    /// its draft showed, except an inherited mode the host's saved choice or `--permissions` overrides.
+    pub(crate) fn hold_first(&mut self, r: Option<&Readiness>, window: &mut Window, cx: &mut Context<Self>) {
+        self.checking = false;
+        let chosen = self.unchecked.take().unwrap_or(false) || self.mode_picked;
+        self.mode_picked = chosen;
+        let Some(mut first) = self.first.take() else { return };
+        if let Some(id) = first.shown {
+            self.agent.drop_local(id);
+        }
+        if !chosen {
+            match r {
+                Some(r) => saved_mode_commands(&mut first.before, r, self.agent.status.permissions),
+                None => first.before.retain(|c| !matches!(c, Command::SetPermissionMode(_))),
+            }
+        }
+        for c in first.before {
+            self.send(c);
+        }
+        self.held = r.map(|r| r.permissions_flag);
+        self.restore(vec![first.input], window, cx);
+        self.settle(window, cx);
+    }
+
+    fn has_prompt(&self) -> bool {
+        let shown = self.first.as_ref().and_then(|f| f.shown);
+        self.agent.earlier().is_some()
+            || self.agent.entries().iter().any(|e| Some(e.id) != shown && matches!(e.block, Block::UserPrompt { .. }))
+    }
+
+    /// The host pop-up opens, as its header button does.
+    pub(crate) fn open_host_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_place(tile::Open::Host, window, cx);
+    }
+
+    pub(crate) fn set_setup_card(&mut self, card: Option<Card>, cx: &mut Context<Self>) {
+        if self.setup_card != card {
+            self.setup_card = card;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn setup_card(&self) -> Option<&Card> {
+        self.setup_card.as_ref()
+    }
+
     /// The agent did not start: the message is back in the composer, and the dock says why.
     pub fn start_failed_draft(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(first) = self.first.take() else { return self.start_failed(why, window, cx) };
@@ -1120,9 +1334,24 @@ impl SessionView {
     /// The history is read: a draft's first message goes to its new agent, and shows again (a replay empties what
     /// the client added) until the agent's own echo replaces it.
     fn send_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(first) = self.first.as_mut().filter(|f| !f.sent) else { return };
-        first.sent = true;
-        let input = first.input.clone();
+        let Some(input) = self.first.as_ref().filter(|f| !f.sent).map(|f| f.input.clone()) else { return };
+        if self.unchecked.is_some() {
+            if self.gate_first && !self.agent.observing && !self.has_prompt() {
+                if !self.checking {
+                    self.checking = true;
+                    let shown = self.show_sending(&input);
+                    if let Some(first) = self.first.as_mut() {
+                        first.shown = Some(shown);
+                    }
+                    cx.emit(SessionEvent::CheckFirst);
+                }
+                return;
+            }
+            self.unchecked = None;
+        }
+        if let Some(first) = self.first.as_mut() {
+            first.sent = true;
+        }
         let shown = self.show_sending(&input);
         if let Some(first) = self.first.as_mut() {
             first.shown = Some(shown);
@@ -2184,8 +2413,9 @@ impl SessionView {
         let items = match d.open {
             Some(tile::Open::Host) => {
                 let hosts = d.places.hosts();
-                let sel = d.sel.min(hosts.len().saturating_sub(1));
-                hosts
+                let add = hosts.len();
+                let sel = d.sel.min(add);
+                let mut rows: Vec<PickItem> = hosts
                     .into_iter()
                     .enumerate()
                     .map(|(i, h)| {
@@ -2195,7 +2425,9 @@ impl SessionView {
                         };
                         PickItem { label, on: h == d.host, selected: i == sel, separator: false }
                     })
-                    .collect()
+                    .collect();
+                rows.push(PickItem { label: "Add Remote…".into(), on: false, selected: sel == add, separator: true });
+                rows
             }
             Some(tile::Open::Folder) => {
                 let dirs = d.places.folders(&d.host, &d.dir);
@@ -2306,6 +2538,12 @@ impl SessionView {
         cx.notify();
     }
 
+    /// A message typed and not yet sent, as a scene sets it.
+    #[cfg(feature = "shots")]
+    pub(crate) fn scene_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, cx| c.set_text(text, window, cx));
+    }
+
     /// The folder the tile works in: a draft's chosen one, else where its agent runs.
     pub fn cwd(&self) -> &std::path::Path {
         self.draft.as_ref().map_or(&self.cwd, |d| &d.dir)
@@ -2397,6 +2635,7 @@ impl SessionView {
         if let Some(draft) = self.draft.as_mut() {
             let resolved =
                 (chip == Chip::Model).then(|| self.composer.read(cx).role_value(value).map(str::to_string)).flatten();
+            draft.mode_chosen |= chip == Chip::Mode && PermissionMode::parse(value).is_some();
             let (start, status) = (&mut draft.settings.start, &mut self.agent.status);
             match chip {
                 Chip::Model => {
@@ -2445,6 +2684,7 @@ impl SessionView {
         };
         match command {
             Some(c) => {
+                self.mode_picked |= chip == Chip::Mode;
                 if matches!(chip, Chip::Model) && self.agent.running {
                     self.notice(&format!("Switching to {value} at the next step"));
                 }
@@ -2456,6 +2696,7 @@ impl SessionView {
 
     fn submit(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         match route {
+            Route::Nothing if self.setup_card.is_some() => cx.emit(SessionEvent::FocusSetup),
             Route::Wizard(_) | Route::Nothing => {}
             Route::Send { input, .. } if self.lists.role.is_some() => {
                 self.notice("Waiting for the host to resolve the model role. Send again once it is selected.");
@@ -2487,6 +2728,21 @@ impl SessionView {
             return self.send_to_read(input, window, cx);
         }
         let prompt = matches!(how, Delivery::Prompt);
+        if prompt && self.gate_first && !self.ended && self.session.is_some() && !self.agent.observing {
+            if self.first.as_ref().is_some_and(|f| !f.sent) {
+                self.notice("Checking that the first message can go. Send again after it.");
+                return self.restore(vec![input], window, cx);
+            }
+            if !self.has_prompt() {
+                self.first = Some(First { input, shown: None, sent: false, before: Vec::new() });
+                (self.unchecked, self.checking) = (Some(false), false);
+                // Until the history is read, the end of the replay sends it.
+                if !self.agent.catching_up && !matches!(self.conn, Some(ConnState::Attaching { .. })) {
+                    self.send_first(window, cx);
+                }
+                return;
+            }
+        }
         let cmd = match how {
             Delivery::Prompt => Command::Prompt(input.clone()),
             Delivery::Steer => Command::Steer(input.clone()),

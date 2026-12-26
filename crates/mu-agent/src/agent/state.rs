@@ -35,6 +35,37 @@ pub struct SystemPromptOverride {
     pub content: String,
 }
 
+/// Who named the thinking level. Claude Code gets `--effort` only for a named one; otherwise its own
+/// settings stay in charge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThinkingSource {
+    #[default]
+    Default,
+    /// A model selector, role or mode: dropped when a model is picked without one.
+    Model,
+    /// `--thinking`, an agent file or `/thinking`: kept across model switches.
+    User,
+}
+
+impl ThinkingSource {
+    /// As stored in a session file.
+    pub(super) fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Model => Some("model"),
+            Self::User => Some("user"),
+        }
+    }
+
+    pub(super) fn parse(name: Option<&str>) -> Self {
+        match name {
+            Some("model") => Self::Model,
+            Some("user") => Self::User,
+            _ => Self::Default,
+        }
+    }
+}
+
 /// How a run is configured by its front end (`mu` print, interactive, subagent, `/review`, ACP).
 /// Passed in through `AgentInit`; the agent never changes it after `new`.
 #[derive(Default)]
@@ -58,6 +89,8 @@ pub struct RunConfig {
     pub pin_model: bool,
     /// Selector that chose the initial model, preserving role provenance.
     pub model_selector: Option<String>,
+    /// Who named the initial thinking level.
+    pub thinking_source: ThinkingSource,
     /// `--resume` with an explicit `--thinking`: the resumed session keeps the flag's level.
     pub pin_thinking: bool,
     /// `--permissions`: overrides the config's mode.
@@ -170,6 +203,7 @@ pub(super) struct ModelChain {
 pub(super) struct ModelState {
     pub(super) model: ModelSpec,
     pub(super) thinking: Thinking,
+    pub(super) thinking_source: ThinkingSource,
     /// Mirror of `thinking` that the request reads, so a level set mid-turn (or during retries)
     /// applies to the next attempt.
     pub(super) live_thinking: Rc<Cell<Thinking>>,

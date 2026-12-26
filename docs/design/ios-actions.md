@@ -183,6 +183,9 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.ResumeRead | SessionViewController.continueSession | Send from a stored conversation to start its agent and deliver the message. |
 | session.CancelStart | excluded | The launch sheet cannot cancel an in-flight start. |
 | session.PickedHost | ConnectViewController.fill | Select the host on the connection screen. |
+| session.AddRemote | ConnectViewController.connect | Connect directly to another SSH host and profile. |
+| session.FocusSetup session.SetupStep | Onboarding.rebuild | Set Up Host presents the steps and opens the selected setting. |
+| session.CheckFirst | SessionViewController.setupPassed | Check readiness on the attached agent before sending the first task. |
 | session.Picker | SessionViewController.chooseCommand | Search supported commands in a sheet; individual desktop pickers are listed separately. |
 | session.Attach | SessionViewController.attach | Attach over the selected SSH connection. |
 | session.LocalSessionMoved | SessionViewController.apply | Follow the agent's new session ID and move the draft to that session. |
@@ -190,7 +193,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.Setup session.SetupCommand | excluded | No host configuration flow for bare or argument-bearing setup commands. |
 | session.WebSetup | excluded | An agent cannot launch a web backend picker on the device. |
 | session.Pushed | excluded | No host sign-in flow to receive login links or completion. |
-| session.Connected | excluded | Connecting does not trigger import or project trust offers. |
+| session.Connected | Onboarding.offerFirstRun | Offer setup on connecting to a new host profile. |
 | session.CloseTile | Workspace.closePane | Close a single session pane. |
 | session.Reattach | SessionViewController.attach | Reconnect to an existing agent. |
 | session.RestartAgent session.StopAgent | SessionHistory.perform | Restart or stop through the agent list. |

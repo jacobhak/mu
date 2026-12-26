@@ -98,7 +98,7 @@ func makeImportScreen(host: SettingsHost, source: String) -> UIViewController {
                     guard let screen else { return }
                     modelsConfirm("Import from \(source)?", "Copies the setup listed above into \(offer.modelsPath). Anything mu already has is kept.",
                                   action: "Import", from: screen, destructive: false) {
-                        modelsRun(host, from: screen, title: "Could not import", { try $0.modelsImport(source: source) }) { imported in
+                        modelsRun(host, from: screen, title: "Could not import", { try $0.modelsImport(source: source, preview: offer.preview) }) { imported in
                             var text = imported.lines.joined(separator: "\n")
                             if !imported.failed.isEmpty { text += "\n\nCould not write:\n" + imported.failed.joined(separator: "\n") }
                             text += "\n\nModels file: \(imported.path)."

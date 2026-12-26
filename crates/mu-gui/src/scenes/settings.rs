@@ -156,6 +156,7 @@ fn facts() -> Facts {
         ],
         warnings: vec![],
         found: vec![found("Claude Code", "github-tools"), found("Cursor", "filesystem-tools")],
+        preview: None,
     };
     let memory = vec![memory_file("User memory", 1204, 8000), memory_file("This repository", 3390, 8000)];
     Facts {

@@ -66,6 +66,16 @@ resolved_path() {
   (cd "$(dirname "$p")" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename "$p")")
 }
 
+on_path() {
+  local rest="${PATH:-}:" dir
+  while [ -n "$rest" ]; do
+    dir="${rest%%:*}"
+    [ "${dir:-.}" -ef "$1" ] && return 0
+    rest="${rest#*:}"
+  done
+  return 1
+}
+
 # 1. Source
 # build.rs reruns only when git's HEAD or index change, so a build made from an unstaged edit can carry a
 # clean-looking sha. The tree is asked here instead, and the answer recorded for `mu update` and --skip-if-dev.
@@ -202,6 +212,8 @@ if [ "$skip_dev" = 1 ] && [ -x "$home/bin/mu" ]; then
 fi
 
 # 3. Install
+first_install=0
+[ -x "$home/bin/mu" ] || first_install=1
 mkdir -p "$home/bin" "$home/plugins"
 for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory; do
   [ -e "$stage/bin/$b" ] || { echo "install: this release has no $b"; continue; }
@@ -263,9 +275,19 @@ if [ "$link" = 1 ]; then
   mkdir -p "$HOME/.local/bin"
   ln -sfn "$home/bin/mu" "$HOME/.local/bin/mu"
   [ ! -e "$home/bin/mu-gateway" ] || ln -sfn "$home/bin/mu-gateway" "$HOME/.local/bin/mu-gateway"
+  path_hint=0
+  if ! on_path "$HOME/.local/bin"; then
+    echo 'install: ~/.local/bin is not on PATH' >&2
+    path_hint=1
+  fi
   other="$(command -v mu || true)"
   if [ -n "$other" ] && [ "$(resolved_path "$other")" != "$(resolved_path "$HOME/.local/bin/mu")" ]; then
     echo "another mu shadows ~/.local/bin/mu: $other" >&2
+    path_hint=1
+  fi
+  if [ "$path_hint" = 1 ]; then
+    printf '%s\n' "  In this shell, run: export PATH=\"\$HOME/.local/bin:\$PATH\"" \
+      "  To keep it, add that line to your shell's startup file." >&2
   fi
 fi
 
@@ -300,4 +322,8 @@ fi
 
 # 6. Report
 echo "installed $("$home/bin/mu" --version)"
+if [ "$link" = 1 ] && [ "$first_install" = 1 ]; then
+  printf '%s\n' "Next: run \`mu doctor\` to check your setup." \
+    "To get started, open \`mu\`, then use \`/login\` and \`/model\`." >&2
+fi
 exit "$optional_failed"

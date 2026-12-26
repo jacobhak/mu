@@ -8,9 +8,9 @@ use mu_base::roles::{self, RoleView};
 use mu_front::host::keys::key_state_word;
 use mu_front::host::models::{
     DELETE_SET, EDIT_CUSTOM_ROLE_WITH_FAILOVER, EDIT_FAILOVER_THRESHOLD, EDIT_ROLE_WITH_FAILOVER,
-    EditCustomRoleWithFailover, EditRoleWithFailover, IMPORT_MODELS, IMPORT_OFFERS, Imported, MODEL_ROWS, ModelKind,
-    ModelRows, NEW_SET, REFRESH_SOURCE, REFRESH_SOURCES, RENAME_SET, ROLE_TABLE, Rename, RoleTable, SET_MODEL_EXCLUDED,
-    SET_TABLE, SWITCH_SET, SetTable, Switched,
+    EditCustomRoleWithFailover, EditRoleWithFailover, IMPORT_MODELS, IMPORT_OFFERS, ImportArgs, Imported, MODEL_ROWS,
+    ModelKind, ModelRows, NEW_SET, REFRESH_SOURCE, REFRESH_SOURCES, RENAME_SET, ROLE_TABLE, Rename, RoleTable,
+    SET_MODEL_EXCLUDED, SET_TABLE, SWITCH_SET, SetTable, Switched,
 };
 use mu_front::host::startup::ImportOffer;
 
@@ -125,6 +125,14 @@ pub struct ModelsImportOffer {
     pub source: String,
     pub lines: Vec<String>,
     pub models_path: String,
+    /// Holds the import to what `lines` showed; none from an older host or a listing that issues no token.
+    pub preview: Option<String>,
+}
+
+impl From<ImportOffer> for ModelsImportOffer {
+    fn from(o: ImportOffer) -> Self {
+        Self { source: o.source, lines: o.lines, models_path: o.models_path.display().to_string(), preview: o.preview }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -314,19 +322,17 @@ impl HostChannel {
     /// What can be copied from omp or pi.
     pub fn models_import_offers(&self) -> Result<Vec<ModelsImportOffer>, MobileError> {
         let offers: Vec<ImportOffer> = self.typed(IMPORT_OFFERS, &())?;
-        Ok(offers
-            .into_iter()
-            .map(|o| ModelsImportOffer {
-                source: o.source,
-                lines: o.lines,
-                models_path: o.models_path.display().to_string(),
-            })
-            .collect())
+        Ok(offers.into_iter().map(Into::into).collect())
     }
 
-    /// Copies `source` (`omp` or `pi`) into the profile.
-    pub fn models_import(&self, source: String) -> Result<ModelsImported, MobileError> {
-        let done: Imported = self.typed(IMPORT_MODELS, &Some(source))?;
+    /// Copies an offer's `source` into the profile. With its `preview` token, the host copies only what the
+    /// offer showed and refuses a source that changed since.
+    pub fn models_import(&self, source: String, preview: Option<String>) -> Result<ModelsImported, MobileError> {
+        let args = match preview {
+            Some(preview) => ImportArgs::Previewed { source, preview },
+            None => ImportArgs::Source(Some(source)),
+        };
+        let done: Imported = self.typed(IMPORT_MODELS, &args)?;
         Ok(ModelsImported {
             lines: done.lines,
             path: done.path.display().to_string(),
@@ -496,20 +502,25 @@ mod tests {
 
     #[test]
     fn sample_import_lists_what_would_be_copied_and_runs_once() {
-        let channel = channel();
+        let mut channel = channel();
         let offers = channel.models_import_offers().unwrap();
         assert_eq!(offers.len(), 1);
         assert_eq!(offers[0].source, "pi");
         assert!(!offers[0].lines.is_empty());
-        assert!(err(channel.models_import("zed".into())).contains("unknown import source"));
+        assert!(err(channel.models_import("zed".into(), None)).contains("unknown import source"));
+        assert!(channel.onboarding_import_offers().is_err());
+        Arc::get_mut(&mut channel).unwrap().claim_wire(mu_front::host::onboarding::WIRE);
+        let shown = channel.onboarding_import_offers().unwrap().remove(0);
+        assert!(shown.preview.is_some());
+        assert!(err(channel.models_import("pi".into(), Some("stale".into()))).contains("changed since"));
         let original = channel.models_role_table().unwrap();
-        let done = channel.models_import("pi".into()).unwrap();
+        let done = channel.models_import(shown.source, shown.preview).unwrap();
         assert!(done.has_default && done.failed.is_empty());
         assert_eq!(done.lines, offers[0].lines);
         assert_eq!(channel.models_role_table().unwrap(), original);
         assert!(channel.models_import_offers().unwrap().is_empty());
         assert!(!channel.models_sets().unwrap().import_offer);
-        assert!(err(channel.models_import("pi".into())).contains("nothing to import"));
+        assert!(err(channel.models_import("pi".into(), None)).contains("nothing to import"));
     }
 
     #[test]

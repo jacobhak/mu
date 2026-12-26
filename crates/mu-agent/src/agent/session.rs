@@ -111,7 +111,7 @@ impl Agent {
                 self.attach_error_sink(&mut s);
                 s.model_change(&self.model.model.id);
                 s.custom("model_chain", json!(self.model.chain));
-                s.thinking_change(self.model.thinking.as_str());
+                s.thinking_change(self.model.thinking.as_str(), self.model.thinking_source.name());
                 if let Some(arm) = self.tools.tool_arm.get() {
                     s.custom(mu_session::session::file::TOOL_ARM, json!({"arm": arm.as_str()}));
                 }
@@ -414,10 +414,12 @@ impl Agent {
                 let prev_thinking =
                     data["prevThinking"].as_str().and_then(Thinking::parse).unwrap_or(self.model.thinking);
                 let by_model = data["byModel"].as_bool().unwrap_or(false);
+                let prev_thinking_source = ThinkingSource::parse(data["prevThinkingSource"].as_str());
                 let prev_chain = serde_json::from_value::<ModelChain>(data["prevChain"].clone())
                     .ok()
                     .filter(|c| c.index < c.models.len());
-                self.plan.mode = Some(ModeState { name, prev_model, prev_chain, prev_thinking, by_model });
+                self.plan.mode =
+                    Some(ModeState { name, prev_model, prev_chain, prev_thinking, prev_thinking_source, by_model });
             }
         }
         self.resumed = true;
@@ -461,9 +463,10 @@ impl Agent {
         self.sync_model_state();
         if let Some(t) = loaded.thinking.as_deref().and_then(Thinking::parse).filter(|_| !self.run.pin_thinking) {
             self.model.thinking = t;
+            self.model.thinking_source = ThinkingSource::parse(loaded.thinking_source.as_deref());
             self.model.live_thinking.set(t);
         } else if self.run.pin_thinking {
-            s.thinking_change(self.model.thinking.as_str());
+            s.thinking_change(self.model.thinking.as_str(), self.model.thinking_source.name());
         }
         for u in &loaded.usage {
             self.costs.cost.add_stored(&u.provider, &u.model, &u.usage);

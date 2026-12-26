@@ -3,8 +3,10 @@
 use super::*;
 use gpui::{TestAppContext, px};
 
+mod add_remote;
 mod lifecycle;
 mod model_journey;
+mod onboarding;
 mod role_failover;
 mod transcript_context;
 

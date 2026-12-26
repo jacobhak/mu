@@ -1727,7 +1727,7 @@ fn a_drafts_host_pop_up_moves_it_to_the_remote_and_back(cx: &mut TestAppContext)
     let (view, vcx) = draft_with_places(cx);
     press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
     let rows = view.read_with(vcx, |v, _| v.place_rows());
-    assert_eq!(rows.len(), 3, "this machine, then the remotes by name: {rows:?}");
+    assert_eq!(rows.len(), 4, "this machine, the remotes by name, then Add Remote: {rows:?}");
     press_place(vcx, &view, tile::Press::Row(1));
     assert_eq!(
         draft_place(vcx, &view),
@@ -1828,7 +1828,7 @@ fn escape_and_a_click_outside_close_a_pop_up_and_the_field_keeps_nothing(cx: &mu
     press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
     press_place(vcx, &view, tile::Press::Dismiss);
     press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
-    assert_eq!(view.read_with(vcx, |v, _| v.place_rows().len()), 3, "the host pop-up opens");
+    assert_eq!(view.read_with(vcx, |v, _| v.place_rows().len()), 4, "the host pop-up opens");
 }
 
 #[gpui::test]
@@ -2327,6 +2327,32 @@ fn bare_model_command_retries_the_model_list_and_opens_the_picker(cx: &mut TestA
     view.update_in(vcx, |v, window, cx| {
         v.on_composer(&ComposerEvent::Submitted(Route::Slash("model".into())), window, cx);
         assert!(v.composer.read(cx).picker_has_focus(window), "the cached picker keeps keyboard focus");
+    });
+}
+
+#[gpui::test]
+fn a_saved_permission_replaces_an_inherited_one_but_not_a_chosen_one(cx: &mut TestAppContext) {
+    use crate::views::composer::Chip;
+    let (view, vcx) = setup(cx);
+    view.update_in(vcx, |v, window, cx| {
+        v.make_draft(DraftSettings::default(), None, window, cx);
+        let mode = |v: &SessionView| v.draft_start().and_then(|(s, _)| s.permissions);
+        v.inherit_draft_permissions(PermissionMode::Yolo, window, cx);
+        v.set_place(DraftHost::Remote("box".into()), "/w".into());
+        v.start_from_draft(UserInput::from("go"), cx);
+        let mut captured = v.draft_start().unwrap().0;
+
+        // The host's answer arrives after the send captured the options.
+        v.inherit_draft_permissions(PermissionMode::Ask, window, cx);
+        v.refresh_captured(&mut captured);
+        assert_eq!(captured.permissions.as_deref(), Some("ask"));
+        assert!(matches!(v.first.as_ref().unwrap().before[..], [Command::SetPermissionMode(PermissionMode::Ask)]));
+
+        v.chose(Chip::Mode, "yolo", window, cx);
+        v.inherit_draft_permissions(PermissionMode::Ask, window, cx);
+        assert_eq!(mode(v).as_deref(), Some("yolo"));
+        v.save_permissions(PermissionMode::Ask, window, cx);
+        assert_eq!(mode(v).as_deref(), Some("ask"));
     });
 }
 

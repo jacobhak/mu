@@ -97,6 +97,19 @@ impl Env {
     }
 
     fn args(&self, command: &str) -> Option<Vec<String>> {
+        for profile in ["fresh", "first"] {
+            let prefix = format!("mu --profile '{profile}' ");
+            if !command.contains(&prefix) {
+                continue;
+            }
+            let plain = command.replacen(&prefix, "mu ", 1);
+            let rest = match plain.strip_prefix("mu attach --stdio '").and_then(|r| r.strip_suffix('\'')) {
+                Some(id) => vec!["attach".into(), "--stdio".into(), id.to_owned()],
+                None if plain == "cd ~ && mu host --stdio" => vec!["host".into(), "--stdio".into()],
+                None => self.args(&plain)?,
+            };
+            return Some(["--profile".into(), profile.into()].into_iter().chain(rest).collect());
+        }
         let list = "env MU_MOBILE_ACTIVITY=1 MU_MOBILE_PRS=1 mu agent list --json --mobile";
         let attach = format!("mu attach --stdio '{}'", self.agent);
         let args = if command == list {
@@ -622,6 +635,11 @@ pub(crate) mod real_hosts {
             Some(ANSWER.replace("from the agent", &format!("{turn} model: {id}")))
         }));
         point_at(home, &base);
+        let first = home.join("profiles/first");
+        std::fs::create_dir_all(&first).unwrap();
+        point_at(&first, &base);
+        // An idle agent with no messages is not history. Only the returning profile has already chosen permissions.
+        std::fs::write(home.join("config.toml"), "[permissions]\nmode = 'ask'\n").unwrap();
         install_claude_probe(home);
         // The agent can use the project, but the SSH login only allows host calls from home.
         let project = home.join("worktree");
@@ -645,6 +663,23 @@ pub(crate) mod real_hosts {
             format!("{dormant_id}|{}", log.display())
         });
         run(port, pin, id, journey, client);
+        for profile in ["fresh", "first"] {
+            if !home.join("profiles").join(profile).exists() {
+                continue;
+            }
+            rt.block_on(async {
+                let cmd = || {
+                    let mut cmd = env.process();
+                    cmd.args(["--profile", profile, "agent"]);
+                    cmd
+                };
+                let list = cmd().args(["list", "--json"]).output().await.unwrap();
+                for line in String::from_utf8_lossy(&list.stdout).lines() {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    cmd().args(["stop", row["id"].as_str().unwrap()]).status().await.unwrap();
+                }
+            });
+        }
         if lifecycle {
             // The journey resumes it as a detached agent of its own.
             let _ = rt.block_on(async { env.process().args(["agent", "stop", &dormant_id]).status().await });
@@ -669,6 +704,54 @@ pub(crate) mod real_hosts {
             !s.running && s.rows.iter().any(|r| r.role == "assistant")
         });
         client.disconnect();
+    }
+
+    #[test]
+    #[ignore = "requires MU_TEST_BINARY pointing to a built mu"]
+    fn a_new_profiles_session_only_model_serves_the_first_task_without_becoming_the_default() {
+        const MODEL: &str = "anthropic/claude-haiku-4-5";
+        let rt = runtime();
+        let wait = |what: &str, ready: &mut dyn FnMut() -> bool| rt.block_on(wait_until(what, ready));
+        let bin = std::env::var_os("MU_TEST_BINARY").expect("MU_TEST_BINARY");
+        let home = tmp();
+        let client = MobileClient::new().unwrap();
+        let env = Arc::new(env(&bin, home.path(), &client));
+        let base = rt.block_on(model(|req| {
+            let (_, body) = req.split_once("\r\n\r\n").unwrap();
+            let request: Value = serde_json::from_str(body).unwrap();
+            ANSWER.replace("from the agent", request["model"].as_str().unwrap())
+        }));
+        let profile = home.join("profiles/first");
+        std::fs::create_dir_all(&profile).unwrap();
+        point_at(&profile, &base);
+        let (port, pin, service) = serve(&rt, env.clone());
+        client.connect("127.0.0.1".into(), port, USER.into(), pin, "first".into()).unwrap();
+        let channel = client.open_host_channel(format!("{USER}@127.0.0.1:{port}/first")).unwrap();
+
+        let before = channel.onboarding_readiness(None).unwrap().unwrap();
+        assert!(before.new_profile && before.permission_required && !before.can_send, "{before:?}");
+        channel.set_default_permission_mode("ask".into()).unwrap();
+        let chosen = channel.onboarding_readiness(Some(MODEL.into())).unwrap().unwrap();
+        assert!(chosen.can_send, "{chosen:?}");
+        assert_eq!((chosen.ready_model.as_deref(), chosen.default_model), (Some(MODEL), None));
+
+        let agent = client.start_agent_with_options("~".into(), Some(MODEL.into()), None, None).unwrap();
+        *env.fresh.lock().unwrap() = Some(agent.id.clone());
+        client.attach(agent.id.clone(), false).unwrap();
+        wait("control of the new agent", &mut || {
+            let s = client.snapshot();
+            s.ready && s.control
+        });
+        client.prompt("hello".into()).unwrap();
+        wait("the first answer from the chosen model", &mut || {
+            client.snapshot().rows.iter().any(|r| r.role == "assistant" && r.text == "claude-haiku-4-5")
+        });
+        let after = channel.onboarding_readiness(None).unwrap().unwrap();
+        assert_eq!(after.default_model, None);
+
+        client.detach();
+        client.stop_agent(agent.id).unwrap();
+        service.abort();
     }
 
     #[test]

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// `with_found` -> `McpServers`. The host keeps the entries it found for that listing, which `MCP_ADD`
-/// names by row.
+/// names by row, of that listing (`NewEntry::Previewed`) or of the last one (`NewEntry::Found`).
 pub const MCP_SERVERS: &str = "mcp_servers";
 /// `show_warnings` -> `Applied` (pending).
 pub const MCP_APPLY: &str = "mcp_apply";
@@ -63,6 +63,11 @@ pub struct FoundRow {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum NewEntry {
     Found(usize),
+    /// A row of the listing that returned this `McpServers::preview`.
+    Previewed {
+        preview: String,
+        row: usize,
+    },
     Typed(Value),
 }
 
@@ -98,6 +103,9 @@ pub struct McpServers {
     pub warnings: Vec<String>,
     /// Servers other tools have configured; empty unless asked for.
     pub found: Vec<FoundRow>,
+    /// Names this `found` listing in `NewEntry::Previewed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

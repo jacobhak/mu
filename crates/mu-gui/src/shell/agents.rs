@@ -157,6 +157,7 @@ impl Shell {
             self.sync_agent_palette(cx);
         }
         self.feed_places(cx);
+        self.select_added_remote(window, cx);
         self.reconcile(local, remote, window, cx);
         self.sync_prs(cx);
         if self.listing(cx) != before || self.roster.note != note {

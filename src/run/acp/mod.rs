@@ -1719,11 +1719,12 @@ async fn open_session(
         loaded.merge_mcp_servers(mcp_servers);
     }
     let Setup { cfgs, ctx, host, providers, notice_tx, notice_rx } = setup::build(&cwd, loaded);
-    let (spec, level) = pick_model(&cfgs, &providers, model.clone(), thinking)?;
+    let (spec, level, thinking_source) = pick_model(&cfgs, &providers, model.clone(), thinking)?;
     drop(notice_tx);
     let run = agent::RunConfig {
         pin_model: model.is_some() && resume.is_some(),
         model_selector: crate::cli::select::selector_provenance(&cfgs, model.as_deref()),
+        thinking_source,
         pin_thinking: thinking.is_some() && resume.is_some(),
         permission_mode: permissions,
         excluded: if elicit { vec!["chart", "present"] } else { vec!["ask", "chart", "present"] },

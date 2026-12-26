@@ -33,6 +33,7 @@ pub mod line;
 pub mod markdown;
 pub mod memo;
 pub mod memory;
+pub mod onboarding;
 pub mod output;
 pub mod palette;
 pub mod plan;

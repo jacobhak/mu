@@ -42,13 +42,16 @@ pub struct Startup {
     pub predict: bool,
 }
 
-/// What can be copied from another tool: `source` is `omp` or `pi`.
+/// What can be copied from another tool into this profile.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportOffer {
     #[serde(default = "omp")]
     pub source: String,
     pub lines: Vec<String>,
     pub models_path: PathBuf,
+    /// Echoed in `import_models` to apply only what these lines showed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// The `source` of an offer from omp.

@@ -49,14 +49,30 @@ case "$1" in
 esac
 MOCK
 chmod +x "$tmp/bin/curl" "$tmp/bin/gh"
-export TEST_TMP="$tmp" PATH="$tmp/bin:$PATH" MU_APPLICATIONS_DIR="$tmp/Applications"
-mkdir -p "$MU_APPLICATIONS_DIR"
+export TEST_TMP="$tmp" PATH="$tmp/bin:$PATH" MU_APPLICATIONS_DIR="$tmp/Applications" HOME="$tmp/account"
+mkdir -p "$MU_APPLICATIONS_DIR" "$HOME"
 
 run() { MU_HOME="$tmp/home" "$here/install.sh" 2>&1; }
 fail() { echo "install.test: $*" >&2; exit 1; }
 
 out=$(run) || fail "current gh: install failed: $out"
 case "$out" in *"build attestation verified"*) ;; *) fail "current gh: not verified: $out" ;; esac
+case "$out" in *"not on PATH"* | *"Next: run"*) fail "custom MU_HOME: unexpected linked-install guidance: $out" ;; esac
+
+linked_home="$tmp/fresh home"
+mkdir -p "$tmp/other"
+cp "$tmp/rel/mu/bin/mu" "$tmp/other/mu"
+linked_path="$tmp/other:$tmp/bin:/usr/bin:/bin"
+run_linked() { HOME="$linked_home" MU_HOME='' PATH="$1" "$here/install.sh" 2>&1; }
+out=$(run_linked "$linked_path") || fail "off PATH: install failed: $out"
+[ -x "$linked_home/.local/bin/mu" ] || fail "off PATH: mu not linked"
+case "$out" in *"~/.local/bin is not on PATH"*) ;; *) fail "off PATH: no warning: $out" ;; esac
+case "$out" in *"another mu shadows ~/.local/bin/mu: $tmp/other/mu"*) ;; *) fail "off PATH: no shadow warning: $out" ;; esac
+case "$out" in *"export PATH=\"\$HOME/.local/bin:\$PATH\""*) ;; *) fail "off PATH: no fix: $out" ;; esac
+case "$out" in *"Next: run \`mu doctor\`"*) ;; *) fail "off PATH: no next step: $out" ;; esac
+
+out=$(run_linked "$linked_home/.local/bin/:$linked_path") || fail "on PATH: reinstall failed: $out"
+case "$out" in *"not on PATH"* | *"another mu shadows"* | *"Next: run"*) fail "on PATH: unexpected warning or first-install guidance: $out" ;; esac
 
 rm -rf "${tmp:?}/home"
 out=$(OLD_GH=1 run) || fail "old gh: install failed: $out"

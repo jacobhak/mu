@@ -13,7 +13,7 @@ pub const MAX_FOLDERS: usize = 8;
 const REMOTE_HOME: &str = "~";
 
 /// The machine a draft's agent will start on.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DraftHost {
     #[default]
     Local,

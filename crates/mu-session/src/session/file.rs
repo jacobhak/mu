@@ -369,8 +369,13 @@ impl SessionFile {
     pub fn model_change(&mut self, model: &str) {
         self.append(EntryKind::ModelChange, json!({"model": model}));
     }
-    pub fn thinking_change(&mut self, level: &str) {
-        self.append(EntryKind::ThinkingLevelChange, json!({"thinkingLevel": level}));
+    /// `source`: who named the level, absent for a default.
+    pub fn thinking_change(&mut self, level: &str, source: Option<&str>) {
+        let mut data = json!({"thinkingLevel": level});
+        if let Some(source) = source {
+            data["source"] = source.into();
+        }
+        self.append(EntryKind::ThinkingLevelChange, data);
     }
     pub fn message(&mut self, m: &Message) -> Option<String> {
         self.append(EntryKind::Message, json!({"message": m}))
@@ -456,7 +461,7 @@ mod tests {
         home();
         let mut s = SessionFile::create(Path::new("/opt/proj"), None).unwrap();
         s.model_change("anthropic/x");
-        s.thinking_change("high");
+        s.thinking_change("high", None);
         s.message(&Message::user("hi"));
         s.message(&Message::user("again"));
         let l = load(&s.path).unwrap();

@@ -1553,6 +1553,14 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         let draft = DraftAgentViewController(recents: recents) { [weak self, weak anchor] agent in
             anchor?.dismiss(animated: true) { self?.openPicked(agent, fromWorkspace: fromWorkspace) }
         }
+        if let model = HostOnboarding.firstSessionModels[scope] {
+            draft.launch = { [scope] dir, done in
+                Lifecycle.start(cwd: dir, model: model) { result in
+                    HostOnboarding.firstSessionModels.started(result, model: model, in: scope)
+                    done(result)
+                }
+            }
+        }
         let nav = UINavigationController(rootViewController: draft)
         anchor.present(nav, animated: true)
     }

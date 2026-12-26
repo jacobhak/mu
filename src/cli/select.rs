@@ -1,6 +1,7 @@
 //! Which model and thinking level a new agent gets.
 
 use anyhow::{Result, anyhow};
+use mu_agent::agent::ThinkingSource;
 use mu_base::{config, models, roles};
 use mu_provider::provider::client::Providers;
 use mu_tools::context;
@@ -24,9 +25,18 @@ fn resolve_chosen(
     sel: &str,
     level: Option<models::Thinking>,
     cli_thinking: Option<models::Thinking>,
-) -> Result<(models::ModelSpec, models::Thinking)> {
+) -> Result<(models::ModelSpec, models::Thinking, ThinkingSource)> {
     let (spec, role_level) = resolve(sel)?;
-    Ok((spec, cli_thinking.or(role_level).or(level).unwrap_or(models::Thinking::Medium)))
+    let (thinking, source) = level_of(cli_thinking, role_level.or(level));
+    Ok((spec, thinking, source))
+}
+
+fn level_of(cli: Option<models::Thinking>, model: Option<models::Thinking>) -> (models::Thinking, ThinkingSource) {
+    match (cli, model) {
+        (Some(t), _) => (t, ThinkingSource::User),
+        (None, Some(t)) => (t, ThinkingSource::Model),
+        (None, None) => (models::Thinking::Medium, ThinkingSource::Default),
+    }
 }
 
 /// Model and thinking level for a run that cannot ask: an error when none is named.
@@ -35,7 +45,7 @@ pub(crate) fn pick_model(
     providers: &Providers,
     sel: Option<String>,
     cli_thinking: Option<models::Thinking>,
-) -> Result<(models::ModelSpec, models::Thinking)> {
+) -> Result<(models::ModelSpec, models::Thinking, ThinkingSource)> {
     let (sel, level) = chosen(cfgs, sel);
     let sel = sel.ok_or_else(|| {
         let hint =
@@ -52,11 +62,12 @@ pub(crate) fn pick_model_or_none(
     providers: &Providers,
     sel: Option<String>,
     cli_thinking: Option<models::Thinking>,
-) -> Result<(models::ModelSpec, models::Thinking)> {
+) -> Result<(models::ModelSpec, models::Thinking, ThinkingSource)> {
     match chosen(cfgs, sel) {
         (Some(sel), level) => resolve_chosen(|s| providers.resolve(s), &sel, level, cli_thinking),
         (None, level) => {
-            Ok((models::ModelSpec::unselected(), cli_thinking.or(level).unwrap_or(models::Thinking::Medium)))
+            let (thinking, source) = level_of(cli_thinking, level);
+            Ok((models::ModelSpec::unselected(), thinking, source))
         }
     }
 }
@@ -115,9 +126,22 @@ mod tests {
         );
         let e = pick_model(&cfgs, &providers, None, None).unwrap_err().to_string();
         assert!(e.contains("--model") && e.contains("default"), "{e}");
-        let (spec, level) = pick_model_or_none(&cfgs, &providers, None, None).unwrap();
+        let (spec, level, source) = pick_model_or_none(&cfgs, &providers, None, None).unwrap();
         assert!(spec.is_unselected());
-        assert_eq!(level, models::Thinking::Medium);
+        assert_eq!((level, source), (models::Thinking::Medium, ThinkingSource::Default));
+    }
+
+    #[test]
+    fn the_thinking_flag_beats_the_selector_and_is_reported_as_the_users() {
+        use models::Thinking::{High, Low};
+        let pick = |selector_level, flag| {
+            let resolve = |_: &str| Ok((models::ModelSpec::unselected(), selector_level));
+            let (_, level, source) = resolve_chosen(resolve, "a/b", None, flag).unwrap();
+            (level, source)
+        };
+        assert_eq!(pick(Some(High), Some(Low)), (Low, ThinkingSource::User));
+        assert_eq!(pick(Some(High), None), (High, ThinkingSource::Model));
+        assert_eq!(pick(None, None).1, ThinkingSource::Default);
     }
 
     #[test]

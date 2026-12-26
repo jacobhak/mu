@@ -130,7 +130,12 @@ fn sources(roots: &Roots) -> Vec<Source> {
     }
     // mu does not run pi's `!command` env and header values, so those servers are not offered.
     let pi_servers = |root: &Value| map_servers(root, "mcpServers", pi_entry);
-    c.add(2, "pi", mu_common::paths::pi_agent_dir_in(home).join("mcp.json"), load_json, &pi_servers);
+    let pi = if *home == mu_common::paths::home() {
+        mu_common::paths::pi_agent_dir_in(home)
+    } else {
+        home.join(".pi/agent")
+    };
+    c.add(2, "pi", pi.join("mcp.json"), load_json, &pi_servers);
     c.add(2, "pi (this project)", roots.cwd.join(".pi/mcp.json"), load_json, &pi_servers);
 
     let claude = home.join(".claude.json");

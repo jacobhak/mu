@@ -30,6 +30,20 @@ pub const RENAME_SET: &str = "rename_set";
 pub const IMPORT_MODELS: &str = "import_models";
 pub const IMPORT_OFFERS: &str = "import_offers";
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ImportOffersArgs {
+    #[serde(default)]
+    pub include_runtimes: bool,
+}
+
+/// What `import_models` takes: a previewed offer's source and token, or a source or `null`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ImportArgs {
+    Previewed { source: String, preview: String },
+    Source(Option<String>),
+}
+
 /// A role a plan can be approved with: `model` is the selector to switch to, `None` for the current one.
 #[derive(Serialize, Deserialize)]
 pub struct Tier {

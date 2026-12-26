@@ -1,6 +1,6 @@
 # Tool permissions
 
-By default mu runs every tool call without asking. `[permissions]` in `~/.mu/config.toml`, `--permissions` and `/permissions` decide when a call needs your approval instead.
+First-run setup on a new profile asks you to choose **Ask** (`ask`), **Edits** (`edits`) or **Unrestricted** (`yolo`) before sending your first task. It saves that choice in the agent host's [profile config](usage.md#profile-home). Existing profiles keep their settings. Outside first-run setup, if neither a flag nor config specifies a mode, the built-in mode is `yolo`.
 
 ```toml
 [permissions]
@@ -13,7 +13,7 @@ edit = { "*.lock" = "ask" }
 "mcp__github_*" = "allow"   # a string decides every call of the tool
 ```
 
-`--permissions ask|edits|yolo` overrides the mode for one run, and `/permissions` shows or sets it while mu runs (it works mid-turn). The status line shows the mode whenever it is not `yolo`. A [mode](modes.md) with `writes: local` (plan, say) is independent: it keeps the tree read-only whatever the permission mode. The model's `enter_mode` call follows each mode's `model_entry`: `ask` always asks, in every permission mode including `yolo`, with no standing grant; `allow` skips the prompt.
+`--permissions ask|edits|yolo` overrides the mode for one run. If you choose a mode during first-run setup with that flag in use, the choice is saved for future runs without changing the flag's mode. `/permissions` shows or sets the live mode (it works mid-turn); change `[permissions] mode` in the profile config to set the default for later runs. The status line shows the mode whenever it is not `yolo`. A [mode](modes.md) with `writes: local` (plan, say) is independent: it keeps the tree read-only whatever the permission mode. The model's `enter_mode` call follows each mode's `model_entry`: `ask` always asks, in every permission mode including `yolo`, with no standing grant; `allow` skips the prompt.
 
 ## Modes
 

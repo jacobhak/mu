@@ -228,6 +228,12 @@ impl App {
         if !typing && self.marked_job_key(&k) {
             return;
         }
+        if !typing
+            && (self.keys.hit_event(&keymap::SUBMIT, &k) && self.onboarding_resume()
+                || self.keys.hit_event(&keymap::WIZARD_CANCEL, &k) && self.onboarding_cancel_check())
+        {
+            return;
+        }
         let page_up = k.code == KeyCode::PageUp && k.modifiers.is_empty() && k.kind != KeyEventKind::Release;
         if !typing && page_up && self.load_earlier() {
             return;
@@ -504,7 +510,10 @@ impl App {
                         self.notice(&refused);
                     }
                 }
-                Effect::RefreshModel => self.send(Command::RefreshModel),
+                Effect::RefreshModel => {
+                    self.send(Command::RefreshModel);
+                    self.onboarding_signed_in();
+                }
                 Effect::RefreshTools => self.send(Command::RefreshTools),
                 Effect::SignIn => self.start_chatgpt(),
                 Effect::Notice(text) => self.notice(&text),
@@ -857,6 +866,7 @@ pub(super) mod tests {
                 mcp_seq: 0,
                 custom_wizard_seq: 0,
             },
+            onboarding: Default::default(),
             quitting: false,
             move_home: paths::Home::from_env(),
             move_checking: false,

@@ -309,6 +309,7 @@ impl App {
         if status {
             self.prompt.composer.persistent_thinking = self.agent.status.persistent;
             self.note_opened_session();
+            self.onboarding_status();
         }
         if lifecycle {
             self.refresh_membership();

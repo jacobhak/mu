@@ -12,6 +12,7 @@ use crate::provider::providers::{api_key_defs, native_def};
 use mu_base::config::{self, Configs};
 use mu_base::model_config::Import;
 use mu_base::pi_import::{Applied, KeySource, PiEndpoint, PiPlan, mu_provider_id};
+use mu_common::paths::Home;
 use std::collections::BTreeSet;
 
 /// What importing would do, checked against mu's files as they are now.
@@ -71,6 +72,11 @@ fn without_url(msg: String, url: &str) -> String {
 }
 
 pub fn resolve(plan: &PiPlan, registry: &Registry, store: &Store, force: bool) -> Resolved {
+    resolve_in(&Home::from_env(), plan, registry, store, force)
+}
+
+/// Previews pi's settings for `home`; pass its registry and store. This does not discover MCP.
+pub fn resolve_in(home: &Home, plan: &PiPlan, registry: &Registry, store: &Store, force: bool) -> Resolved {
     let mut out = Resolved { endpoints: vec![], keys: vec![], models: None, theme: None, hide: None, lines: vec![] };
     let mut skipped = plan.skipped.clone();
     let mut dropped = BTreeSet::new();
@@ -154,18 +160,15 @@ pub fn resolve(plan: &PiPlan, registry: &Registry, store: &Store, force: bool) -
     let (models, notes) = plan.models_import(&dropped);
     skipped.extend(notes);
     if let Some(import) = models {
-        if config::models_path().exists() && !force {
-            skipped.push(format!(
-                "skipped pi's default model and compaction thresholds: {} exists (`--force` replaces it)",
-                config::models_path().display()
-            ));
+        if let Err(e) = config::check_import_target_in(home, force) {
+            skipped.push(format!("skipped pi's default model and compaction thresholds: {e}"));
         } else {
             out.lines.extend(import.lines.iter().cloned());
             out.models = Some(import);
         }
     }
     if let Some((pi, mu)) = &plan.theme {
-        if config::mu_config_sets("theme", "source") && !force {
+        if !force && config::mu_config_sets_in(home, "theme", "source") {
             skipped.push(format!("skipped pi's theme `{pi}`: `[theme] source` is already set (`--force` replaces it)"));
         } else {
             out.lines.push(format!("theme: {mu} (pi: {pi})"));
@@ -173,7 +176,7 @@ pub fn resolve(plan: &PiPlan, registry: &Registry, store: &Store, force: bool) -
         }
     }
     if let Some(hide) = plan.hide_thinking {
-        if config::mu_config_sets("display", "hide_thinking_block") && !force {
+        if !force && config::mu_config_sets_in(home, "display", "hide_thinking_block") {
             skipped.push("skipped pi's hideThinkingBlock: `[display] hide_thinking_block` is already set (`--force` replaces it)".into());
         } else {
             out.lines.push(format!("[display] hide_thinking_block = {hide}"));
@@ -194,6 +197,16 @@ impl Resolved {
             && self.hide.is_none()
     }
 
+    /// Whether applying this writes nothing that `shown`, from the same plan, did not: mu's own files
+    /// may have narrowed it since, never widened it.
+    pub fn within(&self, shown: &Resolved) -> bool {
+        self.endpoints.iter().all(|(id, ..)| shown.endpoints.iter().any(|(s, ..)| s == id))
+            && self.keys.iter().all(|(id, e)| shown.keys.iter().any(|(s, was)| s == id && was.chat == e.chat))
+            && (self.models.is_none() || shown.models.is_some())
+            && (self.theme.is_none() || self.theme == shown.theme)
+            && (self.hide.is_none() || self.hide == shown.hide)
+    }
+
     /// Whether the import sets role `default`.
     pub fn has_default(&self) -> bool {
         self.models.as_ref().is_some_and(|m| m.config.sets.values().any(|s| s.contains_key("default")))
@@ -201,6 +214,10 @@ impl Resolved {
 
     /// Writes everything, each item on its own: one that fails does not stop the others.
     pub fn apply(&self, cfg: &Configs, registry: &Registry, store: &Store, force: bool) -> Applied {
+        self.apply_in(&Home::from_env(), cfg, registry, store, force)
+    }
+
+    pub fn apply_in(&self, home: &Home, cfg: &Configs, registry: &Registry, store: &Store, force: bool) -> Applied {
         let mut out = Applied::default();
         for (id, p, entry) in &self.endpoints {
             let r = custom::save(registry, store, id, p.clone(), Some(entry.clone()));
@@ -210,13 +227,13 @@ impl Resolved {
             });
         }
         for (id, entry) in &self.keys {
-            let r = store.set(id, entry.clone());
+            let r = if force { store.set(id, entry.clone()) } else { store.set_if_absent(id, entry.clone()) };
             out.record(
                 r.map(|()| format!("saved the `{id}` key to {}", store.path().display()))
                     .map_err(|e| format!("key for `{id}`: {e:#}")),
             );
         }
-        out.extend(cfg.write_pi_settings(self.models.as_ref(), self.theme, self.hide, force));
+        out.extend(cfg.write_pi_settings_in(home, self.models.as_ref(), self.theme, self.hide, force));
         out
     }
 }
@@ -380,6 +397,45 @@ mod tests {
         std::fs::remove_file(e.registry.path()).unwrap();
         let orphan = resolve(&plan(&e.pi), &e.registry, &e.store, false).lines.join("\n");
         assert!(orphan.contains("`lit`: a stored key for that name exists"), "{orphan}");
+    }
+
+    #[test]
+    fn applying_a_preview_keeps_settings_and_keys_written_since_the_preview() {
+        let dir = mu_testutil::tmp();
+        let home = Home::at(dir.path()).with_profile(Some("work".into()));
+        let pi = dir.join("source");
+        std::fs::create_dir(&pi).unwrap();
+        std::fs::write(pi.join("settings.json"), SETTINGS).unwrap();
+        let auth = r#"{"anthropic":{"type":"api_key","key":"sk-test-old-fixture"}}"#;
+        std::fs::write(pi.join("auth.json"), auth).unwrap();
+        let registry = Registry::at(home.profile_home().join("providers.toml"));
+        let store = Store::at(home.profile_home().join("auth.json"));
+        let plan = plan(&pi);
+        let preview = resolve_in(&home, &plan, &registry, &store, false);
+        assert!(preview.has_default());
+        secret_free(&preview.lines.join("\n"));
+        assert!(!home.mu_home().exists());
+
+        let model_file = config::models_path_in(&home);
+        let models = "[sets.main]\ndefault = 'my/model'\n";
+        let shared_config = "[theme]\nsource = 'my-theme'\n";
+        let profile_config = "[display]\nhide_thinking_block = false\n";
+        std::fs::create_dir_all(home.profile_home()).unwrap();
+        std::fs::write(&model_file, models).unwrap();
+        std::fs::write(home.mu_home().join("config.toml"), shared_config).unwrap();
+        std::fs::write(home.config_path(), profile_config).unwrap();
+        store.set("anthropic", Entry::literal("sk-test-new-fixture")).unwrap();
+
+        assert!(resolve_in(&home, &plan, &registry, &store, false).is_empty());
+        let result = preview.apply_in(&home, &Configs::default(), &registry, &store, false);
+        assert!(result.done.is_empty(), "{:?}", result.done);
+        assert_eq!(result.failed.len(), 4, "{:?}", result.failed);
+        secret_free(&result.failed.join("\n"));
+        assert_eq!(std::fs::read_to_string(model_file).unwrap(), models);
+        assert_eq!(std::fs::read_to_string(home.config_path()).unwrap(), profile_config);
+        assert_eq!(std::fs::read_to_string(home.mu_home().join("config.toml")).unwrap(), shared_config);
+        assert_eq!(store.get("anthropic").unwrap().key.as_deref(), Some("sk-test-new-fixture"));
+        assert_eq!(std::fs::read_to_string(pi.join("auth.json")).unwrap(), auth);
     }
 
     #[test]

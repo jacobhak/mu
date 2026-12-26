@@ -69,6 +69,32 @@ pub enum McpPick {
     Wizard,
 }
 
+/// What a row of a first-task setup step does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetupPick {
+    Mode(mu_base::permissions::PermissionMode),
+    Import {
+        source: String,
+        preview: String,
+    },
+    SkipImport,
+    Mcp {
+        row: usize,
+        name: String,
+        preview: String,
+    },
+    SkipMcp,
+    /// Sign in, to this provider when its row is not in the sign-in list.
+    SignIn(Option<String>),
+    ChooseModel,
+    Retry,
+    Later,
+    UseModel {
+        selector: String,
+        save: bool,
+    },
+}
+
 /// A row of the `/memory` picker.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MemoryPick {
@@ -127,6 +153,11 @@ pub enum Overlay {
     ModelImport {
         sel: Select,
         sources: Vec<String>,
+    },
+    /// A step of first-task setup.
+    Onboarding {
+        sel: Select,
+        picks: Vec<SetupPick>,
     },
     /// The startup offer to trust a project's MCP servers: each file, its digest and its server names.
     McpTrust {
@@ -244,6 +275,7 @@ macro_rules! picker_select {
             | Overlay::Web { sel }
             | Overlay::Dependencies { sel, .. }
             | Overlay::ModelImport { sel, .. }
+            | Overlay::Onboarding { sel, .. }
             | Overlay::McpTrust { sel, .. }
             | Overlay::ContextTrust { sel, .. }
             | Overlay::MoveSession { sel, .. } => Some(sel.$m()),
@@ -311,6 +343,8 @@ pub enum OverlayEvent {
     ModelSet(String),
     /// The import offer: the tool to copy from, or `None` for "Not now".
     ModelImport(Option<String>),
+    /// A first-task setup step closed: the row chosen, or `None` when dismissed.
+    Onboarding(Option<SetupPick>),
     /// The MCP trust offer: `true` to trust these files as they were shown.
     McpTrust(bool, Vec<(PathBuf, String, Vec<String>)>),
     /// The `@`-import trust offer: `true` to trust these directories.
@@ -612,6 +646,14 @@ impl Overlay {
                     (None, Some(OverlayEvent::ModelImport(source)))
                 }
                 _ => (None, Some(OverlayEvent::ModelImport(None))),
+            },
+            Overlay::Onboarding { mut sel, picks } => match sel.on_term_key(k, km) {
+                SelectResult::Pending => (Some(Overlay::Onboarding { sel, picks }), None),
+                SelectResult::Chosen(i) => {
+                    let pick = i.first().and_then(|i| picks.get(*i)).cloned();
+                    (None, Some(OverlayEvent::Onboarding(pick)))
+                }
+                _ => (None, Some(OverlayEvent::Onboarding(None))),
             },
             Overlay::McpTrust { mut sel, files } => match sel.on_term_key(k, km) {
                 SelectResult::Pending => (Some(Overlay::McpTrust { sel, files }), None),

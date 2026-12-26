@@ -39,7 +39,7 @@ pub enum Hit {
 pub type Click = Rc<dyn Fn(Hit, &mut Window, &mut App)>;
 
 /// `el` as a control when the panel takes clicks: the pointing hand over it, and a click is `hit`.
-fn pressable(el: Div, hit: Hit, click: Option<&Click>) -> AnyElement {
+pub(crate) fn pressable(el: Div, hit: Hit, click: Option<&Click>) -> AnyElement {
     let Some(click) = click else { return el.into_any_element() };
     let click = click.clone();
     let name = match hit {
@@ -576,7 +576,7 @@ fn labelled(t: &Theme, label: &str, input: Div) -> Div {
 }
 
 /// A labelled field whose text the live `line` edits (a scene, or a secret, which the panel keeps itself, draws it).
-fn live_field(t: &Theme, label: &str, line: &Entity<Line>) -> Div {
+pub fn live_field(t: &Theme, label: &str, line: &Entity<Line>) -> Div {
     div().flex().flex_col().gap(pt(metrics::GRID)).child(small(t).child(label.to_string())).child(line.clone())
 }
 

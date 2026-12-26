@@ -129,7 +129,9 @@ pub async fn serve<H: Host + 'static>(
                     Decoded::Line(ClientLine::Detach) => break,
                     Decoded::Line(ClientLine::Host { id, call, args }) => {
                         let reply = move |result| to_line(&AgentLine::HostReply { id, result });
-                        if let Some(error) = mu_front::host::usage::wire_error(&call, wire) {
+                        if let Some(error) = mu_front::host::usage::wire_error(&call, wire)
+                            .or_else(|| mu_front::host::onboarding::call_error(&call, wire, role == mu_base::wire::Role::Control))
+                        {
                             let _ = out.send(reply(Err(error)));
                             continue;
                         }

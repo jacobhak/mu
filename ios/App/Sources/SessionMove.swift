@@ -35,12 +35,10 @@ func presentMoveSession(from host: SessionViewController, model: SessionModel) {
 }
 
 private func chooseDestination(from host: SessionViewController, model: SessionModel) {
-    var destinations = ConnectionStore.all()
-        .map { MoveDestination(name: $0.name, saved: $0) }
-        .filter { $0.scope != model.key.scope }
-    #if DEBUG
-    if AppModel.shared.isDemo { destinations.append(MoveDestination(name: "Sample staging host", saved: nil)) }
-    #endif
+    let destinations = AppModel.shared.isDemo
+        ? [MoveDestination(name: "Sample staging host", saved: nil)]
+        : ConnectionStore.all().map { MoveDestination(name: $0.name, saved: $0) }
+            .filter { $0.scope != model.key.scope }
     let items = destinations.map {
         PickerItem(id: $0.scope, title: $0.name, subtitle: $0.saved.map { "\($0.user)@\($0.host)" } ?? "In-memory sample")
     }

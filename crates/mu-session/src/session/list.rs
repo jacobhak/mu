@@ -294,6 +294,20 @@ fn session_files(home: &paths::Home, cwd: &Path, only_cwd: Option<&Path>) -> Vec
     dirs.iter().flat_map(|d| jsonl_files(d)).collect()
 }
 
+/// A session opened but never used is not conversation history.
+pub fn has_conversation(home: &paths::Home) -> bool {
+    use std::io::BufRead;
+    session_files(home, home.dir(), None).iter().any(|path| {
+        File::open(path).ok().is_some_and(|file| {
+            std::io::BufReader::new(file).lines().map_while(Result::ok).any(|line| {
+                serde_json::from_str::<Value>(&line).is_ok_and(|v| {
+                    v["type"] == "message" && matches!(v["message"]["role"].as_str(), Some("user" | "assistant"))
+                })
+            })
+        })
+    })
+}
+
 /// Rank by last write across all requested directories before opening any transcript. Live sessions never need
 /// a second read, and a titled session needs neither its first prompt nor its PRs.
 pub fn list_recent_mobile(dirs: &[PathBuf], live: &HashSet<String>, limit: usize) -> Vec<SessionInfo> {

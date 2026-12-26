@@ -16,6 +16,10 @@ type Reply = oneshot::Sender<Result<Value, String>>;
 
 pub(crate) enum AttachedCall {
     Plugins(Reply),
+    Readiness {
+        args: Value,
+        reply: Reply,
+    },
     ChangeTrust {
         args: Value,
         reply: Reply,
@@ -45,6 +49,14 @@ impl AttachedRequests {
     ) -> Option<ClientLine> {
         let (call, args, reply, allowed) = match request {
             AttachedCall::Plugins(reply) => (PLUGINS, Value::Null, reply, Ok(())),
+            AttachedCall::Readiness { args, reply } => {
+                use mu_front::host::onboarding::{READINESS, WIRE, call_error};
+                if wire < WIRE {
+                    let _ = reply.send(Ok(Value::Null));
+                    return None;
+                }
+                (READINESS, args, reply, call_error(READINESS, wire, control).map_or(Ok(()), Err))
+            }
             AttachedCall::ChangeTrust { args, reply } => (
                 CONTEXT_CHANGE,
                 args,

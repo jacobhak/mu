@@ -53,6 +53,7 @@ impl App {
         match route(input, &cx) {
             Route::Wizard(line) => self.mcp_wizard_line(&line),
             Route::Nothing => {}
+            Route::NoModel(input) if self.cold.is_none() && !self.onboarding_clears() => self.onboarding_hold(input),
             Route::NoModel(input) => {
                 self.notice("no model chosen: sign in with /login if you have not, then pick one with /model");
                 self.restore_queued(vec![input]);
@@ -103,6 +104,9 @@ impl App {
         if self.cold.is_some() {
             return self.claim(input);
         }
+        if !self.onboarding_clears() {
+            return self.onboarding_hold(input);
+        }
         match how {
             Delivery::Prompt => {
                 self.agent.running = true;
@@ -119,7 +123,7 @@ impl App {
         }
     }
 
-    fn slash(&mut self, cmd: &str) {
+    pub(super) fn slash(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(char::is_whitespace).map_or((cmd, ""), |(n, a)| (n, a.trim()));
         if let Some(why) = mu_front::commands::busy_refusal(name, arg, self.agent.running) {
             return self.notice(why);
@@ -127,6 +131,10 @@ impl App {
         if let Some(b) = commands::find(name) {
             if self.cold.is_some() && !cold::runs_cold(name) {
                 return self.notice(cold::NEEDS_OPEN);
+            }
+            let starts_task = matches!(name, "review" | "retry") || name == "deliver" && !arg.is_empty();
+            if starts_task && !self.onboarding_gate(format!("/{cmd}")) {
+                return;
             }
             return (b.handler.run)(self, arg);
         }
@@ -143,7 +151,7 @@ impl App {
                         app.notice(cold::NEEDS_OPEN);
                     } else if app.agent.running {
                         app.notice(mu_front::commands::BUSY);
-                    } else {
+                    } else if prompt.is_none() || app.onboarding_gate(format!("/{shown}")) {
                         app.send(Command::Mode { name, prompt });
                     }
                 }
