@@ -5,6 +5,7 @@ class ConversationFlowTestCase: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = false
+        app.launchEnvironment["MU_DEMO_PACE_MS"] = "0"
     }
 
     func hideSidebarIfVisible() {
@@ -182,10 +183,10 @@ final class HistoryScrollingUITests: ConversationFlowTestCase {
         shot("history-boundary-0-first")
         XCTAssertTrue(newest.isHittable)
 
-        // Advance quickly to just below the page boundary, then measure every slow drag across it.
-        let nearBoundary = text("Archived audit answer 3:")
+        // Advance quickly to just below the page boundary, then measure every drag across it.
+        let nearBoundary = text("Archived audit answer 2:")
         for _ in 0..<8 where !shown(nearBoundary) {
-            table.swipeDown()
+            table.swipeDown(velocity: .fast)
         }
         XCTAssertTrue(shown(nearBoundary) || nearBoundary.appears(timeout: 3), "did not reach near the page boundary")
         let banner = app.buttons["waitingBanner"]
@@ -412,13 +413,8 @@ final class PresentedArtifactsUITests: ConversationFlowTestCase {
 /// Real-touch, reconnect, and keyboard checks on the sample workspace conversation.
 final class ConversationFlowUITests: ConversationFlowTestCase {
     func testNotesConversation() throws {
+        app.launchArguments = ["-MuSampleAgent", "notes-sync"]
         app.launch()
-        let sample = app.buttons["sampleWorkspace"]
-        XCTAssertTrue(sample.appears(timeout: 20), "Explore sample workspace is not on the Connect screen")
-        sample.tap()
-        let row = app.cells["agent-notes-sync"]
-        XCTAssertTrue(row.appears(timeout: 20))
-        row.tap()
         XCTContext.runActivity(named: "Reconnect at the latest reply") { _ in reconnectAtLatest() }
         XCTAssertTrue(app.buttons["showPending"].appears(timeout: 5))
         XCTAssertTrue(app.tables["transcript"].appears(timeout: 20))

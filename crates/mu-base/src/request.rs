@@ -114,14 +114,14 @@ impl RequestTrace {
     }
 
     /// Where a live attempt stands.
-    fn phase(&self, now: Instant) -> String {
+    fn phase(&self, now: Instant, stall_after: Duration) -> String {
         let since = |t: Instant| wait_text(now.saturating_duration_since(t));
         if now < self.attempt {
             return format!("retrying in {}", wait_text(self.attempt - now));
         }
         let attempt = if self.retries > 0 { format!("attempt {} · ", self.retries + 1) } else { String::new() };
         match (self.last_data, self.headers) {
-            (Some(last), _) if now.saturating_duration_since(last) >= STALL_AFTER => format!("no data {}", since(last)),
+            (Some(last), _) if now.saturating_duration_since(last) >= stall_after => format!("no data {}", since(last)),
             (Some(_), _) => "receiving".into(),
             (None, Some((at, status))) => format!("{attempt}{status} · waiting for the first event {}", since(at)),
             (None, None) => format!("{attempt}waiting for a response {}", since(self.attempt)),
@@ -131,10 +131,15 @@ impl RequestTrace {
     /// The line to show while the request is live: once it has made no progress for
     /// [`STALL_AFTER`], or at once when `follow`ed. A retry wait has its own countdown.
     pub fn line(&self, now: Instant, follow: bool) -> Option<String> {
-        if self.ended.is_some() || (!follow && now.saturating_duration_since(self.quiet_since()) < STALL_AFTER) {
+        self.line_with_stall_after(now, follow, STALL_AFTER)
+    }
+
+    /// Like [`Self::line`], with an explicit silence threshold.
+    pub fn line_with_stall_after(&self, now: Instant, follow: bool, stall_after: Duration) -> Option<String> {
+        if self.ended.is_some() || (!follow && now.saturating_duration_since(self.quiet_since()) < stall_after) {
             return None;
         }
-        Some(format!("{} · {}", self.model, self.phase(now)))
+        Some(format!("{} · {}", self.model, self.phase(now, stall_after)))
     }
 
     /// What a finished reply keeps: retries, a slow first token and a long silence.
@@ -158,7 +163,7 @@ impl RequestTrace {
         let after = |t: Instant| wait_text(t.saturating_duration_since(self.started));
         let phase = match self.ended {
             Some(end) => format!("ended {} ago", wait_text(now.saturating_duration_since(end))),
-            None => self.phase(now),
+            None => self.phase(now, STALL_AFTER),
         };
         let mut out = vec![
             format!("{} · {phase}", self.model),
@@ -210,6 +215,11 @@ impl RequestWatch {
     /// See [`RequestTrace::line`].
     pub fn line(&self, now: Instant) -> Option<String> {
         self.trace.as_ref()?.line(now, self.follow)
+    }
+
+    /// See [`RequestTrace::line_with_stall_after`].
+    pub fn line_with_stall_after(&self, now: Instant, stall_after: Duration) -> Option<String> {
+        self.trace.as_ref()?.line_with_stall_after(now, self.follow, stall_after)
     }
 
     /// `/debug request`: turns following on or off and says where the latest request stands.

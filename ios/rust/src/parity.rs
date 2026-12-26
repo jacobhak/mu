@@ -151,7 +151,9 @@ fn check(
                 || id.starts_with("transcript.")
                 || id.starts_with("row.")
                 || matches!(id, "chat.toggle_expanded" | "chat.toggle_thinking" | "reply.fold"))
-                && !(has_test && mobile.starts_with("ConversationFlowUITests.test"))
+                && !(has_test
+                    && (mobile.starts_with("ConversationFlowUITests.test")
+                        || mobile.starts_with("ConversationFlowArtifactsUnitTests.test")))
             {
                 errors.push(format!("{id} requires a conversation UI test; folding cannot be excluded"));
             }

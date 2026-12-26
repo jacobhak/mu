@@ -97,6 +97,61 @@ final class ReviewFeedbackUnitTests: SampleUnitTestCase {
         XCTAssertNil(findView(id: "inspectionFileLoading"))
     }
 
+    func testPullRequestDescriptionRendersMarkdown() throws {
+        let (_, pane) = try openSampleAgent("orders-pagination")
+        var chip: UIButton?
+        XCTAssertTrue(waitUntil(timeout: 10) {
+            if let button = self.findButton(id: "sessionPrChip", in: pane.view), !button.isHidden {
+                chip = button
+                return true
+            }
+            return false
+        }, "sessionPrChip did not appear for orders-pagination")
+        tap(try XCTUnwrap(chip))
+
+        var detailTable: UITableView?
+        XCTAssertTrue(waitUntil(timeout: 10) {
+            guard let table = self.findView(id: "pullRequestDetail") as? UITableView,
+                  self.findView(id: "prBody", in: table) != nil else { return false }
+            detailTable = table
+            return true
+        }, "pullRequestDetail did not load prBody")
+        let detail = try XCTUnwrap(detailTable)
+
+        let bodyCell = try XCTUnwrap(findView(id: "prBody", in: detail))
+        let bodyView = try XCTUnwrap(allViews(in: bodyCell).compactMap { $0 as? UITextView }.first)
+        let bodyText = bodyView.text ?? ""
+        XCTAssertTrue(bodyText.contains("Summary"), bodyText)
+        XCTAssertTrue(bodyText.contains("Cursor paging"), bodyText)
+        XCTAssertTrue(bodyText.contains("let page = orders.list(cursor, limit)?;"), bodyText)
+        XCTAssertFalse(bodyText.contains("## Summary"), bodyText)
+        XCTAssertFalse(bodyText.contains("**Cursor paging**"), bodyText)
+        XCTAssertFalse(bodyText.contains("```rust"), bodyText)
+
+        let sections = detail.numberOfSections
+        var commentIndexPath: IndexPath?
+        outer: for section in 0..<sections {
+            for row in 0..<detail.numberOfRows(inSection: section) {
+                let path = IndexPath(row: row, section: section)
+                if let cell = detail.dataSource?.tableView(detail, cellForRowAt: path),
+                   cell.accessibilityIdentifier == "prComment-IC_1" {
+                    commentIndexPath = path
+                    break outer
+                }
+            }
+        }
+        let targetPath = try XCTUnwrap(commentIndexPath, "prComment-IC_1 row not found in pullRequestDetail")
+        detail.scrollToRow(at: targetPath, at: .middle, animated: false)
+        detail.layoutIfNeeded()
+        pump(0.05)
+
+        let commentCell = try XCTUnwrap(detail.cellForRow(at: targetPath))
+        let commentView = try XCTUnwrap(allViews(in: commentCell).compactMap { $0 as? UITextView }.first)
+        let commentText = commentView.text ?? ""
+        XCTAssertTrue(commentText.contains("(created_at, id)"), commentText)
+        XCTAssertFalse(commentText.contains("`(created_at, id)`"), commentText)
+    }
+
     private func selectSegment(_ title: String, in control: UISegmentedControl, file: StaticString = #filePath, line: UInt = #line) {
         for index in 0..<control.numberOfSegments where control.titleForSegment(at: index) == title {
             control.selectedSegmentIndex = index

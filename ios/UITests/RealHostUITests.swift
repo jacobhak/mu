@@ -10,6 +10,7 @@ final class RealHostUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["MU_REAL_HOST"] = host
         app.launchEnvironment["MU_SIM_IDENTITY"] = try XCTUnwrap(env["MU_SIM_IDENTITY"])
+        app.launchEnvironment["MU_TEST_STALL_AFTER_MS"] = "6000"
         app.launch()
         app.buttons["connect"].tap()
         let row = app.cells["agent-\(agent)"]
@@ -31,7 +32,7 @@ final class RealHostUITests: XCTestCase {
         transcript.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         let retry = app.buttons["retry"]
-        XCTAssertFalse(retry.waitForExistence(timeout: 2), "Abort & Retry must stay hidden before the request stalls")
+        XCTAssertFalse(retry.waitForExistence(timeout: 1.5), "Abort & Retry must stay hidden before the request stalls")
         shot("request-01-working")
         let status = app.staticTexts["sessionStatus"]
         let stalled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS 'waiting for a response'"), object: status)
@@ -71,12 +72,19 @@ final class RealHostUITests: XCTestCase {
             app.buttons["connect"].tap()
             let row = app.cells["agent-\(agent)"]
             XCTAssertTrue(row.waitForExistence(timeout: 30), "The host's agent was not listed")
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 10))
             row.tap()
             if question {
                 let minimize = app.buttons["minimizeQuestion"]
+                if !minimize.waitForExistence(timeout: 8) && row.exists && row.isHittable {
+                    row.tap()
+                }
                 XCTAssertTrue(minimize.waitForExistence(timeout: 20))
                 minimize.tap()
+            } else if !model.waitForExistence(timeout: 8) && row.exists && row.isHittable {
+                row.tap()
             }
+            XCTAssertTrue(model.waitForExistence(timeout: 20))
             XCTAssertTrue(model.wait(for: \.isEnabled, toEqual: true, timeout: 20))
         }
         func shown(_ text: String) -> XCUIElement {
@@ -149,7 +157,7 @@ final class RealHostUITests: XCTestCase {
         for step in 0..<4 {
             let distance: CGFloat = ask.exists && ask.frame.maxY > input.frame.minY ? -55 : 55
             let end = dragStart.withOffset(CGVector(dx: 0, dy: step == 0 ? 55 : distance))
-            dragStart.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+            dragStart.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.1)
             if askIsVisible() { break }
         }
         shot("model-journey-ask")

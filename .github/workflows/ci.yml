@@ -279,60 +279,86 @@ jobs:
       - name: restore Mac target snapshots
         run: |
           if [ "${{ needs.paths.outputs.iphone }}" = "true" ]; then
-            scripts/ci-mac-target.sh restore mu
-            scripts/ci-mac-target.sh restore ios-derived
+            scripts/ci-mac-target.sh restore mu &
+            scripts/ci-mac-target.sh restore ios-derived &
           fi
-          scripts/ci-mac-target.sh restore ios
+          scripts/ci-mac-target.sh restore ios &
+          wait
       - name: check iOS Rust target
         if: needs.paths.outputs.iphone != 'true' && needs.paths.outputs.iphone_rust == 'true'
         run: |
           rustup target add aarch64-apple-ios-sim
           cargo check --manifest-path ios/rust/Cargo.toml --target aarch64-apple-ios-sim --locked
-      - name: test device preferences without the simulator
-        if: needs.paths.outputs.iphone == 'true'
-        run: |
-          swiftc ios/App/Sources/DeviceSettingsStore.swift ios/Tests/DevicePreferencesTests.swift -o "$RUNNER_TEMP/device-tests"
-          "$RUNNER_TEMP/device-tests"
       - name: run core iPhone and iPad UI tests
         if: needs.paths.outputs.iphone == 'true'
         run: |
           rustup target add aarch64-apple-ios-sim
-          # Overlap root workspace `mu` build with the independent ios/rust + xcodebuild build.
-          cargo build --locked --bin mu --test integration &
+          # Overlap DevicePreferencesTests, root `mu`, and `real-host` with ios/rust and xcodebuild.
+          (swiftc ios/App/Sources/DeviceSettingsStore.swift ios/Tests/DevicePreferencesTests.swift -o "$RUNNER_TEMP/device-tests" && "$RUNNER_TEMP/device-tests") &
+          device_tests_pid=$!
+          cargo build --locked --bin mu &
           mu_build_pid=$!
           ios/scripts/build.sh iphonesimulator --no-app
-          cargo build --locked --manifest-path ios/rust/Cargo.toml --features simulator-journey --bin real-host
+          cargo build --locked --manifest-path ios/rust/Cargo.toml --features simulator-journey --bin real-host &
+          real_host_pid=$!
           xcodebuild -quiet build-for-testing -project ios/MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
             -destination "generic/platform=iOS Simulator" -derivedDataPath ios/build/uitest-derived \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf
+          wait "$device_tests_pid"
           wait "$mu_build_pid"
+          wait "$real_host_pid"
           export MU_TEST_BINARY="$PWD/target/debug/mu"
           export MU_UITEST_SKIP_BUILD=1
           run_suite() {
-            # Run in-process MuSpikeTests alongside gesture/scrolling/selection XCUITests on parallel
-            # simulator clones; keyboard and real-host tests require a dedicated serial simulator below.
-            MU_UITEST_REUSE_SIM=1 MU_UITEST_PARALLEL=3 ios/scripts/uitest.sh iphone \
-              MuSpikeTests ConversationFlowUITests HistoryScrollingUITests TranscriptContentUITests
-            for suite in ComposerDecisionsUnitTests LayoutUnitTests ReviewFeedbackUnitTests ConversationFlowArtifactsUnitTests PresentedArtifactsUnitTests; do
-              grep -Eq "${suite}.*passed" ios/build/uitest/result.txt
-            done
-            tests=$(grep -oE 'ConversationFlowUITests\.test[[:alnum:]_]+' docs/design/ios-actions.md | sort -u)
-            for test in $tests; do
-              method=${test#*.}
-              grep -Eq "(ConversationFlowUITests ${method}\]|\.${method}\(\))' passed" ios/build/uitest/result.txt
-            done
-            # Serial iPhone and iPad simulators can run concurrently; concurrent iPhone xcodebuild processes contend on CoreSimulator.
-            MU_UITEST_REUSE_SIM=1 MU_UITEST_SIM_NAME=mu-ios-uitest-iPhone-17-serial \
-              MU_UITEST_OUT=build/uitest-real-host ios/scripts/real-host-uitest.sh --core \
-              ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard \
-              RealHostUITests LifecycleUITests &
-            pid_real=$!
-            MU_UITEST_REUSE_SIM=1 ios/scripts/uitest.sh ipad &
-            pid_ipad=$!
-            rc=0
-            wait "$pid_real" || rc=$?
-            wait "$pid_ipad" || rc=$?
-            return "$rc"
+            # One real-host process serves both waves. Wave 1 overlaps 3 parallel iPhone clones with
+            # the iPad simulator (never two concurrent iPhone xcodebuild processes, which contend on
+            # CoreSimulator). Wave 2 runs only the two software-keyboard frame tests on a serial iPhone.
+            ios/rust/target/debug/real-host --exec bash -euo pipefail -c '
+              MU_UITEST_REUSE_SIM=1 MU_UITEST_PARALLEL=3 ios/scripts/uitest.sh iphone \
+                MuSpikeTests \
+                ConversationFlowUITests/testNotesConversation \
+                ConversationFlowUITests/testLiveJobTail \
+                HistoryScrollingUITests/testScrollingAcrossHistoryBoundary \
+                TranscriptContentUITests/testQuoteSelectedReplyText \
+                LifecycleUITests RealHostUITests/testChosenModelServesTheTurnAndSurvivesReconnect &
+              pid_parallel=$!
+              MU_UITEST_REUSE_SIM=1 ios/scripts/uitest.sh ipad \
+                TabletWorkspaceUITests/testSidebarRefreshUpdatesOpenTranscriptBadge \
+                TabletWorkspaceUITests/testSwitchTypingBetweenTwoVisibleSessions \
+                TabletWorkspaceUITests/testTokyoNightSidebarIsVisuallyDistinct &
+              pid_ipad=$!
+              rc=0
+              wait "$pid_parallel" || rc=$?
+              wait "$pid_ipad" || rc=$?
+              if [ "$rc" -ne 0 ]; then
+                exit "$rc"
+              fi
+              for suite in ComposerDecisionsUnitTests LayoutUnitTests ReviewFeedbackUnitTests ConversationFlowArtifactsUnitTests PresentedArtifactsUnitTests; do
+                grep -Eq "${suite}.*passed" ios/build/uitest/result.txt
+              done
+              for check in \
+                "ReviewFeedbackUnitTests testPullRequestDescriptionRendersMarkdown" \
+                "ConversationFlowArtifactsUnitTests testFourBackgroundJobsStayCompact" \
+                "ConversationFlowArtifactsUnitTests testSubagentsCollapseIntoGroup" \
+                "LayoutUnitTests testAccessibleTextExpandsRows"; do
+                cls=${check% *}
+                method=${check#* }
+                grep -Eq "(${cls} ${method}\]|\.${method}\(\))'\'' passed" ios/build/uitest/result.txt
+              done
+              tests=$(grep -oE "ConversationFlowUITests\.test[[:alnum:]_]+" docs/design/ios-actions.md | sort -u)
+              for test in $tests; do
+                method=${test#*.}
+                grep -Eq "(ConversationFlowUITests ${method}\]|\.${method}\(\))'\'' passed" ios/build/uitest/result.txt
+              done
+              grep -Eq "(LifecycleUITests testArchiveReadContinueAndAcceptTheOffer\]|\.testArchiveReadContinueAndAcceptTheOffer\(\))'\'' passed" ios/build/uitest/result.txt
+              grep -Eq "(RealHostUITests testChosenModelServesTheTurnAndSurvivesReconnect\]|\.testChosenModelServesTheTurnAndSurvivesReconnect\(\))'\'' passed" ios/build/uitest/result.txt
+              MU_UITEST_REUSE_SIM=1 MU_UITEST_SIM_NAME=mu-ios-uitest-iPhone-17-serial \
+                MU_UITEST_OUT=build/uitest-real-host ios/scripts/uitest.sh iphone \
+                ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard \
+                RealHostUITests/testStalledRequestCanBeRestartedFromTheComposer
+              grep -Eq "(ComposerFlowUITests testDockAnswerFieldAndComposerShareTheKeyboard\]|\.testDockAnswerFieldAndComposerShareTheKeyboard\(\))'\'' passed" ios/build/uitest-real-host/result.txt
+              grep -Eq "(RealHostUITests testStalledRequestCanBeRestartedFromTheComposer\]|\.testStalledRequestCanBeRestartedFromTheComposer\(\))'\'' passed" ios/build/uitest-real-host/result.txt
+            '
           }
           if [ -f /usr/local/var/mac-heavy-slots/simulator ]; then
             export -f run_suite
@@ -353,7 +379,8 @@ jobs:
         if: success()
         run: |
           if [ "${{ needs.paths.outputs.iphone }}" = "true" ]; then
-            scripts/ci-mac-target.sh save mu
-            scripts/ci-mac-target.sh save ios-derived
+            scripts/ci-mac-target.sh save mu &
+            scripts/ci-mac-target.sh save ios-derived &
           fi
-          scripts/ci-mac-target.sh save ios
+          scripts/ci-mac-target.sh save ios &
+          wait
