@@ -1,51 +1,89 @@
 # mu
 
-> I love omp, but in the age of AI, RAM ain't cheap and every session being the equivalent of a chrome tab simply isn't sustainable.
+**A personal coding agent that runs where your code lives.**
 
-mu is a terminal coding agent with a Rust core (agent loop, TUI, sessions) built on the crates of [oh-my-pi](https://github.com/can1357/oh-my-pi) (omp), and borrowing many of its prompts and much of its behaviour. Credit for the design goes to the omp authors.
+Work with the same agents from your desktop, terminal, iPhone or iPad. You choose the machines and the [models](docs/providers.md).
 
-## How mu is different
+![mu showing two sessions side by side on desktop, a sync fix and passing tests in the terminal, and agents grouped by status on iPhone](assets/mu-workspace.png)
 
-mu keeps most of what omp does and changes where the memory goes. A session holds your conversation, and anything else runs only while it's being used.
+- **[Keyboard-first GUI](docs/desktop-app.md)** for macOS and Linux.
+- **[`ask` tool that models actually use](docs/desktop-app.md#answering-questions).**
+- **[Terminal](docs/usage.md).** Work interactively in your checkout, attach to an agent over SSH or run mu from a script.
+- **[iPhone and iPad](ios/README.md).** Start an agent on your dev box, inspect a diff and ask for changes. On iPad, open two sessions side by side.
 
-- **Small core.** A native binary holds the agent loop, the TUI and the built-in tools. An idle session holds about 3.4 MB of private memory (about 24 MB counting the binary's shared pages).
-- **Features start on use.** Web, memory and prediction are separate processes, and so is the optional model gateway (a [gateway provider plugin](docs/providers.md#gateway-plugins)). Each starts on first use and exits after a few idle minutes. A session that talks to a provider with your own key or ChatGPT sign-in starts no gateway at all (see [Providers](docs/providers.md)). MCP servers start on their first tool call; their tool lists are cached so mu can advertise the tools without starting them.
-- **Shared across sessions.** When a gateway is needed, sessions on one omp profile share one gateway and its broker (about 275 MB total, 199 MB private, idle; measured with `scripts/measure-gateway.sh`). [`BENCHMARKS.md`](BENCHMARKS.md) shows what that means per session.
-- **Bulky content goes to disk.** Large tool output and images are written to files instead of being kept in memory.
-- **Works with your omp files.** mu reads omp's context files, skills and MCP config, and writes sessions in omp's format, so you can use both and switch either way. Model roles and limits are mu's own (`mu models import` copies omp's or pi's). You don't need an existing omp setup, and the installer fetches omp only when you ask (`--with-omp`, for the gateway).
+## Get started
 
-The cost: features that live inside omp's runtime, such as TypeScript extensions, aren't available. The reasoning and measurements behind the design are in [`DESIGN.md`](DESIGN.md).
+Install the **desktop app and CLI** on Linux x86_64 or Apple Silicon macOS:
 
-## Beyond omp
+```sh
+curl -fsSL https://raw.githubusercontent.com/jacobhak/mu/main/scripts/install.sh | bash -s -- --gui
+```
 
-mu also adds a few things omp doesn't have:
-
-- **[Reply picker](docs/reply-picker.md).** `Ctrl+R` lets you move through the last reply by sentence, list item or code line, with vim or emacs keys, and mark parts of it. The marked parts are quoted into your answer, so you can reply point by point.
-- **[Durable plans](docs/durable-plans.md).** A plan doesn't have to be approved in the session that wrote it. You can park it, list it and refine it, then approve it later in the TUI or headless (`mu plan`), or hand it to `/deliver` to be implemented, reviewed and committed in its own worktree. When you open a parked plan, mu tells you which of the files it was based on have changed since.
-- **[Your own modes](docs/modes.md).** A mode is a markdown file: a prompt, a model, a tool policy and an exit step with approval actions. Plan mode is just the built-in one, and you can override it or add others without writing code.
-
-## Status
-
-Early and experimental: started in October 2026 and changing quickly.
-
-- No stable version. Releases are scheduled independently of maintenance; each release is a build of `main`, tagged `mu-YYYYMMDD-<sha>` and published once the release checks pass. Config, flags and plugin interfaces can change without notice.
-- [Providers](docs/providers.md): use ChatGPT sign-in, an Anthropic, OpenAI or Baseten API key, or a custom endpoint without installing another app. Claude Code, Codex and Antigravity use their own CLIs. For other providers, mu can connect through an optional gateway.
-- Prebuilt for Linux x86_64 and macOS arm64; other platforms are untested.
-- No support promised. Issues and PRs are welcome but may go unanswered.
-
-## Build and install
-
-Releases (Linux x86_64, macOS arm64) are published from `main`:
+For **just the CLI**, including on a remote development machine:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jacobhak/mu/main/scripts/install.sh | bash
-curl -fsSL https://raw.githubusercontent.com/jacobhak/mu/main/scripts/install.sh | bash -s -- --tag mu-YYYYMMDD-<sha7>
-scripts/install.sh --from-source .            # build and install a checkout
+mu
 ```
 
-The installer verifies the download against the release's checksums and, where available, its build attestation. It puts `mu`, `mu-gateway` and the plugins under `~/.mu` and links `mu` and `mu-gateway` into `~/.local/bin`. `mu remote` reaches agents on other machines over ssh; see [docs/remote.md](docs/remote.md#named-remotes), which also covers moving off the retired `mu-remote`. A private fork needs an authenticated `gh` for `install.sh` and `mu update`.
+On **iPhone or iPad** (iOS or iPadOS 26+), [sideload the app](ios/README.md#run-on-a-device) and connect over SSH to a machine running mu. You can also [try a sample workspace](ios/README.md#try-it-without-a-mu-account) without a server or model account.
 
-Start `mu`, run `/login` to connect a provider, then `/model` to choose a model. Use `/dependencies` to manage [optional tools](docs/dependencies.md) or `mu doctor` to check your setup. Web search, fetch and MCP sign-in (`/mcp login <name>`) need no gateway.
+In the desktop app or terminal, run `/login` to connect a provider, then `/model` to choose a model. Try asking mu to investigate a problem in your checkout:
+
+> Find out why the sync tests sometimes fail. Show me a plan before changing anything.
+
+Use `/dependencies` to manage [optional tools](docs/dependencies.md) or `mu doctor` to check your setup.
+
+## Keep working across devices
+
+For work that should outlast your laptop connection, install mu and sign in on a machine that stays on. Once you've [configured it as a remote](docs/remote.md#named-remotes) named `devbox`, run this on your laptop:
+
+```sh
+mu remote open devbox
+```
+
+Give the agent a task, then use `/detach` to leave it running. (`/quit` stops it.) The checkout, tools and conversation stay on `devbox`.
+
+Connect the [iPhone or iPad app](ios/README.md) directly to `devbox` over SSH. Open the running agent to inspect changes, answer a question or approve a command. You can keep the terminal connected too. Both devices see the same conversation.
+
+Back at your terminal, `mu remote open devbox -c` opens the latest agent there. If you have several running, use `/remote` inside mu to find the one you want.
+
+## Work in parallel
+
+While one agent investigates a flaky test, another can review a pull request in a separate checkout. Within a session, mu can also delegate parts of a task to subagents and run commands in the background. Press `Alt+J` to [check jobs and other sessions](docs/background-jobs.md).
+
+You decide when to step in:
+
+- **Review a plan later.** [Park a plan](docs/durable-plans.md) and reopen it in another session. mu tells you which files have changed since it was written. Approve it there, or use `/deliver` to have mu implement, review and commit it in a separate Git worktree.
+- **Reply point by point.** Press `Ctrl+R` to [pick sentences, list items or lines of code](docs/reply-picker.md) from the last reply and quote them in your answer.
+- **Set boundaries.** Choose [which tool calls need approval](docs/permissions.md), or define a [mode](docs/modes.md) in Markdown with its own instructions, model and allowed tools.
+
+## Choose your models
+
+Sign in with ChatGPT, use an Anthropic, OpenAI or Baseten API key, or connect a custom endpoint. Claude Code, Codex and Antigravity use their own CLIs. An optional [gateway](docs/providers.md#gateway-plugins) supports other providers.
+
+Use one model throughout or assign [different models](docs/model-roles.md) to planning, research and code review.
+
+## Lightweight by design
+
+mu keeps the agent loop, terminal UI and built-in tools in one Rust binary. Web search, memory and prediction start on demand and exit when idle. Sessions can share a model gateway, and direct API keys and ChatGPT sign-in need none. Large tool outputs and images go to disk.
+
+See the [memory measurements](BENCHMARKS.md) and [design notes](DESIGN.md) for what each session costs and what's shared.
+
+## Status
+
+mu is experimental and changing quickly. Each release is a build of `main`, tagged `mu-YYYYMMDD-<sha>`. Config, flags and plugin interfaces can change without notice. Issues and PRs are welcome but may go unanswered.
+
+## Installation details
+
+The installer verifies the download against the release's checksums and, where available, its build attestation. It puts `mu`, `mu-gateway` and the plugins under `~/.mu` and links `mu` and `mu-gateway` into `~/.local/bin`. A private fork needs an authenticated `gh` for `install.sh` and `mu update`.
+
+To install a specific release, set `TAG` to the [release tag](https://github.com/jacobhak/mu/releases). Alternatively, build from a checkout:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jacobhak/mu/main/scripts/install.sh | bash -s -- --tag "$TAG"
+scripts/install.sh --from-source .
+```
 
 ### Updating
 
@@ -70,11 +108,17 @@ Usage, configuration and the individual features are documented in [`docs/`](doc
 
 ### Tests
 
-`scripts/ci-checks.sh` runs everything CI does (fmt, shellcheck, cargo-deny, clippy, the tests); run it before pushing. `scripts/smoke.sh` and `scripts/smoke-native.sh` are opt-in live end-to-end checks, and `scripts/measure-idle.sh target/release/mu` reports idle memory.
+Run focused checks for the crates you change and leave the full [`scripts/ci-checks.sh`](scripts/ci-checks.sh) suite to PR CI. `scripts/smoke.sh` and `scripts/smoke-native.sh` are opt-in live end-to-end checks, and `scripts/measure-idle.sh target/release/mu` reports idle memory.
 
 ### Maintenance bot
 
 Local systemd timers keep mu current with oh-my-pi ([`scripts/maint`](scripts/maint/README.md)) and tag nightly releases (`scripts/release/setup.sh`).
+
+## Acknowledgements
+
+mu builds on the Rust crates of [oh-my-pi](https://github.com/can1357/oh-my-pi) (omp) and borrows many of its prompts and much of its interaction design. [T3 Code](https://github.com/pingdotgg/t3code) was also an inspiration.
+
+If you're coming from omp, mu reads its context files, skills and MCP config and writes sessions in its format. `mu models import` copies model roles and limits from omp or pi. TypeScript extensions aren't supported. You don't need omp installed unless you choose its gateway (`--with-omp`).
 
 ## License
 
