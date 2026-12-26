@@ -54,9 +54,8 @@ impl SessionView {
         }
         self.transcript.folds.retain(|row, _| self.agent.entry(row.anchor).is_some());
         self.transcript.presented.retain(|id| self.agent.entry(id).is_some());
-        self.transcript
-            .job_folds
-            .retain(|name, _| self.agent.jobs.iter().any(|j| j.state.is_active() && j.name == *name));
+        let live_inputs = self.live_job_inputs();
+        mu_front::live_jobs::retain_folds(&mut self.transcript.job_folds, &live_inputs);
         self.unit_keys = keys;
         self.sync_cursor_style();
         true
@@ -89,8 +88,26 @@ impl SessionView {
         self.list.scroll_to_reveal_item(i);
     }
 
+    fn live_job_inputs(&self) -> Vec<mu_front::live_jobs::LiveJobInput> {
+        self.agent
+            .jobs
+            .iter()
+            .filter(|j| j.state.is_active())
+            .map(|j| mu_front::live_jobs::LiveJobInput {
+                name: j.name.clone(),
+                kind: j.kind,
+                running: j.state == mu_base::events::SubagentState::Running,
+            })
+            .collect()
+    }
+
     fn active_jobs(&self) -> usize {
         self.agent.jobs.iter().filter(|j| j.state.is_active()).count()
+    }
+
+    fn visible_live_job_rows(&self) -> usize {
+        let inputs = self.live_job_inputs();
+        mu_front::live_jobs::plan(&inputs, self.transcript.depth, &self.transcript.job_folds).len()
     }
 
     /// The transcript's region: the units are a virtual list, which builds those in view, anchored at the bottom, and
@@ -99,7 +116,7 @@ impl SessionView {
     pub(super) fn draw_transcript(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let below = metrics::PAD + if self.transcript.new_output { metrics::CONTROL_H_SM + metrics::PAD } else { 0.0 };
         // A bottom-following ListState anchors past the last item, so bounds_for_item cannot measure this turn.
-        let jobs = self.active_jobs();
+        let jobs = self.visible_live_job_rows();
         let turn = (jobs > 0)
             .then(|| {
                 let start = self.unit_keys.iter().rposition(UnitKey::is_prompt)?;

@@ -12,6 +12,7 @@ mod host_update;
 mod inspect;
 mod lifecycle;
 mod live_host;
+mod live_jobs;
 mod membership;
 mod plans;
 mod presentations;

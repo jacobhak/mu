@@ -37,6 +37,49 @@ fn folded_history(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     draw(t, &v, &TranscriptState::default(), false)
 }
 
+fn subagent_groups(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let mut runner = sub("Runner", SubagentState::Running, None, None);
+    runner.tools = 10;
+    runner.last = "bash cargo test -p mu-front live_jobs".into();
+    let mut medical = sub("Medical", SubagentState::Queued, None, None);
+    medical.tools = 0;
+    medical.last.clear();
+    let mut swarm = sub("Swarm", SubagentState::Queued, None, None);
+    swarm.tools = 0;
+    swarm.last.clear();
+    let jobs = vec![runner, medical, swarm];
+    let mut v_intro = build(
+        false,
+        vec![
+            AgentEvent::UserPrompt { text: "Run the playtest trials.".into(), images: vec![], command: None },
+            AgentEvent::Text("Started the trial workers and queued the rest.".into()),
+            AgentEvent::Jobs(jobs.clone()),
+        ],
+    );
+    v_intro.subagent_usage("Runner", Some(0.07), Some(42000), Some(18500));
+    let mut v_jobs = build(false, vec![AgentEvent::Jobs(jobs)]);
+    v_jobs.subagent_usage("Runner", Some(0.07), Some(42000), Some(18500));
+    let collapsed = TranscriptState::default();
+    let mut listed = TranscriptState::default();
+    listed.job_folds.insert(mu_front::live_jobs::SUBAGENTS_KEY.into(), true);
+    let mut expanded = TranscriptState::default();
+    expanded.job_folds.insert(mu_front::live_jobs::SUBAGENTS_KEY.into(), true);
+    expanded.job_folds.insert(mu_front::live_jobs::job_key("Runner"), true);
+    let section = |label: &'static str, body: AnyElement| {
+        div().flex().flex_col().gap(pt(metrics::GRID)).child(small(t).px(pt(metrics::PAD)).child(label)).child(body)
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap(pt(metrics::STACK))
+        .p(pt(metrics::PAD))
+        .child(section("Collapsed group", draw(t, &v_intro, &collapsed, false)))
+        .child(section("Expanded list", draw(t, &v_jobs, &listed, false)))
+        .child(section("Expanded subagent", draw(t, &v_jobs, &expanded, false)))
+        .into_any_element()
+}
+
 const W: f32 = 760.0;
 const H: f32 = 980.0;
 
@@ -103,6 +146,14 @@ pub fn scenes() -> Vec<Scene> {
             height: 300.,
             light: false,
             build: folded_history,
+        },
+        Scene {
+            area: "Transcript",
+            name: "Subagent groups",
+            width: 560.,
+            height: 540.,
+            light: false,
+            build: subagent_groups,
         },
         Scene { area: "Transcript", name: "Subagent cards", width: 560., height: 440., light: false, build: workers },
         Scene {

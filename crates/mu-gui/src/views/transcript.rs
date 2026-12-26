@@ -26,9 +26,10 @@ use mu_front::block::{
 use mu_front::composer::without_image_markers;
 use mu_front::keymap::Keymap;
 use mu_front::layout::Limits;
+pub use mu_front::live_jobs::FoldDepth;
 use mu_front::stream::LiveThinking;
 use mu_front::text::markdown::Markdown;
-use outline::{Heading, LiveJob};
+use outline::{Heading, LiveJob, LiveJobGroup};
 pub use outline::{RowId, RowKind};
 use presentation::{Activity, Presentation, Severity};
 use serde_json::Value;
@@ -41,18 +42,6 @@ use std::time::{Duration, SystemTime};
 /// Applies a disclosure from a row's header and redraws.
 pub type Toggle = Rc<dyn Fn(RowId, &mut Window, &mut App)>;
 type JobToggle = Rc<dyn Fn(&mut Window, &mut App)>;
-
-/// Global transcript folding depth cycled by Ctrl+O.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum FoldDepth {
-    /// Groups collapsed, tool details collapsed (default).
-    #[default]
-    Compact,
-    /// Work/Explore/Agent groups expanded; tool details still collapsed.
-    Outline,
-    /// Groups and tool details expanded.
-    Expanded,
-}
 
 /// What owns an active character/word selection in the transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,8 +68,10 @@ pub enum Touch {
     Text(BlockId, markdown::TextTouch),
     /// Pointer activity inside one live job card's selectable text span.
     JobText(Rc<str>, markdown::TextTouch),
-    /// The header of a live background job card was clicked to expand or collapse its output.
+    /// The header of a live job card was clicked to expand or collapse its details.
     ToggleJob(Rc<str>),
+    /// The header of a live-job group (Background jobs or Subagents) was clicked to expand or collapse it.
+    ToggleJobGroup(JobKind),
     /// The secondary button went down at the point: the context menu.
     Menu(Vec<BlockId>, Point<Pixels>),
     /// A thumbnail was clicked: the entry's image by index.
@@ -251,6 +242,7 @@ enum What {
     Entry(BlockId, u64, Option<Duration>),
     Tool(BlockId, u64, Rc<Presentation>),
     Group(Rc<Heading>),
+    JobGroup(LiveJobGroup),
     Job(LiveJob),
     Chips(Vec<LiveJob>),
     Thoughts { rows: Vec<(BlockId, u64)>, shown: bool },
@@ -263,7 +255,7 @@ impl UnitKey {
         self.prompt
     }
     pub fn is_live_job(&self) -> bool {
-        matches!(self.what, What::Job(_) | What::Chips(_))
+        matches!(self.what, What::Job(_) | What::JobGroup(_) | What::Chips(_))
     }
     /// Source IDs for the legacy pointer API. Synthetic headings have no entry of their own.
     pub fn ids(&self) -> Vec<BlockId> {
@@ -376,7 +368,8 @@ pub fn render_unit(
                 .mx_auto()
                 .min_w_0()
                 .when_some(tint, |d, bg| d.bg(bg).rounded(pt(metrics::RADIUS)))
-                .pl(pt(key.ancestors.len() as f32 * metrics::COLUMN))
+                .pl(pt((key.ancestors.len() + usize::from(matches!(&key.what, What::Job(j) if j.indented))) as f32
+                    * metrics::COLUMN))
                 .child(draw_unit(&cx, &here, key, entry, cursor, hidden_marks)),
         )
         .into_any_element()
@@ -400,6 +393,7 @@ fn draw_unit(
         What::Entry(_, _, left) => e.map_or_else(|| div().into_any_element(), |e| entry(cx, e, here, *left)),
         What::Tool(_, _, p) => e.map_or_else(|| div().into_any_element(), |e| tool_row(cx, here, key, e, p, cursor)),
         What::Group(h) => group_row(cx, here, key, h, cursor, hidden_marks),
+        What::JobGroup(group) => job_group_row(cx, here, group),
         What::Job(job) => job_row(cx, here, job),
         What::Chips(jobs) => div()
             .flex()
@@ -633,6 +627,41 @@ fn has_command_well(block: &Block) -> bool {
     }
 }
 
+fn job_group_row(cx: &Cx<'_>, here: &Here, group: &LiveJobGroup) -> AnyElement {
+    let t = cx.t;
+    let color = if group.running > 0 { t.accent } else { t.secondary };
+    let selector = if group.kind == JobKind::Subagent { "subagents-toggle" } else { "background-jobs-toggle" };
+    let row = div()
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .gap(pt(metrics::STACK))
+        .px(pt(metrics::STACK))
+        .py(pt(metrics::GRID))
+        .bg(t.fill_faint)
+        .rounded(pt(metrics::CARD_RADIUS))
+        .child(icon(if group.open { Icon::ChevronDown } else { Icon::ChevronRight }, ty::BODY, t.secondary))
+        .child(icon(Icon::Loader, ty::BODY, color))
+        .child(ui(t).min_w_0().font_weight(ty::BODY.emphasized).child(group.title.clone()))
+        .debug_selector(move || selector.into());
+    match &cx.st.pointer {
+        Some(p) => {
+            let p = p.clone();
+            let kind = group.kind;
+            press::pressable_fill(
+                here.id("job-group-toggle"),
+                row,
+                Some(t.fill),
+                press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
+                move |_, window, cx| p(Touch::ToggleJobGroup(kind), window, cx),
+            )
+            .into_any_element()
+        }
+        None => row.into_any_element(),
+    }
+}
+
 fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
     let status = cx.v.jobs.iter().find(|j| j.name == job.name && j.state.is_active());
     let now = SystemTime::now();
@@ -645,14 +674,21 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
         _ => None,
     };
     if job.layout == JobLayout::Line
-        || (matches!(job.layout, JobLayout::Preview(_)) && !(job.expanded && job.kind == JobKind::Bash))
+        || (matches!(job.layout, JobLayout::Preview(_)) && !job.expanded && job.kind == JobKind::Bash)
     {
         return density::compact(cx, here, job, job.layout, toggle);
     }
     if job.kind == JobKind::Subagent {
         let row = status.map(|j| cx.v.job_row(j, now));
-        if let Some(card) = sub_card(cx.t, row.as_ref().unwrap_or(job.snapshot.as_ref())) {
-            return card.when_some(max_height, |d, h| d.max_h(pt(h)).overflow_hidden()).into_any_element();
+        if let Some(card) = sub_card(
+            cx.t,
+            Some(here),
+            row.as_ref().unwrap_or(job.snapshot.as_ref()),
+            job.expanded,
+            toggle.as_ref(),
+            max_height,
+        ) {
+            return card.into_any_element();
         }
     }
     let command = status.map(|j| j.task.as_str()).unwrap_or("");
@@ -703,7 +739,7 @@ fn tool_detail(cx: &Cx<'_>, here: &Here, e: &Entry) -> Div {
             body = body.child(command_detail(cx, here, Some(e.id), command, output, facts));
         }
         Block::Job(job @ JobBlock::Row { .. }) => {
-            body = body.children(sub_card(cx.t, job));
+            body = body.children(sub_card(cx.t, None, job, true, None, None));
         }
         _ => {}
     }
@@ -770,9 +806,14 @@ fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<
 /// Compact tail cap for live background bash cards before the user expands them.
 pub(crate) const COMPACT_JOB_TAIL: usize = 3;
 
-/// Whether a live background job card is expanded.
+/// Whether a live job card is expanded.
 pub(crate) fn job_expanded(st: &TranscriptState, name: &str) -> bool {
-    st.job_folds.get(name).copied().unwrap_or(st.depth == FoldDepth::Expanded)
+    mu_front::live_jobs::job_open(name, st.depth, &st.job_folds)
+}
+
+/// Whether a live-job group (Background jobs or Subagents) is expanded.
+pub(crate) fn job_group_expanded(st: &TranscriptState, kind: JobKind) -> bool {
+    mu_front::live_jobs::group_open(kind, st.depth, &st.job_folds)
 }
 
 /// Visible tail lines of a live job's captured output, matching its compact or expanded state.
@@ -1540,7 +1581,14 @@ fn token_count(n: u64) -> String {
     format!("{}{suffix}", value.trim_end_matches(".0"))
 }
 
-fn sub_card(t: &Theme, job: &JobBlock) -> Option<Div> {
+fn sub_card(
+    t: &Theme,
+    here: Option<&Here>,
+    job: &JobBlock,
+    expanded: bool,
+    toggle: Option<&JobToggle>,
+    max_height: Option<f32>,
+) -> Option<Div> {
     let JobBlock::Row { name, state, secs, model, cost, last, result_line, tools, tokens, context, .. } = job else {
         return None;
     };
@@ -1557,7 +1605,12 @@ fn sub_card(t: &Theme, job: &JobBlock) -> Option<Div> {
         _ => None,
     };
     let row = || div().flex().flex_wrap().items_center().gap(pt(metrics::STACK));
-    let title = row()
+    let mut head_row = row().rounded(pt(metrics::RADIUS));
+    if here.is_some() {
+        head_row =
+            head_row.child(icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, ty::BODY, t.secondary));
+    }
+    head_row = head_row
         .child(icon(mark, ty::BODY, color))
         .child(ui(t).min_w_0().font_weight(ty::BODY.emphasized).child(name.clone()))
         .child(
@@ -1569,8 +1622,38 @@ fn sub_card(t: &Theme, job: &JobBlock) -> Option<Div> {
                 .child(label),
         )
         .child(div().flex_1())
+        .when(!expanded && *tools > 0, |d| {
+            d.child(meta(t).child(crate::ux::copy::count(*tools as usize, "tool", "tools")))
+        })
         .child(meta(t).child(run_time(*secs)))
         .children(price.map(|s| ui(t).child(s)));
+    let title: AnyElement = match (here, toggle) {
+        (Some(here), Some(toggle)) => {
+            let toggle = toggle.clone();
+            press::pressable_fill(
+                here.id("sub-toggle"),
+                head_row,
+                Some(t.fill),
+                press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
+                move |_, window, cx| toggle(window, cx),
+            )
+            .into_any_element()
+        }
+        _ => head_row.into_any_element(),
+    };
+    if !expanded {
+        return Some(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .bg(t.fill_faint)
+                .rounded(pt(metrics::CARD_RADIUS))
+                .px(pt(metrics::STACK))
+                .py(pt(metrics::GRID))
+                .child(title),
+        );
+    }
     let activity = result_line.as_ref().unwrap_or(last);
     let activity_style = if result_line.is_some() { ui(t) } else { mono(t) };
     let usage = row()
@@ -1584,6 +1667,26 @@ fn sub_card(t: &Theme, job: &JobBlock) -> Option<Div> {
             meta(t).child(format!("{} {unit}", token_count(n)))
         }))
         .children(context.map(|n| meta(t).child(format!("{} context", token_count(n)))));
+    let mut details = div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(pt(metrics::GRID))
+        .children(model.as_ref().map(|m| meta(t).child(m.clone())))
+        .when(!activity.is_empty(), |d| d.child(activity_style.child(activity.clone())))
+        .child(usage);
+    let body: AnyElement = match (here, max_height) {
+        (Some(here), Some(cap)) => details
+            .id(here.id("sub-body"))
+            .max_h(pt((cap - ty::BODY.line - metrics::INDENT * 2.0).max(ty::CODE.line * 4.0)))
+            .min_h_0()
+            .overflow_y_scroll()
+            .into_any_element(),
+        _ => {
+            details = details.flex_none();
+            details.into_any_element()
+        }
+    };
     Some(
         div()
             .flex()
@@ -1594,9 +1697,7 @@ fn sub_card(t: &Theme, job: &JobBlock) -> Option<Div> {
             .rounded(pt(metrics::CARD_RADIUS))
             .p(pt(metrics::INDENT))
             .child(title)
-            .children(model.as_ref().map(|m| meta(t).child(m.clone())))
-            .when(!activity.is_empty(), |d| d.child(activity_style.child(activity.clone())))
-            .child(usage),
+            .child(body),
     )
 }
 

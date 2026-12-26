@@ -2962,6 +2962,86 @@ fn live_background_bash_job_starts_compact_and_toggles_expanded(cx: &mut TestApp
     });
 }
 
+#[gpui::test]
+fn live_subagents_group_and_toggle(cx: &mut TestAppContext) {
+    use mu_base::events::{JobKind, SubagentState};
+    use transcript::{FoldDepth, Touch, job_expanded, job_group_expanded};
+
+    let (view, vcx) = setup(cx);
+    // Include a subagent literally named "subagents" to verify group and item fold keys never collide.
+    let mut runner = subagent_on_host();
+    runner.name = "subagents".into();
+    runner.state = SubagentState::Running;
+    let mut medical = subagent_on_host();
+    medical.name = "Medical".into();
+    medical.state = SubagentState::Queued;
+    event(vcx, &view, AgentEvent::Jobs(vec![runner, medical]));
+    draw(vcx);
+
+    view.read_with(vcx, |v, _| {
+        assert!(!job_group_expanded(&v.transcript, JobKind::Subagent));
+        assert_eq!(v.unit_keys.iter().filter(|k| k.is_live_job()).count(), 1);
+    });
+    assert!(vcx.debug_bounds("subagents-toggle").is_some());
+
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(Touch::ToggleJobGroup(JobKind::Subagent), window, cx);
+    });
+    view.read_with(vcx, |v, _| {
+        assert!(job_group_expanded(&v.transcript, JobKind::Subagent));
+        assert!(!job_expanded(&v.transcript, "subagents"));
+        assert_eq!(v.unit_keys.iter().filter(|k| k.is_live_job()).count(), 3);
+    });
+
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(Touch::ToggleJob(Rc::from("subagents")), window, cx);
+    });
+    view.read_with(vcx, |v, _| {
+        assert!(job_group_expanded(&v.transcript, JobKind::Subagent));
+        assert!(job_expanded(&v.transcript, "subagents"));
+        assert!(!job_expanded(&v.transcript, "Medical"));
+    });
+
+    view.update(vcx, |v, _| {
+        v.toggle_expanded();
+        assert_eq!(v.transcript.depth, FoldDepth::Outline);
+        assert!(job_group_expanded(&v.transcript, JobKind::Subagent));
+        assert!(!job_expanded(&v.transcript, "subagents"));
+        v.toggle_expanded();
+        assert_eq!(v.transcript.depth, FoldDepth::Expanded);
+        assert!(job_expanded(&v.transcript, "subagents"));
+    });
+}
+
+#[gpui::test]
+fn collapsed_subagent_group_stays_visible_in_short_tile(cx: &mut TestAppContext) {
+    use mu_base::events::SubagentState;
+    use transcript::JobLayout;
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(gpui::size(px(660.), px(520.)));
+    event(vcx, &view, AgentEvent::user_prompt("Run trials"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Text("Started workers.".into()));
+    let jobs: Vec<_> = (0..8)
+        .map(|i| {
+            let mut s = subagent_on_host();
+            s.name = format!("Worker{i}");
+            s.state = if i == 0 { SubagentState::Running } else { SubagentState::Queued };
+            s
+        })
+        .collect();
+    event(vcx, &view, AgentEvent::Jobs(jobs));
+    for _ in 0..3 {
+        draw(vcx);
+    }
+    view.read_with(vcx, |v, _| {
+        assert_ne!(v.transcript.job_layout, JobLayout::Count, "1 collapsed group fits without hiding behind Count");
+        assert_eq!(v.unit_keys.iter().filter(|k| k.is_live_job()).count(), 1);
+    });
+    assert!(vcx.debug_bounds("subagents-toggle").is_some());
+}
+
 /// `count` running jobs, alternately background commands and subagents, each named `job-N`.
 fn many_running_jobs(count: usize) -> Vec<mu_base::events::SubagentStatus> {
     use mu_base::events::JobKind;
@@ -3032,9 +3112,13 @@ fn live_jobs_compress_and_recover_as_the_tile_resizes(cx: &mut TestAppContext) {
         &view,
         AgentEvent::JobOutput { id: "job-0".into(), tail: "a line\na second line\nthe last line".into() },
     );
+    // Open the background-jobs group so all 3 active jobs compete for vertical space as the tile shrinks.
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(transcript::Touch::ToggleJobGroup(mu_base::events::JobKind::Bash), window, cx);
+    });
     draw(vcx);
     let chrome = view.read_with(vcx, |v, _| px(1100.) - v.list.viewport_bounds().size.height);
-    for (height, expected) in [(950., 3), (490., 3), (320., 3), (235., 1), (185., 0), (950., 3)] {
+    for (height, expected) in [(1100., 4), (580., 4), (380., 4), (235., 1), (185., 0), (1100., 4)] {
         vcx.simulate_resize(gpui::size(px(660.), chrome + px(height)));
         // The list measures the turn, then redraws at the density it can fit.
         for _ in 0..3 {
@@ -3050,9 +3134,9 @@ fn live_jobs_compress_and_recover_as_the_tile_resizes(cx: &mut TestAppContext) {
                 assert!(
                     matches!(
                         (height as usize, layout),
-                        (950, JobLayout::Card(_))
-                            | (490, JobLayout::Preview(_))
-                            | (320, JobLayout::Line)
+                        (1100, JobLayout::Card(_))
+                            | (580, JobLayout::Preview(_))
+                            | (380, JobLayout::Line)
                             | (235, JobLayout::Chips)
                             | (185, JobLayout::Count)
                     ),
@@ -3066,11 +3150,14 @@ fn live_jobs_compress_and_recover_as_the_tile_resizes(cx: &mut TestAppContext) {
 #[gpui::test]
 fn live_jobs_yield_to_a_growing_reply(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
-    vcx.simulate_resize(gpui::size(px(660.), px(650.)));
+    vcx.simulate_resize(gpui::size(px(660.), px(720.)));
     event(vcx, &view, AgentEvent::user_prompt("Which tests are left?"));
     event(vcx, &view, AgentEvent::TurnStart);
     event(vcx, &view, AgentEvent::Jobs(many_running_jobs(3)));
     event(vcx, &view, AgentEvent::Text("The tests are running.".into()));
+    view.update_in(vcx, |v, window, cx| {
+        v.touch(transcript::Touch::ToggleJobGroup(mu_base::events::JobKind::Bash), window, cx);
+    });
     for _ in 0..3 {
         draw(vcx);
     }

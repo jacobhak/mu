@@ -12,6 +12,11 @@ fn gui(file: &str) -> Vec<Item> {
     syn::parse_file(&fs::read_to_string(path).unwrap()).unwrap().items
 }
 
+fn front(file: &str) -> Vec<Item> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/mu-front/src").join(file);
+    syn::parse_file(&fs::read_to_string(path).unwrap()).unwrap().items
+}
+
 fn strings(items: &[Item], name: &str) -> BTreeSet<String> {
     let expr = items
         .iter()
@@ -85,7 +90,7 @@ fn desktop() -> BTreeSet<String> {
     ids.extend(variants(&gui("updates.rs"), "Action", "updates"));
     ids.extend(variants(&gui("views/settings/mod.rs"), "Pane", "settings"));
     let transcript = gui("views/transcript.rs");
-    ids.extend(variants(&transcript, "FoldDepth", "depth"));
+    ids.extend(variants(&front("live_jobs.rs"), "FoldDepth", "depth"));
     ids.extend(variants(&transcript, "What", "transcript"));
     ids.extend(variants(&gui("views/transcript/outline.rs"), "RowKind", "row"));
     ids

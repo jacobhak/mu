@@ -59,6 +59,16 @@ impl Heading {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) struct LiveJobGroup {
+    pub key: &'static str,
+    pub kind: JobKind,
+    pub title: String,
+    pub running: usize,
+    pub queued: usize,
+    pub open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct LiveJob {
     pub name: String,
     pub seconds: String,
@@ -66,6 +76,7 @@ pub(super) struct LiveJob {
     pub kind: JobKind,
     pub snapshot: Rc<JobBlock>,
     pub expanded: bool,
+    pub indented: bool,
     output_rows: usize,
     pub layout: super::JobLayout,
 }
@@ -348,6 +359,7 @@ fn jobs(
             // Usage and activity affect the card's height, independently of its running clock.
             snapshot: Rc::new(v.job_row(j, j.started)),
             expanded: super::job_expanded(st, &j.name),
+            indented: false,
             layout: super::JobLayout::Natural,
             output_rows: v.job_out.get(&j.name).map_or(0, |text| text.lines().count()),
         };
@@ -446,7 +458,35 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
     match st.job_layout {
         super::JobLayout::Count => {}
         super::JobLayout::Chips if !cards.is_empty() => roots.push(Node::new(What::Chips(cards))),
-        layout => roots.extend(cards.into_iter().map(|job| Node::new(What::Job(LiveJob { layout, ..job })))),
+        layout => {
+            let inputs: Vec<mu_front::live_jobs::LiveJobInput> = cards
+                .iter()
+                .map(|j| mu_front::live_jobs::LiveJobInput {
+                    name: j.name.clone(),
+                    kind: j.kind,
+                    running: j.state == SubagentState::Running,
+                })
+                .collect();
+            for row in mu_front::live_jobs::plan(&inputs, st.depth, &st.job_folds) {
+                match row {
+                    mu_front::live_jobs::LiveJobRow::Group { key, kind, title, running, queued, open } => {
+                        let mut node =
+                            Node::new(What::JobGroup(LiveJobGroup { key, kind, title, running, queued, open }));
+                        node.compact = true;
+                        roots.push(node);
+                    }
+                    mu_front::live_jobs::LiveJobRow::Job { index, group_key, open, .. } => {
+                        let mut job = cards[index].clone();
+                        job.layout = layout;
+                        job.expanded = open;
+                        job.indented = group_key.is_some();
+                        let mut node = Node::new(What::Job(job));
+                        node.compact = !open || layout == super::JobLayout::Line;
+                        roots.push(node);
+                    }
+                }
+            }
+        }
     }
     roots
 }
@@ -656,6 +696,7 @@ fn flatten(
             if matches!(
                 node.what,
                 What::Chips(_)
+                    | What::JobGroup(_)
                     | What::Job(LiveJob { layout: super::JobLayout::Preview(_) | super::JobLayout::Line, .. })
             ) =>
         {
@@ -958,13 +999,27 @@ mod tests {
         let visible = keys(&v, &st);
         let tail = &visible[unit_index(&visible, reply).unwrap() + 1..];
         assert_eq!(tail.len(), 2);
-        assert!(matches!(&tail[0].what, What::Job(j) if j.name == "Drive"));
-        assert!(matches!(&tail[1].what, What::Job(j) if j.name == "Build"));
+        assert!(matches!(&tail[0].what, What::Job(j) if j.name == "Build"));
+        assert!(matches!(&tail[1].what, What::Job(j) if j.name == "Drive"));
         build.state = SubagentState::Done;
         v.on_event(AgentEvent::Jobs(vec![v.jobs[0].clone(), build]));
         let visible = keys(&v, &st);
         assert!(matches!(&visible.last().unwrap().what, What::Job(j) if j.name == "Drive"));
         assert_eq!(visible.iter().filter(|k| matches!(k.what, What::Job(_))).count(), 1);
+
+        let mut medical = v.jobs[0].clone();
+        medical.name = "Medical".into();
+        medical.state = SubagentState::Queued;
+        v.on_event(AgentEvent::Jobs(vec![v.jobs[0].clone(), medical]));
+        let collapsed = keys(&v, &st);
+        let group = collapsed.last().unwrap();
+        assert!(matches!(&group.what, What::JobGroup(g) if g.title == "Subagents · 1 running · 1 queued" && !g.open));
+        st.job_folds.insert(mu_front::live_jobs::SUBAGENTS_KEY.into(), true);
+        let opened = keys(&v, &st);
+        let tail = &opened[opened.len() - 3..];
+        assert!(matches!(&tail[0].what, What::JobGroup(g) if g.open));
+        assert!(matches!(&tail[1].what, What::Job(j) if j.name == "Drive" && j.indented && !j.expanded));
+        assert!(matches!(&tail[2].what, What::Job(j) if j.name == "Medical" && j.indented && !j.expanded));
     }
 
     #[test]
