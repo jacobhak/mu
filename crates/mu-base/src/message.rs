@@ -429,6 +429,12 @@ fn injected_events(text: &str) -> Option<Vec<AgentEvent>> {
         if let Some(rest) = l.strip_prefix("Background job ") {
             if let Some(id) = rest.strip_suffix(" has completed. Resume your work using the result below.") {
                 delivered.push(id.to_string());
+            } else if let Some((head, after)) = rest.split_once(" is still running after ")
+                && let Some((id, _)) = head.rsplit_once(" (")
+            {
+                // Before the output match: the activity after the heading may quote anything.
+                let elapsed = after.split_once(':').map_or(after, |(e, _)| e);
+                matched.push(AgentEvent::Notice(format!("↳ {id} still running after {elapsed}")));
             } else if let Some((id, _)) = rest.split_once(" printed output matching `") {
                 let line = lines.peek().copied().unwrap_or("");
                 matched.push(AgentEvent::Notice(format!("↳ {id} output matched: {}", first_line(line))));

@@ -40,6 +40,7 @@ impl Agent {
         let Some(jobs) = &self.tools.jobs else { return false };
         let done = jobs.take_undelivered();
         let matches = jobs.take_matches();
+        let still = jobs.take_still_running_for(&[]);
         if !matches.is_empty() {
             for m in &matches {
                 let line: String = m.lines.first().map(|l| l.chars().take(80).collect()).unwrap_or_default();
@@ -47,12 +48,18 @@ impl Agent {
             }
             self.push(Message::user(&jobs::matches_notice(&matches)));
         }
+        if !still.is_empty() {
+            for s in &still {
+                self.notice(format!("↳ {} still running after {}", s.id, s.elapsed));
+            }
+            self.push(Message::user(&jobs::still_running_notice(&still)));
+        }
         if !done.is_empty() {
             self.emit(AgentEvent::JobsDelivered(done.iter().map(|d| d.id.clone()).collect()));
             self.push(Message::user(&jobs::notice(&done)));
         }
         self.flush_job_timings();
-        !matches.is_empty() || !done.is_empty()
+        !matches.is_empty() || !still.is_empty() || !done.is_empty()
     }
 
     /// Is there a `mu notify` message to deliver? `wake`: for a turn nobody asked for, so

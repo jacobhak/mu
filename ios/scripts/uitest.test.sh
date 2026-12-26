@@ -14,10 +14,10 @@ xcrun() {
             printf '%s\n' '{"testFailures":[{"testIdentifierString":"ActivityTests/testStatus()","failureText":"XCTAssertEqual failed: idle"}]}'
             ;;
         list) printf '%s\n' '{"devices":{"iOS":[{"name":"mu-ios-uitest-iPhone-17","isAvailable":true,"udid":"saved"}]}}' ;;
-        create) printf 'temporary\n' ;;
+        create) printf '%s\n' "$3" >"$work/created"; printf 'temporary\n' ;;
         export) printf 'export\n' >>"$work/events" ;;
-        boot|shutdown|delete) printf '%s %s\n' "$2" "$3" >>"$work/events" ;;
-        bootstatus|uninstall) return 0 ;;
+        boot|uninstall|shutdown|delete) printf '%s %s\n' "$2" "$3" >>"$work/events" ;;
+        bootstatus) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -27,7 +27,7 @@ xcodebuild() {
 }
 
 export -f xcrun xcodebuild
-export work status MU_UITEST_PHASE=run
+export work status MU_UITEST_PHASE=run HOME="$work"
 unset MU_UITEST_SHOTS TEST_RUNNER_MU_REAL_HOST
 for status in 0 65; do
     for reuse in 1 0; do
@@ -41,7 +41,7 @@ for status in 0 65; do
         else
             [[ $output != *XCTAssertEqual* ]]
         fi
-        expected=$'boot saved\nshutdown saved'
+        expected=$'boot saved\nuninstall saved\nshutdown saved'
         if [[ $reuse == 0 ]]; then
             expected=$'boot temporary\nshutdown temporary\ndelete temporary'
         fi
@@ -53,6 +53,36 @@ grep -Fxq -- '-skip-testing:MuSpikeUITests/RealHostUITests' "$work/args"
 [[ ! -d $work/build/uitest/screenshots ]]
 
 export status=0
+
+unset MU_UITEST_REUSE_SIM
+: >"$work/events"
+bash "$work/scripts/uitest.sh" iphone >/dev/null
+diff -u <(printf 'boot saved\nuninstall saved\nshutdown saved\n') "$work/events"
+
+grep -Fxq -- 'NO' "$work/args"
+
+# Parallel clones must not inherit the app state from a serial run.
+: >"$work/events"
+MU_UITEST_PARALLEL=2 bash "$work/scripts/uitest.sh" iphone >/dev/null
+grep -Fxq 'mu-ios-uitest-iPhone-17-template' "$work/created"
+diff -u <(printf 'shutdown temporary\n') "$work/events"
+
+# A busy result directory must survive an overlapping run.
+exec 7>>"$work/build/uitest.lock"
+perl -MFcntl=:flock -e 'open my $lock, ">&=", 7 or die $!; exit !flock($lock, LOCK_EX | LOCK_NB)'
+touch "$work/build/uitest/in-progress"
+if bash "$work/scripts/uitest.sh" iphone >/dev/null 2>&1; then exit 1; fi
+[[ -f $work/build/uitest/in-progress ]]
+exec 7>&-
+
+# A run that finds the reused simulator taken leaves it alone and uses a temporary one.
+exec 8>>"$work/Library/Caches/mu-uitest/mu-ios-uitest-iPhone-17.lock"
+perl -MFcntl=:flock -e 'open my $lock, ">&=", 8 or die $!; exit !flock($lock, LOCK_EX | LOCK_NB)'
+: >"$work/events"
+bash "$work/scripts/uitest.sh" iphone >/dev/null 2>&1
+diff -u <(printf 'boot temporary\nshutdown temporary\ndelete temporary\n') "$work/events"
+exec 8>&-
+
 TEST_RUNNER_MU_REAL_HOST=sample bash "$work/scripts/uitest.sh" iphone
 grep -Fxq -- '-skip-testing:MuSpikeUITests/TabletWorkspaceUITests' "$work/args"
 if grep -Eq 'only-testing|RealHostUITests' "$work/args"; then exit 1; fi
@@ -89,7 +119,7 @@ MU_UITEST_OUT=build/uitest-custom MU_UITEST_REUSE_SIM=0 \
 : >"$work/events"
 MU_UITEST_REUSE_SIM=1 MU_UITEST_SIM_NAME=mu-ios-uitest-iPhone-17-serial MU_UITEST_OUT=build/uitest-serial \
     bash "$work/scripts/uitest.sh" iphone ComposerFlowUITests >/dev/null
-diff -u <(printf 'boot temporary\nshutdown temporary\n') "$work/events"
+diff -u <(printf 'boot temporary\nuninstall temporary\nshutdown temporary\n') "$work/events"
 
 # unit mode targets the in-process MuSpikeTests bundle.
 xcodebuild() {

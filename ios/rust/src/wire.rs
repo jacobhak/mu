@@ -2309,6 +2309,15 @@ impl Model {
         self.requests.insert(id, o);
     }
 
+    fn report_permissions(&mut self, mode: PermissionMode) {
+        // Status and PermissionMode can confirm the same change on either side of a /permissions query.
+        if self.permissions.replace(mode) != Some(mode)
+            && self.note.as_deref().is_some_and(|n| n.starts_with("permissions: "))
+        {
+            self.note = None;
+        }
+    }
+
     fn event(&mut self, e: AgentEvent) -> Flow {
         self.event_at(e, Instant::now())
     }
@@ -2410,15 +2419,10 @@ impl Model {
                     self.spend_request = None;
                     self.spend_dirty = true;
                 }
-                self.permissions = Some(s.permissions);
+                self.report_permissions(s.permissions);
                 self.agent_status = Some(s);
             }
-            AgentEvent::PermissionMode(m) => {
-                self.permissions = Some(m);
-                if self.note.as_deref().is_some_and(|n| n.starts_with("permissions: ")) {
-                    self.note = None;
-                }
-            }
+            AgentEvent::PermissionMode(m) => self.report_permissions(m),
             AgentEvent::Woken { jobs, notify } => {
                 let why = match (jobs, notify) {
                     (true, true) => " · a finished job and a message",
@@ -4678,6 +4682,17 @@ mod tests {
         };
         rig.agent.event(AgentEvent::Status(status)).await;
         assert_eq!(rig.until(|s| s.permissions == "ask").await.cwd, "/work/branch");
+    }
+
+    #[test]
+    fn permissions_query_survives_confirmation_of_the_mode_already_shown_by_status() {
+        let mut model = Model::default();
+        model.event(AgentEvent::Status(StatusSnapshot { permissions: PermissionMode::Edits, ..Default::default() }));
+        model.action(Action::ShowPermissions);
+        model.event(AgentEvent::PermissionMode(PermissionMode::Edits));
+        assert!(model.snapshot().status.ends_with("permissions: edits (ask | edits | yolo)"));
+        model.event(AgentEvent::Status(StatusSnapshot { permissions: PermissionMode::Ask, ..Default::default() }));
+        assert!(!model.snapshot().status.contains("permissions: edits"));
     }
 
     #[tokio::test]

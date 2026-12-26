@@ -58,6 +58,16 @@ pub struct Matched {
     pub lines: Vec<String>,
 }
 
+/// A background subagent that has run another `[task] running_notice` interval, not yet handed to
+/// the model.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StillRunning {
+    pub id: String,
+    /// How long it has run, as `job_status` shows it.
+    pub elapsed: String,
+    pub text: String,
+}
+
 /// A job's `notify` pattern and the matching lines waiting for the batch window to close.
 struct Watch {
     re: regex::Regex,
@@ -303,6 +313,8 @@ enum Work {
         model: Option<String>,
         /// The last `RECENT_TOOLS` tool calls, as "name summary".
         recent: VecDeque<String>,
+        /// When the newest of them started.
+        last_at: Option<tokio::time::Instant>,
         /// Lines for the child's stdin (steering); `None` for a job that takes none.
         steer: Option<UnboundedSender<String>>,
         /// Messages sent with `send`.
@@ -332,6 +344,7 @@ impl Work {
             session: None,
             model: None,
             recent: VecDeque::new(),
+            last_at: None,
             steer: None,
             sent: 0,
             payload: None,
@@ -511,7 +524,7 @@ impl Drop for ActiveWait {
 #[derive(Debug, PartialEq, Eq)]
 pub enum WaitReady {
     Ready(Vec<String>),
-    /// Ids of jobs whose `notify` pattern matched; only `wait_ready_or_matches` returns it.
+    /// Jobs with matching output or a runtime notice.
     Matched(Vec<String>),
     /// The deadline passed: the selected jobs that had finished, and those still active.
     TimedOut {
@@ -535,7 +548,7 @@ pub struct WaitSpec<'a> {
     /// Return when an output line of a selected bash job matches, including output already printed.
     pub until: Option<&'a Regex>,
     pub deadline: Option<tokio::time::Instant>,
-    /// Also return when a selected job's `notify` pattern matched.
+    /// Return on selected runtime notices, and on output matches for a first-result wait.
     pub on_match: bool,
 }
 
@@ -549,6 +562,9 @@ pub struct JobsHandle {
     wait_generation: Cell<u64>,
     active_wait: RefCell<Option<(u64, CancellationToken)>>,
     matches: RefCell<Vec<Matched>>,
+    still_running: RefCell<Vec<StillRunning>>,
+    /// `[task] running_notice`: how often a background subagent's parent hears it still runs.
+    running_every: tokio::sync::watch::Sender<Option<Duration>>,
     timings: RefCell<Vec<Timing>>,
     wake: UnboundedSender<()>,
     events: EventTx,
@@ -565,10 +581,17 @@ impl JobsHandle {
             wait_generation: Cell::new(0),
             active_wait: RefCell::new(None),
             matches: RefCell::default(),
+            still_running: RefCell::default(),
+            running_every: tokio::sync::watch::Sender::new(None),
             timings: RefCell::default(),
             wake,
             events,
         })
+    }
+
+    /// How often a running background subagent is reported to the model; `None` never.
+    pub fn set_running_notice(&self, every: Option<Duration>) {
+        self.running_every.send_if_modified(|v| std::mem::replace(v, every) != every);
     }
 
     /// A new key for `SpawnOpts::wave`.
@@ -647,11 +670,16 @@ impl JobsHandle {
                     return WaitReady::Until(found);
                 }
             }
-            if spec.on_match && !spec.all && spec.until.is_none() {
+            if spec.on_match {
                 let mut matched: Vec<String> = Vec::new();
-                for m in self.matches.borrow().iter().filter(|m| ids.is_empty() || ids.contains(&m.id.as_str())) {
-                    if !matched.contains(&m.id) {
-                        matched.push(m.id.clone());
+                let matches = self.matches.borrow();
+                let still = self.still_running.borrow();
+                // Output matches end only a wait for the first job; a still-running notice ends any.
+                let outputs = (!spec.all && spec.until.is_none()).then_some(matches.iter().map(|m| &m.id));
+                let updated = outputs.into_iter().flatten().chain(still.iter().map(|s| &s.id));
+                for id in updated.filter(|id| ids.is_empty() || ids.contains(&id.as_str())) {
+                    if !matched.contains(id) {
+                        matched.push(id.clone());
                     }
                 }
                 if !matched.is_empty() {
@@ -742,6 +770,79 @@ impl JobsHandle {
 
     pub fn has_matches(&self) -> bool {
         !self.matches.borrow().is_empty()
+    }
+
+    /// Matching output or a still-running notice waits to be handed to the model.
+    pub fn has_updates(&self) -> bool {
+        self.has_matches() || !self.still_running.borrow().is_empty()
+    }
+
+    /// Still-running notices of the named jobs (all jobs when `ids` is empty); takes them.
+    pub fn take_still_running_for(&self, ids: &[String]) -> Vec<StillRunning> {
+        let mut all = self.still_running.borrow_mut();
+        let (taken, kept): (Vec<StillRunning>, Vec<StillRunning>) =
+            std::mem::take(&mut *all).into_iter().partition(|s| ids.is_empty() || ids.contains(&s.id));
+        *all = kept;
+        taken
+    }
+
+    /// Queues a notice that subagent job `seq` still runs after `ran`, replacing one for it not yet
+    /// taken; wakes an idle session and ends a blocked `wait`.
+    fn push_still_running(&self, seq: u64, ran: Duration) {
+        let notice = {
+            let Some(j) = self.job_mut(seq) else { return };
+            let Work::Subagent { tools, last_at, .. } = &j.work else { return };
+            if j.state != SubagentState::Running {
+                return;
+            }
+            let elapsed = secs_label(ran.as_secs());
+            let activity = match last_at {
+                Some(at) => format!(
+                    "{tools} tool call{}, the last {} ago: {}",
+                    if *tools == 1 { "" } else { "s" },
+                    secs_label(at.elapsed().as_secs()),
+                    j.last
+                ),
+                None => "no tool calls yet".to_string(),
+            };
+            let text = format!(
+                "Background job {} ({}) is still running after {elapsed}: {activity}\nIf it looks stuck or off track, look with `job_status`, then steer it with `job_send` or stop it with `job_cancel`; otherwise carry on.",
+                j.spec.id, j.spec.agent
+            );
+            StillRunning { id: j.spec.id.clone(), elapsed, text }
+        };
+        let mut all = self.still_running.borrow_mut();
+        all.retain(|s| s.id != notice.id);
+        all.push(notice);
+        drop(all);
+        self.notify.notify_waiters();
+        let _ = self.wake.send(());
+    }
+
+    /// Runs `run` for subagent job `seq`, queueing a still-running notice every `running_every`; a
+    /// changed interval counts from the last notice.
+    async fn with_running_notices<T>(&self, seq: u64, run: impl Future<Output = T>) -> T {
+        tokio::pin!(run);
+        let mut every = self.running_every.subscribe();
+        let start = tokio::time::Instant::now();
+        let mut last = start;
+        loop {
+            let deadline = every.borrow_and_update().and_then(|d| last.checked_add(d));
+            let tick = async move {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                out = &mut run => return out,
+                Ok(()) = every.changed() => {}
+                () = tick => {
+                    last = tokio::time::Instant::now();
+                    self.push_still_running(seq, start.elapsed());
+                }
+            }
+        }
     }
 
     /// Matching output not yet handed to the model.
@@ -954,6 +1055,8 @@ impl JobsHandle {
             if handed_back {
                 j.delivered = true;
             }
+            // Its result follows: a still-running notice not yet taken is stale.
+            self.still_running.borrow_mut().retain(|s| s.id != j.spec.id);
             j.kept = truncate_text(&done.text, RESULT_PREVIEW_CHARS);
             j.start = None;
             if let Work::Subagent { payload, steer, .. } = &mut j.work {
@@ -1163,8 +1266,8 @@ impl JobsHandle {
         let start: StartFn = Box::new(move |seq, payload| {
             Box::pin(async move {
                 let control = ChildControl { steer: Some(srx), timeout, fanout };
-                let out =
-                    me.run_subagent(seq, &exe, &cwd, &payload, &child_cancel, |_, _| {}, &perms, &label, control).await;
+                let run = me.run_subagent(seq, &exe, &cwd, &payload, &child_cancel, |_, _| {}, &perms, &label, control);
+                let out = me.with_running_notices(seq, run).await;
                 // `run_child` already says "cancelled" when a cancelled child produced no result; a child
                 // that finished before the kill landed keeps its real result.
                 let text = preview_result(&out.text, &cwd, || crate::tools::Tools::next_artifact_in(&artifacts));
@@ -1235,8 +1338,9 @@ impl JobsHandle {
             |name, summary| {
                 if let Some(mut j) = self.job_mut(seq) {
                     let last = format!("{name} {summary}");
-                    if let Work::Subagent { tools, recent, .. } = &mut j.work {
+                    if let Work::Subagent { tools, recent, last_at, .. } = &mut j.work {
                         *tools += 1;
+                        *last_at = Some(tokio::time::Instant::now());
                         if recent.len() == RECENT_TOOLS {
                             recent.pop_front();
                         }
@@ -1479,6 +1583,7 @@ impl JobsHandle {
         self.kill(None);
         self.inner.borrow_mut().clear();
         self.matches.borrow_mut().clear();
+        self.still_running.borrow_mut().clear();
         self.timings.borrow_mut().clear();
         self.notify.notify_waiters();
         self.emit();
@@ -1784,7 +1889,10 @@ fn state_label(s: &SubagentState) -> &'static str {
 }
 
 fn elapsed_label(j: &Job, now: SystemTime) -> String {
-    let secs = j.ended.unwrap_or(now).duration_since(j.started).map_or(0, |d| d.as_secs());
+    secs_label(j.ended.unwrap_or(now).duration_since(j.started).map_or(0, |d| d.as_secs()))
+}
+
+fn secs_label(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m {}s", secs / 60, secs % 60),
@@ -1856,6 +1964,17 @@ pub fn matches_body(matches: &[Matched]) -> String {
 /// The user message that hands matching output of running jobs to the model.
 pub fn matches_notice(matches: &[Matched]) -> String {
     let body = matches_body(matches);
+    format!("<system-notice>\n{body}\nThe job's final result arrives separately when it ends.\n</system-notice>")
+}
+
+/// Still-running notices, as text.
+pub fn still_running_body(still: &[StillRunning]) -> String {
+    still.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The user message that tells the model its background subagents still run.
+pub fn still_running_notice(still: &[StillRunning]) -> String {
+    let body = still_running_body(still);
     format!("<system-notice>\n{body}\nThe job's final result arrives separately when it ends.\n</system-notice>")
 }
 
@@ -2415,6 +2534,103 @@ EOF
             })
             .collect();
         assert_eq!(lines, ["↳ bg_1 output matched: server ready on 8080", "↳ bg_2 output matched: ready"]);
+    }
+
+    #[test]
+    fn a_stored_still_running_notice_replays_as_a_line_per_job() {
+        let h = handle();
+        h.push_running("a (linux)");
+        h.push_running("b");
+        h.push_still_running(0, Duration::from_secs(1800));
+        h.push_still_running(1, Duration::from_secs(1800));
+        let got = replayed(&still_running_notice(&h.take_still_running_for(&[])));
+        let lines: Vec<&str> = got
+            .iter()
+            .map(|e| match e {
+                AgentEvent::Notice(n) => n.as_str(),
+                _ => panic!("a notice was expected"),
+            })
+            .collect();
+        assert_eq!(lines, ["↳ a (linux) still running after 30m 0s", "↳ b still running after 30m 0s"]);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_long_running_subagent_is_reported_every_interval_until_it_ends() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (wake, mut woken) = tokio::sync::mpsc::unbounded_channel();
+                let h = JobsHandle::new(wake, tokio::sync::mpsc::unbounded_channel().0);
+                h.push_running("worker");
+                h.set_running_notice(Some(Duration::from_secs(30 * 60)));
+                let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+                let run = {
+                    let h = h.clone();
+                    tokio::task::spawn_local(async move {
+                        h.with_running_notices(0, async { end_rx.await.ok() }).await;
+                        h.complete(0, Finished { ok: true, text: "done".into(), note: None, meta: None }, false);
+                    })
+                };
+                let on_update = || {
+                    let spec = WaitSpec { ids: &[], all: false, until: None, deadline: None, on_match: true };
+                    let h = h.clone();
+                    async move { h.wait_for(spec, &CancellationToken::new(), &CancellationToken::new()).await }
+                };
+
+                pass(29 * 60).await;
+                assert!(!h.has_updates(), "nothing before the interval");
+                if let Some(mut j) = h.job_mut(0)
+                    && let Work::Subagent { tools, last_at, .. } = &mut j.work
+                {
+                    *tools = 3;
+                    *last_at = Some(tokio::time::Instant::now());
+                    j.last = "bash cargo test".into();
+                }
+                assert_eq!(on_update().await, WaitReady::Matched(vec!["worker".into()]), "a blocked wait ends");
+                assert!(woken.try_recv().is_ok(), "an idle session is woken");
+                let s = h.take_still_running_for(&[]);
+                assert_eq!(s.len(), 1);
+                assert!(
+                    s[0].text.starts_with(
+                        "Background job worker (scout) is still running after 30m 0s: 3 tool calls, the last 1m 0s ago: bash cargo test\n"
+                    ),
+                    "{}",
+                    s[0].text
+                );
+                assert!(still_running_notice(&s).contains("`job_status`"));
+
+                // Unread notices do not pile up: the newest replaces the one before.
+                pass(30 * 60 + 1).await;
+                pass(30 * 60).await;
+                let s = h.take_still_running_for(&[]);
+                assert_eq!(s.len(), 1);
+                assert_eq!(s[0].elapsed, "1h 30m");
+
+                // A notice the model has not read is dropped once the result is on its way.
+                pass(30 * 60).await;
+                assert!(h.has_updates());
+                end_tx.send(()).unwrap();
+                run.await.unwrap();
+                assert!(!h.has_updates(), "the result follows instead");
+                assert_eq!(h.take_undelivered().len(), 1);
+
+                h.set_running_notice(None);
+                h.push_running("quiet");
+                let (quiet_end, never) = tokio::sync::oneshot::channel::<()>();
+                let quiet = {
+                    let h = h.clone();
+                    tokio::task::spawn_local(async move { h.with_running_notices(1, async { never.await.ok() }).await })
+                };
+                pass(24 * 3600).await;
+                assert!(!h.has_updates(), "\"off\" sends none");
+                h.set_running_notice(Some(Duration::from_secs(3600)));
+                let spec = WaitSpec { ids: &[], all: true, until: None, deadline: None, on_match: true };
+                let got = h.wait_for(spec, &CancellationToken::new(), &CancellationToken::new()).await;
+                assert_eq!(got, WaitReady::Matched(vec!["quiet".into()]), "a reload reaches a running job; `all` ends");
+                assert_eq!(h.take_still_running_for(&[])[0].elapsed, "24h 0m");
+                drop(quiet_end);
+                quiet.await.unwrap();
+            })
+            .await;
     }
 
     #[test]

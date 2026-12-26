@@ -21,7 +21,8 @@ pub use mu::{
     NotifyKind,
 };
 use mu::{
-    MuPredict, check_autocompact, check_predict, check_status, check_usage_items, load_permissions, parse_remotes,
+    MuPredict, MuTask, check_autocompact, check_predict, check_status, check_task, check_usage_items, load_permissions,
+    parse_remotes,
 };
 use retry::check_retry;
 #[cfg(test)]
@@ -376,6 +377,8 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
     let autocompact: MuAutocompact = parse(section("autocompact"), "autocompact", warn);
     check_autocompact(&autocompact, warn);
     check_usage_items(&section("display"), warn);
+    let task: MuTask = parse(section("task"), "task", warn);
+    check_task(&task, warn);
     MuConfig {
         predict,
         ask: parse(section("ask"), "ask", warn),
@@ -389,7 +392,7 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
         gateway: parse(section("gateway"), "gateway", warn),
         secrets: parse(section("secrets"), "secrets", warn),
         status,
-        task: parse(section("task"), "task", warn),
+        task,
         agent: parse(section("agent"), "agent", warn),
         permissions: load_permissions(&section("permissions"), warn),
         bell,
@@ -1049,6 +1052,22 @@ mod tests {
         assert_eq!((d.soft_request_budget, d.budget_notice), (200, true));
         let t = toml::from_str::<MuConfig>("[task]\nsoft_request_budget = 50\nbudget_notice = false").unwrap().task;
         assert_eq!((t.soft_request_budget, t.budget_notice), (50, false));
+    }
+
+    #[test]
+    fn task_running_notice_defaults_to_30m_and_turns_off() {
+        use std::time::Duration;
+        let notice = |v: &str| {
+            let t = MuTask { running_notice: v.into(), ..MuTask::default() };
+            let mut w = Vec::new();
+            check_task(&t, &mut w);
+            (t.running_notice(), w.len())
+        };
+        assert_eq!(MuTask::default().running_notice(), Some(Duration::from_secs(1800)));
+        assert_eq!(notice("1h"), (Some(Duration::from_secs(3600)), 0));
+        assert_eq!(notice("off"), (None, 0));
+        assert_eq!(notice("0s"), (None, 0));
+        assert_eq!(notice("soon"), (Some(Duration::from_secs(1800)), 1), "a typo keeps the default and warns");
     }
 
     #[test]

@@ -66,6 +66,8 @@ Subagents can share a cached prompt prefix on supported models. See [`[task] pro
 - `maxRequests`: lowers the soft request budget for this task (wrap-up notice at it, stop at 1.5x). It can only lower what `[task] soft_request_budget` and the agent's bundled cap allow, but sets a budget where none is configured.
 - `maxCost` (USD): a wrap-up notice at 80 %, tools refused at the limit and the result asked for.
 
+Every 30 minutes by default, mu tells the parent how long a background subagent has been running, how many tool calls it has made and when its latest call started. This wakes an idle parent or ends a `wait` that includes the subagent, even with `all`. The notice does not stop the job or consume its result. Only the latest unread notice is kept, and it expires when the job ends. Set [`[task] running_notice`](config.md) to change the interval or turn notices off.
+
 ## Cancelling a job
 
 You do not need the jobs panel to stop a job. While jobs run, their rows sit above the prompt:

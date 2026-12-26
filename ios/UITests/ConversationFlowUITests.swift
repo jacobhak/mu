@@ -76,8 +76,8 @@ final class HistoryScrollingUITests: ConversationFlowTestCase {
         let top = app.buttons["Top of Transcript"]
         if top.waitForExistence(timeout: 5) { top.tap() } else { app.menuItems["Top of Transcript"].tap() }
         let first = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Archived audit answer 1:'")).firstMatch
-        XCTAssertTrue(first.appears(timeout: 5))
-        XCTAssertTrue(first.isHittable)
+        XCTAssertTrue(first.wait(for: \.isHittable, toEqual: true, timeout: 5),
+                      "Top of Transcript did not bring the first archived reply into reach")
         shot("history-3-reading")
 
         func switchTo(_ id: String) {
