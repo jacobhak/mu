@@ -332,6 +332,9 @@ jobs:
               method=${test#*/}
               grep -Eq "(${test%/*} ${method}\]|\.${method}\(\))' passed" ios/build/uitest-ipad/result.txt
             done
+            MU_UITEST_OUT=build/uitest-ipad-life \
+              ios/rust/target/debug/real-host --exec ios/scripts/uitest.sh ipad \
+                LifecycleUITests/testSidebarAndConversationAgreeOnArchive
             for suite in ComposerDecisionsUnitTests LayoutUnitTests ReviewFeedbackUnitTests ConversationFlowArtifactsUnitTests PresentedArtifactsUnitTests; do
               grep -Eq "${suite}.*passed" ios/build/uitest/result.txt
             done
@@ -349,6 +352,7 @@ jobs:
               grep -Eq "(${cls} ${method}\]|\.${method}\(\))' passed" ios/build/uitest/result.txt
             done
             grep -Eq "(LifecycleUITests testArchiveReadContinueAndAcceptTheOffer\]|\.testArchiveReadContinueAndAcceptTheOffer\(\))' passed" ios/build/uitest/result.txt
+            grep -Eq "(LifecycleUITests testSidebarAndConversationAgreeOnArchive\]|\.testSidebarAndConversationAgreeOnArchive\(\))' passed" ios/build/uitest-ipad-life/result.txt
             grep -Eq "(RealHostUITests testChosenModelServesTheTurnAndSurvivesReconnect\]|\.testChosenModelServesTheTurnAndSurvivesReconnect\(\))' passed" ios/build/uitest/result.txt
             grep -Eq "(ComposerFlowUITests testDockAnswerFieldAndComposerShareTheKeyboard\]|\.testDockAnswerFieldAndComposerShareTheKeyboard\(\))' passed" ios/build/uitest-real-host/result.txt
             grep -Eq "(RealHostUITests testStalledRequestCanBeRestartedFromTheComposer\]|\.testStalledRequestCanBeRestartedFromTheComposer\(\))' passed" ios/build/uitest-real-host/result.txt

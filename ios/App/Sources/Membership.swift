@@ -38,6 +38,18 @@ extension SessionRow {
     }
 
     var agent: Agent { Agent(id: id, title: title, cwd: cwd) }
+
+    /// Carries the row a lifecycle action left, so the list and an open conversation agree on it.
+    static let changed = Notification.Name("mu.session.row.changed")
+
+    func announce() {
+        NotificationCenter.default.post(name: Self.changed, object: nil, userInfo: ["row": self])
+    }
+
+    init?(_ note: Notification) {
+        guard let row = note.userInfo?["row"] as? SessionRow else { return nil }
+        self = row
+    }
 }
 
 enum HostSessions {

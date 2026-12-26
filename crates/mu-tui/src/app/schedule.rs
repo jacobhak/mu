@@ -144,10 +144,18 @@ mod tests {
         in_local(async {
             let (mut app, _cmds, _dir) = app();
             app.schedule_cmd("1h30m check the build");
-            assert_eq!(bar(&app), "⏱ 1 · in 1h 30m · check the build  /schedule cancel");
+            // The stored delay is fixed; the rendered countdown keeps ticking between commands.
+            let shown = bar(&app);
+            assert!(shown.starts_with("⏱ 1 · in 1h "), "{shown}");
+            assert!(shown.ends_with("m · check the build  /schedule cancel"), "{shown}");
+            assert_eq!(app.schedule.rows(Instant::now())[0].delay, "1h30m");
             assert!(transcript_text(&app).contains("scheduled in 1h 30m: check the build"));
             app.schedule_cmd("list");
-            assert!(transcript_text(&app).contains("1 · in 1h 30m · check the build"));
+            let text = transcript_text(&app);
+            assert!(
+                text.lines().any(|line| line.contains("1 · in 1h ") && line.ends_with("m · check the build")),
+                "{text}"
+            );
         });
     }
 
@@ -172,7 +180,8 @@ mod tests {
             app.schedule_cmd("10m one");
             app.schedule_cmd("20m two");
             app.schedule_cmd("cancel 2");
-            assert_eq!(app.schedule_rows(), ["1 · in 10m · one"]);
+            let rows = app.schedule_rows();
+            assert!(matches!(&rows[..], [row] if row.starts_with("1 · in ") && row.ends_with(" · one")), "{rows:?}");
             app.schedule_cmd("cancel");
             assert!(app.schedule.is_empty());
             assert!(transcript_text(&app).contains("cancelled 1 scheduled prompt(s)"));
