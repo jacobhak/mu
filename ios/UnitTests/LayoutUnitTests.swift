@@ -28,6 +28,22 @@ final class LayoutUnitTests: SampleUnitTestCase {
         XCTAssertTrue(findBarButtonItem(id: "hostUsage")?.isEnabled ?? false)
     }
 
+    func testPickerWithEveryModelHiddenStillOffersToRestoreThem() {
+        let items = [
+            PickerItem(id: "@default", title: "@default"),
+            PickerItem(id: "a/one", title: "a/one", hidden: true),
+            PickerItem(id: "a/two", title: "a/two", hidden: true),
+        ]
+        let picker = PickerViewController(title: "Model", noun: "models", items: items) { _ in }
+        picker.loadViewIfNeeded()
+        picker.onSetHidden = { _, _ in }
+        picker.setItems(items)
+        XCTAssertEqual(picker.tableView.numberOfRows(inSection: 0), 1)
+        XCTAssertNotNil(picker.navigationItem.rightBarButtonItem)
+        picker.toggleVisibilityEditor()
+        XCTAssertEqual(picker.tableView.numberOfRows(inSection: 0), 2, "both hidden models, no roles")
+    }
+
     func testToolDurationSharesItsHeader() throws {
         let (_, pane) = try openSampleAgent("history-audit")
         let table = try XCTUnwrap(findView(id: "transcript", in: pane.view) as? UITableView)

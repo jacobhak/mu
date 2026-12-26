@@ -8,13 +8,16 @@ struct PickerItem {
     var symbol: String?
     var selected = false
     var enabled = true
+    /// Whether the user took the row out of the list; nil for a row that cannot be hidden.
+    var hidden: Bool?
 }
 
-/// A searchable list in a native sheet: models, commands and queued messages. It shows what the host listed, all of
-/// it; typing narrows it, and Return in the search field picks the first match.
+/// A searchable list in a native sheet: models, commands and queued messages.
 final class PickerViewController: ThemedTableViewController, UISearchBarDelegate, UISearchResultsUpdating {
     private var all: [PickerItem]
     private var shown: [PickerItem]
+    private var editingVisibility = false
+    var onSetHidden: ((PickerItem, Bool) -> Void)?
     private var query = ""
     private let noun: String
     private let emptyText: String
@@ -32,7 +35,7 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
     ) {
         self.selectable = selectable
         self.all = items
-        self.shown = items
+        self.shown = items.filter { $0.hidden != true }
         self.noun = noun
         self.emptyText = emptyText
         self.searchable = searchable
@@ -71,7 +74,14 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "Close", primaryAction: UIAction { [weak self] _ in self?.close() })
         navigationItem.leftBarButtonItem?.accessibilityIdentifier = "closePicker"
-        refreshBackdrop()
+        filter()
+    }
+
+    @objc func toggleVisibilityEditor() {
+        editingVisibility.toggle()
+        search.isActive = false
+        filter()
+        tableView.setContentOffset(CGPoint(x: 0, y: -tableView.adjustedContentInset.top), animated: false)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -81,7 +91,7 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
     }
 
     private func scrollToSelection() {
-        guard view.window != nil, !scrolledToSelection, query.isEmpty,
+        guard onSetHidden == nil, view.window != nil, !scrolledToSelection, query.isEmpty,
               let at = shown.firstIndex(where: \.selected) else { return }
         scrolledToSelection = true
         tableView.scrollToRow(at: IndexPath(row: at, section: 0), at: .middle, animated: false)
@@ -109,7 +119,7 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
 
     private func filter() {
         let words = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-        shown = words.isEmpty ? all : all.filter { item in
+        let matched = words.isEmpty ? all : all.filter { item in
             let hay = (item.title + " " + item.subtitle).lowercased()
             return words.allSatisfy { hay.contains($0) }
         }.sorted { a, b in
@@ -118,7 +128,14 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
             let bp = b.title.lowercased().hasPrefix(lead) || b.title.lowercased().hasPrefix("/" + lead)
             return ap != bp ? ap : false
         }
+        shown = matched.filter { editingVisibility ? $0.hidden != nil : $0.hidden != true }
         if isViewLoaded {
+            if onSetHidden != nil {
+                title = editingVisibility ? "Visible models" : "Model"
+                navigationItem.rightBarButtonItem = all.contains { $0.hidden != nil } ? UIBarButtonItem(
+                    barButtonSystemItem: editingVisibility ? .done : .edit, target: self, action: #selector(toggleVisibilityEditor)) : nil
+                navigationItem.rightBarButtonItem?.accessibilityIdentifier = "editVisibleModels"
+            }
             tableView.reloadData()
             refreshBackdrop()
             scrollToSelection()
@@ -126,7 +143,8 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
     }
 
     private func refreshBackdrop() {
-        if loading && shown.isEmpty {
+        let empty = shown.isEmpty
+        if loading && empty {
             let spinner = UIActivityIndicatorView(style: .medium)
             spinner.accessibilityLabel = "Loading \(noun)"
             spinner.startAnimating()
@@ -134,7 +152,8 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
             return
         }
         let label = UILabel.themed()
-        label.text = message ?? (shown.isEmpty ? (query.isEmpty ? emptyText : "No \(noun) match “\(query)”") : nil)
+        let emptyMessage = !all.isEmpty && onSetHidden != nil ? "All models are hidden. Tap Edit to show them." : emptyText
+        label.text = message ?? (empty ? (query.isEmpty ? emptyMessage : "No \(noun) match “\(query)”") : nil)
         label.numberOfLines = 0
         label.textAlignment = .natural
         label.textColor = .themeSecondaryLabel
@@ -160,7 +179,7 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
     }
 
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
-        guard selectable, let first = shown.first(where: \.enabled) else { return }
+        guard !editingVisibility, selectable, let first = shown.first(where: \.enabled) else { return }
         choose(first)
     }
 
@@ -174,12 +193,13 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
         guard !all.isEmpty else { return nil }
-        return shown.count == all.count ? "\(all.count) \(noun)" : "\(shown.count) of \(all.count) \(noun)"
+        let total = all.filter { editingVisibility ? $0.hidden != nil : $0.hidden != true }.count
+        return shown.count == total ? "\(total) \(noun)" : "\(shown.count) of \(total) \(noun)"
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let item = shown[indexPath.row]
         let cell = tableView.dequeueReusableCell(withIdentifier: "item", for: indexPath)
+        let item = shown[indexPath.row]
         var content = cell.defaultContentConfiguration().themed()
         content.text = item.title
         content.secondaryText = item.subtitle.isEmpty ? nil : item.subtitle
@@ -194,16 +214,19 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
         content.directionalLayoutMargins = .init(top: 15, leading: 18, bottom: 15, trailing: 18)
         content.textToSecondaryTextVerticalPadding = 4
         content.imageProperties.tintColor = .themeSecondaryLabel
-        if let symbol = item.symbol { content.image = UIImage(systemName: symbol) }
+        if editingVisibility {
+            content.image = UIImage(systemName: item.hidden == true ? "square" : "checkmark.square.fill")
+        } else if let symbol = item.symbol { content.image = UIImage(systemName: symbol) }
         let canPick = selectable && item.enabled
         cell.contentConfiguration = content
-        cell.applyThemeBackground(item.selected ? .themeFill : .clear)
-        cell.accessoryType = item.selected ? .checkmark : .none
+        let current = !editingVisibility && item.selected
+        cell.applyThemeBackground(current ? .themeFill : .clear)
+        cell.accessoryType = current ? .checkmark : .none
         cell.tintColor = .themeSecondaryLabel
         cell.selectionStyle = canPick ? .default : .none
         cell.accessibilityIdentifier = "pick-\(item.id)"
         cell.accessibilityTraits = canPick ? .button : (selectable ? [.button, .notEnabled] : .staticText)
-        if item.selected { cell.accessibilityTraits.insert(.selected) }
+        if editingVisibility ? item.hidden == false : current { cell.accessibilityTraits.insert(.selected) }
         return cell
     }
 
@@ -213,7 +236,10 @@ final class PickerViewController: ThemedTableViewController, UISearchBarDelegate
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        if selectable { choose(shown[indexPath.row]) }
+        let item = shown[indexPath.row]
+        if editingVisibility {
+            onSetHidden?(item, item.hidden == false)
+        } else if selectable { choose(item) }
     }
 
     override var keyCommands: [UIKeyCommand]? {

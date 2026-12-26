@@ -92,6 +92,10 @@ pub(super) struct Lists {
     commands_epoch: u64,
     models: Load,
     models_epoch: u64,
+    /// Counts the hosts the tile has had: a visibility change answered by one it left is dropped.
+    hosts: u64,
+    /// Visibility changes sent. A list read before the latest one does not say what is hidden.
+    writes: u64,
     /// The model sources are being refreshed.
     sources: bool,
     /// A draft's typed `/model @role` waiting for the host's configured value.
@@ -104,8 +108,12 @@ pub(super) struct Lists {
 
 impl Lists {
     pub(super) fn reset(&mut self) {
-        *self =
-            Lists { commands_epoch: self.commands_epoch + 1, models_epoch: self.models_epoch + 1, ..Lists::default() };
+        *self = Lists {
+            commands_epoch: self.commands_epoch + 1,
+            models_epoch: self.models_epoch + 1,
+            hosts: self.hosts + 1,
+            ..Lists::default()
+        };
     }
 }
 
@@ -237,9 +245,8 @@ impl SessionView {
         if chip == Chip::Model {
             match self.lists.opened_by_read.take() {
                 None => {
-                    if self.lists.models == Load::Stale {
-                        self.read_models(window, cx);
-                    }
+                    // Another client can edit visibility even when no source needs discovery.
+                    self.read_models(window, cx);
                     self.fetch_model_sources(window, cx);
                 }
                 Some(false) => self.fetch_model_sources(window, cx),
@@ -351,6 +358,7 @@ impl SessionView {
         let Some(host) = self.host.clone() else { return };
         self.lists.models = Load::Reading;
         let epoch = self.lists.models_epoch;
+        let mut writes = self.lists.writes;
         cx.spawn_in(window, async move |this, cx| {
             let mut rows = host
                 .call(MODEL_ROWS, serde_json::Value::Null)
@@ -398,6 +406,7 @@ impl SessionView {
                                 cx.notify();
                             });
                         }
+                        writes = this.read_with(cx, |this, _| this.lists.writes).unwrap_or(writes);
                         rows = host
                             .call(MODEL_ROWS, serde_json::Value::Null)
                             .await
@@ -427,6 +436,10 @@ impl SessionView {
                     }
                     c.pending_chip = None;
                     true
+                });
+                let rows = rows.map(|mut rows| {
+                    this.keep_newer_exclusions(&mut rows, writes, cx);
+                    rows
                 });
                 match rows {
                     Ok(rows) => {
@@ -502,6 +515,8 @@ impl SessionView {
                 let this = this.clone();
                 tasks.push(cx.spawn(async move |cx| {
                     let refreshed = host.call(REFRESH_SOURCE, serde_json::json!(source)).await;
+                    // A tile that is gone takes no rows.
+                    let writes = this.read_with(cx, |this, _| this.lists.writes).unwrap_or(0);
                     let rows = host.call(MODEL_ROWS, serde_json::Value::Null).await;
                     ux::gone::update(&this, cx, |this, cx| {
                         if this.lists.models_epoch != epoch {
@@ -511,10 +526,13 @@ impl SessionView {
                             this.error(&format!("Cannot refresh the model source {source}: {e}"));
                         }
                         match rows.and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string())) {
-                            Ok(rows) => this.composer.update(cx, |c, cx| {
-                                c.set_models(&rows);
-                                cx.notify();
-                            }),
+                            Ok(mut rows) => {
+                                this.keep_newer_exclusions(&mut rows, writes, cx);
+                                this.composer.update(cx, |c, cx| {
+                                    c.set_models(&rows);
+                                    cx.notify();
+                                });
+                            }
                             Err(e) => this.error(&format!("Cannot list models: {e}")),
                         }
                         cx.notify();
@@ -528,6 +546,51 @@ impl SessionView {
                 if this.lists.models_epoch == epoch {
                     this.lists.sources = false;
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// `rows` was asked for when `writes` visibility changes had been sent: after a later one, what the picker hides
+    /// is newer than what `rows` says.
+    fn keep_newer_exclusions(&self, rows: &mut ModelRows, writes: u64, cx: &App) {
+        if writes != self.lists.writes {
+            rows.excluded = self.composer.read(cx).excluded_models().cloned();
+        }
+    }
+
+    /// Hides `id` from the model picker or shows it again; the host's answer is the new list.
+    pub(super) fn set_model_excluded(
+        &mut self,
+        model: String,
+        excluded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.clone() else { return self.notice("Cannot list models for this host") };
+        self.lists.writes += 1;
+        let hosts = self.lists.hosts;
+        cx.spawn_in(window, async move |this, cx| {
+            let args = serde_json::json!(SetModelExcluded { id: model.clone(), excluded });
+            let rows = host
+                .call(SET_MODEL_EXCLUDED, args)
+                .await
+                .and_then(|v| serde_json::from_value::<ModelRows>(v).map_err(|e| e.to_string()));
+            ux::gone::update(&this, cx, |this, cx| {
+                if this.lists.hosts != hosts {
+                    return;
+                }
+                match rows {
+                    Ok(rows) => this.composer.update(cx, |c, cx| {
+                        c.set_models(&rows);
+                        cx.notify();
+                    }),
+                    Err(e) => {
+                        let verb = if excluded { "hide" } else { "show" };
+                        this.error(&format!("Cannot {verb} {model}: {e}"));
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();

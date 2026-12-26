@@ -14,6 +14,7 @@ pub const MAIN_SET: &str = "main";
 pub struct ModelConfig {
     pub set: Option<String>,
     pub cycle_order: Vec<String>,
+    pub picker_exclude: Vec<String>,
     pub sets: BTreeMap<String, BTreeMap<String, String>>,
     /// What a custom role is for; `[roles.<name>]`.
     pub roles: BTreeMap<String, RoleMeta>,
@@ -127,6 +128,7 @@ pub fn parse(text: &str) -> (ModelConfig, Vec<String>) {
     let mut cfg = ModelConfig {
         set: section(&table, "set", &mut warn),
         cycle_order: section(&table, "cycle_order", &mut warn),
+        picker_exclude: section(&table, "picker_exclude", &mut warn),
         sets: section(&table, "sets", &mut warn),
         roles: section(&table, "roles", &mut warn),
         models: section(&table, "models", &mut warn),
@@ -401,6 +403,29 @@ pub(crate) fn validate_role_target(text: &str, set: &str) -> Result<(), String> 
     }
 }
 
+pub(crate) fn write_picker_exclusion(text: &str, id: &str, excluded: bool) -> Result<String, String> {
+    if !concrete_selector(id) {
+        return Err("expected a provider/model ID".into());
+    }
+    let mut doc = parse_doc(text)?;
+    let ids = doc
+        .entry("picker_exclude")
+        .or_insert(value(Array::new()))
+        .as_array_mut()
+        .filter(|ids| ids.iter().all(|v| v.is_str()))
+        .ok_or("models.toml: `picker_exclude` must be an array of model IDs")?;
+    let matches = |v: &toml_edit::Value| v.as_str() == Some(id);
+    if ids.iter().any(matches) == excluded {
+        return Ok(text.to_owned());
+    }
+    if excluded {
+        ids.push(id);
+    } else {
+        ids.retain(|v| !matches(v));
+    }
+    Ok(doc.to_string())
+}
+
 /// Sets the top-level `set = "<name>"`.
 pub(crate) fn write_active(text: &str, name: &str) -> Result<String, String> {
     let mut doc = parse_doc(text)?;
@@ -489,6 +514,9 @@ pub fn render(cfg: &ModelConfig) -> String {
     }
     if !cfg.cycle_order.is_empty() {
         doc.insert("cycle_order", value(cfg.cycle_order.iter().map(String::as_str).collect::<Array>()));
+    }
+    if !cfg.picker_exclude.is_empty() {
+        doc.insert("picker_exclude", value(cfg.picker_exclude.iter().map(String::as_str).collect::<Array>()));
     }
     if !cfg.sets.is_empty() {
         let mut sets = implicit();
@@ -941,6 +969,22 @@ max_tokens = 65536
             yaml("modelPresets:\n  b: {modelRoles: {default: x/y}}\n  a: {modelRoles: {default: x/z}}\n");
         let imp = build_import(&only_presets, &Mapping::new(), &BTreeMap::new()).unwrap();
         assert_eq!(imp.config.set.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn picker_exclusions_edit_exact_ids_without_changing_assignments() {
+        let id = "modal/org/m";
+        let text = "picker_exclude = ['modal/org/m2']\n[sets.main]\ndefault = 'modal/org/m:high' # keep\n";
+        let out = write_picker_exclusion(text, id, true).unwrap();
+        assert_eq!(write_picker_exclusion(&out, id, true).unwrap(), out);
+        let cfg = parse(&out).0;
+        assert_eq!(cfg.picker_exclude, ["modal/org/m2", id]);
+        assert_eq!(parse(&render(&cfg)).0, cfg);
+        let restored = write_picker_exclusion(&out, id, false).unwrap();
+        assert_eq!(parse(&restored).0, parse(text).0);
+        assert!(restored.contains("default = 'modal/org/m:high' # keep"));
+        assert!(write_picker_exclusion(text, "@default", true).is_err());
+        assert!(write_picker_exclusion("picker_exclude = [1]", id, true).is_err());
     }
 
     #[test]

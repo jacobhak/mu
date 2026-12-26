@@ -2219,6 +2219,7 @@ fn picking_a_model_role_in_a_draft_resolves_immediately(cx: &mut TestAppContext)
         other_sets: Vec::new(),
     };
     let rows = ModelRows {
+        excluded: None,
         persistent: Vec::new(),
         roles: vec![role("default", "anthropic/claude-opus-4-6:high"), role("smol", "anthropic/claude-haiku-4-5")],
         rows: vec![
@@ -2312,6 +2313,7 @@ fn bare_model_command_retries_the_model_list_and_opens_the_picker(cx: &mut TestA
 
     open(vcx);
     let rows = ModelRows {
+        excluded: None,
         persistent: Vec::new(),
         roles: Vec::new(),
         rows: vec![ModelRow { id: "anthropic/claude-opus-5-5".into(), kind: ModelKind::Listed }],
@@ -2445,6 +2447,7 @@ fn opening_the_model_picker_reads_the_list_and_refreshes_the_sources_once(cx: &m
     let mut first = host_calls(vcx, &mut calls);
     assert_eq!(names(&first), [MODEL_ROWS]);
     let rows = ModelRows {
+        excluded: None,
         persistent: Vec::new(),
         roles: Vec::new(),
         rows: vec![ModelRow { id: "anthropic/claude-opus-5-5".into(), kind: ModelKind::Listed }],
@@ -2469,6 +2472,124 @@ fn a_reply_from_the_host_the_tile_left_is_dropped(cx: &mut TestAppContext) {
     view.read_with(vcx, |v, _| assert!(!notices(v).iter().any(|n| n.contains("gone"))));
 }
 
+fn hidden_rows(excluded: Option<&[&str]>) -> Reply {
+    use mu_front::host::models::{ModelKind, ModelRow, ModelRows};
+    let row = |id: &str| ModelRow { id: id.into(), kind: ModelKind::Listed };
+    Ok(json!(ModelRows {
+        excluded: excluded.map(|e| e.iter().map(|m| m.to_string()).collect()),
+        roles: Vec::new(),
+        rows: vec![row("a/one"), row("b/two")],
+        error: None,
+        persistent: Vec::new(),
+    }))
+}
+
+fn labels(vcx: &mut VisualTestContext, view: &Entity<SessionView>) -> Vec<String> {
+    view.read_with(vcx, |v, cx| v.composer.read(cx).picker_labels())
+}
+
+/// Opens the model picker with `rows` and leaves the source refresh unanswered.
+fn open_models(
+    vcx: &mut VisualTestContext,
+    view: &Entity<SessionView>,
+    calls: &mut UnboundedReceiver<crate::bridge::SessionIn>,
+    rows: Reply,
+) -> oneshot::Sender<Reply> {
+    view.update_in(vcx, |v, window, cx| v.slash("model", window, cx));
+    let mut read = host_calls(vcx, calls);
+    read.remove(0).1.send(rows).unwrap();
+    host_calls(vcx, calls).remove(0).1
+}
+
+#[gpui::test]
+fn the_visibility_list_hides_a_model_without_switching_and_a_stale_read_does_not_undo_it(cx: &mut TestAppContext) {
+    use mu_front::host::models::{MODEL_ROWS, REFRESH_SOURCE, SET_MODEL_EXCLUDED};
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    let sources = open_models(vcx, &view, &mut calls, hidden_rows(Some(&[])));
+    sources.send(Ok(json!(["gateway"]))).unwrap();
+    let mut refresh = host_calls(vcx, &mut calls);
+    assert_eq!(names(&refresh), [REFRESH_SOURCE]);
+    refresh.remove(0).1.send(Ok(json!(null))).unwrap();
+    let mut stale = host_calls(vcx, &mut calls);
+    assert_eq!(names(&stale), [MODEL_ROWS]);
+
+    // End is the footer row; the first row of the list it opens is a/one.
+    vcx.simulate_keystrokes("end enter enter");
+    let mut write = host_calls(vcx, &mut calls);
+    assert_eq!(names(&write), [SET_MODEL_EXCLUDED]);
+    write.remove(0).1.send(hidden_rows(Some(&["a/one"]))).unwrap();
+    stale.remove(0).1.send(hidden_rows(Some(&[]))).unwrap();
+    vcx.run_until_parked();
+    assert_eq!(labels(vcx, &view), ["a/one", "b/two"], "the visibility list has every model");
+
+    vcx.simulate_keystrokes("escape");
+    assert_eq!(labels(vcx, &view), ["b/two"]);
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.model.as_deref()), None, "nothing was switched to");
+    });
+}
+
+#[gpui::test]
+fn reopening_the_model_picker_reads_another_clients_exclusions_without_discovery(cx: &mut TestAppContext) {
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    open_models(vcx, &view, &mut calls, hidden_rows(Some(&[]))).send(Ok(json!([]))).unwrap();
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    view.update_in(vcx, |v, window, cx| v.slash("model", window, cx));
+    for (name, reply) in host_calls(vcx, &mut calls) {
+        let result = if name == MODEL_ROWS { hidden_rows(Some(&["a/one"])) } else { Ok(json!([])) };
+        reply.send(result).unwrap();
+    }
+    vcx.run_until_parked();
+    assert_eq!(labels(vcx, &view), ["b/two"]);
+}
+
+#[gpui::test]
+fn a_failed_visibility_change_is_reported_and_one_from_a_left_host_is_dropped(cx: &mut TestAppContext) {
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    let _sources = open_models(vcx, &view, &mut calls, hidden_rows(Some(&[])));
+    vcx.simulate_keystrokes("end enter enter");
+    host_calls(vcx, &mut calls).remove(0).1.send(Err("disk full".into())).unwrap();
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert!(notices(v).iter().any(|n| n == "Cannot hide a/one: disk full"), "{:?}", notices(v));
+    });
+
+    vcx.simulate_keystrokes("enter");
+    let mut write = host_calls(vcx, &mut calls);
+    let (tx, _new_calls) = tokio::sync::mpsc::unbounded_channel();
+    view.update_in(vcx, |v, window, cx| v.set_host(Some(crate::bridge::HostProxy::new(tx)), window, cx));
+    write.remove(0).1.send(Err("gone".into())).unwrap();
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, cx| {
+        assert!(!notices(v).iter().any(|n| n.contains("gone")));
+        assert_eq!(v.composer.read(cx).excluded_models(), None);
+    });
+}
+
+#[gpui::test]
+fn every_model_hidden_can_be_shown_again_and_an_old_host_has_no_controls(cx: &mut TestAppContext) {
+    use mu_front::host::models::SET_MODEL_EXCLUDED;
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    let _sources = open_models(vcx, &view, &mut calls, hidden_rows(Some(&["a/one", "b/two"])));
+    assert!(labels(vcx, &view).is_empty());
+    // The footer is the only row.
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(labels(vcx, &view), ["a/one", "b/two"]);
+    vcx.simulate_keystrokes("down enter");
+    let write = host_calls(vcx, &mut calls);
+    assert_eq!(names(&write), [SET_MODEL_EXCLUDED]);
+
+    let (view, vcx, mut calls) = draft_with_host(cx);
+    let _sources = open_models(vcx, &view, &mut calls, hidden_rows(None));
+    // End is the last model: Enter switches to it.
+    vcx.simulate_keystrokes("end enter");
+    assert!(host_calls(vcx, &mut calls).is_empty());
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.draft.as_ref().and_then(|d| d.settings.start.model.as_deref()), Some("b/two"));
+    });
+}
+
 /// Opening the model picker when `model_rows` is empty refreshes model sources before reporting no models.
 #[gpui::test]
 fn opening_empty_model_picker_refreshes_model_sources_before_giving_up(cx: &mut TestAppContext) {
@@ -2481,6 +2602,7 @@ fn opening_empty_model_picker_refreshes_model_sources_before_giving_up(cx: &mut 
     });
     let empty = serde_json::to_value(ModelRows::default()).unwrap();
     let populated = serde_json::to_value(ModelRows {
+        excluded: None,
         persistent: Vec::new(),
         roles: Vec::new(),
         rows: vec![ModelRow { id: "claude-code/sonnet".into(), kind: ModelKind::Listed }],

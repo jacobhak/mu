@@ -10,7 +10,8 @@ use self::input::{Input, TextField};
 use super::pr::{self, PrMark};
 use super::transcript::picture_file;
 use super::{
-    Icon, ViewCtx, icon, key_hint_inline, popover, prose, row, row_fg, scroll_list, separator, small, tabular, ui,
+    Icon, ViewCtx, checkbox, icon, key_hint_inline, popover, prose, row, row_fg, scroll_list, separator, small,
+    tabular, ui,
 };
 use crate::history::Store;
 use crate::keys::{self, Prim};
@@ -114,6 +115,11 @@ pub enum ComposerEvent {
     Error(String),
     /// A value picked from a chip's picker: the model, thinking level or permission mode to change to.
     Chose(Chip, String),
+    /// A checkbox of the model picker's visibility list: the host hides or shows the model.
+    SetModelExcluded {
+        id: String,
+        excluded: bool,
+    },
     /// The text now starts a `/` command: the session reads the menu's entries if it has not.
     CommandsWanted,
     /// A chip was opened with nothing listed: the session reads its list and opens the picker.
@@ -162,6 +168,10 @@ pub struct ComposerView {
     chip_at: usize,
     /// The typed filter query while `Chip::Model` is open.
     chip_query: String,
+    /// The models the host keeps out of the picker; `None` when it cannot hide any. Roles are always listed.
+    excluded: Option<Vec<String>>,
+    /// The model picker lists every model with a checkbox instead of switching.
+    managing: bool,
     /// Focus handle for the open chip picker so macOS text input does not leak into `input`.
     chip_focus: FocusHandle,
     /// What each chip shows now (model id, thinking level, mode), which its picker opens on.
@@ -236,6 +246,8 @@ impl ComposerView {
             pending_chip: None,
             chip_at: 0,
             chip_query: String::new(),
+            excluded: None,
+            managing: false,
             chip_focus: cx.focus_handle(),
             current: Default::default(),
             pr: None,
@@ -298,9 +310,25 @@ impl ComposerView {
 
     /// The model chip's rows, from the host's model list.
     pub fn set_models(&mut self, rows: &ModelRows) {
+        // The highlight stays on its row, or on the footer, when the list is rebuilt under it.
+        let kept = (self.chip == Some(Chip::Model)).then(|| {
+            let items = self.items(Chip::Model, 0);
+            let footer = self.has_footer(Chip::Model) && self.chip_at >= items.len();
+            (footer, items.get(self.chip_at).map(|m| m.label.clone()))
+        });
         let (models, roles) = Choices::models_of(rows);
         self.choices.models = models;
         self.choices.roles = roles;
+        self.excluded.clone_from(&rows.excluded);
+        self.managing &= self.excluded.is_some();
+        if let Some((footer, label)) = kept {
+            let items = self.items(Chip::Model, 0);
+            self.chip_at = if footer {
+                items.len()
+            } else {
+                items.iter().position(|m| Some(&m.label) == label.as_ref()).unwrap_or(self.chip_at.min(items.len()))
+            };
+        }
         self.persistent_models.clone_from(&rows.persistent);
         self.role_values =
             rows.roles.iter().filter_map(|r| r.value.as_ref().map(|v| (format!("@{}", r.name), v.clone()))).collect();
@@ -311,6 +339,8 @@ impl ComposerView {
         self.choices = Choices::default();
         self.role_values.clear();
         self.persistent_models.clear();
+        self.excluded = None;
+        self.managing = false;
         self.chip = None;
         self.pending_chip = None;
         self.chip_query.clear();
@@ -408,9 +438,14 @@ impl ComposerView {
         self.chip = chip;
         self.pending_chip = None;
         self.chip_query.clear();
-        self.chip_at =
-            chip.map_or(0, |c| self.list(c).iter().position(|m| *m == self.current[c as usize]).unwrap_or(0));
+        self.managing = false;
+        self.chip_at = chip.map_or(0, |c| self.current_at(c));
         cx.notify();
+    }
+
+    /// The row of the chip's current value, or the first row when it is not listed.
+    fn current_at(&self, which: Chip) -> usize {
+        self.items(which, 0).iter().position(|m| m.label == self.current[which as usize]).unwrap_or(0)
     }
 
     /// The values a chip's picker lists.
@@ -422,21 +457,62 @@ impl ComposerView {
         }
     }
 
-    /// The visible values of a chip's picker, narrowed by `chip_query` for `Chip::Model`.
-    fn filtered_list(&self, which: Chip) -> Vec<String> {
-        let query = if which == Chip::Model { self.chip_query.as_str() } else { "" };
-        chip_items_filtered(&self.choices, which, &self.current[which as usize], query, 0)
-            .into_iter()
-            .map(|item| item.label)
-            .collect()
+    /// The rows of a chip's picker as it is now, `at` being the keys' row: the model picker leaves hidden models
+    /// out, and its visibility list has every model and no role.
+    fn items(&self, which: Chip, at: usize) -> Vec<PickItem> {
+        let model = which == Chip::Model;
+        let query = if model { self.chip_query.as_str() } else { "" };
+        let skip = |i: usize, id: &str| {
+            model && if self.managing { i < self.choices.roles } else { i >= self.choices.roles && self.is_hidden(id) }
+        };
+        chip_items_filtered(&self.choices, which, &self.current[which as usize], query, at, &skip)
+    }
+
+    fn is_hidden(&self, id: &str) -> bool {
+        self.excluded.as_ref().is_some_and(|e| e.iter().any(|m| m == id))
+    }
+
+    /// The hidden models, as last read from the host.
+    pub(crate) fn excluded_models(&self) -> Option<&Vec<String>> {
+        self.excluded.as_ref()
+    }
+
+    /// The model picker has a row under its list, one past the last item: it opens or leaves the visibility list.
+    fn has_footer(&self, which: Chip) -> bool {
+        which == Chip::Model && self.excluded.is_some()
+    }
+
+    /// Swaps the open model picker between picking and the visibility list. The filter is kept.
+    pub fn set_managing(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.managing = on && self.excluded.is_some();
+        self.chip_at = if self.managing { 0 } else { self.current_at(Chip::Model) };
+        cx.notify();
+    }
+
+    /// The labels the open picker lists.
+    #[cfg(test)]
+    pub(crate) fn picker_labels(&self) -> Vec<String> {
+        self.chip.map_or_else(Vec::new, |c| self.items(c, 0).into_iter().map(|m| m.label).collect())
+    }
+
+    /// A row was chosen: the visibility list flips its model, a picker switches to the value.
+    fn activate(&mut self, which: Chip, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        if which == Chip::Model && self.managing {
+            let excluded = !self.is_hidden(&value);
+            window.focus(&self.chip_focus, cx);
+            cx.emit(ComposerEvent::SetModelExcluded { id: value, excluded });
+        } else {
+            self.choose(which, value, window, cx);
+        }
     }
 
     /// A key for the open picker: Up and Down (Ctrl+P and Ctrl+N) move the highlight, wrapping; Home and End go to the
     /// ends; Enter chooses; Esc clears a filter first, then closes. Typing narrows `Chip::Model`.
     fn chip_key(&mut self, key: &Key, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(which) = self.chip else { return false };
-        let items = self.filtered_list(which);
-        let n = items.len();
+        let items = self.items(which, 0);
+        let footer = self.has_footer(which);
+        let n = items.len() + usize::from(footer);
         let at = self.chip_at.min(n.saturating_sub(1));
         let km = self.km.clone();
         let to = if km.hit(&keymap::SELECT_UP, key) {
@@ -454,17 +530,20 @@ impl ComposerView {
         } else if keys::is(key, Prim::End) {
             n.saturating_sub(1)
         } else if km.hit(&keymap::SELECT_CHOOSE, key) {
-            if let Some(value) = items.get(at).cloned() {
-                self.choose(which, value, window, cx);
+            if footer && at == items.len() {
+                self.set_managing(!self.managing, cx);
+            } else if let Some(item) = items.get(at) {
+                self.activate(which, item.label.clone(), window, cx);
             } else if which != Chip::Model || self.chip_query.is_empty() {
                 self.close_chip(window, cx);
             }
             return true;
         } else if km.hit(&keymap::SELECT_CANCEL, key) {
-            if which == Chip::Model && !self.chip_query.is_empty() {
+            if which == Chip::Model && self.managing {
+                self.set_managing(false, cx);
+            } else if which == Chip::Model && !self.chip_query.is_empty() {
                 self.chip_query.clear();
-                self.chip_at =
-                    self.list(Chip::Model).iter().position(|m| *m == self.current[Chip::Model as usize]).unwrap_or(0);
+                self.chip_at = self.current_at(Chip::Model);
                 cx.notify();
             } else {
                 self.close_chip(window, cx);
@@ -824,11 +903,19 @@ pub struct PickItem {
 /// row the keys are on.
 #[cfg(test)]
 pub fn chip_items(choices: &Choices, which: Chip, current: &str, at: usize) -> Vec<PickItem> {
-    chip_items_filtered(choices, which, current, "", at)
+    chip_items_filtered(choices, which, current, "", at, &|_, _| false)
 }
 
-/// The rows of a chip's picker, narrowed by whitespace-separated case-insensitive terms in `query` for `Chip::Model`.
-pub fn chip_items_filtered(choices: &Choices, which: Chip, current: &str, query: &str, at: usize) -> Vec<PickItem> {
+/// The rows of a chip's picker, narrowed by whitespace-separated case-insensitive terms in `query` for `Chip::Model`,
+/// without the values `skip` (given the index among the choices) leaves out.
+pub fn chip_items_filtered(
+    choices: &Choices,
+    which: Chip,
+    current: &str,
+    query: &str,
+    at: usize,
+    skip: &dyn Fn(usize, &str) -> bool,
+) -> Vec<PickItem> {
     let list = match which {
         Chip::Model => &choices.models,
         Chip::Thinking => choices.thinking_offered(),
@@ -840,6 +927,9 @@ pub fn chip_items_filtered(choices: &Choices, which: Chip, current: &str, query:
     let mut saw_role = false;
     let mut separated = false;
     for (i, m) in list.iter().enumerate() {
+        if skip(i, m) {
+            continue;
+        }
         if !terms.is_empty() {
             let lower = m.to_lowercase();
             if !terms.iter().all(|term| lower.contains(term.as_str())) {
@@ -1265,11 +1355,11 @@ pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request:
     }
     let show_mode =
         agent.status.permissions != mu_base::permissions::PermissionMode::default() || view.chip == Some(Chip::Mode);
-    let thinking = if f.thinking == "persistent" { "∞".into() } else { f.thinking.clone() };
+    let thinking = if f.thinking == "persistent" { "∞".into() } else { f.thinking };
     left = left
-        .child(chip(c, view, Chip::Model, f.model, agent.status.model_id.clone()))
-        .child(chip(c, view, Chip::Thinking, thinking, f.thinking))
-        .when(show_mode, |d| d.child(chip(c, view, Chip::Mode, f.mode.clone(), f.mode)))
+        .child(chip(c, view, Chip::Model, f.model))
+        .child(chip(c, view, Chip::Thinking, thinking))
+        .when(show_mode, |d| d.child(chip(c, view, Chip::Mode, f.mode)))
         .child(
             div()
                 .flex()
@@ -1398,9 +1488,7 @@ fn text_width(window: &Window, text: &str, ink: Hsla) -> f32 {
     f32::from(line.width()) / z
 }
 
-/// A session bar chip: a pop-up button (a click opens its picker). Its picker opens above it while the composer says
-/// it is open, marking `current` (the model's id: `/model` lists ids, the chip shows the name).
-fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: String) -> Div {
+fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String) -> Div {
     let t = c.t;
     let open = view.chip == Some(which);
     let weak = view.weak.clone();
@@ -1443,62 +1531,63 @@ fn chip(c: &ViewCtx, view: &ComposerView, which: Chip, value: String, current: S
     // Deferred: it paints after everything else in the window, so no later sibling (a tile divider, the next
     // tile's border) draws over it.
     div().relative().flex_none().child(button).when(open, |d| {
-        let query = if which == Chip::Model { view.chip_query.as_str() } else { "" };
-        let items = chip_items_filtered(&view.choices, which, &current, query, view.chip_at);
         d.child(deferred(
-            div()
-                .absolute()
-                .bottom_full()
-                .left_0()
-                .pb(pt(metrics::GRID))
-                .child(picker(t, &items, query, which, &view.chip_focus, weak).occlude()),
+            div().absolute().bottom_full().left_0().pb(pt(metrics::GRID)).child(picker(t, view, which, weak).occlude()),
         ))
     })
 }
 
 /// A chip's picker: a popover of rows, the checkmark on the current value and the highlight on the row the keys are
-/// on. A click on a row chooses it, as Enter does. A long list scrolls to keep the highlight in view.
-fn picker(
-    t: &Theme,
-    items: &[PickItem],
-    query: &str,
-    which: Chip,
-    focus: &FocusHandle,
-    weak: WeakEntity<ComposerView>,
-) -> Div {
+/// on. A click on a row chooses it, as Enter does. A long list scrolls to keep the highlight in view. The model
+/// picker's last row opens its visibility list, where a row is a checkbox.
+fn picker(t: &Theme, view: &ComposerView, which: Chip, weak: WeakEntity<ComposerView>) -> Div {
+    let managing = which == Chip::Model && view.managing;
+    let query = if which == Chip::Model { view.chip_query.as_str() } else { "" };
+    let count = view.items(which, 0).len() + usize::from(view.has_footer(which));
+    let at = view.chip_at.min(count.saturating_sub(1));
+    let items = view.items(which, at);
+    let footer = view.has_footer(which).then(|| footer_row(t, view, at == items.len(), weak.clone()));
     let close = weak.clone();
     let selected =
         items.iter().position(|m| m.selected).map(|i| i + items[..=i].iter().filter(|m| m.separator).count());
-    let rows = items.iter().enumerate().flat_map(move |(i, m)| {
+    let rows = items.iter().enumerate().flat_map(|(i, m)| {
         let sep = m.separator.then(|| div().py(pt(metrics::GRID)).child(separator(t)).into_any_element());
         let fg = |c| row_fg(t, m.selected, true, c);
         let (weak, label) = (weak.clone(), m.label.clone());
+        let mark = if managing {
+            checkbox(t, !view.is_hidden(&m.label), m.selected).into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .size(pt(ty::BODY.line))
+                .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label))))
+                .into_any_element()
+        };
         let r = press::pressable_fill(
             press::item_id("chip-choice", i),
             row(t, m.selected, true)
                 .debug_selector(move || format!("chip-choice-{i}"))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(pt(ty::BODY.line))
-                        .when(m.on, |d| d.child(icon(Icon::Check, ty::BODY, fg(t.label)))),
-                )
+                .child(mark)
                 .child(press::truncated("chip-label", div().flex_1().child(m.label.clone()), m.label.clone())),
             None,
             press::KeyRoute::Nav("arrows + Enter + Esc"),
             move |_, window, cx| {
-                ux::gone::update(&weak, cx, |this, cx| this.choose(which, label.clone(), window, cx));
+                ux::gone::update(&weak, cx, |this, cx| this.activate(which, label.clone(), window, cx));
             },
         );
         sep.into_iter().chain(std::iter::once(r.into_any_element()))
     });
+    let note = |text: &'static str| {
+        div().px(pt(metrics::GRID)).py(pt(metrics::GRID)).child(small(t).text_color(t.tertiary).child(text))
+    };
     popover(t)
-        .track_focus(focus)
+        .track_focus(&view.chip_focus)
         .min_w(pt(metrics::LEFT_BAR_W - 2.0 * metrics::PAD))
+        .when(managing, |d| d.w(pt(metrics::LEFT_BAR_W)))
         .on_mouse_down_out(move |_, window, cx| {
             ux::gone::update(&close, cx, |this, cx| this.close_chip(window, cx));
         })
-        .when(which == Chip::Model, |d| {
+        .when(which == Chip::Model && (!managing || !query.is_empty()), |d| {
             let text = if query.is_empty() { "Type to filter…".to_string() } else { query.to_string() };
             let colour = if query.is_empty() { t.tertiary } else { t.label };
             d.child(
@@ -1510,18 +1599,63 @@ fn picker(
                     .child(small(t).text_color(colour).child(text)),
             )
         })
-        .child(if items.is_empty() && !query.is_empty() {
+        .when(managing, |d| d.child(note("Choose which models the picker lists")))
+        .child(if items.is_empty() && which == Chip::Model {
+            let why = if !query.is_empty() {
+                "No matching models"
+            } else if managing {
+                "No models to hide"
+            } else {
+                "All models are hidden"
+            };
             div()
                 .px(pt(metrics::PAD))
                 .py(pt(metrics::PAD))
-                .child(small(t).text_color(t.tertiary).child("No matching models"))
+                .child(small(t).text_color(t.tertiary).child(why))
                 .into_any_element()
         } else {
-            scroll_list("chip-picker", selected)
+            scroll_list(if managing { "chip-picker-manage" } else { "chip-picker" }, selected)
                 .max_h(pt(metrics::ROW_H * PICKER_ROWS))
                 .children(rows)
                 .into_any_element()
         })
+        .when_some(footer, |d, footer| d.child(div().py(pt(metrics::GRID)).child(separator(t))).child(footer))
+        .when(managing, |d| d.child(note("Enter shows or hides · Roles are always listed")))
+}
+
+/// The row under the model picker's list: "Edit visible models…" with the hidden count, or "Done" with its key.
+fn footer_row(
+    t: &Theme,
+    view: &ComposerView,
+    selected: bool,
+    weak: WeakEntity<ComposerView>,
+) -> impl IntoElement + use<> {
+    let managing = view.managing;
+    let ink = row_fg(t, selected, true, t.secondary);
+    let (name, label, trailing) = if managing {
+        ("chip-models-done", "Done", crate::keys::primary(&view.km, &keymap::SELECT_CANCEL))
+    } else {
+        let hidden = view.choices.models.iter().skip(view.choices.roles).filter(|m| view.is_hidden(m)).count();
+        let trailing = if hidden == 0 { String::new() } else { format!("{hidden} hidden") };
+        ("chip-models-edit", "Edit visible models…", trailing)
+    };
+    let lead = div().flex_none().size(pt(ty::BODY.line)).when(managing, |d| d.child(icon(Icon::Check, ty::BODY, ink)));
+    press::pressable_fill(
+        name,
+        row(t, selected, true)
+            .debug_selector(move || name.to_string())
+            .child(lead)
+            .child(div().flex_1().child(label))
+            .child(small(t).flex_none().text_color(ink).child(trailing)),
+        None,
+        press::KeyRoute::Nav("arrows + Enter + Esc"),
+        move |_, window, cx| {
+            ux::gone::update(&weak, cx, |this, cx| {
+                this.set_managing(!managing, cx);
+                window.focus(&this.chip_focus, cx);
+            });
+        },
+    )
 }
 
 /// The `/` menu: a popover over the whole composer block, so it sits above the queue rows. Commands are `/name`;
@@ -1646,11 +1780,12 @@ mod tests {
         assert_eq!(chip_items(&c, Chip::Thinking, "high", 0).len(), 2, "persistent is not listed without support");
         let offered = Choices { persistent: true, ..c.clone() };
         assert_eq!(chip_items(&offered, Chip::Thinking, "persistent", 0)[2].label, "persistent");
-        let items = chip_items_filtered(&c, Chip::Model, "antigravity/gemini-4-neon", "ANTI neon", 0);
+        let all = |_: usize, _: &str| false;
+        let items = chip_items_filtered(&c, Chip::Model, "antigravity/gemini-4-neon", "ANTI neon", 0, &all);
         assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["antigravity/gemini-4-neon"]);
         assert!(items[0].on && items[0].selected && !items[0].separator);
 
-        let mixed = chip_items_filtered(&c, Chip::Model, "", "a", 1);
+        let mixed = chip_items_filtered(&c, Chip::Model, "", "a", 1, &all);
         assert_eq!(
             mixed.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
             ["@fast", "antigravity/gemini-4-neon", "anthropic/claude-opus-5-5"]
@@ -1686,6 +1821,7 @@ mod tests {
         let mut set = roles::unsaved("fast");
         set.value = Some("a/b".into());
         let rows = ModelRows {
+            excluded: None,
             persistent: Vec::new(),
             roles: vec![set, roles::unsaved("slow")],
             rows: vec![ModelRow { id: "a/b".into(), kind: ModelKind::Listed }],

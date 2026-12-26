@@ -1971,6 +1971,51 @@ fn remote_new_refreshes_the_model_picker(cx: &mut TestAppContext) {
     });
 }
 
+/// Models hidden in the picker are written to the host's `models.toml`, leave the picker without the session
+/// switching, and can all be shown again.
+#[gpui::test]
+fn models_are_hidden_and_shown_from_the_picker(cx: &mut TestAppContext) {
+    let env = Env::new("", model());
+    let config = env.home.join("models.toml");
+    std::fs::write(
+        &config,
+        "[sets.main]\ndefault = \"anthropic/claude-sonnet-5-5\"\n\
+         [models.\"local/only-a\"]\ncontext_window = 100000\n\
+         [models.\"local/only-b\"]\ncontext_window = 100000\n",
+    )
+    .expect("models.toml");
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let labels = |app: &mut App, view: &gpui::Entity<crate::session::SessionView>| {
+        app.vcx.read_entity(view, |v, cx| v.picker_labels(cx))
+    };
+    let excluded = || mu_base::model_config::parse(&std::fs::read_to_string(&config).unwrap()).0.picker_exclude;
+
+    app.click("chip-model");
+    app.wait_for("the models to be listed", |app| {
+        app.vcx.read_entity(&view, |v, cx| v.model_choices(cx).iter().any(|m| m == "local/only-b"))
+    });
+    app.type_text("only-");
+    assert_eq!(labels(&mut app, &view), ["local/only-a", "local/only-b"]);
+    app.click("chip-models-edit");
+    app.click("chip-choice-0");
+    app.wait_for("the first model to be hidden", |_| excluded() == ["local/only-a"]);
+    app.press("down enter");
+    app.wait_for("both models to be hidden", |_| excluded() == ["local/only-a", "local/only-b"]);
+    app.press("escape");
+    app.wait_for("the filtered picker to list neither", |app| labels(app, &view).is_empty());
+
+    // Reopened with every match of the filter hidden, the footer still reaches the list.
+    app.press("escape escape");
+    app.click("chip-model");
+    app.type_text("only-");
+    app.press("enter enter");
+    app.wait_for("the first model to be shown", |_| excluded() == ["local/only-b"]);
+    app.click("chip-models-done");
+    app.wait_for("it to be back in the picker", |app| labels(app, &view) == ["local/only-a"]);
+    app.vcx.read_entity(&view, |v, cx| assert!(v.is_draft() && !v.model_choices(cx).is_empty()));
+}
+
 /// A tile on a remote's agent comes back after a restart, attached, with its conversation.
 #[gpui::test]
 fn a_remote_tile_is_restored_after_a_restart(cx: &mut TestAppContext) {

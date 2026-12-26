@@ -136,6 +136,23 @@ fn watched_record(run: &Path, session: &Path, second: u32) -> (std::fs::File, st
 }
 
 #[test]
+fn model_picker_exclusions_follow_the_profile_across_live_hosts() {
+    use mu_front::host::models::{MODEL_ROWS, SET_MODEL_EXCLUDED};
+    let home = home();
+    let mut a = HostProc::start(&home, &home);
+    let mut b = HostProc::start(&home, &home);
+    a.hello(true);
+    b.hello(true);
+    let edit = |host: &mut HostProc, n, id: &str, excluded: bool| {
+        host.call(n, SET_MODEL_EXCLUDED, json!({"id": id, "excluded": excluded}))["Ok"]["excluded"].clone()
+    };
+    assert_eq!(edit(&mut a, 1, "p/a", true), json!(["p/a"]));
+    assert_eq!(b.call(1, MODEL_ROWS, Value::Null)["Ok"]["excluded"], json!(["p/a"]));
+    assert_eq!(edit(&mut b, 2, "p/b", true), json!(["p/a", "p/b"]));
+    assert_eq!(edit(&mut a, 2, "p/a", false), json!(["p/b"]));
+}
+
+#[test]
 fn agent_list_watch_streams_only_changed_rows() {
     use mu_base::prlink::GithubRepo;
     use std::os::unix::fs::FileExt;

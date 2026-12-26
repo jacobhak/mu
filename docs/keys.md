@@ -272,6 +272,8 @@ In the desktop app, `move_up` and `move_down` also switch the artifact preview b
 |---|---|---|
 | `approval_pattern` | `e` | In a permission prompt, type a pattern instead of picking a width. |
 | `memory_revert` | `r` | In the memory history, revert to the highlighted version (while the filter is empty). |
+| `model_hide` | `ctrl+x` | In the terminal’s `/model` picker, hide or restore the highlighted model. Assigned roles stay listed. |
+| `model_show_hidden` | `tab` | In the terminal’s `/model` picker, include hidden models or return to visible models only. |
 | `open_artifact` | `o` | In an ask whose option has an artifact, open the highlighted option's artifact in the system's app (`open` on macOS, `xdg-open` on Linux): a web page, or a file on the machine mu runs on (the desktop app also opens a copy of a remote agent's file; the terminal only shows its path). Files with the extensions listed in [the desktop app's questions section](desktop-app.md#questions-with-a-picture-a-document-or-a-page) (scripts, programs, installers) are refused. |
 
 ## review (the document review, the model roles editor, the Sessions tab, the embedded terminal)

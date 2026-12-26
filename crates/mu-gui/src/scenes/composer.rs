@@ -17,6 +17,7 @@ use mu_base::permissions::PermissionMode;
 use mu_front::agent_view::AgentView;
 use mu_front::github::{ChecksRollup, PrState, ReviewDecision};
 use mu_front::host::complete::Entry;
+use mu_front::host::models::{ModelKind, ModelRow, ModelRows};
 use mu_front::keymap::Keymap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -41,6 +42,8 @@ struct Spec {
     queue: bool,
     /// The model takes `persistent`, which is the level chosen.
     persistent: bool,
+    /// The host can hide models and hides two; `true` has the picker on its visibility list.
+    visibility: Option<bool>,
 }
 
 pub fn scenes() -> Vec<Scene> {
@@ -94,6 +97,14 @@ pub fn scenes() -> Vec<Scene> {
             height: 260.0,
             light: false,
             build: model_picker,
+        },
+        Scene {
+            area: "Composer",
+            name: "model visibility",
+            width: 960.0,
+            height: 440.0,
+            light: false,
+            build: model_visibility,
         },
         Scene { area: "Composer", name: "mode picker", width: 480.0, height: 200.0, light: false, build: mode_picker },
         Scene {
@@ -220,6 +231,34 @@ fn model_picker(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
     show(t, w, cx, Spec { chip: Some(Chip::Model), ..Spec::default() })
 }
 
+// ---------------------------------------------------------------- the model picker's visible models
+
+/// Picking with two models hidden, beside the visibility list.
+fn model_visibility(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
+    let columns = [false, true].map(|managing| {
+        let spec = Spec { chip: Some(Chip::Model), visibility: Some(managing), ..Spec::default() };
+        div().w(pt(480.0)).h_full().child(show(t, w, cx, spec))
+    });
+    div().size_full().flex().children(columns).into_any_element()
+}
+
+fn model_rows() -> ModelRows {
+    let role = |name| {
+        let mut r = mu_base::roles::unsaved(name);
+        r.value = Some("anthropic/haiku-5.5".into());
+        r
+    };
+    let hidden = ["codex/gpt-6.1-terra", "google/gemini-4-neon"];
+    let shown = ["anthropic/opus-5", "anthropic/haiku-5.5", "anthropic/sonnet-5.5", "codex/gpt-6.3-astra"];
+    ModelRows {
+        excluded: Some(hidden.map(String::from).to_vec()),
+        roles: vec![role("smol"), role("fast")],
+        rows: shown.iter().chain(&hidden).map(|id| ModelRow { id: (*id).into(), kind: ModelKind::Listed }).collect(),
+        error: None,
+        persistent: Vec::new(),
+    }
+}
+
 fn mode_picker(t: &Theme, w: &mut Window, cx: &mut App) -> AnyElement {
     show(t, w, cx, Spec { chip: Some(Chip::Mode), ..Spec::default() })
 }
@@ -235,6 +274,9 @@ fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement 
         cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), t, crate::history::Store::new(None), window, cx));
     view.update(cx, |v, cx| {
         v.set_choices(choices());
+        if spec.visibility.is_some() {
+            v.set_models(&model_rows());
+        }
         v.set_commands(commands(&spec), window, cx);
         v.sync(&agent, spec.receded, spec.observed_by, spec.attaching, window, cx);
         if let Some(app) = spec.editing {
@@ -256,6 +298,9 @@ fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement 
             v.toggle_grow(cx);
         }
         v.open_chip(spec.chip, cx);
+        if spec.visibility == Some(true) {
+            v.set_managing(true, cx);
+        }
     });
     // A tile gives the composer its height and its room above for the pickers: the scene does the same.
     let el = render_composer(

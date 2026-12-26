@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const MODEL_ROWS: &str = "model_rows";
+pub const SET_MODEL_EXCLUDED: &str = "set_model_excluded";
 pub const ROLE_TABLE: &str = "role_table";
 pub const PLAN_TIERS: &str = "plan_tiers";
 pub const REFRESH_SOURCES: &str = "refresh_sources";
@@ -67,6 +68,9 @@ pub struct ModelRow {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelRows {
+    /// Session switcher only. Absent on hosts without visibility controls.
+    #[serde(default)]
+    pub excluded: Option<Vec<String>>,
     pub roles: Vec<RoleView>,
     /// Direct and custom models, then the gateway's, then `models.toml`'s, each id once.
     pub rows: Vec<ModelRow>,
@@ -75,6 +79,12 @@ pub struct ModelRows {
     pub persistent: Vec<String>,
     /// `providers.toml` did not read: the rows that do not depend on it are still listed.
     pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SetModelExcluded {
+    pub id: String,
+    pub excluded: bool,
 }
 
 /// What the role editor opens on.
@@ -182,6 +192,7 @@ mod tests {
     #[test]
     fn replies_survive_a_round_trip() {
         let rows = ModelRows {
+            excluded: Some(vec!["a/b".into()]),
             roles: vec![roles::unsaved("writer")],
             rows: vec![
                 ModelRow {
@@ -198,6 +209,10 @@ mod tests {
             persistent: vec!["a/b".into()],
         };
         let back = round(&rows);
+        assert_eq!(back.excluded, rows.excluded);
+        let mut legacy = serde_json::to_value(&rows).unwrap();
+        legacy.as_object_mut().unwrap().remove("excluded");
+        assert!(serde_json::from_value::<ModelRows>(legacy).unwrap().excluded.is_none());
         assert_eq!((back.roles, back.rows, back.error), (rows.roles, rows.rows, rows.error));
 
         let table = RoleTable {

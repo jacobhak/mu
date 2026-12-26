@@ -2,10 +2,11 @@
 //! validation. The role table is built by the host's own `roles::views` over a `models.toml` rendered from the
 //! state, so what a role resolves to is what mu would say.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mu_base::config::{Configs, parse_duration};
 use mu_base::model_config::{RoleMeta, concrete_selector, valid_set_name};
+use mu_base::models::split_level;
 use mu_base::roles;
 use mu_front::host::models::{
     DELETE_SET, EDIT_CUSTOM_ROLE_WITH_FAILOVER, EDIT_FAILOVER_THRESHOLD, EDIT_ROLE_WITH_FAILOVER,
@@ -29,6 +30,7 @@ pub(super) struct Sample {
     meta: BTreeMap<String, RoleMeta>,
     threshold: String,
     pi_offer: bool,
+    excluded: BTreeSet<String>,
 }
 
 impl Default for Sample {
@@ -63,6 +65,7 @@ impl Default for Sample {
             )]),
             threshold: "30s".into(),
             pi_offer: true,
+            excluded: BTreeSet::new(),
         }
     }
 }
@@ -146,6 +149,25 @@ impl Sample {
             },
             _ => return None,
         })
+    }
+
+    /// `model_rows` around the demo host's concrete `rows`.
+    pub(super) fn model_rows(&self, rows: Vec<Value>) -> Value {
+        json!({"roles": self.table().roles, "rows": rows, "excluded": self.excluded, "error": null})
+    }
+
+    pub(super) fn set_excluded(&mut self, id: String, excluded: bool) {
+        if excluded {
+            self.excluded.insert(id);
+        } else {
+            self.excluded.remove(&id);
+        }
+    }
+
+    /// The model `@name` stands for in the active set, as the host's agent resolves it.
+    pub(super) fn role_model(&self, name: &str) -> Option<String> {
+        let role = self.table().roles.into_iter().find(|r| r.name == name)?;
+        Some(split_level(&role.value.or(role.fallback.map(|(_, value)| value))?).0)
     }
 
     fn models_toml(&self) -> String {

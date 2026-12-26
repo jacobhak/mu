@@ -17,7 +17,8 @@ pub use mu_front::host::models::{
     EDIT_FAILOVER, EDIT_FAILOVER_THRESHOLD, EDIT_ROLE, EDIT_ROLE_WITH_FAILOVER, EditCustomRole,
     EditCustomRoleWithFailover, EditFailover, EditRole, EditRoleWithFailover, IMPORT_MODELS, IMPORT_OFFERS, Imported,
     MODEL_ROWS, ModelKind, ModelRow, ModelRows, NEW_SET, PLAN_TIERS, REFRESH_SOURCE, REFRESH_SOURCES, RENAME_SET,
-    ROLE_TABLE, Rename, RoleTable, SET_TABLE, SWITCH_SET, SetRow, SetTable, Switched, Tier,
+    ROLE_TABLE, Rename, RoleTable, SET_MODEL_EXCLUDED, SET_TABLE, SWITCH_SET, SetModelExcluded, SetRow, SetTable,
+    Switched, Tier,
 };
 
 pub(crate) fn role_views(cfg: &Configs, ctx: &Context) -> Vec<RoleView> {
@@ -27,6 +28,7 @@ pub(crate) fn role_views(cfg: &Configs, ctx: &Context) -> Vec<RoleView> {
 
 pub(super) fn register(r: &mut Registry) {
     r.add(MODEL_ROWS, model_rows);
+    r.add(SET_MODEL_EXCLUDED, set_model_excluded);
     r.add(ROLE_TABLE, role_table);
     r.add(PLAN_TIERS, plan_tiers);
     r.add(REFRESH_SOURCES, refresh_sources);
@@ -72,56 +74,66 @@ fn cached_antigravity_models(cfg: &Configs) -> Vec<mu_antigravity::ModelInfo> {
 
 /// `()`: the roles and every model the pickers list, from what is cached now (never the network).
 fn model_rows(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |(): ()| {
-        let providers = &l.providers;
-        let (direct, error) = match providers.direct_models() {
-            Ok(d) => (d, None),
-            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
-        };
-        let mut rows: Vec<ModelRow> = Vec::new();
-        let listed = |rows: &[ModelRow], id: &str| rows.iter().any(|r| r.id == id);
-        for m in direct {
-            if !listed(&rows, &m.id) {
-                rows.push(ModelRow { id: m.id, kind: ModelKind::Direct { provider: m.provider, key: m.key } });
-            }
-        }
-        for m in cached_claude_models(&providers.cfg()) {
-            let id = format!("{}/{}", mu_base::models::CLAUDE_CODE_PROVIDER, m.value);
-            if !listed(&rows, &id) {
-                rows.push(ModelRow {
-                    id,
-                    kind: ModelKind::Runtime { runtime: "Claude Code".into(), detail: m.display_name },
-                });
-            }
-        }
-        for m in cached_antigravity_models(&providers.cfg()) {
-            let id = format!("{}/{}", mu_base::models::ANTIGRAVITY_PROVIDER, m.id);
-            if !listed(&rows, &id) {
-                rows.push(ModelRow { id, kind: ModelKind::Runtime { runtime: "Antigravity".into(), detail: m.name } });
-            }
-        }
-        for m in cached_codex_models(&providers.cfg()) {
-            let id = format!("{}/{}", mu_base::models::CODEX_PROVIDER, m.id);
-            if !listed(&rows, &id) {
-                let detail = if m.display_name.is_empty() { m.id.clone() } else { m.display_name };
-                rows.push(ModelRow { id, kind: ModelKind::Runtime { runtime: "Codex".into(), detail } });
-            }
-        }
-        for g in providers.cached_models() {
-            if listed(&rows, &g.id) {
-                continue;
-            }
-            let native = g.id.split_once('/').map(|(p, _)| p).filter(|p| providers.is_direct(p)).map(String::from);
-            rows.push(ModelRow { id: g.id, kind: ModelKind::Gateway { native, context_length: g.context_length } });
-        }
-        for id in providers.cfg().listed_models() {
-            if !listed(&rows, &id) {
-                rows.push(ModelRow { id, kind: ModelKind::Listed });
-            }
-        }
-        let persistent = persistent_models(providers);
-        Ok(ModelRows { roles: role_views(&providers.cfg(), &l.ctx()), rows, error, persistent })
+    ready(args, |(): ()| Ok(catalogue(l)))
+}
+
+fn set_model_excluded(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: SetModelExcluded| {
+        l.providers.cfg().set_model_excluded(&a.id, a.excluded)?;
+        Ok(catalogue(l))
     })
+}
+
+fn catalogue(l: &Local) -> ModelRows {
+    let providers = &l.providers;
+    let (direct, error) = match providers.direct_models() {
+        Ok(d) => (d, None),
+        Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+    };
+    let mut rows: Vec<ModelRow> = Vec::new();
+    let listed = |rows: &[ModelRow], id: &str| rows.iter().any(|r| r.id == id);
+    for m in direct {
+        if !listed(&rows, &m.id) {
+            rows.push(ModelRow { id: m.id, kind: ModelKind::Direct { provider: m.provider, key: m.key } });
+        }
+    }
+    for m in cached_claude_models(&providers.cfg()) {
+        let id = format!("{}/{}", mu_base::models::CLAUDE_CODE_PROVIDER, m.value);
+        if !listed(&rows, &id) {
+            rows.push(ModelRow {
+                id,
+                kind: ModelKind::Runtime { runtime: "Claude Code".into(), detail: m.display_name },
+            });
+        }
+    }
+    for m in cached_antigravity_models(&providers.cfg()) {
+        let id = format!("{}/{}", mu_base::models::ANTIGRAVITY_PROVIDER, m.id);
+        if !listed(&rows, &id) {
+            rows.push(ModelRow { id, kind: ModelKind::Runtime { runtime: "Antigravity".into(), detail: m.name } });
+        }
+    }
+    for m in cached_codex_models(&providers.cfg()) {
+        let id = format!("{}/{}", mu_base::models::CODEX_PROVIDER, m.id);
+        if !listed(&rows, &id) {
+            let detail = if m.display_name.is_empty() { m.id.clone() } else { m.display_name };
+            rows.push(ModelRow { id, kind: ModelKind::Runtime { runtime: "Codex".into(), detail } });
+        }
+    }
+    for g in providers.cached_models() {
+        if listed(&rows, &g.id) {
+            continue;
+        }
+        let native = g.id.split_once('/').map(|(p, _)| p).filter(|p| providers.is_direct(p)).map(String::from);
+        rows.push(ModelRow { id: g.id, kind: ModelKind::Gateway { native, context_length: g.context_length } });
+    }
+    for id in providers.cfg().listed_models() {
+        if !listed(&rows, &id) {
+            rows.push(ModelRow { id, kind: ModelKind::Listed });
+        }
+    }
+    let persistent = persistent_models(providers);
+    let excluded = Some(providers.cfg().picker_exclusions());
+    ModelRows { roles: role_views(&providers.cfg(), &l.ctx()), rows, error, persistent, excluded }
 }
 
 fn role_table(l: &Rc<Local>, args: serde_json::Value) -> Answer {

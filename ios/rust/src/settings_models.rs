@@ -9,8 +9,8 @@ use mu_front::host::keys::key_state_word;
 use mu_front::host::models::{
     DELETE_SET, EDIT_CUSTOM_ROLE_WITH_FAILOVER, EDIT_FAILOVER_THRESHOLD, EDIT_ROLE_WITH_FAILOVER,
     EditCustomRoleWithFailover, EditRoleWithFailover, IMPORT_MODELS, IMPORT_OFFERS, Imported, MODEL_ROWS, ModelKind,
-    ModelRows, NEW_SET, REFRESH_SOURCE, REFRESH_SOURCES, RENAME_SET, ROLE_TABLE, Rename, RoleTable, SET_TABLE,
-    SWITCH_SET, SetTable, Switched,
+    ModelRows, NEW_SET, REFRESH_SOURCE, REFRESH_SOURCES, RENAME_SET, ROLE_TABLE, Rename, RoleTable, SET_MODEL_EXCLUDED,
+    SET_TABLE, SWITCH_SET, SetTable, Switched,
 };
 use mu_front::host::startup::ImportOffer;
 
@@ -20,6 +20,7 @@ use crate::{MobileError, failed};
 /// The host calls this screen group makes; `settings::check_call` refuses any other name.
 pub(crate) const CALLS: &[&str] = &[
     MODEL_ROWS,
+    SET_MODEL_EXCLUDED,
     ROLE_TABLE,
     EDIT_ROLE_WITH_FAILOVER,
     EDIT_CUSTOM_ROLE_WITH_FAILOVER,

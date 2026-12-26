@@ -46,6 +46,11 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    /// The model state, for the calls and commands the demo host answers itself.
+    pub(super) fn models(&mut self) -> &mut models::Sample {
+        &mut self.models
+    }
+
     pub(super) fn call(&mut self, name: &str, args: &Value) -> Option<Answered> {
         if name == mu_front::host::web::WEB_STATE {
             self.web.set_stored_keys(self.accounts.stored_key_ids());
