@@ -800,6 +800,19 @@ fn stack(s: StackReply) -> PrStack {
 }
 
 #[uniffi::export]
+pub fn github_pr_link(url: String) -> Option<PrLinkRow> {
+    let target = parse_pr_url(&url)?;
+    // The prose parser accepts punctuation after the number. Don't intercept .patch or .diff downloads.
+    let number = url.split(['/', '?', '#']).nth(6)?;
+    if target.host != "github.com" || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let repo = format!("{}/{}", target.owner, target.name);
+    mu_front::host::github::parse_slug(&repo).ok()?;
+    Some(PrLinkRow { repo, number: target.number, url })
+}
+
+#[uniffi::export]
 impl HostChannel {
     /// Whether the host can reach GitHub, and the repository `cwd` belongs to.
     pub fn github_status(&self, cwd: Option<String>) -> Result<GithubFacts, MobileError> {
