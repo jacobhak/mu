@@ -23,14 +23,16 @@ final class LifecycleUITests: XCTestCase {
         XCTAssertTrue(idle.waitForExistence(timeout: 30), "an Active session with no agent stays listed")
         shot("lifecycle-1-list")
 
-        func archiveBySwipe() {
-            idle.swipeLeft()
-            let archive = app.buttons["Archive"]
-            XCTAssertTrue(archive.waitForExistence(timeout: 10))
-            shot("lifecycle-2-swipe")
-            archive.tap()
+        func swipeLeft(to x: CGFloat) {
+            let start = idle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+            let end = idle.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
         }
-        archiveBySwipe()
+        swipeLeft(to: 0.65)
+        let archive = app.buttons["Archive"]
+        XCTAssertTrue(archive.waitForExistence(timeout: 10))
+        shot("lifecycle-2-swipe")
+        archive.tap()
         let undo = app.buttons["undoArchive"]
         XCTAssertTrue(undo.waitForExistence(timeout: 15))
         shot("lifecycle-3-undo")
@@ -38,8 +40,9 @@ final class LifecycleUITests: XCTestCase {
         undo.tap()
         XCTAssertTrue(idle.waitForExistence(timeout: 20), "Undo returns it to Idle")
 
-        archiveBySwipe()
-        XCTAssertTrue(idle.waitForNonExistence(timeout: 15))
+        swipeLeft(to: 0.05)
+        XCTAssertTrue(idle.waitForNonExistence(timeout: 15), "A full swipe archives without a tap")
+        shot("lifecycle-3a-full-swipe")
         app.buttons["recentSectionToggle"].tap()
         let archived = app.cells["ended-\(session)"]
         XCTAssertTrue(archived.waitForExistence(timeout: 20))
