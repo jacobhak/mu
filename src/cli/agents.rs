@@ -305,6 +305,14 @@ pub fn restart(id: Option<&str>, stale: bool, json: bool, wait: u64) -> Result<i
     if stale {
         targets.retain(|s| owner::record_build(&s.path).is_none_or(|b| b.version != env!("MU_VERSION")));
     }
+    // An upgrade's first run of this build: draw the Active/Archived boundary while the old agents still hold
+    // their sessions, or the resumed ones find them free and they read as imported history.
+    if !targets.is_empty()
+        && let Err(e) = mu_session::session::lifecycle::Store::new(mu_common::paths::Home::from_env()).initialize()
+    {
+        eprintln!("mu agent restart: cannot set up session state: {e}");
+        return Ok(1);
+    }
     let wait = Duration::from_secs(wait);
     let results: Vec<(String, Restart)> = std::thread::scope(|scope| {
         let jobs: Vec<_> =

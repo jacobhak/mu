@@ -1941,6 +1941,24 @@ fn restarting_an_idle_agent_replaces_its_process_and_clients_see_no_exit() {
 }
 
 #[test]
+fn restarting_an_agent_from_before_session_state_keeps_its_session_active() {
+    let (home, cwd) = fixture();
+    let id = detached(&home, &cwd);
+    let _old = pid_of(&home, &id);
+    // As on a host whose agents predate the Active/Archived records: no boundary drawn yet.
+    std::fs::remove_dir_all(home.join("session-state")).unwrap();
+
+    let (code, rows) = restart_json(&home, &cwd, &[&id]);
+    assert_eq!((code, rows[0]["status"].as_str()), (Some(0), Some("restarted")), "{rows:?}");
+    let _new = pid_of(&home, &id);
+    let o = mu(&home, &cwd).args(["session", "list", "--all", "--json"]).output().unwrap();
+    let listed: Vec<Value> =
+        String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let row = listed.iter().find(|r| r["id"] == id.as_str()).unwrap_or_else(|| panic!("{listed:?}"));
+    assert_ne!(row["group"], "archived", "{row}");
+}
+
+#[test]
 fn restarting_an_agent_that_waits_for_an_approval_leaves_it_paused() {
     let home = home_with_key(&tool_model(json!({"command": "echo x > made-by-the-test"})));
     let cwd = mu_testutil::tmp();
