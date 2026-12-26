@@ -237,8 +237,11 @@ while IFS= read -r line; do
       printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1","model":"claude-sonnet-5-6","usage":{"input_tokens":10000}}}}'
       printf '%s\n' '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":1000}}}'
       printf '%s\n' '{"type":"control_request","request_id":"read1","request":{"subtype":"mcp_message","server_name":"mu","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.txt"},"_meta":{"claudecode/toolUseId":"tu1"}}}}}' ;;
-    *'"request_id":"read1"'*)
+    # Only the task's tool reply: the title one-shot runs this fake too and declines the call later.
+    *'"request_id":"read1"'*'"mcp_response"'*)
       /bin/cp "$HOME"/sessions/*/*.jsonl "$HOME/running.jsonl" || exit 1
+      printf '%s\n' '{"type":"result","subtype":"success","total_cost_usd":0.02,"result":"done"}' ;;
+    *'"request_id":"read1"'*)
       printf '%s\n' '{"type":"result","subtype":"success","total_cost_usd":0.02,"result":"done"}' ;;
   esac
 done
