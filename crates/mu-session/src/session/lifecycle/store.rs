@@ -221,7 +221,8 @@ impl Store {
         write_json(&self.record_path(writer.id())?, &stored)
     }
 
-    pub(super) fn is_transient(&self, path: &Path) -> bool {
+    /// Whether `path` is marked transient (a print-run session not yet used interactively).
+    pub fn is_transient(&self, path: &Path) -> bool {
         self.stored(&SessionId(id_of(path))).is_ok_and(|s| s.is_some_and(|s| s.transient))
     }
 }
