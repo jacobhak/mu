@@ -158,20 +158,20 @@ ws_tar="$state/layers/$(printf '%s' "$main_digest_1" | tr ':' '_').tar.gz"
 deps_list=$(tar -tzf "$deps_tar")
 ws_list=$(tar -tzf "$ws_tar")
 
-prebuilt=$home/.mu-prebuilt-target
+prebuilt=$ws/target
 printf '%s\n' "$deps_list" | grep -Fq "${cargo_home#/}/registry/src/serde/lib.rs" || fail "deps layer missing registry"
 printf '%s\n' "$deps_list" | grep -Fq "${cargo_home#/}/git/db/omp/HEAD" || fail "deps layer missing git"
 printf '%s\n' "$deps_list" | grep -Fq "${prebuilt#/}/debug/build/serde/h2/out/libserde.rlib" || fail "deps layer missing third-party crate"
 printf '%s\n' "$deps_list" | grep -Fq "${prebuilt#/}/debug/build/mu" && fail "deps layer must not contain workspace crate"
 printf '%s\n' "$deps_list" | grep -Fq "${prebuilt#/}/debug/mu" && fail "deps layer must not contain workspace binary"
 
-printf '%s\n' "$ws_list" | grep -Fq "${ws#/}/target" || fail "workspace layer missing target symlink"
+tar -tvzf "$ws_tar" | grep -c '^l' >/dev/null && fail "workspace layer must not contain a symlink"
 printf '%s\n' "$ws_list" | grep -Fq "${prebuilt#/}/debug/build/mu/h1/out/libmu.rlib" || fail "workspace layer missing workspace crate"
 printf '%s\n' "$ws_list" | grep -Fq "${prebuilt#/}/debug/mu" || fail "workspace layer missing workspace binary"
 printf '%s\n' "$ws_list" | grep -Fq "${prebuilt#/}/debug/.cargo-lock" || fail "workspace layer missing dotfile"
 printf '%s\n' "$ws_list" | grep -Fq "${prebuilt#/}/debug/build/serde" && fail "workspace layer must not contain third-party crate"
 printf '%s\n' "$ws_list" | grep -Fq "${cargo_home#/}/registry" && fail "workspace layer must not contain registry"
-[ -L "$ws/target" ] || fail "expected $ws/target to become a symlink to $prebuilt"
+if [ ! -d "$ws/target" ] || [ -L "$ws/target" ]; then fail "publishing must leave $ws/target a real directory"; fi
 
 ws_base_1=$(cat "$state/layers/$(printf '%s' "$main_digest_1" | tr ':' '_').base")
 [ "$ws_base_1" = "reg.test/offload-base/mu@$deps_digest_1" ] || fail "main-$arch base ($ws_base_1) != deps-$arch ($deps_digest_1)"
@@ -220,8 +220,11 @@ if [ "$arch" = amd64 ]; then
   deps_tar_4="$state/layers/sha256_$(printf '%064x' "$deps_seq_4").tar.gz"
   ws_tar_4="$state/layers/$(printf '%s' "$main_digest_4" | tr ':' '_').tar.gz"
 
-  tar -tzf "$deps_tar_4" | grep -Fq "${prebuilt#/}/debug/build/gpui-dep/h3/out/libgpui.rlib" || fail "deps layer missing prewarmed gpui-dep"
-  tar -tzf "$ws_tar_4" | grep -Fq "${prebuilt#/}/debug/build/mu-gui" && fail "workspace layer should exclude mu-gui when prewarming GUI deps"
+  # List first: grep -q exiting early would fail tar with EPIPE under pipefail.
+  deps_list_4=$(tar -tzf "$deps_tar_4")
+  ws_list_4=$(tar -tzf "$ws_tar_4")
+  printf '%s\n' "$deps_list_4" | grep -Fq "${prebuilt#/}/debug/build/gpui-dep/h3/out/libgpui.rlib" || fail "deps layer missing prewarmed gpui-dep"
+  printf '%s\n' "$ws_list_4" | grep -Fq "${prebuilt#/}/debug/build/mu-gui" && fail "workspace layer should exclude mu-gui when prewarming GUI deps"
 
   # Warm publish with same deps_key: prewarm hook must NOT run again.
   MU_OFFLOAD_WORKSPACE_CRATES=$'mu\nmu-gui' \
@@ -231,5 +234,30 @@ if [ "$arch" = amd64 ]; then
 
   [ "$(cat "$prewarm_count")" -eq 1 ] || fail "expected prewarm hook to be skipped on deps reuse"
 fi
+
+# 5. A checkout whose target/ links elsewhere (an older image) publishes it as a real target/ in the checkout.
+: > "$log"
+mv "$ws/target" "$home/.mu-prebuilt-target"
+ln -s "$home/.mu-prebuilt-target" "$ws/target"
+mkdir -p "$home/.mu-prebuilt-target/debug/deps"
+ln "$home/.mu-prebuilt-target/debug/mu" "$home/.mu-prebuilt-target/debug/deps/mu-h5"
+printf 'version = 4\n# changed again\n' > "$ws/Cargo.lock"
+run_publish >/dev/null
+main_digest_5=$(cat "$state/tags/$(printf 'reg.test/offload-base/mu:main-%s' "$arch" | tr '/:@' '___')")
+deps_digest_5=$(cat "$state/tags/$(printf 'reg.test/offload-base/mu:deps-%s' "$arch" | tr '/:@' '___')")
+deps_tar_5="$state/layers/sha256_$(printf '%064x' $((16#${deps_digest_5#sha256:} - 1))).tar.gz"
+ws_list_5=$(tar -tvzf "$state/layers/$(printf '%s' "$main_digest_5" | tr ':' '_').tar.gz")
+printf '%s\n' "$ws_list_5" | grep -Fq " ${ws#/}/target/debug/mu" || fail "linked target/ not stored under the checkout"
+printf '%s\n' "$ws_list_5" | grep -Fq '.mu-prebuilt-target' && fail "workspace layer must not keep the link's directory"
+printf '%s\n' "$ws_list_5" | grep -q '^l' && fail "workspace layer must not contain a symlink"
+for d in target target/debug; do
+  printf '%s\n' "$ws_list_5" | grep -q "^d.* $(id -u)/$(id -g) .* ${ws#/}/$d/\$" || fail "workspace layer missing CI-owned $d/ entry"
+done
+x=$root/extract5
+mkdir -p "$x"
+tar -C "$x" -xzf "$state/layers/$(printf '%s' "$main_digest_5" | tr ':' '_').tar.gz"
+[ "$x/$ws/target/debug/mu" -ef "$x/$ws/target/debug/deps/mu-h5" ] || fail "hardlink not restored under the checkout"
+deps_list_5=$(tar -tzf "$deps_tar_5")
+printf '%s\n' "$deps_list_5" | grep -Fq "${ws#/}/target/debug/build/serde/h2/out/libserde.rlib" || fail "linked target/ deps not stored under the checkout"
 
 echo "publish-offload-base.test.sh: ok"

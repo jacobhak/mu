@@ -97,7 +97,7 @@ base=$REGISTRY/arc-mu-runner$suffix@$("$crane" digest "$REGISTRY/arc-mu-runner$s
 
 deps_key=$(
   {
-    printf 'v2\ngui=%s\n%s\n%s\n%s\n' "$prewarm_gui" "$base" "$GITHUB_WORKSPACE" "$HOME/.mu-prebuilt-target"
+    printf 'v3\ngui=%s\n%s\n%s\n' "$prewarm_gui" "$base" "$GITHUB_WORKSPACE"
     git -C "$GITHUB_WORKSPACE" ls-files '*Cargo.toml' '*Cargo.lock' rust-toolchain.toml .cargo/config.toml | LC_ALL=C sort | while IFS= read -r f; do
       [ -f "$GITHUB_WORKSPACE/$f" ] || continue
       printf '%s %s\n' "$f" "$(sha256_file "$GITHUB_WORKSPACE/$f")"
@@ -142,15 +142,18 @@ is_ws_crate() {
   printf '%s\n' "$ws_crates" | grep -Fqx "$name"
 }
 
-# Store target/ outside $GITHUB_WORKSPACE and symlink $GITHUB_WORKSPACE/target to it so
-# actions/checkout@v4 only removes the symlink (0 s) instead of forcing an overlayfs copy-up
-# when stashing target/. offload jobs keep using $GITHUB_WORKSPACE/target through the symlink.
-prebuilt_target=$HOME/.mu-prebuilt-target
+# target/ goes into the image as a real directory at the checkout path: offload refuses to fetch artifacts
+# through a symlink. A checkout from an older image may still link it elsewhere; the layers then store the
+# link's directory under the checkout path (tar --transform below).
 ws_target=$GITHUB_WORKSPACE/target
-if [ -d "$ws_target" ] && [ ! -L "$ws_target" ]; then
-  rm -rf "$prebuilt_target"
-  mv "$ws_target" "$prebuilt_target"
-  ln -s "$prebuilt_target" "$ws_target"
+target_dir=$ws_target
+[ ! -L "$ws_target" ] || target_dir=$(readlink -f "$ws_target")
+transform=()
+if [ "$target_dir" != "$ws_target" ]; then
+  case "$target_dir$ws_target" in *'|'*) echo "publish-offload-base: '|' in $target_dir or $ws_target" >&2; exit 1 ;; esac
+  from=$(printf '%s' "${target_dir#/}" | sed 's/[][\\.*^$]/\\&/g')
+  to=$(printf '%s' "${ws_target#/}" | sed 's/[\\&]/\\&/g')
+  transform=(--transform "s|^$from|$to|")
 fi
 
 # Partition target/, registry/ and git/ into two disjoint layers: deps vs workspace.
@@ -159,9 +162,7 @@ ws_paths=()
 for p in "$cargo_home/registry" "$cargo_home/git"; do
   [ -d "$p" ] && deps_paths+=("${p#/}")
 done
-target_dir=$prebuilt_target
 if [ -d "$target_dir" ]; then
-  [ -L "$ws_target" ] && ws_paths+=("${ws_target#/}")
   [ -e "$target_dir/CACHEDIR.TAG" ] && deps_paths+=("${target_dir#/}/CACHEDIR.TAG")
   while IFS= read -r -d '' entry; do
     base_name=$(basename "$entry")
@@ -212,7 +213,7 @@ pack_layer() {
   local out=$1
   shift
   tar -C / --owner="$(id -u)" --group="$(id -g)" --numeric-owner \
-    -I "${compress[*]}" -cf "$out" \
+    -I "${compress[*]}" -cf "$out" ${transform[@]+"${transform[@]}"} \
     --no-recursion ${dirs[@]+"${dirs[@]}"} --recursion "$@"
   du -h "$out"
 }

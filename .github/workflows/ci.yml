@@ -23,28 +23,23 @@ jobs:
       # arc-mu prefers 6-core build-1 (falling back to 4-core NUCs) with no CPU limit.
       CARGO_BUILD_JOBS: 4
     steps:
-      # offload-base stores target/ at $HOME/.mu-prebuilt-target (outside $GITHUB_WORKSPACE) so
-      # actions/checkout@v4 only deletes the symlink instead of forcing an overlayfs copy-up.
-      # Fallback stash handles pre-v2 images whose target/ is still a real directory in the checkout.
-      - name: stash prebuilt target
+      # offload-base ships the pre-built target/ in the checkout. actions/checkout@v4 wipes a checkout without
+      # .git/ (even with clean: false), and moving target/ aside is an overlayfs copy-up of all of it, so give
+      # checkout an empty repository with its remote URL to reuse instead.
+      - name: keep prebuilt target
         run: |
-          if [ ! -d "$HOME/.mu-prebuilt-target" ] && [ -d target ] && [ ! -L target ]; then
-            if [ "${{ github.event_name }}" != "push" ] || [ "$(du -sk target | cut -f1)" -lt 6291456 ]; then
-              mv target "$RUNNER_TEMP/prebuilt-target"
-            fi
+          if [ -e target ] && [ ! -d .git ]; then
+            git init -q && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-      - name: restore prebuilt target
+          clean: false
+      # On pushes to main, start over once target/ grows past 6 GiB to bound stale hashes.
+      - name: bound prebuilt target
+        if: github.event_name == 'push'
         run: |
-          if [ -d "$HOME/.mu-prebuilt-target" ]; then
-            if [ "${{ github.event_name }}" != "push" ] || [ "$(du -sk "$HOME/.mu-prebuilt-target" | cut -f1)" -lt 6291456 ]; then
-              ln -sfn "$HOME/.mu-prebuilt-target" target
-            fi
-          elif [ -d "$RUNNER_TEMP/prebuilt-target" ]; then
-            mv "$RUNNER_TEMP/prebuilt-target" target
-          fi
+          if [ -e target ] && [ "$(du -skL target | cut -f1)" -ge 6291456 ]; then rm -rf target; fi
       - name: check changed paths
         if: github.event_name == 'pull_request'
         id: paths
@@ -85,21 +80,17 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 4
     steps:
-      - name: stash prebuilt target
+      - name: keep prebuilt target
         run: |
-          if [ ! -d "$HOME/.mu-prebuilt-target" ] && [ -d target ] && [ ! -L target ] && [ "$(du -sk target | cut -f1)" -lt 6291456 ]; then
-            mv target "$RUNNER_TEMP/prebuilt-target"
+          if [ -e target ] && [ ! -d .git ]; then
+            git init -q && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           fi
       - uses: actions/checkout@v4
-      - name: restore prebuilt target
+        with:
+          clean: false
+      - name: bound prebuilt target
         run: |
-          if [ -d "$HOME/.mu-prebuilt-target" ]; then
-            if [ "$(du -sk "$HOME/.mu-prebuilt-target" | cut -f1)" -lt 6291456 ]; then
-              ln -sfn "$HOME/.mu-prebuilt-target" target
-            fi
-          elif [ -d "$RUNNER_TEMP/prebuilt-target" ]; then
-            mv "$RUNNER_TEMP/prebuilt-target" target
-          fi
+          if [ -e target ] && [ "$(du -skL target | cut -f1)" -ge 6291456 ]; then rm -rf target; fi
       - run: rustup toolchain install && rustup component add rustfmt clippy rustc-codegen-cranelift-preview
       - run: scripts/ci-checks.sh
       - name: publish offload base
@@ -144,21 +135,15 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 4
     steps:
-      - name: stash prebuilt target
+      - name: keep prebuilt target
         run: |
-          if [ ! -d "$HOME/.mu-prebuilt-target" ] && [ -d target ] && [ ! -L target ]; then
-            mv target "$RUNNER_TEMP/prebuilt-target"
+          if [ -e target ] && [ ! -d .git ]; then
+            git init -q && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-      - name: restore prebuilt target
-        run: |
-          if [ -d "$HOME/.mu-prebuilt-target" ]; then
-            ln -sfn "$HOME/.mu-prebuilt-target" target
-          elif [ -d "$RUNNER_TEMP/prebuilt-target" ]; then
-            mv "$RUNNER_TEMP/prebuilt-target" target
-          fi
+          clean: false
       - name: check changed paths
         id: paths
         run: |
