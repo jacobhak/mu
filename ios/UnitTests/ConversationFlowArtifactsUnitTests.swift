@@ -375,4 +375,108 @@ final class ConversationFlowArtifactsUnitTests: SampleUnitTestCase {
             pane.smokeRows.contains { $0.text.contains("Earlier ledger answer 1:") }
         }, "older history page was not preloaded ahead of the reader")
     }
+
+    func testFourBackgroundJobsStayCompact() throws {
+        let (_, pane) = try openSampleAgent("background-checks")
+        let table = try XCTUnwrap(findView(id: "transcript", in: pane.view) as? UITableView)
+        let summary = try XCTUnwrap(scrollTable(table) { self.findButton(id: "backgroundJobsToggle", in: table) })
+        let reply = try XCTUnwrap(findTextView(containing: "You can review the release notes", in: table))
+        XCTAssertEqual(summary.accessibilityLabel, "Background jobs · 4 running")
+        XCTAssertEqual(summary.accessibilityValue, "collapsed")
+        XCTAssertLessThanOrEqual(frameInWindow(summary).height, 52)
+        XCTAssertGreaterThan(frameInWindow(reply).width, 160, "The reply needs enough room to render its text")
+        XCTAssertTrue(findViews(id: "liveJobToggle", in: table).isEmpty)
+        XCTAssertNil(findView(id: "transcriptJobOutput", in: table))
+
+        tap(summary)
+        XCTAssertTrue(waitUntil(timeout: 5) {
+            self.findViews(id: "liveJobToggle", in: table).count == 4
+                && self.findButton(id: "backgroundJobsToggle", in: table)?.accessibilityValue == "expanded"
+        })
+        let summaryExpanded = try XCTUnwrap(findButton(id: "backgroundJobsToggle", in: table))
+        XCTAssertEqual(summaryExpanded.accessibilityValue, "expanded")
+        let jobs = findViews(id: "liveJobToggle", in: table)
+            .compactMap { $0 as? UIButton }
+            .sorted { frameInWindow($0).minY < frameInWindow($1).minY }
+        XCTAssertEqual(jobs.count, 4)
+        for (i, job) in jobs.enumerated() {
+            XCTAssertEqual(job.accessibilityLabel, "bg_\(41 + i) · Running")
+            XCTAssertEqual(job.accessibilityValue, "collapsed")
+            XCTAssertLessThanOrEqual(frameInWindow(job).height, 52)
+            if i > 0 {
+                XCTAssertLessThanOrEqual(frameInWindow(job).minY - frameInWindow(jobs[i - 1]).minY, 54)
+            }
+        }
+        XCTAssertNil(findView(id: "transcriptJobOutput", in: table))
+
+        let first = try XCTUnwrap(jobs.first { $0.accessibilityLabel?.hasPrefix("bg_41") == true })
+        tap(first)
+        XCTAssertTrue(waitUntil(timeout: 5) { self.findView(id: "transcriptJobOutput", in: table) != nil })
+        let output = try XCTUnwrap(findView(id: "transcriptJobOutput", in: table) as? UITextView)
+        let retained = output.text ?? ""
+        XCTAssertTrue(retained.contains("$ cargo test --workspace --locked --all-features"))
+        XCTAssertTrue(retained.contains("Resolving test targets"))
+        XCTAssertTrue(retained.contains("Processing targets"))
+
+        tap(try XCTUnwrap(findButton(id: "backgroundJobsToggle", in: table)))
+        XCTAssertTrue(findViews(id: "liveJobToggle", in: table).isEmpty)
+        XCTAssertNil(findView(id: "transcriptJobOutput", in: table))
+
+        tap(try XCTUnwrap(findButton(id: "backgroundJobsToggle", in: table)))
+        let firstAgain = try XCTUnwrap(findViews(id: "liveJobToggle", in: table)
+            .compactMap { $0 as? UIButton }
+            .first { $0.accessibilityLabel?.hasPrefix("bg_41") == true })
+        let secondAgain = try XCTUnwrap(findViews(id: "liveJobToggle", in: table)
+            .compactMap { $0 as? UIButton }
+            .first { $0.accessibilityLabel?.hasPrefix("bg_42") == true })
+        XCTAssertEqual(firstAgain.accessibilityValue, "expanded", "Folding the group reset the individual job")
+        XCTAssertEqual(secondAgain.accessibilityValue, "collapsed")
+
+        tap(firstAgain)
+        XCTAssertNil(findView(id: "transcriptJobOutput", in: table))
+        tap(try XCTUnwrap(findButton(id: "backgroundJobsToggle", in: table)))
+
+        pane.smokeCompose("Full send")
+        tap(try XCTUnwrap(findButton(id: "send", in: pane.view)))
+        XCTAssertTrue(waitUntil(timeout: 10) {
+            pane.smokeRows.contains { $0.text.contains("Noted:") }
+        })
+    }
+
+    func testSubagentsCollapseIntoGroup() throws {
+        let (_, pane) = try openSampleAgent("work-inspection")
+        let table = try XCTUnwrap(findView(id: "transcript", in: pane.view) as? UITableView)
+        let summary = try XCTUnwrap(scrollTable(table) { self.findButton(id: "subagentsToggle", in: table) })
+        XCTAssertEqual(summary.accessibilityLabel, "Subagents · 2 running")
+        XCTAssertEqual(summary.accessibilityValue, "collapsed")
+        XCTAssertLessThanOrEqual(frameInWindow(summary).height, 52)
+        XCTAssertTrue(findViews(id: "liveJobToggle", in: table).isEmpty)
+        XCTAssertNil(findView(id: "transcriptJobOutput", in: table))
+
+        tap(summary)
+        XCTAssertTrue(waitUntil(timeout: 5) {
+            self.findViews(id: "liveJobToggle", in: table).count == 2
+                && self.findButton(id: "subagentsToggle", in: table)?.accessibilityValue == "expanded"
+        })
+        let jobs = findViews(id: "liveJobToggle", in: table).compactMap { $0 as? UIButton }
+        XCTAssertEqual(jobs.count, 2)
+        for job in jobs {
+            XCTAssertEqual(job.accessibilityValue, "collapsed")
+            XCTAssertLessThanOrEqual(frameInWindow(job).height, 52)
+        }
+        XCTAssertNil(findView(id: "transcriptJobOutput", in: table))
+
+        let second = try XCTUnwrap(jobs.first { $0.accessibilityLabel?.hasPrefix("ClientPhase") == true })
+        tap(second)
+        XCTAssertTrue(waitUntil(timeout: 5) { self.findView(id: "transcriptJobOutput", in: table) != nil })
+        let output = try XCTUnwrap(findView(id: "transcriptJobOutput", in: table) as? UITextView)
+        XCTAssertTrue((output.text ?? "").contains("bash offload run --help"))
+
+        tap(try XCTUnwrap(findButton(id: "subagentsToggle", in: table)))
+        XCTAssertTrue(waitUntil(timeout: 5) {
+            self.findViews(id: "liveJobToggle", in: table).isEmpty
+                && self.findButton(id: "subagentsToggle", in: table)?.accessibilityValue == "collapsed"
+        })
+        XCTAssertNil(findView(id: "transcriptJobOutput", in: table))
+    }
 }

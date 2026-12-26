@@ -78,4 +78,20 @@ final class LayoutUnitTests: SampleUnitTestCase {
         let input = try XCTUnwrap(findView(id: "input", in: pane.view))
         XCTAssertGreaterThanOrEqual(frameInWindow(stop).minY, frameInWindow(input).maxY - 1)
     }
+
+    func testAccessibleTextExpandsRows() throws {
+        let list = try openSampleWorkspace(width: 834, height: 1194)
+        func rowHeight(for category: UIContentSizeCategory) throws -> CGFloat {
+            window.traitOverrides.preferredContentSizeCategory = category
+            list.tableView.reloadData()
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+            pump(0.05)
+            let cell = try XCTUnwrap(findView(id: "agent-notes-sync", in: list.tableView))
+            return frameInWindow(cell).height
+        }
+        let defaultHeight = try rowHeight(for: .large)
+        let largeHeight = try rowHeight(for: .accessibilityLarge)
+        XCTAssertGreaterThan(largeHeight, defaultHeight)
+    }
 }

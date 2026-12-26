@@ -45,11 +45,23 @@ mkdir -p "$out/lib" "$out/generated"
 cp "target/$target/$profile/libmu_ios_spike.a" "$out/lib/"
 lib_sha=$(shasum -a 256 "$out/lib/libmu_ios_spike.a" | awk '{print $1}')
 if [[ ! -f "$out/generated/module.modulemap" ]] || [[ "$(cat "$out/generated/.lib.sha256" 2>/dev/null || true)" != "$lib_sha" ]]; then
-    rm -rf "${out:?}/generated"
-    mkdir -p "$out/generated"
+    gen_tmp="$out/generated.tmp"
+    rm -rf "$gen_tmp"
+    mkdir -p "$gen_tmp" "$out/generated"
     cargo run --quiet --locked --features bindgen --bin uniffi-bindgen -- \
-        generate --library "$out/lib/libmu_ios_spike.a" --language swift --out-dir "$out/generated"
-    cp "$out/generated/mu_ios_spikeFFI.modulemap" "$out/generated/module.modulemap"
+        generate --library "$out/lib/libmu_ios_spike.a" --language swift --out-dir "$gen_tmp"
+    cp "$gen_tmp/mu_ios_spikeFFI.modulemap" "$gen_tmp/module.modulemap"
+    for f in "$gen_tmp"/*; do
+        name=$(basename "$f")
+        if ! cmp -s "$f" "$out/generated/$name"; then
+            cp "$f" "$out/generated/$name"
+        fi
+    done
+    for f in "$out/generated"/*; do
+        name=$(basename "$f")
+        [[ -e "$gen_tmp/$name" ]] || rm -f "$f"
+    done
+    rm -rf "$gen_tmp"
     printf '%s\n' "$lib_sha" > "$out/generated/.lib.sha256"
 fi
 if [[ $no_app -eq 1 ]]; then exit 0; fi

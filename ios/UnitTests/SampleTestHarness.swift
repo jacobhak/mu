@@ -24,14 +24,14 @@ class SampleUnitTestCase: XCTestCase {
     override func tearDown() {
         if let presented = nav?.presentedViewController {
             presented.dismiss(animated: false)
-            pump(0.05)
+            pump(0.01)
         }
         window?.rootViewController = nil
         window?.isHidden = true
         window = nil
         nav = nil
         AppModel.shared.leaveSample()
-        pump(0.05)
+        pump(0.01)
         super.tearDown()
     }
 
@@ -39,10 +39,10 @@ class SampleUnitTestCase: XCTestCase {
         window.frame = CGRect(x: 0, y: 0, width: width, height: height)
         window.setNeedsLayout()
         window.layoutIfNeeded()
-        pump(0.05)
+        pump(0.01)
     }
 
-    func pump(_ seconds: TimeInterval = 0.02) {
+    func pump(_ seconds: TimeInterval = 0.01) {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
     }
 
@@ -52,7 +52,7 @@ class SampleUnitTestCase: XCTestCase {
         while Date() < deadline {
             window?.layoutIfNeeded()
             if condition() { return true }
-            pump(0.02)
+            pump(0.005)
         }
         window?.layoutIfNeeded()
         return condition()
@@ -70,7 +70,7 @@ class SampleUnitTestCase: XCTestCase {
         window.makeKeyAndVisible()
         window.layoutIfNeeded()
         XCTAssertTrue(waitUntil(timeout: 10) { !list.smokeListed.isEmpty }, "Sample agents did not load")
-        pump(0.05)
+        pump(0.01)
         return list
     }
 
@@ -80,7 +80,8 @@ class SampleUnitTestCase: XCTestCase {
         var found: SessionViewController?
         XCTAssertTrue(waitUntil(timeout: 15) {
             let workspace = self.nav.viewControllers.compactMap { $0 as? WorkspaceViewController }.last
-            if let pane = workspace?.smokePane(id), let snap = pane.smokeSnapshot, snap.ready, !snap.rows.isEmpty {
+            if let pane = workspace?.smokePane(id), let snap = pane.smokeSnapshot, snap.ready,
+               !snap.rows.isEmpty || !snap.jobDetails.isEmpty {
                 found = pane
                 return true
             }
@@ -88,7 +89,7 @@ class SampleUnitTestCase: XCTestCase {
         }, "Sample agent \(id) did not become ready")
         let pane = try XCTUnwrap(found)
         window.layoutIfNeeded()
-        pump(0.05)
+        pump(0.01)
         return (list, pane)
     }
 
@@ -172,7 +173,7 @@ class SampleUnitTestCase: XCTestCase {
         waitForTransitions()
         XCTAssertTrue(control.isEnabled && !control.isHidden, "Control \(control.accessibilityIdentifier ?? String(describing: type(of: control))) is not enabled/visible", file: file, line: line)
         control.sendActions(for: .touchUpInside)
-        pump(0.05)
+        pump(0.01)
         waitForTransitions()
     }
 
