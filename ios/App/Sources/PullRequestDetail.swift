@@ -77,6 +77,7 @@ final class PullRequestDetailController: PullRequestFormController {
         if !found.requestedReviewers.isEmpty {
             top.append(AccountsFormRow(title: "Requested reviewers", value: found.requestedReviewers.joined(separator: ", "), identifier: "prReviewers"))
         }
+        if !found.body.isEmpty { decorations["prBody"] = PrDecor(markdown: found.body) }
         top.append(AccountsFormRow(title: "Description", value: found.body.isEmpty ? "No description" : found.body, identifier: "prBody"))
         if let omitted = found.omitted {
             top.append(AccountsFormRow(title: omitted, identifier: "prOmitted", warning: true))
@@ -167,20 +168,23 @@ final class PullRequestDetailController: PullRequestFormController {
                 let count = seen[review.author, default: 0]
                 seen[review.author] = count + 1
                 let id = count == 0 ? "prReview-\(review.author)" : "prReview-\(review.author)-\(count)"
-                var lines = [[Self.verdictPart(review.verdict), PrPart(prRelative(review.submittedAt))]]
-                if !review.body.isEmpty { lines.append([PrPart(review.body)]) }
-                decorations[id] = PrDecor(lines: lines)
+                let header = [[Self.verdictPart(review.verdict), PrPart(prRelative(review.submittedAt))]]
+                var plain = header
+                if !review.body.isEmpty { plain.append([PrPart(review.body)]) }
+                decorations[id] = PrDecor(lines: header, markdown: review.body.isEmpty ? nil : review.body)
                 var dismiss: (() -> Void)?
                 if canManage, review.dismissible { dismiss = { [weak self] in self?.dismissReview(found, review) } }
-                return AccountsFormRow(title: review.author, value: prPlain(lines), identifier: id,
+                return AccountsFormRow(title: review.author, value: prPlain(plain), identifier: id,
                                        kind: dismiss == nil ? .info : .disclosure, select: dismiss)
             }, footer: canManage && found.reviews.contains(where: \.dismissible) ? "Tap a review to dismiss it." : nil))
         }
 
         if !found.pending.isEmpty {
             var rows = found.pending.map { comment in
-                AccountsFormRow(title: "\(comment.path):\(comment.line)", value: comment.body, identifier: "prPending-\(comment.id)",
-                                kind: canManage ? .disclosure : .info, select: canManage ? { [weak self] in
+                let id = "prPending-\(comment.id)"
+                if !comment.body.isEmpty { decorations[id] = PrDecor(markdown: comment.body) }
+                return AccountsFormRow(title: "\(comment.path):\(comment.line)", value: comment.body, identifier: id,
+                                       kind: canManage ? .disclosure : .info, select: canManage ? { [weak self] in
                     self?.pendingActions(found, comment)
                 } : nil)
             }
@@ -193,9 +197,11 @@ final class PullRequestDetailController: PullRequestFormController {
 
         if !found.comments.isEmpty {
             sections.append(AccountsFormSection(title: "Conversation", rows: found.comments.map { comment in
+                let id = "prComment-\(comment.id)"
+                if !comment.body.isEmpty { decorations[id] = PrDecor(markdown: comment.body) }
                 let select = canManage ? commentSelect(found, comment) : nil
                 return AccountsFormRow(title: "\(comment.author) · \(prRelative(comment.createdAt))", value: comment.body,
-                                       identifier: "prComment-\(comment.id)", kind: select == nil ? .info : .disclosure, select: select)
+                                       identifier: id, kind: select == nil ? .info : .disclosure, select: select)
             }))
         }
 

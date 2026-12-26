@@ -24,6 +24,39 @@ final class TranscriptContentUITests: XCTestCase {
         shot("reply-word-3")
     }
 
+    func testPullRequestDescriptionRendersMarkdown() {
+        app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
+        app.launch()
+        let chip = app.buttons["sessionPrChip"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 20), app.debugDescription)
+        shot("pr-1")
+        chip.tap()
+
+        let detail = app.tables["pullRequestDetail"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 15), app.debugDescription)
+        let bodyCell = detail.cells["prBody"]
+        XCTAssertTrue(bodyCell.waitForExistence(timeout: 15), detail.debugDescription)
+        let bodyView = bodyCell.textViews.firstMatch
+        XCTAssertTrue(bodyView.waitForExistence(timeout: 5), bodyCell.debugDescription)
+        let bodyText = bodyView.value as? String ?? ""
+        XCTAssertTrue(bodyText.contains("Summary"), bodyText)
+        XCTAssertTrue(bodyText.contains("Cursor paging"), bodyText)
+        XCTAssertTrue(bodyText.contains("let page = orders.list(cursor, limit)?;"), bodyText)
+        XCTAssertFalse(bodyText.contains("## Summary"), bodyText)
+        XCTAssertFalse(bodyText.contains("**Cursor paging**"), bodyText)
+        XCTAssertFalse(bodyText.contains("```rust"), bodyText)
+        shot("pr-2")
+
+        let commentCell = detail.cells["prComment-IC_1"]
+        reveal(commentCell, in: detail)
+        let commentView = commentCell.textViews.firstMatch
+        XCTAssertTrue(commentView.waitForExistence(timeout: 5), commentCell.debugDescription)
+        let commentText = commentView.value as? String ?? ""
+        XCTAssertTrue(commentText.contains("(created_at, id)"), commentText)
+        XCTAssertFalse(commentText.contains("`(created_at, id)`"), commentText)
+        shot("pr-3")
+    }
+
     private func open() -> XCUIElement {
         app.launchArguments = ["-MuSampleAgent", "release-docs", "-mu.device.foldDepth", "0"]
         app.launch()

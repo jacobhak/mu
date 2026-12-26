@@ -336,6 +336,18 @@ enum Markdown {
             guard !dashes.isEmpty, dashes.allSatisfy({ $0 == "-" }) else { return nil }
             alignments.append(left && right ? .center : right ? .right : left ? .left : .natural)
         }
+        let maxCells = 400
+        guard alignments.count <= maxCells else { return nil }
+        var rawRows = [header]
+        var end = start + 2
+        while end < lines.count {
+            let trimmed = lines[end].trimmingCharacters(in: .whitespaces)
+            guard fence(trimmed) == nil, heading(trimmed) == nil, listItem(trimmed) == nil, !trimmed.hasPrefix(">"),
+                  let values = cells(trimmed) else { break }
+            rawRows.append(values)
+            if rawRows.count * alignments.count > maxCells { return nil }
+            end += 1
+        }
         let body = MobileStyle.body
         func row(_ values: [String], font: UIFont) -> [NSAttributedString] {
             alignments.indices.map { column in
@@ -346,14 +358,9 @@ enum Markdown {
                 return NSAttributedString(attributedString: value)
             }
         }
-        var rows = [row(header, font: bold(body))]
-        var end = start + 2
-        while end < lines.count {
-            let trimmed = lines[end].trimmingCharacters(in: .whitespaces)
-            guard fence(trimmed) == nil, heading(trimmed) == nil, listItem(trimmed) == nil, !trimmed.hasPrefix(">"),
-                  let values = cells(trimmed) else { break }
+        var rows = [row(rawRows[0], font: bold(body))]
+        for values in rawRows.dropFirst() {
             rows.append(row(values, font: body))
-            end += 1
         }
         return (rows, end)
     }
