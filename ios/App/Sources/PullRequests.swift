@@ -23,6 +23,7 @@ struct PrDecor {
     var symbol: String?
     var color: UIColor = .themeSecondaryLabel
     var lines: [[PrPart]]?
+    var markdown: String?
 }
 
 func prPlain(_ lines: [[PrPart]]) -> String {
@@ -81,11 +82,15 @@ func prReviewPart(_ review: PrReviewState) -> PrPart {
     }
 }
 
-/// Rows whose symbols and coloured status lines come from `decor`, keyed by row identifier.
+/// Rows whose symbols, coloured status lines and markdown bodies come from `decor`, keyed by row identifier.
 class PullRequestFormController: AccountsFormController {
     var decor: [String: PrDecor] = [:]
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let row = sections[indexPath.section].rows[indexPath.row]
+        if let found = decor[row.identifier], let markdown = found.markdown {
+            return PullRequestMarkdownCell(row: row, decor: found, markdown: markdown)
+        }
         let cell = super.tableView(tableView, cellForRowAt: indexPath)
         guard let id = cell.accessibilityIdentifier, let found = decor[id],
               var content = cell.contentConfiguration as? UIListContentConfiguration else { return cell }
@@ -96,6 +101,158 @@ class PullRequestFormController: AccountsFormController {
         if let lines = found.lines { content.secondaryAttributedText = prAttributed(lines) }
         cell.contentConfiguration = content
         return cell
+    }
+}
+
+private final class PullRequestMarkdownCell: UITableViewCell {
+    private let markdown: String
+    private let lines: [[PrPart]]?
+    private let interactive: Bool
+    private let titleLabel = UILabel.themed()
+    private let metaLabel = UILabel.themed()
+    private let bodyStack = UIStackView()
+    private var textViews: [UITextView] = []
+    private var blockFills: [UIView] = []
+
+    init(row: AccountsFormRow, decor: PrDecor, markdown: String) {
+        self.markdown = markdown
+        self.lines = decor.lines
+        self.interactive = row.select == nil
+        super.init(style: .default, reuseIdentifier: nil)
+        accessibilityIdentifier = row.identifier
+        if case .disclosure = row.kind { accessoryType = .disclosureIndicator }
+        selectionStyle = row.select == nil ? .none : .default
+
+        let outer = UIStackView()
+        outer.axis = .vertical
+        outer.spacing = 6
+        outer.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(outer)
+
+        if !row.title.isEmpty {
+            titleLabel.text = row.title
+            titleLabel.textColor = .themeSecondaryLabel
+            titleLabel.adjustsFontForContentSizeCategory = true
+            titleLabel.numberOfLines = 0
+            outer.addArrangedSubview(titleLabel)
+        }
+        if lines != nil {
+            metaLabel.numberOfLines = 0
+            metaLabel.adjustsFontForContentSizeCategory = true
+            outer.addArrangedSubview(metaLabel)
+        }
+        bodyStack.axis = .vertical
+        bodyStack.spacing = 10
+        outer.addArrangedSubview(bodyStack)
+
+        let margins = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            outer.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
+            outer.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
+            outer.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
+            outer.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -12),
+        ])
+
+        render()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (cell: PullRequestMarkdownCell, _) in
+            cell.render()
+            cell.setNeedsLayout()
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func render() {
+        titleLabel.font = MobileStyle.font(15, weight: .semibold)
+        if let lines { metaLabel.attributedText = prAttributed(lines) }
+        for view in bodyStack.arrangedSubviews {
+            bodyStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        textViews.removeAll()
+
+        func makeTextView(_ value: NSAttributedString) -> UITextView {
+            let view: UITextView
+            if interactive {
+                view = messageTextView()
+            } else {
+                let linkView = LinkOnlyTextView()
+                linkView.textColor = .themeLabel
+                linkView.isEditable = false
+                linkView.isSelectable = true
+                linkView.isScrollEnabled = false
+                linkView.backgroundColor = .clear
+                linkView.textContainerInset = .zero
+                linkView.textContainer.lineFragmentPadding = 0
+                linkView.adjustsFontForContentSizeCategory = true
+                linkView.dataDetectorTypes = .link
+                linkView.linkTextAttributes = [.foregroundColor: UIColor.tintColor]
+                view = linkView
+            }
+            view.attributedText = value
+            SyntaxHighlighter.highlightCodeBlocks(in: view)
+            return view
+        }
+
+        for part in Markdown.parts(markdown) {
+            switch part {
+            case .text(let value):
+                let view = makeTextView(value)
+                textViews.append(view)
+                bodyStack.addArrangedSubview(view)
+            case .table(let rows):
+                bodyStack.addArrangedSubview(MarkdownGrid(rows, makeCell: makeTextView))
+            }
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        var used = 0
+        for textView in textViews where !textView.isHidden {
+            drawBlocks(in: textView, used: &used)
+        }
+        while blockFills.count > used { blockFills.removeLast().removeFromSuperview() }
+    }
+
+    private func drawBlocks(in body: UITextView, used: inout Int) {
+        let text = body.textStorage
+        text.enumerateAttribute(.markdownBlock, in: NSRange(location: 0, length: text.length)) { [self] kind, range, _ in
+            guard range.length > 0, let kind = kind as? String,
+                  let start = body.position(from: body.beginningOfDocument, offset: range.location),
+                  let end = body.position(from: start, offset: range.length - 1) else { return }
+            let first = body.caretRect(for: start)
+            let last = body.caretRect(for: end)
+            let alert = Markdown.Alert(rawValue: kind)
+            let bar = kind == "quote" || alert != nil
+            let rect = CGRect(x: 0, y: first.minY - 3, width: bar ? 3 : body.bounds.width, height: last.maxY - first.minY + 6)
+            if used == blockFills.count {
+                let fill = UIView()
+                fill.isUserInteractionEnabled = false
+                contentView.insertSubview(fill, at: 0)
+                blockFills.append(fill)
+            }
+            let fill = blockFills[used]
+            fill.frame = body.convert(rect, to: contentView)
+            fill.backgroundColor = alert?.color ?? (bar ? .themeSeparator : .themeFill)
+            fill.layer.cornerRadius = bar ? 1.5 : 6
+            used += 1
+        }
+    }
+}
+
+private final class LinkOnlyTextView: UITextView {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard super.point(inside: point, with: event),
+              let position = closestPosition(to: point),
+              let range = tokenizer.rangeEnclosingPosition(position, with: .character, inDirection: .layout(.left))
+                ?? tokenizer.rangeEnclosingPosition(position, with: .character, inDirection: .layout(.right)) else {
+            return false
+        }
+        let offset = offset(from: beginningOfDocument, to: range.start)
+        guard offset >= 0, offset < attributedText.length,
+              attributedText.attribute(.link, at: offset, effectiveRange: nil) != nil else { return false }
+        return firstRect(for: range).insetBy(dx: -4, dy: -4).contains(point)
     }
 }
 

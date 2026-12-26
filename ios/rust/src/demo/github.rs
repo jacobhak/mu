@@ -97,7 +97,7 @@ fn pr_review_requested() -> Value {
         "mira",
         json!({
             "last_review_commit": "9f8e7d6c5b4a",
-            "body": "Replaces offset paging on `/orders` with an opaque cursor, so a page no longer skips rows inserted while a client is reading.\n\nCloses #301.",
+            "body": "## Summary\n- **Cursor paging** on `/orders` (`src/orders/list.rs`): replaces offset paging with an opaque `(created_at, id)` cursor so pages never skip inserted rows.\n- **Backwards compatibility**: falls back to the first page when `cursor` is omitted.\n\n```rust\nlet page = orders.list(cursor, limit)?;\n```\n\nCloses #301.",
             "created_at": "2026-12-18T09:12:00Z", "labels": [{"name": "api", "color": "0e8a16"}],
             "additions": 25, "deletions": 7, "changed_files": 3,
             "checks": [
