@@ -139,6 +139,7 @@ lifetime = "session"  # MCP server processes: "session", "idle:10m" or "call"
 [task]                # a subagent's soft request budget: cross it and it is told to wrap up, at 1.5x it is stopped and asked for what it has, and five requests later the run ends; 0 turns the guard off
 soft_request_budget = 200  # a scout is capped at 100 however high this is
 budget_notice = true       # the wrap-up notice at the budget
+running_notice = "30m"     # how often to update the parent on running background subagents; "off" disables notices
 prompt_cache_fanout = false  # OpenAI GPT-5.6+ with an API key: subagents with a matching cache prefix wait for the first request to produce output before sending theirs
 # agent_mcp = { task = ["linear"] }  # per agent name, replaces the agent file's `mcp:` or the built-in default; scouts default to none (custom-agents.md#mcp-servers)
 

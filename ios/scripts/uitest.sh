@@ -72,10 +72,33 @@ else
     done
 fi
 
+# macOS has flock(2) but no flock command. The shell keeps the descriptor open through cleanup.
+try_lock() {
+    perl -MFcntl=:flock -e 'open my $lock, ">&=", shift or die $!; exit !flock($lock, LOCK_EX | LOCK_NB)' "$1"
+}
+mkdir -p "$(dirname "$out")"
+exec 8>>"$out.lock"
+if ! try_lock 8; then
+    echo "Cannot lock $out; set MU_UITEST_OUT for a concurrent run" >&2
+    exit 1
+fi
 rm -rf "$out"
 mkdir -p "$out"
-if [[ ${MU_UITEST_REUSE_SIM:-0} == 1 ]]; then
-    sim_name=${MU_UITEST_SIM_NAME:-"mu-ios-uitest-${device// /-}"}
+reuse=0
+if [[ ${MU_UITEST_REUSE_SIM:-1} == 1 ]]; then
+    # Parallel workers clone the template without booting it to uninstall the app.
+    sim_name="mu-ios-uitest-${device// /-}"
+    if [[ ${MU_UITEST_PARALLEL:-0} -gt 1 ]]; then sim_name+=-template; fi
+    sim_name=${MU_UITEST_SIM_NAME:-$sim_name}
+    mkdir -p "$HOME/Library/Caches/mu-uitest"
+    exec 9>>"$HOME/Library/Caches/mu-uitest/${sim_name//\//-}.lock"
+    if try_lock 9; then
+        reuse=1
+    else
+        echo "$sim_name is in use; using a temporary simulator" >&2
+    fi
+fi
+if [[ $reuse == 1 ]]; then
     udid=$(xcrun simctl list devices available -j | jq -r --arg name "$sim_name" '
         [.devices[] | .[] | select(.name == $name and .isAvailable == true) | .udid] | first // empty
     ')
@@ -91,7 +114,7 @@ fi
 if [[ ${MU_UITEST_PARALLEL:-0} -le 1 ]]; then
     xcrun simctl boot "$udid" >/dev/null 2>&1 || true
     xcrun simctl bootstatus "$udid" -b >/dev/null
-    if [[ ${MU_UITEST_REUSE_SIM:-0} == 1 ]]; then
+    if [[ $reuse == 1 ]]; then
         xcrun simctl uninstall "$udid" dev.mu.spike >/dev/null 2>&1 || true
     fi
 fi

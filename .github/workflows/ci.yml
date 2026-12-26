@@ -309,37 +309,29 @@ jobs:
           export MU_TEST_BINARY="$PWD/target/debug/mu"
           export MU_UITEST_SKIP_BUILD=1
           run_suite() {
-            # Cap at 2 concurrent xcodebuild lanes (<=3 simulators total) and isolate each
-            # real-host lane on its own host/agent so concurrent RealHostUITests cannot collide.
-            ios/rust/target/debug/real-host --exec bash -euo pipefail -c '
-              MU_UITEST_REUSE_SIM=1 MU_UITEST_PARALLEL=2 ios/scripts/uitest.sh iphone \
-                MuSpikeTests \
-                ConversationFlowUITests/testNotesConversation \
-                ConversationFlowUITests/testLiveJobTail \
-                HistoryScrollingUITests \
-                TranscriptContentUITests/testQuoteSelectedReplyText \
-                LifecycleUITests RealHostUITests/testChosenModelServesTheTurnAndSurvivesReconnect
-            ' &
-            pid_parallel=$!
-            (
-              MU_UITEST_REUSE_SIM=1 ios/scripts/uitest.sh ipad \
-                TabletWorkspaceUITests/testSidebarRefreshUpdatesOpenTranscriptBadge \
-                TabletWorkspaceUITests/testSwitchTypingBetweenTwoVisibleSessions \
-                TabletWorkspaceUITests/testTokyoNightSidebarIsVisuallyDistinct
-              ios/rust/target/debug/real-host --exec bash -euo pipefail -c '
-                MU_UITEST_REUSE_SIM=1 MU_UITEST_SIM_NAME=mu-ios-uitest-iPhone-17-serial \
-                  MU_UITEST_OUT=build/uitest-real-host ios/scripts/uitest.sh iphone \
-                  ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard \
-                  RealHostUITests/testStalledRequestCanBeRestartedFromTheComposer
-              '
-            ) &
-            pid_serial=$!
-            rc=0
-            wait "$pid_parallel" || rc=$?
-            wait "$pid_serial" || rc=$?
-            if [ "$rc" -ne 0 ]; then
-              return "$rc"
-            fi
+            # One booted device at a time, with a separate agent for each real-host journey.
+            ios/rust/target/debug/real-host --exec ios/scripts/uitest.sh iphone \
+              MuSpikeTests \
+              ConversationFlowUITests/testNotesConversation \
+              ConversationFlowUITests/testLiveJobTail \
+              HistoryScrollingUITests \
+              TranscriptContentUITests/testQuoteSelectedReplyText \
+              LifecycleUITests RealHostUITests/testChosenModelServesTheTurnAndSurvivesReconnect
+            # Keep software-keyboard state isolated from the main iPhone suite.
+            MU_UITEST_SIM_NAME=mu-ios-uitest-iPhone-17-serial MU_UITEST_OUT=build/uitest-real-host \
+              ios/rust/target/debug/real-host --exec ios/scripts/uitest.sh iphone \
+                ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard \
+                RealHostUITests/testStalledRequestCanBeRestartedFromTheComposer
+            ipad_tests=(
+              TabletWorkspaceUITests/testSidebarRefreshUpdatesOpenTranscriptBadge
+              TabletWorkspaceUITests/testSwitchTypingBetweenTwoVisibleSessions
+              TabletWorkspaceUITests/testTokyoNightSidebarIsVisuallyDistinct
+            )
+            ios/scripts/uitest.sh ipad "${ipad_tests[@]}"
+            for test in "${ipad_tests[@]}"; do
+              method=${test#*/}
+              grep -Eq "(${test%/*} ${method}\]|\.${method}\(\))' passed" ios/build/uitest-ipad/result.txt
+            done
             for suite in ComposerDecisionsUnitTests LayoutUnitTests ReviewFeedbackUnitTests ConversationFlowArtifactsUnitTests PresentedArtifactsUnitTests; do
               grep -Eq "${suite}.*passed" ios/build/uitest/result.txt
             done

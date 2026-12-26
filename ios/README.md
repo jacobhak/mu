@@ -154,6 +154,8 @@ offload run --os macos -- bash -c 'swiftc ios/App/Sources/DeviceSettingsStore.sw
 
 Reserve XCUITest for behavior that requires a running app, such as keyboard placement, transcript gestures and independent iPad panes. `real-host-uitest.sh --core` runs all iPhone tests except `TabletWorkspaceUITests`. `uitest.sh ipad` runs that class and selected cross-device layout checks. For a focused run, pass a class or `Class/testMethod` after the device. Simulator runs on the shared Mac take turns.
 
+`uitest.sh` reuses a simulator per device, uninstalls the app before a serial run and shuts the simulator down afterwards. Parallel workers clone a separate template. Set `MU_UITEST_REUSE_SIM=0` to create a fresh simulator and delete it afterwards. Concurrent runs need distinct `MU_UITEST_OUT` directories; a run that finds the simulator in use takes a temporary one.
+
 To capture screenshots, opt in for the journey you want to inspect. The regular checks do not export a gallery.
 
 ```sh

@@ -796,11 +796,41 @@ pub struct MuTask {
     /// Agent name → the MCP servers it and its descendants may use (`mcp::server_scope`); an entry
     /// replaces the agent file's `mcp:`.
     pub agent_mcp: BTreeMap<String, serde_json::Value>,
+    /// How often the parent of a background subagent is told it still runs (a duration, or "off").
+    pub running_notice: String,
 }
+
+const RUNNING_NOTICE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 impl Default for MuTask {
     fn default() -> Self {
-        Self { soft_request_budget: 200, budget_notice: true, prompt_cache_fanout: false, agent_mcp: BTreeMap::new() }
+        Self {
+            soft_request_budget: 200,
+            budget_notice: true,
+            prompt_cache_fanout: false,
+            agent_mcp: BTreeMap::new(),
+            running_notice: "30m".into(),
+        }
+    }
+}
+
+impl MuTask {
+    /// `None` when off ("off" or zero); a value that is no duration keeps the 30-minute default.
+    pub fn running_notice(&self) -> Option<std::time::Duration> {
+        let v = self.running_notice.trim();
+        if v == "off" {
+            return None;
+        }
+        Some(super::parse_duration(v).unwrap_or(RUNNING_NOTICE)).filter(|d| !d.is_zero())
+    }
+}
+
+pub(super) fn check_task(t: &MuTask, warn: &mut Vec<String>) {
+    let v = t.running_notice.trim();
+    if v != "off" && super::parse_duration(v).is_none() {
+        warn.push(format!(
+            "config.toml: [task] running_notice {v:?} is not a duration such as 30m or \"off\"; using 30m"
+        ));
     }
 }
 

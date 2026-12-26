@@ -554,6 +554,7 @@ impl Agent {
         let (wake, wake_rx) = unbounded_channel();
         self.mail.wake_tx = Some(wake.clone());
         let jobs = JobsHandle::new(wake, self.ports.events.clone());
+        jobs.set_running_notice(self.ports.providers.cfg().mu.task.running_notice());
         self.tools.jobs = Some(jobs);
         self.mail.wake_rx = Some(wake_rx);
     }
@@ -1055,7 +1056,7 @@ impl Agent {
             return self.lifecycle.interrupted(Interruption::Failed);
         }
         // Left open for the wake that continues it.
-        if self.tools.jobs.as_ref().is_some_and(|j| j.running() > 0 || j.has_undelivered() || j.has_matches())
+        if self.tools.jobs.as_ref().is_some_and(|j| j.running() > 0 || j.has_undelivered() || j.has_updates())
             || self.notify_pending(true)
         {
             return;
@@ -1086,6 +1087,9 @@ impl Agent {
     fn sync_reloaded_config(&mut self) {
         let Some(old) = self.pending_config.borrow_mut().take() else { return };
         let new = self.ports.providers.cfg();
+        if let Some(jobs) = &self.tools.jobs {
+            jobs.set_running_notice(new.mu.task.running_notice());
+        }
         if old.mu.experiment.tools != new.mu.experiment.tools {
             self.tools.tool_arm.set(new_tool_arm(&self.run, &new));
         }

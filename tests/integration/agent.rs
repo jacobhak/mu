@@ -688,6 +688,44 @@ pub(super) fn tool_model_replies(reply: impl Fn(&str) -> String + Send + Sync + 
 }
 
 #[test]
+fn a_long_running_subagent_wakes_its_idle_parent_without_reporting_completion() {
+    let home = home_with_key(&tool_model_replies(|req| {
+        if req.contains("Background job Worker has completed.") {
+            text_reply("received result")
+        } else if req.contains("Background job Worker (task) is still running after ") && req.contains(": 1 tool call,")
+        {
+            text_reply("received progress")
+        } else if req.contains("\"tool_result\"") {
+            text_reply("waiting")
+        } else if req.contains("start a worker") {
+            let task = json!({"tasks": [{"name": "Worker", "task": "work", "solutionSpace": "given"}]});
+            tool_use_body("t1", "task", &task)
+        } else {
+            tool_use_body("b1", "bash", &json!({"command": "/bin/cat gate", "timeout": 30}))
+        }
+    }));
+    std::fs::write(home.join("config.toml"), "[task]\nrunning_notice = '2s'\n").unwrap();
+    std::fs::write(home.join("models.toml"), format!("[sets.main]\ndefault = '{MODEL}'\n")).unwrap();
+    let cwd = mu_testutil::tmp();
+    assert!(Command::new("mkfifo").arg(cwd.join("gate")).status().unwrap().success());
+    let mut agent = Agent::start(&home, &cwd, &[]);
+    let mut c = control(&agent, "controller", false);
+    c.command(AgentCommand::Prompt("start a worker".into()));
+    c.until(|v| event_is(v, "TurnEnd"));
+    let progress = c.until(|v| {
+        assert!(!event_is(v, "JobsDelivered"), "worker ended before the parent got progress");
+        v["event"]["Event"]["Text"] == "received progress"
+    });
+    assert!(progress.iter().any(|v| v["event"]["Event"]["Woken"]["jobs"] == false), "{progress:?}");
+    c.until(|v| event_is(v, "TurnEnd"));
+    c.command(AgentCommand::KillJobs(None));
+    let result = c.until(|v| v["event"]["Event"]["Text"] == "received result");
+    assert!(result.iter().any(|v| v["event"]["Event"]["Woken"]["jobs"] == true), "{result:?}");
+    c.command(AgentCommand::Exit);
+    assert!(agent.wait_exit().success());
+}
+
+#[test]
 fn mobile_distinguishes_a_background_job_from_a_turn_waiting_for_it() {
     let home = home_with_key(&tool_model_replies(|req| {
         if req.contains("wait for the job") && !req.contains("wait-job") {

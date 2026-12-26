@@ -734,10 +734,9 @@ pub enum AgentEvent {
     },
     TurnStart,
     Timing(Timing),
-    /// Sent when the turn began without user input (a background job
-    /// finished or a `mu notify` message arrived): what woke it.
+    /// A turn began without user input. A progress-only wake sets neither flag.
     Woken {
-        /// Finished jobs (or output a job was watched for) were handed to the model.
+        /// Finished jobs were handed to the model.
         jobs: bool,
         /// `mu notify` messages were handed to the model.
         notify: bool,

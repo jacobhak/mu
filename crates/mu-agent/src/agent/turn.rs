@@ -126,7 +126,7 @@ impl Agent {
             return;
         }
         if matches!(start, Start::Wake)
-            && !self.tools.jobs.as_ref().is_some_and(|j| j.has_undelivered() || j.has_matches())
+            && !self.tools.jobs.as_ref().is_some_and(|j| j.has_undelivered() || j.has_updates())
             && !self.notify_pending(true)
         {
             self.flush_job_timings();
@@ -285,7 +285,7 @@ impl Agent {
         }
         // No pass ran: the work stays as it was.
         let Some(reply) = reply else { return };
-        if self.tools.jobs.as_ref().is_some_and(|j| j.running() > 0 || j.has_undelivered() || j.has_matches())
+        if self.tools.jobs.as_ref().is_some_and(|j| j.running() > 0 || j.has_undelivered() || j.has_updates())
             || self.notify_pending(true)
         {
             return;
@@ -382,7 +382,7 @@ impl Agent {
                 }
             }
             Step::Wake => {
-                let pending = self.tools.jobs.as_ref().is_some_and(|j| j.has_undelivered() || j.has_matches())
+                let pending = self.tools.jobs.as_ref().is_some_and(|j| j.has_undelivered() || j.has_updates())
                     || self.notify_pending(true);
                 if !pending {
                     return false;
@@ -392,12 +392,14 @@ impl Agent {
                     self.error(format!("cannot save the session state: {e}"));
                     return false;
                 }
+                // Only a result counts as a finished job; a running job's update wakes without one.
+                let finished = self.tools.jobs.as_ref().is_some_and(|j| j.has_undelivered());
                 let jobs = self.take_jobs();
                 let notify = self.take_notify();
                 if !(notify || jobs) {
                     return false;
                 }
-                self.emit(AgentEvent::Woken { jobs, notify });
+                self.emit(AgentEvent::Woken { jobs: finished, notify });
             }
             Step::Retry => {}
         }

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub const DESCRIPTION: &str = "Wait for background jobs: the named ids, or any job when `ids` is omitted. Returns as soon as one of them finishes (all of them with `all`), with the finished jobs' results, so no notice follows for them. `until` returns when a named bash job prints a matching line; `timeout` bounds the wait. A new prompt from the user stops the wait; the jobs keep running.";
+pub const DESCRIPTION: &str = "Wait for background jobs: the named ids, or any job when `ids` is omitted. Returns as soon as one of them finishes (all of them with `all`), with the finished jobs' results, so no notice follows for them. A selected subagent's runtime notice also ends the wait, even with `all`, without taking results. `until` returns when a named bash job prints a matching line; `timeout` bounds the wait. A new prompt from the user stops the wait; the jobs keep running.";
 
 /// Longest `timeout`, in seconds.
 const MAX_TIMEOUT: u64 = 3600;
@@ -92,7 +92,12 @@ impl Tools {
             }
             WaitReady::Matched(ids) => {
                 let m = jobs.take_matches_for(&ids);
-                ToolOutput::ok(format!("{}\nThe jobs keep running.", jobs::matches_body(&m)))
+                let s = jobs.take_still_running_for(&ids);
+                let body: Vec<String> = [jobs::matches_body(&m), jobs::still_running_body(&s)]
+                    .into_iter()
+                    .filter(|b| !b.is_empty())
+                    .collect();
+                ToolOutput::ok(format!("{}\nThe jobs keep running.", body.join("\n\n")))
             }
             WaitReady::Until(m) => ToolOutput::ok(format!("{}\nThe jobs keep running.", jobs::matches_body(&m))),
             WaitReady::Nothing => ToolOutput::ok("No matching background jobs running."),
