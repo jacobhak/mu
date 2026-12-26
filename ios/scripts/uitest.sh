@@ -98,10 +98,32 @@ fi
 
 export TEST_RUNNER_MU_SHOTS=${MU_UITEST_SHOTS:-0}
 
+# Prefer the .xctestrun bundle from build-for-testing when unambiguous so concurrent xcodebuild
+# processes do not contend on the shared derivedDataPath lock.
+xctestrun=''
+xctestrun_count=0
+for candidate in build/uitest-derived/Build/Products/MuSpikeUITests_iphonesimulator*.xctestrun; do
+    if [[ -f $candidate ]]; then
+        xctestrun=$candidate
+        xctestrun_count=$((xctestrun_count + 1))
+    fi
+done
+if ((xctestrun_count != 1)); then
+    xctestrun=''
+fi
+if [[ -n $xctestrun ]]; then
+    target_args=(-xctestrun "$xctestrun")
+else
+    target_args=(
+        -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug
+        -derivedDataPath build/uitest-derived ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
+    )
+fi
+
 rc=0
-xcodebuild test-without-building -project MuSpike.xcodeproj -scheme MuSpikeUITests -configuration Debug \
-    -destination "platform=iOS Simulator,id=$udid" -derivedDataPath build/uitest-derived \
-    -resultBundlePath "$out/MuSpikeUITests.xcresult" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+xcodebuild test-without-building "${target_args[@]}" \
+    -destination "platform=iOS Simulator,id=$udid" \
+    -resultBundlePath "$out/MuSpikeUITests.xcresult" \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 180 "${filters[@]}" \
     2>&1 | tee "$out/xcodebuild.log" | while IFS= read -r line; do
         case $line in

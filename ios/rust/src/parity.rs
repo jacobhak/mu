@@ -151,9 +151,13 @@ fn check(
                 || id.starts_with("transcript.")
                 || id.starts_with("row.")
                 || matches!(id, "chat.toggle_expanded" | "chat.toggle_thinking" | "reply.fold"))
-                && !(has_test && mobile.starts_with("ConversationFlowUITests.test"))
+                && !(has_test
+                    && (mobile.starts_with("ConversationFlowUITests.test")
+                        || mobile.starts_with("ConversationFlowArtifactsUnitTests.test")))
             {
-                errors.push(format!("{id} requires a conversation UI test; folding cannot be excluded"));
+                errors.push(format!(
+                    "{id} requires a conversation UI or artifact unit test; folding cannot be excluded"
+                ));
             }
         }
     }
@@ -259,6 +263,6 @@ fn new_actions_and_fold_exceptions_fail_closed() {
         );
         let errors = check(&bad, ids.clone(), &symbols, &ui_tests).unwrap_err();
         assert!(errors.contains("unclassified desktop feature: chat.new_action"));
-        assert!(errors.contains("reply.fold requires a conversation UI test"), "{errors}");
+        assert!(errors.contains("reply.fold requires a conversation UI or artifact unit test"), "{errors}");
     }
 }

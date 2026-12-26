@@ -57,7 +57,19 @@ const ORDERS: &str = "/home/demo/code/orders-api";
 const DASH: &str = "/home/demo/code/dash-web";
 const TOOLBOX: &str = "/home/demo/code/toolbox";
 /// Time between the steps of a scripted turn; none in tests.
-const PACE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 420 });
+fn pace() -> Duration {
+    static PACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *PACE.get_or_init(|| {
+        if cfg!(test) || std::env::var_os("XCTestConfigurationFilePath").is_some() {
+            return Duration::ZERO;
+        }
+        std::env::var("MU_DEMO_PACE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_millis(420))
+    })
+}
 
 /// One demo host's state, shared by every connection to it.
 #[derive(Clone)]
@@ -2691,10 +2703,11 @@ impl Workspace {
                     apply(s, files, step);
                 }
                 self.changed();
-                if PACE.is_zero() {
+                let step_pace = pace();
+                if step_pace.is_zero() {
                     tokio::task::yield_now().await;
                 } else {
-                    tokio::time::sleep(PACE * weight / 6).await;
+                    tokio::time::sleep(step_pace * weight / 6).await;
                 }
             }
         }

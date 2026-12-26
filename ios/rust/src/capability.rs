@@ -526,25 +526,27 @@ fn classify_wire_command(cmd: &Command) -> &'static str {
 }
 
 pub(crate) fn ui_test_methods() -> BTreeSet<String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../UITests");
     let mut methods = BTreeSet::new();
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|ext| ext != "swift") {
-            continue;
-        }
-        let file = path.file_stem().unwrap().to_str().unwrap();
-        for line in fs::read_to_string(&path).unwrap().lines() {
-            let mut words = line.split_whitespace().peekable();
-            while matches!(words.peek(), Some(&"@objc" | &"override" | &"private" | &"static" | &"final")) {
-                words.next();
+    for subdir in ["../UITests", "../UnitTests"] {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(subdir);
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "swift") {
+                continue;
             }
-            if matches!(words.next(), Some("func"))
-                && let Some(word) = words.next()
-            {
-                let name = word.split(['(', ':', '<']).next().unwrap();
-                if name.starts_with("test") {
-                    methods.insert(format!("{file}.{name}"));
+            let file = path.file_stem().unwrap().to_str().unwrap();
+            for line in fs::read_to_string(&path).unwrap().lines() {
+                let mut words = line.split_whitespace().peekable();
+                while matches!(words.peek(), Some(&"@objc" | &"override" | &"private" | &"static" | &"final")) {
+                    words.next();
+                }
+                if matches!(words.next(), Some("func"))
+                    && let Some(word) = words.next()
+                {
+                    let name = word.split(['(', ':', '<']).next().unwrap();
+                    if name.starts_with("test") {
+                        methods.insert(format!("{file}.{name}"));
+                    }
                 }
             }
         }

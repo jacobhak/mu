@@ -6,6 +6,8 @@ final class TranscriptContentUITests: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = false
+        app.launchEnvironment["MU_DEMO_PACE_MS"] = "0"
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
     }
 
     func testQuoteSelectedReplyText() {

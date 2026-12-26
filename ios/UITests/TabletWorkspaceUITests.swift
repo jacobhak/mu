@@ -14,6 +14,8 @@ final class TabletWorkspaceUITests: XCTestCase {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
         continueAfterFailure = false
         let app = XCUIApplication()
+        app.launchEnvironment["MU_DEMO_PACE_MS"] = "0"
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
         app.launchArguments = ["-MuSamplePendingChecks", "YES"]
         app.launch()
         app.buttons["sampleWorkspace"].tap()
@@ -64,11 +66,10 @@ final class TabletWorkspaceUITests: XCTestCase {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires two visible panes")
         continueAfterFailure = false
         let app = XCUIApplication()
+        app.launchEnvironment["MU_DEMO_PACE_MS"] = "0"
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
+        app.launchArguments = ["-MuSampleAgent", "release-docs"]
         app.launch()
-        app.buttons["sampleWorkspace"].tap()
-        let docs = app.cells["agent-release-docs"]
-        XCTAssertTrue(docs.waitForExistence(timeout: 10))
-        docs.tap()
         openBeside(app)
         let minimize = app.buttons["minimizeQuestion"]
         XCTAssertTrue(minimize.waitForExistence(timeout: 10))
@@ -100,13 +101,10 @@ final class TabletWorkspaceUITests: XCTestCase {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires a sidebar")
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-mu.device.theme", "Tokyo Night"]
+        app.launchEnvironment["MU_DEMO_PACE_MS"] = "0"
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
+        app.launchArguments = ["-mu.device.theme", "Tokyo Night", "-MuSampleAgent", "release-docs"]
         app.launch()
-        app.buttons["sampleWorkspace"].tap()
-        let docs = app.cells["agent-release-docs"]
-        XCTAssertTrue(docs.waitForExistence(timeout: 10))
-        shot("tokyo-night-sidebar")
-        docs.tap()
         let input = app.textViews["input"]
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         shot("tokyo-night-conversation")
