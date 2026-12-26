@@ -1367,6 +1367,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
 
     override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         var swipes: [UIContextualAction] = []
+        var archivesOnFullSwipe = false
         if let (row, id) = lifecycleRow(at: indexPath), let action = row.action, pendingRows[id] == nil,
            agent(at: indexPath)?.state != "waiting" {
             let item = UIContextualAction(style: .normal, title: action.kind.title) { [weak self] _, _, done in
@@ -1375,6 +1376,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
             }
             item.backgroundColor = .themeBlue
             swipes.append(item)
+            archivesOnFullSwipe = action.kind.files
         }
         if let a = agent(at: indexPath), pendingRows[a.listRowID] == nil {
             swipes += actions(for: a).reversed().map { action in
@@ -1389,7 +1391,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         }
         guard !swipes.isEmpty else { return nil }
         let config = UISwipeActionsConfiguration(actions: swipes)
-        config.performsFirstActionWithFullSwipe = false
+        config.performsFirstActionWithFullSwipe = archivesOnFullSwipe
         return config
     }
 
