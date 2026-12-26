@@ -26,6 +26,25 @@ final class TranscriptContentUITests: XCTestCase {
         shot("reply-word-3")
     }
 
+    func testTranscriptOpensTheTappedPullRequest() {
+        let table = open()
+        let reply = table.textViews.matching(NSPredicate(format: "value CONTAINS 'Orders #318'")).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 15))
+        shot("link-1")
+        reply.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 1))
+            .withOffset(CGVector(dx: 24, dy: -10)).tap()
+
+        let detail = app.tables["pullRequestDetail"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+        let body = detail.cells["prBody"].textViews.firstMatch
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        XCTAssertTrue((body.value as? String)?.contains("Cursor paging") == true)
+        shot("link-2")
+        app.buttons["prDone"].tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        shot("link-3")
+    }
+
     func testPullRequestDescriptionRendersMarkdown() {
         app.launchArguments = ["-MuSampleAgent", "orders-pagination"]
         app.launch()

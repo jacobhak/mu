@@ -148,6 +148,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     var onToggle: (() -> Void)?
     var onTableScroll: ((Int, CGFloat) -> Void)?
     var onFileReference: ((Markdown.FileReference) -> Void)?
+    var onPullRequest: ((PrLinkRow) -> Void)?
 
     private let column = ReplyColumn()
     private let foldLine = UIStackView()
@@ -597,7 +598,14 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     }
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
-        guard case .link(let url) = textItem.content, let reference = Markdown.FileReference(url) else { return defaultAction }
+        guard case .link(let url) = textItem.content else { return defaultAction }
+        if let onPullRequest, let link = githubPrLink(url: url.absoluteString) {
+            guard !isEditing else { return nil }
+            return UIAction(title: "Open Pull Request", image: UIImage(systemName: "arrow.triangle.pull")) { _ in
+                onPullRequest(link)
+            }
+        }
+        guard let reference = Markdown.FileReference(url) else { return defaultAction }
         guard !isEditing else { return nil }
         return UIAction(title: "Open Host File", image: UIImage(systemName: "doc.text")) { [weak self] _ in
             self?.onFileReference?(reference)

@@ -46,6 +46,23 @@ fn link(host: &str, repo: &str, number: u64) -> PrLinkRow {
 }
 
 #[test]
+fn transcript_links_open_only_github_pull_requests() {
+    let pr = link("github.com", REPO, 318);
+    for suffix in ["", "/files", "?tab=checks", "#issuecomment-1"] {
+        let url = format!("{}{suffix}", pr.url);
+        assert_eq!(github_pr_link(url.clone()), Some(PrLinkRow { url, ..pr.clone() }));
+    }
+    for url in [
+        "https://github.com/acme/orders/issues/318",
+        "https://github.com.example/acme/orders/pull/318",
+        "https://github.com/acme/orders/pull/318.patch",
+        "https://github.com/acme/orders/pull/0",
+    ] {
+        assert_eq!(github_pr_link(url.into()), None);
+    }
+}
+
+#[test]
 fn linked_pull_requests_batch_valid_links_and_return_summaries_in_link_order() {
     let h = host();
     let orders = |number| link("github.com", REPO, number);

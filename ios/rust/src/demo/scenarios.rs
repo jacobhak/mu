@@ -1897,7 +1897,7 @@ fn docs_session() -> Seed {
         },
         Step::Replace { path: "README.md", from: "Run `scripts/check.sh` before opening a PR.\n", to: "Run `scripts/check.sh` before sending a change.\n\nReleases are cut by maintainers; see [RELEASING.md](RELEASING.md).\n".into() },
         Step::Usage { input: 7300, output: 980 },
-        Step::Text("RELEASING.md is written and linked from the README. I did not change the script.".into()),
+        Step::Text("RELEASING.md is written and linked from the README. I did not change the script.\n\n[Orders #318](https://github.com/acme/orders/pull/318) is still in CI.".into()),
         Step::End { aborted: false },
     ];
     (s, steps)

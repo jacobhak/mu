@@ -3736,6 +3736,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 break
             }
             plain.onTableScroll = { [weak self] index, x in self?.tableOffsets[key, default: [:]][index] = x }
+            plain.onPullRequest = { [weak self] link in self?.openPullRequest(link) }
             plain.onFileReference = { [weak self, sourceCwd = row.sourceCwd] reference in
                 self?.openFileReference(reference, sourceCwd: sourceCwd)
             }
