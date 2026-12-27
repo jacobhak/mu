@@ -2,7 +2,7 @@ use super::autocompact::{self, Idle};
 use super::{Agent, inbox, secrets};
 use mu_base::config::Threshold;
 use mu_base::events::AgentEvent;
-use mu_base::message::{Block, Message, UserInput, is_dismissal, text_of};
+use mu_base::message::{Block, Message, UserInput, is_dismissal, is_injected, text_of};
 use mu_base::models::ModelSpec;
 use mu_provider::provider::client::Providers;
 use mu_provider::provider::overflows;
@@ -105,7 +105,10 @@ fn serialize_one(m: &Message) -> Vec<String> {
     let mut out = Vec::new();
     match m {
         Message::User { content, .. } => {
-            out.push(format!("[User]: {}", cap_chars(&text_of(content), TOOL_RESULT_CHARS)));
+            // What the user wrote is kept whole (the chunker still bounds it); only mu's own notices are capped.
+            let t = text_of(content);
+            let t = if is_injected(&t) { cap_chars(&t, TOOL_RESULT_CHARS) } else { t };
+            out.push(format!("[User]: {t}"));
         }
         Message::Assistant { content, .. } => {
             let t = text_of(content);
@@ -319,8 +322,12 @@ pub(super) struct BgCompaction {
 }
 
 impl Drop for BgCompaction {
+    // Aborted, not just cancelled: a discarded task must not report an outcome that is never applied.
     fn drop(&mut self) {
         self.cancel.cancel();
+        if !self.handle.is_finished() {
+            self.handle.abort();
+        }
     }
 }
 
@@ -479,6 +486,9 @@ impl Agent {
         let window = self.model.model.context_window;
         let prev = self.compaction.state.as_ref().map(|c| c.summary.clone());
         let before = self.context_tokens();
+        let kept = self.system_tokens()
+            + mu_base::tool::tool_tokens(&self.tool_defs())
+            + history[cut..].iter().map(|m| m.estimate_tokens(&self.model.model)).sum::<u64>();
         let plugins = self.ports.plugins.clone();
         let events = self.ports.events.clone();
         let cancel = turn_cancel.child_token();
@@ -496,26 +506,43 @@ impl Agent {
             started_task.set(true);
             let _ = events.send(AgentEvent::Notice(idle_notice(before)));
             let _ = events.send(AgentEvent::Compacting);
-            summarize_chunks(&summarizer, &plugins, &parts, window, prev, None, &cancel_task).await
+            let result = summarize_chunks(&summarizer, &plugins, &parts, window, prev, None, &cancel_task).await;
+            // Settle the activity now: the summary is applied only after the foreground calls return,
+            // and they can run for a long time.
+            match &result {
+                Ok(summary) => {
+                    let after = kept + estimate_tokens(summary);
+                    let _ = events.send(AgentEvent::Compacted { before, after });
+                }
+                Err(e) if !cancel_task.is_cancelled() => {
+                    let _ = events.send(AgentEvent::compaction_failed(e));
+                }
+                Err(_) => {}
+            }
+            result
         });
         Some(BgCompaction { at_ms, cut, first_kept, before, started, cancel, handle })
     }
 
     /// Settles a background autocompaction after tool calls return: cancels it if the timer never
-    /// fired, or awaits and applies its summary if it already started.
+    /// fired, or awaits and applies its summary if it already started. The task has already reported
+    /// the outcome, so a summary it finished is applied even when the turn was cancelled since.
     pub(super) async fn finish_bg_autocompact(&mut self, mut bg: BgCompaction, cancel: &CancellationToken) {
         if !bg.started.get() {
             bg.cancel.cancel();
             return;
         }
         self.compaction.idle_done = Some(bg.at_ms);
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() && !bg.handle.is_finished() {
             bg.cancel.cancel();
             return;
         }
         match (&mut bg.handle).await {
-            Ok(Ok(summary)) => self.apply_compaction(summary, bg.cut, bg.first_kept.take(), bg.before),
-            Ok(Err(e)) => self.report_compaction_failure(e, cancel),
+            Ok(Ok(summary)) => {
+                self.install_compaction(summary, bg.cut, bg.first_kept.take(), bg.before);
+                self.emit_status();
+            }
+            Ok(Err(_)) => {}
             Err(e) => self.report_compaction_failure(format!("compaction task failed: {e}"), cancel),
         }
     }
@@ -636,6 +663,13 @@ impl Agent {
     }
 
     pub(super) fn apply_compaction(&mut self, summary: String, cut: usize, first_kept: Option<String>, before: u64) {
+        let after = self.install_compaction(summary, cut, first_kept, before);
+        self.emit(AgentEvent::Compacted { before, after });
+        self.emit_status();
+    }
+
+    /// Replaces the first `cut` messages with `summary` and returns the estimated context after.
+    fn install_compaction(&mut self, summary: String, cut: usize, first_kept: Option<String>, before: u64) -> u64 {
         self.messages.drain_front(cut);
         let after_est = self.system_tokens()
             + mu_base::tool::tool_tokens(&self.tool_defs())
@@ -656,8 +690,7 @@ impl Agent {
         self.antigravity_checkpoint = None;
         self.drop_codex();
         self.codex_checkpoint = None;
-        self.emit(AgentEvent::Compacted { before, after: after_est });
-        self.emit_status();
+        after_est
     }
 
     /// Fire-and-forget title for the first exchange of a new session.
@@ -830,6 +863,15 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].starts_with("[User]: aaa") && chunks[0].contains("chars elided"));
         assert!(chunks_within(&[], 1000).is_empty());
+    }
+
+    #[test]
+    fn a_long_user_prompt_reaches_the_summarizer_whole_and_notices_are_capped() {
+        let brief = format!("BEGIN{}MIDDLE{}END", "a".repeat(8000), "b".repeat(8000));
+        let notice = format!("<system-notice> job done\n{}TAIL", "z".repeat(8000));
+        let parts = serialize(&[Message::user(&brief), Message::user(&notice)]);
+        assert_eq!(parts[0], format!("[User]: {brief}"));
+        assert!(parts[1].contains("chars elided") && parts[1].chars().count() < 2100, "{}", parts[1].len());
     }
 
     #[test]

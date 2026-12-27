@@ -1187,6 +1187,10 @@ impl AgentView {
             }
             AgentEvent::Role { control, .. } => self.observing = !control,
             AgentEvent::Error(text) => {
+                if AgentEvent::Error(text.clone()).compaction_activity() == Some(false) {
+                    self.compacting = false;
+                    self.drop_compaction();
+                }
                 self.push_block(Block::Error { text });
             }
             AgentEvent::Compacting => {
@@ -2124,6 +2128,20 @@ mod tests {
         assert!(pending(&v).contains("compacted 100→40 tokens"));
         assert_eq!(v.entries().len(), 1, "the running entry became the result");
         assert_eq!(v.entries()[0].block, Block::Compaction(Compaction::Done { before: 100, after: 40 }));
+    }
+
+    #[test]
+    fn a_compaction_error_ends_the_running_compaction_and_other_errors_do_not() {
+        let mut v = view();
+        v.on_event(AgentEvent::Compacting);
+        v.on_event(AgentEvent::Error("bash: no such file".into()));
+        assert!(v.compacting);
+        v.on_event(AgentEvent::compaction_failed("provider overloaded"));
+        assert!(!v.compacting);
+        assert!(!v.entries().iter().any(|e| matches!(e.block, Block::Compaction(_))), "no running row is left");
+        assert!(
+            matches!(&v.entries().last().unwrap().block, Block::Error { text } if text.contains("provider overloaded"))
+        );
     }
 
     /// A turn as the live stream sends it: its mark, the prompt and a reply of `size` bytes.
