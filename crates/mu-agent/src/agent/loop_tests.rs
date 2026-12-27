@@ -2791,6 +2791,75 @@ fn autocompact_runs_in_background_during_foreground_tool() {
     });
 }
 
+/// A background autocompaction that finishes while the foreground `cat` still runs; once it reports
+/// `Compacted`, the tool is released, or with `abort` the turn is cancelled.
+async fn bg_compaction_during_blocked_tool(abort: bool) -> (Agent, Vec<String>) {
+    let dir = tmp_dir();
+    let f1 = fifo(&dir, "f1");
+    let mut held = assistant(vec![cat_call("c1", &f1)], StopReason::ToolUse);
+    if let Message::Assistant { usage, timestamp, .. } = &mut held {
+        usage.cache_read = 1000;
+        *timestamp = mu_base::message::now_ms() - FOUR_MIN;
+    }
+    let script = vec![
+        cached_reply("hello", 0),
+        Ok(held),
+        summary_reply("BG_SUMMARY"),
+        Ok(assistant(vec![Block::text("done")], StopReason::Stop)),
+    ];
+    let (mut a, mut rx) = agent_in(script, autocompact_cfg(Some("4m"), 50_000), RunConfig::default(), dir);
+    a.enable_jobs();
+    a.turn(Some("hi".to_string().into())).await;
+    let big = "x".repeat(100_000);
+    for _ in 0..3 {
+        a.push(Message::user(&big));
+    }
+    drain(&mut rx);
+    let inbox = a.ports.inbox.clone();
+    // The tool only ends once `Compacted` is seen, so this hangs if it waits for the tool.
+    let watch = async {
+        let mut order = Vec::new();
+        while let Some(e) = rx.recv().await {
+            match e {
+                AgentEvent::Compacted { .. } if order.len() == 1 => {
+                    order.push("compacted".to_string());
+                    if abort {
+                        inbox.borrow().cancel.cancel();
+                    } else {
+                        feed(&f1, "one").await;
+                    }
+                }
+                AgentEvent::Compacted { .. } => order.push("compacted again".to_string()),
+                AgentEvent::TurnEnd { .. } => break,
+                e => order.extend(call_events(vec![e])),
+            }
+        }
+        order
+    };
+    let ((), order) = within(futures_util::future::join(a.turn(Some("run".to_string().into())), watch)).await;
+    (a, order)
+}
+
+#[test]
+fn background_autocompaction_reports_done_while_the_foreground_tool_still_runs() {
+    run(async {
+        let (a, order) = bg_compaction_during_blocked_tool(false).await;
+        assert_eq!(order, ["start c1", "compacted", "end c1"]);
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("BG_SUMMARY"));
+        assert_matches_session(&a);
+    });
+}
+
+#[test]
+fn a_reported_background_compaction_is_kept_when_the_turn_is_then_aborted() {
+    run(async {
+        let (a, order) = bg_compaction_during_blocked_tool(true).await;
+        assert_eq!(order, ["start c1", "compacted", "end c1"]);
+        assert_eq!(a.compaction.state.as_ref().map(|c| c.summary.as_str()), Some("BG_SUMMARY"));
+        assert_matches_session(&a);
+    });
+}
+
 #[test]
 fn the_idle_loop_compacts_a_due_session_without_a_prompt() {
     run(async {
