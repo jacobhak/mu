@@ -196,6 +196,7 @@ The terminal never reads these. Frequent actions use `cmd` or `ctrl+shift`. The 
 | `split_right`, `split_down` | `cmd+shift+\`, `ctrl+x 3` / `cmd+shift+-`, `ctrl+x 2` | |
 | `close_tile` | `cmd+w`, `ctrl+shift+w`, `ctrl+x 0` | |
 | `stop_agent` | `cmd+shift+w`, `ctrl+x S` | Stop the focused tile's agent (asks first; its conversation stays on disk). |
+| `archive_session` | `cmd+shift+a`, `ctrl+shift+a` | Archive the focused tile's session (when it finishes, if it is working), take back a pending archive, or unarchive an archived one: the same action as `a` on its row. Stopping an agent does not archive its session. |
 | `focus_next`, `focus_prev` | `ctrl+x o` / `ctrl+x O` | The next or previous tile, wrapping; never a sidebar. |
 | `focus_left`, `focus_down` | `cmd+alt+left`, `ctrl+shift+h`, `ctrl+x left` / `cmd+alt+down`, `ctrl+shift+j`, `ctrl+x down` | |
 | `focus_up`, `focus_right` | `cmd+alt+up`, `ctrl+shift+up`, `ctrl+x up` / `cmd+alt+right`, `ctrl+shift+l`, `ctrl+x right` | `ctrl+shift+k` is the full palette. |

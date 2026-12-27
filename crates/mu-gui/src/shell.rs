@@ -2000,6 +2000,13 @@ impl Shell {
                 Some(key) => self.stop_session_agent(key, window, cx),
                 None => Err(Refusal::new("The focused tile is not a session: there is no agent to stop.")),
             },
+            "archive_session" => match self.focused_session().or(self.tab().last_session) {
+                Some(key) => {
+                    self.archive_tile(key, crate::lifecycle::Intent::Toggle, window, cx);
+                    Ok(())
+                }
+                None => Err(Refusal::new("The focused tile is not a session: there is nothing to archive.")),
+            },
             "focus_next" => self.cycle_focus(true),
             "focus_prev" => self.cycle_focus(false),
             "focus_left" => self.move_focus(Dir::Left),

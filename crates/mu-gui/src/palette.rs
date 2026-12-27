@@ -198,6 +198,7 @@ const ACTION_LABELS: &[(&str, &str)] = &[
     ("split_down", "Tile: split down"),
     ("close_tile", "Tile: close"),
     ("stop_agent", "Session: stop agent"),
+    ("archive_session", "Session: archive or unarchive"),
     ("focus_next", "Tile: focus next"),
     ("focus_prev", "Tile: focus previous"),
     ("focus_left", "Tile: focus left"),
