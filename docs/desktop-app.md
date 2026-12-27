@@ -45,9 +45,10 @@ New drafts start on the host last chosen or used to start a session in this prof
 
 | Limit | Value | Meaning |
 |---|---|---|
-| `CATCHUP_BYTES` | 256 KB | what an attach is sent beyond the turn in progress and the previous turn; the rest is read from disk as the reader scrolls back |
-| `PAGE_BYTES` | 128 KB | one page of stored history read from the host (`history_page`), read from the session file by an index of its entries: a page costs the page, not the file |
-| `WINDOW_CAP_BYTES` | 1 MB | the most raw block text a tile keeps as closed blocks; the oldest whole turns go first |
+| `CATCHUP_BYTES` | 256 KB | how much stored conversation an attach is sent beyond the turn in progress and the previous turn, counted with tool output discounted (a result whose output is left out counts about 64 bytes, as `conversation_size` counts it); the rest is read from disk as the reader scrolls back |
+| `PAGE_BYTES` | 128 KB | one page of stored history read from the host (`history_page`), read from the session file by an index of its entries: a page costs the page, not the file. The host clamps the budget of a compact page (what the app asks for) to 24 KiB as `conversation_size` counts it, and a page then reads on back to the start of its turn, so it can hold more |
+| `WINDOW_CAP_BYTES` | 1 MB | the most raw block text a tile keeps as closed blocks; the output of the oldest tool results goes first, then the oldest whole turns |
+| `BODY_FETCHES` | 4 | how many tool outputs a tile reads from the session file at once |
 | `BROWSING_FACTOR` | 4 | while the reader is back in history the window may hold this many times the cap, and returns to the cap at the end |
 | `OBSERVER_LINGER` | 60 s | how long an observer stays after its agent shows neither a running turn nor a waiting request |
 | `LIST_POLL` | 2 s | delay before confirming a missing agent or connection |
@@ -59,6 +60,8 @@ New drafts start on the host last chosen or used to start a session in this prof
 | `REF_CACHE` | 1024 | the most `#12`-style references and commits whose state a front end remembers; the least recently shown go first |
 | `REF_TTL` | 10 min | how long a resolved reference is trusted before it is read again |
 | `TOKEN_RETRY` | 1 min | the longest the app waits before it looks for a GitHub token again when it has none |
+
+Messages come before tool output. Stored history arrives with the output of ordinary tool results left out (the row keeps its title and facts, such as an exit code or a match count). Answers, charts, presentations, background-job launches (the card of the finished job takes the launch row's place), results with pictures, todo lists and results with no output stay whole. When a tile is over its cap it lets go of the output of its oldest stored results before any message, and counts what it keeps of each call's arguments too; a result whose stub would not be lighter (a `write` names the whole file) keeps its output. A live result can be let go of once the agent has said where it is stored; until then no turn is let go of for it (only for a result that arrives live on a connection that sends the notice, wire 59). Opening such a row reads its output from the session file again and shows "Loading the output…" until it arrives; if it cannot be read the row says so and why, and closing and opening the row tries again. An open row keeps its output, and so does the turn that holds it, while the tile holds less than `BROWSING_FACTOR` times the cap; past that the turn goes whatever is open. Copying, quoting or opening the output of such a row, or of a selection of them (the context menu, **Browse Transcript** keys, Cmd+C), reads every output the action uses first and then does it; a key or a click meanwhile cancels it, and if an output cannot be read, nothing is copied and the tile says so.
 
 Observers are slim: they ask for no history and keep only the agent's state, never prose or tool output. The prompt history (`history.jsonl`) is read once for the whole app, off the UI thread, and every composer shares it. The frame loop runs only while text is being revealed (30 Hz) or a clock moves (1 Hz); a tile that is not on screen runs no timer.
 

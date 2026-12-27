@@ -719,6 +719,9 @@ pub enum AgentEvent {
     /// `Replay(true)` before what it missed (the view starts afresh and stays quiet: no bell), and
     /// `Replay(false)` when it is caught up.
     Replay(bool),
+    /// Client-side only: the wire negotiated for this attachment, including on reconnect.
+    #[serde(skip)]
+    ConnectionWire(u32),
     /// The client has received the stored prefix of a catch-up. The view can keep it for a reconnect.
     HistoryCheckpoint,
     /// A replay of just the active turn and current state, keeping the previous stored prefix.
@@ -813,6 +816,12 @@ pub enum AgentEvent {
         id: String,
         name: String,
         output: ToolOutput,
+    },
+    /// The result of tool call `id` is stored as session entry `entry`: the entry a client names to read the
+    /// full result again (`history_page` with `upto` and `tool`). Sent right after the result is written.
+    ToolStored {
+        id: String,
+        entry: String,
     },
     Retry {
         attempt: u32,

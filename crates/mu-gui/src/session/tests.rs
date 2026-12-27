@@ -507,7 +507,7 @@ fn bash_command_well_wraps_and_can_be_opened_without_output(cx: &mut TestAppCont
     assert!(vcx.debug_bounds("bash-summary").is_some(), "a folded card names its command in the header");
     view.update_in(vcx, |v, window, cx| {
         let id = v.agent.entries()[0].id;
-        v.fold_row(RowId::block(id), true);
+        v.fold_row(RowId::block(id), true, window, cx);
         v.settle(window, cx);
     });
     vcx.update(|window, cx| window.draw(cx).clear(cx));
@@ -4135,5 +4135,540 @@ mod artifacts {
         assert!(copied, "text selection inside a notice can be copied");
         let clip = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
         assert_eq!(clip.as_deref(), Some("https://app.baseten.co/settings/api_keys"));
+    }
+}
+
+// ------------------------------------------------------------------ outputs the window let go of
+
+mod stubbed_outputs {
+    use super::*;
+    use crate::bridge::SessionIn;
+    use crate::views::context::{Item, Press};
+    use crate::views::transcript::RowKind;
+    use mu_base::tool::{BashMeta, ToolMeta, ToolOutput};
+    use mu_front::agent_view::Body;
+    use mu_front::host::history::{HISTORY_PAGE, Page, PageArgs};
+
+    pub(super) fn bash_output(text: &str) -> ToolOutput {
+        let mut out = ToolOutput::ok(text);
+        out.meta = Some(ToolMeta::Bash(BashMeta {
+            output_end: text.len(),
+            exit_code: Some(0),
+            wall_secs: Some(1.0),
+            ..Default::default()
+        }));
+        out
+    }
+
+    /// The `ToolEnd` of call `id` as stored history sends it: a stub that names session entry `e-<id>`.
+    pub(super) fn stub_end(id: &str, text: &str) -> AgentEvent {
+        let mut events = [AgentEvent::ToolEnd { id: id.into(), name: "bash".into(), output: bash_output(text) }];
+        mu_base::wire::compact_tools(&mut events, |id, _| format!("e-{id}"));
+        let [end] = events;
+        end
+    }
+
+    pub(super) fn start(id: &str, command: &str) -> AgentEvent {
+        AgentEvent::ToolStart { id: id.into(), name: "bash".into(), args: json!({"command": command}), builtin: true }
+    }
+
+    /// A tile whose host the test answers, holding the stubbed result of `bash cargo test` (output `alpha\nbeta`),
+    /// with the tool rows open.
+    pub(super) fn stubbed(
+        cx: &mut TestAppContext,
+    ) -> (Entity<SessionView>, &mut VisualTestContext, tokio::sync::mpsc::UnboundedReceiver<SessionIn>, BlockId) {
+        let (view, vcx) = setup(cx);
+        let (tx, calls) = unbounded_channel();
+        view.update(vcx, |v, _| {
+            v.host = Some(HostProxy::new(tx));
+            v.agent.status.session_path = Some("/s/abc.jsonl".into());
+        });
+        event(vcx, &view, AgentEvent::TurnMark { leaf: None });
+        event(vcx, &view, start("b1", "cargo test"));
+        event(vcx, &view, stub_end("b1", "alpha\nbeta"));
+        event(vcx, &view, AgentEvent::Text("done".into()));
+        event(vcx, &view, AgentEvent::BlockEnd);
+        // The groups open and the tool rows stay folded: nothing asks for the output of the result.
+        view.update(vcx, |v, _| v.toggle_expanded());
+        view.update_in(vcx, |v, window, cx| v.settle(window, cx));
+        let id = view.read_with(vcx, |v, _| {
+            v.agent.entries().iter().find(|e| matches!(e.block, Block::Result { .. })).map(|e| e.id).unwrap()
+        });
+        (view, vcx, calls, id)
+    }
+
+    type Reply = oneshot::Sender<Result<serde_json::Value, String>>;
+
+    /// The reads the tile has asked the host for since, with their reply handles (the footer's cost reads are
+    /// answered and left out).
+    pub(super) fn reads(calls: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIn>) -> Vec<(PageArgs, Reply)> {
+        let mut asked = Vec::new();
+        while let Ok(SessionIn::HostCall { name, args, reply }) = calls.try_recv() {
+            if name == HISTORY_PAGE {
+                asked.push((serde_json::from_value(args).unwrap(), reply));
+            } else if name == mu_front::host::sessions::TREE_COST {
+                let _ = reply.send(Ok(json!(mu_front::host::sessions::Spend::default())));
+            }
+        }
+        asked
+    }
+
+    /// The first read the tile asked the host for.
+    pub(super) fn read_asked(calls: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIn>) -> (PageArgs, Reply) {
+        let mut asked = reads(calls);
+        assert!(!asked.is_empty(), "the tile asked for a read");
+        asked.remove(0)
+    }
+
+    fn clipboard(vcx: &mut VisualTestContext) -> Option<String> {
+        vcx.read_from_clipboard().and_then(|c| c.text())
+    }
+
+    /// The row of the result `id` itself, not the group of calls it is in.
+    fn result_row(v: &SessionView, id: BlockId) -> RowId {
+        let own = |k: &&UnitKey| k.row().is_some_and(|r| r.kind == RowKind::Block && r.anchor == id);
+        v.unit_keys.iter().find(own).and_then(UnitKey::row).expect("its row")
+    }
+
+    /// The view starts over, as a replay does, and its blocks come again: the tool rows open.
+    fn replay_open(view: &Entity<SessionView>, vcx: &mut VisualTestContext) {
+        event(vcx, view, AgentEvent::Replay(true));
+        view.update(vcx, |v, _| {
+            v.agent.set_default_fold(Fold::from(true));
+            v.agent.status.session_path = Some("/s/abc.jsonl".into());
+        });
+    }
+
+    fn point_at(view: &Entity<SessionView>, vcx: &mut VisualTestContext, id: BlockId) {
+        view.update_in(vcx, |v, window, cx| {
+            v.enter_cursor();
+            v.settle(window, cx);
+            let row = result_row(v, id);
+            v.cursor.as_mut().expect("the cursor").point(row);
+        });
+    }
+
+    #[gpui::test]
+    fn copying_the_row_of_a_stubbed_result_reads_its_output_first(cx: &mut TestAppContext) {
+        let (view, vcx, mut calls, id) = stubbed(cx);
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        point_at(&view, vcx, id);
+        view.update_in(vcx, |v, window, cx| v.cursor_run("copy", window, cx));
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("before"), "nothing is copied while the output is read");
+        let (args, reply) = read_asked(&mut calls);
+        assert_eq!((args.upto.as_deref(), args.tool.as_deref()), (Some("e-b1"), Some("b1")));
+        reply.send(Ok(serde_json::to_value(bash_output("alpha\nbeta")).unwrap())).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("$ cargo test\nalpha\nbeta"));
+        view.read_with(vcx, |v, _| assert!(v.reading.is_none()));
+    }
+
+    #[gpui::test]
+    fn opening_the_output_tile_of_a_stubbed_result_reads_the_output_first(cx: &mut TestAppContext) {
+        let (view, vcx, mut calls, id) = stubbed(cx);
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &SessionEvent, _| {
+                if let SessionEvent::OpenBlock(id) = ev {
+                    seen.borrow_mut().push(*id);
+                }
+            })
+        });
+        point_at(&view, vcx, id);
+        view.update_in(vcx, |v, window, cx| v.cursor_run("open_in_tile", window, cx));
+        vcx.run_until_parked();
+        assert!(opened.borrow().is_empty(), "the tile would have shown no output");
+        let (_, reply) = read_asked(&mut calls);
+        reply.send(Ok(serde_json::to_value(bash_output("alpha\nbeta")).unwrap())).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(*opened.borrow(), [id]);
+    }
+
+    /// An output tile on a stubbed result reads its output, and the window keeps it while the tile is open.
+    #[gpui::test]
+    fn an_output_tile_reads_the_output_of_its_stubbed_result_and_keeps_it_while_it_is_open(cx: &mut TestAppContext) {
+        use crate::shell::{SessionKey, ViewKind};
+        use crate::tile_views::TileView;
+        use mu_front::agent_view::Body;
+        let (view, vcx, mut calls, id) = stubbed(cx);
+        let kind = ViewKind::ToolOutput { session: SessionKey(1), block: id };
+        let km = Rc::new(Keymap::defaults());
+        let tile = vcx.update(|_, cx| cx.new(|cx| TileView::new(kind, Theme::build(0), km, cx)));
+        let shown = view.clone();
+        tile.update_in(vcx, |t, window, cx| t.sync(Some(shown), true, false, true, window, cx));
+        vcx.run_until_parked();
+        let (args, reply) = read_asked(&mut calls);
+        assert_eq!((args.upto.as_deref(), args.tool.as_deref()), (Some("e-b1"), Some("b1")));
+        reply.send(Ok(serde_json::to_value(bash_output("alpha\nbeta")).unwrap())).unwrap();
+        vcx.run_until_parked();
+        let body = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| v.agent.body(id).cloned());
+        assert_eq!(body(vcx), Some(Body::Held));
+
+        // A window too small for the output keeps it while the tile shows it, and lets it go once the tile is gone.
+        let squeeze = |vcx: &mut VisualTestContext| {
+            view.update_in(vcx, |v, window, cx| {
+                v.set_window_cap(1);
+                v.sync_history();
+                v.sync_bodies(window, cx);
+                v.sync_history();
+            })
+        };
+        squeeze(vcx);
+        assert_eq!(body(vcx), Some(Body::Held), "the tile's output stays");
+        drop(tile);
+        vcx.run_until_parked();
+        squeeze(vcx);
+        assert_eq!(body(vcx), Some(Body::Stub), "with the tile closed the window lets it go");
+    }
+
+    #[gpui::test]
+    fn the_context_menu_offers_and_runs_its_output_actions_on_a_stubbed_result(cx: &mut TestAppContext) {
+        let (view, vcx, mut calls, id) = stubbed(cx);
+        view.update(vcx, |v, _| {
+            v.pointer.menu =
+                Some(crate::session::pointer::Menu { at: gpui::point(gpui::px(1.0), gpui::px(1.0)), block: id });
+            assert!(v.menu_items().contains(&Item::Open), "{:?}", v.menu_items());
+            assert!(v.menu_items().contains(&Item::Copy));
+        });
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        view.update_in(vcx, |v, window, cx| v.context_press(Press::Item(Item::CopyBlock), window, cx));
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("before"));
+        let (_, reply) = read_asked(&mut calls);
+        reply.send(Ok(serde_json::to_value(bash_output("alpha\nbeta")).unwrap())).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("$ cargo test\nalpha\nbeta"));
+    }
+
+    #[gpui::test]
+    fn an_action_whose_output_cannot_be_read_does_nothing_and_says_so(cx: &mut TestAppContext) {
+        let (view, vcx, mut calls, id) = stubbed(cx);
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        point_at(&view, vcx, id);
+        view.update_in(vcx, |v, window, cx| v.cursor_run("copy", window, cx));
+        vcx.run_until_parked();
+        let (_, reply) = read_asked(&mut calls);
+        reply.send(Err("the session has no result of b1 at e-b1".into())).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("before"));
+        view.read_with(vcx, |v, _| {
+            assert!(v.reading.is_none());
+            assert!(notices(v).iter().any(|n| n.starts_with("The output could not be read")), "{:?}", notices(v));
+        });
+    }
+
+    #[gpui::test]
+    fn a_read_for_a_view_that_began_afresh_is_not_for_its_new_blocks(cx: &mut TestAppContext) {
+        let (view, vcx, mut calls, _) = stubbed(cx);
+        view.update_in(vcx, |v, window, cx| {
+            let id = v.agent.entries().iter().find(|e| matches!(e.block, Block::Result { .. })).unwrap().id;
+            v.fold_row(result_row(v, id), true, window, cx);
+        });
+        vcx.run_until_parked();
+        let (_, stale) = read_asked(&mut calls);
+        // The replay starts the view over: the same ids and tokens are used for the blocks that come again.
+        replay_open(&view, vcx);
+        event(vcx, &view, AgentEvent::TurnMark { leaf: None });
+        event(vcx, &view, start("b1", "cargo test"));
+        event(vcx, &view, stub_end("b1", "alpha\nbeta"));
+        event(vcx, &view, AgentEvent::Replay(false));
+        view.update_in(vcx, |v, window, cx| v.settle(window, cx));
+        vcx.run_until_parked();
+        let (_, fresh) = read_asked(&mut calls);
+        let id = view.read_with(vcx, |v, _| {
+            let id = v.agent.entries().iter().find(|e| matches!(e.block, Block::Result { .. })).unwrap().id;
+            assert_eq!(v.agent.body(id), Some(&Body::Loading), "the rows are open and asked for again");
+            id
+        });
+        stale.send(Err("the connection was lost".into())).unwrap();
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.agent.body(id), Some(&Body::Loading), "the stale answer is not about this row");
+            assert_eq!(v.body_fetches, 1);
+        });
+        fresh.send(Ok(serde_json::to_value(bash_output("alpha\nbeta")).unwrap())).unwrap();
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.agent.body(id), Some(&Body::Held));
+            assert_eq!(v.body_fetches, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_row_on_an_earlier_page_reads_its_output(cx: &mut TestAppContext) {
+        let (view, vcx) = setup(cx);
+        let (tx, mut calls) = unbounded_channel();
+        view.update(vcx, |v, _| {
+            v.host = Some(HostProxy::new(tx));
+            v.agent.status.session_path = Some("/s/abc.jsonl".into());
+        });
+        event(vcx, &view, AgentEvent::Earlier { upto: "e-page".into() });
+        event(vcx, &view, AgentEvent::TurnMark { leaf: Some("leaf1".into()) });
+        event(vcx, &view, AgentEvent::UserPrompt { text: "now".into(), images: Vec::new(), command: None });
+        event(vcx, &view, AgentEvent::Text("reply".into()));
+        event(vcx, &view, AgentEvent::BlockEnd);
+        view.update_in(vcx, |v, window, cx| {
+            v.toggle_expanded();
+            v.toggle_expanded();
+            v.settle(window, cx);
+        });
+        vcx.run_until_parked();
+        let (args, reply) = read_asked(&mut calls);
+        assert_eq!((args.upto.as_deref(), args.tool), (Some("e-page"), None));
+        let page = Page {
+            events: vec![
+                AgentEvent::TurnMark { leaf: None },
+                AgentEvent::UserPrompt { text: "before".into(), images: Vec::new(), command: None },
+                start("p1", "ls"),
+                stub_end("p1", "one\ntwo"),
+                AgentEvent::Text("older".into()),
+                AgentEvent::BlockEnd,
+            ],
+            earlier: None,
+        };
+        reply.send(Ok(serde_json::to_value(page).unwrap())).unwrap();
+        vcx.run_until_parked();
+        let (args, _) = read_asked(&mut calls);
+        assert_eq!((args.upto.as_deref(), args.tool.as_deref()), (Some("e-p1"), Some("p1")));
+        view.read_with(vcx, |v, _| {
+            let id = v.agent.entries().iter().find(|e| matches!(e.block, Block::Result { .. })).unwrap().id;
+            assert_eq!(v.agent.body(id), Some(&Body::Loading));
+        });
+    }
+
+    #[gpui::test]
+    fn at_most_body_fetches_reads_are_out_at_once_even_when_their_rows_are_gone(cx: &mut TestAppContext) {
+        use mu_front::limits::BODY_FETCHES;
+        let (view, vcx) = setup(cx);
+        let (tx, mut calls) = unbounded_channel();
+        view.update(vcx, |v, _| {
+            v.host = Some(HostProxy::new(tx));
+            v.agent.status.session_path = Some("/s/abc.jsonl".into());
+        });
+        event(vcx, &view, AgentEvent::TurnMark { leaf: None });
+        for n in 0..BODY_FETCHES + 2 {
+            event(vcx, &view, start(&format!("b{n}"), "ls"));
+            event(vcx, &view, stub_end(&format!("b{n}"), "x"));
+        }
+        event(vcx, &view, AgentEvent::Text("done".into()));
+        event(vcx, &view, AgentEvent::BlockEnd);
+        view.update_in(vcx, |v, window, cx| {
+            v.toggle_expanded();
+            v.toggle_expanded();
+            v.settle(window, cx);
+        });
+        vcx.run_until_parked();
+        let replies: Vec<_> = reads(&mut calls).into_iter().map(|(_, reply)| reply).collect();
+        assert_eq!(replies.len(), BODY_FETCHES, "the rest wait for a read to end");
+        // The rows go (a replay), and the reads are still out: no more are started for what comes next.
+        replay_open(&view, vcx);
+        event(vcx, &view, AgentEvent::TurnMark { leaf: None });
+        for n in 0..2 {
+            event(vcx, &view, start(&format!("n{n}"), "ls"));
+            event(vcx, &view, stub_end(&format!("n{n}"), "x"));
+        }
+        event(vcx, &view, AgentEvent::Text("done".into()));
+        event(vcx, &view, AgentEvent::BlockEnd);
+        event(vcx, &view, AgentEvent::Replay(false));
+        view.update_in(vcx, |v, window, cx| v.settle(window, cx));
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            let open = v.unit_keys.iter().filter(|k| k.open_tool().is_some()).count();
+            assert_eq!(open, 2, "the rows that came after the replay are open");
+        });
+        assert!(reads(&mut calls).is_empty(), "the reads that are out still count");
+        for reply in replies {
+            reply.send(Err("gone".into())).unwrap();
+        }
+        vcx.run_until_parked();
+        assert!(!reads(&mut calls).is_empty(), "a slot is free once a read ends");
+    }
+
+    /// The `ToolEnd` of a `fetch` call as stored history sends it: a stub that names session entry `e-<id>`.
+    fn fetch_stub_end(id: &str, text: &str) -> AgentEvent {
+        let mut events = [AgentEvent::ToolEnd { id: id.into(), name: "fetch".into(), output: ToolOutput::ok(text) }];
+        mu_base::wire::compact_tools(&mut events, |id, _| format!("e-{id}"));
+        let [end] = events;
+        end
+    }
+
+    fn fetch_start(id: &str) -> AgentEvent {
+        AgentEvent::ToolStart { id: id.into(), name: "fetch".into(), args: json!({"url": id}), builtin: true }
+    }
+
+    /// A tile holding the stubbed results `b1` and `b2` (what `end` makes of them), the tool rows folded.
+    fn two_stubbed<'a>(
+        cx: &'a mut TestAppContext,
+        call: fn(&str) -> AgentEvent,
+        end: fn(&str, &str) -> AgentEvent,
+        texts: [&str; 2],
+    ) -> (Entity<SessionView>, &'a mut VisualTestContext, tokio::sync::mpsc::UnboundedReceiver<SessionIn>, [BlockId; 2])
+    {
+        let (view, vcx) = setup(cx);
+        let (tx, calls) = unbounded_channel();
+        view.update(vcx, |v, _| {
+            v.host = Some(HostProxy::new(tx));
+            v.agent.status.session_path = Some("/s/abc.jsonl".into());
+        });
+        event(vcx, &view, AgentEvent::TurnMark { leaf: None });
+        for (id, text) in ["b1", "b2"].into_iter().zip(texts) {
+            event(vcx, &view, call(id));
+            event(vcx, &view, end(id, text));
+        }
+        event(vcx, &view, AgentEvent::Text("done".into()));
+        event(vcx, &view, AgentEvent::BlockEnd);
+        view.update(vcx, |v, _| v.toggle_expanded());
+        view.update_in(vcx, |v, window, cx| v.settle(window, cx));
+        let ids: Vec<BlockId> = view.read_with(vcx, |v, _| {
+            v.agent.entries().iter().filter(|e| matches!(e.block, Block::Result { .. })).map(|e| e.id).collect()
+        });
+        (view, vcx, calls, [ids[0], ids[1]])
+    }
+
+    fn bash_call(id: &str) -> AgentEvent {
+        start(id, "cargo test")
+    }
+
+    #[gpui::test]
+    fn copying_two_results_when_the_window_fits_one_ends_with_both_outputs(cx: &mut TestAppContext) {
+        let (a_text, b_text) = (format!("alpha {}", "a".repeat(4000)), format!("beta {}", "b".repeat(4000)));
+        let (view, vcx, mut calls, [a, b]) = two_stubbed(cx, bash_call, stub_end, [&a_text, &b_text]);
+        view.update_in(vcx, |v, window, cx| {
+            // `a` is held already (a row of it was opened once); the window has room for one of the two.
+            assert!(v.agent.install_body(a, "e-b1", &bash_output(&a_text)));
+            v.set_window_cap(6_000);
+            v.sync_history();
+            assert_eq!(v.agent.body(a), Some(&Body::Held));
+            v.enter_cursor();
+            v.settle(window, cx);
+            let (row_a, row_b) = (result_row(v, a), result_row(v, b));
+            let cursor = v.cursor.as_mut().expect("the cursor");
+            cursor.point(row_a);
+            cursor.marks.extend([row_a, row_b]);
+        });
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        view.update_in(vcx, |v, window, cx| v.cursor_run("copy", window, cx));
+        vcx.run_until_parked();
+        let asked = reads(&mut calls);
+        assert_eq!(asked.iter().map(|(a, _)| a.tool.as_deref()).collect::<Vec<_>>(), [Some("b2")]);
+        for (_, reply) in asked {
+            reply.send(Ok(serde_json::to_value(bash_output(&b_text)).unwrap())).unwrap();
+        }
+        vcx.run_until_parked();
+        let copied = clipboard(vcx).unwrap_or_default();
+        assert!(copied.contains(&a_text) && copied.contains(&b_text), "both outputs: {} bytes", copied.len());
+        view.read_with(vcx, |v, _| assert!(v.reading.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_context_menu_copies_a_selection_of_stubbed_results_only_once_all_their_outputs_are_read(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::views::transcript::Touch;
+        let (view, vcx, mut calls, [a, b]) =
+            two_stubbed(cx, fetch_start, fetch_stub_end, ["first page", "second page"]);
+        view.update_in(vcx, |v, window, cx| {
+            v.touch(Touch::Down(vec![a]), window, cx);
+            v.touch(Touch::Over(vec![b]), window, cx);
+            v.pointer.menu =
+                Some(crate::session::pointer::Menu { at: gpui::point(gpui::px(1.0), gpui::px(1.0)), block: a });
+            let items = v.menu_items();
+            assert!(items.contains(&Item::Copy) && items.contains(&Item::QuoteSelection), "{items:?}");
+        });
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        view.update_in(vcx, |v, window, cx| v.context_press(Press::Item(Item::Copy), window, cx));
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("before"));
+        let asked = reads(&mut calls);
+        let mut tools: Vec<_> = asked.iter().map(|(a, _)| a.tool.clone().unwrap()).collect();
+        tools.sort();
+        assert_eq!(tools, ["b1", "b2"], "the whole selection is read, not only the block the menu is on");
+        for (args, reply) in asked {
+            let text = if args.tool.as_deref() == Some("b1") { "first page" } else { "second page" };
+            reply.send(Ok(serde_json::to_value(ToolOutput::ok(text)).unwrap())).unwrap();
+        }
+        vcx.run_until_parked();
+        let copied = clipboard(vcx).unwrap_or_default();
+        assert!(copied.contains("first page") && copied.contains("second page"), "{copied}");
+    }
+
+    #[gpui::test]
+    fn the_context_menu_offers_copy_and_quote_for_a_stub_that_has_no_text_until_it_is_read(cx: &mut TestAppContext) {
+        let (view, vcx, mut calls, [a, _]) =
+            two_stubbed(cx, fetch_start, fetch_stub_end, ["first page", "second page"]);
+        view.update(vcx, |v, _| {
+            v.pointer.menu =
+                Some(crate::session::pointer::Menu { at: gpui::point(gpui::px(1.0), gpui::px(1.0)), block: a });
+            let items = v.menu_items();
+            for item in [Item::Copy, Item::CopyBlock, Item::Quote] {
+                assert!(items.contains(&item), "{item:?} in {items:?}");
+            }
+        });
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        view.update_in(vcx, |v, window, cx| v.context_press(Press::Item(Item::CopyBlock), window, cx));
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("before"));
+        let (args, reply) = read_asked(&mut calls);
+        assert_eq!((args.upto.as_deref(), args.tool.as_deref()), (Some("e-b1"), Some("b1")));
+        reply.send(Ok(serde_json::to_value(ToolOutput::ok("first page")).unwrap())).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("first page"));
+    }
+
+    #[gpui::test]
+    fn a_click_cancels_the_action_that_waits_for_an_output(cx: &mut TestAppContext) {
+        use crate::views::transcript::Touch;
+        let (view, vcx, mut calls, id) = stubbed(cx);
+        vcx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        point_at(&view, vcx, id);
+        view.update_in(vcx, |v, window, cx| v.cursor_run("copy", window, cx));
+        vcx.run_until_parked();
+        let (_, reply) = read_asked(&mut calls);
+        view.read_with(vcx, |v, _| assert!(v.reading.is_some()));
+        view.update_in(vcx, |v, window, cx| {
+            let row = result_row(v, id);
+            v.touch(Touch::Row(row), window, cx);
+        });
+        view.read_with(vcx, |v, _| assert!(v.reading.is_none(), "the click is the newer intent"));
+        reply.send(Ok(serde_json::to_value(bash_output("alpha\nbeta")).unwrap())).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(clipboard(vcx).as_deref(), Some("before"), "the copy that was waiting did not happen");
+        view.read_with(vcx, |v, _| assert_eq!(v.agent.body(id), Some(&Body::Held), "the output is read all the same"));
+    }
+
+    #[gpui::test]
+    fn an_output_tile_does_not_rebind_to_a_new_result_after_a_full_replay(cx: &mut TestAppContext) {
+        use crate::shell::{SessionKey, ViewKind};
+        use crate::tile_views::TileView;
+        let (view, vcx, mut calls, id) = stubbed(cx);
+        let kind = ViewKind::ToolOutput { session: SessionKey(1), block: id };
+        let tile =
+            vcx.update(|_, cx| cx.new(|cx| TileView::new(kind, Theme::build(0), Rc::new(Keymap::defaults()), cx)));
+        let sync = |vcx: &mut VisualTestContext| {
+            let shown = view.clone();
+            tile.update_in(vcx, |t, window, cx| t.sync(Some(shown), true, false, true, window, cx));
+            vcx.run_until_parked();
+        };
+        sync(vcx);
+        let (_, reply) = read_asked(&mut calls);
+        reply.send(Ok(serde_json::to_value(bash_output("alpha\nbeta")).unwrap())).unwrap();
+        vcx.run_until_parked();
+        // The view starts over: the same numeric id now names another result, so the old tile stays stale.
+        event(vcx, &view, AgentEvent::Replay(true));
+        view.update(vcx, |v, _| v.agent.status.session_path = Some("/s/abc.jsonl".into()));
+        event(vcx, &view, AgentEvent::TurnMark { leaf: None });
+        event(vcx, &view, start("n1", "ls"));
+        event(vcx, &view, stub_end("n1", "one\ntwo"));
+        event(vcx, &view, AgentEvent::Replay(false));
+        view.update_in(vcx, |v, window, cx| v.settle(window, cx));
+        vcx.run_until_parked();
+        sync(vcx);
+        assert!(
+            reads(&mut calls).is_empty(),
+            "a full replay invalidates the old tile rather than showing another tool"
+        );
+        view.read_with(vcx, |v, _| assert!(v.shown_outputs.is_empty()));
     }
 }

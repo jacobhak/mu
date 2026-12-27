@@ -6,7 +6,7 @@ use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalScope};
 use mu_base::wire::{
     ClientLine, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE,
-    SNAPSHOT_WIRE, WIRE, WireCommand, to_line,
+    SNAPSHOT_WIRE, STORED_TOOLS_WIRE, WIRE, WireCommand, to_line,
 };
 use mu_testutil::{Reply, block_on, fake_server};
 use serde_json::{Value, json};
@@ -235,6 +235,7 @@ fn hello_as(wire: u32, host: &str, take: bool, role: Role, attend: bool) -> Clie
         history: mu_base::wire::History::All,
         snapshot: false,
         history_checkpoint: None,
+        deferred_tools: false,
         codec: None,
     }
 }
@@ -472,6 +473,7 @@ fn a_host_only_hello_is_refused_by_an_agent() {
         history: mu_base::wire::History::All,
         snapshot: false,
         history_checkpoint: None,
+        deferred_tools: false,
         codec: None,
     });
     let reply = c.next().unwrap();
@@ -1114,7 +1116,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":58,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":59,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 
@@ -2988,6 +2990,7 @@ fn hello_history(host: &str, history: mu_base::wire::History, attend: bool) -> C
         history,
         snapshot: false,
         history_checkpoint: None,
+        deferred_tools: false,
         codec: None,
     }
 }
@@ -3199,6 +3202,46 @@ fn a_completed_recent_history_checkpoint_skips_the_stored_bytes_until_the_sessio
 }
 
 #[test]
+fn a_recent_history_checkpoint_does_not_carry_over_to_a_different_deferred_tools_projection() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    let (file, _) = big_session(&home, &cwd, 2, 32);
+    let mut agent = Agent::start(&home, &cwd, &["--resume", file.to_str().unwrap()]);
+    let join = |offered: &str, deferred: bool| {
+        let mut c = Client::connect(&agent.socket);
+        let mut hello = hello_history("desktop", History::Recent(1), true);
+        let ClientLine::Hello { history_checkpoint, reconnect, deferred_tools, .. } = &mut hello else {
+            unreachable!()
+        };
+        *history_checkpoint = Some(offered.into());
+        *reconnect = !offered.is_empty();
+        *deferred_tools = deferred;
+        c.send(&hello);
+        let host = c.next().unwrap()["hello"]["host"].clone();
+        let lines = c.until(caught_up);
+        let token = lines
+            .iter()
+            .find(|v| v["pushed"]["name"] == HISTORY_CHECKPOINT)
+            .and_then(|v| v["pushed"]["data"].as_str())
+            .map(str::to_owned);
+        (host, token.unwrap_or_default())
+    };
+    let (_, whole) = join("", false);
+    assert!(!whole.is_empty());
+    let (host, _) = join(&whole, false);
+    assert_eq!(host["history_retained"], true, "the same projection is retained");
+    let (host, stubbed) = join(&whole, true);
+    assert!(host["history_retained"].is_null(), "stubs are not the history the client holds");
+    let (host, _) = join(&stubbed, true);
+    assert_eq!(host["history_retained"], true);
+    let (host, _) = join(&stubbed, false);
+    assert!(host["history_retained"].is_null(), "whole results are not the history the client holds");
+    let mut driver = control(&agent, "driver", false);
+    driver.command(AgentCommand::Exit);
+    assert!(agent.wait_exit().success());
+}
+
+#[test]
 fn attaching_to_a_long_session_sends_a_tail_and_the_rest_is_read_by_page() {
     use mu_base::wire::History;
     let (home, cwd) = fixture();
@@ -3319,6 +3362,79 @@ fn mobile_reconnect_restores_running_clocks_then_replays_the_same_final_duration
     }
     let stored = join_snapshot(&mut Client::connect(&agent.socket), "again");
     assert_eq!(timings(&stored), finished);
+}
+
+#[test]
+fn a_stored_tool_result_is_announced_with_its_entry_to_a_current_client_only() {
+    let home = home_with_key(&tool_model(json!({"command": "echo stored-output"})));
+    let cwd = mu_testutil::tmp();
+    let agent = Agent::start(&home, &cwd, &[]);
+    let mut older = Client::connect(&agent.socket);
+    older.send(&hello_as(STORED_TOOLS_WIRE - 1, "older", false, Role::Observe, true));
+    assert_eq!(older.next().unwrap()["hello"]["wire"], STORED_TOOLS_WIRE - 1);
+    older.until(caught_up);
+    let mut desk = control(&agent, "desk", false);
+    desk.command(AgentCommand::Prompt("go".into()));
+    let lines = desk.until(|v| event_is(v, "TurnEnd"));
+    let ended = lines.iter().position(|v| event_is(v, "ToolEnd")).expect("the tool ended");
+    let stored = lines.iter().position(|v| event_is(v, "ToolStored")).expect("the result was announced");
+    assert!(ended < stored);
+    let notice = &lines[stored]["event"]["Event"]["ToolStored"];
+    assert_eq!(notice["id"], "t1");
+    let entry = notice["entry"].as_str().unwrap();
+    let file = session_file(&home, &agent.session);
+    assert!(fs_text(&file).contains(&format!("\"id\":\"{entry}\"")), "{entry} is an entry of the session");
+    desk.send(&ClientLine::Host {
+        id: 1,
+        call: "history_page".into(),
+        args: json!({"session": file, "upto": entry, "tool": "t1", "budget": 1}),
+    });
+    let reply = desk.until(|v| v["hostReply"]["id"] == 1).pop().unwrap();
+    assert!(reply["hostReply"]["result"]["Ok"]["text"].as_str().unwrap().contains("stored-output"), "{reply}");
+
+    let seen = older.until(|v| event_is(v, "TurnEnd"));
+    assert!(seen.iter().any(|v| event_is(v, "ToolEnd")));
+    assert!(!seen.iter().any(|v| v.to_string().contains("ToolStored")));
+}
+
+#[test]
+fn a_deferred_tools_hello_gets_stubs_for_the_stored_results_and_others_get_them_whole() {
+    use mu_base::wire::History;
+    let (home, cwd) = fixture();
+    let (file, _) = big_session(&home, &cwd, 2, 8);
+    let agent = Agent::start(&home, &cwd, &["--resume", file.to_str().unwrap()]);
+    let join = |wire: u32, deferred: bool| {
+        let mut c = Client::connect(&agent.socket);
+        let mut hello = hello_history("desktop", History::Recent(1 << 20), true);
+        let ClientLine::Hello { wire: w, deferred_tools, .. } = &mut hello else { unreachable!() };
+        (*w, *deferred_tools) = (wire, deferred);
+        c.send(&hello);
+        assert_eq!(c.next().unwrap()["hello"]["wire"], wire);
+        let lines = c.until(caught_up);
+        let outputs: Vec<Value> =
+            lines.iter().filter_map(|v| v["event"]["Event"].get("ToolEnd")).map(|end| end["output"].clone()).collect();
+        (c, outputs)
+    };
+    let (mut desktop, stubs) = join(WIRE, true);
+    assert_eq!(stubs.len(), 2);
+    for stub in &stubs {
+        assert_eq!(stub["text"], "");
+        assert!(stub["details"]["muDeferred"].is_string(), "{stub}");
+    }
+    let token = stubs[1]["details"]["muDeferred"].as_str().unwrap();
+    desktop.send(&ClientLine::Host {
+        id: 1,
+        call: "history_page".into(),
+        args: json!({"session": file, "upto": token, "tool": "c2", "budget": 1}),
+    });
+    let reply = desktop.until(|v| v["hostReply"]["id"] == 1).pop().unwrap();
+    assert_eq!(reply["hostReply"]["result"]["Ok"]["text"], "x".repeat(8 * 1024));
+
+    for (wire, deferred) in [(WIRE, false), (STORED_TOOLS_WIRE - 1, true)] {
+        let (_, whole) = join(wire, deferred);
+        assert_eq!(whole.len(), 2);
+        assert!(whole.iter().all(|o| o["text"] == "x".repeat(8 * 1024) && o["details"].is_null()), "{whole:?}");
+    }
 }
 
 #[test]
@@ -3572,6 +3688,7 @@ fn deflate_v1_negotiates_over_a_real_agent_socket_and_cuts_wire_bytes() {
                 history: History::All,
                 snapshot: false,
                 history_checkpoint: None,
+                deferred_tools: false,
                 codec: None,
             })
             .await
@@ -3603,6 +3720,7 @@ fn deflate_v1_negotiates_over_a_real_agent_socket_and_cuts_wire_bytes() {
                 history: History::All,
                 snapshot: false,
                 history_checkpoint: None,
+                deferred_tools: false,
                 codec: Some(CODEC_V1.into()),
             })
             .await
@@ -3636,6 +3754,7 @@ fn deflate_v1_negotiates_over_a_real_agent_socket_and_cuts_wire_bytes() {
                 history: History::None,
                 snapshot: false,
                 history_checkpoint: None,
+                deferred_tools: false,
                 codec: Some(CODEC_V1.into()),
             })
             .await
@@ -3724,6 +3843,7 @@ fn deflate_v1_negotiates_over_a_real_agent_socket_and_cuts_wire_bytes() {
                 history: History::None,
                 snapshot: false,
                 history_checkpoint: None,
+                deferred_tools: false,
                 codec: Some(CODEC_V1.into()),
             })
             .await

@@ -83,6 +83,9 @@ impl Agent {
             self.turn_msgs.push(v);
         }
         let id = self.session.as_mut().and_then(|s| s.message(&m));
+        if let (Message::ToolResult { tool_call_id, .. }, Some(entry)) = (&m, &id) {
+            self.emit(AgentEvent::ToolStored { id: tool_call_id.clone(), entry: entry.clone() });
+        }
         // A reply's status goes out from `record_reply`, once its quota is applied.
         let reply = matches!(m, Message::Assistant { .. });
         self.messages.push(m, id, reminder);

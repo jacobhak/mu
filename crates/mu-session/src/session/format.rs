@@ -616,14 +616,7 @@ fn read_page(
                 extras.sort_by_key(|(after, _)| *after);
                 let mut events = mu_base::message::events_of(messages, Some((ids, earlier.as_deref())), extras);
                 if compact {
-                    // Call ids may repeat. Pair in message order, leaving synthetic results without an entry intact.
-                    let entries = messages.iter().zip(ids).filter(|(m, _)| matches!(m, Message::ToolResult { .. }));
-                    let ends = events.iter_mut().filter(|e| matches!(e, AgentEvent::ToolEnd { .. }));
-                    for (event, (_, entry)) in ends.zip(entries) {
-                        if !entry.is_empty() {
-                            mu_base::wire::compact_tools(std::slice::from_mut(event), |_, _| entry.clone());
-                        }
-                    }
+                    mu_base::wire::compact_stored_tools(&mut events, messages, ids);
                 }
                 return Ok((events, earlier));
             }

@@ -25,10 +25,13 @@ use mu_base::todo::Phase;
 use mu_base::tool::ToolOutput;
 use mu_common::paths::Home;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
+
+mod deferred;
+pub use deferred::{Body, Fetch};
 
 /// Bash commands kept for `/copy`.
 const BASH_CMDS_MAX: usize = 50;
@@ -197,6 +200,16 @@ pub struct AgentView {
     turns: VecDeque<TurnStart>,
     /// The entries the last batch of changes reported closed (`Retention::Open`).
     reported: HashSet<BlockId>,
+    /// The closed tool results whose bodies can be let go of and fetched again (`deferred`).
+    tools: BTreeMap<BlockId, deferred::Source>,
+    /// The newest closed result of each call id: what a `ToolStored` of that id is about.
+    last_results: HashMap<String, BlockId>,
+    /// The closed result whose `ToolStored` is still to come: no turn is let go of meanwhile (`deferred`).
+    awaiting_stored: Option<BlockId>,
+    /// The connection sends `ToolStored`; only a live result then waits for it (`deferred`).
+    stored_notices: bool,
+    /// The results a reader has open: their bodies, and the turns that hold them, are not let go of.
+    pinned: HashSet<BlockId>,
     browsing: bool,
     /// The open call entry of each call id, and the arguments of those still streaming.
     open_calls: HashMap<String, BlockId>,
@@ -305,6 +318,11 @@ impl AgentView {
         self
     }
 
+    /// `with_retention` for a view that exists: what it keeps from the next `take_changes` on.
+    pub fn set_retention(&mut self, retention: Retention) {
+        self.retention = retention;
+    }
+
     pub fn with_notify(mut self, cfg: MuNotify) -> Self {
         self.notify_cfg = cfg;
         self
@@ -337,6 +355,11 @@ impl AgentView {
             retention: Retention::All,
             turns: VecDeque::new(),
             reported: HashSet::new(),
+            tools: BTreeMap::new(),
+            last_results: HashMap::new(),
+            awaiting_stored: None,
+            stored_notices: false,
+            pinned: HashSet::new(),
             browsing: false,
             open_calls: HashMap::new(),
             streaming: HashMap::new(),
@@ -648,7 +671,12 @@ impl AgentView {
                     })
                     .collect();
             }
-            Retention::Window { cap } => self.evict_to(cap),
+            Retention::Window { cap } => {
+                self.stub_to(cap);
+                if self.awaiting_stored.is_none() {
+                    self.evict_to(cap);
+                }
+            }
         }
         std::mem::take(&mut self.changes)
     }
@@ -680,22 +708,41 @@ impl AgentView {
             .iter()
             .filter(|e| e.state == State::Closed)
             .map(|e| e.block.weight() + e.source_cwd.as_ref().map_or(0, |p| p.as_os_str().len()))
-            .sum()
+            .sum::<usize>()
+            + self.argument_bytes()
+    }
+
+    /// What the closed entries may hold: `cap`, and `BROWSING_FACTOR` times as much while browsing.
+    fn limit(&self, cap: usize) -> usize {
+        if self.browsing { cap.saturating_mul(limits::BROWSING_FACTOR) } else { cap }
     }
 
     /// Lets go of the oldest turns until the closed entries hold at most `cap` bytes (`BROWSING_FACTOR` times as
-    /// many while browsing). The last turn stays whatever it weighs, and so does what is open.
+    /// many while browsing). The last turn stays whatever it weighs, and so does what is open, and so does a turn
+    /// that holds a result a reader has open (nothing newer goes before it) while the closed entries hold at most
+    /// `BROWSING_FACTOR` times `cap`; past that the turn goes, and the result is no longer held open.
     fn evict_to(&mut self, cap: usize) {
-        let cap = if self.browsing { cap.saturating_mul(limits::BROWSING_FACTOR) } else { cap };
-        while self.held_bytes() > cap {
+        let beyond = cap.saturating_mul(limits::BROWSING_FACTOR);
+        let cap = self.limit(cap);
+        loop {
+            let held = self.held_bytes();
+            if held <= cap {
+                break;
+            }
             // Entries before the first turn's mark go first, then the first turn.
             let (cut, leaf, pop) = match (self.entries.first(), self.turns.front(), self.turns.get(1)) {
                 (Some(e), Some(t0), _) if e.id < t0.first => (t0.first, t0.leaf.clone(), false),
                 (_, Some(_), Some(t1)) => (t1.first, t1.leaf.clone(), true),
                 _ => break,
             };
+            if held <= beyond && self.pinned.iter().any(|id| *id < cut && self.index_of(*id).is_some()) {
+                break;
+            }
             let before = self.entries.len();
             self.entries.retain(|e| e.id >= cut || e.state == State::Open);
+            self.tools = self.tools.split_off(&cut);
+            self.pinned.retain(|id| *id >= cut);
+            self.last_results.retain(|_, id| *id >= cut);
             if pop {
                 self.turns.pop_front();
             }
@@ -737,6 +784,7 @@ impl AgentView {
         let last = entries.last().map(|e| e.id);
         entries.append(&mut self.entries);
         self.entries = entries;
+        self.tools.extend(std::mem::take(&mut page.tools).into_iter().map(|(id, source)| (moved(id), source)));
         let mut turns: VecDeque<TurnStart> =
             page.turns.drain(..).map(|t| TurnStart { first: moved(t.first), leaf: t.leaf }).collect();
         turns.append(&mut self.turns);
@@ -872,6 +920,7 @@ impl AgentView {
             .with_retention(self.retention)
             .with_home(self.home.take());
         next.browsing = self.browsing;
+        next.stored_notices = self.stored_notices;
         next.term_size = self.term_size;
         next.source_cwd.clone_from(&self.source_cwd);
         next.catching_up = true;
@@ -910,6 +959,12 @@ impl AgentView {
         });
         next.turns = std::mem::take(&mut self.turns);
         next.turns.retain(|turn| turn.first < checkpoint.end);
+        next.tools = std::mem::take(&mut self.tools);
+        next.tools.retain(|id, _| *id < checkpoint.end);
+        next.forget_loading();
+        next.last_results = std::mem::take(&mut self.last_results);
+        next.last_results.retain(|_, id| *id < checkpoint.end);
+        next.pinned = std::mem::take(&mut self.pinned);
         next.images_asked = std::mem::take(&mut self.images_asked);
         next.images_asked.retain(|(id, _)| *id < checkpoint.end);
         next.stream.set_show_thinking(self.stream.show_thinking());
@@ -1001,7 +1056,9 @@ impl AgentView {
             AgentEvent::Replay(false) => {
                 self.catching_up = false;
                 self.replaying_retained = false;
+                self.awaiting_stored = None;
             }
+            AgentEvent::ConnectionWire(wire) => self.stored_notices = wire >= mu_base::wire::STORED_TOOLS_WIRE,
             AgentEvent::Earlier { upto } => self.earlier = Some(upto),
             AgentEvent::Withdrawn => {
                 self.withdrew = true;
@@ -1121,7 +1178,7 @@ impl AgentView {
                     Some(Block::Call(c)) => c.args.clone(),
                     _ => Value::Null,
                 };
-                self.finish_tool_result(open, &name, &args, &output);
+                self.finish_tool_result(open, &id, &name, &args, &output);
             }
             AgentEvent::Request(RequestUpdate::Sent { .. }) => {
                 self.attempt_start = Some(BlockId(self.next_id));
@@ -1256,12 +1313,18 @@ impl AgentView {
                         // A bash job's card takes the place of the row that launched it.
                         let launch = (r.kind == JobKind::Bash).then(|| self.launch_row(&r.name)).flatten();
                         if let Some(i) = launch {
+                            let id = self.entries[i].id;
                             let e = &mut self.entries[i];
                             e.block = block;
                             e.key = key;
                             e.fold = fold;
                             e.generation += 1;
-                            self.changes.push(Change::Closed(e.id));
+                            self.tools.remove(&id);
+                            self.pinned.remove(&id);
+                            if self.awaiting_stored == Some(id) {
+                                self.awaiting_stored = None;
+                            }
+                            self.changes.push(Change::Closed(id));
                             continue;
                         }
                         let id = self.next_entry(key, State::Closed, fold, block);
@@ -1312,6 +1375,7 @@ impl AgentView {
                 self.sync_todo();
             }
             AgentEvent::TurnEnd { aborted } => {
+                self.awaiting_stored = None;
                 note_mentioned(&mut self.recent_files, &self.reply_text);
                 self.reply_text.clear();
                 self.pty = None;
@@ -1334,6 +1398,7 @@ impl AgentView {
                 }
                 fx.push(Effect::TurnEnded { aborted });
             }
+            AgentEvent::ToolStored { id, entry } => self.tool_stored(&id, entry),
             AgentEvent::Queue(q) => self.queued = q,
             AgentEvent::QueuedDropped(queued) => fx.push(Effect::Restore { queued }),
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
@@ -1441,7 +1506,7 @@ impl AgentView {
     }
 
     /// The call ended: its entry (or a new one) becomes the result and closes.
-    fn finish_tool_result(&mut self, open: Option<usize>, name: &str, args: &Value, output: &ToolOutput) {
+    fn finish_tool_result(&mut self, open: Option<usize>, call: &str, name: &str, args: &Value, output: &ToolOutput) {
         let builtin = match open.map(|i| &self.entries[i].block) {
             Some(Block::Call(c)) => c.builtin,
             _ => true,
@@ -1453,7 +1518,7 @@ impl AgentView {
         let images = output.images.iter().map(|i| ImageRef::of(&self.blobs, i)).collect();
         let block = Block::Result { blocks: kind.blocks(name, args, output), kind, images };
         let fold = self.default_fold;
-        match open {
+        let id = match open {
             Some(i) => {
                 let e = &mut self.entries[i];
                 e.block = block;
@@ -1461,11 +1526,11 @@ impl AgentView {
                 e.fold = fold;
                 e.generation += 1;
                 self.changes.push(Change::Closed(e.id));
+                e.id
             }
-            None => {
-                self.push_folded(block, fold);
-            }
-        }
+            None => self.push_folded(block, fold),
+        };
+        self.note_result(id, call, name, args, builtin, output);
     }
 }
 
@@ -2557,6 +2622,49 @@ mod tests {
         assert_eq!(kinds(&v), ["launch", "card"]);
         v.on_event(AgentEvent::Jobs(vec![finished_bash("bg_1")]));
         assert_eq!(kinds(&v), ["card", "card"]);
+    }
+
+    #[test]
+    fn window_pressure_leaves_the_card_that_took_a_launch_rows_place_whole() {
+        use mu_base::tool::BashMeta;
+        let mut v = view().with_retention(Retention::Window { cap: 200 });
+        let launch_meta = || Some(ToolMeta::Bash(BashMeta { background: Some("bg_1".into()), ..Default::default() }));
+        v.on_event(AgentEvent::TurnMark { leaf: None });
+        v.on_event(start("t1", "bash", json!({"command": "cargo build", "async": true})));
+        // The launch comes as a stub whose body was read again: held, and stored, so the window may stub it.
+        let mut stub = output("");
+        stub.meta = launch_meta();
+        stub.details = Some(json!({"muDeferred": "e-t1"}));
+        v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: stub });
+        let launch = v.entries()[0].id;
+        let mut full = output("Started background job bg_1.");
+        full.meta = launch_meta();
+        assert!(v.install_body(launch, "e-t1", &full));
+        v.on_event(AgentEvent::JobOutput { id: "bg_1".into(), tail: "Compiling mu\n".repeat(50) });
+        v.on_event(AgentEvent::Jobs(vec![finished_bash("bg_1")]));
+        assert_eq!(kinds(&v), ["card"]);
+        v.take_changes();
+        assert_eq!(kinds(&v), ["card"], "the window did not put the stub where the card is");
+        assert!(pending(&v).contains("Compiling mu"));
+    }
+
+    #[test]
+    fn replacing_a_stubbed_launch_row_with_its_job_card_clears_its_deferred_state() {
+        use mu_base::tool::BashMeta;
+        let mut v = view().with_retention(Retention::Window { cap: 200 });
+        v.on_event(AgentEvent::TurnMark { leaf: None });
+        v.on_event(start("t1", "bash", json!({"command": "cargo build", "async": true})));
+        let mut stub = output("");
+        stub.meta = Some(ToolMeta::Bash(BashMeta { background: Some("bg_1".into()), ..Default::default() }));
+        stub.details = Some(json!({"muDeferred": "e-t1"}));
+        v.on_event(AgentEvent::ToolEnd { id: "t1".into(), name: "bash".into(), output: stub });
+        let launch = v.entries()[0].id;
+        assert!(v.want_body(launch).is_some(), "launch is loading before the job card arrives");
+        v.on_event(AgentEvent::JobOutput { id: "bg_1".into(), tail: "done\n".into() });
+        v.on_event(AgentEvent::Jobs(vec![finished_bash("bg_1")]));
+        assert_eq!(kinds(&v), ["card"]);
+        assert!(v.body(launch).is_none());
+        assert!(!v.needs_body(launch));
     }
 
     #[test]

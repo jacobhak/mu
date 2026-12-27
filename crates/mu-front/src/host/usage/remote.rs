@@ -88,6 +88,7 @@ pub async fn query_link(
         attend: false,
         host_only,
         history: History::None,
+        deferred_tools: false,
     };
     let (mut conn, info) = match connect(&link, &notice, &who, join).await {
         Ok(connected) => connected,

@@ -22,6 +22,10 @@ pub const WINDOW_CAP_BYTES: usize = 1024 * 1024;
 /// when the transcript follows its end again.
 pub const BROWSING_FACTOR: usize = 4;
 
+/// How many tool outputs the app reads again from the host at once, for rows the reader opened whose output the
+/// window had let go of.
+pub const BODY_FETCHES: usize = 4;
+
 /// How long a follower stays after its agent shows neither a running turn nor a waiting request.
 pub const OBSERVER_LINGER: Duration = Duration::from_secs(60);
 

@@ -532,6 +532,19 @@ pub fn history_page(
     size: impl Fn(&[AgentEvent]) -> usize,
     usage: UsageItems,
 ) -> (Vec<AgentEvent>, Option<String>) {
+    let (events, earlier, _) = history_page_span(messages, ids, upto, budget, size, usage);
+    (events, earlier)
+}
+
+/// `history_page`, and the range of `messages` the page shows.
+pub fn history_page_span(
+    messages: &[Message],
+    ids: &[String],
+    upto: Option<&str>,
+    budget: usize,
+    size: impl Fn(&[AgentEvent]) -> usize,
+    usage: UsageItems,
+) -> (Vec<AgentEvent>, Option<String>, std::ops::Range<usize>) {
     let end = match upto {
         None => messages.len(),
         Some(leaf) => ids.iter().position(|id| id == leaf).map_or(0, |i| i + 1),
@@ -540,7 +553,7 @@ pub fn history_page(
     let earlier = entry_before(ids, from);
     let ids = &ids[from.min(ids.len())..end.min(ids.len())];
     let page = &messages[from..end];
-    (events_of(page, Some((ids, earlier.as_deref())), history_extras(page, usage)), earlier)
+    (events_of(page, Some((ids, earlier.as_deref())), history_extras(page, usage)), earlier, from..end)
 }
 
 /// Replaces secrets in the text, typed command and result details of a user message or tool result, for what is

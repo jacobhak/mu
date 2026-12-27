@@ -1401,6 +1401,125 @@ fn a_long_session_shows_its_tail_and_pages_earlier_history_in_and_out_within_the
     app.wait_for("the window back to its size", |app| held_turns(app, &view).2 <= WINDOW_CAP_BYTES);
 }
 
+/// The tool results a tile holds, oldest first, and where each one's output is.
+fn tool_bodies(app: &mut App, view: &Entity<SessionView>) -> Vec<Option<mu_front::agent_view::Body>> {
+    app.vcx.read_entity(view, |v, _| {
+        let agent = v.agent();
+        agent
+            .entries()
+            .iter()
+            .filter(|e| matches!(e.block, mu_front::block::Block::Result { .. }))
+            .map(|e| agent.body(e.id).cloned())
+            .collect()
+    })
+}
+
+/// What the `n`th tool result a tile holds says (the command and its output).
+fn result_text(app: &mut App, view: &Entity<SessionView>, n: usize) -> String {
+    app.vcx.read_entity(view, |v, _| {
+        let results = v.agent().entries().iter().filter(|e| matches!(e.block, mu_front::block::Block::Result { .. }));
+        let e = results.clone().nth(n).expect("that result");
+        crate::cursor::text_of(&e.block).unwrap_or_default()
+    })
+}
+
+/// A last turn whose tool output outweighs the window keeps the turn before it: the output was not sent (it is read
+/// again when a row is opened), so the window holds the conversation.
+#[gpui::test]
+fn a_heavy_last_turn_that_fits_on_screen_keeps_the_turn_before_it(cx: &mut TestAppContext) {
+    use mu_front::agent_view::Body;
+    use mu_front::limits::WINDOW_CAP_BYTES;
+    let env = env();
+    // q2: 40 calls with 32 KB results, 1.3 MB on disk, shown as one folded group of calls
+    let id = env.stored_session(&[(0, 0, 1), (40, 32, 0)]);
+    let mut app = App::launch(cx);
+    app.shell.update_in(&mut app.vcx, |s, window, cx| s.show_agent(id.clone(), window, cx));
+    let view = app
+        .shell
+        .read_with(&app.vcx, |s, cx| s.session_views().into_iter().find(|v| v.read(cx).agent_id() == Some(&id)))
+        .expect("the tile of the agent");
+    app.wait_for("the last turn", |app| held_turns(app, &view).1 == 2);
+    app.wait_for("the first turn", |app| held_turns(app, &view).0 == 1);
+    app.wait_for("all 40 results", |app| tool_bodies(app, &view).len() == 40);
+    app.drain();
+    let (first, _, held) = held_turns(&mut app, &view);
+    assert_eq!(first, 1, "the first turn stays");
+    let bodies = tool_bodies(&mut app, &view);
+    assert_eq!(bodies.len(), 40, "every result of the last turn is held");
+    assert!(bodies.iter().all(|b| *b == Some(Body::Stub)), "as a stub: {bodies:?}");
+    assert!(held < WINDOW_CAP_BYTES / 8, "the window holds the conversation, not 1.3 MB of output: {held}");
+}
+
+/// A row whose output came as a stub holds none of it; opening the row reads it from the session file.
+#[gpui::test]
+fn opening_a_tool_row_whose_output_is_a_stub_reads_the_output_again(cx: &mut TestAppContext) {
+    use mu_front::agent_view::Body;
+    let env = env();
+    // q2: one call with a 32 KB result
+    let id = env.stored_session(&[(0, 0, 1), (1, 32, 0)]);
+    let mut app = App::launch(cx);
+    app.shell.update_in(&mut app.vcx, |s, window, cx| s.show_agent(id.clone(), window, cx));
+    let view = app
+        .shell
+        .read_with(&app.vcx, |s, cx| s.session_views().into_iter().find(|v| v.read(cx).agent_id() == Some(&id)))
+        .expect("the tile of the agent");
+    app.wait_for("the call's result", |app| !tool_bodies(app, &view).is_empty());
+    assert_eq!(tool_bodies(&mut app, &view), [Some(Body::Stub)], "at first sight");
+    app.wait_for("the call's row", |app| app.bounds("bash-title").is_some());
+    assert_eq!(tool_bodies(&mut app, &view), [Some(Body::Stub)], "when it is drawn");
+    assert!(!result_text(&mut app, &view, 0).contains("xxxx"), "the output is not held");
+
+    app.click("outline-expand");
+    app.wait_for("the output", |app| result_text(app, &view, 0).contains("xxxx"));
+    assert_eq!(tool_bodies(&mut app, &view), [Some(Body::Held)]);
+    assert!(result_text(&mut app, &view, 0).contains(&"x".repeat(32 * 1024)), "all of it, not a part");
+}
+
+/// The window takes the output of the oldest results of a live turn back to stubs, and opening one of them shows the
+/// output again.
+#[gpui::test]
+fn opening_a_live_tool_row_the_window_stubbed_shows_its_output_again(cx: &mut TestAppContext) {
+    use mu_front::agent_view::Body;
+    const CALLS: usize = 8;
+    let say: Say = Arc::new(|body| {
+        if is_title_request(body) {
+            return text_reply("Output");
+        }
+        match body.matches("\"type\":\"tool_result\"").count() {
+            n if n < CALLS => tool_reply(
+                &format!("c{n}"),
+                "bash",
+                &json!({"command": format!("echo call-{n}; head -c 20000 /dev/zero | tr '\\0' x")}),
+            ),
+            _ => text_reply("All the output is in."),
+        }
+    });
+    let _env = Env::new("[permissions]\nmode = \"yolo\"\n", say);
+    let mut app = App::launch(cx);
+    let view = app.session();
+    // 8 results of 20 KB do not fit in 64 KB
+    view.update(&mut app.vcx, |v, _| v.set_window_cap(64 * 1024));
+    send(&mut app, "Print it all.");
+    wait_for_reply(&mut app, &view, "the reply", "All the output is in.");
+    app.drain();
+
+    let bodies = tool_bodies(&mut app, &view);
+    assert_eq!(bodies.len(), CALLS);
+    assert_eq!(bodies[0], Some(Body::Stub), "the oldest result was taken back to its stub: {bodies:?}");
+    assert_eq!(bodies[CALLS - 1], Some(Body::Held), "the newest keeps its output: {bodies:?}");
+    assert!(!result_text(&mut app, &view, 0).contains("xxxx"));
+    app.vcx.read_entity(&view, |v, _| assert!(v.agent().held_bytes() <= 64 * 1024, "{}", v.agent().held_bytes()));
+
+    // Browse Transcript: the reply, the group of calls, its first row (the oldest call), and open it
+    app.press("ctrl-shift-r end up right right right");
+    app.wait_for("the oldest result's output", |app| tool_bodies(app, &view)[0] == Some(Body::Held));
+    // the same text as a result the window never took back, the one the model was given
+    let newest = result_text(&mut app, &view, CALLS - 1);
+    assert!(newest.contains("xxxx"), "{newest}");
+    let last = format!("call-{}", CALLS - 1);
+    assert_eq!(result_text(&mut app, &view, 0).replace("call-0", &last), newest);
+}
+
 #[gpui::test]
 fn a_follower_attaches_to_an_agent_only_while_it_waits_or_runs(cx: &mut TestAppContext) {
     let env = env();
@@ -1472,6 +1591,7 @@ fn a_tile_stays_a_controller_when_another_connection_joins(cx: &mut TestAppConte
         history: History::None,
         snapshot: false,
         history_checkpoint: None,
+        deferred_tools: false,
         codec: None,
     };
     let line = to_line(&hello) + "\n";

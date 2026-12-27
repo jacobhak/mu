@@ -1,5 +1,6 @@
 //! The keyboard and the clicks that stand for keys: the keys the composer did not take (the dock's, the transcript
 //! cursor's, the terminal's), the bound actions, and a click in the dock, which presses the key the same control has.
+use super::history::Later;
 use super::*;
 use crate::keys::Prim;
 use crate::ux::buttons::ButtonKey;
@@ -508,14 +509,17 @@ impl SessionView {
 
     fn cursor_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(c) = self.cursor.as_mut() else { return false };
+        // A key after an action that waits for outputs is the reader's newer intent.
+        self.reading = None;
         let out = c.key(&key, &self.agent, &self.transcript, &self.unit_keys, &self.km);
         self.cursor_out(out, window, cx);
         true
     }
 
     /// A `reply` bind the keymap ran while the transcript cursor is on.
-    fn cursor_run(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cursor_run(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.cursor.as_mut() else { return };
+        self.reading = None;
         let out = c.run(name, &self.agent, &self.transcript, &self.unit_keys);
         self.cursor_out(out, window, cx);
     }
@@ -534,7 +538,10 @@ impl SessionView {
                 self.quote_transcript(&texts, window, cx);
             }
             CursorOut::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            CursorOut::Fold(row, open) => self.fold_row(row, open),
+            CursorOut::Fold(row, open) => self.fold_row(row, open, window, cx),
+            CursorOut::Read(ids, name) => {
+                self.after_bodies(ids, Later::Cursor(name), window, cx);
+            }
             CursorOut::Open(id) => {
                 if let Some(entry) = self.agent.entry(id) {
                     if crate::views::output::Output::of(entry, self.agent.home()).is_some() {

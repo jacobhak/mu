@@ -13,7 +13,7 @@
 
 use super::hosted::Terminal;
 use mu_agent::agent::LOCKED_REQUEST;
-use mu_base::catchup::{Catchup, Wait, Waiting};
+use mu_base::catchup::{Catchup, Wait, Waiting, is_tool_stored};
 use mu_base::config::{MuAgent, MuNotify, NotifyKind};
 use mu_base::events::{AgentEvent, Command, LifecycleCall, SubmitCall, Timing};
 use mu_base::lifecycle::{ActionArgs, ActionReply, LIFECYCLE_WIRE, Refusal, SESSION_ACTION, SESSION_CHANGED};
@@ -24,8 +24,8 @@ use mu_base::wire::codec::is_coalesceable_json;
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
     AgentLine, CODEC_V1, ClientLine, DEFERRED_TOOLS_WIRE, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE,
-    History, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, TIMING_WIRE, USAGE_WIRE, WIRE, WireCommand,
-    WireEvent, decode_line, event_line, hello_range, negotiate_codec, negotiate_wire, to_line,
+    History, MIN_WIRE, RECEIPT_WIRE, Role, SNAPSHOT_PAGE, SNAPSHOT_WIRE, STORED_TOOLS_WIRE, TIMING_WIRE, USAGE_WIRE,
+    WIRE, WireCommand, WireEvent, decode_line, event_line, hello_range, negotiate_codec, negotiate_wire, to_line,
 };
 use mu_common::paths;
 use mu_common::rpc::MAX_LINE;
@@ -99,6 +99,7 @@ struct Hello {
     history: History,
     snapshot: bool,
     history_checkpoint: Option<String>,
+    deferred_tools: bool,
     codec: Option<String>,
 }
 
@@ -111,6 +112,8 @@ struct HistoryRevision {
     ctime: (i64, i64),
     base: Option<Option<String>>,
     budget: usize,
+    /// Whether tool results come as stubs: the same file reads differently either way.
+    deferred: bool,
 }
 
 struct HistoryCheckpoint {
@@ -694,6 +697,7 @@ impl Server {
         );
         let follows = mu_base::wire::follows(&ev);
         let timing = matches!(ev, AgentEvent::Timing(_));
+        let stored = matches!(ev, AgentEvent::ToolStored { .. });
         let line = self.catchup.event(ev);
         if request {
             self.deliver_local(&line);
@@ -702,7 +706,7 @@ impl Server {
             self.to_controller(&line);
         } else {
             for c in self.conns.iter().filter(|c| follows || c.history != History::None || c.snapshot.is_some()) {
-                if timing && c.wire < TIMING_WIRE {
+                if timing && c.wire < TIMING_WIRE || stored && c.wire < STORED_TOOLS_WIRE {
                     continue;
                 }
                 let _ = c.writer.send(line.clone());
@@ -759,8 +763,9 @@ impl Server {
     }
 
     /// The stored conversation up to where the turn in progress began, as lines: all of it, or (`Recent`) its tail
-    /// with `Earlier` first when there is more.
-    fn history(&self, how: History) -> Option<Vec<String>> {
+    /// with `Earlier` first when there is more. With `deferred`, ordinary tool results come as stubs
+    /// (`compact_tools`) that name their session entry, and a page counts conversation rather than output.
+    fn history(&self, how: History, deferred: bool) -> Option<Vec<String>> {
         let path = self.session.as_deref()?;
         let mut loaded = format::load(path).ok()?;
         let dirs: Vec<PathBuf> = list::header_cwd(path).into_iter().chain(loaded.cwd.clone()).collect();
@@ -782,14 +787,15 @@ impl Server {
         let usage = self.usage_items();
         Some(match how {
             History::Recent(budget) => {
-                let (events, earlier) = mu_base::message::history_page(
-                    &loaded.messages[..upto],
-                    &loaded.entry_ids,
-                    None,
-                    budget,
-                    mu_base::wire::events_size,
-                    usage,
-                );
+                let messages = &loaded.messages[..upto];
+                let size = if deferred { mu_base::wire::conversation_size } else { mu_base::wire::events_size };
+                let (mut events, earlier, span) =
+                    mu_base::message::history_page_span(messages, &loaded.entry_ids, None, budget, size, usage);
+                if deferred {
+                    let ids = &loaded.entry_ids;
+                    let ids = &ids[span.start.min(ids.len())..span.end.min(ids.len())];
+                    mu_base::wire::compact_stored_tools(&mut events, &messages[span], ids);
+                }
                 earlier
                     .map(|upto| event_line(WireEvent::Event(AgentEvent::Earlier { upto })))
                     .into_iter()
@@ -798,13 +804,16 @@ impl Server {
             }
             _ => {
                 let messages = &loaded.messages[..upto];
-                let events = mu_base::message::events_of(messages, None, history_extras(messages, usage));
+                let mut events = mu_base::message::events_of(messages, None, history_extras(messages, usage));
+                if deferred {
+                    mu_base::wire::compact_stored_tools(&mut events, messages, &loaded.entry_ids);
+                }
                 events.into_iter().map(strip).collect()
             }
         })
     }
 
-    fn history_revision(&self, budget: usize) -> Option<HistoryRevision> {
+    fn history_revision(&self, budget: usize, deferred: bool) -> Option<HistoryRevision> {
         let path = self.session.as_ref()?;
         let m = std::fs::metadata(path).ok()?;
         Some(HistoryRevision {
@@ -814,13 +823,14 @@ impl Server {
             ctime: (m.ctime(), m.ctime_nsec()),
             base: self.catchup.turn_base().map(|leaf| leaf.map(str::to_owned)),
             budget,
+            deferred,
         })
     }
 
-    fn recent_history(&mut self, budget: usize, revision: Option<HistoryRevision>) -> Vec<String> {
-        let Some(mut history) = self.history(History::Recent(budget)) else { return Vec::new() };
+    fn recent_history(&mut self, budget: usize, deferred: bool, revision: Option<HistoryRevision>) -> Vec<String> {
+        let Some(mut history) = self.history(History::Recent(budget), deferred) else { return Vec::new() };
         if let Some(revision) = revision
-            && Some(&revision) == self.history_revision(budget).as_ref()
+            && Some(&revision) == self.history_revision(budget, deferred).as_ref()
         {
             if self.history_checkpoint.as_ref().is_none_or(|old| old.revision != revision) {
                 self.history_checkpoint = Some(HistoryCheckpoint { revision, token: uuid::Uuid::new_v4().to_string() });
@@ -876,7 +886,7 @@ impl Server {
         };
         let recent = match (hello.snapshot, hello.history, hello.history_checkpoint) {
             (false, History::Recent(budget), Some(offered)) => {
-                let revision = self.history_revision(budget);
+                let revision = self.history_revision(budget, hello.deferred_tools);
                 let retained = self
                     .history_checkpoint
                     .as_ref()
@@ -917,11 +927,13 @@ impl Server {
             self.catchup.snapshot_state(skip_terminal)
         } else if let Some((budget, revision, retained)) = recent {
             // A match needs only the stat, not a read or a parsed copy of the session.
-            self.catch_up_recent(retained, skip_terminal, |s| s.recent_history(budget, revision))
+            self.catch_up_recent(retained, skip_terminal, |s| s.recent_history(budget, hello.deferred_tools, revision))
         } else {
             match hello.history {
                 History::None => self.catchup.catch_up_state(skip_terminal),
-                how => self.catchup.catch_up_as(self.history(how).unwrap_or_default(), skip_terminal),
+                how => {
+                    self.catchup.catch_up_as(self.history(how, hello.deferred_tools).unwrap_or_default(), skip_terminal)
+                }
             }
         };
         if conn.role == Role::Control
@@ -931,6 +943,9 @@ impl Server {
             let _ = conn.writer.send(line.clone());
         }
         for line in lines {
+            if conn.wire < STORED_TOOLS_WIRE && is_tool_stored(&line) {
+                continue;
+            }
             let _ = conn.writer.send(line);
         }
         self.conns.push(conn);
@@ -1379,6 +1394,7 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
             history,
             snapshot,
             history_checkpoint,
+            deferred_tools,
             codec,
             ..
         }) => {
@@ -1393,6 +1409,7 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
                     history,
                     snapshot: snapshot && wire >= SNAPSHOT_WIRE,
                     history_checkpoint: history_checkpoint.filter(|_| wire >= HISTORY_CHECKPOINT_WIRE),
+                    deferred_tools: deferred_tools && wire >= STORED_TOOLS_WIRE,
                     codec: negotiate_codec(wire, codec.as_deref()),
                 }),
                 Ok(_) => {
@@ -1695,6 +1712,7 @@ mod tests {
                     history: History::None,
                     snapshot: false,
                     history_checkpoint: None,
+                    deferred_tools: false,
                     codec: None,
                 };
                 server.join(1, hello, writer, oneshot::channel().1);
@@ -1760,6 +1778,7 @@ mod tests {
                     history: History::None,
                     snapshot: false,
                     history_checkpoint: None,
+                    deferred_tools: false,
                     codec: None,
                 };
                 server.join(1, hello, writer, oneshot::channel().1);
@@ -1809,6 +1828,7 @@ mod tests {
                 history: History::None,
                 snapshot: false,
                 history_checkpoint: None,
+                deferred_tools: false,
                 codec: None,
             };
             server.join(id, hello, writer, oneshot::channel().1);
@@ -1873,6 +1893,7 @@ mod tests {
                         history: History::None,
                         snapshot: true,
                         history_checkpoint: None,
+                        deferred_tools: false,
                         codec: None,
                     };
                     server.join(id, hello, writer, oneshot::channel().1);
@@ -1938,5 +1959,42 @@ mod tests {
             if leaf.as_deref() == Some("stored-leaf") && text == "live output" && ids.as_slice() == [*id]
         ));
         assert!(lines.iter().any(|line| matches!(line, AgentLine::Event(WireEvent::Event(AgentEvent::Status(_))))));
+    }
+
+    #[test]
+    fn a_stored_tool_notice_reaches_only_clients_that_read_it_live_and_in_the_replay() {
+        let (cmd, _commands) = unbounded_channel();
+        let host = RemoteHost::new(HostInfo::default());
+        let mut server = Server::new(host, cmd, MuAgent::default(), MuNotify::default());
+        for event in [AgentEvent::TurnMark { leaf: None }, AgentEvent::TurnStart] {
+            server.catchup.event(event);
+        }
+        let stored = || AgentEvent::ToolStored { id: "t1".into(), entry: "e1".into() };
+        server.on_event(stored());
+        let mut join = |id: u64, wire: u32| {
+            let (writer, reader) = unbounded_channel();
+            let hello = Hello {
+                wire,
+                client: format!("c{id}"),
+                host: String::new(),
+                role: Role::Observe,
+                attend: false,
+                history: History::Recent(0),
+                snapshot: false,
+                history_checkpoint: None,
+                deferred_tools: false,
+                codec: None,
+            };
+            server.join(id, hello, writer, oneshot::channel().1);
+            reader
+        };
+        let mut current = join(1, STORED_TOOLS_WIRE);
+        let mut older = join(2, STORED_TOOLS_WIRE - 1);
+        server.on_event(stored());
+        let count = |reader: &mut UnboundedReceiver<String>| {
+            std::iter::from_fn(|| reader.try_recv().ok()).filter(|line| is_tool_stored(line)).count()
+        };
+        assert_eq!(count(&mut current), 2, "the replay and the live notice");
+        assert_eq!(count(&mut older), 0);
     }
 }

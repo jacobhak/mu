@@ -31,6 +31,7 @@ pub(super) fn forward(socket: &Path, args: &ActionArgs) -> Result<ActionReply, R
         history: History::None,
         snapshot: false,
         history_checkpoint: None,
+        deferred_tools: false,
         codec: None,
     };
     let call = ClientLine::Host {

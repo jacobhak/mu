@@ -89,12 +89,16 @@ use tokio::sync::{mpsc, oneshot};
 /// 56: `model_rows` includes session picker exclusions; `set_model_excluded` edits one ID.
 /// 57: host onboarding readiness, first model default and runtime import previews.
 /// 58: `SetContextLimit` for the active model in one session.
+/// 59: `ToolStored` events name the session entry of each tool result, and a hello may set `deferred_tools` so the
+/// stored part of its catch-up carries ordinary tool results as deferred stubs.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 58;
+pub const WIRE: u32 = 59;
 
 pub const CONTEXT_LIMIT_WIRE: u32 = 58;
+/// First wire that sends `AgentEvent::ToolStored` and honours `ClientLine::Hello.deferred_tools`.
+pub const STORED_TOOLS_WIRE: u32 = 59;
 
 pub const HANDOFF_WIRE: u32 = 55;
 pub const REQUEST_WIRE: u32 = 55;
@@ -386,6 +390,10 @@ pub enum ClientLine {
         /// completed catch-up. Older agents ignore this and send the usual history.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         history_checkpoint: Option<String>,
+        /// The stored history of the catch-up (`history`) comes with ordinary tool results as deferred stubs
+        /// (`compact_tools`, the token being the result's session entry). Live events are not compacted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deferred_tools: bool,
         /// Optional post-hello wire stream codec (`CODEC_V1`). Older peers ignore this and stay on JSON lines.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codec: Option<String>,
@@ -608,31 +616,45 @@ pub fn deferred_tool(output: &crate::tool::ToolOutput) -> Option<&str> {
     output.details.as_ref()?.get("muDeferred")?.as_str()
 }
 
-/// Keep the facts used by folded rows. Presentations, charts and answers are conversation content.
-pub fn compact_tools(events: &mut [AgentEvent], mut store: impl FnMut(&str, crate::tool::ToolOutput) -> String) {
+/// What `compact_tools` leaves of the result of tool `name`: its facts without the body. `None` for a result it keeps
+/// whole (presentations, charts and answers are conversation content; a todo list lives in its details, an image
+/// in its pictures, which a stub does not carry, and a background launch is replaced in place by its job's card).
+pub fn tool_stub(name: &str, output: &crate::tool::ToolOutput) -> Option<crate::tool::ToolOutput> {
     use crate::tool::{ToolMeta, ToolOutput};
+    if matches!(name, "present" | "chart" | "ask" | "todo") || !output.images.is_empty() {
+        return None;
+    }
+    if matches!(&output.meta, Some(ToolMeta::Bash(meta)) if name == "bash" && meta.background.is_some()) {
+        return None;
+    }
+    if output.text.is_empty() && output.display.is_none() {
+        return None;
+    }
+    // An old background launch note is not output, and a client needs its text to know the job.
+    if name == "bash"
+        && output.meta.is_none()
+        && !output.is_error
+        && output.text.len() <= 1024
+        && output.text.trim_start().starts_with("Started background job ")
+    {
+        return None;
+    }
+    let mut stub = ToolOutput::ok("");
+    stub.is_error = output.is_error;
+    stub.meta = output.meta.clone();
+    if let Some(ToolMeta::Bash(meta)) = &mut stub.meta {
+        meta.output_end = 0;
+    }
+    keep_text_facts(name, &output.text, &mut stub);
+    Some(stub)
+}
+
+/// Keep the facts used by folded rows (`tool_stub`).
+pub fn compact_tools(events: &mut [AgentEvent], mut store: impl FnMut(&str, crate::tool::ToolOutput) -> String) {
     let mut deferred = std::collections::HashSet::new();
     for event in events.iter_mut() {
         let AgentEvent::ToolEnd { id, name, output } = event else { continue };
-        if matches!(name.as_str(), "present" | "chart" | "ask") || output.text.is_empty() && output.display.is_none() {
-            continue;
-        }
-        // An old background launch note is not output, and a client needs its text to know the job.
-        if name == "bash"
-            && output.meta.is_none()
-            && !output.is_error
-            && output.text.len() <= 1024
-            && output.text.trim_start().starts_with("Started background job ")
-        {
-            continue;
-        }
-        let mut stub = ToolOutput::ok("");
-        stub.is_error = output.is_error;
-        stub.meta = output.meta.clone();
-        if let Some(ToolMeta::Bash(meta)) = &mut stub.meta {
-            meta.output_end = 0;
-        }
-        keep_text_facts(name, &output.text, &mut stub);
+        let Some(stub) = tool_stub(name, output) else { continue };
         let token = store(id, std::mem::replace(output, stub));
         output.details = Some(serde_json::json!({"muDeferred": token}));
         deferred.insert(id.clone());
@@ -642,6 +664,18 @@ pub fn compact_tools(events: &mut [AgentEvent], mut store: impl FnMut(&str, crat
             && deferred.contains(id)
         {
             chunk.clear();
+        }
+    }
+}
+
+/// `compact_tools` for the results of the events of `messages` (`ids` holds their session entries): each stub's
+/// token is its result's entry. Call ids may repeat, so results pair in message order; one without an entry stays whole.
+pub fn compact_stored_tools(events: &mut [AgentEvent], messages: &[crate::message::Message], ids: &[String]) {
+    let entries = messages.iter().zip(ids).filter(|(m, _)| matches!(m, crate::message::Message::ToolResult { .. }));
+    let ends = events.iter_mut().filter(|e| matches!(e, AgentEvent::ToolEnd { .. }));
+    for (event, (_, entry)) in ends.zip(entries) {
+        if !entry.is_empty() {
+            compact_tools(std::slice::from_mut(event), |_, _| entry.clone());
         }
     }
 }
@@ -1022,8 +1056,9 @@ pub fn roundtrip_command(c: Command) -> Command {
     }
 }
 
-/// An event as a client receives it. The five that carry a reply handle are returned as they are:
-/// a handle cannot be rebuilt without a runtime to wait on it (`ClientAdapter` does that).
+/// An event as a client receives it. The five that carry a reply handle and the client-only
+/// `ConnectionWire` notice are returned as they are: a handle cannot be rebuilt without a runtime
+/// to wait on it (`ClientAdapter` does that), and `ConnectionWire` never crosses the wire.
 pub fn roundtrip_event(e: AgentEvent) -> AgentEvent {
     if matches!(
         e,
@@ -1032,6 +1067,7 @@ pub fn roundtrip_event(e: AgentEvent) -> AgentEvent {
             | AgentEvent::WebSetup { .. }
             | AgentEvent::Review { .. }
             | AgentEvent::PtyOpen { .. }
+            | AgentEvent::ConnectionWire(_)
     ) {
         return e;
     }
@@ -1790,5 +1826,37 @@ mod tests {
     fn base64_of(b: &[u8]) -> String {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(b)
+    }
+
+    #[test]
+    fn a_result_that_keeps_its_content_outside_the_text_is_not_compacted() {
+        let picture = Image { data: String::new(), mime_type: "image/png".into(), bytes: 16, blob: "b".repeat(8) };
+        let mut read = ToolOutput::ok("Image: x.png (image/png, 16 bytes)");
+        read.images = vec![picture];
+        let mut todo = ToolOutput::ok("Todo list updated\n- [ ] a\n- [ ] b");
+        todo.details = Some(json!({"phases": [{"name": "p", "tasks": []}]}));
+        let mut events: Vec<AgentEvent> = [("read", read), ("todo", todo)]
+            .into_iter()
+            .map(|(name, output)| AgentEvent::ToolEnd { id: name.into(), name: name.into(), output })
+            .collect();
+        let before = json_of(&events);
+        compact_tools(&mut events, |_, _| panic!("stored a result that has to stay whole"));
+        assert_eq!(json_of(&events), before);
+        let plain = ToolOutput::ok("x".repeat(100));
+        assert!(tool_stub("read", &plain).is_some(), "an ordinary result is still compacted");
+    }
+
+    #[test]
+    fn a_background_launch_is_not_compacted() {
+        use crate::tool::{BashMeta, ToolMeta};
+        let mut launch = ToolOutput::ok("Started background job bg_1.");
+        launch.meta = Some(ToolMeta::Bash(BashMeta { background: Some("bg_1".into()), ..Default::default() }));
+        let mut events = vec![AgentEvent::ToolEnd { id: "t".into(), name: "bash".into(), output: launch }];
+        let before = json_of(&events);
+        compact_tools(&mut events, |_, _| panic!("stored a launch that has to stay whole"));
+        assert_eq!(json_of(&events), before);
+        let mut ran = ToolOutput::ok("done");
+        ran.meta = Some(ToolMeta::Bash(BashMeta { output_end: 4, ..Default::default() }));
+        assert!(tool_stub("bash", &ran).is_some(), "a command that ran is still compacted");
     }
 }

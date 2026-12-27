@@ -32,6 +32,9 @@ pub enum Out {
     Fold(RowId, bool),
     Open(BlockId),
     QuickLook(BlockId),
+    /// The command needs the outputs of these results, which the view lacks: they are read, and the command runs
+    /// again.
+    Read(Vec<BlockId>, &'static str),
 }
 
 pub fn index(keys: &[UnitKey], row: RowId) -> Option<usize> {
@@ -205,18 +208,33 @@ impl Cursor {
             }
             "quote" | "copy" => {
                 let selected: HashSet<_> = self.marks.union(&self.range).copied().collect();
-                let texts = if selected.is_empty() {
-                    row_text(v, key).into_iter().collect()
-                } else if selected.iter().all(|r| index(rows, *r).is_some()) {
-                    selected_texts(v, rows, &selected)
+                let everything;
+                let keys: Vec<&UnitKey> = if selected.is_empty() {
+                    vec![key]
                 } else {
-                    selected_texts(v, &transcript::all_keys(v, st), &selected)
+                    let shown = selected.iter().all(|r| index(rows, *r).is_some());
+                    let rows = if shown {
+                        rows
+                    } else {
+                        everything = transcript::all_keys(v, st);
+                        &everything[..]
+                    };
+                    rows.iter().filter(|k| k.row().is_some_and(|r| selected.contains(&r))).collect()
                 };
+                let outputs = output_rows(v, keys.iter().copied());
+                if lacks_output(v, &outputs) {
+                    return Out::Read(outputs, if name == "quote" { "quote" } else { "copy" });
+                }
+                let texts: Vec<String> = keys.into_iter().filter_map(|k| row_text(v, k)).collect();
                 if !texts.is_empty() {
                     return if name == "quote" { Out::Quote(texts) } else { Out::Copy(texts.join("\n\n")) };
                 }
             }
             "copy_block" => {
+                let outputs = output_sources(v, &key.sources());
+                if lacks_output(v, &outputs) {
+                    return Out::Read(outputs, "copy_block");
+                }
                 let ids: HashSet<_> = key.sources().into_iter().collect();
                 let texts: Vec<_> = v
                     .entries()
@@ -228,7 +246,14 @@ impl Cursor {
                     return Out::Copy(texts.join("\n\n"));
                 }
             }
-            "open_in_tile" if row.kind == RowKind::Block && !key.is_prompt() => return Out::Open(row.anchor),
+            "open_in_tile" if row.kind == RowKind::Block && !key.is_prompt() => {
+                let outputs = output_sources(v, &[row.anchor]);
+                return if lacks_output(v, &outputs) {
+                    Out::Read(outputs, "open_in_tile")
+                } else {
+                    Out::Open(row.anchor)
+                };
+            }
             "quick_look" if row.kind == RowKind::Block => return Out::QuickLook(row.anchor),
             _ => {}
         }
@@ -272,8 +297,27 @@ pub fn row_text(v: &AgentView, key: &UnitKey) -> Option<String> {
     })
 }
 
-fn selected_texts(v: &AgentView, rows: &[UnitKey], selected: &HashSet<RowId>) -> Vec<String> {
-    rows.iter().filter(|k| k.row().is_some_and(|r| selected.contains(&r))).filter_map(|k| row_text(v, k)).collect()
+/// The entries among `ids` an action uses and the window must keep until the action finishes, in order: both
+/// deferred results and any other selected entries (such as prose in an older turn).
+pub fn output_sources(_v: &AgentView, ids: &[BlockId]) -> Vec<BlockId> {
+    let mut kept = Vec::new();
+    for id in ids {
+        if !kept.contains(id) {
+            kept.push(*id);
+        }
+    }
+    kept
+}
+
+/// The results whose outputs `row_text` of these rows would use.
+pub fn output_rows<'a>(v: &AgentView, keys: impl IntoIterator<Item = &'a UnitKey>) -> Vec<BlockId> {
+    let ids: Vec<BlockId> = keys.into_iter().filter(|k| k.summary().is_none()).flat_map(UnitKey::ids).collect();
+    output_sources(v, &ids)
+}
+
+/// Whether the view lacks the output of any of `ids` (a stub): it is read before the action goes on.
+pub fn lacks_output(v: &AgentView, ids: &[BlockId]) -> bool {
+    ids.iter().any(|id| v.needs_body(*id))
 }
 
 fn source_text(v: &AgentView, block: &Block) -> Option<String> {

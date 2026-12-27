@@ -88,6 +88,8 @@ pub struct TileView {
     pub(crate) focus: FocusHandle,
     /// The session the view reads, as of the last sync.
     session: Option<Entity<SessionView>>,
+    /// The session's replay epoch when a `ViewKind::ToolOutput` tile first bound to its block.
+    output_epoch: Option<u64>,
     focused: bool,
     dimmed: bool,
     /// The jobs view is drawn as a table (a tile) or as a list (a bar).
@@ -244,6 +246,7 @@ impl TileView {
             jump_counts: JumpCount::Shown,
             focus: cx.focus_handle(),
             session: None,
+            output_epoch: None,
             focused: false,
             dimmed: false,
             wide: true,
@@ -514,6 +517,16 @@ impl TileView {
             ViewKind::Review { .. } | ViewKind::Files { .. } => self.sync_tree(cx),
             ViewKind::SubagentTranscript { .. } => self.sync_subagent(cx),
             ViewKind::Memory { .. } => self.sync_memory(window, cx),
+            ViewKind::ToolOutput { block, .. } => {
+                if let Some(session) = &self.session {
+                    let epoch = session.read(cx).replay_epoch();
+                    let bound = *self.output_epoch.get_or_insert(epoch);
+                    if bound == epoch {
+                        let tile = cx.weak_entity();
+                        session.update(cx, |s, cx| s.show_output(tile, block, window, cx));
+                    }
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -1266,13 +1279,25 @@ impl TileView {
                 self.selectable(root, cx).into_any_element()
             }
             ViewKind::ToolOutput { block, .. } => {
-                let out = agent.and_then(|a| a.entry(*block).and_then(|e| Output::of(e, a.home())));
-                let inner = match out {
-                    Some(out) => {
+                let stale = self
+                    .output_epoch
+                    .is_some_and(|e| self.session.as_ref().is_some_and(|s| s.read(cx).replay_epoch() != e));
+                let body = (!stale)
+                    .then(|| {
+                        agent.and_then(|a| a.body(*block).cloned()).filter(|b| *b != mu_front::agent_view::Body::Held)
+                    })
+                    .flatten();
+                let out = (!stale)
+                    .then(|| agent.and_then(|a| a.entry(*block).and_then(|e| Output::of(e, a.home()))))
+                    .flatten();
+                let inner = match (body, out) {
+                    (Some(mu_front::agent_view::Body::Failed(_)), _) => self.empty("The output could not be read"),
+                    (Some(_), _) => self.empty("Loading the output…"),
+                    (None, Some(out)) => {
                         let select = transcript::selection_for(&self.sub_transcript, TextTarget::Output);
                         output::view_with(&c, &out, Some(&self.scroll), select.as_ref())
                     }
-                    None => self.empty("This output is no longer in the transcript"),
+                    (None, None) => self.empty("This output is no longer in the transcript"),
                 };
                 let root = div()
                     .size_full()

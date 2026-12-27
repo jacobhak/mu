@@ -642,7 +642,8 @@ impl SessionView {
         if matches!(e, AgentEvent::PtyOpen { .. }) {
             self.fit_pty_to_window(window);
         }
-        let streams = !matches!(e, AgentEvent::Status(_) | AgentEvent::HistoryCheckpoint);
+        let streams =
+            !matches!(e, AgentEvent::Status(_) | AgentEvent::HistoryCheckpoint | AgentEvent::ConnectionWire(_));
         let call_delta = matches!(e, AgentEvent::ToolCallDelta { .. });
         let caught_up = matches!(e, AgentEvent::Replay(false));
         let replay = matches!(e, AgentEvent::Replay(_) | AgentEvent::ReplayRetained);
@@ -650,6 +651,7 @@ impl SessionView {
         let cleared = new_root && matches!(&e, AgentEvent::Status(s) if s.session_path.is_none());
         if cleared || matches!(e, AgentEvent::Replay(true) | AgentEvent::ReplayRetained) {
             self.paging = false;
+            self.reading = None;
             self.history_generation += 1;
         }
         if matches!(e, AgentEvent::ReplayRetained) {
@@ -784,6 +786,8 @@ impl SessionView {
             Effect::Notify(_) | Effect::JobOutput(_) => {}
             Effect::JobsChanged => self.follow_child_usage(window, cx),
             Effect::Restarted => {
+                self.replay_epoch += 1;
+                self.shown_outputs.clear();
                 self.tree_spend = None;
                 self.reset_outline();
                 self.reply = None;
