@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Loopback fake of the Anthropic Messages API for the memory measurements.
 
-usage: [FAKE_TOOL=1] [FAKE_ASK=FILE] [FAKE_REPLY=FILE] fake-anthropic.py PORT_FILE HOLD_SECONDS LOG_FILE [STREAM_SECONDS]
+usage: [FAKE_TOOL=1] [FAKE_THINK=SECONDS] [FAKE_ASK=FILE] [FAKE_REPLY=FILE] fake-anthropic.py PORT_FILE HOLD_SECONDS LOG_FILE [STREAM_SECONDS]
+
+With FAKE_THINK, a request that answers a tool streams thinking for that many seconds before its reply.
 
 With FAKE_ASK set to a file that exists, a request that does not answer a tool calls `ask` with that file's JSON
 as its input (the file is read on each request, so a drive can change the question between prompts).
@@ -17,6 +19,7 @@ STREAM = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
 TOOL = bool(os.environ.get("FAKE_TOOL"))
 ASK = os.environ.get("FAKE_ASK", "")
 REPLY = os.environ.get("FAKE_REPLY")
+THINK = float(os.environ.get("FAKE_THINK") or 0)
 WORDS = "the quick brown fox jumps over the lazy dog while streaming steady text "
 
 
@@ -103,15 +106,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if REPLY:
             with open(REPLY, encoding="utf-8") as f:
                 reply = f.read()
-        chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+        text = 0
+        if THINK and answers_a_tool(body):
+            chunk(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
+            chunk(sse("content_block_start", {"type": "content_block_start", "index": 1,
+                                              "content_block": {"type": "thinking", "thinking": ""}}))
+            end = time.monotonic() + THINK
+            while time.monotonic() < end:
+                chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                                  "delta": {"type": "thinking_delta", "thinking": "considering "}}))
+                time.sleep(0.5)
+            chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                              "delta": {"type": "signature_delta", "signature": "fake"}}))
+            chunk(sse("content_block_stop", {"type": "content_block_stop", "index": 1}))
+            text = 2
+            chunk(sse("content_block_start", {"type": "content_block_start", "index": text,
+                                              "content_block": {"type": "text", "text": ""}}))
+        chunk(sse("content_block_delta", {"type": "content_block_delta", "index": text,
                                           "delta": {"type": "text_delta", "text": reply}}))
         end = time.monotonic() + STREAM
         while time.monotonic() < end:
             time.sleep(0.05)
-            chunk(sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+            chunk(sse("content_block_delta", {"type": "content_block_delta", "index": text,
                                               "delta": {"type": "text_delta", "text": WORDS}}))
         time.sleep(HOLD)
-        chunk(sse("content_block_stop", {"type": "content_block_stop", "index": 0}))
+        chunk(sse("content_block_stop", {"type": "content_block_stop", "index": text}))
         chunk(sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                                     "usage": {"output_tokens": 3}}))
         chunk(sse("message_stop", {"type": "message_stop"}))

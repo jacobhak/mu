@@ -728,7 +728,7 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
         elapsed.textColor = foreground ?? .themeSecondaryLabel
         chevron.tintColor = foreground ?? .themeSecondaryLabel
         leadingEdge.constant = TranscriptLayout.margin + CGFloat(indent) * 14
-        elapsed.configure(open ? nil : heading.timing, clock: clock, label: "Current tool elapsed time")
+        elapsed.configure(open ? nil : heading.timing, clock: clock, label: "Elapsed time")
         let symbol = switch heading.kind {
         case _ where heading.severity == .error: "exclamationmark.circle"
         case _ where heading.running: "circle.dotted"

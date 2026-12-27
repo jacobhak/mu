@@ -1429,6 +1429,14 @@ impl Model {
         }
         self.row(role, chunk);
         self.open = true;
+        if role == "thinking"
+            && let Some(row) = self.rows.last_mut()
+        {
+            row.started_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| d.as_millis().try_into().ok());
+        }
     }
 
     fn skipped_oversized(&mut self) {
@@ -3571,6 +3579,19 @@ mod tests {
             [("thinking", "first\nsecond"), ("assistant", "answer"), ("thinking", "again"), ("thinking", "later")]
         );
         assert!(s.rows.iter().all(|r| r.tool.is_none()));
+    }
+
+    #[test]
+    fn thinking_rows_carry_when_they_began_for_the_live_timer() {
+        let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let mut model = Model::new();
+        model.event(AgentEvent::Thinking("first".into()));
+        model.event(AgentEvent::Thinking(" more".into()));
+        model.event(AgentEvent::Text("answer".into()));
+        let s = model.snapshot();
+        let started = s.rows[0].started_ms.expect("thinking row is timed");
+        assert!(started >= before, "{started} < {before}");
+        assert_eq!(s.rows[1].started_ms, None, "only thinking is timed by the client");
     }
 
     #[test]

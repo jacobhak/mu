@@ -319,9 +319,13 @@ struct OutlineBuilder {
                 last.running = true
                 let facts = [heading.facts.isEmpty ? nil : heading.facts, activeActivity]
                     .compactMap { $0 }.joined(separator: " · ")
+                // Thinking folded into the group's end is what the agent is doing now: time it.
+                let thought = activeActivity == "Thinking"
+                    ? last.children.last.flatMap { $0.foldsIntoRun ? $0.own.last : nil } : nil
+                let thinking = thought.flatMap { WorkTiming(started: rows[$0].startedMs, duration: nil) }
                 last.heading = Heading(
                     kind: heading.kind, label: heading.label, subject: heading.subject,
-                    facts: facts, severity: heading.severity, running: true, timing: heading.timing)
+                    facts: facts, severity: heading.severity, running: true, timing: thinking ?? heading.timing)
             }
             top.append(last)
         }
