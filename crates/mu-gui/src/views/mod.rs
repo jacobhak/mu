@@ -23,6 +23,7 @@ pub mod artifact;
 pub mod chart;
 pub mod composer;
 pub mod context;
+pub mod diagram;
 pub mod diff;
 pub mod dock;
 pub mod document;

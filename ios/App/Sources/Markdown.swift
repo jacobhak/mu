@@ -6,6 +6,8 @@ enum Markdown {
         case text(NSAttributedString)
         /// Rows of equally many cells; the first is the header.
         case table([[NSAttributedString]])
+        /// Validated Mermaid diagram source rendered natively.
+        case diagram(String)
     }
 
     /// What, besides the source, decides how it renders.
@@ -43,6 +45,7 @@ enum Markdown {
             switch part {
             case .text(let value): return [value.string]
             case .table(let rows): return rows.flatMap { row in row.map(\.string) }
+            case .diagram: return []
             }
         }
     }
@@ -127,7 +130,7 @@ enum Markdown {
             switch part {
             case .text(let value):
                 out.append(value)
-            case .table:
+            case .table, .diagram:
                 flush()
                 parts.append(part)
             }
@@ -182,6 +185,15 @@ enum Markdown {
                 while i < lines.count {
                     if let closing = fence(lines[i].trimmingCharacters(in: .whitespaces)), closes(closing, opening) { break }
                     i += 1
+                }
+                if language?.lowercased() == "mermaid", i < lines.count, i > start {
+                    let source = lines[start..<i].joined(separator: "\n")
+                    if isValidMermaidDiagram(source: source) {
+                        flushText()
+                        parts.append(.diagram(source))
+                        i += 1
+                        continue
+                    }
                 }
                 let patch = diff ? diffStyle(lines[start..<i], ink: ink) : nil
                 if let language {
@@ -596,6 +608,7 @@ enum Markdown {
                 switch pair {
                 case (.text(let x), .text(let y)): comparable(x).isEqual(to: comparable(y))
                 case (.table(let x), .table(let y)): x == y
+                case (.diagram(let x), .diagram(let y)): x == y
                 default: false
                 }
             }

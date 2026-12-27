@@ -85,6 +85,7 @@ pub fn present(block: &Block) -> Option<Presentation> {
                 ToolBlock::Review { .. } => Row::new(Activity::Other, "Review", ""),
                 ToolBlock::Ask { .. } => Row::new(Activity::Other, "Ask", ""),
                 ToolBlock::Chart(_) => Row::new(Activity::Other, "Chart", ""),
+                ToolBlock::Diagram(_) => Row::new(Activity::Other, "Diagram", ""),
                 ToolBlock::Presented(_) => Row::new(Activity::Other, "Present", ""),
                 ToolBlock::Todo { .. } => Row::new(Activity::Other, "Todo", ""),
                 _ => Row::new(Activity::Other, "Tool", ""),
@@ -167,6 +168,9 @@ impl Row {
             ToolKind::Todo { .. } => Self::new(Other, "Todo", ""),
             ToolKind::Ask { .. } => Self::new(Other, "Ask", ""),
             ToolKind::Chart(chart) => Self::new(Other, "Chart", chart.title.as_deref().unwrap_or("")),
+            ToolKind::Diagram(diagram) => {
+                Self::new(Other, "Diagram", diagram.title.as_deref().unwrap_or(&diagram.kind))
+            }
             ToolKind::Present => Self::new(Other, "Present", ""),
             ToolKind::Review { .. } => Self::new(Other, "Review", arg(args, "scope")),
             ToolKind::Other { name, target, .. } => match name.as_str() {
@@ -355,6 +359,11 @@ impl Row {
             }
             ToolBlock::Chart(chart) => {
                 if let Some(title) = &chart.title {
+                    self.subject = one_line(title);
+                }
+            }
+            ToolBlock::Diagram(diagram) => {
+                if let Some(title) = &diagram.title {
                     self.subject = one_line(title);
                 }
             }

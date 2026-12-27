@@ -11,6 +11,7 @@ pub mod parts;
 pub mod present;
 
 use mu_base::chart::Chart;
+use mu_base::diagram::Diagram;
 use mu_base::events::{JobKind, SubagentState, SubagentStatus};
 use mu_base::todo::Phase;
 use mu_base::tool::{ToolMeta, ToolOutput};
@@ -307,7 +308,9 @@ impl Block {
             Self::Tool(block) => std::slice::from_ref(block),
             _ => return None,
         };
-        blocks.iter().find(|block| matches!(block, ToolBlock::Chart(_) | ToolBlock::Presented(_)))
+        blocks
+            .iter()
+            .find(|block| matches!(block, ToolBlock::Chart(_) | ToolBlock::Diagram(_) | ToolBlock::Presented(_)))
     }
 }
 
@@ -400,6 +403,7 @@ pub enum ToolBlock {
         answers: Vec<Option<String>>,
     },
     Chart(Chart),
+    Diagram(Diagram),
     Presented(mu_base::present::Presented),
     /// The checklist; only phases with tasks.
     Todo {

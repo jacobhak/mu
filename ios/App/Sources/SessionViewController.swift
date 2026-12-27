@@ -505,6 +505,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         table.register(ToolCell.self, forCellReuseIdentifier: ToolCell.reuse)
         table.register(PresentationCell.self, forCellReuseIdentifier: PresentationCell.reuse)
         table.register(PresentedChartCell.self, forCellReuseIdentifier: PresentedChartCell.reuse)
+        table.register(PresentedDiagramCell.self, forCellReuseIdentifier: PresentedDiagramCell.reuse)
         table.register(GroupCell.self, forCellReuseIdentifier: GroupCell.reuse)
         table.accessibilityIdentifier = "transcript"
         table.backgroundColor = MobileStyle.transcriptBackground
@@ -3744,6 +3745,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 let plot = tableView.dequeueReusableCell(withIdentifier: PresentedChartCell.reuse, for: indexPath) as! PresentedChartCell
                 plot.configure(chart, timing: row.workTiming)
                 cell = plot
+            case .diagram(let diagram):
+                let diagramCell = tableView.dequeueReusableCell(withIdentifier: PresentedDiagramCell.reuse, for: indexPath) as! PresentedDiagramCell
+                diagramCell.configure(diagram, timing: row.workTiming)
+                cell = diagramCell
             case nil:
                 let tool = tableView.dequeueReusableCell(withIdentifier: ToolCell.reuse, for: indexPath) as! ToolCell
                 let current = mark?.current != nil

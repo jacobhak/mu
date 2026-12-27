@@ -2,6 +2,7 @@
 //! this adapter gives it the TUI's width, syntax cache, charts and theme, and returns styled lines.
 use crate::keymap::Keymap;
 use crate::text::chart;
+use crate::text::diagram;
 use crate::text::highlight::syntax;
 use crate::text::line::{Line, to_lines};
 use crate::theme;
@@ -20,6 +21,10 @@ use std::path::PathBuf;
 
 fn draw_chart(c: &Chart, width: usize) -> Vec<mu_front::style::Line> {
     chart::render(c, width)
+}
+
+fn draw_diagram(source: &str, width: usize) -> Option<Vec<mu_front::style::Line>> {
+    diagram::render(source, width)
 }
 
 static LIMITS: std::sync::OnceLock<Limits> = std::sync::OnceLock::new();
@@ -47,6 +52,7 @@ fn cx<'a>(width: usize) -> LayoutCx<'a> {
         .limits(limits())
         .filled_cards(theme::get().cards() == Cards::Filled)
         .chart(&draw_chart)
+        .diagram(&draw_diagram)
         .refs(REFS.get().map(|r| &**r as &dyn RefSource))
 }
 
@@ -625,6 +631,32 @@ mod tests {
         assert!(wide.iter().all(|r| line::line_width(r) <= CHART_WIDTH + 2), "capped");
         let bad = tool_result("chart", &json!({"kind": "bar"}), &ToolOutput::ok("fell back"), false, 40);
         assert_eq!(texts(&bad)[1], "  fell back");
+    }
+
+    #[test]
+    fn diagram_result_is_a_card_and_mermaid_fences_render_or_fall_back() {
+        let args = json!({"title": "Auth", "source": "flowchart LR\n  A[Client] --> B[API]"});
+        let rows = tool_result("diagram", &args, &ToolOutput::ok("Diagram shown"), false, 80);
+        let t = texts(&rows);
+        assert_eq!(t[0], "● Diagram Auth");
+        assert!(t[1].starts_with('╭') && t.last().unwrap().starts_with('╰'), "{t:?}");
+        assert!(t.iter().any(|r| r.contains("Client")) && t.iter().any(|r| r.contains("API")), "{t:?}");
+
+        let md = "```mermaid\nflowchart LR\n  A[One] --> B[Two]\n```";
+        let rendered =
+            texts(&block_lines(&Block::Prose { md: mu_front::text::markdown::Markdown::new(md), linked: false }, 80));
+        assert!(rendered.iter().any(|r| r.contains("One") && r.contains("Two")), "{rendered:?}");
+        assert!(!rendered.iter().any(|r| r.contains("```mermaid")), "rendered diagram omits code fence: {rendered:?}");
+
+        let bad_md = "```mermaid\nnot a valid mermaid diagram\n```";
+        let fallback = texts(&block_lines(
+            &Block::Prose { md: mu_front::text::markdown::Markdown::new(bad_md), linked: false },
+            80,
+        ));
+        assert!(
+            fallback.iter().any(|r| r.contains("```mermaid")),
+            "invalid mermaid falls back to code frame: {fallback:?}"
+        );
     }
 
     #[test]

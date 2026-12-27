@@ -9,7 +9,7 @@ use mu_front::block::{Block, Call as LiveCall, CallState, LiveOutput, ToolKind};
 use serde_json::Value;
 use std::time::Instant;
 
-use crate::presentations::{NativeChart, RichResult};
+use crate::presentations::{NativeChart, NativeDiagram, RichResult};
 use crate::wire::hides;
 
 /// What one tool run keeps, in bytes. Output beyond it keeps its start and its end.
@@ -71,11 +71,12 @@ pub(crate) struct Call {
     pub builtin: bool,
     pub args: Value,
     chart: Option<NativeChart>,
+    diagram: Option<NativeDiagram>,
 }
 
 impl Call {
     pub(crate) fn new(name: String, builtin: bool, args: Value) -> Self {
-        Self { name, builtin, args, chart: None }
+        Self { name, builtin, args, chart: None, diagram: None }
     }
 
     /// A result without a start: nothing is known about its arguments.
@@ -84,10 +85,13 @@ impl Call {
     }
 
     /// A frame can be larger than the entire retained transcript. Keep only the subject of oversized calls;
-    /// for charts, keep their validated, bounded data rather than the argument envelope.
+    /// for charts and diagrams, keep their validated, bounded data rather than the argument envelope.
     pub(crate) fn retained(mut self, run: &ToolRun) -> Self {
         if self.builtin && self.name == "chart" {
             self.chart = mu_base::chart::parse(&self.args).ok().map(NativeChart::from);
+        }
+        if self.builtin && self.name == "diagram" {
+            self.diagram = mu_base::diagram::parse(&self.args).ok().map(NativeDiagram::from);
         }
         if self.args.to_string().len() > INPUT_MAX {
             self.args = match self.name.as_str() {
@@ -254,6 +258,11 @@ impl ToolRun {
                 .clone()
                 .or_else(|| mu_base::chart::parse(args).ok().map(NativeChart::from))
                 .map(|value| RichResult::Chart { value }),
+            (ToolStatus::Done, true, "diagram") => call
+                .diagram
+                .clone()
+                .or_else(|| mu_base::diagram::parse(args).ok().map(NativeDiagram::from))
+                .map(|value| RichResult::Diagram { value }),
             _ => None,
         };
         self.file = match &result.meta {
@@ -313,6 +322,7 @@ fn body(kind: &ToolKind, out: &ToolOutput) -> String {
         | ToolKind::Todo { .. }
         | ToolKind::Ask { .. }
         | ToolKind::Chart(_)
+        | ToolKind::Diagram(_)
         | ToolKind::Present
         | ToolKind::Review { .. } => out.display.clone().unwrap_or_else(|| strip_model_notes(&out.text).to_owned()),
     }
@@ -519,6 +529,24 @@ mod tests {
         run.finish(&chart, &ToolOutput::ok("shown"));
         let Some(RichResult::Chart { value }) = run.rich else { panic!("chart was lost") };
         assert_eq!(value.series[0].points.len(), points.len());
+    }
+
+    #[test]
+    fn full_diagram_data_waits_for_a_successful_result() {
+        let mut source = String::from("flowchart TD\n");
+        for i in 0..600 {
+            source.push_str(&format!("  N{i}[Node {i}] --> N{}[Node {}]\n", i + 1, i + 1));
+        }
+        let diagram = call("diagram", json!({"title": "Flow", "source": source}));
+        assert!(diagram.args.to_string().len() > INPUT_MAX);
+        let mut run = ToolRun::start("large-diagram".into(), &diagram);
+        assert!(run.rich.is_none());
+        let diagram = diagram.retained(&run);
+        run.finish(&diagram, &ToolOutput::err("failed"));
+        assert!(run.rich.is_none());
+        run.finish(&diagram, &ToolOutput::ok("shown"));
+        let Some(RichResult::Diagram { value }) = run.rich else { panic!("diagram was lost") };
+        assert_eq!(value.source, source.trim());
     }
 
     #[test]

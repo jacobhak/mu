@@ -151,8 +151,14 @@ The reconnect flag is read in `src/run/serve.rs:370`. A hello with the same clie
 
 ---
 
+```mermaid
+flowchart LR
+  Client[Desktop App] -->|hello| Serve[mu agent]
+  Serve -->|take over| Session[Active Turn]
+```
+
 | Case | Before | After |
-|:-----|:------:|------:|
+|-----|:------:|------:|
 | same client id | `Busy` | takes over |
 | different client | `Busy` | `Busy` |
 

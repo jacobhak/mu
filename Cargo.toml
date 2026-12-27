@@ -48,6 +48,7 @@ toml_edit = "0.25"
 crossterm = "0.28"
 ratatui-core = "0.1"
 ratatui-widgets = { version = "0.3", default-features = false }
+merman = { version = "0.14.0", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 unicode-width = "0.2"

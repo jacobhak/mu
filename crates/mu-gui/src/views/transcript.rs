@@ -782,7 +782,7 @@ fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<
         ToolBlock::Diff { path, lang, diff: text, .. } => diff::view(t, here.id("diff"), path, lang, text, true),
         ToolBlock::Review { md, .. } => md_div_selectable(t, md, false, true, text_select(cx, id)).into_any_element(),
         ToolBlock::Ask { questions, answers } => ask(cx, questions, answers, 0.0),
-        ToolBlock::Chart(_) | ToolBlock::Presented(_) => return None,
+        ToolBlock::Chart(_) | ToolBlock::Diagram(_) | ToolBlock::Presented(_) => return None,
         ToolBlock::Todo { phases } => todo_rows(t, phases).into_any_element(),
         ToolBlock::Text { heading: true, text } => {
             md_div_selectable(t, text, false, false, text_select(cx, id)).into_any_element()
@@ -966,6 +966,14 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here, retry_left: Option<Duration>) -> A
             .w_full()
             .debug_selector(|| "present-chart".into())
             .child(super::chart::view(cx.t, chart))
+            .into_any_element();
+    }
+    if let Some(ToolBlock::Diagram(diagram)) = e.block.inline_tool() {
+        return div()
+            .min_w_0()
+            .w_full()
+            .debug_selector(|| "present-diagram".into())
+            .child(super::diagram::view(cx.t, diagram))
             .into_any_element();
     }
     match &e.block {

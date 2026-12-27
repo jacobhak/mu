@@ -622,6 +622,23 @@ mod tests {
         let AgentEvent::ToolStart { args, .. } = &blocks[0][0] else { panic!("expected a chart") };
         assert_eq!(crate::chart::parse(args).unwrap().series[0].points.len(), points.len());
     }
+
+    #[test]
+    fn a_snapshot_preserves_diagram_data_beyond_the_tool_preview_limit() {
+        let mut c = Catchup::new();
+        start(&mut c, "entry");
+        let mut source = String::from("flowchart TD\n");
+        for i in 0..250 {
+            source.push_str(&format!("  N{i}[Node number {i} label] --> N{}[Node number {} label]\n", i + 1, i + 1));
+        }
+        assert!(source.len() > 8 << 10);
+        let args = serde_json::json!({"title": "Big flow", "source": source});
+        c.event(AgentEvent::ToolStart { id: "d".into(), name: "diagram".into(), args, builtin: true });
+        c.event(AgentEvent::ToolEnd { id: "d".into(), name: "diagram".into(), output: ToolOutput::ok("shown") });
+        let blocks = c.snapshot_blocks(Vec::new());
+        let AgentEvent::ToolStart { args, .. } = &blocks[0][0] else { panic!("expected a diagram") };
+        assert_eq!(crate::diagram::parse(args).unwrap().source, source.trim());
+    }
     #[test]
     fn a_snapshot_keeps_the_presented_record_and_nothing_else_of_the_details() {
         use crate::present::{Item, ItemKind, Presented};

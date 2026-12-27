@@ -24,6 +24,7 @@ pub fn summary(name: &str, args: &Value) -> String {
         }
         "web_search" => first("query"),
         "chart" => first("title"),
+        "diagram" => first("title"),
         "present" => {
             let items: Vec<&str> = args["items"]
                 .as_array()

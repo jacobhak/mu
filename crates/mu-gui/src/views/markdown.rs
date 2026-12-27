@@ -1051,6 +1051,10 @@ impl<'a> Cur<'a> {
                         continue;
                     }
                     self.para += 1; // matches the code block id increment in `blocks`
+                    if mu_front::text::markdown::is_mermaid_language(lang) && super::diagram::can_render(self.t, &body)
+                    {
+                        continue;
+                    }
                     let sections = highlighted(lang, &body);
                     for line in sections.iter().flat_map(|section| &section.lines) {
                         let full: String = line.iter().map(|s| s.text.as_str()).collect();
@@ -1121,6 +1125,16 @@ impl<'a> Cur<'a> {
     /// A code block: a bordered two-part card with a compact language header and a recessed code well, highlighted when
     /// the language is known.
     fn code_block(&mut self, id: ElementId, lang: &str, body: &str) -> AnyElement {
+        if mu_front::text::markdown::is_mermaid_language(lang)
+            && let Some(rendered) = super::diagram::inline(self.t, body)
+        {
+            return div()
+                .min_w_0()
+                .w_full()
+                .debug_selector(|| "markdown-diagram".into())
+                .child(rendered)
+                .into_any_element();
+        }
         let sections = highlighted(lang, body);
         let cards = sections
             .iter()
@@ -1878,5 +1892,18 @@ mod tests {
         ] {
             assert!(markdown_link(bad, true).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn selection_after_rendered_mermaid_matches_prose_span_numbering() {
+        let valid = Markdown::new("Intro\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\nConclusion");
+        // Span 1 = Intro, span 2 = code block id (no line spans when rendered), span 3 = Conclusion.
+        let range = TextRange::ordered(TextPos { span: 3, offset: 0 }, TextPos { span: 3, offset: "Conclusion".len() });
+        assert_eq!(selected_text(&valid, false, None, range), "Conclusion");
+
+        let invalid = Markdown::new("Intro\n\n```mermaid\nnot a diagram\n```\n\nConclusion");
+        // Span 1 = Intro, span 2 = code block id, span 3 = code line, span 4 = Conclusion.
+        let range = TextRange::ordered(TextPos { span: 4, offset: 0 }, TextPos { span: 4, offset: "Conclusion".len() });
+        assert_eq!(selected_text(&invalid, false, None, range), "Conclusion");
     }
 }

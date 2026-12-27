@@ -195,7 +195,11 @@ impl Node {
                 Block::Tool(ToolBlock::Ask { .. }) => true,
                 _ => false,
             };
-        let p = if terminal || matches!(inline, Some(ToolBlock::Chart(_))) { None } else { present(&e.block) };
+        let p = if terminal || matches!(inline, Some(ToolBlock::Chart(_) | ToolBlock::Diagram(_))) {
+            None
+        } else {
+            present(&e.block)
+        };
         // The retry notice can wrap differently as the clock advances.
         let left = v.retry_countdown().filter(|(block, _)| *block == id).map(|(_, left)| left);
         let mut node = Self::new(What::Entry(id, e.generation, left));

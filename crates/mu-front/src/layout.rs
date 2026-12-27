@@ -6,6 +6,8 @@ use mu_base::chart::Chart;
 
 /// Draws a chart into rows `width` columns wide. Only a UI that can draw charts fills it.
 pub type ChartFn<'a> = &'a dyn Fn(&Chart, usize) -> Vec<Line>;
+/// Draws a Mermaid diagram into rows fitted to `width` columns. `None` falls back to source.
+pub type DiagramFn<'a> = &'a dyn Fn(&str, usize) -> Option<Vec<Line>>;
 
 /// Where laying out cuts a long block off (`[display]` in the config); the defaults are what a
 /// terminal has always shown.
@@ -59,6 +61,7 @@ pub struct LayoutCx<'a> {
     /// The spinner glyph of running things.
     pub spin: char,
     pub chart: Option<ChartFn<'a>>,
+    pub diagram: Option<DiagramFn<'a>>,
     pub syntax: &'a Syntax,
     /// What references (`#12`, a commit) in linked text resolve against; without it none is linked.
     pub refs: Option<&'a dyn RefSource>,
@@ -74,6 +77,7 @@ impl<'a> LayoutCx<'a> {
             home: None,
             spin: ' ',
             chart: None,
+            diagram: None,
             syntax,
             refs: None,
         }
@@ -101,6 +105,10 @@ impl<'a> LayoutCx<'a> {
 
     pub fn chart(self, chart: ChartFn<'a>) -> Self {
         LayoutCx { chart: Some(chart), ..self }
+    }
+
+    pub fn diagram(self, diagram: DiagramFn<'a>) -> Self {
+        LayoutCx { diagram: Some(diagram), ..self }
     }
 
     pub fn refs(self, refs: Option<&'a dyn RefSource>) -> Self {
