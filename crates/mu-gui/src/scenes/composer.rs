@@ -49,7 +49,7 @@ struct Spec {
 pub fn scenes() -> Vec<Scene> {
     vec![
         Scene { area: "Composer", name: "empty", width: 480.0, height: 120.0, light: false, build: empty },
-        Scene { area: "Composer", name: "typed", width: 480.0, height: 120.0, light: true, build: typed },
+        Scene { area: "Composer", name: "typed", width: 520.0, height: 120.0, light: true, build: typed },
         Scene { area: "Composer", name: "grown", width: 480.0, height: 320.0, light: false, build: grown },
         Scene { area: "Composer", name: "slash menu", width: 480.0, height: 200.0, light: false, build: slash_menu },
         Scene {

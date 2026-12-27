@@ -60,9 +60,16 @@ final class ComposerFlowUITests: XCTestCase {
         dockField.typeText("dock note")
         XCTAssertEqual(dockField.value as? String, "dock note", "sheet answer field did not take typed text")
         let screen = app.frame
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "No keyboard after typing in the answer field")
-        XCTAssertTrue(screen.intersects(keyboard.frame),
-                      "Keyboard frames: \(app.keyboards.allElementsBoundByIndex.map(\.frame)), screen: \(screen), field: \(dockField.frame)")
+        let keyboardOnScreen = NSPredicate { _, _ in
+            guard let frame = try? keyboard.snapshot().frame else { return false }
+            return !frame.isEmpty && screen.intersects(frame)
+        }
+        let keyboardReady = XCTNSPredicateExpectation(predicate: keyboardOnScreen, object: nil)
+        XCTAssertEqual(
+            XCTWaiter.wait(for: [keyboardReady], timeout: 5),
+            .completed,
+            "Keyboard frames: \(app.keyboards.allElementsBoundByIndex.map(\.frame)), screen: \(screen), field: \(dockField.frame)"
+        )
         XCTAssertTrue(dockField.isHittable, "typing left the answer outside the scroll viewport")
         let submit = app.buttons["submitRequest"]
         XCTAssertTrue(submit.isHittable, "Submit is covered while the keyboard is up")

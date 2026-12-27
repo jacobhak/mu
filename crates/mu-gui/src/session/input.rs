@@ -15,7 +15,11 @@ impl SessionView {
             true
         } else if (is_paste && self.paste_into_place(cx)) || self.place_key(key, window, cx) {
             true
-        } else if self.pointer.takes_keys() || self.cursor.is_none() && self.pointer.is_active() {
+        } else if self.pointer.takes_keys()
+            || (self.cursor.is_none()
+                && (!self.transcript.selected.is_empty() || self.transcript.text_selection.is_some())
+                && keys::is(&key, Prim::Cancel))
+        {
             let cancel = keys::is(&key, Prim::Cancel);
             if cancel {
                 self.clear_pointer(cx);

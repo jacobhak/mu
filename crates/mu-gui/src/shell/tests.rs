@@ -1162,6 +1162,85 @@ fn clicking_text_inside_an_unfocused_tile_focuses_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn clicking_a_pty_tile_or_its_composer_forwards_keys_to_the_terminal(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let k0 = session_tab(&shell, vcx);
+    let (input, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    let (reply, _size) = tokio::sync::oneshot::channel();
+    shell.update_in(vcx, |s, window, cx| {
+        s.sessions[&k0].update(cx, |v, cx| {
+            v.on_out(
+                crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::ToolStart {
+                    id: "p1".into(),
+                    name: "bash".into(),
+                    args: serde_json::json!({"command": "read -p 'ok? '", "pty": true}),
+                    builtin: true,
+                }),
+                window,
+                cx,
+            );
+            v.on_out(
+                crate::bridge::SessionOut::Event(mu_base::events::AgentEvent::PtyOpen {
+                    id: "p1".into(),
+                    input,
+                    reply,
+                }),
+                window,
+                cx,
+            );
+        });
+        s.window_action("split_right", window, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_ne!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
+
+    // Clicking the PTY card in the unfocused tile focuses it and forwards keys to the PTY.
+    let card = vcx.debug_bounds("pty-card").expect("pty card in tile 0").center();
+    vcx.simulate_mouse_down(card, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.simulate_mouse_up(card, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    let next_bytes = |keys: &mut tokio::sync::mpsc::UnboundedReceiver<mu_base::events::PtyInput>| {
+        while let Ok(ev) = keys.try_recv() {
+            if let mu_base::events::PtyInput::Bytes(b) = ev {
+                return Some(b);
+            }
+        }
+        None
+    };
+
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
+    vcx.simulate_keystrokes("a");
+    assert_eq!(next_bytes(&mut keys), Some(b"a".to_vec()), "key after clicking pty-card did not reach PTY");
+
+    // Clicking Tile 0's composer (left tile x, composer y) still keeps keys routed to the PTY.
+    let field_y = vcx.debug_bounds("composer-field").expect("composer field").center().y;
+    let tile0_composer = gpui::point(card.x, field_y);
+    vcx.simulate_mouse_down(tile0_composer, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.simulate_mouse_up(tile0_composer, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("b");
+    assert_eq!(next_bytes(&mut keys), Some(b"b".to_vec()), "key after clicking composer did not reach PTY");
+
+    // Switch focus back to Tile 1, then click directly into Tile 0's composer.
+    let tile1_composer = vcx.debug_bounds("composer-field").expect("tile 1 composer").center();
+    vcx.simulate_mouse_down(tile1_composer, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.simulate_mouse_up(tile1_composer, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert_ne!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
+
+    vcx.simulate_mouse_down(tile0_composer, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.simulate_mouse_up(tile0_composer, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
+    vcx.simulate_keystrokes("c");
+    assert_eq!(
+        next_bytes(&mut keys),
+        Some(b"c".to_vec()),
+        "key after switching from another tile via composer did not reach PTY"
+    );
+}
+
+#[gpui::test]
 fn exited_tile_new_agent_replaces_it_in_place_with_a_fresh_draft(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     let old_key = session_tab(&shell, vcx);

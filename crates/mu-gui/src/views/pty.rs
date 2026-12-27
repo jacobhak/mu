@@ -76,6 +76,7 @@ pub fn card(
         .min_w_0()
         .overflow_hidden()
         .border_color(if c.focused { t.focus_ring } else { t.border })
+        .debug_selector(|| "pty-card".into())
         .child(head)
         .child(separator(t))
         .child(screen)

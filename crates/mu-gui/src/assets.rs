@@ -18,6 +18,7 @@ macro_rules! icons {
 icons![
     "arrow-down",
     "arrow-right",
+    "arrow-up",
     "at-sign",
     "bell",
     "bot",
@@ -31,6 +32,7 @@ icons![
     "circle-dashed",
     "circle-dot",
     "circle-slash",
+    "circle-stop",
     "circle-x",
     "circle",
     "clipboard-list",
