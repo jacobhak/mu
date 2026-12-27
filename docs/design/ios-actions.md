@@ -22,7 +22,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | composer.Chose chip.Thinking | SessionViewController.setThinking | Choose a thinking level for this session. |
 | composer.PrBadge | PullRequestChip.PullRequestChip | Tap the linked PR number beside the session status; touch and hold for other linked PRs. |
 | composer.FocusConnection | excluded | Tab navigation from a draft to the reconnect buttons is desktop-only. |
-| chat.abort composer.Abort | SessionViewController.interrupt | Interrupt the current turn. |
+| chat.abort composer.Abort composer.Stop | SessionViewController.interrupt | Interrupt the current turn. |
 | chat.restart_request | SessionViewController.retry | Abort and resend the active HTTP request without ending the turn. |
 | chat.queue | SessionViewController.keyQueue | Queue a follow-up during a turn. |
 | chat.pop_queue composer.PopQueue | SessionViewController.takeNewestQueued | Take back the newest queued message without overwriting the unsent draft. |

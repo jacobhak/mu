@@ -103,6 +103,8 @@ pub enum ComposerEvent {
     Submitted(Route),
     /// Esc aborts the turn.
     Abort,
+    /// The Stop button aborts the running turn directly (even when scrolled up).
+    Stop,
     /// An attached picture's tile was clicked: the session shows it (by index into `ComposerView::images`).
     Preview(usize),
     /// Shift+Tab cycles the thinking level.
@@ -158,6 +160,7 @@ pub struct ComposerView {
     pub(crate) tab_to_connection: bool,
     grown: bool,
     receded: bool,
+    observed: bool,
     running: bool,
     has_queue: bool,
     model_chosen: bool,
@@ -238,6 +241,7 @@ impl ComposerView {
             tab_to_connection: false,
             grown: false,
             receded: false,
+            observed: false,
             running: false,
             has_queue: false,
             model_chosen: false,
@@ -393,6 +397,7 @@ impl ComposerView {
             format!("{:?}", agent.status.permissions).to_lowercase(),
         ];
         self.receded = receded;
+        self.observed = observed_by.is_some() || agent.observing;
         self.attaching = attaching.map(str::to_string);
         let text = placeholder(observed_by, attaching, receded, self.composer.masked());
         if text != self.placeholder {
@@ -833,6 +838,27 @@ impl ComposerView {
         }
     }
 
+    fn can_send(&self) -> bool {
+        !self.receded
+            && !self.observed
+            && self.editing.is_none()
+            && !self.composer.masked()
+            && !self.composer.locked()
+            && (!self.last_text.trim().is_empty() || !self.composer.held_images().is_empty())
+    }
+
+    fn send_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_send() {
+            return;
+        }
+        self.chip = None;
+        let (running, km) = (self.running, self.km.clone());
+        let submit = Prim::Submit.key();
+        let action = self.edit(window, cx, |c, cmds, f| c.on_key(&submit, running, cmds, f, &km));
+        self.dispatch(action, cx);
+        self.input.focus(window, cx);
+    }
+
     fn submit(&mut self, input: UserInput, follow_up: bool, cx: &mut Context<Self>) {
         let rc = RouteCx { wizard: false, model_chosen: self.model_chosen, running: self.running, follow_up };
         cx.emit(ComposerEvent::Submitted(route::route(input, &rc)));
@@ -1154,8 +1180,28 @@ fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     let keys = c.focused && !view.receded && view.editing.is_none();
     let content: AnyElement = match view.editing {
         Some(app) => editing_row(t, app).into_any_element(),
-        None if view.grown => div().id("composer-field").flex_1().min_h_0().child(field(view, t)).into_any_element(),
-        None => field(view, t).into_any_element(),
+        None => {
+            let input_el: AnyElement = if view.grown {
+                div()
+                    .id("composer-field")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .child(field(view, t))
+                    .into_any_element()
+            } else {
+                div().flex_1().min_w_0().child(field(view, t)).into_any_element()
+            };
+            div()
+                .flex()
+                .items_end()
+                .gap(pt(metrics::STACK))
+                .when(view.grown, |d| d.flex_1().min_h_0())
+                .child(input_el)
+                .child(send_button(c, view))
+                .into_any_element()
+        }
     };
     let images = view.composer.held_images();
     div()
@@ -1385,7 +1431,8 @@ pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
                     .child(format!(" of {size_label}"))
             }
         }))
-        .when(!f.cost.is_empty(), |d| d.child(div().flex_none().whitespace_nowrap().child(f.cost)));
+        .when(!f.cost.is_empty(), |d| d.child(div().flex_none().whitespace_nowrap().child(f.cost)))
+        .when(agent.running && !view.observed && !agent.observing, |d| d.child(stop_button(c, view)));
     let mut bar = small(t)
         .flex()
         .flex_wrap()
@@ -1421,6 +1468,68 @@ pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
         });
     }
     bar
+}
+
+fn send_button(c: &ViewCtx, view: &ComposerView) -> AnyElement {
+    let t = c.t;
+    let can = view.can_send();
+    let circle = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(pt(metrics::CONTROL_H))
+        .rounded(pt(metrics::capsule(metrics::CONTROL_H)))
+        .bg(if can { t.accent } else { t.fill })
+        .debug_selector(|| "composer-send".into())
+        .child(icon(Icon::ArrowUp, ty::BODY, if can { t.on_selection } else { t.tertiary }));
+    if can {
+        let weak = view.weak.clone();
+        let label = if view.running { "Steer (Enter)" } else { "Send (Enter)" };
+        press::tip(
+            press::pressable_fill(
+                "composer-send",
+                circle,
+                None,
+                press::KeyRoute::Nav("Return"),
+                move |_, window, cx| {
+                    ux::gone::update(&weak, cx, |this, cx| this.send_click(window, cx));
+                },
+            ),
+            label,
+        )
+        .into_any_element()
+    } else {
+        let reason = if view.observed {
+            "Restart the agent to send from here"
+        } else if view.receded {
+            "Answer the prompt above first"
+        } else {
+            "Type a message to send"
+        };
+        press::tip(press::disabled(t, "composer-send", circle), reason).into_any_element()
+    }
+}
+
+fn stop_button(c: &ViewCtx, view: &ComposerView) -> AnyElement {
+    let t = c.t;
+    let weak = view.weak.clone();
+    let circle = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(pt(metrics::CONTROL_H_SM))
+        .rounded(pt(metrics::capsule(metrics::CONTROL_H_SM)))
+        .debug_selector(|| "composer-stop".into())
+        .child(icon(Icon::CircleStop, ty::BODY, t.err));
+    press::tip(
+        press::pressable_fill("composer-stop", circle, Some(t.fill), press::KeyRoute::Nav("Esc"), move |_, _, cx| {
+            ux::gone::update(&weak, cx, |_, cx| cx.emit(ComposerEvent::Stop));
+        }),
+        "Stop turn (Esc)",
+    )
+    .into_any_element()
 }
 
 /// The width of `text` in the bar's small text, as the text system shapes it, in points at 100%.
@@ -1890,5 +1999,104 @@ mod headless {
         cx.run_until_parked();
         view.read_with(cx, |v, cx| assert_eq!(v.text(cx), ""));
         assert_eq!(*submitted.borrow(), ["abc".to_string()]);
+    }
+
+    #[gpui::test]
+    fn send_and_stop_buttons_submit_steer_and_stop_in_layout(cx: &mut TestAppContext) {
+        let t = Theme::build(0);
+        let host_theme = t.clone();
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| ComposerView::new(Rc::new(Keymap::defaults()), &host_theme, Store::new(None), window, cx));
+            let mut agent = AgentView::new(true, false);
+            agent.status.model_id = "anthropic/haiku-5.5".into();
+            Host { view, agent, t: host_theme }
+        });
+        let view = host.read_with(cx, |h, _| h.view.clone());
+        let submitted = Rc::new(RefCell::new(Vec::new()));
+        let stopped = Rc::new(Cell::new(0usize));
+        let (sub_sink, stop_sink) = (submitted.clone(), stopped.clone());
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &ComposerEvent, _| match ev {
+                ComposerEvent::Submitted(Route::Send { input, delivery, .. }) => {
+                    sub_sink.borrow_mut().push((input.text.clone(), *delivery));
+                }
+                ComposerEvent::Stop => stop_sink.set(stop_sink.get() + 1),
+                _ => {}
+            })
+        });
+        cx.update(|window, cx| {
+            host.update(cx, |h, cx| h.view.update(cx, |v, cx| v.sync(&h.agent, false, None, None, window, cx)));
+            let input = view.read(cx).input.state().clone();
+            input.update(cx, |s, cx| s.focus(window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Empty idle composer: Send sits to the right of the field and is disabled; Stop is absent.
+        let field = cx.debug_bounds("composer-field").expect("composer-field");
+        let send = cx.debug_bounds("composer-send").expect("composer-send");
+        assert!(send.origin.x >= field.right(), "send button sits to the right of the field");
+        assert!(cx.debug_bounds("composer-stop").is_none(), "no stop button while idle");
+
+        cx.simulate_mouse_down(send.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(send.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(submitted.borrow().is_empty(), "disabled send button does not submit");
+
+        // Typing enables Send; clicking submits and clears the field.
+        cx.simulate_input("hello");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let send = cx.debug_bounds("composer-send").expect("composer-send");
+        cx.simulate_mouse_down(send.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(send.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| assert_eq!(v.text(cx), ""));
+        assert_eq!(*submitted.borrow(), [("hello".to_string(), route::Delivery::Prompt)]);
+
+        // While running: Stop appears below the field in the session bar, and Send steers when text is typed.
+        cx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.agent.running = true;
+                h.view.update(cx, |v, cx| v.sync(&h.agent, false, None, None, window, cx));
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let field = cx.debug_bounds("composer-field").expect("composer-field");
+        let stop = cx.debug_bounds("composer-stop").expect("composer-stop");
+        assert!(stop.origin.y >= field.bottom(), "stop button sits below the field in the session bar");
+
+        cx.simulate_mouse_down(stop.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(stop.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(stopped.get(), 1, "clicking stop emits ComposerEvent::Stop");
+
+        cx.simulate_input("steer");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let send = cx.debug_bounds("composer-send").expect("composer-send");
+        cx.simulate_mouse_down(send.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(send.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            *submitted.borrow(),
+            [("hello".to_string(), route::Delivery::Prompt), ("steer".to_string(), route::Delivery::Steer),]
+        );
+
+        // Watch-only observer (`agent.observing`): Stop is hidden and Send is disabled.
+        cx.simulate_input("blocked");
+        cx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.agent.observing = true;
+                h.view.update(cx, |v, cx| v.sync(&h.agent, false, None, None, window, cx));
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("composer-stop").is_none(), "no stop button for an observer");
+        let send = cx.debug_bounds("composer-send").expect("composer-send");
+        cx.simulate_mouse_down(send.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(send.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(submitted.borrow().len(), 2, "observer send button does not submit");
     }
 }

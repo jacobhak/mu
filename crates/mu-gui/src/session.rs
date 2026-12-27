@@ -2587,6 +2587,7 @@ impl SessionView {
             ComposerEvent::Submitted(route) => self.submit(route.clone(), window, cx),
             // Esc scrolled up from the end goes back to it; at the end it stops the turn.
             ComposerEvent::Abort => self.abort(window, cx),
+            ComposerEvent::Stop => self.abort_turn(window, cx),
             ComposerEvent::CycleThinking => self.cycle_thinking(window, cx),
             ComposerEvent::PopQueue => {
                 self.send(Command::PopQueue);
@@ -2817,7 +2818,16 @@ impl SessionView {
     /// Esc: from a scrolled-up view back to the end; at the end it stops the turn, and a running bash command only
     /// once a native alert says so.
     pub(super) fn abort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_place(window, cx).is_some() || self.jump_to_end() || !self.agent.running {
+        if self.close_place(window, cx).is_some() || self.jump_to_end() {
+            return;
+        }
+        self.abort_turn(window, cx);
+    }
+
+    /// Stops the running turn directly (Stop button, or Esc at the end of the transcript). A running bash command
+    /// stops only once a native alert says so.
+    pub(super) fn abort_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.agent.running {
             return;
         }
         let command = self
@@ -2828,7 +2838,7 @@ impl SessionView {
             .map(|(_, c)| c.args["command"].as_str().unwrap_or("").to_string());
         match command {
             None => {
-                // gate: allow(destructive-without-confirmed) the user's own Esc with no command running; an unanswered prompt returns to the composer
+                // gate: allow(destructive-without-confirmed) the user's own stop with no command running; an unanswered prompt returns to the composer
                 self.send(Command::Withdraw);
             }
             Some(command) => {

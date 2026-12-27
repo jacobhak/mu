@@ -221,7 +221,7 @@ impl Composer {
     }
 
     /// A key or command is being typed: the buffer must not take text from elsewhere.
-    fn locked(&self) -> bool {
+    pub fn locked(&self) -> bool {
         self.masked || self.closed
     }
 

@@ -114,6 +114,10 @@ fi
 if [[ ${MU_UITEST_PARALLEL:-0} -le 1 ]]; then
     xcrun simctl boot "$udid" >/dev/null 2>&1 || true
     xcrun simctl bootstatus "$udid" -b >/dev/null
+    # Hardware-key tests leave HardwareKeyboardLastSeen=true on a reused simulator, which minimizes the software
+    # keyboard off-screen on later runs unless automatic minimization is disabled.
+    xcrun simctl spawn "$udid" defaults write com.apple.keyboard.preferences AutomaticMinimizationEnabled -bool false >/dev/null 2>&1 || true
+    xcrun simctl spawn "$udid" defaults write com.apple.keyboard.preferences HardwareKeyboardLastSeen -bool false >/dev/null 2>&1 || true
     if [[ $reuse == 1 ]]; then
         xcrun simctl uninstall "$udid" dev.mu.spike >/dev/null 2>&1 || true
     fi
