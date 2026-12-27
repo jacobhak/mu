@@ -401,8 +401,9 @@ impl Agent {
                 }
                 self.model.model = spec;
                 self.sync_model_state();
-                if let Some(l) = level {
-                    self.set_thinking(l);
+                match level {
+                    Some(l) => self.set_thinking_from(l, ThinkingSource::Model),
+                    None => self.drop_model_thinking(),
                 }
                 self.emit_status();
             }
@@ -424,13 +425,32 @@ impl Agent {
         }
     }
 
+    /// A level the user asked for.
     pub(crate) fn set_thinking(&mut self, t: Thinking) {
+        self.set_thinking_from(t, ThinkingSource::User);
+    }
+
+    pub(super) fn set_thinking_from(&mut self, t: Thinking, source: ThinkingSource) {
         self.model.thinking = t;
+        self.model.thinking_source = source;
         self.model.live_thinking.set(t);
-        if let Some(s) = self.session.as_mut() {
-            s.thinking_change(t.as_str());
-        }
+        self.record_thinking();
         self.emit_status();
+    }
+
+    /// The model changed to one that names no level: one named for the old model no longer counts as
+    /// named. The level itself stays.
+    pub(super) fn drop_model_thinking(&mut self) {
+        if self.model.thinking_source == ThinkingSource::Model {
+            self.model.thinking_source = ThinkingSource::Default;
+            self.record_thinking();
+        }
+    }
+
+    fn record_thinking(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            s.thinking_change(self.model.thinking.as_str(), self.model.thinking_source.name());
+        }
     }
 }
 

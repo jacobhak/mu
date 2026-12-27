@@ -29,6 +29,7 @@ impl Agent {
             prev_model: Some(self.model.model.id.clone()),
             prev_chain: self.model.chain.clone(),
             prev_thinking: self.model.thinking,
+            prev_thinking_source: self.model.thinking_source,
             by_model,
         };
         if let Some(sel) = &chosen {
@@ -40,13 +41,13 @@ impl Agent {
                 self.set_model(sel);
             }
             if let Some(t) = def.thinking.as_deref().and_then(Thinking::parse) {
-                self.set_thinking(t);
+                self.set_thinking_from(t, ThinkingSource::Model);
             }
         }
         if let Some(s) = self.session.as_mut() {
             s.mode_change(
                 name,
-                json!({"prevModel": prev.prev_model, "prevChain": prev.prev_chain, "prevThinking": prev.prev_thinking.as_str(), "byModel": by_model}),
+                json!({"prevModel": prev.prev_model, "prevChain": prev.prev_chain, "prevThinking": prev.prev_thinking.as_str(), "prevThinkingSource": prev.prev_thinking_source.name(), "byModel": by_model}),
             );
         }
         self.plan.mode = Some(prev);
@@ -100,7 +101,7 @@ impl Agent {
                     }
                 }
             }
-            self.set_thinking(p.prev_thinking);
+            self.set_thinking_from(p.prev_thinking, p.prev_thinking_source);
         }
         if let Some(s) = self.session.as_mut() {
             s.mode_change("none", json!({}));

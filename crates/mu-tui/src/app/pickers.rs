@@ -508,6 +508,7 @@ impl App {
         }
         self.service_panel();
         self.open_next_dialog();
+        self.onboarding_after_dialog();
     }
 
     fn save_role(&mut self, set: &str, role: &str, value: Option<&str>, meta: Option<&RoleMeta>, chain: Vec<String>) {
@@ -615,6 +616,8 @@ impl App {
             OverlayEvent::ContextTrust(true, dirs) => self.trust_context_dirs(Some(dirs)),
             OverlayEvent::ContextTrust(false, _) => {}
             OverlayEvent::MoveSession { request, path, cwd } => self.confirm_move(request, &path, &cwd),
+            OverlayEvent::SetModel(id) if self.onboarding_setting_up() => self.setup_model_chosen(id),
+            OverlayEvent::Onboarding(pick) => self.on_setup_pick(pick),
             OverlayEvent::SetModel(id) => {
                 if self.agent.running {
                     self.notice(&format!("switching to {id} at the next step"));
@@ -701,7 +704,11 @@ impl App {
                 self.notice(&notice);
             }
             OverlayEvent::OpenPlan(id) => self.send(Command::OpenPlan(id)),
-            OverlayEvent::DeliverPlan(id) => self.send(Command::Deliver(id)),
+            OverlayEvent::DeliverPlan(id) => {
+                if self.onboarding_gate(format!("/deliver {id}")) {
+                    self.send(Command::Deliver(id));
+                }
+            }
             OverlayEvent::KillJobs(id) => self.send(Command::KillJobs(id)),
             OverlayEvent::NotifySession { session, text } => {
                 let id = mu_session::session::list::id_of(&session);

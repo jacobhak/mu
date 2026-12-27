@@ -77,6 +77,7 @@ pub struct Loaded {
     pub usage: Vec<StoredUsage>,
     pub model: Option<String>,
     pub thinking: Option<String>,
+    pub thinking_source: Option<String>,
     pub compaction: Option<CompactionState>,
     pub title: Option<String>,
     pub mode: Option<(String, Value)>,
@@ -805,7 +806,10 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                     _ => v["model"].as_str().map(String::from),
                 };
             }
-            "thinking_level_change" => loaded.thinking = v["thinkingLevel"].as_str().map(String::from),
+            "thinking_level_change" => {
+                loaded.thinking = v["thinkingLevel"].as_str().map(String::from);
+                loaded.thinking_source = v["source"].as_str().map(String::from);
+            }
             "title_change" => loaded.title = v["title"].as_str().filter(|t| !t.is_empty()).map(String::from),
             "mode_change" => {
                 let data = v.get_mut("data").map(Value::take).unwrap_or_default();

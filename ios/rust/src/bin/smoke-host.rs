@@ -787,6 +787,10 @@ fn host_call(call: &str, args: &serde_json::Value) -> Result<serde_json::Value> 
     trace(call)?;
     Ok(match call {
         "complete_dirs" => serde_json::json!(["/home/smoke/work/"]),
+        "onboarding_readiness" => serde_json::json!({
+            "new_profile": false, "permission_required": false, "saved_permission": "ask", "default_model": null,
+            "model": {"state": "ready", "selector": "anthropic/claude-sonnet-5-5"}
+        }),
         "review_diff" => serde_json::json!({"scope":"Uncommitted changes", "files":[{
             "path":"README.md", "plus":1, "minus":1, "diff":"@@ -1 +1 @@\n-old\n+hello\n"
         }]}),

@@ -35,12 +35,18 @@ fn startup(l: &Rc<Local>, args: serde_json::Value) -> Answer {
         warnings.extend(store.check().err().map(|e| e.to_string()));
         let import_offer = l.providers.cfg().import_offer.borrow().as_ref().map(|o| ImportOffer {
             source: omp(),
+            preview: None,
             lines: o.lines.clone(),
             models_path: models_path(),
         });
         let pi_import_offer = l.providers.cfg().pi_import_offer.borrow().as_ref().and_then(|plan| {
             let r = pi_import::resolve(plan, l.providers.custom_registry(), store, false);
-            (!r.is_empty()).then(|| ImportOffer { source: "pi".into(), lines: r.lines, models_path: models_path() })
+            (!r.is_empty()).then(|| ImportOffer {
+                source: "pi".into(),
+                lines: r.lines,
+                models_path: models_path(),
+                preview: None,
+            })
         });
         let all = config::load_all_with(&l.cwd(), &paths::profile_home(), &|_| None).0;
         let untrusted_mcp = config::untrusted_files(&l.cwd(), &paths::profile_home())

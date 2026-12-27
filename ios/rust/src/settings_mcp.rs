@@ -82,6 +82,8 @@ pub struct McpImport {
     pub kind: String,
     pub target: String,
     pub secrets: u64,
+    /// Names the listing this row came from; none from an older host.
+    pub preview: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -123,7 +125,7 @@ fn authority(url: &str) -> Option<&str> {
 #[uniffi::export]
 impl HostChannel {
     pub fn mcp_servers(&self, with_imports: bool) -> Result<McpFacts, MobileError> {
-        let m::McpServers { servers, warnings, found } = self.typed(m::MCP_SERVERS, &with_imports)?;
+        let m::McpServers { servers, warnings, found, preview } = self.typed(m::MCP_SERVERS, &with_imports)?;
         let imports = found
             .into_iter()
             .enumerate()
@@ -134,6 +136,7 @@ impl HostChannel {
                 kind: f.kind,
                 target: f.target,
                 secrets: f.secrets as u64,
+                preview: preview.clone(),
             })
             .collect();
         Ok(McpFacts { servers: servers.into_iter().map(Into::into).collect(), imports, warnings })
@@ -179,10 +182,14 @@ impl HostChannel {
         self.typed(m::MCP_ADD, &(Level::from(level), name, m::NewEntry::Typed(entry)))
     }
 
-    /// The row is from this channel's last import listing. Only its index, not its entry, crosses back.
+    /// The row is from an import listing of this channel. Only its index, not its entry, crosses back.
     pub fn mcp_import(&self, level: McpLevel, row: McpImport) -> Result<String, MobileError> {
         let index = usize::try_from(row.index).map_err(|_| failed("Invalid import row"))?;
-        self.typed(m::MCP_ADD, &(Level::from(level), row.name, m::NewEntry::Found(index)))
+        let entry = match row.preview {
+            Some(preview) => m::NewEntry::Previewed { preview, row: index },
+            None => m::NewEntry::Found(index),
+        };
+        self.typed(m::MCP_ADD, &(Level::from(level), row.name, entry))
     }
 
     pub fn mcp_set_timeout(&self, level: McpLevel, name: String, millis: Option<u64>) -> Result<String, MobileError> {
@@ -283,6 +290,8 @@ mod tests {
         let row = channel.mcp_servers(true).unwrap().imports.remove(0);
         assert_eq!((&*row.tool, &*row.target, row.secrets), ("Claude Code", "https://tasks.example", 1));
         let name = row.name.clone();
+        let stale = McpImport { preview: Some("stale".into()), ..row.clone() };
+        assert!(row.preview.is_some() && channel.mcp_import(McpLevel::Profile, stale).is_err());
         assert!(channel.mcp_import(McpLevel::Profile, row).unwrap().ends_with("/mcp.json"));
         channel.mcp_apply().unwrap();
         let loaded = channel.mcp_inspect(name.clone()).unwrap();

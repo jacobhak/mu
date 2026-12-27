@@ -111,6 +111,9 @@ fn add_with_trust(
     let Value::Object(servers) = servers else {
         return Err(format!("{}: `mcpServers` is not an object; left unchanged", path.display()));
     };
+    if servers.contains_key(name) {
+        return Err(format!("`{name}` is already defined in {}; remove it first", path.display()));
+    }
     servers.insert(name.into(), entry);
     write_root(&path, &root)?;
     if level == Level::Project

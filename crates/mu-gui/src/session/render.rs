@@ -312,7 +312,18 @@ impl Render for SessionView {
         // region (`draw_transcript`): a frame the window draws for something else (a caret blink, another tile)
         // replays it.
         let units = Pane::element(&self.transcript_pane, StyleRefinement::default().flex_1().min_h_0().w_full());
-        let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(units);
+        // A draft that needs setting up shows its checklist where the transcript will be.
+        let body_content = match &self.setup_card {
+            Some(card) if (self.draft.is_some() || self.held.is_some()) && self.first.is_none() => {
+                let weak: WeakEntity<Self> = cx.weak_entity();
+                let press: onboarding::Press = Rc::new(move |step, _, cx: &mut App| {
+                    ux::gone::update(&weak, cx, |_, cx| cx.emit(SessionEvent::SetupStep(step)));
+                });
+                onboarding::card(&c, card, press)
+            }
+            _ => units.into_any_element(),
+        };
+        let mut transcript_area = div().relative().flex().flex_col().flex_1().min_h_0().child(body_content);
         if self.transcript.new_output {
             let weak: WeakEntity<Self> = cx.weak_entity();
             let jump: transcript::PillClick = Rc::new(move |_, cx| {

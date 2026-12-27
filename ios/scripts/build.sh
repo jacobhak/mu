@@ -24,7 +24,7 @@ case $sdk in
     *) echo "$usage" >&2; exit 2 ;;
 esac
 if [[ $release -eq 1 ]]; then
-    cargo_args=(--release)
+    cargo_args=(--release --features demo)
     profile=release
     configuration=Release
 else

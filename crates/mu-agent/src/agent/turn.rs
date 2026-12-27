@@ -676,10 +676,12 @@ impl Agent {
                     s.custom("model_chain", data);
                 }
                 self.sync_model_state();
-                if let Some((_, level)) = override_level
-                    && self.model.live_thinking.get() == level
-                {
-                    self.set_thinking(level);
+                match override_level {
+                    Some((_, level)) if self.model.live_thinking.get() == level => {
+                        self.set_thinking_from(level, ThinkingSource::Model)
+                    }
+                    Some(_) => {}
+                    None => self.drop_model_thinking(),
                 }
                 self.emit(AgentEvent::FailoverEnd { model: self.model.model.id.clone(), success: true });
                 return result;

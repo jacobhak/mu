@@ -1,11 +1,11 @@
-//! `mu models`: copy omp's or pi's model setup into mu's own files (`models.toml`, and for pi also
-//! custom endpoints, keys, theme and display settings). Neither tool's files are written.
+//! `mu models`: copy another tool's model setup into mu's own files. Source files are read-only.
 
 use super::approved;
 use anyhow::{Result, anyhow, bail};
 use mu_base::config::{self, Configs};
-use mu_base::model_config::Import;
+use mu_base::model_config::{Import, RuntimeImport};
 use mu_base::pi_import::PiPlan;
+use mu_common::paths::Home;
 use mu_provider::auth::store::Store;
 use mu_provider::pi_import;
 use mu_provider::provider::custom::Registry;
@@ -15,26 +15,31 @@ use std::io::{IsTerminal, Write};
 pub enum Source {
     Omp,
     Pi,
+    ClaudeCode,
+    Codex,
 }
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
-    /// Copy omp's or pi's model setup into mu's own files, after listing what will be copied and
-    /// what will not. From omp: modelRoles as set `main`, modelPresets as sets, cycleOrder,
-    /// models.yml limits, compaction thresholds. From pi: the default model and thinking level as
-    /// role `default`, models.json openai-completions providers as custom endpoints, API keys of
-    /// anthropic, openai and baseten (never OAuth logins), the theme and hideThinkingBlock.
+    /// Copy model settings into mu after listing what will be copied and what will not.
+    /// From omp: model roles, presets, cycle order, limits and compaction thresholds.
+    /// From pi: the default model and effort, custom endpoints, supported API keys, theme and
+    /// hideThinkingBlock. From Claude Code and Codex: only the default model and compatible effort.
+    /// OAuth logins and MCP servers are not copied.
     Import {
-        /// Which tool to copy from; by default the one that has something (asks when both do).
+        /// Which tool to copy from; without this, choose between omp and pi.
         #[arg(long, value_enum)]
         from: Option<Source>,
         /// Copy without asking.
         #[arg(long)]
         yes: bool,
-        /// Replace an existing models.toml, stored key, theme or display setting. A custom
-        /// endpoint is never replaced.
+        /// For omp or pi, replace an existing models.toml, stored key, theme or display setting.
+        /// A custom endpoint is never replaced.
         #[arg(long)]
         force: bool,
+        /// List what would be copied from the selected tool without asking or writing anything.
+        #[arg(long, requires = "from")]
+        dry_run: bool,
     },
 }
 
@@ -51,14 +56,42 @@ pub fn run(cmd: Cmd) -> Result<i32> {
         Some(s)
     };
     match cmd {
-        Cmd::Import { from, yes, force } => {
-            let (omp, pi) = (config::omp_import(), config::pi_import());
-            let source = choose(from, omp.is_some(), pi.is_some(), &|| read("Import from omp or pi? [omp/pi] "))?;
+        Cmd::Import { from, yes, force, dry_run } => {
             let ask = || read("Import? [y/N] ");
             let out = &mut std::io::stdout();
+            if let Some(runtime) = match from {
+                Some(Source::ClaudeCode) => Some(RuntimeImport::ClaudeCode),
+                Some(Source::Codex) => Some(RuntimeImport::Codex),
+                _ => None,
+            } {
+                if force {
+                    bail!("--force is only available for omp and pi imports");
+                }
+                let preview = config::preview_runtime_import_in(&Home::from_env(), runtime);
+                return exec_preview(&Configs::default(), &preview, yes, dry_run, out, &ask);
+            }
+            let omp = matches!(from, None | Some(Source::Omp)).then(config::omp_import).flatten();
+            let pi = matches!(from, None | Some(Source::Pi)).then(config::pi_import).flatten();
+            let source = choose(from, omp.is_some(), pi.is_some(), &|| read("Import from omp or pi? [omp/pi] "))?;
             match source {
+                Source::Omp if dry_run && !force => {
+                    let preview = config::preview_omp_import_in(&Home::from_env());
+                    exec_preview(&Configs::default(), &preview, yes, dry_run, out, &ask)
+                }
+                Source::Omp if dry_run => {
+                    let import = omp.ok_or_else(|| anyhow!(config::nothing_to_import()))?;
+                    print_preview(out, &format!("Copy into {}:", config::models_path().display()), &import.lines)?;
+                    Ok(0)
+                }
                 Source::Omp => exec(&Configs::default(), omp, yes, force, out, &ask),
+                Source::Pi if dry_run => {
+                    let plan = pi.ok_or_else(|| anyhow!(config::nothing_to_import_from_pi()))?;
+                    let resolved = pi_import::resolve(&plan, &Registry::new(), &Store::new(), force);
+                    print_preview(out, "Copy from pi into mu:", &resolved.lines)?;
+                    Ok(0)
+                }
                 Source::Pi => exec_pi(&Configs::default(), pi, &Registry::new(), &Store::new(), yes, force, out, &ask),
+                Source::ClaudeCode | Source::Codex => unreachable!(),
             }
         }
     }
@@ -85,6 +118,39 @@ fn choose(from: Option<Source>, omp: bool, pi: bool, ask: &dyn Fn() -> Option<St
     }
 }
 
+fn print_preview(out: &mut impl Write, heading: &str, lines: &[String]) -> Result<()> {
+    writeln!(out, "{heading}")?;
+    for line in lines {
+        writeln!(out, "  {line}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn exec_preview(
+    cfg: &Configs,
+    preview: &config::ModelImportPreview,
+    yes: bool,
+    dry_run: bool,
+    out: &mut impl Write,
+    ask: &dyn Fn() -> Option<String>,
+) -> Result<i32> {
+    print_preview(out, &format!("Copy into {}:", preview.target().display()), &preview.lines)?;
+    if dry_run {
+        if preview.lines.is_empty() {
+            writeln!(out, "  Nothing to import")?;
+        }
+        return Ok(0);
+    }
+    if !preview.can_apply() {
+        bail!("nothing to import into models.toml");
+    }
+    approved(yes, if yes { None } else { ask() })?;
+    preview.apply(cfg).map_err(|e| anyhow!(e))?;
+    writeln!(out, "imported model settings into {}", preview.target().display())?;
+    Ok(0)
+}
+
 /// pi: lists what would be copied and skipped, asks, then writes each part on its own.
 #[allow(clippy::too_many_arguments)]
 fn exec_pi(
@@ -99,11 +165,7 @@ fn exec_pi(
 ) -> Result<i32> {
     let plan = plan.ok_or_else(|| anyhow!(config::nothing_to_import_from_pi()))?;
     let resolved = pi_import::resolve(&plan, registry, store, force);
-    writeln!(out, "Copy from pi into mu:")?;
-    for l in &resolved.lines {
-        writeln!(out, "  {l}")?;
-    }
-    out.flush()?;
+    print_preview(out, "Copy from pi into mu:", &resolved.lines)?;
     if resolved.is_empty() {
         bail!("nothing to import: everything pi has is already in mu or cannot be copied (see above)");
     }
@@ -129,11 +191,7 @@ fn exec(
 ) -> Result<i32> {
     let import = import.ok_or_else(|| anyhow!(config::nothing_to_import()))?;
     config::check_import_target(force).map_err(|e| anyhow!(e))?;
-    writeln!(out, "Copy into {}:", config::models_path().display())?;
-    for l in &import.lines {
-        writeln!(out, "  {l}")?;
-    }
-    out.flush()?;
+    print_preview(out, &format!("Copy into {}:", config::models_path().display()), &import.lines)?;
     approved(yes, if yes { None } else { ask() })?;
     if let Err(e) = cfg.write_import(&import, force) {
         bail!(e);
@@ -282,6 +340,24 @@ mod tests {
         let mut out = Vec::new();
         let r = exec_pi(&Configs::default(), None, &e.registry, &e.store, true, false, &mut out, &|| None);
         assert!(r.unwrap_err().to_string().starts_with("nothing to import: pi has no"));
+    }
+
+    #[test]
+    fn runtime_dry_run_shows_the_model_without_asking_or_writing() {
+        let dir = mu_testutil::tmp();
+        let home = Home::at(dir.path());
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "model = 'gpt-5.3-codex'\nmodel_reasoning_effort = 'xhigh'").unwrap();
+        let preview = config::preview_runtime_import_file_in(&home, RuntimeImport::Codex, &file);
+        let cfg = Configs::default();
+        let mut out = Vec::new();
+        assert_eq!(exec_preview(&cfg, &preview, false, true, &mut out, &|| panic!("dry run asked")).unwrap(), 0);
+        assert!(String::from_utf8(out).unwrap().contains("codex/gpt-5.3-codex:xhigh"));
+        assert!(!home.mu_home().exists());
+
+        let err = exec_preview(&cfg, &preview, false, false, &mut Vec::new(), &|| None).unwrap_err();
+        assert!(err.to_string().starts_with("approval needed"));
+        assert!(!home.mu_home().exists());
     }
 
     #[test]

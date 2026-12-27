@@ -16,8 +16,8 @@ enum Lifecycle {
         inspectionLoad({ try $0.withRecent(overview: overview, dirs: dirs) }, done: done)
     }
 
-    static func start(cwd: String, _ done: @escaping (Result<Agent, Error>) -> Void) {
-        call({ try $0.startAgent(cwd: cwd) }, done)
+    static func start(cwd: String, model: String? = nil, _ done: @escaping (Result<Agent, Error>) -> Void) {
+        call({ try $0.startAgentWithOptions(cwd: cwd, model: model, thinking: nil, permissions: nil) }, done)
     }
 
     static func resume(_ session: EndedSession, _ done: @escaping (Result<Agent, Error>) -> Void) {

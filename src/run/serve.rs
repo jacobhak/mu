@@ -1234,6 +1234,7 @@ impl Server {
                 }
                 if let Some(error) = mu_front::host::usage::wire_error(&call, conn.wire)
                     .or_else(|| mu_base::lifecycle::call_error(&call, conn.wire, role == Role::Control))
+                    .or_else(|| mu_front::host::onboarding::call_error(&call, conn.wire, role == Role::Control))
                 {
                     let _ = writer.send(reply(Err(error)));
                     return;

@@ -762,7 +762,7 @@ final class GroupCell: UITableViewCell, UIContextMenuInteractionDelegate {
 
 // MARK: composer
 
-struct ComposerDraft {
+struct ComposerDraft: Equatable {
     var text = ""
     var pasted: [NSRange] = []
     // Undo or replacing part of a paste must not turn a draft into a shell command.

@@ -33,6 +33,7 @@ pub mod mcp;
 pub mod mcp_login;
 pub mod memory;
 pub mod models;
+pub mod onboarding;
 pub mod permissions;
 pub mod plans;
 pub mod remote;

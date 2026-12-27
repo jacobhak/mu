@@ -211,10 +211,14 @@ impl Providers {
     /// Resolves a selector. A malformed `providers.toml` fails every resolution until it is
     /// fixed: it never reads as "no custom endpoints", nor routes a custom id to the gateway.
     pub fn resolve(&self, sel: &str) -> Result<(ModelSpec, Option<Thinking>)> {
+        self.resolve_with_config(sel, &self.cfg())
+    }
+
+    /// Resolve against freshly read profile settings without replacing the running agent's snapshot.
+    pub fn resolve_with_config(&self, sel: &str, cfg: &Configs) -> Result<(ModelSpec, Option<Thinking>)> {
         let custom = self.registry.snapshot()?;
         let failure = RefCell::new(None);
         let locked = std::cell::Cell::new(false);
-        let cfg = self.cfg();
         let direct = |p: &str, m: &str| {
             if p == models::CLAUDE_CODE_PROVIDER {
                 let mut spec = ModelSpec::claude_code(m);
@@ -266,7 +270,7 @@ impl Providers {
             }
             self.is_direct(p).then(|| direct_spec(p, m)).flatten()
         };
-        let resolved = models::resolve(sel, &cfg, self.gw_models.borrow().as_deref(), &direct);
+        let resolved = models::resolve(sel, cfg, self.gw_models.borrow().as_deref(), &direct);
         if locked.get() {
             return Err(mu_common::sealed::SealedError::Locked.into());
         }
@@ -300,6 +304,11 @@ impl Providers {
         } else {
             format!("{id} models need a ChatGPT sign-in: sign in with /login or `mu auth login {id}`")
         }
+    }
+
+    /// Resolves the credentials and route exactly as a direct request would, without sending a prompt.
+    pub async fn check_direct_route(&self, model: &ModelSpec) -> Result<(), ProviderError> {
+        self.route(model, false).await.map(|_| ())
     }
 
     pub(super) async fn endpoint(&self) -> Result<Endpoint, ProviderError> {

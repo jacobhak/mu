@@ -232,13 +232,14 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
     let role_sel = sel.clone();
     let level = cli_thinking.or(def_thinking);
     let mut deferred_model = None;
-    let (spec, thinking) = if interactive {
+    let (spec, thinking, thinking_source) = if interactive {
         match pick_model_or_none(&cfgs, &providers, sel.clone(), level) {
             // A locked agent cannot read the key store yet: it starts with no model and takes this one
             // once a client has unlocked it.
             Err(e) if agent && is_locked(&e) => {
                 deferred_model = crate::cli::select::selector_provenance(&cfgs, sel.as_deref());
-                (models::ModelSpec::unselected(), cli_thinking.or(level).unwrap_or(models::Thinking::Medium))
+                let source = level.map_or(agent::ThinkingSource::Default, |_| agent::ThinkingSource::User);
+                (models::ModelSpec::unselected(), level.unwrap_or(models::Thinking::Medium), source)
             }
             picked => picked?,
         }
@@ -265,6 +266,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
         pin_model: (cli.model.is_some() || task.as_ref().is_some_and(|t| t["model"].is_string()))
             && (resume.is_some() || view.is_some()),
         model_selector: crate::cli::select::selector_provenance(&cfgs, role_sel.as_deref()),
+        thinking_source,
         pin_thinking: cli_thinking.is_some() && (resume.is_some() || view.is_some()),
         permission_mode: permissions,
         no_tools: cli.no_tools,
@@ -345,7 +347,15 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
         let (outcome, printer) = match armed {
             Armed::Tui { pick_session } => {
                 signals::cancel_turn_on_sigusr1(handle.cmd.clone());
-                let ui = Ui { cfgs: cfgs_ui, providers: providers_ui, ctx: ctx_ui, cwd: cwd_ui, pick_session, view };
+                let ui = Ui {
+                    cfgs: cfgs_ui,
+                    providers: providers_ui,
+                    ctx: ctx_ui,
+                    cwd: cwd_ui,
+                    pick_session,
+                    view,
+                    permissions,
+                };
                 let (ui_tx, ui_ev) = tokio::sync::mpsc::unbounded_channel();
                 let (cmd, ev) = if mu_base::wire::loopback_on() {
                     mu_base::wire::loopback(handle.cmd.clone(), ui_ev)
@@ -363,7 +373,8 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
                 signals::cancel_turn_on_sigusr1(handle.cmd.clone());
                 host.set_interactive();
                 let providers_serve = providers_ui.clone();
-                let local = mu_tui::host::local::LocalHost::new(providers_ui, ctx_ui, host.clone(), cwd_ui);
+                let local = mu_tui::host::local::LocalHost::new(providers_ui, ctx_ui, host.clone(), cwd_ui)
+                    .with_permissions_flag(permissions);
                 let init = serve::Init {
                     host: Rc::new(local),
                     providers: Some(providers_serve),
@@ -556,6 +567,7 @@ struct Ui {
     cwd: std::path::PathBuf,
     pick_session: bool,
     view: Option<std::path::PathBuf>,
+    permissions: Option<PermissionMode>,
 }
 
 /// The interactive TUI until the user quits.
@@ -573,7 +585,8 @@ async fn tui(
 ) -> RunOutcome {
     host.set_interactive();
     let local = mu_tui::host::local::LocalHost::new(ui.providers.clone(), ui.ctx.clone(), host.clone(), ui.cwd.clone())
-        .with_session_sources(ui.cfgs.mu.session_sources());
+        .with_session_sources(ui.cfgs.mu.session_sources())
+        .with_permissions_flag(ui.permissions);
     // Loopback: every host call answers later, as a remote host's do.
     let host_for_ui: Rc<dyn mu_tui::host::Host> =
         if mu_base::wire::loopback_on() { Rc::new(mu_tui::host::Deferred(local)) } else { Rc::new(local) };

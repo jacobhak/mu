@@ -18,7 +18,6 @@ final class AppModel {
     private(set) var isDemo = false
     private var clientWaiters: [(Result<MobileClient, Error>) -> Void] = []
 
-    #if DEBUG
     func startSample(_ completion: @escaping (Result<Overview, Error>) -> Void) {
         queue.async {
             let result = Result { () throws -> (MobileClient, Overview) in
@@ -34,14 +33,10 @@ final class AppModel {
             }
         }
     }
-    #endif
 
     /// A second client for a move's destination; the app's own connection stays as it is until `adopt`.
     func destinationClient(for saved: SavedConnection?) throws -> MobileClient {
-        #if DEBUG
-        if saved == nil { return try MobileClient.sampleStagingWorkspace() }
-        #endif
-        guard let saved else { throw MobileError.Failed(message: "Choose a saved connection") }
+        guard let saved else { return try MobileClient.sampleStagingWorkspace() }
         guard var stored = try IdentityStore.load() else {
             throw MobileError.Failed(message: "This device has no SSH key yet")
         }

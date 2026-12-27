@@ -1,4 +1,4 @@
-use crate::model_config::{self, Import, ModelConfig, ModelLimits, RoleMeta};
+use crate::model_config::{self, Import, ModelConfig, ModelLimits, RoleMeta, RuntimeImport};
 use crate::pi_import::{self, Applied, PiPlan};
 use mu_common::paths;
 use serde::Deserialize;
@@ -166,7 +166,11 @@ pub struct Configs {
 
 /// This profile's `models.toml`.
 pub fn models_path() -> PathBuf {
-    paths::profile_home().join("models.toml")
+    models_path_in(&paths::Home::from_env())
+}
+
+pub fn models_path_in(home: &paths::Home) -> PathBuf {
+    home.profile_home().join("models.toml")
 }
 
 /// mu's old `[compaction.model_thresholds]` in `config.toml`, which an import carries over.
@@ -191,6 +195,81 @@ pub fn omp_import_in(home: &paths::Home) -> Option<Import> {
     let config = yaml_doc(home, "config.yml", &mut ignored);
     let models = yaml_doc(home, "models.yml", &mut ignored);
     model_config::build_import(&config, &models, &old_mu_thresholds(home))
+}
+
+/// A read-only preview of an import into `models.toml` (not MCP, credentials or runtime settings).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelImportPreview {
+    target: PathBuf,
+    pub lines: Vec<String>,
+    import: Option<Import>,
+}
+
+impl ModelImportPreview {
+    fn new(home: &paths::Home, import: Option<Import>, mut notes: Vec<String>) -> Self {
+        let target = models_path_in(home);
+        let mut lines = vec![];
+        let import = import.filter(|import| match check_import_path(&target, false) {
+            Ok(()) => {
+                lines.extend(import.lines.iter().cloned());
+                true
+            }
+            Err(e) => {
+                notes.push(format!("skipped model settings: {e}"));
+                false
+            }
+        });
+        lines.extend(notes);
+        Self { target, lines, import }
+    }
+
+    pub fn target(&self) -> &std::path::Path {
+        &self.target
+    }
+
+    pub fn can_apply(&self) -> bool {
+        self.import.is_some()
+    }
+
+    /// Writes only if `models.toml` is still absent.
+    pub fn apply(&self, cfg: &Configs) -> Result<(), String> {
+        let import = self.import.as_ref().ok_or("nothing to import into models.toml")?;
+        cfg.write_import_at(&self.target, import, false)
+    }
+}
+
+pub fn preview_omp_import_in(home: &paths::Home) -> ModelImportPreview {
+    ModelImportPreview::new(home, omp_import_in(home), vec![])
+}
+
+pub fn preview_runtime_import_in(home: &paths::Home, source: RuntimeImport) -> ModelImportPreview {
+    let configured = |key| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let file = match source {
+        RuntimeImport::ClaudeCode => mu_common::config::load(&home.config_files())
+            .0
+            .get("claude")
+            .and_then(|v| v.get("config_dir"))
+            .and_then(toml::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| configured("CLAUDE_CONFIG_DIR"))
+            .unwrap_or_else(|| home.dir().join(".claude"))
+            .join("settings.json"),
+        RuntimeImport::Codex => {
+            configured("CODEX_HOME").unwrap_or_else(|| home.dir().join(".codex")).join("config.toml")
+        }
+    };
+    preview_runtime_import_file_in(home, source, &file)
+}
+
+/// Previews only the supplied settings file, useful when its location is already known.
+pub fn preview_runtime_import_file_in(
+    home: &paths::Home,
+    source: RuntimeImport,
+    file: &std::path::Path,
+) -> ModelImportPreview {
+    let (import, notes) = source.read(file);
+    ModelImportPreview::new(home, import, notes)
 }
 
 /// What importing pi's setup would copy; `None` when pi has nothing mu can use, or when pi's agent
@@ -281,14 +360,31 @@ pub fn save_hide_thinking_block_in(home: &paths::Home, hide: bool) -> Result<(),
 /// Whether `config.toml` (this profile's, over the shared one) sets `[table] key`; a file that cannot be
 /// read or parsed sets nothing.
 pub fn mu_config_sets(table: &str, key: &str) -> bool {
-    let doc = paths::load_config().0;
+    mu_config_sets_in(&paths::Home::from_env(), table, key)
+}
+
+pub fn mu_config_sets_in(home: &paths::Home, table: &str, key: &str) -> bool {
+    let doc = mu_common::config::load(&home.config_files()).0;
     doc.get(table).and_then(toml::Value::as_table).is_some_and(|t| t.contains_key(key))
 }
 
 fn set_config_value(path: &std::path::Path, table: &str, key: &str, v: toml_edit::Value) -> Result<(), String> {
+    write_config_value(path, table, key, v, None)
+}
+
+fn write_config_value(
+    path: &std::path::Path,
+    table: &str,
+    key: &str,
+    v: toml_edit::Value,
+    keep_existing_in: Option<&paths::Home>,
+) -> Result<(), String> {
     use toml_edit::{DocumentMut, Item, Table};
     let lock_path = path.with_file_name("config.toml.lock");
     let _lock = mu_common::fs::FileLock::exclusive(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    if keep_existing_in.is_some_and(|home| mu_config_sets_in(home, table, key)) {
+        return Err(format!("[{table}] {key} is already set; left unchanged"));
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -423,11 +519,22 @@ pub fn nothing_to_import_from_pi() -> String {
 
 /// An import must not silently replace an existing `models.toml`.
 pub fn check_import_target(force: bool) -> Result<(), String> {
-    let path = models_path();
-    if path.exists() && !force {
-        return Err(format!("{} already exists; `mu models import --force` replaces it", path.display()));
+    check_import_path(&models_path(), force)
+}
+
+pub fn check_import_target_in(home: &paths::Home, force: bool) -> Result<(), String> {
+    check_import_path(&models_path_in(home), force)
+}
+
+fn check_import_path(path: &std::path::Path, force: bool) -> Result<(), String> {
+    if force {
+        return Ok(());
     }
-    Ok(())
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(format!("{} already exists; left unchanged", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 fn invalid_set_name(name: &str) -> String {
@@ -594,13 +701,22 @@ impl Configs {
     /// Applies `f` to the current text of `models.toml` (read fresh, so another session's changes are
     /// kept), writes the result and reloads from it.
     fn edit_models(&self, f: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
-        let path = models_path();
+        self.edit_models_at(&models_path(), true, f)
+    }
+
+    fn edit_models_at(
+        &self,
+        path: &std::path::Path,
+        allow_existing: bool,
+        f: impl FnOnce(&str) -> Result<String, String>,
+    ) -> Result<(), String> {
         // Held to the end: another session's read-modify-write must not interleave with ours.
         let mut lock_name = path.file_name().unwrap_or_default().to_os_string();
         lock_name.push(".lock");
         let _lock = mu_common::fs::FileLock::exclusive(&path.with_file_name(lock_name))
             .map_err(|e| format!("{}: locking: {e}", path.display()))?;
-        let text = match std::fs::read_to_string(&path) {
+        check_import_path(path, allow_existing)?;
+        let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -610,7 +726,7 @@ impl Configs {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
-            mu_common::fs::write_atomic(&path, out.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+            mu_common::fs::write_atomic(path, out.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         *self.models.borrow_mut() = model_config::parse(&out).0;
         *self.import_offer.borrow_mut() = None;
@@ -651,20 +767,47 @@ impl Configs {
         hide: Option<bool>,
         force: bool,
     ) -> Applied {
+        self.write_pi_settings_in(&paths::Home::from_env(), models, theme, hide, force)
+    }
+
+    pub fn write_pi_settings_in(
+        &self,
+        home: &paths::Home,
+        models: Option<&Import>,
+        theme: Option<&str>,
+        hide: Option<bool>,
+        force: bool,
+    ) -> Applied {
         let mut out = Applied::default();
         if let Some(import) = models {
-            let r = self.write_import(import, force);
-            out.record(r.map(|()| format!("wrote {}", models_path().display())));
+            let path = models_path_in(home);
+            let r = self.write_import_at(&path, import, force);
+            out.record(r.map(|()| format!("wrote {}", path.display())));
         }
+        let path = home.config_path();
+        let keep_existing_in = (!force).then_some(home);
         if let Some(source) = theme {
-            let r = save_theme_source(source);
+            let r = write_config_value(&path, "theme", "source", source.into(), keep_existing_in);
             out.record(r.map(|()| format!("theme: {source}")));
         }
         if let Some(hide) = hide {
-            let r = save_hide_thinking_block(hide);
+            let r = write_config_value(&path, "display", "hide_thinking_block", hide.into(), keep_existing_in);
             out.record(r.map(|()| format!("hide_thinking_block = {hide}")));
         }
         out
+    }
+
+    /// Saves the default in the set that is active at the time of the write.
+    pub fn save_default_in(&self, home: &paths::Home, selector: &str) -> Result<(), String> {
+        if !model_config::concrete_selector(selector) {
+            return Err("the default must be a concrete provider/model selector".into());
+        }
+        self.edit_models_at(&models_path_in(home), true, |text| {
+            let (models, _) = model_config::parse(text);
+            let set = models.active().unwrap_or(model_config::MAIN_SET);
+            model_config::validate_role_target(text, set)?;
+            model_config::write_role(text, set, "default", selector)
+        })
     }
 
     /// Assigns or removes a role in a specific set, using the current on-disk configuration.
@@ -766,9 +909,12 @@ impl Configs {
 
     /// Writes `import` as `models.toml`; refuses to replace an existing file unless `force`.
     pub fn write_import(&self, import: &Import, force: bool) -> Result<(), String> {
-        check_import_target(force)?;
+        self.write_import_at(&models_path(), import, force)
+    }
+
+    fn write_import_at(&self, path: &std::path::Path, import: &Import, force: bool) -> Result<(), String> {
         let text = model_config::render(&import.config);
-        self.edit_models(|_| Ok(text))
+        self.edit_models_at(path, force, |_| Ok(text))
     }
 
     pub fn load() -> Self {
@@ -860,6 +1006,92 @@ impl Configs {
 mod tests {
     use super::*;
     use crate::permissions::PermissionMode;
+
+    #[test]
+    fn runtime_previews_copy_only_the_model_and_compatible_effort() {
+        for (source, name, text, role) in [
+            (
+                RuntimeImport::ClaudeCode,
+                "settings.json",
+                r#"{"model":"sonnet[1m]","effortLevel":"high","env":{"ANTHROPIC_AUTH_TOKEN":"fixture-token"}}"#,
+                "claude-code/sonnet[1m]:high",
+            ),
+            (
+                RuntimeImport::Codex,
+                "config.toml",
+                "model = 'gpt-5.3-codex'\nmodel_reasoning_effort = 'xhigh'\n[mcp_servers.other]\ncommand = 'fixture-token'\n",
+                "codex/gpt-5.3-codex:xhigh",
+            ),
+        ] {
+            let dir = mu_testutil::tmp();
+            let home = paths::Home::at(dir.path()).with_profile(Some("work".into()));
+            let file = dir.join(name);
+            let login = dir.join("auth.json");
+            std::fs::write(&file, text).unwrap();
+            std::fs::write(&login, "fixture-login").unwrap();
+            let preview = preview_runtime_import_file_in(&home, source, &file);
+            assert!(preview.can_apply());
+            assert_eq!(preview.lines, [format!("set main: default = {role}")]);
+            assert!(!home.mu_home().exists(), "preview must not create even a lock file");
+
+            let cfg = Configs::default();
+            preview.apply(&cfg).unwrap();
+            assert_eq!(cfg.role("default").as_deref(), Some(role));
+            let models = std::fs::read_to_string(preview.target()).unwrap();
+            assert!(!models.contains("fixture-"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            assert_eq!(std::fs::read_to_string(&login).unwrap(), "fixture-login");
+            for name in ["config.toml", "auth.json", "mcp.json", "providers.toml"] {
+                assert!(!home.profile_home().join(name).exists(), "unexpected write: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_preview_ignores_invalid_values_without_echoing_them() {
+        let dir = mu_testutil::tmp();
+        let home = paths::Home::at(dir.path());
+        let file = dir.join("config.toml");
+        let preview = || preview_runtime_import_file_in(&home, RuntimeImport::Codex, &file);
+        assert!(!preview().can_apply());
+        std::fs::write(&file, "model = 'gpt-5.3-codex'\nmodel_reasoning_effort = 'fixture-token'").unwrap();
+        let result = preview();
+        assert!(result.can_apply());
+        assert_eq!(result.lines[0], "set main: default = codex/gpt-5.3-codex");
+        assert!(result.lines[1].contains("effort has no equivalent"));
+        for unsupported in
+            ["model_reasoning_effort = 'high'", "model = 'https://fixture-token'", "bad = [fixture-token"]
+        {
+            std::fs::write(&file, unsupported).unwrap();
+            let result = preview();
+            assert!(!result.can_apply() && !result.lines.join("\n").contains("fixture-token"));
+        }
+        assert!(!home.mu_home().exists());
+    }
+
+    #[test]
+    fn omp_model_preview_refuses_existing_or_late_models_files() {
+        let dir = mu_testutil::tmp();
+        let home = paths::Home::at(dir.path()).with_profile(Some("work".into()));
+        let source = home.omp_agent_dir().join("config.yml");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "modelRoles: {default: copied/model}\n").unwrap();
+        let preview = preview_omp_import_in(&home);
+        assert!(preview.can_apply() && !home.mu_home().exists());
+        let target = preview.target();
+        assert_eq!(target, home.profile_home().join("models.toml").as_path());
+        let existing = "[sets.main]\ndefault = 'my/model'\n";
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, existing).unwrap();
+        assert!(preview.apply(&Configs::default()).unwrap_err().contains("already exists"));
+        let blocked = preview_omp_import_in(&home);
+        assert!(!blocked.can_apply() && blocked.lines.join("\n").contains("already exists"));
+        assert_eq!(std::fs::read_to_string(target).unwrap(), existing);
+        std::fs::remove_file(target).unwrap();
+        let cfg = Configs::default();
+        preview_omp_import_in(&home).apply(&cfg).unwrap();
+        assert_eq!(cfg.role("default").as_deref(), Some("copied/model"));
+    }
 
     #[test]
     fn edit_role_reads_disk_and_skips_unchanged_writes() {

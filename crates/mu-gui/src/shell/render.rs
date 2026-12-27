@@ -7,7 +7,7 @@ use crate::zoom::pt;
 
 impl Shell {
     /// What the views the shell draws itself are given: the theme and, with `[gui] shortcut_hints`, the keymap.
-    fn view_ctx(&self, focused: bool, dimmed: bool) -> ViewCtx<'_> {
+    pub(super) fn view_ctx(&self, focused: bool, dimmed: bool) -> ViewCtx<'_> {
         ViewCtx { t: &self.theme, focused, dimmed, hints: self.opts.gui.shortcut_hints.then_some(&*self.km) }
     }
 
@@ -689,8 +689,11 @@ impl Render for Shell {
                 let app_owned =
                     crate::keys::APP_ACTIONS.contains(&run.name) || (run.name == "close_tile" && this.closes_window());
                 // Modal overlays block background tile/tab mutations (next_request still cycles waiting floats).
-                let modal =
-                    this.palette.is_some() || this.setup.open() || (this.float.is_some() && run.name != "next_request");
+                let modal = this.palette.is_some()
+                    || this.setup.open()
+                    || this.add_remote.is_some()
+                    || this.setup_sheet_open()
+                    || (this.float.is_some() && run.name != "next_request");
                 if run.ctx == "menu"
                     && let Some(text) = menus::slash_text(run.name)
                 {
@@ -752,6 +755,8 @@ impl Render for Shell {
         .child(self.render_status_bar(window, cx))
         .when_some(self.render_float(cx), |d, f| d.child(f))
         .when_some(self.render_palette(cx), |d, p| d.child(p))
+        .when_some(self.render_add_remote(cx), |d, p| d.child(p))
+        .when_some(self.render_onboarding(cx), |d, p| d.child(p))
         .when_some(self.render_setup(cx), |d, p| d.child(p))
         .children(self.render_quick_look(window, cx))
         .into_any_element()

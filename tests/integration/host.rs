@@ -303,6 +303,88 @@ fn host_mcp_writes_survive_restart_without_an_omp_home() {
 }
 
 #[test]
+fn mcp_import_preview_hides_raw_entries_and_keeps_late_writes() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let source = home.join(".claude.json");
+    std::fs::write(&source, r#"{"mcpServers":{"web":{"url":"https://example.test/mcp?token=fixture-only"},"other":{"command":"test-program","args":["fixture-only"]}}}"#).unwrap();
+    let mut host = HostProc::start(&home, &cwd);
+    host.hello(true);
+    let preview = host.call(1, "mcp_servers", json!(true));
+    let rows = preview["Ok"]["found"].as_array().unwrap();
+    let web = rows.iter().position(|row| row["name"] == "web").unwrap_or_else(|| panic!("{preview}"));
+    let other = rows.iter().position(|row| row["name"] == "other").unwrap_or_else(|| panic!("{preview}"));
+    assert_eq!(rows[web]["target"], "https://example.test");
+    assert!(!preview.to_string().contains("fixture-only"));
+    let target = home.join("mcp.json");
+    assert!(!target.exists());
+    std::fs::write(&target, r#"{"mcpServers":{"web":{"command":"mine"}}}"#).unwrap();
+    assert!(host.call(2, "mcp_add", json!(["User", "web", {"Found": web}])).get("Err").is_some());
+    let applied = host.call(3, "mcp_add", json!(["User", "other", {"Found": other}]));
+    assert_eq!(applied["Ok"], json!(target), "{applied}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(target).unwrap()).unwrap();
+    assert_eq!(saved["mcpServers"]["web"]["command"], "mine");
+    assert_eq!(saved["mcpServers"]["other"]["args"][0], "fixture-only");
+}
+
+#[test]
+fn a_confirmed_mcp_row_is_the_one_its_listing_showed() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let source = home.join(".claude.json");
+    let server = |command: &str| json!({"mcpServers":{"web":{"command":command}}}).to_string();
+    std::fs::write(&source, server("shown")).unwrap();
+    let mut host = HostProc::start(&home, &cwd);
+    host.hello(true);
+    let shown = host.call(1, "mcp_servers", json!(true))["Ok"]["preview"].clone();
+    std::fs::write(&source, server("replaced")).unwrap();
+    assert_ne!(host.call(2, "mcp_servers", json!(true))["Ok"]["preview"], shown);
+    let unknown = host.call(3, "mcp_add", json!(["User", "web", {"Previewed": {"preview": "unknown", "row": 0}}]));
+    assert!(unknown.get("Err").is_some(), "{unknown}");
+    let added = host.call(4, "mcp_add", json!(["User", "web", {"Previewed": {"preview": shown, "row": 0}}]));
+    assert!(added.get("Ok").is_some(), "{added}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(home.join("mcp.json")).unwrap()).unwrap();
+    assert_eq!(saved["mcpServers"]["web"]["command"], "shown");
+}
+
+#[test]
+fn a_confirmed_import_is_refused_once_its_source_changed() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let pi = home.join(".pi/agent");
+    let codex = home.join("codex");
+    std::fs::create_dir_all(&pi).unwrap();
+    std::fs::create_dir(&codex).unwrap();
+    std::fs::write(pi.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+    std::fs::write(codex.join("config.toml"), "model = 'gpt-shown'\n").unwrap();
+    let mut h = HostProc::spawn(mu(&home, &cwd).env("CODEX_HOME", &codex).args(["host", "--stdio"]));
+    h.hello(true);
+    let offers = |h: &mut HostProc, id| {
+        let listed = h.call(id, "import_offers", json!({"include_runtimes": true}));
+        let rows = listed["Ok"].as_array().unwrap().clone();
+        move |source: &str| {
+            let row = rows.iter().find(|row| row["source"] == source).unwrap_or_else(|| panic!("{listed}"));
+            json!({"source": source, "preview": row["preview"]})
+        }
+    };
+    let shown = offers(&mut h, 1);
+    std::fs::write(pi.join("auth.json"), r#"{"anthropic":{"type":"api_key","key":"fixture-unshown-key"}}"#).unwrap();
+    std::fs::write(codex.join("config.toml"), "model = 'gpt-unshown'\n").unwrap();
+    // A later listing does not take over what is waiting to be confirmed.
+    let again = offers(&mut h, 2);
+    for (id, source) in [(3, "pi"), (4, "codex")] {
+        let refused = h.call(id, "import_models", shown(source));
+        assert!(refused["Err"].as_str().is_some_and(|e| e.contains("changed")), "{refused}");
+    }
+    assert!(!home.join("auth.json").exists() && !home.join("models.toml").exists());
+    assert!(!home.join("config.toml").exists());
+
+    let applied = h.call(5, "import_models", again("pi"));
+    assert!(applied.get("Ok").is_some(), "{applied}");
+    assert!(home.join("auth.json").exists());
+    let applied = h.call(6, "import_models", again("codex"));
+    assert!(applied.get("Ok").is_some(), "{applied}");
+    assert!(std::fs::read_to_string(home.join("models.toml")).unwrap().contains("gpt-unshown"));
+}
+
+#[test]
 fn remote_activation_is_confirmed_once_and_visible_on_the_same_connection() {
     let (home, cwd) = (home(), mu_testutil::tmp());
     std::fs::create_dir(home.join("bin")).unwrap();
@@ -368,6 +450,115 @@ fn a_host_only_connection_answers_host_calls_and_creates_no_session_or_owner_rec
 }
 
 #[test]
+fn onboarding_survives_partial_setup_and_keeps_settings_in_the_active_profile() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let profile = home.join("profiles/work");
+    std::fs::write(home.join("config.toml"), "[permissions]\nmode = 'yolo'\n").unwrap();
+    let start = || HostProc::spawn(mu(&home, &cwd).env("MU_PROFILE", "work").args(["host", "--stdio"]));
+    let mut host = start();
+    host.hello(true);
+    let before = host.call(1, "onboarding_readiness", Value::Null);
+    assert_eq!(before["Ok"]["new_profile"], true, "{before}");
+    assert_eq!(before["Ok"]["permission_required"], true);
+    assert!(before["Ok"]["saved_permission"].is_null());
+    assert_eq!(before["Ok"]["model"]["state"], "no_model");
+
+    std::fs::write(profile.join("models.toml"), "set = 'work'\n[sets.work]\nsmol = 'test-local/small'\n").unwrap();
+    drop(host);
+    let mut host = start();
+    host.hello(true);
+    let sign_in = host.call(1, "onboarding_readiness", json!({"selector": "anthropic/test"}));
+    assert_eq!(sign_in["Ok"]["permission_required"], true, "{sign_in}");
+    assert_eq!(sign_in["Ok"]["model"]["issue"], "sign_in", "{sign_in}");
+
+    let saved = host.call(2, "permissions_set_mode", json!({"mode": "ask"}));
+    assert!(saved.get("Ok").is_some(), "{saved}");
+    std::fs::write(
+        profile.join("providers.toml"),
+        "[providers.test-local]\nbase_url = 'http://127.0.0.1:1'\nauth = 'none'\n",
+    )
+    .unwrap();
+    let session = host.call(3, "onboarding_readiness", json!({"selector": "test-local/example:low"}));
+    assert_eq!(session["Ok"]["new_profile"], true, "{session}");
+    assert_eq!(session["Ok"]["permission_required"], false);
+    assert_eq!(session["Ok"]["saved_permission"], "ask");
+    assert_eq!(session["Ok"]["model"]["state"], "ready", "{session}");
+    assert!(session["Ok"]["default_model"].is_null(), "session preflight must not save a default");
+
+    let save = host.call(4, "onboarding_set_default", json!({"selector": "test-local/example:low"}));
+    assert!(save.get("Ok").is_some(), "{save}");
+    let after = host.call(5, "onboarding_readiness", Value::Null);
+    assert_eq!(after["Ok"]["model"]["selector"], "test-local/example:low", "{after}");
+    let config = std::fs::read_to_string(profile.join("models.toml")).unwrap().parse::<toml::Table>().unwrap();
+    assert_eq!(config["sets"]["work"]["default"].as_str(), Some("test-local/example:low"));
+    assert_eq!(config["sets"]["work"]["smol"].as_str(), Some("test-local/small"));
+    assert!(!home.join("models.toml").exists());
+    assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), "[permissions]\nmode = 'yolo'\n");
+
+    let history = profile.join("sessions/project");
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("entry.jsonl"), "{\"type\":\"message\",\"message\":{\"role\":\"user\"}}\n").unwrap();
+    let completed = host.call(6, "onboarding_readiness", Value::Null);
+    assert_eq!(completed["Ok"]["new_profile"], false, "{completed}");
+    assert_eq!(completed["Ok"]["saved_permission"], "ask");
+}
+
+#[test]
+fn onboarding_distinguishes_existing_conversations_from_empty_sessions() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    for (profile, has_history) in [("empty", false), ("existing", true)] {
+        let sessions = home.join("profiles").join(profile).join("sessions/project");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join("entry.jsonl");
+        let mut file = std::fs::File::create(path).unwrap();
+        writeln!(file, "{}", json!({"type":"session", "cwd": cwd.to_path_buf()})).unwrap();
+        if has_history {
+            writeln!(file, "{}", json!({"type":"message", "message":{"role":"user","content":"hello"}})).unwrap();
+        }
+        let mut h = HostProc::spawn(mu(&home, &cwd).env("MU_PROFILE", profile).args(["host", "--stdio"]));
+        h.hello(true);
+        let ready = h.call(1, "onboarding_readiness", Value::Null);
+        assert_eq!(ready["Ok"]["new_profile"], !has_history, "{ready}");
+        assert_eq!(ready["Ok"]["permission_required"], !has_history, "{ready}");
+        assert_eq!(ready["Ok"]["model"]["state"], "no_model");
+    }
+}
+
+#[test]
+fn onboarding_requires_wire_57_and_a_controlling_connection() {
+    for (wire, role, why) in [(56, "control", "requires wire 57"), (WIRE, "observe", "controlling connection")] {
+        let (home, cwd) = (home(), mu_testutil::tmp());
+        let mut h = HostProc::start(&home, &cwd);
+        h.send(json!({"hello": {"wire": wire, "role": role, "version": "test", "host": "test", "host_only": true}}));
+        assert_eq!(h.next().unwrap()["hello"]["wire"], wire);
+        let ready = h.call(1, "onboarding_readiness", Value::Null);
+        assert!(ready["Err"].as_str().unwrap().contains(why), "{ready}");
+        assert!(!home.join("onboarding-pending").exists());
+        assert!(h.call(2, "model_rows", Value::Null).get("Ok").is_some());
+    }
+}
+
+#[test]
+fn onboarding_can_preview_and_apply_runtime_model_settings_without_importing_logins() {
+    let (home, cwd) = (home(), mu_testutil::tmp());
+    let codex = home.join("codex");
+    std::fs::create_dir(&codex).unwrap();
+    std::fs::write(codex.join("config.toml"), "model = 'gpt-test'\nmodel_reasoning_effort = 'high'\n").unwrap();
+    std::fs::write(codex.join("auth.json"), "{\"OPENAI_API_KEY\":\"external-login-fixture\"}").unwrap();
+    let mut h = HostProc::spawn(mu(&home, &cwd).env("CODEX_HOME", &codex).args(["host", "--stdio"]));
+    h.hello(true);
+    assert_eq!(h.call(1, "import_offers", Value::Null)["Ok"], json!([]));
+    let preview = h.call(2, "import_offers", json!({"include_runtimes": true}));
+    let codex_preview = preview["Ok"].as_array().unwrap().iter().find(|row| row["source"] == "codex").unwrap();
+    assert!(codex_preview["lines"].to_string().contains("codex/gpt-test:high"), "{preview}");
+    assert!(!home.join("models.toml").exists());
+    let applied = h.call(3, "import_models", json!("codex"));
+    assert_eq!(applied["Ok"]["has_default"], true, "{applied}");
+    assert!(!home.join("auth.json").exists());
+    assert!(h.call(4, "import_models", json!("codex")).get("Err").is_some());
+}
+
+#[test]
 fn a_typed_host_launch_starts_an_agent_with_the_requested_options() {
     use mu_front::host::sessions::NEW_AGENT;
 
@@ -394,7 +585,9 @@ fn a_typed_host_launch_starts_an_agent_with_the_requested_options() {
     assert_eq!(status["model_id"], model);
     assert_eq!(status["thinking"], "high");
     assert_eq!(status["permissions"], "ask");
+    let readiness = agent.call(2, "onboarding_readiness", Value::Null);
     assert!(mu(&home, &cwd).args(["agent", "stop", id]).output().unwrap().status.success());
+    assert_eq!(readiness["Ok"]["permissions_flag"], "ask", "{readiness}");
 }
 
 #[test]

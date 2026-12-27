@@ -6,7 +6,7 @@ This UIKit client (iOS and iPadOS 26+) connects directly to each SSH host. Save 
 
 On an Apple Silicon Mac, open an iPhone or iPad in Xcode's Simulator (iOS 26+). Unzip `mu-simulator.zip`, drag `MuSpike.app` onto the simulated home screen and open **mu**. Tap **Explore sample workspace**. You don't need Rust, an SSH host or a model account to run the packaged app.
 
-On a physical iPhone or iPad, use the Debug device build [described below](#run-on-a-device). It includes the same sample workspace.
+On a physical iPhone or iPad, [sideload the release IPA](#run-on-a-device), open **mu**, and tap **Explore sample workspace** on **Connect**. Release and Debug builds include the same sample workspace.
 
 1. Open **Fix offline sync conflicts**, choose **Keep both copies** and submit. After the reply, tap **Changes** and expand `Sources/Sync/ConflictResolver.swift`. Look for `KeepBoth`.
 2. Return to the conversation and send “Run the tests”. Allow or deny the simulated command. Try “What changed?” or “Show me the file”.
@@ -37,11 +37,21 @@ xcodebuild -project ios/MuSpike.xcodeproj -target MuSpike -configuration Debug \
     -sdk iphoneos -arch arm64 SYMROOT="$PWD/ios/build/xcode" build
 ```
 
+## Set up a host for SSH
+
+On **Connect**, tap **Set up a new host** for copyable commands. Use a Mac or Linux machine you trust that has the checkout you want to work in and that your iPhone or iPad can reach directly.
+
+1. On the host, [install the CLI](../README.md#get-started) and make sure its SSH server is running. On a Mac, use **System Settings → General → Sharing → Remote Login** and allow the account you intend to use.
+2. From another computer, run `ssh you@host 'command -v mu && mu --version'` with the actual SSH account and address. If SSH works but `mu` is missing, put `export PATH="$HOME/.local/bin:$PATH"` in the startup file the host account's non-interactive shell reads (for example `~/.zshenv` for zsh), then repeat the check. See [SSH troubleshooting](../docs/remote.md#check-ssh-and-the-host).
+3. Authorize the device. Tap **Show or import SSH key** to see the device's Ed25519 **public** key. Append it to `~/.ssh/authorized_keys` for the host account, not to another user's file. The setup guide can copy the command. The first key request or connection generates an identity if there isn't one. You can instead import an OpenSSH Ed25519 key, optionally protected by a passphrase. Import replaces the identity for **all** saved connections. The decrypted key stays in the device-only Keychain, accessible when unlocked; deleting a saved connection does not revoke access on the server.
+4. Verify the server separately. On the host, an administrator can run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` to get its Ed25519 `SHA256:…` fingerprint. Obtain that fingerprint over a channel you already trust and enter it as **Host key**. The server fingerprint and your device's public key are different. If the app reports a mismatch, don't replace the saved fingerprint until you verify the change with the host owner.
+
 ## Connect
 
-Use a test account. Tap **Show or import SSH key**. The first time you request a key or connect, the app generates an Ed25519 identity if none exists. Authorize the displayed **public** key for the account, or import an OpenSSH Ed25519 key, optionally protected by a passphrase. Import replaces the app's one identity for **all** connections. The decrypted key stays in the device-only Keychain, accessible when unlocked. Deleting a saved connection does not revoke a key on the server.
+Enter the host, port, SSH user, optional mu profile and verified fingerprint, then tap **Connect**. The host must offer an Ed25519 host key and its `mu` must support the [mobile list, detach and host calls](../docs/remote-contracts.md). Message receipts require wire 33 or later. Successful non-loopback connections and recent directories are saved in app preferences.
 
-Enter the host, port, user, optional mu profile and independently verified SHA256 fingerprint of the SSH host key. The server must offer a compatible Ed25519 host key and have `mu` on its noninteractive shell's PATH. To connect, the host’s `mu` must support the [mobile list, detach and host calls](../docs/remote-contracts.md). Message receipts require wire 33 or later. Successful non-loopback connections and recent directories are saved in app preferences.
+- **Continue existing work:** Connect to the same host, SSH account and mu profile as your desktop or terminal session. Open its existing row in **Agents** and send a follow-up. Don't tap **+** unless you want a new session. Detach when you're done on this device; **Stop Agent** ends the agent instead. [Switching devices](../docs/remote.md#continue-the-same-session-from-another-device) doesn't move the checkout or session to the phone.
+- **Start your first task here:** On a host with wire 57 or later, **Set Up Host** guides a new profile through saving permissions, signing in if needed and picking a model. Choose **This Session Only** or **Save as Default**; model settings and MCP imports are optional and separate. Tap **Done** when ready, choose the project with **+**, then [try a short read-only task](../docs/usage.md#your-first-session). If a setup problem blocks sending, the app keeps the draft for you to send once it's fixed. If the host is already set up, start or open a session from **Agents** without repeating first-run setup.
 
 ## Update the host
 
@@ -53,7 +63,7 @@ After updating mu, idle agents running an older build restart immediately. Busy 
 
 Open the gear on the agent list, or **Settings** from a conversation's **⋯** menu. Use **Find a setting** to jump to a section. **Host and profile** identifies the host that will receive changes. These settings work without a conversation.
 
-- **Models** edits the active set's default and other roles, custom roles, their fallback order and failover wait threshold. Switch, create, rename or delete sets. If the host offers an import from omp or pi, preview the changes before confirming it.
+- **Models** edits the active set's default and other roles, custom roles, their fallback order and failover wait threshold. Switch, create, rename or delete sets. If the host offers an import, preview the changes before confirming it. First-run setup can also offer [Claude Code or Codex model settings](../docs/model-roles.md#importing-claude-code-or-codex-settings), not their logins.
 - **Accounts** manages API keys, chat routing, custom endpoints, gateway provider sign-in and ChatGPT sign-in or sign-out. Enter a key in the masked field, or point the host to an environment variable or credential command. The device does not keep the key; saved keys and account tokens stay on the host. An endpoint check runs from the host against the configured URL.
 - **Permissions** edits the profile's defaults, read-only bash option, global rules and stored grants for a project directory. This requires wire 43 or later. When open from a conversation, **This session** sets only that session's current permission mode. In the composer, `/permissions` shows the mode and `/permissions ask`, `/permissions edits` or `/permissions yolo` sets it, even while a turn is running.
 - **Web Search** chooses the profile’s provider, asks before using a keyless endpoint and shares provider keys with Accounts.
@@ -147,10 +157,17 @@ offload run --os macos -- ios/scripts/uitest.sh ipad
 
 The build script defaults to `iphonesimulator`. It builds the Rust library, generates Swift bindings with the pinned UniFFI CLI and builds `MuSpike.xcodeproj`. The device build checks linking, not signing or installation.
 
-Keep host and conversation behavior in the Rust library tests. Device preferences and palette checks run on macOS without UIKit or a simulator:
+Keep host and conversation behavior in the Rust library tests. The first-task integration test needs a built `mu` and uses loopback SSH and a fake provider. It does not need a simulator:
+
+```sh
+offload run -- bash -ec 'cargo build --locked --bin mu; MU_TEST_BINARY="$PWD/target/debug/mu" cargo test --locked --manifest-path ios/rust/Cargo.toml --lib -- --ignored a_new_profiles_session_only_model'
+```
+
+Device preferences, palette, first-session model and pending draft checks run on macOS without UIKit or a simulator:
 
 ```sh
 offload run --os macos -- bash -c 'swiftc ios/App/Sources/DeviceSettingsStore.swift ios/Tests/DevicePreferencesTests.swift -o "$TMPDIR/device-tests" && "$TMPDIR/device-tests"'
+offload run --os macos -- bash -c 'swiftc ios/App/Sources/FirstSessionModels.swift ios/Tests/FirstSessionModelsTests.swift -o "$TMPDIR/first-session-tests" && "$TMPDIR/first-session-tests"'
 ```
 
 Reserve XCUITest for behavior that requires a running app, such as keyboard placement, transcript gestures and independent iPad panes. `real-host-uitest.sh --core` runs all iPhone tests except `TabletWorkspaceUITests`. `uitest.sh ipad` runs that class and selected cross-device layout checks. For a focused run, pass a class or `Class/testMethod` after the device. Simulator runs on the shared Mac take turns.
@@ -161,6 +178,13 @@ To capture screenshots, opt in for the journey you want to inspect. The regular 
 
 ```sh
 offload run --os macos --fetch ios/build/uitest/screenshots -- env MU_UITEST_SHOTS=1 ios/scripts/uitest.sh iphone ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard
+```
+
+For first-run UI, `--onboarding` checks the keyboard, model picker, confirmation alert and return to the setup checklist without running reconnect. Enable screenshots to include the guide, recovery, cancelled draft and first reply.
+
+```sh
+offload run --os macos -- ios/scripts/real-host-uitest.sh --onboarding
+offload run --os macos --fetch ios/build/uitest/screenshots -- env MU_UITEST_SHOTS=1 ios/scripts/real-host-uitest.sh --onboarding
 ```
 
 `real-host-uitest.sh` runs the composer against a real `mu` in a temporary profile over authenticated loopback SSH. The simulator gets a disposable identity and a prefilled Connect form. The test selects a model, sends a prompt, relaunches, reconnects and sends again. A local provider echoes the requested model on each turn. Pass `LayoutUITests` to also check the toolbar, composer and transcript geometry.

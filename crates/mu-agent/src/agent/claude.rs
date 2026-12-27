@@ -83,6 +83,7 @@ pub(super) struct ClaudeRuntime {
     handle: ClientHandle,
     session_id: Option<String>,
     model: String,
+    effort: Option<&'static str>,
     cwd: PathBuf,
     mode_name: Option<String>,
     command: PathBuf,
@@ -474,6 +475,15 @@ impl Agent {
         if map.is_empty() { None } else { Some(Value::Object(map)) }
     }
 
+    /// The `--effort` to start the CLI with.
+    fn claude_effort(&self) -> Option<&'static str> {
+        match self.model.live_thinking.get() {
+            _ if self.model.thinking_source == ThinkingSource::Default => None,
+            Thinking::Off | Thinking::Persistent => None,
+            level => Some(level.as_str()),
+        }
+    }
+
     /// Ensure a warm `ClaudeRuntime` is running for the current model/cwd/mode.
     /// Returns `(need_handoff, ())` where `need_handoff` is true when a fresh CLI session was
     /// started without an exact `--resume` checkpoint.
@@ -481,9 +491,11 @@ impl Agent {
         let (command, config_dir) = self.resolve_claude_env()?;
         let mode_name = self.plan.mode.as_ref().map(|m| m.name.clone());
         let want_model = self.model.model.wire_id.clone();
+        let effort = self.claude_effort();
 
         if let Some(rt) = self.claude.as_mut()
             && rt.matches_config(&self.cwd, mode_name.as_deref(), &command, config_dir.as_deref())
+            && rt.effort == effort
             && !fork
         {
             if rt.model != want_model {
@@ -513,6 +525,9 @@ impl Agent {
         let mut allowed: Vec<String> = defs.iter().map(|d| format!("{MCP_PREFIX}{}", d.name)).collect();
         let agents = (!self.run.no_tools).then(|| self.native_claude_agents()).flatten();
         let mut opts = SpawnOpts::new(command.clone(), self.cwd.clone(), &want_model);
+        if let Some(effort) = effort {
+            opts.extra_args.extend(["--effort".into(), effort.into()]);
+        }
         opts.system_prompt_file = Some(prompt_file.path().to_path_buf());
         opts.config_dir = config_dir.clone();
         opts.hooks = Some(default_hooks_json());
@@ -534,6 +549,7 @@ impl Agent {
             handle,
             session_id: resume_id,
             model: want_model,
+            effort,
             cwd: self.cwd.clone(),
             mode_name,
             command,
@@ -1464,6 +1480,7 @@ done
             &fake,
             r#"#!/bin/sh
 WINDOW=1000000
+printf '%s\n' "$@" > claude-args
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
   ok() { printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$1"; }
@@ -1506,6 +1523,82 @@ done
             assert_eq!(claude_models::models(&a.ports.providers.cfg().mu.claude)[0].value, "opus");
             a.shutdown_claude().await;
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn claude_code_selector_effort_reaches_the_runtime() {
+        run(async {
+            let dir = mu_testutil::tmp();
+            let (mut a, _rx) = agent_with_reported_windows(&dir);
+            let args = || std::fs::read_to_string(dir.join("claude-args")).unwrap();
+            a.set_model("claude-code/opus:high");
+            a.ensure_claude_runtime(false).await.unwrap();
+            let first = args();
+            assert!(first.contains("--effort\nhigh\n"), "{first}");
+            a.set_model("claude-code/opus");
+            a.ensure_claude_runtime(false).await.unwrap();
+            let second = args();
+            assert!(!second.contains("--effort\n"), "{second}");
+            a.shutdown_claude().await;
+        });
+    }
+
+    /// The `--effort` of a runtime started for the agent's current settings.
+    async fn started_effort(a: &mut Agent, dir: &Path) -> Option<String> {
+        a.ensure_claude_runtime(false).await.unwrap();
+        let args = std::fs::read_to_string(dir.join("claude-args")).unwrap();
+        args.lines().skip_while(|l| *l != "--effort").nth(1).map(String::from)
+    }
+
+    #[test]
+    fn a_named_thinking_level_beats_the_selector_and_survives_a_model_switch() {
+        run(async {
+            let dir = mu_testutil::tmp();
+            let (mut a, _rx) = agent_with_reported_windows(&dir);
+            a.set_model("claude-code/opus:high");
+            a.set_thinking(Thinking::Low);
+            assert_eq!(started_effort(&mut a, &dir).await.as_deref(), Some("low"));
+            a.set_model("claude-code/opus");
+            assert_eq!(started_effort(&mut a, &dir).await.as_deref(), Some("low"));
+            a.shutdown_claude().await;
+        });
+    }
+
+    #[test]
+    fn leaving_a_mode_restores_who_named_the_level() {
+        run(async {
+            let dir = mu_testutil::tmp();
+            let (mut a, _rx) = agent_with_reported_windows(&dir);
+            a.enter_mode("plan", false).await;
+            a.set_thinking(Thinking::High);
+            assert_eq!(started_effort(&mut a, &dir).await.as_deref(), Some("high"));
+            a.exit_mode();
+            assert_eq!(started_effort(&mut a, &dir).await, None);
+            a.shutdown_claude().await;
+        });
+    }
+
+    #[test]
+    fn a_resumed_session_replaces_the_effort_with_its_own() {
+        run(async {
+            for named in [None, Some(Thinking::Low)] {
+                let dir = mu_testutil::tmp();
+                let path = {
+                    let (mut a, _rx) = agent_with_reported_windows(&dir);
+                    a.ensure_session().await;
+                    a.set_model("claude-code/opus");
+                    if let Some(level) = named {
+                        a.set_thinking(level);
+                    }
+                    a.session.as_ref().unwrap().path.clone()
+                };
+                let (mut b, _rx) = agent_with_reported_windows(&dir);
+                b.set_model("claude-code/opus:high");
+                assert!(b.load_session(&path).await);
+                assert_eq!(started_effort(&mut b, &dir).await.as_deref(), named.map(Thinking::as_str));
+                b.shutdown_claude().await;
+            }
         });
     }
 

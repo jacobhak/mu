@@ -1,7 +1,25 @@
 # Using mu
 
+## Your first session
+
+1. [Install mu](../README.md#get-started) on the machine with the checkout. Run `mu` from the checkout in a terminal, or select the folder in the [desktop app](desktop-app.md#how-it-starts-attaches-and-quits-agents).
+2. A new profile on that host asks what tools may do before the first task. Start with **Ask first** (`ask`) for approval before edits and commands that aren't classified as read-only. **Allow edits** (`edits`) allows ordinary project file edits but still asks for those commands. **Unrestricted** (`yolo`) is for trusted work where you don't want routine approvals. The explicit choice is saved for the profile; a `--permissions` flag still wins for this run. [Rules and limits](permissions.md) apply in every mode.
+3. [Connect a provider](providers.md#connect-a-provider) if needed (`/login` in the terminal) and choose a model (`/model`). mu starts from an explicit selector or your saved default, not whichever provider you signed in to. In setup, choose a model for **this session only** or **save as default**. You can [preview imports](model-roles.md#import-settings-from-another-tool) from other tools or skip them. [MCP servers](mcp.md) are an optional, separate choice.
+4. Send a short task: “Read README.md and tell me in two sentences what this project does. Don't change files or run commands.” If setup intervenes, finish it and send the draft once it's back in the composer. After the reply, you can [open the same session from another device](remote.md#continue-the-same-session-from-another-device).
+
+Full first-run setup is for new profiles. An existing profile keeps its settings and gets help with a missing or unusable model rather than being asked to set up from scratch. Setup checks the selected route without sending a model prompt; the first real reply is what confirms it works. Scripts do not run the setup flow: for `mu -p` configure a default or pass `--model` explicitly.
+
+### If setup gets stuck
+
+- **`mu` not found or the wrong version starts:** Run `command -v mu` and `mu --version`. With the standard install, `export PATH="$HOME/.local/bin:$PATH"` puts the installed CLI first in this shell. Add it to the startup file your shell actually reads for a lasting fix. [Check non-interactive SSH separately](remote.md#check-ssh-and-the-host).
+- **No model can be sent to:** Check `/login` and pick a listed model with `/model`. Check the account and model on the **agent's host and profile**, not just on the device you're typing on. `mu doctor` reports config, gateway and dependency problems on the host. A missing default is fine for a session-only choice, but to start new sessions on the same model, save it in setup or set `@default` with `/roles @default`.
+- **Imported a model but cannot use it:** Imports don't copy OAuth or CLI logins. For Claude Code, Codex or Antigravity, install and sign in to that runtime on the host, or choose another model. For pi's imported Anthropic and OpenAI keys, check [chat routing](providers.md#importing-pis-endpoints-and-keys) before enabling paid API use. Use `/dependencies` for [optional tools](dependencies.md); no gateway is needed for native ChatGPT sign-in or a supported native API key.
+- **Paused terminal setup:** Press Enter on an empty composer to resume. After setup, review the returned draft and press Enter to send it.
+
+## Command-line reference
+
 ```
-mu [--model SEL] [--thinking off|low|medium|high|xhigh|max|persistent] [--profile NAME] [--theme NAME] [-c] [--resume [ID|PATH]]
+mu [--model SEL] [--thinking off|low|medium|high|xhigh|max|persistent] [--profile NAME] [--theme NAME] [--permissions ask|edits|yolo] [-c] [--resume [ID|PATH]]
 mu -p PROMPT [--agent NAME] [--max-cost USD] [--no-tools] [--output-schema JSON|PATH [--output-schema-mode strict|permissive]]
 mu --acp
 mu render-system [--print] [--model SEL] [--system-prompt-template FILE]

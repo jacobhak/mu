@@ -22,9 +22,9 @@ use mu_front::host::permissions::{AddGrant, PERMISSIONS_ADD_GRANT, validate_rule
 
 pub(super) fn register(r: &mut Registry) {
     r.add(PERMISSIONS_STATE, |_, args| pending(args, |a: StateArgs| async move { read_state(a.dir).await }));
-    r.add(PERMISSIONS_SET_MODE, |_, args| {
+    r.add(PERMISSIONS_SET_MODE, |l, args| {
         ready(args, |a: SetMode| {
-            edit_config(&paths::config_path(), |doc| set_value(doc, "mode", a.mode.as_str().into()))
+            edit_config(&l.home.config_path(), |doc| set_value(doc, "mode", a.mode.as_str().into()))
         })
     });
     r.add(PERMISSIONS_SET_READONLY_BASH, |_, args| {

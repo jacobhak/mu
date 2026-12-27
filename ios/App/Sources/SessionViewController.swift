@@ -129,6 +129,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var opened = false
     /// Back from the background: the reconnect can finish before any not-ready snapshot is polled.
     private var resumed = false
+    private var checkingSetup = false
+    private var checkedModel: String?
+    /// A submission waiting for the agent to report the model it was told to select.
+    private var awaitingModel: ((String) -> Void)?
     private var busy = false
     private var polling = false
     private var pollGeneration = 0
@@ -1028,6 +1032,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         detached = false
         suspended = false
         snap = nil
+        awaitingModel = nil
         model.elapsedClock.estimated = true
         reportState(.connecting)
         updateControls()
@@ -1240,6 +1245,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             saveDraft()
         }
         snap = s
+        if let awaiting = awaitingModel, !s.modelId.isEmpty {
+            awaitingModel = nil
+            DispatchQueue.main.async { awaiting(s.modelId) }
+        }
         if cwd != previousDir { invalidateSuggestions() }
         if !s.title.isEmpty, title != s.title { title = s.title }
         receiveRestoredDrafts(s.restoredDrafts)
@@ -2294,6 +2303,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 return
             }
         }
+        guard setupPassed(then: { [weak self] in self?.submit(afterTurn: afterTurn) }) else { return }
         if !items.isEmpty {
             table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
         }
@@ -2330,6 +2340,77 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             self.saveDraft()
             presentError(error, from: self, title: afterTurn ? "Queue failed" : "Send failed")
         }
+    }
+
+    /// A first task waits for the host's readiness answer; the draft stays in the composer meanwhile.
+    private func setupPassed(then resume: @escaping () -> Void) -> Bool {
+        if AppModel.shared.isDemo { return true }
+        guard !checkingSetup else { return false }
+        let current = snap?.modelId ?? ""
+        if checkedModel == current { return true }
+        checkingSetup = true
+        awaitingModel = nil
+        let pending = PendingFirstTask(model: current, draft: input.draft, images: attachments.map(\.data))
+        model.call({ client in
+            try client.sessionReadiness(selector: current.isEmpty ? nil : current)
+        }) { [weak self] result in
+            guard let self else { return }
+            checkingSetup = false
+            guard pending.canResume(visible: viewIfLoaded?.window != nil && presentedViewController == nil,
+                                    model: snap?.modelId ?? "", draft: input.draft,
+                                    images: attachments.map(\.data)) else { return }
+            switch result {
+            case .success(let state):
+                switch SetupStep(model: current, canSend: state?.canSend, readyModel: state?.readyModel) {
+                case .send:
+                    checkedModel = current
+                    resume()
+                case .select(let ready):
+                    selectModel(ready, isDefault: ready == state?.defaultModel, for: pending, then: resume)
+                case .setUp:
+                    showSetup(selector: current.isEmpty ? nil : current, permissionsFlag: state?.permissionsFlag)
+                }
+            case .failure(let error):
+                presentError(error, from: self, title: "Not sent: could not check this host's setup")
+            }
+        }
+        return false
+    }
+
+    /// The draft is sent only once the agent reports the model; a refusal leaves it in the composer.
+    private func selectModel(_ ready: String, isDefault: Bool, for pending: PendingFirstTask<ComposerDraft>,
+                             then resume: @escaping () -> Void) {
+        awaitingModel = { [weak self] reported in
+            guard let self, SetupStep.confirms(reported, selected: ready),
+                  pending.canResume(visible: viewIfLoaded?.window != nil && presentedViewController == nil,
+                                    model: pending.model, draft: input.draft,
+                                    images: attachments.map(\.data)) else { return }
+            resume()
+        }
+        // `@default` keeps the default role's fallbacks.
+        model.run({ try $0.setModel(id: isDefault ? "@default" : ready) }) { [weak self] error in
+            guard let self, let error else { return }
+            awaitingModel = nil
+            presentError(error, from: self, title: "Not sent: could not select the model")
+        }
+    }
+
+    private func showSetup(selector: String?, permissionsFlag: String?) {
+        let host = SettingsHost(client: model.client, scope: model.key.scope)
+        let setup = HostSetupViewController(host: host, scope: model.key.scope, selector: selector)
+        setup.permissionsFlag = permissionsFlag
+        setup.useModel = { [weak self] id in
+            self?.model.run({ try $0.setModel(id: id) }) { error in
+                if let self, let error { presentError(error, from: self, title: "Could not switch model") }
+            }
+        }
+        setup.usePermissions = { [weak self] mode in
+            self?.model.run({ try $0.setPermissions(mode: mode) }) { error in
+                if let self, let error { presentError(error, from: self, title: "Could not set permissions") }
+            }
+        }
+        view.endEditing(true)
+        HostOnboarding.present(setup, from: self)
     }
 
     private func holdSubmit(_ text: String, afterTurn: Bool) {
@@ -2809,6 +2890,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         if name == "review" {
             showNote("Use Changes to inspect the worktree. Plan review opens when the agent asks.")
+            return
+        }
+        if !local, SetupStep.slashStartsTask(name: name, argument: argument.map(String.init),
+                                             builtins: builtinSuggestions().map(\.name), mode: snap?.mode ?? ""),
+           !setupPassed(then: { [weak self] in self?.runSlash(line, fromComposer: fromComposer) }) {
             return
         }
         if history.last?.text != line { history.append(ComposerDraft(text: line)) }

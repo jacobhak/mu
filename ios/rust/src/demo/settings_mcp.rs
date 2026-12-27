@@ -11,6 +11,7 @@ use super::host_settings::Answered;
 
 const PROJECT: &str = "/home/demo/code/notes-ios/.mu/mcp.json";
 const PROFILE: &str = "/home/demo/.mu/mcp.json";
+const PREVIEW: &str = "sample-mcp-preview";
 
 fn file(level: Level) -> &'static str {
     match level {
@@ -95,6 +96,10 @@ impl Default for Sample {
     }
 }
 
+fn found_entry() -> Value {
+    json!({"url": "https://tasks.example/sample-private-path", "headers": {"Example": "sample"}})
+}
+
 fn answer<T: DeserializeOwned>(args: &Value, call: impl FnOnce(T) -> Result<Value, String>) -> Answered {
     match serde_json::from_value::<T>(args.clone()).map_err(|_| "Invalid MCP arguments".into()).and_then(call) {
         Ok(data) => Answered::ok(data),
@@ -124,6 +129,7 @@ impl Sample {
                 };
                 Ok(json!(m::McpServers {
                     found,
+                    preview: with_imports.then(|| PREVIEW.into()),
                     servers: self.configured.values().map(Configured::row).collect(),
                     warnings: Vec::new(),
                 }))
@@ -135,10 +141,13 @@ impl Sample {
                 }
                 let entry = match entry {
                     m::NewEntry::Typed(entry) => entry,
-                    m::NewEntry::Found(0) if self.offered_import => json!({
-                        "url": "https://tasks.example/sample-private-path", "headers": {"Example": "sample"},
-                    }),
-                    m::NewEntry::Found(_) => return Err("List servers to import again".into()),
+                    m::NewEntry::Found(0) if self.offered_import => found_entry(),
+                    m::NewEntry::Previewed { preview, row: 0 } if preview == PREVIEW && self.offered_import => {
+                        found_entry()
+                    }
+                    m::NewEntry::Found(_) | m::NewEntry::Previewed { .. } => {
+                        return Err("List servers to import again".into());
+                    }
                 };
                 self.configured.insert(name.clone(), Configured::new(&name, Some(level), entry));
                 Ok(json!(file(level)))

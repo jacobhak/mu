@@ -71,7 +71,7 @@ impl App {
         });
     }
 
-    fn show_mcp_servers(&mut self, McpServers { servers, warnings, found }: McpServers) {
+    fn show_mcp_servers(&mut self, McpServers { servers, warnings, found, .. }: McpServers) {
         let (mut items, mut rows) = (Vec::new(), Vec::new());
         for s in &servers {
             let detail = format!("{} · {} · {}", s.kind_label, s.level, s.state);
@@ -651,6 +651,7 @@ mod tests {
             }],
             warnings: vec!["w".into()],
             found: vec![found.clone()],
+            preview: None,
         };
         let back: McpServers = serde_json::from_value(serde_json::to_value(&servers).unwrap()).unwrap();
         assert_eq!(back.servers[0].state, "disabled");

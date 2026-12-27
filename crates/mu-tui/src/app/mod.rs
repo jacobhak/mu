@@ -27,6 +27,9 @@ mod mcp_login;
 mod memory;
 mod model_sets;
 mod move_session;
+mod onboarding;
+#[cfg(test)]
+mod onboarding_tests;
 mod open;
 mod pickers;
 mod schedule;
@@ -54,6 +57,7 @@ use crate::host::completion::{self, Completions, Expanded, PluginRow, SkillRow};
 use crate::host::schedule::Schedule;
 use crate::host::startup::{self, ImportOffer, Startup, UntrustedFile};
 use crate::host::{self, Host};
+use crate::keymap;
 use crate::render::Renderer;
 use crate::status;
 use crate::term::input::{self, Input};
@@ -156,6 +160,7 @@ struct App {
     /// Prompts that go out later; see `schedule`.
     schedule: Schedule,
     flows: Flows,
+    onboarding: onboarding::Onboarding,
     quitting: bool,
     move_home: paths::Home,
     move_checking: bool,
@@ -427,6 +432,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
             mcp_seq: 0,
             custom_wizard_seq: 0,
         },
+        onboarding: onboarding::Onboarding::default(),
         quitting: false,
         move_home: paths::Home::from_env(),
         move_checking: false,
@@ -482,6 +488,8 @@ pub async fn run(init: AppInit) -> RunOutcome {
     }
     if let Some(path) = view {
         app.open_cold(path);
+    } else {
+        app.onboarding_start();
     }
     let mut reader = match input::Reader::new() {
         Ok(r) => r,
@@ -732,6 +740,7 @@ impl App {
         }
         vp.extend(self.queue_bar(w));
         vp.extend(self.schedule_bar(w));
+        vp.extend(self.onboarding_bar(w));
         let mut env = status::StatusEnv::new(&self.cwd, self.host.info());
         env.prs = self.github.prs();
         env.expanded = self.agent.default_fold.expanded();

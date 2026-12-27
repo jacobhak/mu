@@ -148,3 +148,16 @@ touch "$work/build/uitest-derived/Build/Products/MuSpikeUITests_iphonesimulator2
 MU_UITEST_REUSE_SIM=1 bash "$work/scripts/uitest.sh" iphone ComposerFlowUITests >/dev/null
 grep -Fxq -- '-derivedDataPath' "$work/args"
 if grep -Fxq -- '-xctestrun' "$work/args"; then exit 1; fi
+
+cp "$(dirname "$0")/real-host-uitest.sh" "$work/scripts/"
+export MU_TEST_BINARY="$work/mu"
+unset OFFLOAD_JOB_DIR MU_UITEST_SKIP_BUILD
+cargo() {
+    printf '%s\n' "${!#}" >"$work/selection"
+    printf "Test Case '-[MuSpikeUITests.OnboardingUITests testSessionOnlyChoiceClosesThePickerAndShowsReady]' passed\n" >build/uitest/result.txt
+}
+export -f cargo
+bash "$work/scripts/real-host-uitest.sh" --onboarding
+grep -Fxq 'OnboardingUITests/testSessionOnlyChoiceClosesThePickerAndShowsReady' "$work/selection"
+MU_UITEST_SHOTS=1 bash "$work/scripts/real-host-uitest.sh" --onboarding
+grep -Fxq 'OnboardingUITests' "$work/selection"

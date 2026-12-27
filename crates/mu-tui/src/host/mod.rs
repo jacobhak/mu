@@ -36,6 +36,7 @@ pub mod mcp_login;
 pub mod memory;
 mod mobile_recent;
 pub mod models;
+mod onboarding;
 pub mod permissions;
 pub mod plans;
 pub mod remote;

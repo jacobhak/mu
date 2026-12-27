@@ -3,11 +3,14 @@
 use super::local::{Local, Registry};
 use super::startup::ImportOffer;
 use super::{Answer, pending, ready};
-use mu_base::config::{self, Configs, models_path};
-use mu_base::model_config::MAIN_SET;
+use mu_base::config::{self, Configs, ModelImportPreview, models_path};
+use mu_base::model_config::{MAIN_SET, RuntimeImport};
+use mu_base::pi_import::PiPlan;
 use mu_base::roles::{self, RoleView};
+use mu_front::host::models::{ImportArgs, ImportOffersArgs};
 use mu_provider::model::{antigravity_models, claude_models, codex_models};
 use mu_provider::pi_import;
+use mu_provider::pi_import::Resolved;
 use mu_provider::provider::client::Providers;
 use mu_tools::context::Context;
 use std::rc::Rc;
@@ -446,33 +449,96 @@ fn rename_set(l: &Rc<Local>, args: serde_json::Value) -> Answer {
     ready(args, |r: Rename| l.providers.cfg().rename_set(&r.old, &r.new))
 }
 
-/// `()`: what can be copied now, from omp and from pi, with the lines that list it.
-fn import_offers(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |(): ()| Ok(offers(l)))
+/// What one offer showed, for `import_models` to hold the source to.
+#[derive(Clone)]
+pub(super) enum Preview {
+    Models(&'static str, Box<ModelImportPreview>),
+    Pi(Box<(PiPlan, Resolved)>),
 }
 
-fn offers(l: &Rc<Local>) -> Vec<ImportOffer> {
-    let offer = |source: &str, lines| ImportOffer { source: source.into(), lines, models_path: models_path() };
-    let mut out: Vec<ImportOffer> = config::omp_import().map(|i| offer("omp", i.lines)).into_iter().collect();
-    if let Some(plan) = config::pi_import() {
-        let r = pi_import::resolve(&plan, l.providers.custom_registry(), l.providers.store(), false);
+impl Preview {
+    fn source(&self) -> &'static str {
+        match self {
+            Preview::Models(source, _) => source,
+            Preview::Pi(_) => "pi",
+        }
+    }
+}
+
+const STALE: &str = "these settings changed since they were shown; look at them again before copying";
+
+/// `null` keeps the legacy omp/pi listing; onboarding also offers model and effort settings from runtimes,
+/// each offer naming its preview.
+fn import_offers(l: &Rc<Local>, args: serde_json::Value) -> Answer {
+    ready(args, |a: Option<ImportOffersArgs>| {
+        let mut shown = offers(l);
+        let onboarding = a.is_some_and(|a| a.include_runtimes);
+        if onboarding {
+            for source in [RuntimeImport::ClaudeCode, RuntimeImport::Codex] {
+                let preview = config::preview_runtime_import_in(&l.home, source);
+                if preview.can_apply() {
+                    shown.push((
+                        ImportOffer {
+                            source: source.provider().into(),
+                            models_path: preview.target().to_path_buf(),
+                            lines: preview.lines.clone(),
+                            preview: None,
+                        },
+                        Preview::Models(source.provider(), Box::new(preview)),
+                    ));
+                }
+            }
+        }
+        Ok(shown
+            .into_iter()
+            .map(|(mut offer, preview)| {
+                offer.preview = onboarding.then(|| l.imports.hold(preview));
+                offer
+            })
+            .collect::<Vec<_>>())
+    })
+}
+
+/// The omp and pi offers.
+fn offers(l: &Rc<Local>) -> Vec<(ImportOffer, Preview)> {
+    let home = &l.home;
+    let offer = |source: &str, lines| ImportOffer {
+        source: source.into(),
+        lines,
+        models_path: config::models_path_in(home),
+        preview: None,
+    };
+    let mut out = Vec::new();
+    let preview = config::preview_omp_import_in(home);
+    if preview.can_apply() {
+        out.push((offer("omp", preview.lines.clone()), Preview::Models("omp", Box::new(preview))));
+    }
+    if let Some(plan) = config::pi_import_in(home) {
+        let r = pi_import::resolve_in(home, &plan, l.providers.custom_registry(), l.providers.store(), false);
         if !r.is_empty() {
-            out.push(offer("pi", r.lines));
+            out.push((offer("pi", r.lines.clone()), Preview::Pi(Box::new((plan, r)))));
         }
     }
     out
 }
 
-/// `source`: `omp` or `pi` (`None`: whichever is the only one) is copied: omp's into models.toml,
-/// never over an existing file; pi's into mu's files, leaving anything mu already has.
+/// A source, or `null` for the only legacy omp/pi offer. With a preview's token, copies only what it
+/// showed and refuses a source that changed since. Never replaces existing settings.
 fn import_models(l: &Rc<Local>, args: serde_json::Value) -> Answer {
-    ready(args, |source: Option<String>| {
+    ready(args, |a: ImportArgs| {
         let cfg = l.providers.cfg();
+        let (source, shown) = match a {
+            ImportArgs::Source(source) => (source, None),
+            ImportArgs::Previewed { source, preview } => {
+                let shown = l.imports.get(&preview).filter(|p| p.source() == source).ok_or(STALE)?;
+                (Some(source), Some(shown))
+            }
+        };
         let source = match source.as_deref() {
-            Some(s @ ("omp" | "pi")) => s.to_string(),
-            Some(other) => return Err(format!("unknown import source `{other}`: omp or pi")),
+            Some(s @ ("omp" | "pi" | "claude-code" | "codex")) => s.to_string(),
+            Some(other) => return Err(format!("unknown import source `{other}`: omp, pi, claude-code or codex")),
             None => match offers(l).as_slice() {
-                [one] => one.source.clone(),
+                [(one, _)] => one.source.clone(),
                 [] => return Err("nothing to import: neither omp nor pi has setup mu can use".into()),
                 _ => {
                     return Err(
@@ -481,25 +547,41 @@ fn import_models(l: &Rc<Local>, args: serde_json::Value) -> Answer {
                 }
             },
         };
-        if source == "omp" {
-            let lines = cfg.import_models(false)?;
+        let home = &l.home;
+        let preview = match source.as_str() {
+            "omp" => Some(config::preview_omp_import_in(home)),
+            "claude-code" => Some(config::preview_runtime_import_in(home, RuntimeImport::ClaudeCode)),
+            "codex" => Some(config::preview_runtime_import_in(home, RuntimeImport::Codex)),
+            _ => None,
+        };
+        if let Some(preview) = preview {
+            // One that can no longer apply writes nothing, and says why.
+            if preview.can_apply() && matches!(&shown, Some(Preview::Models(_, was)) if **was != preview) {
+                return Err(STALE.into());
+            }
+            preview.apply(&cfg)?;
             return Ok(Imported {
-                lines,
-                path: models_path(),
+                path: preview.target().to_path_buf(),
+                lines: preview.lines,
                 has_default: cfg.role("default").is_some(),
                 failed: vec![],
             });
         }
-        let plan = config::pi_import().ok_or_else(config::nothing_to_import_from_pi)?;
+        let plan = config::pi_import_in(home).ok_or_else(config::nothing_to_import_from_pi)?;
         let (registry, store) = (l.providers.custom_registry(), l.providers.store());
-        let resolved = pi_import::resolve(&plan, registry, store, false);
+        let resolved = pi_import::resolve_in(home, &plan, registry, store, false);
         if resolved.is_empty() {
             return Err(format!("nothing to import from pi:\n{}", resolved.lines.join("\n")));
         }
-        let done = resolved.apply(&cfg, registry, store, false);
+        if let Some(Preview::Pi(was)) = &shown
+            && (was.0 != plan || !resolved.within(&was.1))
+        {
+            return Err(STALE.into());
+        }
+        let done = resolved.apply_in(home, &cfg, registry, store, false);
         Ok(Imported {
             lines: resolved.lines,
-            path: models_path(),
+            path: config::models_path_in(home),
             has_default: cfg.role("default").is_some(),
             failed: done.failed,
         })

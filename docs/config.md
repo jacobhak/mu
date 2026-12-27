@@ -59,7 +59,7 @@ err_tokens = 500000
 # eviction_step = 25   # omit images in steps of this percent of the limit to preserve the cached prefix. 0 omits only the excess. Applies to provider API requests, not external runtimes
 
 [permissions]
-mode = "yolo"          # ask | edits | yolo (see permissions.md); --permissions overrides it for one run
+mode = "yolo"          # ask | edits | yolo; new-profile setup saves a choice (see permissions.md); --permissions overrides it for one run
 readonly_bash = true   # the built-in read-only command set counts as reading; false makes every bash call ask unless a rule allows it
 
 # [permissions.rules]  # tool-name globs, or pattern tables for bash, write, edit, read, grep, glob and fetch

@@ -280,6 +280,11 @@ pub struct Shell {
     note: Option<Sentence>,
     palette: Option<Overlay>,
     palette_generation: u64,
+    /// The `Add Remote…` form, and the draft waiting for the remote it added to be listed.
+    add_remote: Option<add_remote::AddRemote>,
+    added_remote: Option<(SessionKey, String)>,
+    /// First-run setup of the drafts, and the gate on their first message.
+    onboarding: onboarding::Onboarding,
     quick_look: Option<QuickLook>,
     /// The session the floating panel shows.
     float: Option<SessionKey>,
@@ -418,6 +423,9 @@ impl Shell {
             note: None,
             palette: None,
             palette_generation: 0,
+            add_remote: None,
+            added_remote: None,
+            onboarding: onboarding::Onboarding::gating(),
             quick_look: None,
             float: None,
             float_saw_request: false,
@@ -603,6 +611,9 @@ impl Shell {
             persist: false,
             ws_last: None,
             activation: None,
+            add_remote: None,
+            added_remote: None,
+            onboarding: Default::default(),
             setup: Setup::new(scene_km),
             setup_focus: cx.focus_handle(),
             setup_key: None,
@@ -852,8 +863,10 @@ impl Shell {
     ) {
         let argv = self.roster.targets.get(&name).cloned();
         let mut args = vec!["--dir".to_string(), dir.display().to_string()];
-        // The model is the host's own default unless the draft's chip was changed from this machine's.
-        if let Some(model) = start.model.filter(|m| Some(m) != self.opts.draft.start.model.as_ref()) {
+        // The model is the host's own default unless the draft's chip was changed from this machine's, or setup
+        // chose it for this session.
+        let pinned = self.onboarding.pinned.contains(&key);
+        if let Some(model) = start.model.filter(|m| pinned || Some(m) != self.opts.draft.start.model.as_ref()) {
             args.extend(["--model".to_string(), model]);
         }
         let home = mu_common::paths::home();
@@ -1096,7 +1109,7 @@ impl Shell {
     /// The session that takes the keys: the palette has them when open, then the floating panel's session, then the
     /// focused session.
     fn shown_session(&self) -> Option<SessionKey> {
-        if self.palette.is_some() || self.setup.open() {
+        if self.palette.is_some() || self.setup.open() || self.add_remote.is_some() || self.setup_sheet_open() {
             None
         } else if self.float.is_some() {
             self.float
@@ -1131,6 +1144,7 @@ impl Shell {
         self.sync_prs(cx);
         self.push_listing(cx);
         self.sync_views(window, cx);
+        self.sync_onboarding(window, cx);
         self.focus_now(window, cx);
         self.sync_menus(window, cx);
         self.persist_workspace(window, cx);
@@ -1234,6 +1248,11 @@ impl Shell {
                 }
             }
         }
+        if self.add_remote.as_ref().is_some_and(|f| !live.contains(&f.session)) {
+            self.add_remote = None;
+        }
+        self.added_remote.take_if(|(k, _)| !live.contains(k));
+        self.release_onboarding(&live);
         if self.setup_key.is_some_and(|k| !live.contains(&k)) {
             self.setup_key = None;
             self.setup = Setup::new(self.km.clone());
@@ -1279,12 +1298,13 @@ impl Shell {
     /// Tells each view its session, its focus and whether it is a tile.
     fn sync_views(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else { return };
-        let focused =
-            if self.quick_look.is_some() || self.palette.is_some() || self.float.is_some() || self.setup.open() {
-                None
-            } else {
-                tab.focused_view().cloned()
-            };
+        let covered = self.quick_look.is_some()
+            || self.palette.is_some()
+            || self.float.is_some()
+            || self.setup.open()
+            || self.add_remote.is_some()
+            || self.setup_sheet_open();
+        let focused = if covered { None } else { tab.focused_view().cloned() };
         let tiles: Vec<ViewKind> = tab.tiles.values().cloned().collect();
         for h in &self.views {
             let is_focused = focused.as_ref() == Some(&h.kind);
@@ -1321,6 +1341,16 @@ impl Shell {
                 }
             } else if !self.setup_focus.contains_focused(window, cx) {
                 window.focus(&self.setup_focus, cx);
+            }
+            return;
+        }
+        if self.setup_keys_focus(window, cx) {
+            return;
+        }
+        if let Some(form) = &self.add_remote {
+            let (name, host) = (form.name.read(cx).focus_handle(cx), form.host.read(cx).focus_handle(cx));
+            if !name.is_focused(window) && !host.is_focused(window) {
+                window.focus(&name, cx);
             }
             return;
         }
@@ -1476,15 +1506,21 @@ impl Shell {
             }
             SessionEvent::StartAgent { start, cwd, host } => {
                 self.hub.update(cx, |hub, _| hub.last_used_host = host.clone());
+                self.added_remote.take_if(|(k, _)| *k == key);
                 let stamp = Instant::now();
                 self.starting.insert(key, stamp);
-                self.start_draft(key, stamp, start.clone(), cwd.clone(), host.clone(), window, cx)
+                self.gated_start(key, stamp, start.clone(), cwd.clone(), host.clone(), window, cx)
             }
+            SessionEvent::SetupStep(step) => self.setup_step(key, *step, window, cx),
+            SessionEvent::FocusSetup => self.focus_card(key, window, cx),
+            SessionEvent::CheckFirst => self.check_first(key, window, cx),
             SessionEvent::CancelStart => {
                 self.starting.remove(&key);
                 self.restarting.remove(&key);
             }
+            SessionEvent::AddRemote => self.open_add_remote(key, window, cx),
             SessionEvent::PickedHost(host) => {
+                self.added_remote.take_if(|(k, _)| *k == key);
                 self.hub.update(cx, |hub, _| hub.last_used_host = host.clone());
                 let proxy = self.host_for(host, window, cx);
                 if let Some(view) = self.sessions.get(&key).cloned() {
@@ -2629,6 +2665,8 @@ impl Shell {
         self.hub.update(cx, |h, _| h.leave(me));
 
         self.palette = None;
+        self.add_remote = None;
+        self.added_remote = None;
         self.quick_look = None;
         self.float = None;
         self.float_saw_request = false;
@@ -2770,6 +2808,7 @@ impl Shell {
         let Some(pressed) = keys::key_of(ks) else { return };
         if let Some(float) = self.float
             && self.palette.is_none()
+            && self.add_remote.is_none()
             && !self.setup.open()
         {
             if self.km.hit(&keymap::FLOAT_CLOSE, &pressed) {
@@ -2916,9 +2955,11 @@ fn layout_list(layouts: &Layouts) -> Vec<(String, String)> {
     layouts.names().into_iter().map(|n| (n.to_string(), String::new())).collect()
 }
 
+mod add_remote;
 mod agents;
 mod lifecycle;
 mod migration;
+mod onboarding;
 mod overlays;
 mod prs;
 mod render;

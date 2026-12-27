@@ -164,7 +164,8 @@ impl Shell {
         for h in &self.views {
             h.view.update(cx, |v, cx| v.set_theme(t.clone(), cx));
         }
-        let lines = self.palette.iter().map(|p| p.line.clone()).chain(self.setup_line.clone());
+        let added = self.add_remote.iter().flat_map(|f| [f.name.clone(), f.host.clone()]);
+        let lines = self.palette.iter().map(|p| p.line.clone()).chain(self.setup_line.clone()).chain(added);
         for line in lines {
             line.update(cx, |l, cx| l.set_theme(t.clone(), cx));
         }
@@ -213,6 +214,7 @@ impl Shell {
     pub(super) fn run_setup(&mut self, acts: Vec<Act>, window: &mut Window, cx: &mut Context<Self>) {
         self.run_setup_acts(acts, window, cx);
         self.sync_setup_line(window, cx);
+        self.after_sign_in(window, cx);
     }
 
     fn run_setup_acts(&mut self, acts: Vec<Act>, window: &mut Window, cx: &mut Context<Self>) {

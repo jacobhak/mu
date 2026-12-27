@@ -23,30 +23,21 @@ For **just the CLI**, including on a remote development machine:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jacobhak/mu/main/scripts/install.sh | bash
-mu
 ```
 
-On **iPhone or iPad** (iOS or iPadOS 26+), [sideload the app](ios/README.md#run-on-a-device) and connect over SSH to a machine running mu. You can also [try a sample workspace](ios/README.md#try-it-without-a-mu-account) without a server or model account.
+Open mu in a checkout: choose its folder in the desktop app, or `cd` there and run `mu` in a terminal. On a new profile, follow setup: choose **Ask first** to start, sign in to a provider, then pick a model. You can use it for this session only or save it as the default. Skip optional imports for now. Try a short, read-only task:
 
-In the desktop app or terminal, run `/login` to connect a provider, then `/model` to choose a model. Try asking mu to investigate a problem in your checkout:
+> Read README.md and tell me in two sentences what this project does. Don't change files or run commands.
 
-> Find out why the sync tests sometimes fail. Show me a plan before changing anything.
+A reply about the project means your first session is working. See [first-session setup and troubleshooting](docs/usage.md#your-first-session) if you get stuck.
 
-Use `/dependencies` to manage [optional tools](docs/dependencies.md) or `mu doctor` to check your setup.
+On **iPhone or iPad** (iOS or iPadOS 26+), [sideload the app](ios/README.md#run-on-a-device) and tap **Explore sample workspace** to try mu offline, without a host or model account.
 
 ## Keep working across devices
 
-For work that should outlast your laptop connection, install mu and sign in on a machine that stays on. Once you've [configured it as a remote](docs/remote.md#named-remotes) named `devbox`, run this on your laptop:
+Leave your first session open. From another device, connect to the **same host, SSH account and mu profile**, then open the same conversation in the agent list. On iPhone or iPad, use [Set up a new host](ios/README.md#set-up-a-host-for-ssh) to connect directly over SSH. From desktop, use **Add Remote…** in the [host picker](docs/desktop-app.md#how-it-starts-attaches-and-quits-agents) to find detached agents on that host. Try sending a follow-up that refers to the first reply. Both clients can see the conversation; the checkout, tools and sign-ins stay on the host.
 
-```sh
-mu remote open devbox
-```
-
-Give the agent a task, then use `/detach` to leave it running. (`/quit` stops it.) The checkout, tools and conversation stay on `devbox`.
-
-Connect the [iPhone or iPad app](ios/README.md) directly to `devbox` over SSH. Open the running agent to inspect changes, answer a question or approve a command. You can keep the terminal connected too. Both devices see the same conversation.
-
-Back at your terminal, `mu remote open devbox -c` opens the latest agent there. If you have several running, use `/remote` inside mu to find the one you want.
+For work that should outlast closing a terminal or disconnecting a laptop, run a [detached agent on a host that stays on](docs/remote.md#continue-the-same-session-from-another-device). When attached to that agent from a terminal, `/detach` leaves it running; `/quit` ends it. Attaching is not a transfer: use [`/move`](docs/remote.md#move-a-session) only when you want work to continue on a different host.
 
 ## Work in parallel
 
@@ -118,7 +109,7 @@ Local systemd timers keep mu current with oh-my-pi ([`scripts/maint`](scripts/ma
 
 mu builds on the Rust crates of [oh-my-pi](https://github.com/can1357/oh-my-pi) (omp) and borrows many of its prompts and much of its interaction design. [T3 Code](https://github.com/pingdotgg/t3code) was also an inspiration.
 
-If you're coming from omp, mu reads its context files, skills and MCP config and writes sessions in its format. `mu models import` copies model roles and limits from omp or pi. TypeScript extensions aren't supported. You don't need omp installed unless you choose its gateway (`--with-omp`).
+If you're coming from omp, mu reads its context files, skills and MCP config and writes sessions in its format. [Model import](docs/model-roles.md#import-settings-from-another-tool) can also bring over model settings from omp, pi, Claude Code or Codex. TypeScript extensions aren't supported. You don't need omp installed unless you choose its gateway (`--with-omp`).
 
 ## License
 

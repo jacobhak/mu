@@ -813,6 +813,10 @@ impl ComposerView {
         // Esc with nothing to abort is not the composer's: the window may use it (closing a panel, say).
         let esc_idle = keys::is_any(&key, Prim::Cancel) && action == Action::None;
         let took = !esc_idle && (!unhandled || action != Action::None);
+        // Return on an empty message sends nothing, but the session hears it (a draft's setup checklist takes it).
+        if action == Action::None && keys::is(&key, Prim::Submit) && self.text(cx).is_empty() {
+            self.submit(UserInput::default(), false, cx);
+        }
         self.dispatch(action, cx);
         took
     }

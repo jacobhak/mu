@@ -67,8 +67,9 @@ pub fn run(cli: &Cli, args: RenderArgs) -> Result<i32> {
     let selector = args.model.clone().or_else(|| cli.model.clone());
     let thinking = cli.thinking.as_deref().and_then(Thinking::parse);
     let pick = if args.print { pick_model } else { pick_model_or_none };
-    let (model, thinking) = pick(&cfgs, &providers, selector, thinking)?;
+    let (model, thinking, thinking_source) = pick(&cfgs, &providers, selector, thinking)?;
     let mut run = agent::RunConfig {
+        thinking_source,
         permission_mode: cli.permissions.as_deref().and_then(PermissionMode::parse),
         disable_task_model_override: std::env::var_os("MU_DISABLE_TASK_MODEL_OVERRIDE").is_some(),
         prompt_template: template,

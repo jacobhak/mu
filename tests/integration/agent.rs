@@ -48,11 +48,12 @@ fn sse(body: &str) -> Reply {
     Reply::new(200, body).header("content-type", "text/event-stream")
 }
 
-/// A `MU_HOME` (also `HOME`) whose key store holds an Anthropic key that points at `base`.
+/// A configured profile with a saved permission choice and an Anthropic key pointing at `base`.
 pub(super) fn home_with_key(base: &str) -> mu_testutil::TempDir {
     let home = mu_testutil::tmp();
     let store = json!({"version": 1, "providers": {"anthropic": {"key": "sk-test-key", "baseUrl": base}}});
     std::fs::write(home.join("auth.json"), store.to_string()).unwrap();
+    std::fs::write(home.join("config.toml"), "[permissions]\nmode = 'yolo'\n").unwrap();
     std::fs::create_dir_all(home.join("empty-bin")).unwrap();
     home
 }
@@ -1090,7 +1091,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":56,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":57,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 

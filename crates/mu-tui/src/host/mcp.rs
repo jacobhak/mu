@@ -1,7 +1,7 @@
 //! MCP servers and plugin status (table row "MCP"): the configured servers and their state, changes to
 //! the config files, trust, and bringing the running servers in line.
 
-use super::local::{Local, Registry};
+use super::local::{Local, Previews, Registry};
 use super::{Answer, pending, ready};
 use mu_base::mcp::Found;
 use mu_common::paths;
@@ -25,10 +25,14 @@ pub use mu_front::host::mcp::{
 use mu_front::host::mcp::{Edit, Inspection, MCP_EDIT, MCP_INSPECT, Options};
 pub use mu_front::host::mcp_login::MCP_AFTER_LOGIN;
 
-/// The entries the last import listing found, which `MCP_ADD` names by row: they stay on this host.
+/// An import listing: the directory it was made in and what it found.
+type Listing = (PathBuf, Vec<Found>);
+
+/// The entries import listings found, which `MCP_ADD` names by row: they stay on this host.
 #[derive(Default)]
 pub(super) struct Held {
-    found: RefCell<Vec<Found>>,
+    last: RefCell<Option<Listing>>,
+    previews: Previews<Listing>,
 }
 
 pub(super) fn register(r: &mut Registry) {
@@ -163,14 +167,17 @@ fn edit(l: &Rc<Local>, args: Value) -> Answer {
 
 fn servers(l: &Rc<Local>, args: Value) -> Answer {
     ready(args, |with_found: bool| {
-        let agent = paths::profile_home();
+        let agent = l.profile_home.clone();
         let cwd = l.cwd();
         let (all, warnings) = config::load_all(&cwd, &agent);
         let user_file = agent.join("mcp.json");
+        let mut preview = None;
         let found = if with_found {
-            let roots = Roots { home: paths::home(), cwd, agent_dir: agent };
+            let roots = Roots { home: l.home.dir().to_path_buf(), cwd, agent_dir: agent };
             let found = discover::scan(&roots, &all);
-            *l.mcp.found.borrow_mut() = found.clone();
+            let listing = (roots.cwd, found.clone());
+            preview = Some(l.mcp.previews.hold(listing.clone()));
+            *l.mcp.last.borrow_mut() = Some(listing);
             found
         } else {
             Vec::new()
@@ -186,7 +193,7 @@ fn servers(l: &Rc<Local>, args: Value) -> Answer {
             })
             .collect();
         let servers = all.iter().map(|e| server_row(l, e, &user_file)).collect();
-        Ok(McpServers { servers, warnings, found })
+        Ok(McpServers { servers, warnings, found, preview })
     })
 }
 
@@ -289,20 +296,23 @@ fn env_set(_: &Rc<Local>, args: Value) -> Answer {
 /// Writes the server; an imported one takes the entry the listing kept for its row.
 fn add(l: &Rc<Local>, args: Value) -> Answer {
     ready(args, |(level, name, entry): (Level, String, NewEntry)| {
-        let (entry, imported) =
-            match entry {
-                NewEntry::Typed(entry) => (entry, false),
-                NewEntry::Found(row) => (
-                    l.mcp.found.borrow().get(row).map(|f| f.entry.clone()).ok_or_else(|| {
-                        format!("no discovered server is listed as {}; list the servers again", row + 1)
-                    })?,
-                    true,
-                ),
-            };
+        let listed = |listing: Option<Listing>, row: usize| {
+            listing
+                .filter(|(dir, _)| *dir == l.cwd())
+                .and_then(|(_, mut found)| (row < found.len()).then(|| found.swap_remove(row).entry))
+                .ok_or_else(|| {
+                    format!("no discovered server is listed as {}; list the servers again", row.saturating_add(1))
+                })
+        };
+        let (entry, imported) = match entry {
+            NewEntry::Typed(entry) => (entry, false),
+            NewEntry::Found(row) => (listed(l.mcp.last.borrow().clone(), row)?, true),
+            NewEntry::Previewed { preview, row } => (listed(l.mcp.previews.get(&preview), row)?, true),
+        };
         if imported {
-            store::add_import(level, &l.cwd(), &paths::profile_home(), &name, entry)
+            store::add_import(level, &l.cwd(), &l.profile_home, &name, entry)
         } else {
-            store::add(level, &l.cwd(), &paths::profile_home(), &name, entry)
+            store::add(level, &l.cwd(), &l.profile_home, &name, entry)
         }
     })
 }

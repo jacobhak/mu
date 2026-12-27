@@ -101,8 +101,51 @@ fn an_empty_home_has_no_gateway_or_runtime_to_probe() {
         deps.as_array().unwrap().iter().filter(|d| d["purpose"] == "gateway" && d["enabled"] == true).count(),
         0
     );
-    assert!(text(&mu(&dir, &["doctor"]).stdout).contains("no problems"));
     assert_eq!(fs::read_dir(&*dir).unwrap().count(), 0, "listing an empty home creates no files");
+}
+
+#[test]
+fn doctor_explains_why_mu_print_needs_a_model_in_an_empty_home() {
+    let dir = mu_testutil::tmp();
+    let out = mu(&dir, &["doctor"]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{}", text(&out.stderr));
+    assert!(!stdout.contains("no problems"), "{stdout}");
+    for want in ["No default model", "/roles @default", "mu --model provider/model -p"] {
+        assert!(stdout.contains(want), "{stdout}");
+    }
+
+    let out = mu(&dir, &["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let finding = report["findings"].as_array().unwrap().iter().find(|f| f["id"] == "default-model").unwrap();
+    assert_eq!(finding["severity"], "warning", "{report}");
+    assert!(finding["fix"].as_array().unwrap().iter().any(|f| f.as_str().unwrap().contains("/roles @default")));
+    assert_eq!(fs::read_dir(&*dir).unwrap().count(), 0, "doctor must not create files");
+
+    let deps = mu(&dir, &["dependencies", "check"]);
+    assert_eq!(deps.status.code(), Some(0));
+    assert_eq!(text(&deps.stdout), "no problems\n");
+    let print = mu(&dir, &["-p", "hello"]);
+    assert_eq!(print.status.code(), Some(1));
+    assert!(text(&print.stderr).contains("no model chosen"), "{}", text(&print.stderr));
+}
+
+#[test]
+fn doctor_uses_the_active_model_set_in_the_selected_profile() {
+    let dir = mu_testutil::tmp();
+    let models = "[sets.main]\ndefault = \"anthropic/claude-sonnet-5-5\"\n";
+    fs::write(dir.join("models.toml"), models).unwrap();
+    let out = mu(&dir, &["doctor"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("no problems"), "{}", text(&out.stdout));
+
+    let profile = dir.join("profiles/work");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("models.toml"), format!("set = \"other\"\n{models}[sets.other]\n")).unwrap();
+    let out = mu(&dir, &["--profile", "work", "doctor"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("No default model"), "{}", text(&out.stdout));
 }
 
 #[test]
@@ -123,10 +166,6 @@ fn the_only_installed_backend_is_the_gateway_without_a_config_file() {
 #[test]
 fn doctor_fails_for_a_chosen_gateway_that_is_not_installed() {
     let dir = mu_testutil::tmp();
-    let clean = mu(&dir, &["doctor"]);
-    assert!(clean.status.success(), "{}{}", text(&clean.stdout), text(&clean.stderr));
-    assert!(text(&clean.stdout).contains("no problems"));
-
     fs::write(dir.join("config.toml"), "[gateway]\nplugin = \"gateway-pi\"\n").unwrap();
     let out = mu(&dir, &["doctor", "--json"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));

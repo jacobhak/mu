@@ -18,6 +18,14 @@ fi
 required="RealHostUITests testChosenModelServesTheTurnAndSurvivesReconnect"
 if [[ ${1:-} == --core ]]; then
     shift
+elif [[ ${1:-} == --onboarding ]]; then
+    shift
+    required="OnboardingUITests testSessionOnlyChoiceClosesThePickerAndShowsReady"
+    if [[ ${MU_UITEST_SHOTS:-0} == 1 ]]; then
+        set -- OnboardingUITests "$@"
+    else
+        set -- "${required/ /\/}" "$@"
+    fi
 elif [[ ${1:-} == --lifecycle ]]; then
     shift
     required="LifecycleUITests testArchiveReadContinueAndAcceptTheOffer"

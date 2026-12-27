@@ -14,6 +14,7 @@ mod lifecycle;
 mod live_host;
 mod live_jobs;
 mod membership;
+mod onboarding;
 mod plans;
 mod presentations;
 mod schedule;

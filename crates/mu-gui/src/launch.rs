@@ -285,6 +285,12 @@ pub fn host_link(mu: &Mu) -> Link {
     Link::new(&mu.home, format!("cd {dir} && {} host --stdio", shell_quote(&mu.bin.to_string_lossy())), None)
 }
 
+/// The link to the host process of the remote `name`: `mu remote host NAME`, which pipes it over ssh.
+pub fn remote_host_link(mu: &Mu, name: &str) -> Link {
+    let line = format!("{} remote host {}", shell_quote(&mu.bin.to_string_lossy()), shell_quote(name));
+    Link::new(&mu.home, line, None)
+}
+
 /// The link that attaches to the agent `id`: a shell command that is a raw pipe to it.
 pub fn link_to(mu: &Mu, id: &str) -> Link {
     Link::to_agent(&mu.home, &mu.bin, id)

@@ -1,5 +1,7 @@
 # mu docs
 
+Start with [your first session](usage.md#your-first-session), then [open the same session from another device](remote.md#continue-the-same-session-from-another-device). On iPhone or iPad, you can [try the offline sample](../ios/README.md#try-it-without-a-mu-account) before [setting up an SSH host](../ios/README.md#set-up-a-host-for-ssh).
+
 - [Using mu](usage.md): command line, models and thinking, steering, `/copy`, images
 - [Reply picker](reply-picker.md): quote parts of a reply into your answer
 - [Key bindings](keys.md): every shortcut, and how to rebind it in `[keys]`

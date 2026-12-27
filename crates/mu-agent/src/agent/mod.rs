@@ -15,7 +15,7 @@ pub use render::Rendered;
 use state::{
     CompactionFlow, Costs, Mailbox, Memo, ModelChain, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox,
 };
-pub use state::{RunConfig, SystemPromptMode, SystemPromptOverride};
+pub use state::{RunConfig, SystemPromptMode, SystemPromptOverride, ThinkingSource};
 use std::cell::{Cell, RefCell};
 mod inbox;
 use inbox::{inbox_cmd, promote_queued, report_dropped, steer_now};
@@ -161,6 +161,7 @@ pub struct ModeState {
     prev_model: Option<String>,
     prev_chain: Option<ModelChain>,
     prev_thinking: Thinking,
+    prev_thinking_source: ThinkingSource,
     /// The model entered the mode itself (`enter_mode`), so it may carry on after a park.
     by_model: bool,
 }
@@ -490,6 +491,7 @@ impl Agent {
             model: ModelState {
                 model: i.model,
                 thinking: i.thinking,
+                thinking_source: i.run.thinking_source,
                 live_thinking: Rc::new(Cell::new(i.thinking)),
                 live_persistent: Default::default(),
                 pricing_checked: false,

@@ -87,10 +87,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 55: usage lines; persistent thinking capability on status, `role_table` and `model_rows`;
 /// local handoff; `Withdraw` and `Withdrawn`; request milestones and `RestartRequest`.
 /// 56: `model_rows` includes session picker exclusions; `set_model_excluded` edits one ID.
+/// 57: host onboarding readiness, first model default and runtime import previews.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 56;
+pub const WIRE: u32 = 57;
 
 pub const HANDOFF_WIRE: u32 = 55;
 pub const REQUEST_WIRE: u32 = 55;

@@ -13,8 +13,9 @@ use tokio::time::timeout;
 
 use crate::lifecycle::{HostLink, Via};
 use crate::{
-    CONNECT_TIMEOUT, Host, MobileClient, MobileError, failed, settings_accounts, settings_agent, settings_dependencies,
-    settings_mcp, settings_memory, settings_models, settings_permissions, settings_remotes, settings_web,
+    CONNECT_TIMEOUT, Host, MobileClient, MobileError, failed, onboarding, settings_accounts, settings_agent,
+    settings_dependencies, settings_mcp, settings_memory, settings_models, settings_permissions, settings_remotes,
+    settings_web,
 };
 
 /// The host calls Settings may make: start-up here, each screen group's own beside its typed wrapper. Nothing else
@@ -22,6 +23,7 @@ use crate::{
 const SAFE_CALLS: &[&str] = &[STARTUP];
 const GROUPS: &[&[&str]] = &[
     SAFE_CALLS,
+    onboarding::CALLS,
     settings_models::CALLS,
     settings_accounts::CALLS,
     settings_permissions::CALLS,

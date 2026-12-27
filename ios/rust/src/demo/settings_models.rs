@@ -10,8 +10,9 @@ use mu_base::models::split_level;
 use mu_base::roles;
 use mu_front::host::models::{
     DELETE_SET, EDIT_CUSTOM_ROLE_WITH_FAILOVER, EDIT_FAILOVER_THRESHOLD, EDIT_ROLE_WITH_FAILOVER,
-    EditCustomRoleWithFailover, EditRoleWithFailover, IMPORT_MODELS, IMPORT_OFFERS, Imported, NEW_SET, REFRESH_SOURCE,
-    REFRESH_SOURCES, RENAME_SET, ROLE_TABLE, Rename, RoleTable, SET_TABLE, SWITCH_SET, SetRow, SetTable, Switched,
+    EditCustomRoleWithFailover, EditRoleWithFailover, IMPORT_MODELS, IMPORT_OFFERS, ImportArgs, ImportOffersArgs,
+    Imported, NEW_SET, REFRESH_SOURCE, REFRESH_SOURCES, RENAME_SET, ROLE_TABLE, Rename, RoleTable, SET_TABLE,
+    SWITCH_SET, SetRow, SetTable, Switched,
 };
 use mu_front::host::startup::ImportOffer;
 use serde::Serialize;
@@ -22,6 +23,7 @@ use super::host_settings::Answered;
 
 const MODELS_PATH: &str = "/home/demo/.mu/models.toml";
 const MAIN: &str = "main";
+const PI_PREVIEW: &str = "sample-pi-preview";
 
 pub(super) struct Sample {
     active: String,
@@ -135,8 +137,11 @@ impl Sample {
             },
             DELETE_SET => done(body(args).and_then(|set: String| self.delete_set(&set))),
             RENAME_SET => done(body(args).and_then(|r: Rename| self.rename_set(&r.old, &r.new))),
-            IMPORT_OFFERS => reply(&self.offers()),
-            IMPORT_MODELS => match body::<Option<String>>(args).and_then(|source| self.import(source.as_deref())) {
+            IMPORT_OFFERS => match body::<Option<ImportOffersArgs>>(args) {
+                Ok(a) => reply(&self.offers(a.is_some_and(|a| a.include_runtimes))),
+                Err(e) => Answered::err(e),
+            },
+            IMPORT_MODELS => match body::<ImportArgs>(args).and_then(|a| self.import_args(a)) {
                 Ok(done) => reply(&done),
                 Err(e) => Answered::err(e),
             },
@@ -320,11 +325,24 @@ impl Sample {
         Ok(())
     }
 
-    fn offers(&self) -> Vec<ImportOffer> {
+    fn offers(&self, onboarding: bool) -> Vec<ImportOffer> {
         if !self.pi_offer {
             return Vec::new();
         }
-        vec![ImportOffer { source: "pi".into(), lines: pi_lines(), models_path: MODELS_PATH.into() }]
+        let preview = onboarding.then(|| PI_PREVIEW.into());
+        vec![ImportOffer { source: "pi".into(), lines: pi_lines(), models_path: MODELS_PATH.into(), preview }]
+    }
+
+    fn import_args(&mut self, args: ImportArgs) -> Result<Imported, String> {
+        match args {
+            ImportArgs::Source(source) => self.import(source.as_deref()),
+            ImportArgs::Previewed { source, preview } if source == "pi" && preview == PI_PREVIEW => {
+                self.import(Some(&source))
+            }
+            ImportArgs::Previewed { .. } => {
+                Err("these settings changed since they were shown; look at them again before copying".into())
+            }
+        }
     }
 
     fn import(&mut self, source: Option<&str>) -> Result<Imported, String> {
