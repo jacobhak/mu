@@ -35,6 +35,7 @@ fn listing() -> Listing {
         state,
         project: "~/code/private/mu".into(),
         started,
+        began: started,
         waiting_since: None,
         archived,
         dormant: archived,

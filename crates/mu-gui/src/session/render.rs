@@ -68,6 +68,7 @@ impl SessionView {
         self.transcript.job_folds.clear();
         self.transcript.hover = None;
         self.transcript.scroll_anchor = None;
+        self.transcript.turn_overflows = None;
         *self.transcript.live.borrow_mut() = None;
         self.transcript.wanted.borrow_mut().clear();
         self.transcript.presented.reset();
@@ -78,6 +79,7 @@ impl SessionView {
 
     pub(super) fn fold_row(&mut self, row: RowId, open: bool) {
         transcript::set_open(&mut self.agent, &mut self.transcript, row, open);
+        self.transcript.turn_overflows = None;
         self.sync_units();
     }
 
@@ -119,9 +121,9 @@ impl SessionView {
         let jobs = self.visible_live_job_rows();
         let turn = (jobs > 0)
             .then(|| {
-                let start = self.unit_keys.iter().rposition(UnitKey::is_prompt)?;
+                let start = self.unit_keys.iter().rposition(UnitKey::is_turn_start)?;
                 let end = self.unit_keys.iter().rposition(|k| !k.is_live_job())?;
-                Some((start, end))
+                Some((start, end, self.unit_keys[start].row()))
             })
             .flatten();
         let edges = Rc::new(std::cell::Cell::new((None, None)));
@@ -130,7 +132,9 @@ impl SessionView {
             self.list.clone(),
             cx.processor(move |this, ix: usize, window, cx| {
                 let unit = this.render_unit(ix, window, cx);
-                let Some((start, end)) = turn.filter(|(start, end)| ix == *start || ix == *end) else { return unit };
+                let Some((start, end, _)) = turn.filter(|(start, end, _)| ix == *start || ix == *end) else {
+                    return unit;
+                };
                 let measured = measured.clone();
                 let probe = gpui::canvas(
                     move |bounds, _, _| {
@@ -159,26 +163,60 @@ impl SessionView {
         // the pane, not this view: once laid out, a reader who left or reached the end changes what the window holds.
         let (state, browsing, weak) = (self.list.clone(), self.agent.browsing(), cx.weak_entity());
         let current = self.transcript.job_layout;
+        let overflows = self.transcript.turn_overflows;
+        let depth = self.transcript.depth;
         let settle = gpui::canvas(
             move |_, window, cx| {
                 let (top, bottom) = edges.take();
                 if jobs > 0 && state.is_following_tail() {
                     let zoom = crate::zoom::factor(window);
                     let size = state.viewport_bounds().size;
+                    let width = f32::from(size.width) / zoom;
                     let height = f32::from(size.height) / zoom;
-                    let used = match (turn, top, bottom) {
-                        (None, _, _) => 0.,
-                        (_, Some(a), Some(b)) => f32::from(b - a) / zoom,
-                        _ => height,
+                    let usable = (height - 2.0 * metrics::PAD).max(0.0);
+                    let (layout, next_overflows) = match (turn, top, bottom) {
+                        (None, _, _) => (transcript::JobLayout::fit(width, height, 0., jobs), None),
+                        (Some((_, _, start)), Some(a), Some(b)) => {
+                            let used = f32::from(b - a) / zoom;
+                            if used >= usable {
+                                (
+                                    transcript::JobLayout::fit_overflow(width, height, jobs),
+                                    Some(transcript::TurnOverflow { start, width, height, depth }),
+                                )
+                            } else {
+                                (transcript::JobLayout::fit(width, height, used, jobs), None)
+                            }
+                        }
+                        (Some((_, _, start)), _, _) => {
+                            let cached = overflows.filter(|o| {
+                                o.start == start
+                                    && o.depth == depth
+                                    && width <= o.width + 1.0
+                                    && height <= o.height + 1.0
+                            });
+                            if let Some(kept) = cached {
+                                (transcript::JobLayout::fit_overflow(width, height, jobs), Some(kept))
+                            } else if current == transcript::JobLayout::Count {
+                                (
+                                    transcript::JobLayout::fit_overflow(width, height, jobs),
+                                    Some(transcript::TurnOverflow { start, width, height, depth }),
+                                )
+                            } else {
+                                (transcript::JobLayout::fit(width, height, height, jobs), None)
+                            }
+                        }
                     };
-                    let layout = transcript::JobLayout::fit(f32::from(size.width) / zoom, height, used, jobs);
-                    if layout != current {
+                    if layout != current || next_overflows != overflows {
                         let weak = weak.clone();
                         window.defer(cx, move |_, cx| {
                             ux::gone::update(&weak, cx, |this, cx| {
+                                let changed = this.transcript.job_layout != layout;
                                 this.transcript.job_layout = layout;
-                                this.sync_units();
-                                cx.notify();
+                                this.transcript.turn_overflows = next_overflows;
+                                if changed {
+                                    this.sync_units();
+                                    cx.notify();
+                                }
                             });
                         });
                     }

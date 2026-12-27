@@ -257,6 +257,7 @@ fn row(
         state,
         project: project.into(),
         started,
+        began: started,
         waiting_since: None,
         archived: false,
         dormant: false,

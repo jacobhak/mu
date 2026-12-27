@@ -409,6 +409,7 @@ fn dormant_rows(roster: &Roster, home: &str, now: i64) -> Vec<Row> {
             state: state_of(s.group == Group::NeedsYou, s.group == Group::Working, None),
             project: project(&s.cwd, home),
             started: s.modified,
+            began: s.modified,
             waiting_since: None,
             archived: s.group == Group::Archived,
             dormant: true,
@@ -485,6 +486,7 @@ pub fn rows(
             state: state_of(waiting, running, None),
             project: project(&a.cwd, home),
             started: active,
+            began: a.started,
             waiting_since: tile.and_then(|t| t.waiting_since).or(facts.waiting_since),
         }
     });
@@ -517,6 +519,7 @@ pub fn rows(
             project: project(&cwd, home),
             host,
             started: active,
+            began: started,
             waiting_since: None,
         }
     });
@@ -767,9 +770,12 @@ mod tests {
         };
         let got = rows(&roster, |_| AgentStatus::default(), &HashMap::new(), "/home/me", 5_060);
         let busy = got.iter().find(|r| r.key == "busy").unwrap();
-        assert_eq!((busy.started, busy.ran.as_str(), busy.title.as_str()), (5_000, "1m", "Fix the build"));
+        assert_eq!(
+            (busy.started, busy.began, busy.ran.as_str(), busy.title.as_str()),
+            (5_000, 1_000, "1m", "Fix the build")
+        );
         let quiet = got.iter().find(|r| r.key == "quiet").unwrap();
-        assert_eq!(quiet.started, 1_000, "no session file seen: the start time");
+        assert_eq!((quiet.started, quiet.began), (1_000, 1_000), "no session file seen: the start time");
     }
 
     fn stored(id: &str, title: &str, modified: i64, group: Group) -> SessionRow {

@@ -37,6 +37,8 @@ pub struct Row {
     pub project: String,
     /// Unix seconds of the session's last activity; the list is newest first.
     pub started: i64,
+    /// Unix seconds when the agent started; keeps the Working section stable as files update.
+    pub began: i64,
     /// When a request began to wait on the user.
     pub waiting_since: Option<Instant>,
     /// A session that ended: `key` names its file. Opening it resumes it in a new agent.
@@ -233,6 +235,7 @@ impl Listing {
                         }
                     }
                 }
+                working.sort_by(|a, b| b.began.cmp(&a.began).then_with(|| a.key.cmp(&b.key)));
                 let sections = [
                     ("state:needs_you", "Needs you", HeadKind::NeedsYou, needs_you, false),
                     ("state:idle", "Idle", HeadKind::Idle, idle, false),
@@ -1361,6 +1364,7 @@ mod tests {
             state,
             project: project.into(),
             started,
+            began: started,
             waiting_since: None,
             archived: false,
             dormant: false,
@@ -1561,6 +1565,20 @@ mod tests {
             row("wait-new", "/p", AgentState::NeedsYou, 70),
         ]);
         assert_eq!(keys(&l.shown("")), ["wait-new", "wait-old", "idle-new", "idle-old", "run-new", "run-old"]);
+    }
+
+    #[test]
+    fn working_section_keeps_order_when_last_activity_changes() {
+        let mut earlier = row("earlier", "/p", AgentState::Running, 100);
+        earlier.began = 10;
+        let mut later = row("later", "/p", AgentState::Running, 200);
+        later.began = 50;
+        let before = Listing::of(vec![earlier.clone(), later.clone()]);
+        assert_eq!(keys(&before.shown("")), ["later", "earlier"]);
+
+        earlier.started = 900;
+        let after = Listing::of(vec![earlier, later]);
+        assert_eq!(keys(&after.shown("")), ["later", "earlier"]);
     }
 
     #[test]

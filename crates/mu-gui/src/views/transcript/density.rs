@@ -47,6 +47,13 @@ impl JobLayout {
             Self::Count
         }
     }
+
+    /// Layout when the current turn alone is taller than the viewport: reserve most of it for the
+    /// turn's tail so live jobs stay visible in tall tiles instead of collapsing straight to `Count`.
+    pub fn fit_overflow(width: f32, height: f32, count: usize) -> Self {
+        let usable = (height - 2.0 * metrics::PAD).max(0.0);
+        Self::fit(width, height, usable * 0.65, count)
+    }
 }
 
 pub(super) fn compact(

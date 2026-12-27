@@ -87,6 +87,14 @@ pub enum Touch {
     Row(RowId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TurnOverflow {
+    pub start: Option<RowId>,
+    pub width: f32,
+    pub height: f32,
+    pub depth: FoldDepth,
+}
+
 /// What the caller does with the pointer's touches.
 pub type Pointer = Rc<dyn Fn(Touch, &mut Window, &mut App)>;
 
@@ -106,6 +114,8 @@ pub struct TranscriptState {
     /// Explicit expand/collapse overrides for live background job cards by job name.
     pub job_folds: HashMap<String, bool>,
     pub job_layout: JobLayout,
+    /// Cached proof that the current turn alone overflowed the viewport at this size and fold depth.
+    pub(crate) turn_overflows: Option<TurnOverflow>,
     /// The blocks the pointer selected, in the selected-text tint.
     pub selected: Rc<HashSet<RowId>>,
     /// Character/word selection inside one block (drawn inline instead of tinting the whole block).
@@ -227,6 +237,7 @@ pub struct UnitKey {
     presented_revision: u64,
     row: Option<RowId>,
     prompt: bool,
+    turn_start: bool,
     own: Rc<[BlockId]>,
     sources: Rc<[BlockId]>,
     ancestors: Rc<[RowId]>,
@@ -253,6 +264,9 @@ enum What {
 impl UnitKey {
     pub fn is_prompt(&self) -> bool {
         self.prompt
+    }
+    pub fn is_turn_start(&self) -> bool {
+        self.turn_start
     }
     pub fn is_live_job(&self) -> bool {
         matches!(self.what, What::Job(_) | What::JobGroup(_) | What::Chips(_))
