@@ -23,6 +23,8 @@ pub fn scenes() -> Vec<Scene> {
     vec![
         scene("agents, as a tile", W, true, tile),
         scene("agents, in a bar", NARROW, true, bar),
+        scene("agents, in a bar, pointer on an idle row", NARROW, true, bar_hover),
+        scene("agents, as a tile, pointer on a working row", W, false, tile_hover),
         scene("agents, in a bar, grouped", NARROW, false, bar_grouped),
         scene("agents, in a bar, grouped, folded and cut, numbers held", NARROW, true, bar_shaped),
         scene("agents, find", W, false, find),
@@ -314,6 +316,23 @@ fn bar(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     draw(t, false, &State { at: 3, ..State::default() })
 }
 
+/// The list with the pointer on its first row in `state`, which shows the row's Archive button.
+fn hovered(t: &Theme, wide: bool, state: AgentState) -> AnyElement {
+    let l = listing();
+    let key = l.shown("").into_iter().find(|r| r.state == state).map(|r| r.key.clone());
+    let noop: agents::OnArchive = std::rc::Rc::new(|_, _, _| {});
+    let extras = agents::Extras { archive: Some(&noop), hovered: key.as_deref(), ..Default::default() };
+    agents::view(&ctx(t), wide, &l, &State::default(), None, None, &extras)
+}
+
+fn bar_hover(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    hovered(t, false, AgentState::Idle)
+}
+
+fn tile_hover(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    hovered(t, true, AgentState::Running)
+}
+
 fn bar_grouped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     let mut l = listing();
     l.shape.group = mu_base::config::AgentGroup::Project;
@@ -329,7 +348,7 @@ fn bar_shaped(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
     l.shape.project_rows = 3;
     let numbers: Vec<String> = l.shown("").into_iter().map(|r| r.key.clone()).take(9).collect();
     let noop: agents::OnHead = std::rc::Rc::new(|_, _, _| {});
-    let extras = agents::Extras { head: Some(&noop), numbers: &numbers, archive: None };
+    let extras = agents::Extras { head: Some(&noop), numbers: &numbers, ..Default::default() };
     agents::view(&ctx(t), false, &l, &State::default(), None, None, &extras)
 }
 
@@ -347,7 +366,7 @@ fn with_updates(running: bool) -> Listing {
 
 fn draw_updates(t: &Theme, wide: bool, running: bool) -> AnyElement {
     let noop: agents::OnHead = std::rc::Rc::new(|_, _, _| {});
-    let extras = agents::Extras { head: Some(&noop), numbers: &[], archive: None };
+    let extras = agents::Extras { head: Some(&noop), numbers: &[], ..Default::default() };
     agents::view(&ctx(t), wide, &with_updates(running), &State::default(), None, None, &extras)
 }
 

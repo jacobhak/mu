@@ -300,3 +300,24 @@ fn a_working_session_is_archived_when_it_finishes_unless_cancelled(cx: &mut Test
     assert_eq!(app.shell.read_with(&app.vcx, |s, _| s.session_views().len()), 1, "it was not filed by a press here");
     app.wait_for("the tile to say so", |app| app.bounds("strip-unarchive").is_some());
 }
+
+#[gpui::test]
+fn the_pointer_on_a_row_shows_its_archive_button_which_files_the_session(cx: &mut TestAppContext) {
+    let env = Env::new("[gui]\nagent_list = \"live\"\n", model());
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send_first_turn(&mut app, &view);
+    let id = env.agents().remove(0).id;
+    wait_for_listed(&mut app, &id, Group::Idle);
+    app.wait_for("the row", |app| app.bounds("agent-row-0").is_some());
+    assert!(app.bounds("row-archive-0").is_none(), "the button shows only under the pointer");
+
+    let row = app.bounds("agent-row-0").unwrap();
+    app.vcx.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
+    app.wait_for("the Archive button", |app| app.bounds("row-archive-0").is_some());
+    let button = app.bounds("row-archive-0").unwrap();
+    assert!(row.contains(&button.origin) && button.right() <= row.right(), "inside its row: {button:?} in {row:?}");
+
+    app.click("row-archive-0");
+    wait_for_group(&mut app, &env, &id, Group::Archived);
+}

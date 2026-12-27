@@ -12,12 +12,10 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Window, div};
 use mu_base::events::{AgentEvent, GitInfo, StatusSnapshot};
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, PermissionMode};
-use mu_base::request::{RequestUpdate, STALL_AFTER};
 use mu_base::wire::WireMismatch;
-use mu_front::agent_view::AgentView;
 use mu_front::keymap::Keymap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub fn scenes() -> Vec<Scene> {
@@ -47,15 +45,6 @@ pub fn scenes() -> Vec<Scene> {
             height: 600.0,
             light: false,
             build: prompt_taken_back,
-        },
-        Scene { area: "Session", name: "request waiting", width: 960.0, height: 600.0, light: false, build: stalled },
-        Scene {
-            area: "Session",
-            name: "request waiting, narrow",
-            width: 360.0,
-            height: 520.0,
-            light: true,
-            build: stalled,
         },
         Scene { area: "Session", name: "approval waiting", width: 960.0, height: 600.0, light: false, build: approval },
         Scene {
@@ -226,10 +215,7 @@ pub(super) fn status() -> StatusSnapshot {
 
 /// A tile shown the `events`, drawn in the palette `t`, with the window's focus and no timers.
 fn tile(t: &Theme, window: &mut Window, cx: &mut App, events: Vec<AgentEvent>) -> AnyElement {
-    tile_with(t, window, cx, fixtures::view(Vec::new()), events)
-}
-
-fn tile_with(t: &Theme, window: &mut Window, cx: &mut App, agent: AgentView, events: Vec<AgentEvent>) -> AnyElement {
+    let agent = fixtures::view(Vec::new());
     let t = t.clone();
     // Made once: a scene is drawn again until it settles, and a new view each time would never settle.
     let view = window.use_keyed_state("scene-tile", cx, move |window, cx| {
@@ -316,20 +302,6 @@ fn prompt_taken_back(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement
         AgentEvent::QueuePopped(draft.into()),
     ]);
     tile(t, window, cx, events)
-}
-
-fn stalled(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
-    let model = status();
-    let sent = Instant::now() - STALL_AFTER - Duration::from_secs(8);
-    let mut agent = fixtures::view([AgentEvent::UserPrompt {
-        text: "Find the reconnect handler and explain which session state it preserves after a lost connection.".into(),
-        images: Vec::new(),
-        command: None,
-    }]);
-    agent.on_event_at(AgentEvent::TurnStart, sent - Duration::from_secs(1));
-    agent.on_event_at(AgentEvent::Request(RequestUpdate::Sent { model: model.model_id.clone() }), sent);
-    agent.on_event_at(AgentEvent::Request(RequestUpdate::Headers { status: 200 }), sent + Duration::from_secs(2));
-    tile_with(t, window, cx, agent, vec![AgentEvent::Status(model)])
 }
 
 fn approval(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {

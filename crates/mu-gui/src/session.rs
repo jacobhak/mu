@@ -2009,7 +2009,7 @@ impl SessionView {
                 self.send(Command::Retry);
             }
             ("debug", false) if arg == "request" => {
-                let report = self.agent.request.toggle_follow(Instant::now());
+                let report = self.agent.request.report(Instant::now());
                 self.notice(&report);
             }
             ("debug", _) => self.notice("Usage: /debug request"),

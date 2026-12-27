@@ -1,7 +1,7 @@
 import XCTest
 
 final class RealHostUITests: XCTestCase {
-    func testStalledRequestCanBeRestartedFromTheComposer() throws {
+    func testRunningRequestCanBeRestartedFromTheKeyboard() throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
         guard let host = env["MU_REAL_HOST"], let agent = host.split(separator: " ").last else {
@@ -10,7 +10,6 @@ final class RealHostUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["MU_REAL_HOST"] = host
         app.launchEnvironment["MU_SIM_IDENTITY"] = try XCTUnwrap(env["MU_SIM_IDENTITY"])
-        app.launchEnvironment["MU_TEST_STALL_AFTER_MS"] = "6000"
         app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
         app.launch()
         app.buttons["connect"].tap()
@@ -32,29 +31,20 @@ final class RealHostUITests: XCTestCase {
         XCTAssertTrue(stop.waitForExistence(timeout: 10))
         transcript.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
-        let retry = app.buttons["retry"]
-        XCTAssertFalse(retry.waitForExistence(timeout: 1.5), "Abort & Retry must stay hidden before the request stalls")
+        XCTAssertFalse(app.buttons["retry"].exists)
         shot("request-01-working")
-        let status = app.staticTexts["sessionStatus"]
-        let stalled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS 'waiting for a response'"), object: status)
-        XCTAssertEqual(XCTWaiter.wait(for: [stalled], timeout: 30), .completed)
-        XCTAssertTrue(retry.wait(for: \.label, toEqual: "Abort & Retry", timeout: 5))
-        XCTAssertTrue(retry.isHittable)
-        shot("request-02-stalled")
         input.tap()
         input.typeText("Include the conflict resolution steps.")
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertTrue(retry.isHittable)
-        shot("request-03-keyboard")
-        retry.tap()
+        shot("request-02-draft")
+        app.typeKey("y", modifierFlags: [.command, .shift])
         XCTAssertTrue(shown("The sync checklist is ready to review.").waitForExistence(timeout: 20))
         XCTAssertTrue(shown("Request: 1 retry").waitForExistence(timeout: 10))
-        XCTAssertTrue(retry.waitForNonExistence(timeout: 10))
         XCTAssertEqual(input.value as? String, "Include the conflict resolution steps.")
         let prompts = transcript.textViews.matching(identifier: "sentPrompt")
             .matching(NSPredicate(format: "value CONTAINS %@", prompt))
         XCTAssertEqual(prompts.count, 1)
-        shot("request-04-settled")
+        shot("request-03-settled")
     }
 
     func testChosenModelServesTheTurnAndSurvivesReconnect() throws {

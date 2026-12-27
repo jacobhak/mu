@@ -4,6 +4,7 @@
 
 use super::{Scene, fixtures};
 use crate::bridge::SessionOut;
+use crate::decorations::Csd;
 use crate::session::SessionView;
 use crate::shell::{SessionKey, Shell, ViewKind};
 use crate::theme::Theme;
@@ -33,6 +34,22 @@ pub fn scenes() -> Vec<Scene> {
         Scene { area: "Shell", name: "tabs and a request", width: 1100.0, height: 640.0, light: false, build: tabs },
         Scene { area: "Shell", name: "zoomed tile", width: 960.0, height: 600.0, light: false, build: zoomed },
         Scene { area: "Shell", name: "narrow window", width: 520.0, height: 420.0, light: false, build: narrow },
+        Scene {
+            area: "Shell",
+            name: "Linux window controls",
+            width: 960.0,
+            height: 600.0,
+            light: false,
+            build: linux_controls,
+        },
+        Scene {
+            area: "Shell",
+            name: "Linux controls on the left",
+            width: 960.0,
+            height: 600.0,
+            light: false,
+            build: linux_left,
+        },
     ]
 }
 
@@ -41,11 +58,13 @@ struct Sessions<'a> {
     t: &'a Theme,
     /// What each session is shown, by key: the views are made with the shell, once.
     shown: Vec<Vec<AgentEvent>>,
+    /// Client-side decorations to draw, as a Linux desktop without server-side ones leaves to the app.
+    csd: Option<Csd>,
 }
 
 impl<'a> Sessions<'a> {
     fn new(t: &'a Theme) -> Self {
-        Self { t, shown: Vec::new() }
+        Self { t, shown: Vec::new(), csd: None }
     }
 
     /// A session that has been shown `events`, with no timers so the scene settles.
@@ -57,7 +76,7 @@ impl<'a> Sessions<'a> {
     /// The shell over `tabs`, which the scene opens on. Made once: a scene is drawn again until it settles, and a new
     /// shell with new sessions each time would never settle.
     fn shell(self, tabs: Vec<Tab>, window: &mut Window, cx: &mut App) -> AnyElement {
-        let (km, t, shown) = (Rc::new(Keymap::defaults()), self.t.clone(), self.shown);
+        let (km, t, shown, csd) = (Rc::new(Keymap::defaults()), self.t.clone(), self.shown, self.csd);
         let shell = window.use_keyed_state("scene-shell", cx, move |window, cx| {
             let mut map: BTreeMap<SessionKey, Entity<SessionView>> = BTreeMap::new();
             for (i, events) in shown.into_iter().enumerate() {
@@ -75,6 +94,7 @@ impl<'a> Sessions<'a> {
             }
             let mut shell = Shell::scene(km, t, map, tabs, window, cx);
             shell.scene_rows(super::agents::listing(), cx);
+            shell.scene_csd = csd;
             shell
         });
         div().size_full().child(shell).into_any_element()
@@ -194,6 +214,23 @@ fn zoomed(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
     let mut tab = pair(a, b);
     tab.toggle_zoom();
     s.shell(vec![tab], window, cx)
+}
+
+fn linux_controls(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let mut s = Sessions::new(t);
+    s.csd = Some(Csd::floating());
+    let a = s.add(turn(REPLY), window, cx);
+    let tab = with_bar(Tab::new(ViewKind::Session(a)), Side::Left, Bar::one(ViewKind::Agents), None);
+    s.shell(vec![tab], window, cx)
+}
+
+fn linux_left(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    use gpui::{WindowButton, WindowButtonLayout};
+    let mut s = Sessions::new(t);
+    let left = [Some(WindowButton::Close), Some(WindowButton::Minimize), Some(WindowButton::Maximize)];
+    s.csd = Some(Csd { layout: WindowButtonLayout { left, right: [None; 3] }, ..Csd::floating() });
+    let a = s.add(turn(REPLY), window, cx);
+    s.shell(vec![Tab::new(ViewKind::Session(a))], window, cx)
 }
 
 fn narrow(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {

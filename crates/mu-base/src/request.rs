@@ -1,13 +1,11 @@
-//! Model request milestones drive live stall status, reply notes and `/debug request`.
+//! Model request milestones drive reply notes and `/debug request`.
 
 use crate::events::{AgentEvent, wait_text};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-/// No progress for this long shows the request's phase.
-pub const STALL_AFTER: Duration = Duration::from_secs(20);
-/// A first token or a silence at least this long is noted on the reply.
-pub const NOTE_AFTER: Duration = Duration::from_secs(60);
+/// A silence this long is reported as `no data` rather than `receiving`.
+const STALL_AFTER: Duration = Duration::from_secs(20);
 /// The retry reason of a request the user aborted and resent.
 const RESTARTED: &str = "restarted by you";
 
@@ -37,7 +35,6 @@ pub struct RequestTrace {
     headers: Option<(Instant, u16)>,
     first_data: Option<Instant>,
     last_data: Option<Instant>,
-    first_token: Option<Duration>,
     longest_silence: Duration,
     retries: u32,
     last_retry: String,
@@ -53,7 +50,6 @@ impl RequestTrace {
             headers: None,
             first_data: None,
             last_data: None,
-            first_token: None,
             longest_silence: Duration::ZERO,
             retries: 0,
             last_retry: String::new(),
@@ -75,7 +71,6 @@ impl RequestTrace {
             self.longest_silence = self.longest_silence.max(now.saturating_duration_since(last));
         } else {
             self.first_data = Some(now);
-            self.first_token.get_or_insert(now.saturating_duration_since(self.started));
         }
         self.last_data = Some(now);
     }
@@ -108,54 +103,25 @@ impl RequestTrace {
         }
     }
 
-    /// Since when nothing of the reply has arrived.
-    fn quiet_since(&self) -> Instant {
-        self.last_data.unwrap_or(self.attempt)
-    }
-
     /// Where a live attempt stands.
-    fn phase(&self, now: Instant, stall_after: Duration) -> String {
+    fn phase(&self, now: Instant) -> String {
         let since = |t: Instant| wait_text(now.saturating_duration_since(t));
         if now < self.attempt {
             return format!("retrying in {}", wait_text(self.attempt - now));
         }
         let attempt = if self.retries > 0 { format!("attempt {} · ", self.retries + 1) } else { String::new() };
         match (self.last_data, self.headers) {
-            (Some(last), _) if now.saturating_duration_since(last) >= stall_after => format!("no data {}", since(last)),
+            (Some(last), _) if now.saturating_duration_since(last) >= STALL_AFTER => format!("no data {}", since(last)),
             (Some(_), _) => "receiving".into(),
             (None, Some((at, status))) => format!("{attempt}{status} · waiting for the first event {}", since(at)),
             (None, None) => format!("{attempt}waiting for a response {}", since(self.attempt)),
         }
     }
 
-    /// The line to show while the request is live: once it has made no progress for
-    /// [`STALL_AFTER`], or at once when `follow`ed. A retry wait has its own countdown.
-    pub fn line(&self, now: Instant, follow: bool) -> Option<String> {
-        self.line_with_stall_after(now, follow, STALL_AFTER)
-    }
-
-    /// Like [`Self::line`], with an explicit silence threshold.
-    pub fn line_with_stall_after(&self, now: Instant, follow: bool, stall_after: Duration) -> Option<String> {
-        if self.ended.is_some() || (!follow && now.saturating_duration_since(self.quiet_since()) < stall_after) {
-            return None;
-        }
-        Some(format!("{} · {}", self.model, self.phase(now, stall_after)))
-    }
-
-    /// What a finished reply keeps: retries, a slow first token and a long silence.
+    /// What a finished reply keeps: its retries.
     pub fn note(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if self.retries > 0 {
-            let noun = if self.retries == 1 { "retry" } else { "retries" };
-            parts.push(format!("{} {noun} ({})", self.retries, self.last_retry));
-        }
-        if let Some(t) = self.first_token.filter(|t| *t >= NOTE_AFTER) {
-            parts.push(format!("first token after {}", wait_text(t)));
-        }
-        if self.longest_silence >= NOTE_AFTER {
-            parts.push(format!("stream silent {}", wait_text(self.longest_silence)));
-        }
-        (!parts.is_empty()).then(|| format!("Request: {}", parts.join(" · ")))
+        let noun = if self.retries == 1 { "retry" } else { "retries" };
+        (self.retries > 0).then(|| format!("Request: {} {noun} ({})", self.retries, self.last_retry))
     }
 
     /// The latest attempt's phase and timings, plus retry totals, for `/debug request`.
@@ -163,7 +129,7 @@ impl RequestTrace {
         let after = |t: Instant| wait_text(t.saturating_duration_since(self.started));
         let phase = match self.ended {
             Some(end) => format!("ended {} ago", wait_text(now.saturating_duration_since(end))),
-            None => self.phase(now, STALL_AFTER),
+            None => self.phase(now),
         };
         let mut out = vec![
             format!("{} · {phase}", self.model),
@@ -184,11 +150,10 @@ impl RequestTrace {
     }
 }
 
-/// The latest request of a session as its events report it, and whether `/debug request` follows it.
+/// The latest request of a session as its events report it.
 #[derive(Clone, Debug, Default)]
 pub struct RequestWatch {
     pub trace: Option<RequestTrace>,
-    follow: bool,
 }
 
 impl RequestWatch {
@@ -212,24 +177,9 @@ impl RequestWatch {
         }
     }
 
-    /// See [`RequestTrace::line`].
-    pub fn line(&self, now: Instant) -> Option<String> {
-        self.trace.as_ref()?.line(now, self.follow)
-    }
-
-    /// See [`RequestTrace::line_with_stall_after`].
-    pub fn line_with_stall_after(&self, now: Instant, stall_after: Duration) -> Option<String> {
-        self.trace.as_ref()?.line_with_stall_after(now, self.follow, stall_after)
-    }
-
-    /// `/debug request`: turns following on or off and says where the latest request stands.
-    pub fn toggle_follow(&mut self, now: Instant) -> String {
-        self.follow = !self.follow;
-        if !self.follow {
-            return "Stopped following requests".into();
-        }
-        let latest = self.trace.as_ref().map_or_else(|| "No request yet".into(), |t| t.report(now));
-        format!("Following requests (/debug request again to stop)\n{latest}")
+    /// `/debug request`: where the latest request stands.
+    pub fn report(&self, now: Instant) -> String {
+        self.trace.as_ref().map_or_else(|| "No request yet".into(), |t| t.report(now))
     }
 }
 
@@ -241,61 +191,56 @@ mod tests {
         t + Duration::from_secs(s)
     }
 
-    #[test]
-    fn the_line_appears_after_20s_without_progress_and_names_the_phase() {
-        let t = Instant::now();
-        let mut r = RequestTrace::new("m", t);
-        assert_eq!(r.line(at(t, 19), false), None);
-        assert_eq!(r.line(at(t, 20), false).unwrap(), "m · waiting for a response 20s");
-        r.headers(200, at(t, 25));
-        assert_eq!(r.line(at(t, 30), false).unwrap(), "m · 200 · waiting for the first event 5s");
-        r.data(at(t, 31));
-        assert_eq!(r.line(at(t, 50), false), None, "data resets the clock");
-        assert_eq!(r.line(at(t, 51), false).unwrap(), "m · no data 20s");
-        r.end(at(t, 52));
-        assert_eq!(r.line(at(t, 99), false), None);
+    fn headline(r: &RequestTrace, now: Instant) -> String {
+        r.report(now).lines().next().unwrap().to_owned()
     }
 
     #[test]
-    fn a_retry_wait_is_not_a_stall_and_the_next_attempt_is_numbered() {
+    fn the_report_names_the_phase() {
+        let t = Instant::now();
+        let mut r = RequestTrace::new("m", t);
+        assert_eq!(headline(&r, at(t, 20)), "m · waiting for a response 20s");
+        r.headers(200, at(t, 25));
+        assert_eq!(headline(&r, at(t, 30)), "m · 200 · waiting for the first event 5s");
+        r.data(at(t, 31));
+        assert_eq!(headline(&r, at(t, 50)), "m · receiving");
+        assert_eq!(headline(&r, at(t, 51)), "m · no data 20s");
+        r.end(at(t, 52));
+        assert_eq!(headline(&r, at(t, 99)), "m · ended 47s ago");
+    }
+
+    #[test]
+    fn the_report_counts_down_a_retry_wait_and_numbers_the_next_attempt() {
         let t = Instant::now();
         let mut r = RequestTrace::new("m", t);
         r.retry("429", Duration::from_secs(60), at(t, 1));
-        assert_eq!(r.line(at(t, 50), false), None);
-        assert_eq!(r.line(at(t, 81), false).unwrap(), "m · attempt 2 · waiting for a response 20s");
+        assert_eq!(headline(&r, at(t, 50)), "m · retrying in 11s");
+        assert_eq!(headline(&r, at(t, 81)), "m · attempt 2 · waiting for a response 20s");
     }
 
     #[test]
-    fn a_reply_that_stalled_or_retried_keeps_a_note() {
+    fn only_a_retried_reply_keeps_a_note() {
         let t = Instant::now();
-        let mut quick = RequestTrace::new("m", t);
-        quick.data(at(t, 5));
-        quick.end(at(t, 30));
-        assert_eq!(quick.note(), None);
         let mut slow = RequestTrace::new("m", t);
-        slow.restarted(at(t, 30));
         slow.data(at(t, 95));
         slow.data(at(t, 165));
         slow.end(at(t, 170));
-        assert_eq!(
-            slow.note().unwrap(),
-            "Request: 1 retry (restarted by you) · first token after 1m 35s · stream silent 1m 10s"
-        );
+        assert_eq!(slow.note(), None);
+        let mut retried = RequestTrace::new("m", t);
+        retried.restarted(at(t, 30));
+        retried.end(at(t, 40));
+        assert_eq!(retried.note().unwrap(), "Request: 1 retry (restarted by you)");
     }
 
     #[test]
-    fn following_shows_the_line_at_once_and_reports_the_last_request() {
+    fn the_watch_reports_the_last_request() {
         let t = Instant::now();
         let mut w = RequestWatch::default();
-        assert!(w.toggle_follow(t).ends_with("No request yet"));
+        assert_eq!(w.report(t), "No request yet");
         w.on_event(&AgentEvent::Request(RequestUpdate::Sent { model: "m".into() }), t);
-        assert_eq!(w.line(at(t, 1)).unwrap(), "m · waiting for a response 1s");
         w.on_event(&AgentEvent::Text("hi".into()), at(t, 2));
-        assert_eq!(w.line(at(t, 3)).unwrap(), "m · receiving");
         w.on_event(&AgentEvent::Request(RequestUpdate::Ended), at(t, 4));
-        assert_eq!(w.line(at(t, 90)), None);
-        assert_eq!(w.toggle_follow(at(t, 5)), "Stopped following requests");
-        let report = w.toggle_follow(at(t, 10));
+        let report = w.report(at(t, 10));
         assert!(report.contains("m · ended 6s ago") && report.contains("first data after 2s"), "{report}");
     }
 }

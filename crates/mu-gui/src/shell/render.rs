@@ -1,6 +1,7 @@
 //! How the shell draws: the tile tree with its dividers, the bars, the tab bar, the status bar, and the layers over
 //! the window (the palette, the setup panel, the floating panel).
 use super::*;
+use crate::decorations::{self, Csd};
 use crate::ux::press;
 use crate::views::composer::{usage_facts, usage_row};
 use crate::zoom::pt;
@@ -125,6 +126,11 @@ impl Shell {
     fn drag_to(&mut self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let Some(drag) = &self.drag else { return };
         let (path, axis, b) = match drag {
+            Drag::Window => {
+                self.drag = None;
+                window.start_window_move();
+                return;
+            }
             Drag::LeftBar { start_x, width } | Drag::RightBar { start_x, width } => {
                 let left = matches!(drag, Drag::LeftBar { .. });
                 let side = if left { Side::Left } else { Side::Right };
@@ -311,24 +317,32 @@ impl Shell {
         })
     }
 
-    /// The tab bar, in the title bar after the window controls: it drags the window like a title bar does.
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The tab bar, in the title bar after the window controls: it drags the window like a title bar does. A
+    /// client-decorated window (`csd`) has its controls in it, on the sides the desktop puts them.
+    fn render_tab_bar(&self, csd: Option<Csd>, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let c = self.view_ctx(true, false);
+        let lead = if cfg!(target_os = "macos") { metrics::TRAFFIC_LIGHTS_W } else { metrics::PAD };
+        let left_controls = csd.and_then(|d| decorations::controls(t, d, true));
         let bar = ui(t)
             .flex()
             .flex_none()
             .items_center()
             .h(pt(metrics::TITLE_BAR_H))
-            .pl(pt(metrics::TRAFFIC_LIGHTS_W))
-            .pr(pt(metrics::PAD))
+            .pl(pt(if left_controls.is_some() { metrics::GRID } else { lead }))
+            .pr(pt(if csd.is_some() { metrics::GRID } else { metrics::PAD }))
             .gap(pt(metrics::GRID))
             .window_control_area(WindowControlArea::Drag)
-            .text_color(t.secondary);
-        // A double click on the bar, as on a title bar. The tabs and the plus stop their own presses.
+            .text_color(t.secondary)
+            .children(left_controls);
+        // A double click on the bar, as on a title bar. The tabs and the plus stop their own presses. Linux has no
+        // drag area of the platform's: a press arms a move that the first drag starts, so a double click still lands.
         let mut bar = press::surface_down(
             bar,
-            cx.listener(|_, ev: &MouseDownEvent, window, _| {
+            cx.listener(move |this, ev: &MouseDownEvent, window, _| {
+                if csd.is_some() && ev.click_count == 1 {
+                    this.drag = Some(Drag::Window);
+                }
                 if ev.click_count == 2 {
                     // macOS does what the system setting says (zoom, minimize or nothing).
                     if cfg!(target_os = "macos") {
@@ -393,6 +407,14 @@ impl Shell {
             c.tip("New Tab", &mu_front::keymap::WINDOW_NEW_TAB),
         ));
         // On macOS the menus are the platform's. Elsewhere there is no menu button until its menu is built (Phase 6).
+        if let Some(d) = csd {
+            bar = press::secondary_down(bar, move |ev, window, _| {
+                if d.controls.window_menu {
+                    window.show_window_menu(ev.position);
+                }
+            });
+            bar = bar.child(div().flex_1()).children(decorations::controls(t, d, false));
+        }
         bar.into_any_element()
     }
 
@@ -637,6 +659,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::zoom::apply(window, self.opts.gui.zoom);
         let t = self.theme.clone();
+        let csd = self.scene_csd.or_else(|| decorations::of(window, cx));
         let Some(tab) = self.tabs.get(self.active) else {
             return div().size_full().bg(t.chrome).into_any_element();
         };
@@ -744,13 +767,13 @@ impl Render for Shell {
         press::surface_up(
             root,
             cx.listener(|this, _, window, cx| {
-                if this.drag.take().is_some() {
+                if this.drag.take().is_some_and(|d| !matches!(d, Drag::Window)) {
                     return;
                 }
                 cx.defer_in(window, |this, window, cx| this.focus_default(window, cx))
             }),
         )
-        .child(self.render_tab_bar(cx))
+        .child(self.render_tab_bar(csd, cx))
         .child(body)
         .child(self.render_status_bar(window, cx))
         .when_some(self.render_float(cx), |d, f| d.child(f))

@@ -336,7 +336,7 @@ impl App {
         if arg != "request" {
             return self.error("Usage: /debug request");
         }
-        let report = self.agent.request.toggle_follow(std::time::Instant::now());
+        let report = self.agent.request.report(std::time::Instant::now());
         for line in report.lines() {
             self.notice(line);
         }

@@ -79,7 +79,6 @@ pub enum Action {
     Retry,
     RestartRequest(BranchReply<()>),
     DebugRequest(BranchReply<()>),
-    ReadRequestLine(oneshot::Sender<Option<String>>),
     /// Stops the running job called so.
     StopJob(String),
     Schedule {
@@ -300,10 +299,6 @@ pub(crate) async fn run_cold(
         match action {
             Action::Suspend => model.link = Link::Paused,
             Action::Resume => model.link = Link::Live,
-            Action::ReadRequestLine(reply) => {
-                let _ = reply.send(None);
-                continue;
-            }
             action => {
                 model.action(action);
             }
@@ -348,7 +343,6 @@ async fn serving<T>(
             action = actions.recv() => match action {
                 None => return Wait::Closed,
                 Some(Action::Suspend) => return Wait::Suspend,
-                Some(Action::ReadRequestLine(reply)) => { let _ = reply.send(None); }
                 Some(action) => {
                     model.action(action);
                     model.publish(state);
@@ -381,9 +375,6 @@ where
             loop {
                 match actions.recv().await {
                     None => break,
-                    Some(Action::ReadRequestLine(reply)) => {
-                        let _ = reply.send(None);
-                    }
                     Some(Action::Resume) => {
                         failures = 0;
                         model.link = Link::Reconnecting { attempt: 0, max: retry.attempts };
@@ -616,14 +607,11 @@ async fn drive(
                     let _ = send(&mut writer, &ClientLine::Detach).await;
                     return Ok(Ended::Suspended);
                 }
-                let read_only = matches!(action, Action::ReadRequestLine(_));
                 for l in model.action(action) {
                     send(&mut writer, &l).await.map_err(Failure::Lost)?;
                 }
-                if !read_only {
-                    model.publish(state);
-                    snapshot_dirty = false;
-                }
+                model.publish(state);
+                snapshot_dirty = false;
             }
         }
     }
@@ -935,29 +923,6 @@ impl Model {
             && self.running
             && self.wire >= REQUEST_WIRE
             && self.request_watch.trace.as_ref().is_some_and(|t| t.live())
-    }
-
-    fn request_line(&self, now: Instant) -> Option<String> {
-        if !self.request_active() {
-            return None;
-        }
-        #[cfg(feature = "demo")]
-        {
-            static STALL_AFTER: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-            let stall_after = *STALL_AFTER.get_or_init(|| {
-                std::env::var("MU_TEST_STALL_AFTER_MS")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .filter(|&ms| ms > 0)
-                    .map(Duration::from_millis)
-                    .unwrap_or(mu_base::request::STALL_AFTER)
-            });
-            self.request_watch.line_with_stall_after(now, stall_after)
-        }
-        #[cfg(not(feature = "demo"))]
-        {
-            self.request_watch.line(now)
-        }
     }
 
     fn clear_request_trace(&mut self) {
@@ -1588,15 +1553,11 @@ impl Model {
                 } else if self.wire < REQUEST_WIRE {
                     Err("Update and restart the host agent to see request diagnostics".into())
                 } else {
-                    let report = self.request_watch.toggle_follow(Instant::now());
+                    let report = self.request_watch.report(Instant::now());
                     self.row("notice", report);
                     Ok(())
                 };
                 let _ = reply.send(result);
-                None
-            }
-            Action::ReadRequestLine(reply) => {
-                let _ = reply.send(self.request_line(Instant::now()));
                 None
             }
             Action::StopJob(name) => self.stop_job(name),
@@ -4579,10 +4540,6 @@ mod tests {
         rig.agent.event(AgentEvent::ToolCallStart { id: "old".into(), name: "bash".into(), builtin: true }).await;
         let partial = rig.until(|s| s.rows.iter().any(|r| r.tool.is_some())).await;
         assert!(partial.request_active && partial.running && !partial.can_retry);
-        let (reply, result) = oneshot::channel();
-        rig.act(Action::ReadRequestLine(reply)).await;
-        assert_eq!(within(result).await.unwrap(), None);
-        assert!(!rig.state.has_changed().unwrap(), "sampling the clock must not publish a transcript snapshot");
 
         let (reply, result) = oneshot::channel();
         rig.act(Action::RestartRequest(reply)).await;
@@ -4605,30 +4562,18 @@ mod tests {
     }
 
     #[test]
-    fn request_status_uses_its_own_clock_and_follows_without_waiting_for_more_events() {
+    fn debug_request_reports_the_latest_request_and_only_a_controller_on_a_new_host_restarts_it() {
         let mut model = Model { wire: REQUEST_WIRE, ready: true, control: true, running: true, ..Default::default() };
         let t = Instant::now();
         model.event_at(AgentEvent::Request(RequestUpdate::Sent { model: "m".into() }), t);
-        let at = |s| t + Duration::from_secs(s);
+        model.event_at(AgentEvent::Request(RequestUpdate::Headers { status: 200 }), t);
         assert!(model.snapshot().request_active);
-        assert_eq!(model.request_line(at(19)), None);
-        assert_eq!(model.request_line(at(20)).as_deref(), Some("m · waiting for a response 20s"));
-        model.event_at(AgentEvent::Request(RequestUpdate::Headers { status: 200 }), at(21));
-        assert_eq!(model.request_line(at(22)).as_deref(), Some("m · 200 · waiting for the first event 1s"));
-        model.event_at(AgentEvent::Request(RequestUpdate::Progress), at(23));
-        assert_eq!(model.request_line(at(24)), None);
 
         let (reply, result) = oneshot::channel();
         assert!(model.action(Action::DebugRequest(reply)).is_empty());
         assert!(result.blocking_recv().unwrap().is_ok());
         let debug = &model.snapshot().rows[0].text;
-        assert!(debug.contains("Following requests") && debug.contains("headers 200"), "{debug}");
-        assert_eq!(model.request_line(at(24)).as_deref(), Some("m · receiving"));
-        let (reply, result) = oneshot::channel();
-        model.action(Action::DebugRequest(reply));
-        assert!(result.blocking_recv().unwrap().is_ok());
-        assert_eq!(model.request_line(at(24)), None);
-        assert_eq!(model.snapshot().rows.last().unwrap().text, "Stopped following requests");
+        assert!(debug.starts_with("m · 200 · waiting for the first event") && debug.contains("headers 200"), "{debug}");
 
         model.control = false;
         let (reply, result) = oneshot::channel();

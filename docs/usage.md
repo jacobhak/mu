@@ -73,7 +73,7 @@ In an idle session with a recorded request, `/handoff --local` starts a new sess
 
 ## Stalled model requests
 
-For an active HTTP model request (direct or through a gateway), F5 or Alt+R discards the partial reply and resends the request without re-running earlier tools or adding another prompt. After 20 seconds without reply data, the status shows whether mu is waiting for response headers, waiting for the first event, or how long the stream has been silent. During backoff it shows the retry countdown. A completed reply keeps a note if the request retried, took at least a minute to start, or went silent for at least a minute. `/debug request` reports on the latest request and shows live phases without the 20-second delay; run it again to stop following.
+For an active HTTP model request (direct or through a gateway), F5 or Alt+R discards the partial reply and resends the request without re-running earlier tools or adding another prompt. During backoff the status shows the retry countdown. A completed reply keeps a note if the request retried. `/debug request` prints the latest request's phase and timings as they are at that moment.
 
 ## Profile home
 

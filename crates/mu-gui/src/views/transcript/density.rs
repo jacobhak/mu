@@ -28,8 +28,9 @@ impl JobLayout {
         if count == 0 {
             return Self::Natural;
         }
-        // Leave room for a prompt and the beginning of a reply even before either has been measured.
-        let chat = turn.max(ty::BODY.line * 7.0);
+        // Leave room for a prompt and the beginning of a reply even before either has been measured. A reply taller
+        // than half the tile scrolls anyway: it never takes the jobs' half.
+        let chat = turn.min(height / 2.0).max(ty::BODY.line * 7.0);
         let free = height - 2.0 * metrics::PAD - chat;
         let each = free / count as f32;
         let line = ty::CODE.line.max(ty::BODY.line) + 2.0 * metrics::GRID;
@@ -126,4 +127,20 @@ pub(super) fn compact(
         .into_any_element();
     }
     card.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JobLayout;
+
+    #[test]
+    fn a_long_reply_in_a_tall_tile_leaves_the_jobs_room_to_show() {
+        let layout = JobLayout::fit(900., 1200., 5000., 2);
+        assert!(matches!(layout, JobLayout::Card(_) | JobLayout::Preview(_)), "{layout:?}");
+    }
+
+    #[test]
+    fn a_short_tile_still_collapses_the_jobs_to_a_count() {
+        assert_eq!(JobLayout::fit(900., 150., 5000., 3), JobLayout::Count);
+    }
 }

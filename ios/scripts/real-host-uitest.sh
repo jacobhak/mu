@@ -32,7 +32,7 @@ elif [[ ${1:-} == --lifecycle ]]; then
     set -- LifecycleUITests "$@"
 elif [[ ${1:-} == --request ]]; then
     shift
-    required="RealHostUITests testStalledRequestCanBeRestartedFromTheComposer"
+    required="RealHostUITests testRunningRequestCanBeRestartedFromTheKeyboard"
     set -- "${required%% *}/${required#* }" "$@"
 else
     set -- RealHostUITests "$@"

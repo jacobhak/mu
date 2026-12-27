@@ -114,6 +114,8 @@ pub struct TileView {
     listing: Listing,
     /// The rows the agent number keys reach, drawn with their numbers while the keys' modifier is held.
     numbers: Vec<String>,
+    /// The agent row under the pointer, which shows its Archive button.
+    agent_hover: Option<String>,
     /// A key's action changed the list's mode (`/`, `n`, `S`): GPUI runs the action before the key-down handler, so
     /// the same key must not then be typed into the field or cancel the confirmation it opened.
     mode_key: bool,
@@ -251,6 +253,7 @@ impl TileView {
             agents: agents::State::default(),
             listing: Listing::default(),
             numbers: Vec::new(),
+            agent_hover: None,
             mode_key: false,
             line: None,
             _line_sub: None,
@@ -414,6 +417,10 @@ impl TileView {
     pub fn set_listing(&mut self, listing: Listing, cx: &mut Context<Self>) {
         if self.listing != listing {
             self.listing = listing;
+            // A row that left the list takes the pointer's hover with it, since its own leave never comes.
+            if self.agent_hover.as_ref().is_some_and(|k| !self.listing.rows.iter().any(|r| r.key == *k)) {
+                self.agent_hover = None;
+            }
             if !self.focused {
                 self.sync_agent_selection();
             }
@@ -1265,7 +1272,27 @@ impl TileView {
                 let on_archive: agents::OnArchive = Rc::new(move |key, _, cx: &mut App| {
                     ux::gone::update(&weak, cx, |_, cx| cx.emit(TileEvent::Agents(AgentOutcome::Archive(key))));
                 });
-                let extras = agents::Extras { head: Some(&on_head), numbers, archive: Some(&on_archive) };
+                let weak: WeakEntity<Self> = cx.weak_entity();
+                let on_hover: agents::OnHover = Rc::new(move |key, inside, _, cx: &mut App| {
+                    ux::gone::update(&weak, cx, |this, cx| {
+                        let next = match (inside, &this.agent_hover) {
+                            (true, _) => Some(key),
+                            (false, Some(k)) if *k == key => None,
+                            (false, k) => k.clone(),
+                        };
+                        if next != this.agent_hover {
+                            this.agent_hover = next;
+                            cx.notify();
+                        }
+                    });
+                });
+                let extras = agents::Extras {
+                    head: Some(&on_head),
+                    numbers,
+                    archive: Some(&on_archive),
+                    hovered: self.agent_hover.as_deref(),
+                    on_hover: Some(&on_hover),
+                };
                 div()
                     .size_full()
                     .min_h_0()

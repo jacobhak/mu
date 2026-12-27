@@ -220,7 +220,7 @@ fn send(app: &mut App, text: &str) {
 }
 
 #[gpui::test]
-fn following_and_retrying_a_live_model_request_keeps_the_same_turn(cx: &mut TestAppContext) {
+fn reporting_and_retrying_a_live_model_request_keeps_the_same_turn(cx: &mut TestAppContext) {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -248,29 +248,19 @@ fn following_and_retrying_a_live_model_request_keeps_the_same_turn(cx: &mut Test
     app.wait_for("the first model request", |app| {
         requests.load(Ordering::SeqCst) == 1 && app.vcx.read_entity(&view, |v, _| v.ready() && v.running())
     });
-    assert!(app.bounds("request-phase").is_none());
-    assert!(app.bounds("restart-request").is_none());
-
     send(&mut app, "/debug request");
     app.wait_for("the diagnostics while the model is waiting", |app| {
-        app.bounds("request-phase").is_some()
-            && app.bounds("restart-request").is_some()
-            && app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("waiting for a response"))
+        app.vcx.read_entity(&view, |v, _| v.transcript_text().contains("waiting for a response"))
     });
-    send(&mut app, "/debug request");
-    app.wait_for("diagnostics to stop following", |app| app.bounds("restart-request").is_none());
 
     app.press("f5");
     app.wait_for("F5 to resend the request", |_| requests.load(Ordering::SeqCst) == 2);
     app.press("alt-r");
     app.wait_for("Alt+R to resend in chat", |_| requests.load(Ordering::SeqCst) == 3);
-    send(&mut app, "/debug request");
-    app.wait_for("the Abort & Retry control", |app| app.bounds("restart-request").is_some());
-    app.click("restart-request");
+    app.press("f5");
     wait_for_reply(&mut app, &view, "the retried request to finish", REPLY);
     drop(release);
     assert_eq!(requests.load(Ordering::SeqCst), 4);
-    assert!(app.bounds("restart-request").is_none());
     app.vcx.read_entity(&view, |v, _| assert_eq!(v.transcript_text().matches(PROMPT).count(), 1));
 }
 
