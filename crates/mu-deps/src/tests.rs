@@ -42,6 +42,7 @@ impl Fixture {
             enabled: true,
             used: true,
             command: Some(self.dir.path().join(n).display().to_string()),
+            config_dir: None,
         };
         Inputs {
             claude: gone("no-claude"),
@@ -373,6 +374,29 @@ fn doctor_flags_what_the_config_asks_for_and_nothing_else() {
     inp.smollm = true;
     let ids: Vec<String> = diag(&f, &inp).into_iter().map(|d| d.id).collect();
     assert!(ids.contains(&"mcp:srv".to_string()) && ids.contains(&"smollm".to_string()), "{ids:?}");
+}
+
+#[test]
+fn doctor_warns_when_configured_runtime_config_dir_does_not_exist() {
+    let f = fixture();
+    let claude_bin = f.dir.path().join("fake-claude");
+    write_executable(&claude_bin, "#!/bin/sh\necho '2.1.337 (Claude Code)'\n");
+
+    let mut inp = f.inputs();
+    inp.codex.used = false;
+    inp.antigravity.used = false;
+    inp.claude.command = Some(claude_bin.display().to_string());
+    let missing = f.dir.path().join("missing-claude-dir");
+    inp.claude.config_dir = Some(missing.clone());
+
+    let found = f.engine.diagnose(&inp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].id.as_str(), found[0].severity), ("claude", Severity::Warning));
+    assert!(found[0].message.contains(&missing.display().to_string()), "{found:?}");
+    assert!(found[0].fix.iter().any(|l| l.contains("CLAUDE_CONFIG_DIR=")), "{found:?}");
+
+    std::fs::create_dir_all(&missing).unwrap();
+    assert_eq!(f.engine.diagnose(&inp), vec![]);
 }
 
 #[test]

@@ -170,7 +170,7 @@ pub async fn probe_readiness(
             path,
             version: ver_raw,
             config_dir: effective_config_dir,
-            detail: "Run `claude auth login` to authenticate Claude Code.".to_string(),
+            detail: "Run `claude auth login` to authenticate Claude Code, or set `[claude] config_dir` / `CLAUDE_CONFIG_DIR` for another account.".to_string(),
         };
     }
 
@@ -257,5 +257,26 @@ mod tests {
         let v = parse_first_json_object(raw).expect("json");
         assert_eq!(v["loggedIn"], true);
         assert_eq!(v["authMethod"], "claude.ai");
+    }
+
+    #[tokio::test]
+    async fn not_authenticated_reports_config_dir_and_override_hint() {
+        let dir = mu_testutil::tmp();
+        let fake = dir.join("fake-claude");
+        let cfg_dir = dir.join("claude-cfg");
+        mu_testutil::write_executable(
+            &fake,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.337 (Claude Code)'; else echo '{\"loggedIn\":false,\"authMethod\":\"none\",\"configDirectory\":\"/fallback\"}'; fi\n",
+        );
+
+        let res = probe_readiness(Some(fake.to_str().unwrap()), &dir, Some(&cfg_dir), false).await;
+        match res {
+            Readiness::NotAuthenticated { config_dir, detail, .. } => {
+                assert_eq!(config_dir, Some(cfg_dir));
+                assert!(detail.contains("[claude] config_dir"), "{detail}");
+                assert!(detail.contains("CLAUDE_CONFIG_DIR"), "{detail}");
+            }
+            other => panic!("expected NotAuthenticated, got {other:?}"),
+        }
     }
 }

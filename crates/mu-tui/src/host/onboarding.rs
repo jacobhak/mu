@@ -147,8 +147,8 @@ async fn check_route(l: &Local, cfg: &Configs, model: &mu_base::models::ModelSpe
         }
         return match mu_claude::probe_readiness(c.command.as_deref(), dir, c.config_dir.as_deref(), false).await {
             mu_claude::Readiness::Ready { .. } => Ok(()),
-            mu_claude::Readiness::NotAuthenticated { .. } => {
-                Err((Issue::SignIn, "Run `claude auth login` on this host.".into()))
+            mu_claude::Readiness::NotAuthenticated { config_dir, .. } => {
+                Err((Issue::SignIn, claude_sign_in_message(config_dir.as_deref())))
             }
             _ => Err(runtime("Check the Claude Code installation on this host with /login claude-code.")),
         };
@@ -217,5 +217,36 @@ async fn check_route(l: &Local, cfg: &Configs, model: &mu_base::models::ModelSpe
         Err(_) => {
             Err((Issue::Gateway, "The host gateway could not list models. Check gateway sign-in with /login.".into()))
         }
+    }
+}
+
+fn claude_sign_in_message(config_dir: Option<&std::path::Path>) -> String {
+    match config_dir {
+        Some(d) => format!(
+            "Run `claude auth login` on this host (checked {}; set [claude] config_dir or CLAUDE_CONFIG_DIR for another account).",
+            d.display()
+        ),
+        None => {
+            "Run `claude auth login` on this host (set [claude] config_dir or CLAUDE_CONFIG_DIR for another account)."
+                .into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claude_sign_in_message;
+    use std::path::Path;
+
+    #[test]
+    fn claude_sign_in_message_names_the_checked_config_dir() {
+        let with_dir = claude_sign_in_message(Some(Path::new("/home/u/.claude")));
+        assert!(with_dir.contains("/home/u/.claude"), "{with_dir}");
+        assert!(with_dir.contains("[claude] config_dir"), "{with_dir}");
+        assert!(with_dir.contains("CLAUDE_CONFIG_DIR"), "{with_dir}");
+
+        let without_dir = claude_sign_in_message(None);
+        assert!(without_dir.contains("claude auth login"), "{without_dir}");
+        assert!(without_dir.contains("[claude] config_dir"), "{without_dir}");
     }
 }

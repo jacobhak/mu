@@ -251,7 +251,7 @@ pub fn preview_runtime_import_in(home: &paths::Home, source: RuntimeImport) -> M
             .and_then(|v| v.get("config_dir"))
             .and_then(toml::Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .map(|s| home.expand_tilde(s).unwrap_or_else(|| PathBuf::from(s)))
             .or_else(|| configured("CLAUDE_CONFIG_DIR"))
             .unwrap_or_else(|| home.dir().join(".claude"))
             .join("settings.json"),
@@ -439,6 +439,9 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
             T::default()
         })
     }
+    fn expand_home_path(home: &paths::Home, path: Option<PathBuf>) -> Option<PathBuf> {
+        path.map(|p| p.to_str().and_then(|s| home.expand_tilde(s)).unwrap_or(p))
+    }
     if table.contains_key("compaction") {
         warn.push(format!(
             "config.toml: [compaction] is no longer read; thresholds now live in [compaction.thresholds] of {}",
@@ -498,8 +501,16 @@ fn load_mu(home: &paths::Home, warn: &mut Vec<String>) -> MuConfig {
         keys: parse(section("keys"), "keys", warn),
         cwd: parse(section("cwd"), "cwd", warn),
         github: parse(section("github"), "github", warn),
-        claude: parse(section("claude"), "claude", warn),
-        antigravity: parse(section("antigravity"), "antigravity", warn),
+        claude: {
+            let mut claude: MuClaude = parse(section("claude"), "claude", warn);
+            claude.config_dir = expand_home_path(home, claude.config_dir);
+            claude
+        },
+        antigravity: {
+            let mut antigravity: MuAntigravity = parse(section("antigravity"), "antigravity", warn);
+            antigravity.gemini_dir = expand_home_path(home, antigravity.gemini_dir);
+            antigravity
+        },
         codex: parse(section("codex"), "codex", warn),
         gui: parse(section("gui"), "gui", warn),
         autocompact,
@@ -1616,6 +1627,31 @@ mod tests {
         let cfg = Configs::try_reload_in(&home).unwrap();
         assert!(cfg.mu.ask.nudge);
         assert_eq!(cfg.role("default").as_deref(), Some("anthropic/claude"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_config_dirs_expand_leading_tilde_against_home() {
+        let root = std::env::temp_dir().join(format!("mu-tilde-cfg-{}", uuid::Uuid::new_v4()));
+        let home = paths::Home::at(root.clone());
+        let dir = home.mu_home().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[claude]\nconfig_dir = \"~/.claude-private\"\n[antigravity]\ngemini_dir = \"~/.gemini-alt\"\n",
+        )
+        .unwrap();
+
+        let cfg = Configs::load_in(&home);
+        assert_eq!(cfg.mu.claude.config_dir, Some(root.join(".claude-private")));
+        assert_eq!(cfg.mu.antigravity.gemini_dir, Some(root.join(".gemini-alt")));
+
+        let claude_dir = root.join(".claude-private");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(claude_dir.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let preview = preview_runtime_import_in(&home, RuntimeImport::ClaudeCode);
+        assert!(preview.lines.iter().any(|l| l.contains("claude-code/sonnet")), "{:?}", preview.lines);
 
         let _ = std::fs::remove_dir_all(&root);
     }

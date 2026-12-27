@@ -740,8 +740,12 @@ mod tests {
             let root = dir.path().to_path_buf();
             let inputs = move |_: &Path| {
                 // Commands that exist nowhere, so this machine's own claude/codex never leaks in.
-                let gone =
-                    |n: &str| Runtime { enabled: true, used: true, command: Some(root.join(n).display().to_string()) };
+                let gone = |n: &str| Runtime {
+                    enabled: true,
+                    used: true,
+                    command: Some(root.join(n).display().to_string()),
+                    config_dir: None,
+                };
                 let gateway_plugin = std::fs::read_to_string(&config)
                     .ok()
                     .and_then(|t| t.parse::<toml::Table>().ok())

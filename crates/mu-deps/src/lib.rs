@@ -102,6 +102,8 @@ const SMOLLM_SOURCES: &str = "https://huggingface.co/HuggingFaceTB/SmolLM2-135M 
 pub struct Runtime {
     pub enabled: bool,
     pub command: Option<String>,
+    /// Optional runtime config directory (`[claude] config_dir`, `[antigravity] gemini_dir`).
+    pub config_dir: Option<PathBuf>,
     /// The config refers to it: a `[<name>]` section or a model of its provider in `models.toml`. A runtime that is
     /// enabled by default and never mentioned is not one the user chose, so its absence is not a problem.
     pub used: bool,
@@ -134,16 +136,30 @@ impl Inputs {
             .chain(models.models.keys())
             .chain(models.failover.sets.values().flat_map(|s| s.values().flatten()))
             .collect();
-        let rt = |name: &str, prefix: &str, enabled: bool, command: &Option<String>| Runtime {
-            enabled,
-            command: command.clone(),
-            used: table.get(name).is_some() || ids.iter().any(|id| id.starts_with(prefix)),
-        };
+        let rt =
+            |name: &str, prefix: &str, enabled: bool, command: &Option<String>, config_dir: &Option<PathBuf>| Runtime {
+                enabled,
+                command: command.clone(),
+                config_dir: config_dir.clone(),
+                used: table.get(name).is_some() || ids.iter().any(|id| id.starts_with(prefix)),
+            };
         Self {
             gateway_plugin: cfg.mu.gateway.plugin.clone().filter(|p| !p.is_empty()),
-            claude: rt("claude", "claude-code/", cfg.mu.claude.enabled, &cfg.mu.claude.command),
-            codex: rt("codex", "codex/", cfg.mu.codex.enabled, &cfg.mu.codex.command),
-            antigravity: rt("antigravity", "antigravity/", cfg.mu.antigravity.enabled, &cfg.mu.antigravity.command),
+            claude: rt(
+                "claude",
+                "claude-code/",
+                cfg.mu.claude.enabled,
+                &cfg.mu.claude.command,
+                &cfg.mu.claude.config_dir,
+            ),
+            codex: rt("codex", "codex/", cfg.mu.codex.enabled, &cfg.mu.codex.command, &None),
+            antigravity: rt(
+                "antigravity",
+                "antigravity/",
+                cfg.mu.antigravity.enabled,
+                &cfg.mu.antigravity.command,
+                &cfg.mu.antigravity.gemini_dir,
+            ),
             config_dir: mu_common::paths::profile_home(),
             smollm: cfg.mu.predict.engine == "smollm",
             mcp,
@@ -811,6 +827,27 @@ impl Engine {
                     out.push(finding(Severity::Warning, &d.id, m, vec![format!("mu dependencies install {}", d.id)]));
                 }
                 _ => {}
+            }
+        }
+        for (id, key, env_hint, rt) in [
+            ("claude", "[claude] config_dir", Some("CLAUDE_CONFIG_DIR"), &inp.claude),
+            ("antigravity", "[antigravity] gemini_dir", None, &inp.antigravity),
+        ] {
+            if rt.enabled
+                && rt.used
+                && let Some(dir) = &rt.config_dir
+                && !dir.is_dir()
+            {
+                let mut fix = vec![format!("Check `{key}` in config.toml.")];
+                if let Some(env_name) = env_hint {
+                    fix.push(format!("Or run `{env_name}={} claude auth login` to create it.", dir.display()));
+                }
+                out.push(finding(
+                    Severity::Warning,
+                    id,
+                    format!("`{key}` points to {}, which does not exist.", dir.display()),
+                    fix,
+                ));
             }
         }
         out
