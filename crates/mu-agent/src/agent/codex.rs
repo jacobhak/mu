@@ -1,8 +1,7 @@
 //! Codex CLI (`codex app-server --listen stdio://`) runtime integration for `Agent`.
 //!
 //! Branches from `Agent::run_loop` when `self.model.model.is_codex()`. Codex runs the model/tool
-//! loop over JSON-RPC 2.0 stdio with its native built-in tools, system prompt, and WebSocket
-//! caching while `mu` exposes mu-specific tools (`ask`, `todo`, `memory`, `task`, `pr_link`, etc.)
+//! loop over JSON-RPC 2.0 stdio while `mu` exposes the session's tools
 //! over its loopback Streamable HTTP MCP server and bridges approvals, user questions, steering,
 //! quota limits, and the canonical v3 JSONL transcript.
 
@@ -31,10 +30,6 @@ const CODEX_QUOTA_KEY: &str = "codex";
 const MCP_SERVER_NAME: &str = "mu";
 const HANDOFF_MAX_CHARS: usize = 24_000;
 const HANDOFF_MSG_CHARS: usize = 4_000;
-
-/// Built-in tools Codex already ships natively; omitted from the `mu` MCP server so Codex keeps
-/// its own file/shell/search tools and prompt caching intact.
-const CODEX_NATIVE_TOOLS: &[&str] = &["read", "edit", "write", "bash", "glob", "grep", "ls", "find"];
 
 fn native_tool(item: &Value) -> Option<(&str, &'static str)> {
     let name = match item["type"].as_str()? {
@@ -291,11 +286,9 @@ impl Agent {
         self.codex.as_ref().and_then(|rt| rt.context_window)
     }
 
-    /// Build MCP tool definitions for Codex: expose mu's tools except those Codex ships natively.
     pub(super) fn codex_mcp_tool_defs(&self) -> Vec<Value> {
         self.tool_defs()
             .into_iter()
-            .filter(|d| !CODEX_NATIVE_TOOLS.contains(&d.name.as_str()))
             .map(|d| {
                 json!({
                     "name": d.name,
@@ -335,7 +328,7 @@ impl Agent {
     pub(super) fn codex_developer_instructions(&self) -> String {
         let prompt = self.system();
         format!(
-            "You are running inside `mu` with Codex's native file/shell/search tools and `mu`'s MCP server (`mu`) for mu-specific tools (such as `ask`, `todo`, `memory`, `task`, `pr_link`, `chart`, `name_session`, `enter_mode`). Use your native tools for files and shell commands, and `mu`'s MCP tools for user questions, todos, memory, and subagents.\n\n{prompt}"
+            "Use the `mu` MCP server for the tools described below, including file operations, search and shell commands. For live user keyboard input use `mu`'s `bash` with `pty: true`.\n\n{prompt}"
         )
     }
 
@@ -358,6 +351,7 @@ impl Agent {
         let (mcp_server, mcp_rx) =
             LoopbackMcpServer::start(tool_defs).await.map_err(|e| format!("failed to start loopback MCP: {e:#}"))?;
         let mcp_config = json!({
+            "features": {"shell_tool": false},
             "mcp_servers": {
                 MCP_SERVER_NAME: {
                     "url": mcp_server.url(),
@@ -957,6 +951,20 @@ done
         agent.set_thinking(Thinking::Persistent);
         agent.turn(Some("hi".into())).await;
         events
+    }
+
+    #[test]
+    fn codex_receives_the_full_mu_tool_set_including_interactive_bash() {
+        mu_testutil::block_on_local(async {
+            let (mut agent, _events) = crate::testing::agent_with(Vec::new(), Configs::default());
+            agent.model.model = mu_base::models::ModelSpec::codex("gpt-6.3-astra");
+            let tools = agent.codex_mcp_tool_defs();
+            let bash = tools.iter().find(|t| t["name"] == "bash").expect("missing bash");
+            assert_eq!(bash["inputSchema"]["properties"]["pty"]["type"], "boolean");
+            for def in agent.tool_defs() {
+                assert!(tools.iter().any(|t| t["name"] == def.name), "missing {}", def.name);
+            }
+        });
     }
 
     #[test]
