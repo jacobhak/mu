@@ -1086,7 +1086,10 @@ async fn run_background(
             });
         }
     }
-    let child = mu_base::process::spawn_grouped(&mut cmd, false);
+    // A separate group alone still lets an interactive shell take over the client's /dev/tty.
+    // SAFETY: new_session calls only setsid between fork and exec.
+    unsafe { cmd.pre_exec(mu_base::process::new_session) };
+    let child = cmd.spawn();
     drop(cmd); // Command has its own environment copy; don't keep it during the run.
     let mut child = match child {
         Ok(c) => c,
@@ -1100,7 +1103,7 @@ async fn run_background(
         }
     };
     let pid = child.id().unwrap_or(0) as i32;
-    // The child leads its own group (`spawn_grouped`), so this is the group's id too.
+    // setsid makes the child the process group leader too.
     pgid_out.store(u32::try_from(pid).unwrap_or(0), AtomicOrdering::Relaxed);
     let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
     let (mut out_stream, mut err_stream) = (Stream::default(), Stream::default());
@@ -1447,6 +1450,49 @@ mod tests {
         assert_eq!(out.text.matches("1000").count(), 2, "pty: {}", out.text);
 
         assert_eq!(own(), before);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shell_job_cannot_open_the_clients_controlling_terminal() {
+        const CHILD: &str = "MU_TEST_SHELL_TTY";
+        if std::env::var_os(CHILD).is_none() {
+            // Give the test a controlling terminal even on a headless runner.
+            let exe = std::env::current_exe().unwrap();
+            let mut pty = mu_base::pty::spawn(
+                r#"exec "$MU_TEST_SHELL_TTY" shell_job_cannot_open_the_clients_controlling_terminal --nocapture"#,
+                &std::env::temp_dir(),
+                80,
+                24,
+                &[(CHILD, exe.display().to_string())],
+            )
+            .unwrap();
+            let mut output = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                let n = pty.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+            let output = String::from_utf8_lossy(&output);
+            assert!(pty.child.wait().await.unwrap().success() && output.contains("1 passed"), "{output}");
+            return;
+        }
+        assert!(std::fs::File::open("/dev/tty").is_ok());
+        let result = run_background(
+            "if (: </dev/tty) 2>/dev/null; then echo exposed; exit 1; fi".into(),
+            std::env::temp_dir(),
+            std::env::vars().collect(),
+            None,
+            None,
+            CancellationToken::new(),
+            || (0, std::env::temp_dir()),
+            |_, _| {},
+            pgid(),
+        )
+        .await;
+        assert!(result.ok, "{}", result.text);
     }
 
     #[tokio::test(flavor = "current_thread")]
