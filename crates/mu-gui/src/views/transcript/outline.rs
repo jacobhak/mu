@@ -104,6 +104,7 @@ struct Node {
     detail: Option<bool>,
     compact: bool,
     prompt: bool,
+    turn_start: bool,
     required: bool,
     has_open_detail: bool,
     barrier: bool,
@@ -131,6 +132,7 @@ impl Node {
             detail: None,
             compact: false,
             prompt: false,
+            turn_start: false,
             required: false,
             has_open_detail: false,
             barrier: false,
@@ -201,6 +203,7 @@ impl Node {
         node.row = (!matches!(e.block, Block::Usage { .. })).then_some(row);
         node.own.push(id);
         node.prompt = matches!(&e.block, Block::UserPrompt { .. });
+        node.turn_start = matches!(&e.block, Block::UserPrompt { .. } | Block::Woken { .. });
         node.required = required;
         node.barrier = barrier;
         node.live = live;
@@ -321,6 +324,7 @@ impl Node {
             detail: None,
             compact: true,
             prompt: false,
+            turn_start: false,
             what: What::Group(Rc::new(Heading { label, subject, facts, severity, tint_failure, running })),
             required,
             has_open_detail,
@@ -718,6 +722,7 @@ fn flatten(
         top,
         row,
         prompt: node.prompt,
+        turn_start: node.turn_start,
         own: node.own.into(),
         sources: Rc::from(&subtrees.sources[node.sources]),
         ancestors: ancestors.as_slice().into(),

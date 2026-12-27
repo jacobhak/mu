@@ -3325,6 +3325,66 @@ fn live_jobs_yield_to_a_growing_reply(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn live_job_stays_visible_after_turn_started_without_a_prompt(cx: &mut TestAppContext) {
+    use transcript::JobLayout;
+    let (view, vcx) = setup(cx);
+    // At 600px tall, overflow layout only fits Preview for 1 job, whereas measuring from Block::Woken fits Card.
+    vcx.simulate_resize(gpui::size(px(660.), px(600.)));
+    event(vcx, &view, AgentEvent::user_prompt("Run the storage benchmark"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    let long_reply =
+        (0..45).map(|i| format!("Benchmark step {i} completed on local NVMe.")).collect::<Vec<_>>().join("\n\n");
+    event(vcx, &view, AgentEvent::Text(long_reply));
+    event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+    event(vcx, &view, AgentEvent::Woken { jobs: false, notify: false });
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Notice("bg_52 output matched: Finished `dev` profile".into()));
+    event(vcx, &view, AgentEvent::Jobs(many_running_jobs(1)));
+    for _ in 0..4 {
+        draw(vcx);
+    }
+    assert!(vcx.debug_bounds("active-job-count").is_none(), "job should render in transcript, not collapse to count");
+    view.read_with(vcx, |v, _| {
+        assert!(
+            matches!(v.transcript.job_layout, JobLayout::Card(_)),
+            "short woken turn should measure from Block::Woken, not overflow: {:?}",
+            v.transcript.job_layout
+        );
+        assert!(v.transcript.turn_overflows.is_none());
+        assert_eq!(v.unit_keys.iter().filter(|k| k.is_live_job()).count(), 1);
+    });
+}
+
+#[gpui::test]
+fn live_job_stays_visible_when_single_turn_exceeds_viewport(cx: &mut TestAppContext) {
+    use transcript::JobLayout;
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(gpui::size(px(660.), px(760.)));
+    event(vcx, &view, AgentEvent::user_prompt("Run the full suite"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    let long_reply = (0..50)
+        .map(|i| format!("Long reply paragraph {i} pushing the prompt off screen."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    event(vcx, &view, AgentEvent::Text(long_reply));
+    event(vcx, &view, AgentEvent::Jobs(many_running_jobs(1)));
+    for _ in 0..4 {
+        draw(vcx);
+    }
+    let settled = view.read_with(vcx, |v, _| v.transcript.job_layout);
+    assert_ne!(settled, JobLayout::Count, "tall turn in a tall tile should still show the live job");
+    assert!(vcx.debug_bounds("active-job-count").is_none());
+    // Subsequent draws must not oscillate back to Count.
+    for _ in 0..3 {
+        draw(vcx);
+        view.read_with(vcx, |v, _| {
+            assert_eq!(v.transcript.job_layout, settled);
+            assert_eq!(v.unit_keys.iter().filter(|k| k.is_live_job()).count(), 1);
+        });
+    }
+}
+
+#[gpui::test]
 fn sending_while_browsing_with_many_running_jobs_shows_the_prompt_and_reply(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     let (session, _rx) = Session::channel();

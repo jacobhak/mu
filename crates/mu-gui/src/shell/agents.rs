@@ -386,6 +386,7 @@ impl Shell {
                 state: crate::views::AgentState::Idle,
                 project,
                 started: now,
+                began: now,
                 waiting_since: None,
                 archived: false,
                 dormant: false,
