@@ -177,8 +177,8 @@ pub fn init(cfg: &MuTheme) -> Vec<String> {
     *lock(&OPTIONS) = Some((cfg.accent.clone(), cfg.cards));
     let (t, w) = Theme::build(&pal, cfg.accent.as_deref(), truecolor_terminal(), cfg.cards);
     warnings.extend(w);
-    INIT_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let read_early = CURRENT.read().unwrap_or_else(PoisonError::into_inner).is_some();
+    let first_init = !INIT_DONE.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let read_early = first_init && CURRENT.read().unwrap_or_else(PoisonError::into_inner).is_some();
     install(source, t);
     if read_early {
         warnings
@@ -253,6 +253,26 @@ mod tests {
     fn rgb(h: &str) -> Option<Color> {
         let (r, g, b) = parse_hex(h).unwrap();
         Some(Color::Rgb { r, g, b })
+    }
+
+    #[test]
+    fn early_read_warning_only_at_first_init() {
+        // Other tests render with the process-wide theme.
+        const CHILD: &str = "MU_TEST_THEME_INIT";
+        if std::env::var_os(CHILD).is_none() {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("early_read_warning_only_at_first_init")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+            return;
+        }
+        get();
+        let warned = |warnings: Vec<String>| warnings.iter().any(|w| w.contains("read before"));
+        assert!(warned(init(&MuTheme::default())));
+        assert!(!warned(init(&MuTheme { source: "noir".into(), ..Default::default() })));
+        assert_eq!(active().source(), "noir");
     }
 
     #[test]
