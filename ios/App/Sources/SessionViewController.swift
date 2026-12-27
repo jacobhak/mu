@@ -4534,13 +4534,22 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                 label: "Edit", facts: "", activity: "edit", job: nil, liveJob: nil, liveJobStartedMs: nil,
                 warning: false, barrier: false, rich: nil, file: nil, deferred: nil, loadedToken: nil),
                 images: [], startedMs: nil, durationMs: 100),
-            Row(role: "thinking", text: "Checking next step", tool: nil, images: [], startedMs: nil, durationMs: nil),
+            Row(role: "thinking", text: "Checking", tool: nil, images: [], startedMs: 500, durationMs: nil),
+            Row(role: "thinking", text: "Checking next step", tool: nil, images: [], startedMs: 1000, durationMs: nil),
         ]
         let activeOutline = OutlineBuilder.build(
             rows: workRows, depth: .compact, showThinking: false, folds: [:], activeActivity: "Thinking")
         guard case .group(let activeHeading) = activeOutline.items.last?.kind,
               activeHeading.running, activeHeading.facts == "Thinking" else {
             return "Trailing folded work group did not show Thinking while busy"
+        }
+        guard activeHeading.timing == WorkTiming(started: 1000, duration: nil) else {
+            return "Trailing folded work group did not time the thinking in progress"
+        }
+        let compacting = OutlineBuilder.build(
+            rows: workRows, depth: .compact, showThinking: false, folds: [:], activeActivity: "Compacting")
+        guard case .group(let compactingHeading) = compacting.items.last?.kind, compactingHeading.timing == nil else {
+            return "Compacting was timed as thinking"
         }
         let idleOutline = OutlineBuilder.build(
             rows: workRows, depth: .compact, showThinking: false, folds: [:], activeActivity: nil)

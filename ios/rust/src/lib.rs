@@ -77,7 +77,7 @@ pub struct Row {
     pub tool: Option<tools::ToolRun>,
     /// The images a `user` row's prompt carried.
     pub images: Vec<TranscriptImage>,
-    /// Unix milliseconds, when the agent reports timing.
+    /// Unix milliseconds, when the agent reports timing; for a `thinking` row, when this client saw it begin.
     pub started_ms: Option<i64>,
     /// Final elapsed milliseconds, not a local estimate.
     pub duration_ms: Option<u64>,

@@ -3,7 +3,7 @@
 use super::presentation::{Activity, Presentation, Severity, present};
 use super::{FoldDepth, TranscriptState, UnitKey, What, folds, one_line};
 use crate::theme::metrics;
-use crate::ux::copy::count;
+use crate::ux::copy::{count, duration};
 use mu_base::events::{JobKind, SubagentState};
 use mu_front::agent_view::AgentView;
 use mu_front::block::parts::{job_secs, run_time};
@@ -11,7 +11,7 @@ use mu_front::block::{Block, BlockId, Entry, JobBlock, Key, NoticeTone, ToolBloc
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RowKind {
@@ -303,7 +303,13 @@ impl Node {
                 .filter(|n| n.running)
                 .all(|n| !n.live.is_empty() || n.p().is_some_and(|p| p.activity == Activity::Wait));
         let running = running && !history;
+        // Thinking at the end is what the agent does now; the job cards already show the jobs.
+        let thinking = match children.last().map(|n| &n.what) {
+            Some(What::Thinking(_, _, secs)) => Some(thinking_label(*secs)),
+            _ => None,
+        };
         let activity = match live.as_slice() {
+            _ if thinking.is_some() => thinking,
             _ if history => None,
             [] if running => Some(current_running(&children).unwrap_or_else(|| "Running".to_string())),
             [] => None,
@@ -449,8 +455,13 @@ fn outline(v: &AgentView, st: &TranscriptState) -> Vec<Node> {
         }
     }
     if v.stream.thinking_active() {
-        let mut node = Node::new(What::Thinking(v.stream.thinking_gen(), v.thinking_default()));
+        let shown = v.thinking_default();
+        let secs = v.stream.thinking_secs().unwrap_or(0);
+        let mut node = Node::new(What::Thinking(v.stream.thinking_gen(), shown, secs));
         node.running = true;
+        // Folds where the committed marker will, so the transcript does not regroup when thinking ends.
+        node.thinking = !shown;
+        node.compact = !shown;
         nodes.push(node);
     }
     if v.stream.live_open() {
@@ -545,8 +556,11 @@ fn specialize(run: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
     let mut out = Vec::new();
     let mut entries = run.into_iter().peekable();
     while let Some(first) = entries.next() {
-        let anchor = first.row.expect("retained work has a row").anchor;
+        // Live thinking has no row and is never the first of a group.
+        let anchor = first.row.map(|row| row.anchor);
+        let anchor = || anchor.expect("retained work has a row");
         if first.explore() && entries.peek().is_some_and(Node::explore) {
+            let anchor = anchor();
             let mut rows = vec![first];
             while let Some(node) = entries.next_if(Node::explore) {
                 rows.push(node);
@@ -561,6 +575,7 @@ fn specialize(run: Vec<Node>, active: &HashMap<String, LiveJob>) -> Vec<Node> {
             if rows.len() == 1 {
                 out.extend(rows);
             } else {
+                let anchor = anchor();
                 let current = active.get(&job).cloned();
                 let label = if rows.iter().filter_map(Node::p).any(|p| p.activity == Activity::Delegate)
                     || current.as_ref().is_some_and(|j| j.kind == JobKind::Subagent)
@@ -611,7 +626,7 @@ fn current_running(nodes: &[Node]) -> Option<String> {
                         out.push(item);
                     }
                 }
-                What::Thinking(..) => out.push("Thinking…".to_string()),
+                What::Thinking(_, _, secs) => out.push(thinking_label(*secs)),
                 What::Group(_) => collect(&n.children, out),
                 _ => {}
             }
@@ -621,6 +636,10 @@ fn current_running(nodes: &[Node]) -> Option<String> {
     collect(nodes, &mut active);
     let last = active.pop()?;
     if active.is_empty() { Some(last) } else { Some(format!("{last} (+{})", active.len())) }
+}
+
+fn thinking_label(secs: u64) -> String {
+    format!("Thinking… {}", duration(Duration::from_secs(secs)))
 }
 
 fn explore_label(rows: &[Node]) -> String {
@@ -1061,6 +1080,60 @@ mod tests {
         let visible = keys(&shown, &TranscriptState::default());
         assert_eq!(visible[0].row(), Some(RowId::block(t1)));
         assert_eq!(visible[1].row().map(|r| r.kind), Some(RowKind::Work));
+    }
+
+    #[test]
+    fn live_thinking_after_work_shows_on_the_group_and_keeps_its_row_when_it_ends() {
+        for calls in [1, 2] {
+            let mut v = AgentView::new(false, false);
+            call(&mut v, "r1", "read", json!({"path":"a.rs"}), ToolOutput::ok("a"));
+            if calls == 2 {
+                call(&mut v, "b1", "bash", json!({"command":"echo ok"}), ToolOutput::ok("ok"));
+            }
+            v.on_event(AgentEvent::Thinking("next".into()));
+            let live = keys(&v, &TranscriptState::default());
+            assert_eq!(live.len(), 1, "live thinking folds into the work before it");
+            assert_eq!(live[0].row().map(|r| r.kind), Some(RowKind::Work));
+            assert!(live[0].summary().is_some_and(|s| s.ends_with("· Thinking… 0s")), "{:?}", live[0].summary());
+
+            call(&mut v, "r2", "read", json!({"path":"b.rs"}), ToolOutput::ok("b"));
+            let after = keys(&v, &TranscriptState::default());
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].row(), live[0].row(), "the group keeps its row once thinking ends");
+        }
+
+        // A running job in the group does not hide the thinking: its own card shows the job.
+        let mut v = AgentView::new(false, false);
+        call(&mut v, "launch", "task", json!({"tasks":[{"name":"Drive","task":"Check"}]}), ToolOutput::ok(""));
+        call(&mut v, "poll", "job_status", json!({"id":"Drive"}), ToolOutput::ok("Running"));
+        v.on_event(AgentEvent::Jobs(vec![SubagentStatus {
+            name: "Drive".into(),
+            agent: "task".into(),
+            tools: 1,
+            last: String::new(),
+            state: SubagentState::Running,
+            kind: JobKind::Subagent,
+            cwd: "/".into(),
+            task: "Check".into(),
+            started: SystemTime::now(),
+            ended: None,
+            delivered: false,
+            note: None,
+            session: None,
+            model: None,
+            ports: Vec::new(),
+            call: Some("launch".into()),
+            result_line: None,
+        }]));
+        v.on_event(AgentEvent::Thinking("next".into()));
+        let live = keys(&v, &TranscriptState::default());
+        assert!(live[0].summary().is_some_and(|s| s.ends_with("· Thinking… 0s")), "{:?}", live[0].summary());
+
+        // Shown thinking stays its own row while it streams.
+        let mut shown = AgentView::new(true, false);
+        call(&mut shown, "r1", "read", json!({"path":"a.rs"}), ToolOutput::ok("a"));
+        shown.on_event(AgentEvent::Thinking("next".into()));
+        assert_eq!(keys(&shown, &TranscriptState::default()).len(), 2);
     }
 
     #[test]

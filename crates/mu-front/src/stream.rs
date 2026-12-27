@@ -100,6 +100,11 @@ impl Stream {
         self.thinking.is_some()
     }
 
+    /// How long the open thinking has run, without building its text.
+    pub fn thinking_secs(&self) -> Option<u64> {
+        self.thinking.as_ref().map(|(start, _)| start.elapsed().as_secs())
+    }
+
     /// Changes whenever the open text does.
     pub fn live_gen(&self) -> u64 {
         self.live_gen

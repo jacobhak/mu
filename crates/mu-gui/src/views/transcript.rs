@@ -256,8 +256,12 @@ enum What {
     JobGroup(LiveJobGroup),
     Job(LiveJob),
     Chips(Vec<LiveJob>),
-    Thoughts { rows: Vec<(BlockId, u64)>, shown: bool },
-    Thinking(u64, bool),
+    Thoughts {
+        rows: Vec<(BlockId, u64)>,
+        shown: bool,
+    },
+    /// Its generation, whether thinking is shown, and its seconds so far.
+    Thinking(u64, bool, u64),
     Prose(u64),
 }
 
@@ -1038,7 +1042,8 @@ fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
     if let Some(md) = &l.md {
         col = col.child(thinking_rail(t, md, None));
     }
-    col.child(icon_row(t, Icon::Brain, t.accent, t.secondary, format!("Thinking… {}s", l.secs))).into_any_element()
+    let secs = crate::ux::copy::duration(Duration::from_secs(l.secs));
+    col.child(icon_row(t, Icon::Brain, t.accent, t.secondary, format!("Thinking… {secs}"))).into_any_element()
 }
 
 fn prose(cx: &Cx<'_>, id: Option<BlockId>, md: &Markdown, linked: bool) -> AnyElement {
