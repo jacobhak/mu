@@ -66,6 +66,21 @@ fn a_session_is_filed_from_the_list_undone_and_stays_put_when_its_agent_exits(cx
     assert_eq!(stored(&env, &id).map(|r| r.group), Some(Group::Idle), "exiting files nothing");
 }
 
+#[gpui::test]
+fn the_archive_key_files_the_focused_tiles_session_from_its_composer(cx: &mut TestAppContext) {
+    let env = Env::new("[gui]\nagent_list = \"live\"\n", model());
+    let mut app = App::launch(cx);
+    let view = app.session();
+    send_first_turn(&mut app, &view);
+    let id = env.agents().remove(0).id;
+    wait_for_listed(&mut app, &id, Group::Idle);
+
+    app.press("cmd-shift-a");
+    wait_for_group(&mut app, &env, &id, Group::Archived);
+    wait_for_only_draft(&mut app);
+    assert_eq!(env.agents().len(), 1, "archiving stops nothing");
+}
+
 /// Waits until the window's one tile is a draft.
 fn wait_for_only_draft(app: &mut App) {
     app.wait_for("the last tile to become a draft", |app| {

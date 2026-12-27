@@ -78,7 +78,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | agents.Head | excluded | No interactive project headings or scope pills. |
 | agents.CycleScope agents.CycleGroup | excluded | Cannot regroup agents or cycle list scope. |
 | agents.Message | excluded | No direct message from a list row. |
-| agents.Archive jobs.archive | AgentsViewController.perform | Archive or unarchive a session by trailing swipe, long press or the row's menu; no list key. |
+| agents.Archive jobs.archive window.archive_session | AgentsViewController.perform | Archive or unarchive a session by trailing swipe, long press or the row's menu; no list key. |
 | agents.Cancel agents.Terminate | SessionHistory.perform | Interrupt or stop an agent. |
 | jobs.open job.Open | InspectionJobs.InspectionJobsController | Open retained command output or a read-only child transcript from a listed job. |
 | job.Close | Inspection.close | Dismiss the jobs inspection panel. |
