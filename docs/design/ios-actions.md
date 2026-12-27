@@ -240,7 +240,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | view.Memory | SettingsMemory.makeMemorySettings | Read and edit user and project memory and reference notes in host settings. |
 | /model | SessionViewController.chooseModel | Choose a session model. |
 | /retry | SessionViewController.retry | Resend an unanswered request. |
-| /debug | SessionViewController.runSlash | Use `/debug request` to report and follow model requests. |
+| /debug | SessionViewController.runSlash | Use `/debug request` to report on the latest model request. |
 | /rename | SessionViewController.promptRename | Set a session title. |
 | /login /logout | SessionViewController.openAlias | Open native Accounts or the confirmation-first sign-out list. |
 | settings.Accounts | SettingsAccounts.makeAccountsSettings | Manage provider and search keys, custom endpoints and ChatGPT sign-in on the SSH host. |

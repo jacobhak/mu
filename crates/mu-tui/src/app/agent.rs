@@ -253,16 +253,6 @@ impl Agent {
             let left = mu_base::events::wait_text(left);
             let text = format!("{spin} Retrying in {left} (attempt {attempt}/{max}) · Esc cancels");
             out.push(styled(trunc(&text, w), |_| theme::get().fg(Role::Warn)));
-        } else if let Some(phase) = v.request.line(Instant::now()) {
-            let retry = km.label(&crate::keymap::RESTART_REQUEST);
-            let hint = if retry == "unbound" || v.observing { String::new() } else { format!(" · {retry} retries") };
-            let text = format!("{spin} {phase}{hint}");
-            let mut shown = trunc(&text, w);
-            if shown != text && !hint.is_empty() {
-                let detail = phase.split_once(" · ").map_or(phase.as_str(), |(_, detail)| detail);
-                shown = trunc(&format!("{spin} {retry} retries · {detail}"), w);
-            }
-            out.push(styled(shown, |_| theme::get().fg(Role::Warn)));
         }
         (out, pty_cursor)
     }
@@ -722,14 +712,13 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_stall_row_keeps_the_retry_key_and_phase() {
-        use mu_base::request::{RequestUpdate, STALL_AFTER};
+    fn a_stalled_request_adds_no_live_row() {
+        use mu_base::request::RequestUpdate;
         let mut a = agent();
+        let before = live(&a);
         let sent = RequestUpdate::Sent { model: "anthropic/claude-haiku-5-5".into() };
-        a.view.on_event_at(AgentEvent::Request(sent), Instant::now() - STALL_AFTER);
-        let rows = a.live_lines(56, '*', &Keymap::defaults()).0;
-        let text = rows.iter().map(line_text).collect::<String>();
-        assert!(text.contains("F5 retries") && text.contains("waiting for a response"), "{text}");
+        a.view.on_event_at(AgentEvent::Request(sent), Instant::now() - Duration::from_secs(120));
+        assert_eq!(live(&a), before);
     }
 
     #[test]

@@ -1090,7 +1090,7 @@ fn ctx_colour(t: &Theme, used: u64, size: u32) -> Hsla {
 }
 
 /// The composer's element tree: queue rows, the input card, and the `/` menu over the block.
-pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request: Option<String>) -> AnyElement {
+pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> AnyElement {
     let t = c.t;
     let rows = queue_rows(&agent.queued);
     let mut block = div()
@@ -1108,7 +1108,7 @@ pub fn render_composer(c: &ViewCtx, view: &ComposerView, agent: &AgentView, requ
     if !rows.is_empty() {
         block = block.child(queue(t, &rows, crate::keys::primary(&view.km, &keymap::POP_QUEUE)));
     }
-    block = block.child(input_card(c, view, agent, request));
+    block = block.child(input_card(c, view, agent));
     if let Some(m) = &view.composer.menu {
         block = block.child(slash_menu(c, m));
     }
@@ -1149,7 +1149,7 @@ fn capitalised(s: &str) -> String {
 /// The input card: the field (or the external editor's row) and the session bar. It floats over the transcript
 /// (the owner's decision): its own layer, a border, the overlay shadow. The border is the focus ring while it has
 /// the keys; while a request waits it recedes.
-fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request: Option<String>) -> Div {
+fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     let t = c.t;
     let keys = c.focused && !view.receded && view.editing.is_none();
     let content: AnyElement = match view.editing {
@@ -1171,7 +1171,7 @@ fn input_card(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request: Opti
         .when(view.grown, |d| d.flex_1().min_h_0())
         .children((!images.is_empty()).then(|| attachments(c, view)))
         .child(content)
-        .child(session_bar(c, view, agent, request))
+        .child(session_bar(c, view, agent))
 }
 
 /// The attached pictures as a row of tiles above the field. A click opens one (`ComposerEvent::Preview`); the ×
@@ -1324,37 +1324,16 @@ fn editing_row(t: &Theme, app: &'static str) -> Div {
 
 /// The session bar in small text: activity, model, thinking, mode, branch and git counts on the left; the
 /// context share and cost on the right.
-pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request: Option<String>) -> Div {
+pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView) -> Div {
     let t = c.t;
     let f = bar_facts(agent, Instant::now());
-    let mut left = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x(pt(metrics::GRID))
-        .gap_y(pt(2.0))
-        .min_w_0()
-        .when(request.is_some(), |d| d.max_w_full());
-    if f.timer.is_some() || request.is_some() {
-        let timer = f.timer.map(|timer| {
+    let mut left = div().flex().flex_wrap().items_center().gap_x(pt(metrics::GRID)).gap_y(pt(2.0)).min_w_0();
+    if let Some(timer) = f.timer {
+        left = left.child(
             tabular(div().flex().flex_none().whitespace_nowrap().items_center().gap(pt(metrics::GRID)))
                 .text_color(t.accent)
                 .child(icon(Icon::Loader, ty::SUBHEADLINE, t.accent))
-                .child(timer)
-        });
-        left = left.child(
-            div().flex().items_center().gap(pt(metrics::GRID)).min_w_0().max_w_full().children(timer).when_some(
-                request,
-                |d, line| {
-                    let phase = line
-                        .strip_prefix(&agent.status.model_id)
-                        .and_then(|rest| rest.strip_prefix(" · "))
-                        .unwrap_or(&line);
-                    let label =
-                        div().debug_selector(|| "request-phase".into()).child(copy::sentence(phase).into_owned());
-                    d.child(press::truncated("request-phase", label, line)).child(restart_request(c, view))
-                },
-            ),
+                .child(timer),
         );
     }
     let show_mode =
@@ -1442,34 +1421,6 @@ pub fn session_bar(c: &ViewCtx, view: &ComposerView, agent: &AgentView, request:
         });
     }
     bar
-}
-
-fn restart_request(c: &ViewCtx, view: &ComposerView) -> impl IntoElement {
-    const LABEL: &str = "Abort & Retry";
-    let t = c.t;
-    let bind = &keymap::RESTART_REQUEST;
-    let weak = view.weak.clone();
-    let button = press::pressable_fill(
-        "restart-request",
-        small(t)
-            .flex_none()
-            .whitespace_nowrap()
-            .px(pt(metrics::GRID))
-            .rounded(pt(metrics::RADIUS))
-            .bg(t.fill)
-            .text_color(t.label)
-            .debug_selector(|| "restart-request".into())
-            .child(LABEL),
-        Some(t.sunk),
-        press::KeyRoute::Bind(bind),
-        move |_, _, cx| {
-            ux::gone::update(&weak, cx, |_, cx| cx.emit(ComposerEvent::Key(Action::RestartRequest)));
-        },
-    );
-    match c.hint_label(bind) {
-        Some(key) => press::tip(button, format!("{LABEL}  {key}")),
-        None => button,
-    }
 }
 
 /// The width of `text` in the bar's small text, as the text system shapes it, in points at 100%.
@@ -1893,7 +1844,6 @@ mod headless {
                 &ViewCtx { t: &self.t, focused: true, dimmed: false, hints: None },
                 self.view.read(cx),
                 &self.agent,
-                None,
             )
         }
     }

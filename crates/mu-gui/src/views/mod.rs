@@ -219,6 +219,9 @@ pub enum Icon {
     PrClosed,
     Merge,
     Commit,
+    Minus,
+    /// Two overlapping squares: a maximized window's restore.
+    Restore,
 }
 
 impl Icon {
@@ -285,6 +288,8 @@ impl Icon {
             Icon::PrClosed => "git-pull-request-closed",
             Icon::Merge => "git-merge",
             Icon::Commit => "git-commit-horizontal",
+            Icon::Minus => "minus",
+            Icon::Restore => "copy",
         }
     }
 }

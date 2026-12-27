@@ -1228,9 +1228,9 @@ fn scheduled_prompt_waits_for_turn_end_then_is_sent_once(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn stalled_model_diagnostics_disappear_when_the_request_makes_progress_or_ends(cx: &mut TestAppContext) {
+fn a_stalled_request_shows_no_phase_and_restarts_only_while_it_is_live(cx: &mut TestAppContext) {
     use crate::bridge::SessionIn;
-    use mu_base::request::{RequestUpdate, STALL_AFTER};
+    use mu_base::request::RequestUpdate;
 
     let (view, vcx) = setup(cx);
     let (session, mut rx) = Session::channel();
@@ -1240,21 +1240,16 @@ fn stalled_model_diagnostics_disappear_when_the_request_makes_progress_or_ends(c
     });
     event(vcx, &view, AgentEvent::TurnStart);
     view.update(vcx, |v, cx| {
-        let at = Instant::now() - STALL_AFTER;
+        let at = Instant::now() - Duration::from_secs(120);
         let sent = AgentEvent::Request(RequestUpdate::Sent { model: "anthropic/test".into() });
         v.agent.on_event_at(sent, at);
         cx.notify();
     });
     vcx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(vcx.debug_bounds("request-phase").is_some());
-    let retry = vcx.debug_bounds("restart-request").unwrap();
-    vcx.simulate_click(retry.center(), gpui::Modifiers::none());
-    assert!(matches!(rx.try_recv(), Ok(SessionIn::Command(Command::RestartRequest))));
-
-    event(vcx, &view, AgentEvent::Request(RequestUpdate::Progress));
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(vcx.debug_bounds("request-phase").is_none());
     assert!(vcx.debug_bounds("restart-request").is_none());
+    view.update_in(vcx, |v, window, cx| v.on_run(&Run { ctx: "chat", name: "restart_request" }, window, cx));
+    assert!(matches!(rx.try_recv(), Ok(SessionIn::Command(Command::RestartRequest))));
 
     event(vcx, &view, AgentEvent::Request(RequestUpdate::Ended));
     view.update_in(vcx, |v, window, cx| {

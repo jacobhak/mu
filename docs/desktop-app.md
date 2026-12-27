@@ -100,6 +100,8 @@ A window holds tabs; a tab holds a tree of tiles. Split, close, move focus, swap
 
 **Keyboard mode on Linux.** By default, Super (the logo key) is Command (⌘) and Alt is Option (⌥). Super+T opens a tab, Ctrl+1…9 switches tabs and Super+1…9 selects agents. In text fields, Super+A selects all and Ctrl+A moves to the start of the line. The Ctrl+Shift alternatives still work if your desktop reserves a Super shortcut.
 
+**Window frame on Linux.** When the desktop leaves window decorations to the app (GNOME on Wayland, for example), the app draws its own minimize, maximize and close buttons in the tab bar. They appear on the sides set by the desktop's button layout. The app also draws a border and shadow, and you can resize the window from its edges and corners. Drag the tab bar to move the window, double-click it to maximize, or right-click it for the window menu. When the desktop draws the title bar, the app draws none of these.
+
 For Linux shortcuts and hints, set `keyboard = "native"` under `[gui]` in the startup profile and restart the app. This restores Alt+1…9 for tabs and Ctrl+A for Select All. Set `keyboard = "mac"` to switch back. The mode applies to all windows. It doesn't affect macOS or the terminal UI.
 
 - **Tiles** show a session or a view: the agent list, review (the changed files since the branch's base, each foldable to its diff), jobs, plan (the plan under review, else the last parked one), files (recent files and an outline of the directory), a subagent's transcript, a tool's full output, a memory file (reloaded when it changes on disk), or an `$EDITOR` terminal. `open_view` picks a view for the focused tile; `pin_view` ties it to its session. Dividers between tiles are dragged with the pointer.
@@ -145,7 +147,7 @@ Your messages and the assistant’s replies stay visible. Work groups, tool deta
 - **Starting fresh:** `/handoff --local` clears the tile's old conversation and puts a [local handoff brief](usage.md#handoff) in the new session's composer. Review and send it when ready; the original session stays in the session list.
 - **Visible models:** choose **Edit visible models…** at the bottom of the model picker to get a checklist of every model. A click or Enter shows or hides the highlighted model without switching to it; **Done** or Esc returns to the picker, and the typed filter stays. `@role` rows are always listed. The row is the last one the arrow keys reach, so it works with every model hidden. The list is the host's, [shared with the terminal and iOS](model-roles.md#modelstoml); a host too old to hide models has no such row.
 - **Thinking:** The chip shows `∞` when [persistent mode](providers.md#thinking-per-provider) is selected.
-- **Stalled model requests:** With a wire-55 host, click **Abort & Retry** in the status bar when it shows the request's phase, or press F5 or Alt+R in chat while the request is active. Alt+R in the focused pull request panel marks the PR ready for review instead. See [request diagnostics](usage.md#stalled-model-requests).
+- **Stalled model requests:** With a wire-55 host, press F5 or Alt+R in chat while the request is active, or choose **Abort & Retry Request** from the menu. Alt+R in the focused pull request panel marks the PR ready for review instead. See [request diagnostics](usage.md#stalled-model-requests).
 
 ### Answering questions
 

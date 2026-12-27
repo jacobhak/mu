@@ -141,8 +141,7 @@ fn bar_row(t: &Theme, w: &mut Window, cx: &mut App, label: &'static str, pr: Opt
         v.set_pr(pr, cx);
         v.set_compact(compact);
     });
-    let bar =
-        session_bar(&ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }, view.read(cx), &agent, None);
+    let bar = session_bar(&ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }, view.read(cx), &agent);
     div().flex().flex_col().gap(pt(metrics::GRID)).child(small(t).text_color(t.tertiary).child(label)).child(bar)
 }
 
@@ -303,12 +302,8 @@ fn show(t: &Theme, window: &mut Window, cx: &mut App, spec: Spec) -> AnyElement 
         }
     });
     // A tile gives the composer its height and its room above for the pickers: the scene does the same.
-    let el = render_composer(
-        &ViewCtx { t, focused: true, dimmed: false, hints: super::hints() },
-        view.read(cx),
-        &agent,
-        None,
-    );
+    let el =
+        render_composer(&ViewCtx { t, focused: true, dimmed: false, hints: super::hints() }, view.read(cx), &agent);
     div().size_full().flex().flex_col().justify_end().child(el).into_any_element()
 }
 

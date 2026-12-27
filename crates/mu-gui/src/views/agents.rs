@@ -573,18 +573,35 @@ pub fn open_override(m: &Modifiers, mac: bool) -> Option<OpenSession> {
 
 /// A row that a click picks (`pick`); a list drawn with none (a scene) is not clickable. `hover` is the fill under
 /// the pointer.
-fn pickable(row: Div, at: usize, pick: Option<&Pick>, hover: Option<Hsla>) -> AnyElement {
+fn pickable(
+    row: Div,
+    at: usize,
+    pick: Option<&Pick>,
+    hover: Option<Hsla>,
+    on_hover: Option<(&OnHover, String)>,
+) -> AnyElement {
     let Some(pick) = pick else { return row.into_any_element() };
     let pick = pick.clone();
-    press::swallow_down(press::pressable_fill(
-        ("agent-row", at),
+    // Keyed by session, not place: a poll that reorders the rows under a still pointer moves hover with the session.
+    let id = match &on_hover {
+        Some((_, key)) => press::child_id("agent-row", key.clone()),
+        None => press::item_id("agent-row", at),
+    };
+    let el = press::swallow_down(press::pressable_fill(
+        id,
         row,
         hover,
         press::KeyRoute::Bind(&mu_front::keymap::JOBS_OPEN),
         move |ev, window, cx| pick(at, open_override(&ev.modifiers(), crate::keys::mac()), window, cx),
     ))
-    .debug_selector(move || format!("agent-row-{at}"))
-    .into_any_element()
+    .debug_selector(move || format!("agent-row-{at}"));
+    match on_hover {
+        Some((on, key)) => {
+            let on = on.clone();
+            el.on_hover(move |inside, window, cx| on(key.clone(), *inside, window, cx)).into_any_element()
+        }
+        None => el.into_any_element(),
+    }
 }
 
 /// What the list draws besides its rows: what a click on a heading or a "Show more" row does, and the rows the
@@ -595,52 +612,54 @@ pub struct Extras<'a> {
     pub numbers: &'a [String],
     /// What the button a row shows under the pointer calls, with the row's key.
     pub archive: Option<&'a OnArchive>,
+    /// The key of the row under the pointer, and what the rows call as the pointer enters (`true`) or leaves one.
+    /// The hover is the view's state, not a style, so the layout makes room for the row's button.
+    pub hovered: Option<&'a str>,
+    pub on_hover: Option<&'a OnHover>,
 }
 
 pub type OnArchive = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type OnHover = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 
-/// The row's `Archive` / `Unarchive`, at its end while the pointer is over it. A request is answered first, and a draft
-/// has nothing to file.
-fn with_archive(c: &ViewCtx, row_: Div, r: &Row, at: usize, on: Option<&OnArchive>) -> Div {
-    let Some(on) = on else { return row_ };
-    if r.state == super::AgentState::NeedsYou || r.key.starts_with(crate::watch::DRAFT_KEY) {
-        return row_;
+/// The row's `Archive` / `Unarchive` while the pointer is over it, in flow after the title, so the title truncates
+/// instead of running under it. A request is answered first, and a draft has nothing to file.
+fn archive_button(c: &ViewCtx, r: &Row, at: usize, extras: &Extras) -> Option<AnyElement> {
+    let on = extras.archive?;
+    if extras.hovered.is_none_or(|h| h != r.key)
+        || r.state == super::AgentState::NeedsYou
+        || r.key.starts_with(crate::watch::DRAFT_KEY)
+    {
+        return None;
     }
     let t = c.t;
-    // What a press on it does, as `lifecycle::request` reads the row.
-    let label = match (r.archived, r.pending, r.state) {
-        (true, _, _) => "Unarchive",
-        (_, true, _) => "Cancel Archive",
-        (_, _, super::AgentState::Running) => "Archive When Finished",
-        _ => "Archive",
+    // What a press on it does, as `lifecycle::request` reads the row; the tooltip says it in full.
+    let (label, tip) = match (r.archived, r.pending, r.state) {
+        (true, _, _) => ("Unarchive", "Unarchive"),
+        (_, true, _) => ("Cancel Archive", "Cancel Archive"),
+        (_, _, super::AgentState::Running) => ("Archive", "Archive When Finished"),
+        _ => ("Archive", "Archive"),
     };
-    let group: SharedString = format!("agent-row-archive-{at}").into();
     let (on, key) = (on.clone(), r.key.clone());
     let button = small(t)
-        .absolute()
-        .right(pt(metrics::GRID))
-        .bottom(pt(metrics::GRID))
+        .flex_none()
+        .whitespace_nowrap()
         .px(pt(metrics::GRID))
         .rounded(pt(metrics::RADIUS))
-        .bg(t.raised)
-        .border_1()
-        .border_color(t.border)
+        .bg(t.fill)
         .text_color(t.label)
-        .invisible()
-        .group_hover(group.clone(), |d| d.visible())
         .debug_selector(move || format!("row-archive-{at}"))
         .child(label);
     let button = press::pressable_fill(
         press::item_id("row-archive", at),
         button,
-        Some(t.fill),
+        Some(t.fill_faint),
         press::KeyRoute::Bind(&mu_front::keymap::JOBS_ARCHIVE),
         move |_, window, cx| {
             cx.stop_propagation();
             on(key.clone(), window, cx)
         },
     );
-    row_.relative().group(group).child(press::swallow_down(press::tip(button, format!("{label} (a)"))))
+    Some(press::swallow_down(press::tip(button, format!("{tip} (a)"))).into_any_element())
 }
 
 /// What a click on a project's heading or its "Show more" row calls.
@@ -974,7 +993,7 @@ fn body(
     st: &State,
     line: Option<&Entity<Line>>,
     extras: &Extras,
-    row: impl Fn(&Row, bool, Option<Div>) -> Div,
+    row: impl Fn(&Row, bool, Option<Div>, Option<AnyElement>) -> Div,
     pick: Option<&Pick>,
 ) -> (Vec<AnyElement>, Option<usize>) {
     let t = c.t;
@@ -997,8 +1016,10 @@ fn body(
                     shown = Some(out.len());
                 }
                 at += 1;
-                let drawn = with_archive(c, row(r, sel, number(c, extras.numbers, r, sel)), r, at - 1, extras.archive);
-                pickable(drawn, at - 1, pick, hover_of(t, sel))
+                let n = number(c, extras.numbers, r, sel);
+                let drawn = row(r, sel, n, archive_button(c, r, at - 1, extras));
+                let hover = extras.on_hover.map(|on| (on, r.key.clone()));
+                pickable(drawn, at - 1, pick, hover_of(t, sel), hover)
             }
             Child::Under(r) => {
                 under(c, st, r, line).map_or_else(|| div().into_any_element(), IntoElement::into_any_element)
@@ -1018,7 +1039,7 @@ fn narrow_view(
     extras: &Extras,
 ) -> AnyElement {
     let t = c.t;
-    let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n| narrow_row(c, listing, r, sel, n), pick);
+    let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n, a| narrow_row(c, listing, r, sel, n, a), pick);
     let find = find_field(t, st, line);
     let filters = filter_bar(c, &listing.shape, extras.head);
     let list_body = if rows.is_empty() {
@@ -1044,7 +1065,14 @@ fn narrow_view(
 
 /// A row in the bar, a card of two lines: the project's folder name and, at the end, the row's status; then the
 /// title. Under its project folder, one line: the title, then the status.
-fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: Option<Div>) -> Div {
+fn narrow_row(
+    c: &ViewCtx,
+    listing: &Listing,
+    r: &Row,
+    selected: bool,
+    number: Option<Div>,
+    archive: Option<AnyElement>,
+) -> Div {
     let t = c.t;
     let fg = |normal| row_fg(t, selected, c.focused, normal);
     let on = selected && c.focused;
@@ -1093,6 +1121,7 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         return card
             .gap(pt(metrics::GRID))
             .child(title_line().flex_1())
+            .children(archive)
             .child(pill())
             .children(status(t, r, listing.shape.group, on))
             .children(number);
@@ -1112,8 +1141,14 @@ fn narrow_row(c: &ViewCtx, listing: &Listing, r: &Row, selected: bool, number: O
         ))
         .child(div().flex_1())
         .children(status(t, r, listing.shape.group, on));
-    let bottom =
-        div().flex().items_center().gap(pt(metrics::GRID)).min_w_0().child(title_line().flex_1()).children(number);
+    let bottom = div()
+        .flex()
+        .items_center()
+        .gap(pt(metrics::GRID))
+        .min_w_0()
+        .child(title_line().flex_1())
+        .children(archive)
+        .children(number);
     card.flex_col().items_stretch().gap(pt(0.)).child(top).child(bottom)
 }
 
@@ -1224,7 +1259,7 @@ fn wide_view(
         )
         .child(filter_bar(c, &listing.shape, extras.head));
 
-    let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n| table_row(c, listing, r, w, sel, n), pick);
+    let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n, a| table_row(c, listing, r, w, sel, n, a), pick);
     // The header row is the column's first child.
     let body = scroll_rows(WIDE_SCROLL, shown.map(|s| s + 1))
         .px(pt(metrics::PAD))
@@ -1282,27 +1317,52 @@ fn header_row(t: &Theme, w: Widths) -> Div {
         .child(cell("cost", small(t), w.cost, "Cost").text_right())
 }
 
-fn table_row(c: &ViewCtx, listing: &Listing, r: &Row, w: Widths, selected: bool, number: Option<Div>) -> Div {
+fn table_row(
+    c: &ViewCtx,
+    listing: &Listing,
+    r: &Row,
+    w: Widths,
+    selected: bool,
+    number: Option<Div>,
+    archive: Option<AnyElement>,
+) -> Div {
     let t = c.t;
     let muted = row_fg(t, selected, c.focused, t.secondary);
     row(t, selected, c.focused)
         .gap(pt(metrics::COLUMN))
         .child(
-            title_cell().child(lead(t, r)).child(press::truncated(
-                "row-title",
-                ui(t)
-                    .text_color(row_fg(t, selected, c.focused, if r.fresh { t.tertiary } else { t.label }))
-                    .child(shown_title(r).to_string()),
-                shown_title(r).to_string(),
-            )),
+            title_cell().child(lead(t, r)).child(
+                press::truncated(
+                    "row-title",
+                    ui(t)
+                        .text_color(row_fg(t, selected, c.focused, if r.fresh { t.tertiary } else { t.label }))
+                        .child(shown_title(r).to_string()),
+                    shown_title(r).to_string(),
+                )
+                .flex_1(),
+            ),
         )
         .children(
             w.project.map(|p| cell("project", small(t).text_color(muted), p, listing.label(&r.project).to_string())),
         )
         .child(cell("host", small(t).text_color(muted), w.host, r.host.clone()))
         .child(cell("attached", small(t).text_color(muted), w.attached, r.attached.clone()))
-        .child(cell("ran", small(t).text_color(muted), w.ran, r.ran.clone()).text_right())
-        .child(cell("cost", small(t).text_color(muted), w.cost, r.cost.clone()).text_right())
+        // Under the pointer the row's button takes the place of its last two columns, as hover actions do, so the
+        // title and the columns keep their room.
+        .map(|d| match archive {
+            Some(button) => d.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .overflow_hidden()
+                    .w(pt(w.ran + metrics::COLUMN + w.cost))
+                    .child(button),
+            ),
+            None => d
+                .child(cell("ran", small(t).text_color(muted), w.ran, r.ran.clone()).text_right())
+                .child(cell("cost", small(t).text_color(muted), w.cost, r.cost.clone()).text_right()),
+        })
         .children(number)
 }
 
@@ -1468,9 +1528,9 @@ mod tests {
         let l = Listing::of(vec![r.clone()]);
         let t = crate::theme::Theme::build(0);
         let c = ViewCtx { t: &t, focused: true, dimmed: false, hints: None };
-        let wide = crate::ux::press::tests::tips_of(|| drop(table_row(&c, &l, &r, widths(&l), false, None)));
+        let wide = crate::ux::press::tests::tips_of(|| drop(table_row(&c, &l, &r, widths(&l), false, None, None)));
         assert!(wide.iter().any(|s| s == long), "table row: {wide:?}");
-        let narrow = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &r, false, None)));
+        let narrow = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &r, false, None, None)));
         assert!(narrow.iter().any(|s| s == long), "narrow row: {narrow:?}");
     }
 
@@ -1496,11 +1556,11 @@ mod tests {
         assert!(!Listing::of(vec![without.clone()]).has_prs(), "no card has a glyph: no slot");
         let t = crate::theme::Theme::build(0);
         let c = ViewCtx { t: &t, focused: true, dimmed: false, hints: None };
-        let tips = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &with, false, None)));
+        let tips = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &with, false, None, None)));
         let tip = tips.iter().find(|s| s.contains("Stack of")).expect("the glyph has a tooltip");
         assert!(tip.starts_with("#"), "{tip}");
         assert!(tip.contains("Stack of 3: #212, #214, #215"), "{tip}");
-        let bare = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &without, false, None)));
+        let bare = crate::ux::press::tests::tips_of(|| drop(narrow_row(&c, &l, &without, false, None, None)));
         assert!(bare.iter().all(|s| !s.contains("Stack of")), "{bare:?}");
     }
 

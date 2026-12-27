@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# d.sh front | raise | click X Y | type TEXT | key NAME | shot NAME      (macOS; the gui-drive skill)
+# d.sh front | raise | click X Y | hover X Y | type TEXT | key NAME | shot NAME      (macOS; the gui-drive skill)
 # Every action first checks that mu-gui is the frontmost process and stops when it is not. X Y are pixels of a
 # `shot` image (scaled to 1700 wide), turned into screen points through the window's place and size.
 set -eu
@@ -22,7 +22,7 @@ case "${1:-}" in
     osascript -e 'tell application "System Events" to set frontmost of process "mu-gui" to true'
     sleep 0.5
     check ;;
-  click)
+  click | hover)
     check
     read -r wx wy ww _ <<< "$(bounds)"
     sx=$(awk -v w="$wx" -v ww="$ww" -v x="$2" 'BEGIN{printf "%d", w + x * ww / 1700}')
@@ -32,9 +32,10 @@ case "${1:-}" in
 ObjC.import('ApplicationServices');
 const p = {x: $sx, y: $sy};
 const post = (t) => { const e = \$.CGEventCreateMouseEvent(null, t, p, \$.kCGMouseButtonLeft); \$.CGEventPost(\$.kCGHIDEventTap, e); };
-post(\$.kCGEventMouseMoved); delay(0.1); post(\$.kCGEventLeftMouseDown); delay(0.08); post(\$.kCGEventLeftMouseUp);
+post(\$.kCGEventMouseMoved);
+if ('$1' === 'click') { delay(0.1); post(\$.kCGEventLeftMouseDown); delay(0.08); post(\$.kCGEventLeftMouseUp); }
 'ok'"
-    echo "clicked $sx,$sy" ;;
+    echo "$1 $sx,$sy" ;;
   scroll)
     # LINES lines of the wheel over the middle of the window: positive scrolls up, to earlier content.
     check
@@ -59,5 +60,5 @@ delay(0.1);
   shot)
     check
     bash "$here/shot.sh" "$2" ;;
-  *) echo "usage: d.sh front|raise|click X Y|type TEXT|key NAME|shot NAME" >&2; exit 2 ;;
+  *) echo "usage: d.sh front|raise|click X Y|hover X Y|type TEXT|key NAME|shot NAME" >&2; exit 2 ;;
 esac

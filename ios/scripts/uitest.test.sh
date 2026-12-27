@@ -162,6 +162,6 @@ bash "$work/scripts/real-host-uitest.sh" --onboarding
 grep -Fxq 'OnboardingUITests/testSessionOnlyChoiceClosesThePickerAndShowsReady' "$work/selection"
 MU_UITEST_SHOTS=1 bash "$work/scripts/real-host-uitest.sh" --onboarding
 grep -Fxq 'OnboardingUITests' "$work/selection"
-passed_test='RealHostUITests testStalledRequestCanBeRestartedFromTheComposer' \
+passed_test='RealHostUITests testRunningRequestCanBeRestartedFromTheKeyboard' \
     bash "$work/scripts/real-host-uitest.sh" --request
-grep -Fxq 'RealHostUITests/testStalledRequestCanBeRestartedFromTheComposer' "$work/selection"
+grep -Fxq 'RealHostUITests/testRunningRequestCanBeRestartedFromTheKeyboard' "$work/selection"

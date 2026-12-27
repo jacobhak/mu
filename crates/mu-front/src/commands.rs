@@ -46,7 +46,7 @@ pub static COMMANDS: [Command; 50] = [
     cmd("fork", "Continue in a copy of this session; the original stays as it is"),
     cmd("rewind", "Go back to before an earlier prompt, or to after an earlier reply"),
     cmd("retry", "Resend the last request after a failed or aborted turn"),
-    cmd("debug", "Follow the latest model request [request]").needs_arg().busy_ok(),
+    cmd("debug", "Report on the latest model request [request]").needs_arg().busy_ok(),
     cmd("handoff", "Start a new session with a brief of this one, made without a model [--local]").needs_arg(),
     cmd("roles", "Edit saved model roles [@role]").busy_ok(),
     cmd("model", "Switch this session's model; applies at the next step if busy").busy_ok(),

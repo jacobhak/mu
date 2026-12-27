@@ -498,13 +498,6 @@ impl MobileClient {
         result.blocking_recv().map_err(|_| failed("Session ended before restarting the request"))?.map_err(failed)
     }
 
-    /// Samples the live request clock without reading or publishing a transcript snapshot.
-    pub async fn request_line(&self) -> Option<String> {
-        let (reply, result) = oneshot::channel();
-        self.control_session(Action::ReadRequestLine(reply)).ok()?;
-        result.await.ok().flatten()
-    }
-
     pub fn set_model(&self, id: String) -> Result<(), MobileError> {
         let id = id.trim().to_owned();
         if id.is_empty() {

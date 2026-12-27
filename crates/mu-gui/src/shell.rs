@@ -353,6 +353,8 @@ pub struct Shell {
     layouts: Layouts,
     /// The divider under the pointer's button, while it is dragged.
     drag: Option<Drag>,
+    /// The client-side decorations a scene draws in place of the window's own.
+    pub(crate) scene_csd: Option<crate::decorations::Csd>,
     left_bar_width: f32,
     right_bar_width: Option<f32>,
     /// The setup panel's text field when the screen has one that is not a secret.
@@ -381,9 +383,21 @@ struct Closed {
 
 /// The target and starting geometry of a resize gesture.
 enum Drag {
-    Split { path: Vec<bool>, axis: Axis, bounds: Rc<Cell<Bounds<Pixels>>> },
-    LeftBar { start_x: Pixels, width: f32 },
-    RightBar { start_x: Pixels, width: f32 },
+    Split {
+        path: Vec<bool>,
+        axis: Axis,
+        bounds: Rc<Cell<Bounds<Pixels>>>,
+    },
+    LeftBar {
+        start_x: Pixels,
+        width: f32,
+    },
+    RightBar {
+        start_x: Pixels,
+        width: f32,
+    },
+    /// A press on the tab bar of a client-decorated window: its first drag moves the window.
+    Window,
 }
 
 impl Focusable for Shell {
@@ -462,6 +476,7 @@ impl Shell {
             offers: VecDeque::new(),
             layouts,
             drag: None,
+            scene_csd: None,
             left_bar_width: metrics::LEFT_BAR_W,
             right_bar_width: None,
             setup_line: None,
@@ -622,6 +637,7 @@ impl Shell {
             offers: VecDeque::new(),
             layouts: Layouts::empty(),
             drag: None,
+            scene_csd: None,
             left_bar_width: metrics::LEFT_BAR_W,
             right_bar_width: None,
             setup_line: None,

@@ -335,7 +335,7 @@ jobs:
             MU_UITEST_SIM_NAME=mu-ios-uitest-iPhone-17-serial MU_UITEST_OUT=build/uitest-real-host \
               ios/rust/target/debug/real-host --exec ios/scripts/uitest.sh iphone \
                 ComposerFlowUITests/testDockAnswerFieldAndComposerShareTheKeyboard \
-                RealHostUITests/testStalledRequestCanBeRestartedFromTheComposer
+                RealHostUITests/testRunningRequestCanBeRestartedFromTheKeyboard
             ipad_tests=(
               TabletWorkspaceUITests/testSidebarRefreshUpdatesOpenTranscriptBadge
               TabletWorkspaceUITests/testSwitchTypingBetweenTwoVisibleSessions
@@ -369,7 +369,7 @@ jobs:
             grep -Eq "(LifecycleUITests testSidebarAndConversationAgreeOnArchive\]|\.testSidebarAndConversationAgreeOnArchive\(\))' passed" ios/build/uitest-ipad-life/result.txt
             grep -Eq "(RealHostUITests testChosenModelServesTheTurnAndSurvivesReconnect\]|\.testChosenModelServesTheTurnAndSurvivesReconnect\(\))' passed" ios/build/uitest/result.txt
             grep -Eq "(ComposerFlowUITests testDockAnswerFieldAndComposerShareTheKeyboard\]|\.testDockAnswerFieldAndComposerShareTheKeyboard\(\))' passed" ios/build/uitest-real-host/result.txt
-            grep -Eq "(RealHostUITests testStalledRequestCanBeRestartedFromTheComposer\]|\.testStalledRequestCanBeRestartedFromTheComposer\(\))' passed" ios/build/uitest-real-host/result.txt
+            grep -Eq "(RealHostUITests testRunningRequestCanBeRestartedFromTheKeyboard\]|\.testRunningRequestCanBeRestartedFromTheKeyboard\(\))' passed" ios/build/uitest-real-host/result.txt
           }
           if [ -f /usr/local/var/mac-heavy-slots/simulator ]; then
             export -f run_suite

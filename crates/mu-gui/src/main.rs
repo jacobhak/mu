@@ -10,6 +10,7 @@ mod binding;
 mod bridge;
 mod child;
 mod cursor;
+mod decorations;
 #[cfg(test)]
 mod e2e;
 #[cfg(test)]
