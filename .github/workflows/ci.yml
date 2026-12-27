@@ -195,29 +195,38 @@ jobs:
           out=$(scripts/ci-paths.sh)
           printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
   macos:
-    # macOS core + desktop app checks on the self-hosted Mac (iOS parity runs in parallel in macos-ios).
+    # macOS core checks on a GitHub-hosted runner (free for public repos); the desktop app runs in parallel in
+    # macos-gui and iOS parity on the self-hosted Mac in macos-ios.
     # Same-repo PRs only: avoids re-running on main right after merge (release.yml checks macOS before shipping).
-    # A JIT-provisioned runner carries only the labels it was created with, so there is no implicit self-hosted
-    # or macOS label to match on.
     needs: [paths]
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      (needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true' || needs.paths.outputs.scripts == 'true')
-    runs-on: mu-ci
+      (needs.paths.outputs.core == 'true' || needs.paths.outputs.scripts == 'true')
+    runs-on: macos-15
     timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - run: rustup toolchain install && rustup component add rustfmt clippy rustc-codegen-cranelift-preview
       - name: test Mac target snapshots
         if: needs.paths.outputs.scripts == 'true'
         run: scripts/ci-mac-target.test.sh
-      # PR-only APFS snapshots; release.yml never restores or saves them.
-      - name: restore Mac target snapshot
-        if: needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true'
-        run: scripts/ci-mac-target.sh restore
+      # The maint scripts call timeout(1), which the macos-15 image lacks. Only timeout: GNU coreutils on PATH
+      # would hide BSD-vs-GNU differences this job exists to catch.
+      - name: provide timeout
+        if: needs.paths.outputs.core != 'true' && needs.paths.outputs.scripts == 'true'
+        run: |
+          command -v timeout > /dev/null && exit 0
+          brew install coreutils
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(brew --prefix)/bin/gtimeout" "$RUNNER_TEMP/bin/timeout"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: run macOS platform checks
         if: needs.paths.outputs.core == 'true'
         env:
@@ -227,6 +236,26 @@ jobs:
       - name: run fast script checks
         if: needs.paths.outputs.core != 'true' && needs.paths.outputs.scripts == 'true'
         run: MU_CI_SKIP_RUST=1 scripts/ci-checks.sh
+      - if: always()
+        run: sccache --show-stats || true
+  macos-gui:
+    # macOS desktop app checks on a GitHub-hosted runner, in parallel with macos.
+    needs: [paths]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true')
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - run: rustup toolchain install && rustup component add clippy rustc-codegen-cranelift-preview
       - name: run gui checks
         if: needs.paths.outputs.gui_ui == 'true'
         env:
@@ -241,13 +270,10 @@ jobs:
           MU_PACKAGE_PROFILE=debug scripts/build-mcp-http.sh build
           MU_PACKAGE_PROFILE=debug MU_PACKAGE_NO_TAR=1 scripts/package-gui.sh
           codesign -v dist/mu.app
-      - name: save Mac target snapshot
-        if: success() && (needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true')
-        run: scripts/ci-mac-target.sh save
-      - if: always() && (needs.paths.outputs.core == 'true' || needs.paths.outputs.gui_ui == 'true' || needs.paths.outputs.bundle == 'true')
+      - if: always()
         run: sccache --show-stats || true
   macos-ios:
-    # iOS Rust target check and simulator parity tests, running in parallel with macos on a second Mac slot.
+    # iOS Rust target check and simulator parity tests on the self-hosted Mac.
     needs: [paths]
     if: >-
       github.event_name == 'pull_request' &&

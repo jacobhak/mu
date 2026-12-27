@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The desktop app's checks: clippy and tests for mu-gui. scripts/ci-checks.sh leaves the crate out (it needs
-# GPUI's system libraries and a long build); the gui-linux and macos jobs in ci.yml run this instead.
+# GPUI's system libraries and a long build); the gui-linux and macos-gui jobs in ci.yml run this instead.
 # On Linux the libraries are in .github/runner/Dockerfile.
 set -euo pipefail
 cd "$(dirname "$0")/.."
