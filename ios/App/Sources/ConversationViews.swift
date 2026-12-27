@@ -451,6 +451,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                 grid.onSelectionLayout = { [weak column] in column?.refreshSelection() }
                 grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
                 block = grid
+            case .diagram(let source):
+                block = DiagramBlockView(source: source)
             }
             column.insertArrangedSubview(block, at: column.arrangedSubviews.count - imageButtons.count)
             extraBlocks.append(block)
@@ -1528,6 +1530,7 @@ final class RequestDock: UIView {
                 switch part {
                 case .text(let value): stack.addArrangedSubview(richText(value))
                 case .table(let rows): stack.addArrangedSubview(MarkdownGrid(rows, makeCell: richText))
+                case .diagram(let source): stack.addArrangedSubview(DiagramBlockView(source: source))
                 }
             }
         }
@@ -1559,6 +1562,8 @@ final class RequestDock: UIView {
                     stack.addArrangedSubview(richText(value))
                 case .table(let rows):
                     stack.addArrangedSubview(MarkdownGrid(rows, makeCell: richText))
+                case .diagram(let source):
+                    stack.addArrangedSubview(DiagramBlockView(source: source))
                 }
             }
         }

@@ -29,7 +29,7 @@ test = false
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-mu-base = { path = "../../crates/mu-base" }
+mu-base = { path = "../../crates/mu-base", features = ["diagram-draw"] }
 mu-common = { path = "../../crates/mu-common" }
 mu-front = { path = "../../crates/mu-front", features = ["syntax"] }
 mu-testutil = { path = "../../crates/mu-testutil", optional = true }

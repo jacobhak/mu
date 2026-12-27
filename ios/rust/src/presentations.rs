@@ -1,4 +1,7 @@
 use mu_base::chart::{Chart, Kind};
+use mu_base::diagram::{
+    Diagram, PathCmd, Rgba, TextAnchor, TextBaseline, ThemeAppearance, VectorDiagram, VectorItem,
+};
 use mu_base::present::{self, Embedded, ItemKind, Presented, Segment};
 
 use crate::{MobileClient, MobileError, failed, tools::strip};
@@ -7,6 +10,7 @@ use crate::{MobileClient, MobileError, failed, tools::strip};
 pub enum RichResult {
     Presentation { items: Vec<PresentedItem>, notes: Vec<String> },
     Chart { value: NativeChart },
+    Diagram { value: NativeDiagram },
 }
 
 impl RichResult {
@@ -58,6 +62,7 @@ impl RichResult {
         match self {
             Self::Presentation { .. } => present::MAX_RECORD_BYTES,
             Self::Chart { value } => value.weight(),
+            Self::Diagram { value } => value.weight(),
         }
     }
 }
@@ -268,4 +273,156 @@ impl NativeChart {
             + self.series.iter().map(|s| s.name.len() + s.points.len() * size_of::<ChartPoint>()).sum::<usize>()
             + self.bars.iter().map(|b| b.label.len() + size_of::<ChartBar>()).sum::<usize>()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NativeDiagram {
+    pub title: String,
+    pub kind: String,
+    pub source: String,
+}
+
+impl From<Diagram> for NativeDiagram {
+    fn from(d: Diagram) -> Self {
+        Self { title: d.title.map(|t| strip(&t)).unwrap_or_default(), kind: d.kind, source: d.source }
+    }
+}
+
+impl NativeDiagram {
+    pub(crate) fn weight(&self) -> usize {
+        self.title.len() + self.kind.len() + self.source.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct DiagramColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: f32,
+}
+
+impl From<Rgba> for DiagramColor {
+    fn from(c: Rgba) -> Self {
+        Self { r: c.r, g: c.g, b: c.b, a: c.a }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DiagramStroke {
+    pub color: DiagramColor,
+    pub width: f32,
+    pub dash: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
+pub enum DiagramPathCmd {
+    MoveTo { x: f32, y: f32 },
+    LineTo { x: f32, y: f32 },
+    QuadTo { cx: f32, cy: f32, x: f32, y: f32 },
+    CubicTo { c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32 },
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DiagramTextAnchor {
+    Start,
+    Middle,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DiagramTextBaseline {
+    Alphabetic,
+    Central,
+    Middle,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Enum)]
+pub enum DiagramItem {
+    Path { commands: Vec<DiagramPathCmd>, fill: Option<DiagramColor>, stroke: Option<DiagramStroke> },
+    Text {
+        x: f32,
+        y: f32,
+        text: String,
+        font_size: f32,
+        bold: bool,
+        italic: bool,
+        monospace: bool,
+        anchor: DiagramTextAnchor,
+        baseline: DiagramTextBaseline,
+        color: DiagramColor,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct NativeDiagramScene {
+    pub width: f32,
+    pub height: f32,
+    pub items: Vec<DiagramItem>,
+}
+
+impl From<VectorDiagram> for NativeDiagramScene {
+    fn from(s: VectorDiagram) -> Self {
+        let items = s
+            .items
+            .into_iter()
+            .map(|item| match item {
+                VectorItem::Path { commands, fill, stroke } => DiagramItem::Path {
+                    commands: commands
+                        .into_iter()
+                        .map(|c| match c {
+                            PathCmd::MoveTo([x, y]) => DiagramPathCmd::MoveTo { x, y },
+                            PathCmd::LineTo([x, y]) => DiagramPathCmd::LineTo { x, y },
+                            PathCmd::QuadTo([cx, cy], [x, y]) => DiagramPathCmd::QuadTo { cx, cy, x, y },
+                            PathCmd::CubicTo([c1x, c1y], [c2x, c2y], [x, y]) => {
+                                DiagramPathCmd::CubicTo { c1x, c1y, c2x, c2y, x, y }
+                            }
+                            PathCmd::Close => DiagramPathCmd::Close,
+                        })
+                        .collect(),
+                    fill: fill.map(DiagramColor::from),
+                    stroke: stroke.map(|st| DiagramStroke {
+                        color: st.color.into(),
+                        width: st.width,
+                        dash: st.dash.map(|[a, b]| vec![a, b]).unwrap_or_default(),
+                    }),
+                },
+                VectorItem::Text { x, y, text, font_size, bold, italic, monospace, anchor, baseline, color } => {
+                    DiagramItem::Text {
+                        x,
+                        y,
+                        text,
+                        font_size,
+                        bold,
+                        italic,
+                        monospace,
+                        anchor: match anchor {
+                            TextAnchor::Start => DiagramTextAnchor::Start,
+                            TextAnchor::Middle => DiagramTextAnchor::Middle,
+                            TextAnchor::End => DiagramTextAnchor::End,
+                        },
+                        baseline: match baseline {
+                            TextBaseline::Alphabetic => DiagramTextBaseline::Alphabetic,
+                            TextBaseline::Central => DiagramTextBaseline::Central,
+                            TextBaseline::Middle => DiagramTextBaseline::Middle,
+                        },
+                        color: color.into(),
+                    }
+                }
+            })
+            .collect();
+        Self { width: s.width, height: s.height, items }
+    }
+}
+
+#[uniffi::export]
+pub fn is_valid_mermaid_diagram(source: String) -> bool {
+    mu_base::diagram::render_vector(&source, ThemeAppearance::Light).is_ok()
+}
+
+#[uniffi::export]
+pub fn render_mermaid_diagram(source: String, dark: bool) -> Option<NativeDiagramScene> {
+    let app = if dark { ThemeAppearance::Dark } else { ThemeAppearance::Light };
+    mu_base::diagram::render_vector(&source, app).ok().map(NativeDiagramScene::from)
 }

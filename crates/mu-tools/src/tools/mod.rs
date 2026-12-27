@@ -2,6 +2,7 @@ mod archive;
 mod ask;
 pub mod cache_fanout;
 pub mod chart;
+pub mod diagram;
 pub mod diff;
 pub mod docs;
 pub mod edit;
@@ -482,6 +483,12 @@ pub static BUILTINS: &[Builtin] = &[
         call: |_, args, _| Box::pin(async move { chart::run(args) }),
     },
     Builtin {
+        name: "diagram",
+        access: Access::Read,
+        def: Some(|| tool_def("diagram", diagram::description(), diagram::schema())),
+        call: |_, args, _| Box::pin(async move { diagram::run(args) }),
+    },
+    Builtin {
         name: "present",
         access: Access::ByArgs,
         def: Some(|| tool_def("present", present::description(), present::schema())),
@@ -688,6 +695,7 @@ mod table_tests {
                 "pr_link",
                 "ask",
                 "chart",
+                "diagram",
                 "present",
                 "name_session"
             ]

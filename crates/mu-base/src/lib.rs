@@ -12,6 +12,7 @@ pub mod config;
 pub mod contracts;
 pub mod custom;
 pub mod dependencies;
+pub mod diagram;
 pub mod events;
 pub mod git;
 pub mod image;

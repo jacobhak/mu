@@ -15,6 +15,8 @@ use serde_json::Value;
 const CMD_CUT: usize = 12;
 /// Widest a chart card is drawn: a line stretched over a wide terminal reads worse, not better.
 pub const CHART_WIDTH: usize = 100;
+/// Widest a diagram card is drawn in the terminal.
+pub const DIAGRAM_WIDTH: usize = 120;
 
 /// What the keys that act on a marked job are called, as (action, label) pairs a UI resolves
 /// through its keymap.
@@ -500,6 +502,20 @@ pub fn tool(blocks: &[ToolBlock], cx: &LayoutCx) -> Vec<Line> {
                 let Some(draw) = cx.chart else { continue };
                 let w = width.min(CHART_WIDTH);
                 let rows = draw(c, w.saturating_sub(4).max(2));
+                let card = Card {
+                    tone: Tone::Success,
+                    title: None,
+                    sections: vec![Section { label: None, rows }],
+                    footer: None,
+                };
+                lines.extend(frame(&card, w, bg));
+            }
+            ToolBlock::Diagram(d) => {
+                let Some(draw) = cx.diagram else { continue };
+                let w = width.min(DIAGRAM_WIDTH);
+                let inner = w.saturating_sub(4);
+                let rows =
+                    draw(&d.source, inner).unwrap_or_else(|| d.source.lines().map(|l| vec![Span::new(l)]).collect());
                 let card = Card {
                     tone: Tone::Success,
                     title: None,

@@ -7,6 +7,7 @@ use super::parts::{Fact, answer_blocks, bash_facts, summary, todo_phases};
 use super::{AskQ, Counted, DiffKind, Tone, ToolBlock};
 use crate::text::diffview;
 use mu_base::chart::Chart;
+use mu_base::diagram::Diagram;
 use mu_base::todo::Phase;
 use mu_base::tool::{ToolMeta, ToolOutput};
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,7 @@ pub enum ToolKind {
         answers: Vec<Option<String>>,
     },
     Chart(Chart),
+    Diagram(Diagram),
     Present,
     Review {
         body: String,
@@ -122,6 +124,10 @@ impl ToolKind {
             "ask" => ToolKind::Ask { questions: ask_questions(args), answers: Vec::new() },
             "chart" => match mu_base::chart::parse(args) {
                 Ok(c) => ToolKind::Chart(c),
+                Err(_) => other(),
+            },
+            "diagram" => match mu_base::diagram::parse(args) {
+                Ok(d) => ToolKind::Diagram(d),
                 Err(_) => other(),
             },
             "present" => ToolKind::Present,
@@ -226,7 +232,7 @@ impl ToolKind {
             },
             ToolKind::Task { .. } => ToolKind::Task { text: display_text(out, true) },
             ToolKind::Other { name, target, .. } => ToolKind::Other { name, text: display_text(out, false), target },
-            inline @ (ToolKind::Chart(_) | ToolKind::Present) => inline,
+            inline @ (ToolKind::Chart(_) | ToolKind::Diagram(_) | ToolKind::Present) => inline,
         }
     }
 
@@ -285,6 +291,7 @@ impl ToolKind {
                 ToolBlock::Ask { questions: questions.clone(), answers: answers.clone() }
             }
             ToolKind::Chart(c) => ToolBlock::Chart(c.clone()),
+            ToolKind::Diagram(d) => ToolBlock::Diagram(d.clone()),
             ToolKind::Present if let Some(record) = out.presented() => {
                 blocks.clear();
                 ToolBlock::Presented(record)

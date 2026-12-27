@@ -1727,7 +1727,7 @@ async fn open_session(
         thinking_source,
         pin_thinking: thinking.is_some() && resume.is_some(),
         permission_mode: permissions,
-        excluded: if elicit { vec!["chart", "present"] } else { vec!["ask", "chart", "present"] },
+        excluded: if elicit { vec!["chart", "diagram", "present"] } else { vec!["ask", "chart", "diagram", "present"] },
         system_prompt,
         ..Default::default()
     };

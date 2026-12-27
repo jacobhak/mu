@@ -8,7 +8,7 @@ use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, P
 use unicode_width::UnicodeWidthChar;
 
 use crate::github::{RefKind, RefSource, link_references};
-use crate::layout::LayoutCx;
+use crate::layout::{DiagramFn, LayoutCx};
 use crate::style::{self, Attrs, Line, Role, Span, wrap};
 use crate::text::diffview;
 use crate::text::doc::{Alert, Doc, Ev};
@@ -130,6 +130,7 @@ fn layout(md: &str, doc: &Doc, cx: &LayoutCx, linked: bool) -> Vec<Line> {
         linked,
         links: Vec::new(),
         syntax: cx.syntax,
+        diagram: cx.diagram,
         refs: cx.refs,
         home: cx.home.map(Path::new),
     };
@@ -156,6 +157,11 @@ pub fn words(text: &str, fg: Option<Role>, attrs: Attrs, width: usize) -> Vec<Li
 /// Treats any path after the language in a diff fence as metadata, not part of the language.
 pub fn fence_language(info: &str) -> &str {
     info.split_whitespace().next().unwrap_or("")
+}
+
+/// True when a fenced code block language selects Mermaid diagram rendering.
+pub fn is_mermaid_language(lang: &str) -> bool {
+    lang.eq_ignore_ascii_case("mermaid")
 }
 
 /// `(lang, body)` of each fenced or indented code block, in order; `lang` is the first info-string word.
@@ -287,6 +293,7 @@ struct R<'a> {
     /// The URLs the `Link` ids of the characters point into.
     links: Vec<Arc<str>>,
     syntax: &'a Syntax,
+    diagram: Option<DiagramFn<'a>>,
     /// What references are resolved against (`LayoutCx::refs`); only used when `linked`.
     refs: Option<&'a dyn RefSource>,
     home: Option<&'a Path>,
@@ -472,7 +479,7 @@ impl<'a> R<'a> {
                         None => break,
                     }
                 }
-                (code_lines(&info, &body, w, self.syntax), Kind::Other)
+                (code_lines(&info, &body, w, self.syntax, self.diagram), Kind::Other)
             }
             Event::Start(Tag::List(start)) => {
                 self.pos += 1;
@@ -772,8 +779,16 @@ fn shrink(colw: &mut [usize], rows: &[(bool, Vec<Vec<Ch>>)], avail: usize) -> bo
     true
 }
 
-fn code_lines(info: &str, body: &str, w: usize, syntax: &Syntax) -> Vec<Vec<Ch>> {
+fn code_lines(info: &str, body: &str, w: usize, syntax: &Syntax, diagram: Option<DiagramFn<'_>>) -> Vec<Vec<Ch>> {
     let lang = fence_language(info);
+    if is_mermaid_language(lang)
+        && let Some(draw) = diagram
+        && let Some(rows) = draw(body, w.saturating_sub(2))
+    {
+        let mut out = Vec::with_capacity(rows.len());
+        push_indented_lines(&mut out, &rows, w);
+        return out;
+    }
     if diffview::is_diff_language(lang) {
         let mut out = Vec::new();
         for section in diffview::fence_sections(info, body) {
@@ -789,16 +804,9 @@ fn code_lines(info: &str, body: &str, w: usize, syntax: &Syntax) -> Vec<Vec<Ch>>
     code_frame(lang, None, &src, w)
 }
 
-fn code_frame(lang: &str, path: Option<&str>, src: &[Line], w: usize) -> Vec<Vec<Ch>> {
-    let mut open = chs("```", key(Role::Line));
-    open.extend(chs(lang, key(Role::Faint)));
-    if let Some(path) = path {
-        open.extend(chs(" ", Sty::default()));
-        open.extend(chs(path, key(Role::Heading)));
-    }
-    let mut out = wrap_chs(&open, w);
+fn push_indented_lines(out: &mut Vec<Vec<Ch>>, rows: &[Line], w: usize) {
     let (indent, width) = if w > 2 { ("  ", w - 2) } else { ("", w) };
-    for line in src {
+    for line in rows {
         if line.iter().all(|s| s.text.is_empty()) {
             out.push(Vec::new());
             continue;
@@ -809,6 +817,17 @@ fn code_frame(lang: &str, path: Option<&str>, src: &[Line], w: usize) -> Vec<Vec
             out.push(p);
         }
     }
+}
+
+fn code_frame(lang: &str, path: Option<&str>, src: &[Line], w: usize) -> Vec<Vec<Ch>> {
+    let mut open = chs("```", key(Role::Line));
+    open.extend(chs(lang, key(Role::Faint)));
+    if let Some(path) = path {
+        open.extend(chs(" ", Sty::default()));
+        open.extend(chs(path, key(Role::Heading)));
+    }
+    let mut out = wrap_chs(&open, w);
+    push_indented_lines(&mut out, src, w);
     out.extend(wrap_chs(&chs("```", key(Role::Line)), w));
     out
 }

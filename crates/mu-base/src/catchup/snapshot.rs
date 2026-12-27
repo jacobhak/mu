@@ -73,7 +73,7 @@ impl Transcript {
             }
             AgentEvent::ToolStart { id, name, args, builtin } if id.len() <= 768 => {
                 let name = head(name, 1024 - id.len());
-                let (args, bytes) = arguments(args, builtin && name == "chart");
+                let (args, bytes) = arguments(args, builtin && matches!(name.as_str(), "chart" | "diagram"));
                 self.start_tool(id.clone(), AgentEvent::ToolStart { id, name, args, builtin }, bytes + 1024);
             }
             AgentEvent::ToolCallDelta { id, json } => {
@@ -316,9 +316,9 @@ fn append_tail(text: &mut String, s: &str, n: usize) {
     }
 }
 
-fn arguments(mut args: Value, chart: bool) -> (Value, usize) {
+fn arguments(mut args: Value, preserve: bool) -> (Value, usize) {
     let bytes = json_len(&args);
-    if bytes <= INPUT || (chart && bytes <= MAX_ARGUMENT_BYTES) {
+    if bytes <= INPUT || (preserve && bytes <= MAX_ARGUMENT_BYTES) {
         return (args, bytes);
     }
     // Keep ordinary fields (command, path, flags) when another argument contains bulk text.

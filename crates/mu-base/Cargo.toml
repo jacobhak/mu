@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 mu-common.workspace = true
+merman = { workspace = true, features = ["core-diagrams", "diagram-git-graph", "diagram-timeline", "diagram-kanban", "diagram-packet", "ascii"] }
 anyhow.workspace = true
 base64.workspace = true
 jiff.workspace = true
@@ -25,6 +26,9 @@ unicode-width.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[features]
+# Vector draw-list rendering for graphical clients (mu-gui, iOS); omitted from the CLI/TUI build.
+diagram-draw = ["merman/layout-shoal", "merman/draw-list"]
 [dev-dependencies]
 mu-testutil.workspace = true
 
