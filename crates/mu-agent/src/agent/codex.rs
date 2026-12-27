@@ -14,6 +14,7 @@ use mu_base::models::Thinking;
 use mu_base::permissions::{
     ApprovalDecision as MuApprovalDecision, ApprovalRequest as MuApprovalRequest, ApprovalScope,
 };
+use mu_base::tool::{BashMeta, ToolMeta};
 use mu_codex::protocol::{
     ApprovalDecision, ApprovalRequest, Notification, ThreadResumeParams, ThreadStartParams, TurnStartParams, UserInput,
 };
@@ -34,6 +35,30 @@ const HANDOFF_MSG_CHARS: usize = 4_000;
 /// Built-in tools Codex already ships natively; omitted from the `mu` MCP server so Codex keeps
 /// its own file/shell/search tools and prompt caching intact.
 const CODEX_NATIVE_TOOLS: &[&str] = &["read", "edit", "write", "bash", "glob", "grep", "ls", "find"];
+
+fn native_tool(item: &Value) -> Option<(&str, &'static str)> {
+    let name = match item["type"].as_str()? {
+        "commandExecution" => "bash",
+        "fileChange" => "edit",
+        "webSearch" => "web_search",
+        _ => return None,
+    };
+    Some((item["id"].as_str().unwrap_or("codex_item"), name))
+}
+
+fn command_output(item: &Value) -> ToolOutput {
+    let mut out = ToolOutput::ok(item["aggregatedOutput"].as_str().unwrap_or_default());
+    let meta = BashMeta {
+        output_end: out.text.len(),
+        exit_code: item["exitCode"].as_i64().and_then(|code| i32::try_from(code).ok()),
+        wall_secs: item["durationMs"].as_u64().map(|ms| ms as f64 / 1000.0),
+        cancelled: item["status"] == "declined",
+        ..Default::default()
+    };
+    out.is_error = item["status"] == "failed" || meta.failed();
+    out.meta = Some(ToolMeta::Bash(meta));
+    out
+}
 
 fn clip(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
@@ -775,46 +800,33 @@ impl Agent {
                                 }
                             }
                             Notification::ItemStarted { item, .. } => {
-                                if let Some(kind) = item.get("type").and_then(Value::as_str)
-                                    && matches!(kind, "commandExecution" | "fileChange" | "webSearch")
-                                {
-                                    let id = item.get("id").and_then(Value::as_str).unwrap_or("codex_item").to_string();
-                                    let name = match kind {
-                                        "commandExecution" => "bash",
-                                        "fileChange" => "edit",
-                                        "webSearch" => "web_search",
-                                        _ => kind,
-                                    };
+                                if let Some((id, name)) = native_tool(&item) {
                                     // Codex's own tools are work after `archive` too.
                                     self.lifecycle.tool_called();
-                                    self.emit_tool_start(&id, name, json!({}), true);
+                                    let args = if name == "bash" {
+                                        json!({"command": item["command"]})
+                                    } else {
+                                        json!({})
+                                    };
+                                    self.emit_tool_start(id, name, args, true);
                                 }
                             }
+                            Notification::CommandOutputDelta { item_id, delta, .. } => {
+                                self.emit(AgentEvent::ToolOutput { id: item_id, chunk: delta });
+                            }
                             Notification::ItemCompleted { item, .. } => {
-                                if let Some(kind) = item.get("type").and_then(Value::as_str)
-                                    && matches!(kind, "commandExecution" | "fileChange" | "webSearch")
-                                {
-                                    let id = item.get("id").and_then(Value::as_str).unwrap_or("codex_item").to_string();
-                                    let name = match kind {
-                                        "commandExecution" => "bash",
-                                        "fileChange" => "edit",
-                                        "webSearch" => "web_search",
-                                        _ => kind,
+                                if let Some((id, name)) = native_tool(&item) {
+                                    let output = if name == "bash" {
+                                        command_output(&item)
+                                    } else {
+                                        let summary = item.get("command").or_else(|| item.get("query"))
+                                            .and_then(Value::as_str).unwrap_or_default();
+                                        let mut out = ToolOutput::ok(summary);
+                                        out.is_error = item["status"] == "failed"
+                                            || item["exitCode"].as_i64().is_some_and(|c| c != 0);
+                                        out
                                     };
-                                    let is_error = item.get("status").and_then(Value::as_str) == Some("failed")
-                                        || item.get("exitCode").and_then(Value::as_i64).is_some_and(|c| c != 0);
-                                    let summary = item
-                                        .get("command")
-                                        .or_else(|| item.get("query"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_string();
-                                    self.emit_tool_end(
-                                        &id,
-                                        name,
-                                        if is_error { ToolOutput::err(summary) } else { ToolOutput::ok(summary) },
-                                        Instant::now(),
-                                    );
+                                    self.emit_tool_end(id, name, output, Instant::now());
                                 }
                             }
                             Notification::TurnCompleted(done) => {
@@ -914,15 +926,12 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    #[test]
-    fn turn_start_carries_persistent_as_the_effort() {
-        mu_testutil::block_on_local(async {
-            let dir = crate::testing::tmp_dir();
-            let (codex, log) = (dir.join("fake-codex"), dir.join("turn"));
-            mu_testutil::write_executable(
-                &codex,
-                format!(
-                    r#"#!/bin/sh
+    async fn fake_turn(dir: &Path, notifications: &str) -> mpsc::UnboundedReceiver<AgentEvent> {
+        let codex = dir.join("fake-codex");
+        mu_testutil::write_executable(
+            &codex,
+            format!(
+                r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -931,20 +940,64 @@ while IFS= read -r line; do
     *'"method":"thread/start"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"t"}}}}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
       printf '%s\n' "$line" > '{}'
-      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-1,"message":"refused"}}}}\n' "$id" ;;
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn"}}}}}}\n' "$id"
+      printf '%s\n' '{notifications}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"t","turn":{{"id":"turn","status":"completed"}}}}}}' ;;
   esac
 done
 "#,
-                    log.display()
-                ),
+                dir.join("turn").display()
+            ),
+        );
+        let mut cfg = Configs::default();
+        cfg.mu.codex.enabled = true;
+        cfg.mu.codex.command = Some(codex.display().to_string());
+        let (mut agent, events) = crate::testing::agent_with(Vec::new(), cfg);
+        agent.model.model = mu_base::models::ModelSpec::codex("gpt-6.3-astra");
+        agent.set_thinking(Thinking::Persistent);
+        agent.turn(Some("hi".into())).await;
+        events
+    }
+
+    #[test]
+    fn declined_command_is_not_a_silent_success() {
+        let output = command_output(&json!({"status":"declined"}));
+        assert!(output.is_error);
+        assert!(matches!(output.meta, Some(ToolMeta::Bash(meta)) if meta.cancelled && meta.exit_code.is_none()));
+    }
+
+    #[test]
+    fn codex_command_reports_the_live_command_and_finished_output() {
+        mu_testutil::block_on_local(async {
+            let dir = crate::testing::tmp_dir();
+            let mut events = fake_turn(&dir, r#"{"method":"item/started","params":{"threadId":"t","turnId":"turn","item":{"id":"c","type":"commandExecution","command":"cargo test"}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"turn","itemId":"c","delta":"running"}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"turn","item":{"id":"c","type":"commandExecution","command":"cargo test","status":"failed","aggregatedOutput":"running λ\nFAILED","exitCode":101,"durationMs":1250}}}"#).await;
+            std::fs::remove_dir_all(dir).unwrap();
+            let mut calls = std::iter::from_fn(|| events.try_recv().ok()).filter(|e| {
+                matches!(e, AgentEvent::ToolStart { .. } | AgentEvent::ToolOutput { .. } | AgentEvent::ToolEnd { .. })
+            });
+            let Some(AgentEvent::ToolStart { args, .. }) = calls.next() else { panic!("missing command") };
+            assert_eq!(args["command"], "cargo test");
+            assert!(
+                matches!(calls.next(), Some(AgentEvent::ToolOutput { id, chunk }) if id == "c" && chunk == "running")
             );
-            let mut cfg = Configs::default();
-            cfg.mu.codex.enabled = true;
-            cfg.mu.codex.command = Some(codex.display().to_string());
-            let (mut agent, _events) = crate::testing::agent_with(Vec::new(), cfg);
-            agent.model.model = mu_base::models::ModelSpec::codex("gpt-6.3-astra");
-            agent.set_thinking(Thinking::Persistent);
-            agent.turn(Some("hi".into())).await;
+            let Some(AgentEvent::ToolEnd { output, .. }) = calls.next() else { panic!("missing result") };
+            assert!(output.is_error);
+            assert_eq!(output.text, "running λ\nFAILED");
+            let Some(ToolMeta::Bash(meta)) = output.meta else { panic!("missing bash metadata") };
+            assert_eq!(meta.output_end, output.text.len());
+            assert_eq!(meta.exit_code, Some(101));
+            assert_eq!(meta.wall_secs, Some(1.25));
+        });
+    }
+
+    #[test]
+    fn turn_start_carries_persistent_as_the_effort() {
+        mu_testutil::block_on_local(async {
+            let dir = crate::testing::tmp_dir();
+            fake_turn(&dir, "").await;
+            let log = dir.join("turn");
             let sent: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
             assert_eq!(sent["params"]["effort"], "persistent");
             std::fs::remove_dir_all(dir).unwrap();
