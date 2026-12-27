@@ -129,9 +129,8 @@ final class TerminalViewController: UIViewController {
         banner.translatesAutoresizingMaskIntoConstraints = false
 
         screen.isEditable = false
-        screen.isSelectable = false
+        screen.isSelectable = true
         screen.isScrollEnabled = false
-        screen.isUserInteractionEnabled = false
         screen.backgroundColor = .clear
         screen.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
         screen.textContainer.lineFragmentPadding = 0

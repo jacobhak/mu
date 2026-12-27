@@ -1,6 +1,6 @@
 import XCTest
 
-/// Text selection in a reply.
+/// Text selection in a conversation.
 final class TranscriptContentUITests: XCTestCase {
     private lazy var app = XCUIApplication()
 
@@ -8,6 +8,34 @@ final class TranscriptContentUITests: XCTestCase {
         continueAfterFailure = false
         app.launchEnvironment["MU_DEMO_PACE_MS"] = "0"
         app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
+    }
+
+    func testCopyFinishedTerminalOutput() {
+        _ = open()
+        let input = app.textViews["input"]
+        input.tap()
+        input.typeText("run the installer")
+        app.buttons["send"].tap()
+        let terminal = app.buttons["terminalOpen"]
+        XCTAssertTrue(terminal.waitForExistence(timeout: 15))
+        shot("terminal-1")
+        terminal.tap()
+        let screen = app.descendants(matching: .any)["terminalView"]
+        XCTAssertTrue(screen.waitForExistence(timeout: 5))
+        shot("terminal-2")
+        app.buttons["terminalKeyInterrupt"].tap()
+        XCTAssertTrue(app.buttons["terminalClose"].wait(for: \.label, toEqual: "Done", timeout: 10))
+        // Press inside “Install” at the start of the sample prompt.
+        screen.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 30, dy: 16)).press(forDuration: 1.2)
+        XCTAssertTrue(menuItem("Copy").waitForExistence(timeout: 5))
+        shot("terminal-3")
+        choose("Copy")
+        app.buttons["terminalHide"].tap()
+        input.tap()
+        input.tap()
+        choose("Paste")
+        XCTAssertEqual(input.value as? String, "Install")
+        shot("terminal-4")
     }
 
     func testQuoteSelectedReplyText() {
