@@ -24,7 +24,7 @@ elif [[ ${1:-} == --onboarding ]]; then
     if [[ ${MU_UITEST_SHOTS:-0} == 1 ]]; then
         set -- OnboardingUITests "$@"
     else
-        set -- "${required/ /\/}" "$@"
+        set -- "${required%% *}/${required#* }" "$@"
     fi
 elif [[ ${1:-} == --lifecycle ]]; then
     shift
@@ -33,7 +33,7 @@ elif [[ ${1:-} == --lifecycle ]]; then
 elif [[ ${1:-} == --request ]]; then
     shift
     required="RealHostUITests testStalledRequestCanBeRestartedFromTheComposer"
-    set -- "${required/ /\/}" "$@"
+    set -- "${required%% *}/${required#* }" "$@"
 else
     set -- RealHostUITests "$@"
 fi

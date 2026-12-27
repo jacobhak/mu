@@ -154,10 +154,14 @@ export MU_TEST_BINARY="$work/mu"
 unset OFFLOAD_JOB_DIR MU_UITEST_SKIP_BUILD
 cargo() {
     printf '%s\n' "${!#}" >"$work/selection"
-    printf "Test Case '-[MuSpikeUITests.OnboardingUITests testSessionOnlyChoiceClosesThePickerAndShowsReady]' passed\n" >build/uitest/result.txt
+    printf "Test Case '-[MuSpikeUITests.%s]' passed\n" "$passed_test" >build/uitest/result.txt
 }
 export -f cargo
+export passed_test='OnboardingUITests testSessionOnlyChoiceClosesThePickerAndShowsReady'
 bash "$work/scripts/real-host-uitest.sh" --onboarding
 grep -Fxq 'OnboardingUITests/testSessionOnlyChoiceClosesThePickerAndShowsReady' "$work/selection"
 MU_UITEST_SHOTS=1 bash "$work/scripts/real-host-uitest.sh" --onboarding
 grep -Fxq 'OnboardingUITests' "$work/selection"
+passed_test='RealHostUITests testStalledRequestCanBeRestartedFromTheComposer' \
+    bash "$work/scripts/real-host-uitest.sh" --request
+grep -Fxq 'RealHostUITests/testStalledRequestCanBeRestartedFromTheComposer' "$work/selection"
