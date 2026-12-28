@@ -372,14 +372,15 @@ impl Providers {
                 }
             }
         }
+        n + self.refresh_chatgpt_models(force).await
+    }
+
+    pub async fn refresh_chatgpt_models(&self, force: bool) -> usize {
         let due = self
             .store
             .chatgpt_account()
             .is_some_and(|a| a.plan_usage() && (force || chatgpt_models::stale(&a.subject)));
-        if due && let Ok(c) = chatgpt_models::refresh(&self.store).await {
-            n += c;
-        }
-        n
+        if due { chatgpt_models::refresh(&self.store).await.unwrap_or_default() } else { 0 }
     }
 }
 
@@ -489,9 +490,50 @@ mod tests {
         );
         assert_eq!(p.resolve("openai-chatgpt/gpt-future-9").unwrap().0.context_window, 272_000);
         assert_eq!(p.resolve("openai-chatgpt/gpt-5.5").unwrap().0.context_window, 300_000);
+        p.set_cfg(Rc::new(Configs::from_models_toml(
+            "[models.\"openai-chatgpt/gpt-future-9\"]\ncontext_window = 1000\n",
+        )));
+        assert_eq!(p.resolve("openai-chatgpt/gpt-future-9").unwrap().0.context_window, 1000);
+        assert_eq!(p.max_context_window("openai-chatgpt/gpt-future-9"), Some(872_000));
+        assert_eq!(p.max_context_window("openai-chatgpt/gpt-5.5"), Some(300_000));
+        assert_eq!(p.max_context_window("openai-chatgpt/unlisted"), None);
         store.chatgpt_sign_out().unwrap();
+        assert_eq!(p.max_context_window("openai-chatgpt/gpt-5.5"), None);
         let e = p.resolve("openai-chatgpt/gpt-5.5").unwrap_err().to_string();
         assert!(e.contains("mu auth login openai-chatgpt"), "{e}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_maximum_window_is_the_providers_figure_and_never_a_default() {
+        use crate::auth::store::{Entry, Store};
+        use std::rc::Rc;
+        mu_testutil::home();
+        let d = std::env::temp_dir().join(format!("mu-max-window-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(d.join("auth.json"));
+        let mut cfg = Configs::from_models_toml(
+            "[models.\"anthropic/claude-sonnet-5-5\"]\ncontext_window = 123\n\
+             [models.\"openai/gpt-5.5\"]\ncontext_window = 123\n",
+        );
+        cfg.mu.claude.command = Some("/max-window/claude".into());
+        crate::model::claude_models::save_window(&cfg.mu.claude, "opus", 900_000);
+        let p = Providers::with_store(Rc::new(cfg), crate::provider::client::no_gateway(), store.clone());
+        *p.gw_models.borrow_mut() = Some(vec![GatewayModel {
+            id: "openai/gpt-5.5".into(),
+            context_length: Some(500),
+            max_output_tokens: None,
+            codex_efforts: Vec::new(),
+        }]);
+        assert_eq!(p.max_context_window("openai/gpt-5.5"), Some(500), "gateway route");
+        store.set("anthropic", Entry::literal("sk-test-0123456789")).unwrap();
+        let catalogued = catalog::row("anthropic", "claude-sonnet-5-5").unwrap().context_window;
+        assert!(catalogued.is_some());
+        assert_eq!(p.max_context_window("anthropic/claude-sonnet-5-5"), catalogued);
+        assert_eq!(p.max_context_window("anthropic/claude-future-9"), None);
+        assert_eq!(p.max_context_window("claude-code/opus"), Some(900_000));
+        assert_eq!(p.max_context_window("claude-code/haiku"), None);
+        assert_eq!(p.max_context_window("codex/gpt-6.3-astra"), None);
+        assert_eq!(p.max_context_window("openrouter/unknown"), None);
         let _ = std::fs::remove_dir_all(d);
     }
 

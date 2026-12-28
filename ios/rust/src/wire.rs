@@ -17,9 +17,9 @@ use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, Per
 use mu_base::request::{RequestUpdate, RequestWatch};
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
-    AgentLine, CODEC_V1, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, REQUEST_WIRE, Role as WireRole,
-    SNAPSHOT_PAGE, SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand, WireEvent, decode_line, hello_range,
-    negotiate_codec, negotiate_wire, to_line,
+    AgentLine, CODEC_V1, CONTEXT_LIMIT_WIRE, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, REQUEST_WIRE,
+    Role as WireRole, SNAPSHOT_PAGE, SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand, WireEvent, decode_line,
+    hello_range, negotiate_codec, negotiate_wire, to_line,
 };
 use mu_front::block::parts::skill_call;
 use mu_front::host::schedule::{self, Request as ScheduleRequest, Row as ScheduleRow};
@@ -1539,6 +1539,8 @@ impl Model {
                     Err("Update and restart the host agent to use /handoff --local".into())
                 } else if matches!(command, Command::ReloadConfig) && self.wire < 35 {
                     Err("Update and restart the host agent to reload its configuration".into())
+                } else if matches!(command, Command::SetContextLimit(_)) && self.wire < CONTEXT_LIMIT_WIRE {
+                    Err("Update and restart the host agent to use /context limit".into())
                 } else {
                     Ok(command)
                 };
@@ -4580,6 +4582,23 @@ mod tests {
         let (reply, result) = oneshot::channel();
         rig.act(Action::RestartRequest(reply)).await;
         assert!(within(result).await.unwrap().is_err(), "a running turn without a request cannot restart");
+    }
+
+    #[test]
+    fn a_context_limit_is_sent_mid_turn_and_only_to_a_host_that_knows_it() {
+        let mut model = Model { wire: 58, ready: true, control: true, running: true, ..Default::default() };
+        let send = |model: &mut Model| {
+            let (reply, result) = oneshot::channel();
+            let lines = model.action(Action::SessionCommand { command: Command::SetContextLimit(true), reply });
+            (lines, result.blocking_recv().unwrap())
+        };
+        let (lines, result) = send(&mut model);
+        assert!(result.is_ok());
+        assert!(matches!(&lines[..], [ClientLine::Command(WireCommand::Command(Command::SetContextLimit(true)))]));
+        model.wire = 57;
+        let (lines, result) = send(&mut model);
+        assert!(lines.is_empty());
+        assert!(result.unwrap_err().contains("Update and restart"), "older peers never receive SetContextLimit");
     }
 
     #[test]

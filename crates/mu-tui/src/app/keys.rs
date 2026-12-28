@@ -878,6 +878,7 @@ pub(super) mod tests {
             cold: None,
             cold_reads: 0,
             startup_pick: false,
+            pick_context_limit: None,
             ctrl_c_armed: false,
             opened: Default::default(),
             forwards: Default::default(),

@@ -2127,7 +2127,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func continueSession(afterTurn: Bool) {
         let draft = input.draft.trimmed
         guard !draft.text.isEmpty || !draft.pasted.isEmpty || !attachments.isEmpty else { return }
-        if draft.pasted.isEmpty, let name = slashName(line: draft.text), SessionNativeAlias(rawValue: name) != nil {
+        if draft.pasted.isEmpty, SessionNativeAlias(line: draft.text) != nil {
             runSlash(draft.text, fromComposer: true)
             return
         }
@@ -2837,7 +2837,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private func runSlash(_ line: String, fromComposer: Bool = false) {
         guard let name = slashName(line: line) else { return }
         let argument = line.split(maxSplits: 1, whereSeparator: \.isWhitespace).dropFirst().first
-        let alias = SessionNativeAlias(rawValue: name)
+        let alias = SessionNativeAlias(line: line)
         let local = alias != nil || name == "session" || name == "rewind" || (name == "cd" && argument == nil)
         if local, argument != nil {
             showNote("Use /\(name) without arguments to open its controls")

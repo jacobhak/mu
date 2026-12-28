@@ -416,6 +416,10 @@ fn slash_commands_run_without_the_model_and_modes_switch() {
     let (mut acp, cwd, seen) = setup(vec![text("unused")]);
     acp.init(json!({}));
     let (sid, _) = acp.new_session(&cwd);
+    for command in ["/context limit max", "/context limit reset", "/context limit invalid"] {
+        let r = acp.prompt(&sid, command);
+        assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    }
     let r = acp.prompt(&sid, "/rename Smoke test");
     assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
     acp.wait_for("the new title", 10, |m| {
@@ -770,22 +774,27 @@ fn v2_prompt_lifecycle_and_holding_queue() {
     let p1 = acp.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]}));
     let m1 = p1["result"]["messageId"].as_str().expect("messageId on prompt 1").to_string();
 
-    // Send second prompt while first turn is still running: it must be held, not rejected.
+    // A held local command must not strand the model prompt behind it.
+    let limit = acp.send_req(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "/context limit max"}]}),
+    );
     let p2_id = acp.send_req("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "two"}]}));
 
     let idle1 = acp.wait_v2_idle(&sid, 0, &mut nothing);
     assert_eq!(idle1["stopReason"], "end_turn", "{idle1}");
     assert_eq!(idle1["background"], json!([]), "{idle1}");
 
+    assert!(acp.wait_response(limit, &mut nothing)["result"]["messageId"].is_string());
     let p2 = acp.wait_response(p2_id, &mut nothing);
     let m2 = p2["result"]["messageId"].as_str().expect("messageId on held prompt 2").to_string();
     assert_ne!(m1, m2);
 
-    let idle2 = acp.wait_v2_idle(&sid, 1, &mut nothing);
+    let idle2 = acp.wait_v2_idle(&sid, 2, &mut nothing);
     assert_eq!(idle2["stopReason"], "end_turn", "{idle2}");
 
     let updates = acp.updates();
-    // Both user_message updates carry the exact messageId returned by session/prompt.
+    // The prompts carry the exact messageId returned by session/prompt.
     assert!(updates.iter().any(|u| kind_of(u) == "user_message" && u["messageId"] == m1));
     assert!(updates.iter().any(|u| kind_of(u) == "user_message" && u["messageId"] == m2));
     // Every agent_message_chunk carries a non-empty messageId.

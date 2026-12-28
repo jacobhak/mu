@@ -249,7 +249,7 @@ impl Agent {
         if !self.turn_msgs.is_empty() {
             self.turn_end_hook().await;
         }
-        self.apply_pending_model();
+        self.apply_pending_model().await;
         mem::trim();
         self.refresh_model_meta();
         self.refresh_external().await;
@@ -449,11 +449,13 @@ impl Agent {
         true
     }
 
-    /// Applies a `/model` requested mid-turn, if one is pending.
-    fn apply_pending_model(&mut self) {
-        let sel = self.ports.inbox.borrow_mut().model.take();
-        if let Some(sel) = sel {
-            self.set_model(&sel);
+    pub(super) async fn apply_pending_model(&mut self) {
+        let changes = std::mem::take(&mut self.ports.inbox.borrow_mut().model_changes);
+        for change in changes {
+            match change {
+                ModelChange::Select(sel) => self.set_model(&sel),
+                ModelChange::ContextLimit(max) => self.set_context_limit(max).await,
+            }
         }
     }
 
@@ -461,7 +463,7 @@ impl Agent {
     async fn run_loop(&mut self, cancel: &CancellationToken) -> Flow {
         let mut st = LoopState::default();
         loop {
-            self.apply_pending_model();
+            self.apply_pending_model().await;
             self.retire_runtimes();
             if self.run.no_tools && (self.model.model.is_codex() || self.model.model.is_antigravity()) {
                 self.error(format!(
@@ -771,13 +773,16 @@ impl Agent {
         while *index + 1 < chain.models.len() && !cancel.is_cancelled() {
             *index += 1;
             let next = &chain.models[*index];
-            let (spec, level) = match self.ports.providers.resolve(next) {
+            let (mut spec, level) = match self.ports.providers.resolve(next) {
                 Ok(v) => v,
                 Err(e) => {
                     self.notice(format!("skipping failover {next}: {e}"));
                     continue;
                 }
             };
+            if let Some(window) = self.session_window(&spec) {
+                spec.set_context_window(window);
+            }
             let wire = self.wire_messages();
             let overhead = self.system_tokens() + mu_base::tool::tool_tokens(&self.tool_defs());
             if let Err(reason) = failover_compatibility(&spec, &wire, overhead) {

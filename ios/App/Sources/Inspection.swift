@@ -3,6 +3,14 @@ import UIKit
 enum SessionNativeAlias: String, CaseIterable {
     case new, agents, copy, jobs, usage, image, resume, roles, modelset, web, login, logout, memory, dependencies, mcp, settings
     case plans, deliver, schedule, message, skills, plugins, context, upload, open, move, archive, unarchive
+
+    /// Matches native controls without intercepting `/context limit`, which goes to the agent.
+    init?(line: String) {
+        guard let name = slashName(line: line), let alias = Self(rawValue: name) else { return nil }
+        let words = line.split(whereSeparator: \.isWhitespace)
+        if alias == .context, words.count > 1, words[1] == "limit" { return nil }
+        self = alias
+    }
 }
 
 enum InspectionTab: Int {

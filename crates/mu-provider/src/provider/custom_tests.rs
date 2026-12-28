@@ -404,5 +404,10 @@ fn listed_limits_sit_between_configuration_and_defaults_and_models_toml_wins() {
         let p = Setup::providers_with(&s.dir, &s.gateway_starts, cfg);
         let e = p.resolve("vllm/org/listed").unwrap_err().to_string();
         assert!(e.contains("output limit"), "{e}");
+        assert_eq!(p.max_context_window("vllm/org/listed"), Some(50_000));
+        let mut effective = configured;
+        effective.set_context_window(p.max_context_window(&effective.id).unwrap());
+        assert_eq!((effective.context_window, effective.max_output), (99, 99));
+        assert_eq!(p.max_context_window("vllm/org/unlisted"), None);
     });
 }

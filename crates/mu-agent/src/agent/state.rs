@@ -146,10 +146,15 @@ pub(super) struct Inbox {
     pub(super) queue_serial: u64,
     /// A `/compact [focus]` queued mid-turn; runs at the next tool-round boundary (or turn end).
     pub(super) compact: Option<Option<String>>,
-    /// A `/model <sel>` queued mid-turn; applies at the next step boundary (or turn end).
-    pub(super) model: Option<String>,
+    /// Keep model switches and limits ordered: each limit applies to the model selected before it.
+    pub(super) model_changes: Vec<ModelChange>,
     /// Wakes streaming backends (such as Claude Code) as soon as a steering message is queued.
     pub(super) steer_notify: Rc<tokio::sync::Notify>,
+}
+
+pub(super) enum ModelChange {
+    Select(String),
+    ContextLimit(bool),
 }
 
 pub(super) type SharedInbox = Rc<RefCell<Inbox>>;
@@ -179,7 +184,7 @@ pub(super) fn new_inbox() -> SharedInbox {
         urgent: false,
         queue_serial: 0,
         compact: None,
-        model: None,
+        model_changes: Vec::new(),
         steer_notify: Rc::new(tokio::sync::Notify::new()),
     }))
 }
@@ -202,6 +207,7 @@ pub(super) struct ModelChain {
 
 pub(super) struct ModelState {
     pub(super) model: ModelSpec,
+    pub(super) max_context_models: HashSet<String>,
     pub(super) thinking: Thinking,
     pub(super) thinking_source: ThinkingSource,
     /// Mirror of `thinking` that the request reads, so a level set mid-turn (or during retries)

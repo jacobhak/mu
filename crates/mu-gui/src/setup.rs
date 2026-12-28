@@ -102,6 +102,8 @@ pub enum Act {
     RefreshTools,
     /// The agent reads its context files again.
     ReloadContext,
+    /// A session command, not a host setup call.
+    SetContextLimit(bool),
     /// The `/` menu's entries are read again.
     RefreshCommands,
     /// The platform's alert asks `title`; the answer comes back through `Setup::confirmed`.
@@ -144,6 +146,7 @@ impl std::fmt::Debug for Act {
             Act::RefreshTools => f.write_str("RefreshTools"),
             Act::RefreshCommands => f.write_str("RefreshCommands"),
             Act::ReloadContext => f.write_str("ReloadContext"),
+            Act::SetContextLimit(max) => write!(f, "SetContextLimit({max})"),
             Act::Confirm { title, .. } => write!(f, "Confirm({title:?})"),
             Act::OpenMemory(p) => write!(f, "OpenMemory({})", p.display()),
             Act::SetModel(m) => write!(f, "SetModel({m})"),

@@ -3,10 +3,11 @@
 
 use super::slash::HOTKEYS;
 use super::*;
+use crate::widgets::complete::SubArgs;
 use mu_base::config::Configs;
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
-use mu_front::commands::{COMMANDS, CONTEXT_SUBCOMMANDS, MCP_SUBCOMMANDS};
+use mu_front::commands::{COMMANDS, CONTEXT_LIMITS, CONTEXT_SUBCOMMANDS, MCP_SUBCOMMANDS};
 use mu_provider::auth::chatgpt::PROVIDER_ID;
 use mu_provider::provider::providers;
 use mu_tools::context::Context;
@@ -215,6 +216,11 @@ pub fn interactive_reference() -> String {
     s
 }
 
+fn context_limit_args() -> SubArgs {
+    let (items, descs) = CONTEXT_LIMITS.iter().map(|&(a, d)| (a.to_string(), d.to_string())).unzip();
+    SubArgs { arg: "limit".into(), items, descs }
+}
+
 /// The completion list of the composer: the built-in commands with their arguments, then the
 /// commands and skills that come from the context.
 pub(crate) fn command_entries(ctx: &Context, cfg: &Configs, custom_ids: &[String]) -> Vec<Entry> {
@@ -224,6 +230,7 @@ pub(crate) fn command_entries(ctx: &Context, cfg: &Configs, custom_ids: &[String
         .filter_map(|c| HANDLERS.iter().find(|h| h.name == c.name).map(|h| (c, h)))
         .map(|(c, h)| {
             let (args, arg_descs) = h.complete.map(|f| f(&cc)).unwrap_or_default();
+            let sub = if c.name == "context" { vec![context_limit_args()] } else { vec![] };
             Entry {
                 name: c.name.into(),
                 desc: c.desc.into(),
@@ -231,7 +238,7 @@ pub(crate) fn command_entries(ctx: &Context, cfg: &Configs, custom_ids: &[String
                 args,
                 arg_descs,
                 paths: c.paths,
-                sub: vec![],
+                sub,
             }
         })
         .collect();
@@ -276,6 +283,15 @@ mod tests {
         handlers.sort_unstable();
         commands.sort_unstable();
         assert_eq!(handlers, commands);
+    }
+
+    #[test]
+    fn context_limit_completes_its_two_values() {
+        let entries = command_entries(&Context::default(), &Configs::default(), &[]);
+        let context = entries.iter().find(|e| e.name == "context").unwrap();
+        assert!(context.args.iter().any(|a| a == "limit"));
+        let limit = context.sub.iter().find(|s| s.arg == "limit").unwrap();
+        assert_eq!(limit.items, ["max", "reset"]);
     }
 
     #[test]

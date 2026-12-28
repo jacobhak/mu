@@ -300,6 +300,11 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
+    pub fn set_context_window(&mut self, window: u32) {
+        self.context_window = window;
+        self.max_output = self.max_output.min(window);
+    }
+
     pub fn takes_persistent(&self) -> bool {
         self.thinking.efforts.iter().any(|e| e == "persistent")
     }

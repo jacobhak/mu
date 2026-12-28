@@ -86,13 +86,13 @@ fn dispatch() -> Result<i32> {
             run::open(&cli, id.into())
         }
         Some(Sub::RenderSystem(args)) => run::render::run(&cli, args),
-        Some(sub) => subcommand(sub),
+        Some(sub) => subcommand(sub, cli.context_limit.as_deref()),
     }
 }
 
-fn subcommand(sub: Sub) -> Result<i32> {
+fn subcommand(sub: Sub, context_limit: Option<&str>) -> Result<i32> {
     match sub {
-        Sub::Take { session } => take::run(&session, &std::env::current_dir()?),
+        Sub::Take { session } => take::run(&session, &std::env::current_dir()?, context_limit),
         Sub::Notify { session, from, text } => notify::run(&session, from.as_deref(), &text, &std::env::current_dir()?),
         Sub::Review { base, plan, focus, out, markdown } => {
             Ok(review_cli::run_cli(review_cli::CliOpts { base, plan, focus, out, markdown }, &std::env::current_dir()?))

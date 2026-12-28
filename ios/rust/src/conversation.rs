@@ -9,6 +9,7 @@ use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
 use mu_base::tool::ToolOutput;
 use mu_front::commands::{COMMANDS, is_builtin};
+use mu_front::context_cmd::{self, ContextCmd};
 use mu_front::host::complete::score;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
 use mu_front::host::history::{HISTORY_PAGE, Page};
@@ -94,7 +95,7 @@ const NATIVE_COMMANDS: &[(&str, &str)] = &[
     ("schedule", "Manage scheduled prompts"),
     ("skills", "Inspect available skills"),
     ("plugins", "Inspect host plugins"),
-    ("context", "Inspect and manage context trust"),
+    ("context", "Manage context trust, or /context limit max|reset"),
     ("usage", "Show costs, tokens and provider limits"),
     ("image", "Choose an image from this device"),
     ("upload", "Send a photo or file from this device to the host"),
@@ -267,6 +268,10 @@ fn session_command(name: &str, arg: String) -> Result<mu_base::events::Command, 
     }
     Ok(match name {
         "compact" => Command::Compact((!arg.is_empty()).then_some(arg)),
+        "context" => match context_cmd::parse(&arg).map_err(failed)? {
+            ContextCmd::Limit(max) => Command::SetContextLimit(max),
+            _ => return Err(failed("Unknown session action")),
+        },
         "cd" if !arg.is_empty() && !hidden(&arg) => Command::SetCwd(arg.into()),
         "refresh" if arg.is_empty() || arg == "status" => Command::RefreshStatus,
         "reload" if arg.is_empty() => Command::ReloadConfig,
@@ -421,6 +426,9 @@ impl MobileClient {
         let (name, arg) = words(&line);
         if name.is_empty() {
             return Err(failed("Type a command after the slash"));
+        }
+        if name == "context" && arg.split_whitespace().next() == Some("limit") {
+            return self.session_command(&name, arg);
         }
         if native_command(&name).is_some() {
             return Err(failed(format!("/{name} opens a native control")));
@@ -673,6 +681,11 @@ mod tests {
         assert!(matches!(session_command("reload", String::new()).unwrap(), Command::ReloadConfig));
         assert!(matches!(session_command("handoff", "--local".into()).unwrap(), Command::Handoff));
         assert!(session_command("handoff", String::new()).is_err());
+        assert!(matches!(session_command("context", "limit max".into()).unwrap(), Command::SetContextLimit(true)));
+        assert!(matches!(session_command("context", "limit  reset".into()).unwrap(), Command::SetContextLimit(false)));
+        for bad in ["limit", "limit 500k", "limit max now", "trust /x"] {
+            assert!(session_command("context", bad.into()).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1245,5 +1258,13 @@ mod tests {
         noticed("Configuration reloaded");
         run("/compact keep test results");
         noticed("Context compacted: keep test results");
+        run("/context limit max");
+        noticed("Context limit for demo/mini: max · 1000000 tokens · compact at 850000");
+        until(&client, |s| s.context_window == 1_000_000);
+        run("/context limit reset");
+        noticed("Context limit for demo/mini: reset · 200000 tokens · compact at 170000");
+        until(&client, |s| s.context_window == 200_000);
+        let sheet = client.run_slash("/context".into(), String::new()).unwrap_err().to_string();
+        assert!(sheet.contains("native control"), "{sheet}");
     }
 }

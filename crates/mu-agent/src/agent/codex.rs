@@ -125,6 +125,12 @@ pub(super) struct CodexRuntime {
     context_window: Option<u32>,
 }
 
+impl CodexRuntime {
+    fn matches_model(&self, model: &ModelSpec) -> bool {
+        model.is_codex() && !self.model.is_empty() && self.model == model.wire_id
+    }
+}
+
 /// Map `mu`'s `Thinking` level to Codex's `reasoningEffort` string.
 fn codex_effort(level: Thinking, supported: &[String]) -> Option<String> {
     let raw = match level {
@@ -270,10 +276,7 @@ impl Agent {
     }
 
     pub(super) fn codex_context_tokens(&self) -> Option<u64> {
-        if !self.model.model.is_codex() {
-            return None;
-        }
-        let (used, at_len) = self.codex.as_ref()?.context_used?;
+        let (used, at_len) = self.codex.as_ref().filter(|rt| rt.matches_model(&self.model.model))?.context_used?;
         let entries = self.messages.entries();
         if at_len > entries.len() || at_len < self.compaction.fresh_from {
             return None;
@@ -282,8 +285,8 @@ impl Agent {
         Some(used.saturating_add(trailing))
     }
 
-    pub(super) fn codex_context_window(&self) -> Option<u32> {
-        self.codex.as_ref().and_then(|rt| rt.context_window)
+    pub(super) fn codex_context_window(&self, model: &ModelSpec) -> Option<u32> {
+        self.codex.as_ref().filter(|rt| rt.matches_model(model))?.context_window
     }
 
     pub(super) fn codex_mcp_tool_defs(&self) -> Vec<Value> {
@@ -654,6 +657,11 @@ impl Agent {
 
         let (mut codex_rx, mut mcp_rx) = {
             let Some(rt) = self.codex.as_mut() else { return Flow::Done };
+            if rt.model != desired_model {
+                rt.model = desired_model;
+                rt.context_used = None;
+                rt.context_window = None;
+            }
             let dummy_c = mpsc::channel(1).1;
             let dummy_m = mpsc::channel(1).1;
             (std::mem::replace(&mut rt.events, dummy_c), std::mem::replace(&mut rt.mcp_rx, dummy_m))
@@ -758,7 +766,9 @@ impl Agent {
                                     self.emit(AgentEvent::Thinking(delta));
                                 }
                             }
-                            Notification::TokenUsageUpdated { usage: tu, .. } => {
+                            Notification::TokenUsageUpdated { thread_id: usage_thread, turn_id: usage_turn, usage: tu }
+                                if usage_thread == thread_id && usage_turn == turn_id =>
+                            {
                                 let last = &tu.last;
                                 let cached = last.cached_input_tokens.max(0) as u64;
                                 let cw = last.cache_write_input_tokens.max(0) as u64;
@@ -850,7 +860,6 @@ impl Agent {
         if let Some(rt) = self.codex.as_mut() {
             rt.events = codex_rx;
             rt.mcp_rx = mcp_rx;
-            rt.model = desired_model;
         }
 
         let mut blocks = Vec::new();
@@ -920,12 +929,13 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    async fn fake_turn(dir: &Path, notifications: &str) -> mpsc::UnboundedReceiver<AgentEvent> {
+    async fn fake_turn(dir: &Path, notifications: &str) -> (Agent, mpsc::UnboundedReceiver<AgentEvent>) {
         let codex = dir.join("fake-codex");
         mu_testutil::write_executable(
             &codex,
             format!(
                 r#"#!/bin/sh
+turns=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -933,10 +943,13 @@ while IFS= read -r line; do
     *'"method":"model/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[{{"id":"gpt-6.3-astra","supportedReasoningEfforts":[{{"reasoningEffort":"max"}},{{"reasoningEffort":"persistent"}}]}}]}}}}\n' "$id" ;;
     *'"method":"thread/start"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"t"}}}}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
+      turns=$((turns + 1))
+      turn=turn
+      if [ "$turns" -gt 1 ]; then turn=turn$turns; fi
       printf '%s\n' "$line" > '{}'
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"%s"}}}}}}\n' "$id" "$turn"
       printf '%s\n' '{notifications}'
-      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"t","turn":{{"id":"turn","status":"completed"}}}}}}' ;;
+      printf '{{"method":"turn/completed","params":{{"threadId":"t","turn":{{"id":"%s","status":"completed"}}}}}}\n' "$turn" ;;
   esac
 done
 "#,
@@ -947,10 +960,10 @@ done
         cfg.mu.codex.enabled = true;
         cfg.mu.codex.command = Some(codex.display().to_string());
         let (mut agent, events) = crate::testing::agent_with(Vec::new(), cfg);
-        agent.model.model = mu_base::models::ModelSpec::codex("gpt-6.3-astra");
+        agent.model.model = ModelSpec::codex("gpt-6.3-astra");
         agent.set_thinking(Thinking::Persistent);
         agent.turn(Some("hi".into())).await;
-        events
+        (agent, events)
     }
 
     #[test]
@@ -978,7 +991,7 @@ done
     fn codex_command_reports_the_live_command_and_finished_output() {
         mu_testutil::block_on_local(async {
             let dir = crate::testing::tmp_dir();
-            let mut events = fake_turn(&dir, r#"{"method":"item/started","params":{"threadId":"t","turnId":"turn","item":{"id":"c","type":"commandExecution","command":"cargo test"}}}
+            let (_agent, mut events) = fake_turn(&dir, r#"{"method":"item/started","params":{"threadId":"t","turnId":"turn","item":{"id":"c","type":"commandExecution","command":"cargo test"}}}
 {"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"turn","itemId":"c","delta":"running"}}
 {"method":"item/completed","params":{"threadId":"t","turnId":"turn","item":{"id":"c","type":"commandExecution","command":"cargo test","status":"failed","aggregatedOutput":"running λ\nFAILED","exitCode":101,"durationMs":1250}}}"#).await;
             std::fs::remove_dir_all(dir).unwrap();
@@ -1008,6 +1021,33 @@ done
             let log = dir.join("turn");
             let sent: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
             assert_eq!(sent["params"]["effort"], "persistent");
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn codex_context_window_tracks_the_model_of_the_active_turn() {
+        mu_testutil::block_on_local(async {
+            let dir = crate::testing::tmp_dir();
+            let notifications = r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"turn","tokenUsage":{"last":{"inputTokens":100},"modelContextWindow":320000}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"turn3","tokenUsage":{"last":{"inputTokens":200},"modelContextWindow":640000}}}"#;
+            let (mut agent, _events) = fake_turn(&dir, notifications).await;
+            let first = agent.model.model.clone();
+            let second = ModelSpec::codex("gpt-6.3-terra");
+            assert_eq!(agent.codex_context_window(&first), Some(320_000));
+            assert_eq!(agent.codex_context_window(&second), None);
+            assert_eq!(agent.codex_context_window(&ModelSpec::antigravity(&first.wire_id)), None);
+
+            agent.set_model(&second.id);
+            assert_eq!(agent.codex_context_tokens(), None);
+            agent.turn(Some("no usage for this turn".into())).await;
+            assert_eq!(agent.codex_context_window(&first), None);
+            assert_eq!(agent.codex_context_window(&second), None, "ignore usage for other turns");
+            assert_eq!(agent.codex_context_tokens(), None);
+
+            agent.turn(Some("usage for this turn".into())).await;
+            assert_eq!(agent.codex_context_window(&second), Some(640_000));
+            agent.shutdown_codex().await;
             std::fs::remove_dir_all(dir).unwrap();
         });
     }

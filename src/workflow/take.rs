@@ -9,7 +9,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Duration;
 
-pub fn run(arg: &Path, cwd: &Path) -> anyhow::Result<i32> {
+pub fn run(arg: &Path, cwd: &Path, context_limit: Option<&str>) -> anyhow::Result<i32> {
     let path = match find(cwd, arg) {
         Ok(p) => p,
         Err(e) => {
@@ -27,7 +27,7 @@ pub fn run(arg: &Path, cwd: &Path) -> anyhow::Result<i32> {
     if let Some(code) = release(&path, "mu take", false)? {
         return Ok(code);
     }
-    resume(&path)
+    resume(&path, context_limit)
 }
 
 /// Makes `path` free to open: a running `-p` is stopped after its current step and waited for.
@@ -157,7 +157,7 @@ fn stop_and_wait(path: &Path, pid: u32, started: &str) -> anyhow::Result<Option<
     Ok(code)
 }
 
-fn resume(path: &Path) -> anyhow::Result<i32> {
+fn resume(path: &Path, context_limit: Option<&str>) -> anyhow::Result<i32> {
     use std::os::unix::process::CommandExt;
     let last = last_cwd(path).filter(|d| d.is_dir());
     if let Some(dir) = last.or_else(|| header_cwd(path)) {
@@ -168,7 +168,11 @@ fn resume(path: &Path) -> anyhow::Result<i32> {
         }
     }
     let exe = paths::self_exe()?;
-    let err = std::process::Command::new(exe).arg("--resume").arg(path).exec();
+    let mut command = std::process::Command::new(exe);
+    if let Some(limit) = context_limit {
+        command.args(["--context-limit", limit]);
+    }
+    let err = command.arg("--resume").arg(path).exec();
     eprintln!("mu take: cannot exec mu: {err}");
     Ok(1)
 }
@@ -182,7 +186,7 @@ mod tests {
     #[test]
     fn an_unknown_session_is_refused_before_anything_is_signalled() {
         home();
-        assert_eq!(run(Path::new("no-such-session-zzz"), &std::env::temp_dir()).unwrap(), 1);
+        assert_eq!(run(Path::new("no-such-session-zzz"), &std::env::temp_dir(), None).unwrap(), 1);
     }
 
     #[test]

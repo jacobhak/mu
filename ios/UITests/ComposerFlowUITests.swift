@@ -140,6 +140,55 @@ final class ComposerFlowUITests: XCTestCase {
         shot("24-multi-answered")
     }
 
+    func testContextLimitMaxAndResetFromTheComposer() {
+        app.launchArguments = ["-MuSampleAgent", "release-docs"]
+        app.launch()
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 20))
+        input.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), "keyboard did not appear for the composer")
+        input.typeText("/context")
+        XCTAssertTrue(app.buttons["suggestion-context"].waitForExistence(timeout: 10))
+        shot("60-context-limit-suggestion")
+
+        var typed = "/context"
+        for (step, limit, outcome) in [
+            (61, "max", "Context limit for demo/mini: max · 1000000 tokens · compact at 850000"),
+            (63, "reset", "Context limit for demo/mini: reset · 200000 tokens · compact at 170000"),
+        ] {
+            let command = "/context limit \(limit)"
+            if !app.keyboards.firstMatch.exists { input.tap() }
+            input.typeText(String(command.dropFirst(typed.count)))
+            typed = ""
+            XCTAssertEqual(input.value as? String, command)
+            shot("\(step)-context-limit-\(limit)-entry")
+
+            app.buttons["send"].tap()
+            let notice = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", outcome, outcome)
+            ).firstMatch
+            XCTAssertTrue(notice.waitForExistence(timeout: 10), "\(command) reported no outcome")
+            shot("\(step + 1)-context-limit-\(limit)-outcome")
+        }
+
+        let table = app.tables["transcript"]
+        let banner = app.buttons["waitingBanner"]
+        XCTAssertTrue(banner.exists)
+        let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
+            dx: table.frame.maxX - 12, dy: max(table.frame.minY, banner.frame.maxY) + 45
+        ))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 64)),
+                    withVelocity: .slow, thenHoldForDuration: 0.25)
+        let reply = table.textViews.matching(NSPredicate(
+            format: "value CONTAINS %@", "README. I did not change the script."
+        )).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        let frame = reply.frame
+        XCTAssertGreaterThan(frame.minY, max(table.frame.minY, banner.frame.maxY))
+        XCTAssertLessThan(frame.maxY, app.otherElements["sessionDock"].frame.minY)
+        shot("65-context-limit-scrolled")
+    }
+
     private func openAgent(_ id: String) {
         shot("01-connect")
         let sample = app.buttons["sampleWorkspace"]

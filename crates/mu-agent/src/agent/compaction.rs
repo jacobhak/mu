@@ -344,6 +344,9 @@ pub(super) fn estimate_tokens(text: &str) -> u64 {
 
 impl Agent {
     pub fn thresholds(&self) -> (u64, u64) {
+        if self.model.max_context_models.contains(&self.model.model.id) {
+            return window_and_threshold(self.model.model.context_window, None);
+        }
         let th = self.ports.providers.cfg().thresholds();
         window_and_threshold(self.model.model.context_window, lookup(&th, &self.model.model.id))
     }

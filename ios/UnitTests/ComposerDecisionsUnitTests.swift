@@ -98,6 +98,29 @@ final class ComposerDecisionsUnitTests: SampleUnitTestCase {
         }, "Multi-question answer summary did not appear")
     }
 
+    func testContextLimitGoesToTheAgentAndBareContextStaysNative() throws {
+        XCTAssertEqual(SessionNativeAlias(line: "/context"), .context)
+        XCTAssertEqual(SessionNativeAlias(line: "/context trust /tmp"), .context)
+        XCTAssertNil(SessionNativeAlias(line: "/context limit max"))
+        XCTAssertNil(SessionNativeAlias(line: "/context  limit reset"))
+
+        let (_, pane) = try openSampleAgent("release-docs")
+        let send = try XCTUnwrap(findButton(id: "send", in: pane.view))
+        for (command, notice) in [
+            ("/context limit max", "Context limit for demo/mini: max"),
+            ("/context limit reset", "Context limit for demo/mini: reset"),
+        ] {
+            pane.smokeCompose(command)
+            XCTAssertTrue(waitUntil(timeout: 10) { self.isVisibleAndEnabled(send) }, "Send button did not become enabled")
+            tap(send)
+            XCTAssertTrue(waitUntil(timeout: 10) {
+                self.findTextView(containing: notice, in: pane.view) != nil
+                    || self.findLabel(containing: notice, in: pane.view) != nil
+            }, "\(command) did not reach the agent")
+            XCTAssertNil(topPresentedViewController, "\(command) opened the context sheet")
+        }
+    }
+
     private func flattenMenuTitles(_ element: UIMenuElement) -> [String] {
         if let menu = element as? UIMenu {
             return menu.children.flatMap(flattenMenuTitles)

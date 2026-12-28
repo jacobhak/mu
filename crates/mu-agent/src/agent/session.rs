@@ -111,6 +111,9 @@ impl Agent {
                 self.attach_error_sink(&mut s);
                 s.model_change(&self.model.model.id);
                 s.custom("model_chain", json!(self.model.chain));
+                for id in &self.model.max_context_models {
+                    s.context_limit_change(id, true);
+                }
                 s.thinking_change(self.model.thinking.as_str(), self.model.thinking_source.name());
                 if let Some(arm) = self.tools.tool_arm.get() {
                     s.custom(mu_session::session::file::TOOL_ARM, json!({"arm": arm.as_str()}));
@@ -248,6 +251,10 @@ impl Agent {
         self.lifecycle.close();
         self.session = None;
         self.sync_pr_meta();
+        if self.model.max_context_models.remove(&self.model.model.id) {
+            self.refresh_model_meta();
+        }
+        self.model.max_context_models.clear();
         self.messages.clear();
         self.mail.seen.clear();
         self.mail.announced.clear();
@@ -387,6 +394,11 @@ impl Agent {
         }
         self.reset_conversation();
         let stored_mode = loaded.mode.as_ref().filter(|(m, _)| m != "none").cloned();
+        self.model.max_context_models.clone_from(&loaded.max_context_models);
+        // A prompt queued behind Resume can otherwise compact against the account default before discovery finishes.
+        if self.model.max_context_models.iter().any(|id| id.starts_with("openai-chatgpt/")) {
+            self.ports.providers.refresh_chatgpt_models(false).await;
+        }
         self.apply_loaded_settings(&loaded, &mut s);
         let resume_hits = self.restore_history(loaded);
         s.set_owner_cwd(&self.cwd);
@@ -539,6 +551,84 @@ mod tests {
     use super::*;
     use crate::testing::agent;
     use mu_testutil::block_on_local as run;
+
+    #[test]
+    fn context_limit_resume_discovers_the_chatgpt_max_before_the_first_prompt() {
+        run(async {
+            use mu_provider::provider::endpoint::GatewaySource;
+            use mu_testutil::{Reply, fake_server};
+            let (base, _) = fake_server(vec![Reply::new(
+                200,
+                r#"{"models":[{
+                "slug":"gpt-6.3-astra","visibility":"list","context_window":272000,"max_context_window":1000000
+            }]}"#,
+            )])
+            .await;
+            let dir = mu_testutil::tmp();
+            let auth = dir.path().join("auth.json");
+            let (mut a, _events) = agent(vec![]);
+            std::fs::write(
+                &auth,
+                json!({"version":3, "chatgpt":{
+                    "apiBase":base, "authBase":base, "active":"oaiapp_test", "accounts":[{
+                        "clientId":"oaiapp_test", "subject":dir.path(), "added":"2026-01-01",
+                        "tokens":{"idToken":"fake-id", "accessToken":"fake-access", "refreshToken":"fake-refresh",
+                            "refreshAt":i64::MAX / 2, "scopes":[mu_provider::auth::chatgpt::DIRECT_SCOPE]}
+                    }]
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            let id = "openai-chatgpt/gpt-6.3-astra";
+            let cfg = Configs::from_models_toml(&format!("[compaction.thresholds]\n'{id}' = 'f250000'"));
+            a.ports.providers = Rc::new(Providers::for_tests_with_auth(
+                Rc::new(cfg),
+                GatewaySource::new(a.ports.plugins.gateway_start()),
+                auth,
+            ));
+            assert!(a.ensure_session().await);
+            let session = a.session.as_mut().unwrap();
+            session.model_change(id);
+            session.context_limit_change(id, true);
+            let path = session.path.clone();
+            assert!(a.load_session(&path).await);
+            assert_eq!(a.thresholds(), (1_000_000, 850_000));
+            a.set_context_limit(false).await;
+            assert_eq!(a.thresholds(), (272_000, 250_000));
+        });
+    }
+
+    #[test]
+    fn context_limit_follows_only_this_model_and_session() {
+        run(async {
+            let mut cfg = Configs::from_models_toml(
+                "[models.\"claude-code/opus\"]\ncontext_window = 272000\n\
+                 [compaction.thresholds]\n\"claude-code/*\" = \"f250000\"",
+            );
+            cfg.mu.claude.command = Some("/context-limit/claude".into());
+            let (mut a, _) = crate::testing::agent_with(vec![], cfg);
+            mu_provider::model::claude_models::save_window(&a.ports.providers.cfg().mu.claude, "opus", 1_000_000);
+            a.set_model("claude-code/opus");
+            assert_eq!(a.thresholds(), (272_000, 250_000));
+            a.set_context_limit(true).await;
+            assert_eq!(a.snapshot().context_window, 1_000_000);
+            assert_eq!(a.thresholds(), (1_000_000, 850_000));
+            assert!(a.ensure_session().await);
+            let path = a.session.as_ref().unwrap().path.clone();
+            a.set_model("claude-code/sonnet");
+            assert_eq!(a.thresholds().1, 250_000);
+            a.set_model("claude-code/opus");
+            assert_eq!(a.thresholds(), (1_000_000, 850_000));
+            a.new_conversation(false, "new").await;
+            assert_eq!(a.thresholds(), (272_000, 250_000));
+            assert!(a.load_session(&path).await);
+            assert_eq!(a.thresholds(), (1_000_000, 850_000));
+            a.set_context_limit(false).await;
+            assert_eq!(a.thresholds(), (272_000, 250_000));
+            assert!(a.load_session(&path).await);
+            assert_eq!(a.thresholds(), (272_000, 250_000));
+        });
+    }
 
     #[test]
     fn pinned_resume_persists_the_selected_chain_even_for_the_same_model() {

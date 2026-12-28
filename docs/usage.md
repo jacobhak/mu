@@ -19,7 +19,7 @@ Full first-run setup is for new profiles. An existing profile keeps its settings
 ## Command-line reference
 
 ```
-mu [--model SEL] [--thinking off|low|medium|high|xhigh|max|persistent] [--profile NAME] [--theme NAME] [--permissions ask|edits|yolo] [-c] [--resume [ID|PATH]]
+mu [--model SEL] [--thinking off|low|medium|high|xhigh|max|persistent] [--profile NAME] [--theme NAME] [--permissions ask|edits|yolo] [--context-limit max|reset] [-c] [--resume [ID|PATH]]
 mu -p PROMPT [--agent NAME] [--max-cost USD] [--no-tools] [--output-schema JSON|PATH [--output-schema-mode strict|permissive]]
 mu --acp
 mu render-system [--print] [--model SEL] [--system-prompt-template FILE]
@@ -70,6 +70,14 @@ In the terminal UI, `/resume` and `mu session open` show a conversation that no 
 ## Handoff
 
 In an idle session with a recorded request, `/handoff --local` starts a new session in the same directory and puts a brief in the composer for you to check, edit and send. It does not call a model. The brief clips long requests and keeps the first and the most recent requests that fit. It also lists tool outcome counts and file paths from tool arguments, but omits assistant replies, thinking, tool output, shell commands from tool calls, and image data. Reattach any needed images and check the files: a named write path does not mean the write succeeded. You can resume the original conversation, or print its brief without opening it with `mu session handoff ID --local`.
+
+## Context limit
+
+`/context limit max` uses the provider's maximum window for the active model, if known. If mu doesn't know the maximum, it reports that and keeps the existing window. In either case, `max` uses the default compaction reserve instead of the profile's [compaction thresholds](model-roles.md#models-toml). Longer inputs may cost more.
+
+`/context limit reset` restores the usual window and compaction threshold. Both commands report the effective window and threshold. The choice is saved per model in the session and survives resuming it. New sessions and forks don't inherit it.
+
+`--context-limit max|reset` applies the setting when opening a session in the terminal UI, `-p`, `mu agent` or `--acp`. With `--resume` and no ID, it applies to the session you pick. It makes `mu session open` resume immediately instead of opening a read-only view. For `--attach`, use `/context limit` after attaching.
 
 ## Stalled model requests
 

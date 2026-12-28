@@ -295,6 +295,37 @@ impl Providers {
         Ok((spec, level))
     }
 
+    /// The known maximum for `id`, without configuration overrides or generic fallback limits.
+    pub fn max_context_window(&self, id: &str) -> Option<u32> {
+        let (provider, model) = id.split_once('/')?;
+        match provider {
+            models::CLAUDE_CODE_PROVIDER => {
+                return crate::model::claude_models::window(&self.cfg().mu.claude, model);
+            }
+            models::ANTIGRAVITY_PROVIDER => return crate::model::catalog::antigravity_row(model)?.context_window,
+            // Codex reports its window at runtime; the API catalogue describes a different route.
+            models::CODEX_PROVIDER => return None,
+            _ => {}
+        }
+        if native_def(provider).is_some() && self.store.is_locked() {
+            return None;
+        }
+        if let Some(c) = self.registry.get(provider).ok()? {
+            return crate::model::discovery::custom_find(&c, model)?.context_length;
+        }
+        if provider == chatgpt::PROVIDER_ID {
+            let account = self.store.chatgpt_account().filter(|a| a.plan_usage())?;
+            let row = crate::model::chatgpt_models::cached(&account.subject).into_iter().find(|r| r.slug == model)?;
+            return row.max_context_window;
+        }
+        if self.is_direct(provider) {
+            return crate::model::discovery::find(provider, model)
+                .and_then(|d| d.context_length)
+                .or_else(|| crate::model::catalog::row(provider, model)?.context_window);
+        }
+        self.gw_models.borrow().as_ref()?.iter().find(|m| m.id == id)?.context_length
+    }
+
     fn chatgpt_sign_in_needed(&self) -> String {
         let id = chatgpt::PROVIDER_ID;
         if self.store.chatgpt_account().is_some_and(|a| a.signed_in()) {

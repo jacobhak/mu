@@ -115,7 +115,11 @@ impl App {
         if self.host.is_remote() {
             return self.take_remote(path, exe);
         }
-        self.start_child(RunChild::take(&exe, &path));
+        let mut child = RunChild::take(&exe, &path);
+        if let Some(max) = self.pick_context_limit.take() {
+            child.argv.extend(["--context-limit".into(), if max { "max" } else { "reset" }.into()]);
+        }
+        self.start_child(child);
     }
 
     /// Hands the terminal to `mu --attach COMMAND`, then comes back to the Sessions tab.

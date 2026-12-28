@@ -32,13 +32,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-pub fn run(model: Option<String>, thinking: Option<Thinking>, permissions: Option<PermissionMode>) -> Result<i32> {
+pub fn run(
+    model: Option<String>,
+    thinking: Option<Thinking>,
+    permissions: Option<PermissionMode>,
+    context_limit: Option<bool>,
+) -> Result<i32> {
     mu_session::session::owner::set_run_info(mu_session::session::owner::RunKind::Acp, None);
     let rt = mu_base::runtime::current_thread_runtime()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         mu_tools::plugin::process::exit_on_signals();
-        serve(model, thinking, permissions).await
+        serve(model, thinking, permissions, context_limit).await
     });
     Ok(0)
 }
@@ -209,6 +214,7 @@ struct Server {
     model: Option<String>,
     thinking: Option<Thinking>,
     permissions: Option<PermissionMode>,
+    context_limit: Option<bool>,
     wire: Option<Wire>,
     /// v1 client advertised `session.notices`.
     notices: bool,
@@ -220,7 +226,12 @@ struct Server {
     done_tx: UnboundedSender<Done>,
 }
 
-async fn serve(model: Option<String>, thinking: Option<Thinking>, permissions: Option<PermissionMode>) {
+async fn serve(
+    model: Option<String>,
+    thinking: Option<Thinking>,
+    permissions: Option<PermissionMode>,
+    context_limit: Option<bool>,
+) {
     let (in_tx, mut in_rx) = unbounded_channel();
     let (ev_tx, mut ev_rx) = unbounded_channel();
     let (done_tx, mut done_rx) = unbounded_channel();
@@ -229,6 +240,7 @@ async fn serve(model: Option<String>, thinking: Option<Thinking>, permissions: O
         model,
         thinking,
         permissions,
+        context_limit,
         wire: None,
         notices: false,
         elicit: false,
@@ -757,6 +769,10 @@ impl Server {
                 let _ = s.cmd.send(Command::Rename(title));
                 end_turn(responder);
             }
+            Parsed::SetContextLimit(max) => {
+                let _ = s.cmd.send(Command::SetContextLimit(max));
+                end_turn(responder);
+            }
             Parsed::Reply(text) => {
                 if let Some(Wire::V1(cx)) = &self.wire {
                     v1::send_update(
@@ -890,12 +906,14 @@ impl Server {
         let epoch = self.next_epoch;
         let (model, thinking, done, elicit) = (self.model.clone(), self.thinking, self.done_tx.clone(), self.elicit);
         let permissions = self.permissions;
+        let context_limit = self.context_limit;
         let wire = self.wire.clone();
         tokio::task::spawn_local(async move {
             let result = open_session(
                 model,
                 thinking,
                 permissions,
+                context_limit,
                 epoch,
                 cwd,
                 resume,
@@ -1432,11 +1450,12 @@ impl Server {
                         acp_v2::schema::StopReason::EndTurn
                     };
                     v2::send_update(cx, sid, s.v2.state_idle(Some(stop)));
-                    if !aborted
-                        && !failed
-                        && let Some(held) = s.v2.held.pop_front()
-                    {
-                        insert_v2_prompt(cx, sid, s, held.responder, held.raw_blocks, held.input);
+                    if !aborted && !failed {
+                        while !s.v2.active_turn
+                            && let Some(held) = s.v2.held.pop_front()
+                        {
+                            insert_v2_prompt(cx, sid, s, held.responder, held.raw_blocks, held.input);
+                        }
                     }
                 }
             }
@@ -1659,6 +1678,10 @@ fn insert_v2_prompt(
             let _ = s.cmd.send(Command::Rename(title));
             finish_sync(s);
         }
+        Parsed::SetContextLimit(max) => {
+            let _ = s.cmd.send(Command::SetContextLimit(max));
+            finish_sync(s);
+        }
         Parsed::Reply(text) => {
             let reply_id = s.v2.next_message_id();
             v2::send_update(
@@ -1700,6 +1723,7 @@ async fn open_session(
     model: Option<String>,
     thinking: Option<Thinking>,
     permissions: Option<PermissionMode>,
+    context_limit: Option<bool>,
     epoch: u64,
     cwd: PathBuf,
     resume: Option<PathBuf>,
@@ -1751,6 +1775,9 @@ async fn open_session(
         Some(p) => Command::Resume(p),
         None => Command::EnsureSession,
     });
+    if let Some(max) = context_limit {
+        let _ = cmd_tx.send(Command::SetContextLimit(max));
+    }
 
     let mut v2_state = v2::SessionV2::default();
     let ready = loop {

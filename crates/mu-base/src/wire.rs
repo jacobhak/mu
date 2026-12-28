@@ -88,10 +88,13 @@ use tokio::sync::{mpsc, oneshot};
 /// local handoff; `Withdraw` and `Withdrawn`; request milestones and `RestartRequest`.
 /// 56: `model_rows` includes session picker exclusions; `set_model_excluded` edits one ID.
 /// 57: host onboarding readiness, first model default and runtime import previews.
+/// 58: `SetContextLimit` for the active model in one session.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 57;
+pub const WIRE: u32 = 58;
+
+pub const CONTEXT_LIMIT_WIRE: u32 = 58;
 
 pub const HANDOFF_WIRE: u32 = 55;
 pub const REQUEST_WIRE: u32 = 55;
@@ -1246,6 +1249,8 @@ mod tests {
             Command::RefreshModel,
             Command::RefreshStatus,
             Command::SetThinking(crate::models::Thinking::High),
+            Command::SetContextLimit(true),
+            Command::SetContextLimit(false),
             Command::CycleThinking,
             Command::SetPermissionMode(PermissionMode::Edits),
             Command::NewSession,

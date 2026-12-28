@@ -69,7 +69,8 @@ pub static COMMANDS: [Command; 50] = [
     cmd("plugins", "List plugins").busy_ok(),
     cmd("theme", "Pick a colour theme, previewed live, and save it [name]").busy_ok(),
     cmd("mcp", "Manage MCP servers (picker; or add, import, remove, enable, test…)").busy_ok(),
-    cmd("context", "Directories context files may @-import from [trust [dir] | untrust dir | list]").busy_ok(),
+    cmd("context", "Context limit and @-import directories [limit max|reset | trust [dir] | untrust dir | list]")
+        .busy_ok(),
     cmd("hotkeys", "Show key bindings").busy_ok(),
     cmd("copy", "Copy a reply, code block or command").busy_ok(),
     cmd("reply", "Quote parts of the last reply into the composer").busy_ok(),
@@ -109,11 +110,17 @@ pub const MCP_SUBCOMMANDS: [(&str, &str); 13] = [
 ];
 
 /// `/context` subcommands for the completion menu, with what each does.
-pub const CONTEXT_SUBCOMMANDS: [(&str, &str); 4] = [
+pub const CONTEXT_SUBCOMMANDS: [(&str, &str); 5] = [
+    ("limit", "Use the model's maximum context (max) or the configured limit (reset)"),
     ("list", "Show the trusted directories"),
     ("trust", "Trust a directory, or those of the refused @-imports"),
     ("untrust", "Stop trusting a directory"),
     ("help", "Show the syntax"),
+];
+
+pub const CONTEXT_LIMITS: [(&str, &str); 2] = [
+    ("max", "The largest window the provider advertises for this model"),
+    ("reset", "The configured limits for this model"),
 ];
 
 /// What a front end says when a command that needs an idle session is given during a turn.

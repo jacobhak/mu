@@ -27,7 +27,7 @@ In v1, `session/set_mode` and the `mode` option are the same switch, and `curren
 
 ## Slash commands
 
-The session advertises its commands (`available_commands_update` in v1; `availableCommands` in `session/new` / `session/resume` in v2), and a prompt that starts with one runs it: `/compact [focus]`, `/review [focus]`, a `/<name> [prompt]` per mode, such as `/plan` (toggles the mode; with a prompt, runs it in the mode) and `/rename <title>`, plus the prompt templates from `.omp/commands` and friends and `/skill:<name> [args]`. Anything else that starts with `/` goes to the model as typed. The commands that need an interactive UI (`/roles`, `/model`, `/login`, `/resume`, `/mcp`, ...) are not offered; use the options and the client's own pickers.
+The session advertises its commands (`available_commands_update` in v1; `availableCommands` in `session/new` / `session/resume` in v2), and a prompt that starts with one runs it: `/compact [focus]`, [`/context limit max|reset`](usage.md#context-limit), `/review [focus]`, a `/<name> [prompt]` per mode, such as `/plan` (toggles the mode; with a prompt, runs it in the mode) and `/rename <title>`, plus the prompt templates from `.omp/commands` and friends and `/skill:<name> [args]`. Anything else that starts with `/` goes to the model as typed. The commands that need an interactive UI (`/roles`, `/model`, `/login`, `/resume`, `/mcp`, ...) are not offered; use the options and the client's own pickers.
 
 ## Tool calls
 

@@ -13,7 +13,8 @@ mod mcp_http_loopback;
 mod state;
 pub use render::Rendered;
 use state::{
-    CompactionFlow, Costs, Mailbox, Memo, ModelChain, ModelState, PlanFlow, Ports, SharedInbox, TitleState, new_inbox,
+    CompactionFlow, Costs, Mailbox, Memo, ModelChain, ModelChange, ModelState, PlanFlow, Ports, SharedInbox,
+    TitleState, new_inbox,
 };
 pub use state::{RunConfig, SystemPromptMode, SystemPromptOverride, ThinkingSource};
 use std::cell::{Cell, RefCell};
@@ -390,7 +391,15 @@ async fn drive<F: std::future::Future<Output = T>, T>(fut: F, q: &mut Queue) -> 
                     q.inbox.borrow_mut().compact = Some(focus);
                 }
                 Some((_, Command::SetModel(sel))) => {
-                    q.inbox.borrow_mut().model = Some(sel);
+                    let changes = &mut q.inbox.borrow_mut().model_changes;
+                    if let Some(ModelChange::Select(last)) = changes.last_mut() {
+                        *last = sel;
+                    } else {
+                        changes.push(ModelChange::Select(sel));
+                    }
+                }
+                Some((_, Command::SetContextLimit(max))) => {
+                    q.inbox.borrow_mut().model_changes.push(ModelChange::ContextLimit(max));
                 }
                 Some((origin, c @ (Command::Cancel | Command::Withdraw))) => {
                     // Esc drops a compaction queued for this turn along with the turn itself.
@@ -490,6 +499,7 @@ impl Agent {
             },
             model: ModelState {
                 model: i.model,
+                max_context_models: HashSet::new(),
                 thinking: i.thinking,
                 thinking_source: i.run.thinking_source,
                 live_thinking: Rc::new(Cell::new(i.thinking)),
@@ -766,6 +776,8 @@ impl Agent {
         };
         loop {
             self.sync_reloaded_config();
+            // Standalone compaction and shell commands also run under `drive`, without a turn boundary.
+            self.apply_pending_model().await;
             let cmd = if let Some(c) = q.backlog.pop_front() {
                 c
             } else {
@@ -909,6 +921,7 @@ impl Agent {
             }
             Command::SetCwd(p) => self.user_set_cwd(p).await,
             Command::SetThinking(t) => self.set_thinking(t),
+            Command::SetContextLimit(max) => self.set_context_limit(max).await,
             Command::CycleThinking => {
                 self.set_thinking(self.model.live_thinking.get().cycle(self.model.model.takes_persistent()))
             }

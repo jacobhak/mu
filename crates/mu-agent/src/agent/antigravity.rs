@@ -163,6 +163,31 @@ pub(super) struct AntigravityRuntime {
 }
 
 impl AntigravityRuntime {
+    fn matches_model(&self, model: &ModelSpec) -> bool {
+        model.is_antigravity() && !self.model.is_empty() && self.model == model.wire_id
+    }
+
+    fn set_model(&mut self, model: &str) {
+        if self.model != model {
+            self.model = model.into();
+            self.context_used = None;
+            self.context_window = None;
+        }
+    }
+
+    fn update_config_options(&mut self, options: Vec<ConfigOption>, fallback_model: Option<&str>) {
+        let model = options
+            .iter()
+            .find(|c| c.id == "model" || c.category.as_deref() == Some("model"))
+            .map(|c| c.current_value.as_str())
+            .filter(|s| !s.is_empty())
+            .or(fallback_model);
+        if let Some(model) = model {
+            self.set_model(model);
+        }
+        self.config_options = options;
+    }
+
     pub(super) fn matches_config(
         &self,
         cwd: &Path,
@@ -612,17 +637,14 @@ impl Agent {
                             .iter()
                             .find(|c| c.id == "thought_level" || c.category.as_deref() == Some("thought_level"))
                             .map(|c| c.current_value.clone());
-                        rt.config_options = opts;
+                        rt.update_config_options(opts, Some(&desired_model));
+                    } else {
+                        rt.set_model(&desired_model);
                     }
-                    rt.model = desired_model;
-                    rt.context_used = None;
-                    rt.context_window = None;
                 }
                 Err(_) => {
                     if rt.handle.session_set_model(&rt.session_id, &desired_model).await.is_ok() {
-                        rt.model = desired_model;
-                        rt.context_used = None;
-                        rt.context_window = None;
+                        rt.set_model(&desired_model);
                     }
                 }
             }
@@ -642,7 +664,7 @@ impl Agent {
                 rt.handle.session_set_config_option(&rt.session_id, "thought_level", &desired_thought).await
         {
             if !opts.is_empty() {
-                rt.config_options = opts;
+                rt.update_config_options(opts, None);
             }
             rt.thought_level = Some(desired_thought);
         }
@@ -651,10 +673,7 @@ impl Agent {
     /// Context occupancy reported by Antigravity's `usage_update`, plus estimates of any messages
     /// appended after it.
     pub(super) fn antigravity_context_tokens(&self) -> Option<u64> {
-        if !self.model.model.is_antigravity() {
-            return None;
-        }
-        let (used, at_len) = self.antigravity.as_ref()?.context_used?;
+        let (used, at_len) = self.antigravity.as_ref().filter(|rt| rt.matches_model(&self.model.model))?.context_used?;
         let entries = self.messages.entries();
         if at_len > entries.len() || at_len < self.compaction.fresh_from {
             return None;
@@ -664,8 +683,8 @@ impl Agent {
     }
 
     /// Context window size last reported by Antigravity's `usage_update`.
-    pub(super) fn antigravity_context_window(&self) -> Option<u32> {
-        self.antigravity.as_ref()?.context_window
+    pub(super) fn antigravity_context_window(&self, model: &ModelSpec) -> Option<u32> {
+        self.antigravity.as_ref().filter(|rt| rt.matches_model(model))?.context_window
     }
 
     /// Like `run_claude_loop`, returns a rate limit for the provider failover loop.
@@ -1186,8 +1205,9 @@ impl Agent {
             SessionUpdate::UsageUpdate { used, size } => {
                 let mut changed = false;
                 let msg_len = self.messages.len();
-                let explicit_window =
-                    self.ports.providers.cfg().model_limits(&self.model.model.id).and_then(|l| l.context_window);
+                let id = &self.model.model.id;
+                let explicit_window = self.ports.providers.cfg().model_limits(id).and_then(|l| l.context_window);
+                let use_measured = explicit_window.is_none() || self.model.max_context_models.contains(id);
                 if let Some(rt) = self.antigravity.as_mut() {
                     if used > 0 {
                         rt.context_used = Some((used, msg_len));
@@ -1196,8 +1216,8 @@ impl Agent {
                     if size > 0 {
                         let sz = u32::try_from(size).unwrap_or(u32::MAX);
                         rt.context_window = Some(sz);
-                        if explicit_window.is_none() && self.model.model.context_window != sz {
-                            self.model.model.context_window = sz;
+                        if use_measured && rt.matches_model(&self.model.model) {
+                            self.model.model.set_context_window(sz);
                         }
                         changed = true;
                     }
@@ -1208,7 +1228,7 @@ impl Agent {
             }
             SessionUpdate::ConfigOptionUpdate { config_options } => {
                 if let Some(rt) = self.antigravity.as_mut() {
-                    rt.config_options = config_options;
+                    rt.update_config_options(config_options, None);
                 }
             }
             _ => {}
@@ -2110,6 +2130,12 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ag-ctx-1","configOptions":[{"id":"model","name":"Model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"
       ;;
+    *'"method":"session/set_config_option"'*'"value":"claude-opus-5-5"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unsupported model"}}\n' "$id"
+      ;;
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-ctx-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-ctx-1","update":{"sessionUpdate":"usage_update","used":120000,"size":1048576}}}\n'
@@ -2145,6 +2171,37 @@ done
                 mu_provider::model::antigravity_models::models(&a.ports.providers.cfg().mu.antigravity)[0].id,
                 "gemini-4-neon"
             );
+
+            let gemini = a.model.model.clone();
+            let rejected = ModelSpec::antigravity("unavailable-model");
+            assert_eq!(a.antigravity_context_window(&gemini), Some(1_048_576));
+            assert_eq!(a.antigravity_context_window(&rejected), None);
+
+            a.model.model = rejected.clone();
+            assert!(!a.ensure_antigravity_runtime().await.unwrap(), "reuse the active session");
+            a.handle_antigravity_update(
+                SessionUpdate::UsageUpdate { used: 120_000, size: 1_048_577 },
+                &mut String::new(),
+                &mut String::new(),
+            );
+            assert_eq!(a.antigravity_context_window(&gemini), Some(1_048_577));
+            assert_eq!(a.antigravity_context_window(&rejected), None);
+            assert_eq!(a.snapshot().context_window, rejected.context_window);
+            assert_eq!(a.antigravity_context_tokens(), None);
+
+            let claude = ModelSpec::antigravity("claude-opus-5-5");
+            a.model.model = claude.clone();
+            assert!(!a.ensure_antigravity_runtime().await.unwrap());
+            assert_eq!(a.antigravity_context_window(&gemini), None);
+            assert_eq!(a.antigravity_context_window(&claude), None);
+            assert_eq!(a.antigravity_context_tokens(), None);
+            a.handle_antigravity_update(
+                SessionUpdate::UsageUpdate { used: 40_000, size: 200_000 },
+                &mut String::new(),
+                &mut String::new(),
+            );
+            assert_eq!(a.antigravity_context_window(&claude), Some(200_000));
+            assert_eq!(a.snapshot().context_window, 200_000);
 
             a.shutdown_antigravity().await;
             let _ = std::fs::remove_dir_all(&dir);

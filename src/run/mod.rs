@@ -146,8 +146,9 @@ pub fn run_agent(cli: &Cli) -> Result<i32> {
 fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path::PathBuf>) -> Result<i32> {
     let cli_thinking = cli.thinking.as_deref().and_then(models::Thinking::parse);
     let permissions = cli.permissions.as_deref().and_then(PermissionMode::parse);
+    let context_limit = cli.context_limit.as_deref().map(|v| v == "max");
     if cli.acp {
-        return acp::run(cli.model.clone(), cli_thinking, permissions);
+        return acp::run(cli.model.clone(), cli_thinking, permissions, context_limit);
     }
     if let Some(command) = &cli.attach {
         return attach::run(attach::Link::new(&paths::Home::from_env(), command.clone(), cli.state_key.clone()), false);
@@ -183,7 +184,10 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
     }
     let mut resume = if open.is_some() { None } else { find_resume(cli, &cwd)? };
     // A held session is taken or refused as `--resume` does; a wire between UI and agent cannot claim.
-    if view.as_ref().is_some_and(|p| mu_base::wire::loopback_on() || !matches!(owner::owner(p), owner::Owner::Free)) {
+    // Changing the context limit also requires opening the session for writes.
+    if view.as_ref().is_some_and(|p| {
+        context_limit.is_some() || mu_base::wire::loopback_on() || !matches!(owner::owner(p), owner::Owner::Free)
+    }) {
         // Reading is harmless without its directory (the first message is refused), resuming is not.
         if let Some(dir) = &gone {
             bail!("the session's directory {} no longer exists", dir.display());
@@ -333,6 +337,12 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
         if let Some(p) = resume {
             let _ = handle.cmd.send(events::Command::Resume(p));
         }
+        // The limit must follow model selection and any resume.
+        if let Some(max) =
+            context_limit.filter(|_| deferred_model.is_none() && !matches!(armed, Armed::Tui { pick_session: true }))
+        {
+            let _ = handle.cmd.send(events::Command::SetContextLimit(max));
+        }
         // Same order as above: the handler first, then the record flag, then the agent task.
         if let Some(wake) = handle.wake.take() {
             match inbox::forward_signal(wake) {
@@ -355,6 +365,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
                     pick_session,
                     view,
                     permissions,
+                    context_limit,
                 };
                 let (ui_tx, ui_ev) = tokio::sync::mpsc::unbounded_channel();
                 let (cmd, ev) = if mu_base::wire::loopback_on() {
@@ -376,6 +387,7 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
                 let local = mu_tui::host::local::LocalHost::new(providers_ui, ctx_ui, host.clone(), cwd_ui)
                     .with_permissions_flag(permissions);
                 let init = serve::Init {
+                    deferred_context_limit: context_limit.filter(|_| deferred_model.is_some()),
                     host: Rc::new(local),
                     providers: Some(providers_serve),
                     cmd: handle.cmd,
@@ -568,6 +580,7 @@ struct Ui {
     pick_session: bool,
     view: Option<std::path::PathBuf>,
     permissions: Option<PermissionMode>,
+    context_limit: Option<bool>,
 }
 
 /// The interactive TUI until the user quits.
@@ -607,6 +620,7 @@ async fn tui(
         notice_rx,
         cwd: ui.cwd,
         pick_session: ui.pick_session,
+        pick_context_limit: ui.context_limit.filter(|_| ui.pick_session),
         view: ui.view,
         theme: ui.cfgs.mu.theme.clone(),
         keys: ui.cfgs.mu.keys.clone(),
