@@ -32,8 +32,8 @@ use crate::views::{ViewCtx, dim, mono, separator};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, PathPromptOptions, Render, StyleRefinement, Subscription,
-    Task, WeakEntity, Window, div, list, px,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, Render, StyleRefinement, Subscription, Task, WeakEntity,
+    Window, div, list, px,
 };
 use mu_base::config::{AskLayout, NotifyKind};
 use mu_base::events::{AgentEvent, Command};
@@ -142,7 +142,7 @@ struct Draft {
     typing: Option<String>,
     /// The permission mode was chosen for this draft, not inherited from the config.
     mode_chosen: bool,
-    /// Live directory candidates for the remote "Other Folder…" field.
+    /// Live directory candidates for the "Other Folder…" field.
     dir_complete: Option<DirCompletion>,
 }
 
@@ -155,7 +155,7 @@ struct DirCompletion {
     _task: Option<Task<()>>,
 }
 
-/// Normalises what is typed in "Other Folder…" into a `complete_dirs` query on the remote host.
+/// Normalises what is typed in "Other Folder…" into a `complete_dirs` query on the draft's host.
 fn dir_query(typed: &str) -> String {
     let trimmed = typed.trim();
     if trimmed.is_empty() || trimmed == "~" {
@@ -838,17 +838,36 @@ impl SessionView {
 
     fn start_dir_completion(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.draft.as_mut() else { return };
-        let DraftHost::Remote(host) = &d.host else { return };
-        let Some(target) = d.places.dir_target(host).cloned() else { return };
         let initial = dir_query(d.typing.as_deref().unwrap_or(""));
-        let (q_tx, q_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (q_tx, mut q_rx) = tokio::sync::mpsc::unbounded_channel();
         let (r_tx, mut r_rx) = tokio::sync::mpsc::unbounded_channel();
         ux::gone::send(q_tx.send(initial));
-        let home = self.home.clone();
-        if crate::io::connect(move || remote_dir_worker(home, target, q_rx, r_tx)).is_err() {
-            return;
-        }
+        let local = match &d.host {
+            DraftHost::Local => {
+                let Some(host) = self.host.clone() else { return };
+                Some(cx.spawn(async move |_, _| {
+                    while let Some(mut query) = q_rx.recv().await {
+                        while let Ok(newer) = q_rx.try_recv() {
+                            query = newer;
+                        }
+                        let reply = host.call(mu_front::host::cwd::COMPLETE_DIRS, mu_front::host::encode(&query)).await;
+                        if r_tx.send((query, mu_front::host::decode(reply))).is_err() {
+                            break;
+                        }
+                    }
+                }))
+            }
+            DraftHost::Remote(host) => {
+                let Some(target) = d.places.dir_target(host).cloned() else { return };
+                let home = self.home.clone();
+                if crate::io::connect(move || remote_dir_worker(home, target, q_rx, r_tx)).is_err() {
+                    return;
+                }
+                None
+            }
+        };
         let task = cx.spawn(async move |this, cx| {
+            let _local = local;
             while let Some((query, outcome)) = r_rx.recv().await {
                 ux::gone::update(&this, cx, |this, cx| {
                     let Some(d) = this.draft.as_mut() else { return };
@@ -928,7 +947,14 @@ impl SessionView {
         let Some(raw) = selected.or_else(|| d.typing.clone()) else { return };
         let chosen = clean_dir(&raw);
         if !chosen.is_empty() {
-            d.dir = PathBuf::from(chosen);
+            d.dir = match d.host {
+                DraftHost::Local => {
+                    let path = dir_query(chosen);
+                    d.local_dir = self.home.expand_tilde(&path).unwrap_or_else(|| PathBuf::from(path));
+                    d.local_dir.clone()
+                }
+                DraftHost::Remote(_) => PathBuf::from(chosen),
+            };
             self.close_place(window, cx);
         }
     }
@@ -958,9 +984,6 @@ impl SessionView {
                         d.local_dir = d.dir.clone();
                     }
                     self.close_place(window, cx);
-                } else if d.host == DraftHost::Local {
-                    self.close_place(window, cx);
-                    self.choose_folder(window, cx);
                 } else {
                     d.typing = Some(String::new());
                     self.start_dir_completion(cx);
@@ -970,43 +993,6 @@ impl SessionView {
             None => return,
         }
         cx.notify();
-    }
-
-    /// The OS folder chooser for a draft on this machine; what it returns is the draft's folder.
-    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| match chosen.await {
-            Ok(Ok(Some(paths))) => {
-                ux::gone::update(&this, cx, |this, cx| {
-                    if let (Some(dir), Some(d)) = (paths.into_iter().next(), this.draft.as_mut())
-                        && d.host == DraftHost::Local
-                    {
-                        (d.dir, d.local_dir) = (dir.clone(), dir);
-                        cx.notify();
-                    }
-                });
-            }
-            Ok(Err(e)) => {
-                ux::gone::update(&this, cx, |this, cx| {
-                    this.error(&format!("Cannot open the folder chooser: {e}"));
-                    cx.notify();
-                });
-            }
-            Err(e) => {
-                ux::gone::update(&this, cx, |this, cx| {
-                    this.error(&format!("The folder chooser closed without an answer: {e}"));
-                    cx.notify();
-                });
-            }
-            // Cancelled: the draft keeps its folder.
-            Ok(Ok(None)) => {}
-        })
-        .detach();
     }
 
     /// A key typed into a draft's folder field: text, Backspace, Return (the draft starts there) or Esc. `false`
@@ -2433,10 +2419,6 @@ impl SessionView {
                 let dirs = d.places.folders(&d.host, &d.dir);
                 let names = crate::places::folder_names(&dirs, home);
                 let sel = d.sel.min(dirs.len());
-                let last = match d.host {
-                    DraftHost::Local => "Choose Folder…",
-                    DraftHost::Remote(_) => "Other Folder…",
-                };
                 let mut rows: Vec<PickItem> = dirs
                     .iter()
                     .zip(names)
@@ -2448,7 +2430,12 @@ impl SessionView {
                         separator: false,
                     })
                     .collect();
-                rows.push(PickItem { label: last.into(), on: false, selected: sel == dirs.len(), separator: true });
+                rows.push(PickItem {
+                    label: "Other Folder…".into(),
+                    on: false,
+                    selected: sel == dirs.len(),
+                    separator: true,
+                });
                 rows
             }
             None => Vec::new(),

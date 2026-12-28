@@ -1569,6 +1569,43 @@ fn draft_on(app: &mut App, host: &str, dir: &std::path::Path) {
 }
 
 #[gpui::test]
+fn a_local_draft_completes_and_confirms_a_folder_by_keyboard(cx: &mut TestAppContext) {
+    use crate::places::DraftHost;
+    use crate::views::session::row_id;
+    use std::path::Path;
+
+    let env = env();
+    let dir = env.work.path().join("project-folder");
+    std::fs::create_dir(&dir).unwrap();
+    let mut app = App::launch(cx);
+    let view = app.session();
+    app.click("place-folder");
+    let last = app.vcx.read_entity(&view, |v, _| v.place_rows()).len() - 1;
+    app.wait_for("the last row of the folder pop-up", |app| app.bounds(row_id(last)).is_some());
+    app.click(row_id(last));
+    app.wait_for("the inline folder picker", |app| app.vcx.read_entity(&view, |v, _| v.draft_typing().is_some()));
+
+    // Start with no match so the candidate after Backspace cannot be from the initial listing.
+    let unmatched = env.work.path().join("project-x");
+    app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string(unmatched.display().to_string()));
+    app.press("ctrl-v");
+    app.wait_for("no candidates for the pasted path", |app| {
+        app.bounds("folder-confirm").is_some() && app.bounds("dir-row-0").is_none()
+    });
+    app.press("backspace");
+    app.wait_for("a live candidate for the absolute prefix", |app| app.bounds("dir-row-0").is_some());
+    app.press("tab");
+    app.vcx.read_entity(&view, |v, _| {
+        assert_eq!(v.draft_typing().as_deref().map(Path::new), Some(dir.as_path()), "Tab completes the prefix");
+    });
+    app.press("enter");
+    app.vcx.read_entity(&view, |v, _| {
+        assert_eq!(v.draft_place(), Some((DraftHost::Local, dir)));
+        assert!(v.draft_typing().is_none(), "Return closes the picker");
+    });
+}
+
+#[gpui::test]
 fn a_new_draft_preselects_the_last_host_picked(cx: &mut TestAppContext) {
     use crate::places::DraftHost;
     use crate::views::session::row_id;
