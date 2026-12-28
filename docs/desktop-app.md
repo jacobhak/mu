@@ -88,7 +88,7 @@ With wire 33 or later, the app keeps messages in memory until the agent confirms
 
 If two consecutive complete agent listings omit a tile's agent, the tile marks it exited and stops retrying. A live tile reconnects if two consecutive listings show the agent but rule out the tile's client ID. A hostname is not a client ID. Failed or incomplete listings do not establish absence; see the [source contract](remote-contracts.md#d-session-sources-contract-2) for remote evidence. The app requests a separate check to confirm a missing agent or connection. Updates from the same check count only once, and checks started before the app observed the tile's connection state do not count.
 
-An agent that has [`[agent] idle_stop`](config.md) set ends itself after that long with no turn, no waiting request and no connection. While the app watches an agent (see below) that agent has a connection, so it does not idle-stop.
+Detached agents stop after 10 idle minutes by default. To change the delay or keep them running, set [`[agent] idle_stop`](config.md) on the agent’s host.
 
 ## Windows, tiles, layouts and the palette
 

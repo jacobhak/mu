@@ -842,7 +842,7 @@ pub(super) fn check_task(t: &MuTask, warn: &mut Vec<String>) {
 /// session resumes like any other. `state_key = "ssh"` encrypts the agent's credentials at rest under a key a
 /// client unlocks with its SSH key; `state_key_file` and `state_key_command` give an unattended 32-byte key
 /// instead (the file wins), and imply encryption.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MuAgent {
     pub notify_command: Option<String>,
@@ -851,6 +851,19 @@ pub struct MuAgent {
     pub state_key: StateKey,
     pub state_key_file: Option<String>,
     pub state_key_command: Option<String>,
+}
+
+impl Default for MuAgent {
+    fn default() -> Self {
+        Self {
+            notify_command: None,
+            approval_timeout: 0,
+            idle_stop: Some("10m".into()),
+            state_key: StateKey::default(),
+            state_key_file: None,
+            state_key_command: None,
+        }
+    }
 }
 
 impl MuAgent {

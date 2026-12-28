@@ -194,8 +194,8 @@ struct Server {
     notify: MuNotify,
     /// `[agent] idle_stop`, when set and valid.
     idle_stop: Option<Duration>,
-    /// Since when the agent has been idle: no turn, nothing waiting, no connection.
     idle_since: Option<Instant>,
+    jobs_active: bool,
     /// The requests that wait with no connection attending, and since when.
     unattended: HashMap<u64, Instant>,
     flagged: bool,
@@ -311,6 +311,7 @@ impl Server {
             notify,
             idle_stop,
             idle_since: None,
+            jobs_active: false,
             unattended: HashMap::new(),
             flagged: false,
             sealed: false,
@@ -496,11 +497,11 @@ impl Server {
         self.last_cfg = Some(cfg);
     }
 
-    /// Starts or clears the idle clock of `idle_stop`: idle is no turn, nothing waiting and no connection.
     fn idle(&mut self) {
         let idle = self.hosted.is_none()
             && self.catchup.turn_base().is_none()
             && self.catchup.parked() == 0
+            && !self.jobs_active
             && self.schedule.is_empty()
             && !self.schedule_sent
             && self.conns.iter().all(Conn::idle_ok);
@@ -734,7 +735,8 @@ impl Server {
             AgentEvent::TurnStart => owner::set_attention(|a| a.running = true),
             AgentEvent::TurnEnd { .. } | AgentEvent::TurnFailed => owner::set_attention(|a| a.running = false),
             AgentEvent::Jobs(jobs) => {
-                owner::set_attention(|a| a.jobs_active = jobs.iter().any(|j| j.state.is_active()))
+                self.jobs_active = jobs.iter().any(|j| j.state.is_active());
+                owner::set_attention(|a| a.jobs_active = self.jobs_active);
             }
             _ => {}
         }
@@ -1717,7 +1719,7 @@ mod tests {
                     call: None,
                     result_line: None,
                 };
-                server.on_event(AgentEvent::Jobs(vec![job]));
+                server.on_event(AgentEvent::Jobs(vec![job.clone()]));
                 server.on_line(1, ClientLine::Command(WireCommand::Command(Command::KillJobs(Some("review".into())))));
                 assert!(commands.try_recv().is_err());
                 server.on_line(
@@ -1739,6 +1741,16 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(data["rows"][0]["text"], "Check the workspace build");
+
+                // A passive observer doesn't keep the agent alive, but the running child does.
+                server.idle_stop = Some(Duration::ZERO);
+                server.attend();
+                server.stop_if_idle();
+                assert!(commands.try_recv().is_err());
+                server.on_event(AgentEvent::Jobs(vec![SubagentStatus { state: SubagentState::Done, ..job }]));
+                server.attend();
+                server.stop_if_idle();
+                assert!(matches!(commands.try_recv(), Ok(Command::Exit)));
             })
             .await;
     }

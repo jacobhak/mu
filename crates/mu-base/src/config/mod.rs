@@ -1327,6 +1327,18 @@ mod tests {
     }
 
     #[test]
+    fn agent_idle_stop_defaults_to_ten_minutes_and_can_be_overridden() {
+        use std::time::Duration;
+
+        let stop = |text| toml::from_str::<MuConfig>(text).unwrap().agent.idle_stop_duration().unwrap();
+        for text in ["", "[agent]\napproval_timeout = 30"] {
+            assert_eq!(stop(text), Some(Duration::from_secs(600)));
+        }
+        assert_eq!(stop("[agent]\nidle_stop = '2m'"), Some(Duration::from_secs(120)));
+        assert_eq!(stop("[agent]\nidle_stop = 'off'"), None);
+    }
+
+    #[test]
     fn the_agents_state_key_source_and_session_sources_parse() {
         let a = toml::from_str::<MuConfig>("[agent]\nstate_key = \"ssh\"\nstate_key_file = \"/k\"").unwrap().agent;
         assert_eq!((a.state_key, a.state_key_file.as_deref(), a.state_key_command), (StateKey::Ssh, Some("/k"), None));
