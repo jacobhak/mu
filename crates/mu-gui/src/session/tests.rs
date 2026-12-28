@@ -1743,7 +1743,7 @@ fn a_drafts_folder_pop_up_picks_a_listed_folder_and_this_machine_keeps_it(cx: &m
     let (view, vcx) = draft_with_places(cx);
     press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
     let rows = view.read_with(vcx, |v, _| v.place_rows());
-    assert_eq!(rows, ["here", "other", "Choose Folder…"]);
+    assert_eq!(rows, ["here", "other", "Other Folder…"]);
     press_place(vcx, &view, tile::Press::Row(1));
     assert_eq!(draft_place(vcx, &view), (DraftHost::Local, "/work/other".into()));
     press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
@@ -1751,6 +1751,22 @@ fn a_drafts_folder_pop_up_picks_a_listed_folder_and_this_machine_keeps_it(cx: &m
     press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
     press_place(vcx, &view, tile::Press::Row(0));
     assert_eq!(draft_place(vcx, &view).1, PathBuf::from("/work/other"), "the folder chosen on this machine stays");
+}
+
+#[gpui::test]
+fn a_local_folder_under_home_survives_switching_hosts(cx: &mut TestAppContext) {
+    let (view, vcx) = draft_with_places(cx);
+    press_place(vcx, &view, tile::Press::Place(tile::Open::Folder));
+    press_place(vcx, &view, tile::Press::Row(2));
+    for c in "~/my project/".chars() {
+        assert!(typed(vcx, &view, Key::plain(KeyCode::Char(c))));
+    }
+    assert!(typed(vcx, &view, Key::plain(KeyCode::Enter)));
+    for row in [1, 0] {
+        press_place(vcx, &view, tile::Press::Place(tile::Open::Host));
+        press_place(vcx, &view, tile::Press::Row(row));
+    }
+    assert_eq!(draft_place(vcx, &view), (DraftHost::Local, mu_common::paths::home().join("my project")));
 }
 
 #[gpui::test]
