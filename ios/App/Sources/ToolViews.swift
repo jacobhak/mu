@@ -251,6 +251,8 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
 
     func configure(_ run: ToolRun, timing: WorkTiming?, clock: ElapsedClock,
                    expanded: Bool, all: Bool, find: FindHighlight?, indent: Int = 0) {
+        let _metric = ScrollMetrics.begin("ToolCell.configure")
+        defer { _metric.end() }
         self.run = run
         let palette = DeviceAppearance.customPalette
         let textColor = palette?.text.color ?? .themeLabel

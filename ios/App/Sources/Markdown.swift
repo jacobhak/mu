@@ -2,12 +2,30 @@ import UIKit
 
 /// Assistant text as readable rich text: headings, lists, quotes, tables, bold, links, inline code and fenced code blocks.
 enum Markdown {
-    enum Part {
+    enum Part: Equatable {
         case text(NSAttributedString)
         /// Rows of equally many cells; the first is the header.
         case table([[NSAttributedString]])
         /// Validated Mermaid diagram source rendered natively.
         case diagram(String)
+
+        static func == (lhs: Part, rhs: Part) -> Bool {
+            switch (lhs, rhs) {
+            case (.text(let a), .text(let b)):
+                return a === b || a.isEqual(to: b)
+            case (.table(let a), .table(let b)):
+                guard a.count == b.count else { return false }
+                for (ra, rb) in zip(a, b) {
+                    guard ra.count == rb.count else { return false }
+                    for (ca, cb) in zip(ra, rb) where ca !== cb && !ca.isEqual(to: cb) { return false }
+                }
+                return true
+            case (.diagram(let a), .diagram(let b)):
+                return a == b
+            default:
+                return false
+            }
+        }
     }
 
     /// What, besides the source, decides how it renders.
@@ -51,6 +69,8 @@ enum Markdown {
     }
 
     static func parts(_ text: String, palette: DeviceAppearance.Palette? = nil, hostReferences: Bool = false) -> [Part] {
+        let _metric = ScrollMetrics.begin("Markdown.parts")
+        defer { _metric.end() }
         func render(_ lines: [String]) -> [Part] { renderLines(lines, palette: palette, hostReferences: hostReferences) }
         guard Thread.isMainThread else { return assemble([render(lines(of: text))]) }
         // Font metrics can fall back to the app setting outside a view's trait environment.
@@ -572,9 +592,32 @@ enum Markdown {
         }
     }
 
+    private static let bareURLPattern = try! NSRegularExpression(pattern: #"(?i)https?://[^\s<>\[\]`"']+"#)
+
     private static func decorateReferences(_ value: NSMutableAttributedString, code: Bool, ink: Ink) {
         let source = value.string as NSString
         let all = NSRange(location: 0, length: source.length)
+        if !code, value.string.contains("://") {
+            for match in bareURLPattern.matches(in: value.string, range: all) {
+                var range = match.range
+                while range.length > 0 {
+                    let tail = source.character(at: range.location + range.length - 1)
+                    if tail == 0x2E || tail == 0x2C || tail == 0x3B || tail == 0x3A || tail == 0x21 || tail == 0x3F {
+                        range.length -= 1
+                    } else if tail == 0x29 {
+                        let candidate = source.substring(with: range)
+                        let opens = candidate.filter { $0 == "(" }.count
+                        let closes = candidate.filter { $0 == ")" }.count
+                        if closes > opens { range.length -= 1 } else { break }
+                    } else {
+                        break
+                    }
+                }
+                guard range.length > 0, value.attribute(.link, at: range.location, effectiveRange: nil) == nil,
+                      let url = URL(string: source.substring(with: range)) else { continue }
+                value.addAttribute(.link, value: url, range: range)
+            }
+        }
         let chip: [NSAttributedString.Key: Any] = [
             .font: UIFont.monospacedSystemFont(ofSize: MobileStyle.code.pointSize, weight: .semibold),
             .backgroundColor: ink.chipFill,

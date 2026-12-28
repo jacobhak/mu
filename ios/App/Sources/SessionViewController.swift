@@ -216,6 +216,11 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     /// What the table shows after folding work groups. Rows stay the retained messages.
     private var outline = Outline()
+    private var rowHeights: [String: CGFloat] = [:]
+    private var rowHeightWidth: CGFloat = 0
+    private var displayedKeys: [ObjectIdentifier: String] = [:]
+    private var visiblePresentations = NSHashTable<PresentationCell>.weakObjects()
+    private var deferredTailKey: String?
     private var items: [OutlineItem] { outline.items }
     private var defaultDepth = TranscriptDefaults.depth
     private var defaultThinking = TranscriptSetting.showThinking.enabled
@@ -1251,12 +1256,14 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         model.elapsedClock.estimated = !s.ready
 
         model.publish(s)
+        var usedAssistantTailFastPath = false
         if cached != nil {
             if s.ready { loadEarlier() }
         } else if s.ready || !s.rows.isEmpty {
             let activity: String? = s.compacting ? "Compacting" : s.running ? "Thinking" : nil
-            updateRows(s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), activity: activity,
-                       following: follow, prepending: prepending)
+            usedAssistantTailFastPath = updateRows(
+                s.rows, change: change, jobs: s.jobDetails.filter(\.isActive), activity: activity,
+                following: follow, prepending: prepending)
         }
         if s.status.lowercased().hasPrefix("disconnected") || s.status.hasPrefix("Detached") {
             #if DEBUG
@@ -1335,10 +1342,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         }
         if follow, !restored, !items.isEmpty, !table.isDragging, !table.isDecelerating, !selecting, findBar.isHidden {
             UIView.performWithoutAnimation {
-                view.layoutIfNeeded()
-                guard distanceFromLatest > 0.5 else { return }
-                table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
-                table.layoutIfNeeded()
+                if usedAssistantTailFastPath {
+                    let gap = distanceFromLatest
+                    if gap > 0.5 { table.contentOffset.y += gap }
+                } else {
+                    view.layoutIfNeeded()
+                    guard distanceFromLatest > 0.5 else { return }
+                    table.scrollToRow(at: IndexPath(row: items.count - 1, section: 0), at: .bottom, animated: false)
+                    table.layoutIfNeeded()
+                }
             }
         }
         if prepending, s.earlier != nil, table.isDragging || table.isDecelerating {
@@ -1401,6 +1413,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// Puts the topmost retained item back where it was. A reconnect can drop older rows, so look-alike rows are told
     /// apart by their neighbours, not their index. Nothing is loaded to find a row that was dropped.
     private func restorePlaces(_ places: [Place], from old: [Row], prepending: Bool) {
+        let _metric = ScrollMetrics.begin("apply.restorePlaces")
+        defer { _metric.end() }
         func same(_ a: Row, _ b: Row) -> Bool { a.matchesStart(of: b) }
         func context(_ i: Int, _ j: Int) -> Int {
             var before = 1
@@ -1468,7 +1482,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
             common += 1
         }
-        if !old.isEmpty, common >= settled, new.count >= (prefix ?? historyCount ?? old.count),
+        if !old.isEmpty, common >= settled,
            historyCount != nil || changed.count <= 6 {
             let previous = old[common...]
             let current = new[common...]
@@ -1484,6 +1498,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             let previousByKey = Dictionary(grouping: previous, by: \.key)
             for i in current.indices where previousByKey[new[i].key]?.contains(where: { $0 != new[i] }) == true {
                 changed.append(IndexPath(row: i, section: 0))
+            }
+            for path in changed where new.indices.contains(path.row) {
+                rowHeights.removeValue(forKey: new[path.row].key)
             }
             UIView.performWithoutAnimation {
                 if !moves.isEmpty {
@@ -1524,25 +1541,35 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if selecting { selectionBar.update(count: selected.count) }
     }
 
+    @discardableResult
     private func updateRows(_ new: [Row], change: TranscriptChange, jobs: [JobDetail], activity: String? = nil,
-                            following: Bool, prepending: Bool = false) {
+                            following: Bool, prepending: Bool = false) -> Bool {
         if jobs == liveJobs && activity == outlineActivity {
-            if change == .unchanged { return }
+            if change == .unchanged { return false }
             if case .assistantTail(let key) = change, let last = new.last, let at = outline.owner[new.count - 1] {
+                ScrollMetrics.shared.recordStreamTick()
+                let _metric = ScrollMetrics.begin("updateRows.assistantTail")
+                defer { _metric.end() }
                 rows = new
                 if let key {
-                    outline.index.removeValue(forKey: items[at].key)
+                    let oldKey = items[at].key
+                    outline.index.removeValue(forKey: oldKey)
                     outline.items[at].key = key
                     outline.index[key] = at
+                    if let cached = rowHeights.removeValue(forKey: oldKey) { rowHeights[key] = cached }
+                    if selected.remove(oldKey) != nil { selected.insert(key) }
+                    if deferredTailKey == oldKey { deferredTailKey = key }
                 }
                 outline.items[at].rows = [last]
                 let path = IndexPath(row: at, section: 0)
-                // UIKit can keep prepared cells just outside the viewport. Other rows read the new text on dequeue.
-                if table.cellForRow(at: path) != nil {
-                    UIView.performWithoutAnimation { table.reconfigureRows(at: [path]) }
+                if table.isDragging || table.isDecelerating {
+                    deferredTailKey = items[at].key
+                    return true
                 }
+                deferredTailKey = nil
+                reconfigureTailCell(at: path, item: items[at], row: last)
                 refreshMatches()
-                return
+                return true
             }
         }
         let old = items
@@ -1556,6 +1583,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             outline.updateJobs(liveJobs, depth: depth, folds: folds)
             applyItems(from: old, streamingAfter: historyCount, unchangedThrough: historyCount, keeping: port)
         } else {
+            ScrollMetrics.shared.recordFullUpdate()
+            if prepending { ScrollMetrics.shared.recordPrepend() }
+            let _metric = ScrollMetrics.begin("updateRows.full")
+            defer { _metric.end() }
             rows = new
             rebuildOutline()
             let added = items.count - old.count
@@ -1569,6 +1600,55 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             } else {
                 applyItems(from: old, streamingAfter: historyCount, keeping: port)
             }
+            refreshMatches()
+        }
+        if !table.isDragging, !table.isDecelerating {
+            flushDeferredTailIfNeeded()
+        }
+        return false
+    }
+
+    private func reconfigureTailCell(at path: IndexPath, item: OutlineItem, row: Row) {
+        guard let plain = table.cellForRow(at: path) as? TranscriptCell else { return }
+        let key = item.key
+        let oldHeight = plain.bounds.height
+        displayedKeys[ObjectIdentifier(plain)] = key
+        plain.onTableScroll = { [weak self] index, x in self?.tableOffsets[key, default: [:]][index] = x }
+        plain.onPullRequest = { [weak self] link in self?.openPullRequest(link) }
+        plain.onFileReference = { [weak self, sourceCwd = row.sourceCwd] reference in
+            self?.openFileReference(reference, sourceCwd: sourceCwd)
+        }
+        plain.configure(
+            row, clock: model.elapsedClock, find: highlight(forItem: item), disclosure: nil,
+            indent: item.indent, jobTitle: nil, jobCost: nil, tableOffsets: tableOffsets[key] ?? [:])
+        plain.configureImages(row.images, load: loadImage)
+        plain.onToggle = { [weak self] in self?.toggleFold(key) }
+        plain.onQuote = { [weak self] text in self?.quote(text) }
+        plain.onSelect = { [weak self] in self?.beginSelecting(preselect: key) }
+        let width = table.bounds.width
+        let fitted = width > 0
+            ? plain.contentView.systemLayoutSizeFitting(
+                CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+                withHorizontalFittingPriority: .required,
+                verticalFittingPriority: .fittingSizeLevel).height
+            : oldHeight
+        if abs(fitted - oldHeight) > 0.5 {
+            rowHeights[key] = fitted
+            UIView.performWithoutAnimation {
+                table.beginUpdates()
+                table.endUpdates()
+            }
+        }
+    }
+
+    private func flushDeferredTailIfNeeded() {
+        guard let key = deferredTailKey else { return }
+        deferredTailKey = nil
+        if let at = outline.index[key], items.indices.contains(at), let row = items[at].rows.first {
+            reconfigureTailCell(at: IndexPath(row: at, section: 0), item: items[at], row: row)
+            refreshMatches()
+        } else if let last = rows.last, let at = outline.owner[rows.count - 1], items.indices.contains(at) {
+            reconfigureTailCell(at: IndexPath(row: at, section: 0), item: items[at], row: last)
             refreshMatches()
         }
     }
@@ -2666,6 +2746,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     }
 
     private func refreshTranscriptType() {
+        rowHeights.removeAll()
         guard let visible = table.indexPathsForVisibleRows, !visible.isEmpty else { return }
         let following = distanceFromLatest <= 40 && !selecting && findBar.isHidden
         let port = following ? nil : viewport()
@@ -2713,23 +2794,37 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
+        ScrollMetrics.shared.beginScroll(table: table)
         followOnKeyboard = false
         followingCatchUp = false
         pagingStart = snap?.earlier != nil ? table.contentOffset.y : nil
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if scrollView === table, !decelerate, requestedCursor != nil, !loadingEarlier { poll() }
+        guard scrollView === table else { return }
+        if !decelerate {
+            ScrollMetrics.shared.endScroll()
+            flushDeferredTailIfNeeded()
+            if requestedCursor != nil, !loadingEarlier { poll() }
+        }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        if scrollView === table, requestedCursor != nil, !loadingEarlier { poll() }
+        guard scrollView === table else { return }
+        ScrollMetrics.shared.endScroll()
+        flushDeferredTailIfNeeded()
+        if requestedCursor != nil, !loadingEarlier { poll() }
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
+        let _metric = ScrollMetrics.begin("scrollViewDidScroll")
+        defer { _metric.end() }
+        ScrollMetrics.shared.didScroll(table: table)
         latest.isHidden = visibleTranscriptHeight < 100 || distanceFromLatest < 80
-        for case let presentation as PresentationCell in table.visibleCells { presentation.loadVisible() }
+        if visiblePresentations.count > 0 {
+            for presentation in visiblePresentations.allObjects { presentation.loadVisible() }
+        }
         if table.isDragging || table.isDecelerating {
             maybePreloadEarlier()
         }
@@ -3718,6 +3813,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { items.count }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let _metric = ScrollMetrics.begin("cellForRowAt")
+        defer { _metric.end() }
         let item = items[indexPath.row]
         let key = item.key
         let mark = highlight(forItem: item)
@@ -3825,10 +3922,49 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         return cell
     }
 
+    func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
+        guard items.indices.contains(indexPath.row) else { return 64 }
+        let item = items[indexPath.row]
+        if abs(tableView.bounds.width - rowHeightWidth) <= 0.5, let cached = rowHeights[item.key] {
+            return cached
+        }
+        switch item.kind {
+        case .group:
+            return 40
+        case .row where item.rows.first?.tool != nil:
+            return item.open == true ? 180 : 44
+        default:
+            let chars = item.rows.first?.text.count ?? 0
+            return min(600, max(48, CGFloat(chars) * 0.45 + 44))
+        }
+    }
+
     func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
-        (cell as? PresentationCell)?.loadVisible()
+        if abs(tableView.bounds.width - rowHeightWidth) > 0.5 {
+            rowHeights.removeAll()
+            rowHeightWidth = tableView.bounds.width
+        }
+        if items.indices.contains(indexPath.row) {
+            let key = items[indexPath.row].key
+            displayedKeys[ObjectIdentifier(cell)] = key
+            if cell.bounds.height > 1 { rowHeights[key] = cell.bounds.height }
+        }
+        if let presentation = cell as? PresentationCell {
+            visiblePresentations.add(presentation)
+            presentation.loadVisible()
+        }
         if selecting, selected.contains(items[indexPath.row].key), !cell.isSelected {
             tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
+        }
+    }
+
+    func tableView(_ tableView: UITableView, didEndDisplaying cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+        if let presentation = cell as? PresentationCell {
+            visiblePresentations.remove(presentation)
+        }
+        if let key = displayedKeys.removeValue(forKey: ObjectIdentifier(cell)),
+           cell.bounds.height > 1, abs(tableView.bounds.width - rowHeightWidth) <= 0.5 {
+            rowHeights[key] = cell.bounds.height
         }
     }
 
@@ -3849,6 +3985,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     // MARK: folds
 
     private func reloadItem(_ key: String) {
+        rowHeights.removeValue(forKey: key)
         guard let i = outline.index[key] else { return }
         UIView.performWithoutAnimation { table.reloadRows(at: [IndexPath(row: i, section: 0)], with: .none) }
     }
