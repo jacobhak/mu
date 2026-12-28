@@ -146,7 +146,7 @@ prompt_cache_fanout = false  # OpenAI GPT-5.6+ with an API key: subagents with a
 # [agent]                # `mu agent` with no client attached (see remote.md#when-nobody-is-attached)
 # notify_command = "notify-send \"mu $1\" \"$2\""  # run under sh -c when a question or approval starts waiting; $1 is the session id, $2 a one-line summary
 # approval_timeout = 0   # seconds after which a waiting approval is answered "unavailable" (a question is cancelled); 0 waits for ever
-# idle_stop = "10m"      # stop an idle agent when no connection keeps it alive; "off" disables this, overriding a shared default
+# idle_stop = "10m"      # stop idle agents after 10 minutes by default; "off" keeps them running
 # state_key = "off"      # "ssh": seal auth.json and plugin secrets under a key a client unlocks with its SSH ed25519 key (see remote.md#encrypted-state)
 # state_key_file = "/run/secrets/state-key"  # unattended instead: a 32-byte key (raw or 64 hex characters) read at start; implies encryption, wins over the command
 # state_key_command = "cat /run/secrets/state-key"  # the same, printed by a command run under sh -c
