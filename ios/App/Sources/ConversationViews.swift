@@ -42,6 +42,34 @@ func messageTextView() -> UITextView {
     return view
 }
 
+/// Pools non-scrolling message `UITextView`s across table cells and extra Markdown blocks.
+@MainActor
+private enum MessageTextViewPool {
+    private static var pool: [UITextView] = []
+    private static let limit = 64
+
+    static func dequeue() -> UITextView {
+        if let view = pool.popLast() { return view }
+        return messageTextView()
+    }
+
+    static func recycle(_ view: UITextView) {
+        view.removeFromSuperview()
+        view.delegate = nil
+        view.attributedText = nil
+        view.text = nil
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.dataDetectorTypes = .link
+        view.linkTextAttributes = [.foregroundColor: UIColor.tintColor]
+        view.isHidden = false
+        view.accessibilityLabel = nil
+        view.accessibilityIdentifier = nil
+        if pool.count < limit { pool.append(view) }
+    }
+}
+
 final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     private(set) var cells: [UITextView] = []
     let columnCount: Int
@@ -50,6 +78,8 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     var onScroll: ((CGFloat) -> Void)?
 
     init(_ rows: [[NSAttributedString]], palette: DeviceAppearance.Palette? = nil, makeCell: (NSAttributedString) -> UITextView) {
+        let _metric = ScrollMetrics.begin("MarkdownGrid.init")
+        defer { _metric.end() }
         columnCount = rows[0].count
         super.init(frame: .zero)
         delegate = self
@@ -108,6 +138,11 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         if isDragging || isDecelerating { onScroll?(max(0, contentOffset.x)) }
         onSelectionLayout?()
+    }
+
+    func recycleCells() {
+        for cell in cells { MessageTextViewPool.recycle(cell) }
+        cells.removeAll()
     }
 
     func revealMatch(relativeTo view: UIView) -> CGRect? {
@@ -170,8 +205,28 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     }
     private var blockFills: [UIView] = []
     private var palette: DeviceAppearance.Palette?
+    private struct RenderedMeta: Equatable {
+        let role: String
+        let palette: DeviceAppearance.Palette?
+        let compact: Bool
+        let historyTiming: Bool
+        let disclosureOpen: Bool?
+        let hasImages: Bool
+        let hasFind: Bool
+    }
+    private var renderedParts: [Markdown.Part] = []
+    private var renderedMeta: RenderedMeta?
+    /// True when `renderedParts[0]` occupies `body`, so `renderedParts[i]` maps to `extraBlocks[i - 1]`.
+    private var bodyUsesPart0 = false
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        renderedMeta = nil
+    }
 
     override func layoutSubviews() {
+        let _metric = ScrollMetrics.begin("TranscriptCell.layoutSubviews")
+        defer { _metric.end() }
         super.layoutSubviews()
         var used = 0
         for case let textView as UITextView in [body] + extraBlocks where !textView.isHidden {
@@ -299,6 +354,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
 
     func configure(_ row: Row, clock: ElapsedClock, find: FindHighlight? = nil, disclosure: Disclosure? = nil,
                    indent: Int = 0, jobTitle: String? = nil, jobCost: Double? = nil, tableOffsets: [Int: CGFloat] = [:]) {
+        let _metric = ScrollMetrics.begin("TranscriptCell.configure")
+        defer { _metric.end() }
         let palette = DeviceAppearance.customPalette
         self.palette = palette
         let foreground = palette?.text.color
@@ -417,36 +474,87 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         centered.isActive = row.role == "notice" || row.role == "woken"
         body.accessibilityLabel = row.role == "user" ? "You" : name
         body.accessibilityIdentifier = compact ? "transcriptJobOutput" : row.role == "user" ? "sentPrompt" : nil
-        for block in extraBlocks { block.removeFromSuperview() }
-        extraBlocks.removeAll()
         var counter = 0
+        // Assistant Markdown already attaches `.link` attributes in `Markdown.parts`; avoid synchronous `NSDataDetector`.
+        let detectLinks: UIDataDetectorTypes = row.role == "assistant" ? [] : .link
+        let activeLinkAttributes: [NSAttributedString.Key: Any] = palette != nil ? linkAttributes : [.foregroundColor: UIColor.tintColor]
         func display(_ value: NSAttributedString, in view: UITextView) -> UITextView {
             let text = NSMutableAttributedString(attributedString: value)
             if row.role == "thinking" { Self.italicize(text) }
             if let find { FindMark.paint(text, query: find.query, counter: &counter, current: find.current) }
+            if view.dataDetectorTypes != detectLinks { view.dataDetectorTypes = detectLinks }
             view.attributedText = text
             SyntaxHighlighter.highlightCodeBlocks(in: view)
-            if palette != nil { view.linkTextAttributes = linkAttributes }
+            view.linkTextAttributes = activeLinkAttributes
             view.delegate = self
             return view
+        }
+        func recycleBlock(_ block: UIView) {
+            if let grid = block as? MarkdownGrid {
+                grid.recycleCells()
+                grid.removeFromSuperview()
+            } else if let text = block as? UITextView {
+                MessageTextViewPool.recycle(text)
+            } else {
+                block.removeFromSuperview()
+            }
         }
         let parts: [Markdown.Part] = if compact && row.text.isEmpty { [] }
             else if row.role == "assistant" { Markdown.parts(row.text, palette: palette, hostReferences: onFileReference != nil) }
             else { [.text(Self.styled(row.text, color: color, mono: mono, small: small, codeFill: surface ?? .themeFill))] }
-        body.isHidden = true
-        for (index, part) in parts.enumerated() {
+        let meta = RenderedMeta(
+            role: row.role, palette: palette, compact: compact, historyTiming: historyTiming,
+            disclosureOpen: disclosure?.open, hasImages: !row.images.isEmpty, hasFind: find != nil)
+        let bodyShouldHide = historyTiming || (row.role == "thinking" && disclosure?.open == false)
+            || (row.text.isEmpty && !row.images.isEmpty)
+        let nextBodyUsesPart0: Bool = if case .text = parts.first { true } else { false }
+
+        var common = 0
+        if renderedMeta == meta, find == nil, bodyUsesPart0 == nextBodyUsesPart0 {
+            while common < min(renderedParts.count, parts.count), renderedParts[common] == parts[common] {
+                let extraIdx = nextBodyUsesPart0 ? common - 1 : common
+                if extraIdx >= 0, extraIdx >= extraBlocks.count { break }
+                common += 1
+            }
+        }
+        // Rebind scroll closures on retained tables in case the row's key changed during streaming.
+        for index in 0..<common {
+            let extraIdx = nextBodyUsesPart0 ? index - 1 : index
+            if extraIdx >= 0, extraIdx < extraBlocks.count, let grid = extraBlocks[extraIdx] as? MarkdownGrid {
+                grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
+            }
+        }
+        let tailExtraIdx = nextBodyUsesPart0 ? common - 1 : common
+        var reuseTailText = false
+        if common > 0, common == parts.count - 1, tailExtraIdx >= 0, tailExtraIdx < extraBlocks.count,
+           case .text = parts[common], extraBlocks[tailExtraIdx] is UITextView {
+            reuseTailText = true
+        }
+        let keptPrefixExtras = max(0, nextBodyUsesPart0 ? common - 1 : common)
+        let keepExtras = reuseTailText ? keptPrefixExtras + 1 : keptPrefixExtras
+        while extraBlocks.count > keepExtras {
+            recycleBlock(extraBlocks.removeLast())
+        }
+        if parts.isEmpty || (common == 0 && !nextBodyUsesPart0) {
+            body.isHidden = true
+        }
+        for index in common..<parts.count {
+            let part = parts[index]
             let block: UIView
             switch part {
             case .text(let value):
                 if index == 0 {
                     _ = display(value, in: body)
-                    body.isHidden = historyTiming || (row.role == "thinking" && disclosure?.open == false)
-                        || (row.text.isEmpty && !row.images.isEmpty)
+                    body.isHidden = bodyShouldHide
                     continue
                 }
-                block = display(value, in: messageTextView())
+                if reuseTailText, index == common, let existing = extraBlocks[tailExtraIdx] as? UITextView {
+                    _ = display(value, in: existing)
+                    continue
+                }
+                block = display(value, in: MessageTextViewPool.dequeue())
             case .table(let rows):
-                let grid = MarkdownGrid(rows, palette: palette) { display($0, in: messageTextView()) }
+                let grid = MarkdownGrid(rows, palette: palette) { display($0, in: MessageTextViewPool.dequeue()) }
                 grid.restoredOffset = tableOffsets[index]
                 grid.onSelectionLayout = { [weak column] in column?.refreshSelection() }
                 grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
@@ -457,6 +565,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             column.insertArrangedSubview(block, at: column.arrangedSubviews.count - imageButtons.count)
             extraBlocks.append(block)
         }
+        renderedParts = parts
+        renderedMeta = meta
+        bodyUsesPart0 = nextBodyUsesPart0
         column.selectAcrossBlocks([body] + extraBlocks)
         let wide = !row.images.isEmpty || extraBlocks.contains { $0 is MarkdownGrid }
         proseWidth.isActive = !wide

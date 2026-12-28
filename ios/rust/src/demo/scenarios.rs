@@ -29,6 +29,8 @@ use super::{context_inspection, schedule, upload, work_inspection};
 
 #[path = "plans.rs"]
 mod plans;
+#[path = "scroll_bench.rs"]
+mod scroll_bench;
 #[path = "session_move.rs"]
 mod session_move;
 #[path = "terminal.rs"]
@@ -62,14 +64,13 @@ const TOOLBOX: &str = "/home/demo/code/toolbox";
 fn pace() -> Duration {
     static PACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *PACE.get_or_init(|| {
+        if let Some(ms) = std::env::var("MU_DEMO_PACE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            return Duration::from_millis(ms);
+        }
         if cfg!(test) || std::env::var_os("XCTestConfigurationFilePath").is_some() {
             return Duration::ZERO;
         }
-        std::env::var("MU_DEMO_PACE_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(Duration::from_millis(420))
+        Duration::from_millis(420)
     })
 }
 
@@ -795,6 +796,13 @@ impl State {
             }
             st.sessions.push(s);
         }
+        if scroll_bench::enabled() {
+            let (mut s, steps) = scroll_bench::session();
+            for step in steps {
+                apply(&mut s, &mut st.files, step);
+            }
+            st.sessions.push(s);
+        }
         let ended = |dir: &str, hours: i64, id: &str, title: &str, prompt: &str| Ended {
             path: format!("{HOME}/.mu/sessions/2026-12-1{}T10-00-00_{id}.jsonl", 6 - hours.min(5)),
             title: title.into(),
@@ -865,6 +873,8 @@ enum Step {
     Prompt(UserInput),
     Start,
     Text(String),
+    TextDelta(String),
+    BlockEnd,
     Thinking(String),
     Tool { name: &'static str, args: Value, out: String, error: bool },
     Present,
@@ -911,6 +921,8 @@ fn apply(s: &mut Session, files: &mut Files, step: Step) {
             }
             s.push_event(AgentEvent::BlockEnd);
         }
+        Step::TextDelta(chunk) => s.push_event(AgentEvent::Text(chunk)),
+        Step::BlockEnd => s.push_event(AgentEvent::BlockEnd),
         Step::Thinking(text) => s.push_event(AgentEvent::Thinking(text)),
         Step::Tool { name, args, out, error } => run_tool(s, name, args, out, error),
         Step::Read(path) => {
@@ -1045,6 +1057,8 @@ impl Step {
         match self {
             Step::Text(_) => 3,
             Step::Prompt(_)
+            | Step::TextDelta(_)
+            | Step::BlockEnd
             | Step::Usage { .. }
             | Step::Tail(..)
             | Step::Todo(_)
@@ -1120,6 +1134,9 @@ fn has(text: &str, words: &[&str]) -> bool {
 fn answer(s: &Session, files: &Files, prompt: &str, waiting: bool) -> Vec<Step> {
     let t = prompt.to_lowercase();
     let say = |text: String| vec![Step::Text(text)];
+    if t == "stream bench" {
+        return scroll_bench::stream_steps();
+    }
     if t == "show a release note example" {
         return say(RICH_SAMPLE.into());
     }
@@ -2858,10 +2875,14 @@ impl Workspace {
             SNAPSHOT_PAGE => {
                 if args["tool"].as_str() == Some(HISTORY_TOOL_TOKEN) {
                     json!(history_output())
+                } else if let Some(out) = args["tool"].as_str().and_then(scroll_bench::tool_output) {
+                    json!(out)
                 } else if args["upto"].as_str() == Some(HISTORY_TOKEN) {
                     json!(history_page(st.session("history-audit").is_some_and(|s| s.conn_seq > 1)))
                 } else if args["upto"].as_str() == Some(HISTORY_OLDER_TOKEN) {
                     json!(older_history_page())
+                } else if let Some(page) = args["upto"].as_str().and_then(scroll_bench::snapshot_page) {
+                    json!(page)
                 } else {
                     return Err(format!("{call}: unknown page"));
                 }

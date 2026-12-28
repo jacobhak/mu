@@ -58,7 +58,7 @@ else
         if [[ $mode == ipad ]]; then
             set -- TabletWorkspaceUITests
         else
-            filters+=(-skip-testing:MuSpikeTests -skip-testing:MuSpikeUITests/TabletWorkspaceUITests)
+            filters+=(-skip-testing:MuSpikeTests -skip-testing:MuSpikeUITests/TabletWorkspaceUITests -skip-testing:MuSpikeUITests/ScrollBenchmarkUITests)
             if [[ -z ${TEST_RUNNER_MU_REAL_HOST:-} ]]; then
                 filters+=(-skip-testing:MuSpikeUITests/RealHostUITests -skip-testing:MuSpikeUITests/LifecycleUITests)
             fi

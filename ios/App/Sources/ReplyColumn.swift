@@ -6,9 +6,16 @@ final class ReplyColumn: UIStackView {
 
     func selectAcrossBlocks(_ blocks: [UIView]) {
         let grids = blocks.compactMap { $0 as? MarkdownGrid }
-        if let input, !grids.isEmpty, input.updateSelection(in: blocks) {
-            for grid in grids { grid.panGestureRecognizer.require(toFail: input.drag) }
-            return
+        if let input, !grids.isEmpty {
+            if input.selectedTextRange == nil {
+                input.refreshBlocks(blocks)
+                for grid in grids { grid.panGestureRecognizer.require(toFail: input.drag) }
+                return
+            }
+            if input.updateSelection(in: blocks) {
+                for grid in grids { grid.panGestureRecognizer.require(toFail: input.drag) }
+                return
+            }
         }
         if let input {
             input.resignFirstResponder()
@@ -78,6 +85,14 @@ private final class ReplyInput: UIView, UITextInput, UITextSelectionDisplayInter
     required init?(coder: NSCoder) { fatalError() }
 
     var textInputView: UIView { superview ?? self }
+
+    func refreshBlocks(_ blocks: [UIView]) {
+        let next = ReplyTextLayout(blocks: blocks)
+        if !next.string.utf16.elementsEqual(layout.string.utf16) {
+            document.text = next.string
+        }
+        layout = next
+    }
 
     func updateSelection(in blocks: [UIView]) -> Bool {
         guard let selection = selectedTextRange else { return false }
