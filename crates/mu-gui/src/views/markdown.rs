@@ -69,7 +69,7 @@ impl Refs {
         };
         let mut spans = Vec::new();
         while cur.pos < cur.ev.len() {
-            cur.collect_spans(&mut spans, false);
+            cur.collect_spans(&mut spans);
             cur.pos += 1;
         }
         spans.into_iter().flat_map(|(_, p)| p.chips.into_iter().map(|c| c.info)).collect()
@@ -124,6 +124,7 @@ pub struct TextRange {
 }
 
 impl TextRange {
+    #[cfg(test)]
     pub fn ordered(a: TextPos, b: TextPos) -> Self {
         if a <= b { Self { start: a, end: b } } else { Self { start: b, end: a } }
     }
@@ -150,13 +151,154 @@ pub enum TextTouch {
     Over { span: u64, offset: usize, word: Range<usize>, len: usize },
 }
 
+#[derive(Default)]
+pub(crate) struct TextDrag {
+    clicks: usize,
+    anchor: Option<TextRange>,
+    head: Option<TextRange>,
+}
+
+impl TextDrag {
+    pub fn update(&mut self, touch: TextTouch) {
+        let down = matches!(touch, TextTouch::Down { .. });
+        let (span, offset, word, len) = match touch {
+            TextTouch::Down { span, offset, click_count, word, len } => {
+                self.clicks = click_count;
+                (span, offset, word, len)
+            }
+            TextTouch::Over { span, offset, word, len } => (span, offset, word, len),
+        };
+        let unit = match self.clicks {
+            0 | 1 => offset..offset,
+            2 => word,
+            _ => 0..len,
+        };
+        self.head =
+            Some(TextRange { start: TextPos { span, offset: unit.start }, end: TextPos { span, offset: unit.end } });
+        if down {
+            self.anchor = self.head;
+        }
+    }
+
+    pub fn range(&self) -> Option<TextRange> {
+        let (a, h) = (self.anchor?, self.head?);
+        let range = TextRange { start: a.start.min(h.start), end: a.end.max(h.end) };
+        (!range.is_empty()).then_some(range)
+    }
+}
+
 /// Pointer callback for one block's rendered markdown text spans.
 pub type OnTextTouch = Rc<dyn Fn(TextTouch, &mut Window, &mut App)>;
 
 /// Selection state and pointer callback for one block's markdown view.
+#[derive(Clone)]
 pub struct TextSelect {
-    pub range: Option<TextRange>,
+    range: Option<TextRange>,
+    original: Option<RenderedText>,
     pub on_touch: OnTextTouch,
+    pub spans: RenderedText,
+    base: u64,
+    stride: u64,
+}
+
+/// The exact strings hit-tested in one block, shared by its mouse handlers. A live
+/// terminal or rolling log may have changed by the time Copy is pressed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderedText {
+    lines: Rc<std::cell::RefCell<std::collections::BTreeMap<u64, RenderedSpan>>>,
+    stale: Rc<std::cell::Cell<bool>>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RenderedSpan {
+    text: Rc<str>,
+    wrapped: bool,
+    chips: Vec<(Range<usize>, String)>,
+}
+
+impl RenderedSpan {
+    fn append(&self, out: &mut String, range: Range<usize>) {
+        let mut start = clamp_char_boundary(&self.text, range.start);
+        let end = clamp_char_boundary(&self.text, range.end);
+        for (chip, label) in &self.chips {
+            if chip.end <= start || chip.start >= end {
+                continue;
+            }
+            out.push_str(&self.text[start..chip.start.max(start)]);
+            out.push_str(label);
+            start = chip.end.min(end);
+        }
+        out.push_str(&self.text[start..end]);
+    }
+}
+
+impl RenderedText {
+    #[cfg(test)]
+    pub fn line(text: &str) -> Self {
+        let spans = Self::default();
+        spans.lines.borrow_mut().insert(1, RenderedSpan { text: Rc::from(text), ..Default::default() });
+        spans
+    }
+
+    pub fn extract(&self, range: TextRange) -> String {
+        if self.stale.get() {
+            return String::new();
+        }
+        let spans = self.lines.borrow();
+        let mut out = String::new();
+        for (&id, line) in spans.range(range.start.span..=range.end.span) {
+            if let Some(r) = range.span_range(id, line.text.len()) {
+                line.append(&mut out, r);
+            }
+            if id < range.end.span && !line.wrapped {
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+impl TextSelect {
+    pub fn new(selection: Option<(TextRange, RenderedText)>, on_touch: OnTextTouch, spans: RenderedText) -> Self {
+        let (range, original) = selection.unzip();
+        Self { range, original, on_touch, spans, base: 0, stride: 1 << 48 }
+    }
+
+    /// A stream can replace a row without changing its span number. Appending
+    /// after the selection is harmless, but never highlight unrelated text.
+    fn selected(&self, span: u64, text: &str) -> Option<Range<usize>> {
+        let range = self.range?;
+        let original = self.original.as_ref()?;
+        if original.stale.get() || span < range.start.span || span > range.end.span {
+            return None;
+        }
+        let lines = original.lines.borrow();
+        let old = lines.get(&(self.base + span))?;
+        let before = range.span_range(span, old.text.len());
+        let now = range.span_range(span, text.len());
+        if before != now || now.as_ref().is_some_and(|r| old.text.get(r.clone()) != text.get(r.clone())) {
+            original.stale.set(true);
+            return None;
+        }
+        now
+    }
+
+    /// Each child renderer numbers its own spans from one.
+    pub fn part(&self, index: usize) -> Self {
+        let offset = index as u64 * self.stride;
+        let range = self.range.map(|mut r| {
+            r.start.span = r.start.span.saturating_sub(offset);
+            r.end.span = r.end.span.saturating_sub(offset);
+            r
+        });
+        Self { range, base: self.base + offset, stride: self.stride >> 16, ..self.clone() }
+    }
+
+    pub fn soft_wrap(&self, span: u64) {
+        if let Some(line) = self.spans.lines.borrow_mut().get_mut(&(self.base + span)) {
+            line.wrapped = true;
+        }
+    }
 }
 
 pub type OpenImage = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
@@ -296,7 +438,7 @@ pub fn selectable_plain_linked(
             strikethrough: None,
         });
     }
-    if let Some(r) = select.and_then(|s| s.range.and_then(|r| r.span_range(span, shown.len()))) {
+    if let Some(r) = select.and_then(|s| s.selected(span, shown)) {
         let lo = clamp_char_boundary(shown, r.start);
         let hi = clamp_char_boundary(shown, r.end);
         runs = apply_selection_bg(runs, lo..hi, t.text_selection);
@@ -329,8 +471,7 @@ pub fn selectable_lines_linked(t: &Theme, id_seed: u64, text: &str, color: Hsla,
 /// Renders a single line/block of monospace text with character-level selection support.
 pub fn selectable_mono(t: &Theme, span: u64, text: &str, color: Hsla, select: Option<&TextSelect>) -> Div {
     let shown = if text.is_empty() { " " } else { text };
-    let sel = select.and_then(|s| s.range.and_then(|r| r.span_range(span, shown.len())));
-    let mut runs = vec![TextRun {
+    let runs = vec![TextRun {
         len: shown.len(),
         font: font(mono_family()),
         color,
@@ -338,73 +479,48 @@ pub fn selectable_mono(t: &Theme, span: u64, text: &str, color: Hsla, select: Op
         underline: None,
         strikethrough: None,
     }];
-    if let Some(r) = sel {
+    selectable_styled(t, super::mono(t).min_w_0().text_color(color), span, text, runs, select)
+}
+
+pub fn selectable_text(t: &Theme, el: Div, span: u64, text: &str, color: Hsla, select: Option<&TextSelect>) -> Div {
+    let runs = vec![TextRun {
+        len: text.len().max(1),
+        font: font(sans()),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    selectable_styled(t, el, span, text, runs, select)
+}
+
+pub fn selectable_styled(
+    t: &Theme,
+    el: Div,
+    span: u64,
+    text: &str,
+    mut runs: Vec<TextRun>,
+    select: Option<&TextSelect>,
+) -> Div {
+    let shown = if text.is_empty() { " " } else { text };
+    if let Some(r) = select.and_then(|s| s.selected(span, text)) {
         let lo = clamp_char_boundary(shown, r.start);
         let hi = clamp_char_boundary(shown, r.end);
         runs = apply_selection_bg(runs, lo..hi, t.text_selection);
     }
     let st = StyledText::new(shown.to_string()).with_runs(runs);
     let layout = st.layout().clone();
-    let el = super::mono(t).min_w_0().text_color(color).child(st);
     let at: OffsetAt = Rc::new(move |pos, _| index_in(&layout, pos));
-    attach_text_select(el, span, Rc::from(shown), at, select)
+    attach_text_select(el.child(st), span, Rc::from(text), at, select)
 }
 
-/// Extracts the text covered by `range` from plain `(span, text)` items rendered with `selectable_mono`.
-pub fn extract_plain(spans: &[(u64, &str)], range: TextRange) -> String {
-    if range.is_empty() {
-        return String::new();
-    }
-    let mut parts = Vec::new();
-    for &(span, text) in spans {
-        let shown = if text.is_empty() { " " } else { text };
-        if let Some(r) = range.span_range(span, shown.len()) {
-            let lo = clamp_char_boundary(shown, r.start);
-            let hi = clamp_char_boundary(shown, r.end);
-            if lo < hi {
-                parts.push(shown[lo..hi].to_string());
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-/// Extracts the text covered by `range` from `md` using the exact same span numbering as `view_selectable`.
-pub fn selected_text(md: &Markdown, linked: bool, refs: Option<&Refs>, range: TextRange) -> String {
-    if range.is_empty() {
-        return String::new();
-    }
-    let t = Theme::build(0);
-    let mut cur = Cur {
-        t: &t,
-        ev: &md.doc.0,
-        pos: 0,
-        linked,
-        web_only: false,
-        refs: refs.map(|r| Refs::new(r.src.clone())),
-        look: Look::body(&t, false),
-        key: key(&md.src),
-        para: 0,
-        select: None,
-        image: None,
-        file: None,
-    };
-    let mut spans = Vec::new();
-    while cur.pos < cur.ev.len() {
-        cur.collect_spans(&mut spans, true);
-        cur.pos += 1;
-    }
-    let mut parts = Vec::new();
-    for (span, p) in spans {
-        if let Some(r) = range.span_range(span, p.text.len()) {
-            let lo = clamp_char_boundary(&p.text, r.start);
-            let hi = clamp_char_boundary(&p.text, r.end);
-            if lo < hi {
-                parts.push(p.visible(lo..hi));
-            }
-        }
-    }
-    parts.join("\n")
+#[cfg(test)]
+pub fn rendered_text(md: &Markdown, linked: bool, refs: Option<&Refs>) -> RenderedText {
+    let spans = RenderedText::default();
+    let select = TextSelect::new(None, Rc::new(|_, _, _| {}), spans.clone());
+    let style = Style { linked, muted: false, refs: refs.map(|r| Refs::new(r.src.clone())) };
+    let _ = view_selectable(&Theme::build(0), md, style, Some(select), None);
+    spans
 }
 
 /// The syntax highlighter every view shares: its grammars load on first use.
@@ -656,27 +772,6 @@ impl Inline {
         true
     }
 
-    /// Copies a reference chip as its visible label, not its URL.
-    fn visible(&self, r: Range<usize>) -> String {
-        if self.chips.is_empty() {
-            return self.text[r].to_string();
-        }
-        let mut out = String::new();
-        let mut at = 0;
-        for s in &self.segs {
-            let seg = at..at + s.len;
-            at = seg.end;
-            if seg.end <= r.start || seg.start >= r.end {
-                continue;
-            }
-            match (s.sty.chip, s.sty.chip.checked_sub(1).and_then(|i| self.chips.get(i as usize))) {
-                (0, _) | (_, None) => out.push_str(&self.text[seg.start.max(r.start)..seg.end.min(r.end)]),
-                (_, Some(c)) => out.push_str(c.display.as_deref().unwrap_or(&self.text[seg])),
-            }
-        }
-        out
-    }
-
     /// The clickable runs and the URL each opens, in order.
     fn clicks(&self) -> Vec<(Range<usize>, Arc<str>)> {
         let mut out = Vec::new();
@@ -890,7 +985,7 @@ impl<'a> Cur<'a> {
             return None;
         }
         let look = self.look;
-        Some(self.text_el(p, look))
+        Some(self.text_el(p, look, 0.0))
     }
 
     fn heading(&mut self, level: u8, p: Inline) -> Option<AnyElement> {
@@ -910,13 +1005,14 @@ impl<'a> Cur<'a> {
                 .font_weight(weight)
                 .pt(pt(metrics::GRID))
                 .min_w_0()
-                .child(self.text_el(p, look))
+                .child(self.text_el(p, look, 0.0))
                 .into_any_element(),
         )
     }
 
     /// A text as one element: its runs, its links clickable, and its characters selectable when `select` is set.
-    fn text_el(&mut self, p: Inline, look: Look) -> AnyElement {
+    /// `shift` is the part of a row's spare width its alignment puts before it.
+    fn text_el(&mut self, p: Inline, look: Look, shift: f32) -> AnyElement {
         if p.text.is_empty() {
             return div().min_w_0().child(StyledText::new(" ")).into_any_element();
         }
@@ -927,7 +1023,7 @@ impl<'a> Cur<'a> {
         self.para += 1;
         let span = self.para;
         let mut runs = p.segs.iter().map(|s| run(t, look, s.sty, s.len)).collect::<Vec<_>>();
-        if let Some(r) = self.select.as_ref().and_then(|s| s.range).and_then(|r| r.span_range(span, p.text.len())) {
+        if let Some(r) = self.select.as_ref().and_then(|s| s.selected(span, &p.text)) {
             let lo = clamp_char_boundary(&p.text, r.start);
             let hi = clamp_char_boundary(&p.text, r.end);
             runs = apply_selection_bg(runs, lo..hi, t.text_selection);
@@ -936,7 +1032,7 @@ impl<'a> Cur<'a> {
         let raw_text: Rc<str> = Rc::from(p.text.as_str());
         let styled = StyledText::new(p.text).with_runs(runs);
         let layout = styled.layout().clone();
-        let at: OffsetAt = Rc::new(move |pos, _| index_in(&layout, pos));
+        let at: OffsetAt = Rc::new(move |pos, _| index_in_aligned(&layout, pos, shift));
         let wrap = if clicks.is_empty() {
             div().min_w_0().child(styled)
         } else {
@@ -957,7 +1053,8 @@ impl<'a> Cur<'a> {
         let t = self.t;
         self.para += 1;
         let span = self.para;
-        let selected = self.select.as_ref().and_then(|s| s.range).and_then(|r| r.span_range(span, p.text.len()));
+        let selected = self.select.as_ref().and_then(|s| s.selected(span, &p.text));
+        let mut chips = Vec::new();
         let whole: Rc<str> = Rc::from(p.text.as_str());
         let base = crate::ux::press::item_id2("md-chip", self.key as usize, span as usize);
         let mut flow = div().min_w_0().flex().flex_wrap().items_center();
@@ -974,7 +1071,11 @@ impl<'a> Cur<'a> {
                     file_chip(t, id, &p.files[seg.sty.file as usize - 1], text, lit, open)
                 } else {
                     let on_pr = self.refs.as_ref().and_then(|r| r.on_pr.clone());
-                    chip_el(t, id, &p.chips[seg.sty.chip as usize - 1], text, lit, on_pr)
+                    let chip = &p.chips[seg.sty.chip as usize - 1];
+                    if let Some(label) = &chip.display {
+                        chips.push((seg_at..at, label.clone()));
+                    }
+                    chip_el(t, id, chip, text, lit, on_pr)
                 };
                 // A chip has no characters to point at: a press lands before it, a drag over it after it.
                 let seg_end = at;
@@ -1005,7 +1106,7 @@ impl<'a> Cur<'a> {
                 let styled = StyledText::new(word.to_string()).with_runs(runs);
                 let layout = styled.layout().clone();
                 let el = match seg.sty.url {
-                    0 => div().flex_none().whitespace_nowrap().child(styled),
+                    0 => div().flex_none().max_w_full().child(styled),
                     u => {
                         let id = crate::ux::press::child_id(base.clone(), n.to_string());
                         let url = p.urls[u as usize - 1].clone();
@@ -1014,18 +1115,22 @@ impl<'a> Cur<'a> {
                         let link = crate::ux::press::link_text(id, styled, whole, move |_, window, cx| {
                             open_link(&url, image.as_ref(), window, cx);
                         });
-                        div().flex_none().whitespace_nowrap().child(link)
+                        div().flex_none().max_w_full().child(link).debug_selector(|| "markdown-chip-row-link".into())
                     }
                 };
                 let at_word: OffsetAt = Rc::new(move |pos, _| word_start + index_in(&layout, pos));
                 flow = flow.child(attach_text_select(el, span, whole.clone(), at_word, self.select.as_ref()));
             }
         }
+        if let Some(select) = &self.select
+            && let Some(line) = select.spans.lines.borrow_mut().get_mut(&(select.base + span))
+        {
+            line.chips = chips;
+        }
         flow.into_any_element()
     }
 
-    /// Walks the same block/span structure as `blocks` and records each text with its span for `selected_text`.
-    fn collect_spans(&mut self, out: &mut Vec<(u64, Inline)>, code: bool) {
+    fn collect_spans(&mut self, out: &mut Vec<(u64, Inline)>) {
         while let Some(e) = self.cur() {
             let start = self.pos;
             match e {
@@ -1041,26 +1146,12 @@ impl<'a> Cur<'a> {
                 }
                 Ev::Start(Open::BlockQuote | Open::Alert(_) | Open::Container) => {
                     self.pos += 1;
-                    self.collect_spans(out, code);
+                    self.collect_spans(out);
                     self.close();
                 }
-                Ev::Start(Open::CodeBlock(lang)) => {
+                Ev::Start(Open::CodeBlock(_)) => {
                     self.pos += 1;
-                    let body = self.code_body();
-                    if !code {
-                        continue;
-                    }
-                    self.para += 1; // matches the code block id increment in `blocks`
-                    if mu_front::text::markdown::is_mermaid_language(lang) && super::diagram::can_render(self.t, &body)
-                    {
-                        continue;
-                    }
-                    let sections = highlighted(lang, &body);
-                    for line in sections.iter().flat_map(|section| &section.lines) {
-                        let full: String = line.iter().map(|s| s.text.as_str()).collect();
-                        self.para += 1;
-                        out.push((self.para, Inline { text: full, ..Inline::default() }));
-                    }
+                    self.code_body();
                 }
                 Ev::Start(Open::List(_)) => {
                     self.pos += 1;
@@ -1081,7 +1172,7 @@ impl<'a> Cur<'a> {
                                     }
                                     _ => {}
                                 }
-                                self.collect_spans(out, code);
+                                self.collect_spans(out);
                                 self.close();
                             }
                             Ev::End(_) => break,
@@ -1123,7 +1214,7 @@ impl<'a> Cur<'a> {
     }
 
     /// A code block: a bordered two-part card with a compact language header and a recessed code well, highlighted when
-    /// the language is known.
+    /// the language is known. Long lines wrap; a copy holds the lines as written.
     fn code_block(&mut self, id: ElementId, lang: &str, body: &str) -> AnyElement {
         if mu_front::text::markdown::is_mermaid_language(lang)
             && let Some(rendered) = super::diagram::inline(self.t, body)
@@ -1154,7 +1245,7 @@ impl<'a> Cur<'a> {
             let full: String = line.iter().map(|s| s.text.as_str()).collect();
             self.para += 1;
             let span = self.para;
-            let sel_range = self.select.as_ref().and_then(|s| s.range).and_then(|r| r.span_range(span, full.len()));
+            let sel_range = self.select.as_ref().and_then(|s| s.selected(span, &full));
             let styled = code_line(t, line, sel_range);
             let layout = styled.layout().clone();
             let raw_text: Rc<str> = Rc::from(full.as_str());
@@ -1164,13 +1255,14 @@ impl<'a> Cur<'a> {
                 Some(style::Role::Removed) => Some(t.del_line),
                 _ => None,
             };
-            let row = div().flex_none().when_some(band, |row, color| row.bg(color)).child(styled);
-            let row = attach_text_select(row, span, raw_text, at, self.select.as_ref());
-            code = code.child(crate::ux::press::truncated(
-                crate::ux::press::child_id(id.clone(), i.to_string()),
-                row,
-                full,
-            ));
+            let row = div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .when_some(band, |row, color| row.bg(color))
+                .child(styled)
+                .debug_selector(move || format!("markdown-code-line-{i}"));
+            code = code.child(attach_text_select(row, span, raw_text, at, self.select.as_ref()));
         }
         let well = div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(10.0)).child(code);
         let mut out = card(t).w_full().min_w_0().overflow_hidden();
@@ -1319,13 +1411,13 @@ impl<'a> Cur<'a> {
             let look = if is_head { head } else { body };
             let mut r = div().flex().w_full().min_w_0().gap(pt(metrics::COLUMN)).py(pt(metrics::GRID));
             for (k, cell) in cells.into_iter().enumerate() {
-                let c = div().flex_1().min_w_0();
-                let c = match aligns.get(k) {
-                    Some(Align::Center) => c.text_center(),
-                    Some(Align::Right) => c.text_right(),
-                    _ => c,
+                let c = div().flex_1().min_w_0().debug_selector(move || format!("markdown-cell-{i}-{k}"));
+                let (c, shift) = match aligns.get(k) {
+                    Some(Align::Center) => (c.text_center(), 0.5),
+                    Some(Align::Right) => (c.text_right(), 1.0),
+                    _ => (c, 0.0),
                 };
-                r = r.child(c.child(self.text_el(cell, look)));
+                r = r.child(c.child(self.text_el(cell, look, shift)));
             }
             col = col.child(r);
         }
@@ -1501,6 +1593,23 @@ fn quote(t: &Theme, alert: Option<Alert>, mut inner: Vec<AnyElement>) -> AnyElem
 /// Where in a text a pointer position is, as a byte offset of the whole text; whether the button went down.
 type OffsetAt = Rc<dyn Fn(Point<Pixels>, bool) -> usize>;
 
+/// GPUI paints each row of a centred or right-aligned text `shift` of its spare width to the right but hit-tests it as
+/// left-aligned, so that is taken off `pos` first.
+fn index_in_aligned(layout: &TextLayout, mut pos: Point<Pixels>, shift: f32) -> usize {
+    if shift > 0.0
+        && let Some(line) = layout.line_layout_for_index(0)
+    {
+        let bounds = layout.bounds();
+        let row = ((pos.y - bounds.top()) / layout.line_height()).max(0.0) as usize;
+        let row = row.min(line.wrap_boundaries.len());
+        let x = |wrap: &gpui::WrapBoundary| line.unwrapped_layout.runs[wrap.run_ix].glyphs[wrap.glyph_ix].position.x;
+        let start = row.checked_sub(1).map_or(Pixels::default(), |i| x(&line.wrap_boundaries[i]));
+        let end = line.wrap_boundaries.get(row).map_or(line.unwrapped_layout.width, x);
+        pos.x -= (bounds.size.width - (end - start)) * shift;
+    }
+    index_in(layout, pos)
+}
+
 /// The byte of the text `layout` holds nearest `pos`.
 fn index_in(layout: &TextLayout, pos: Point<Pixels>) -> usize {
     match layout.index_for_position(pos) {
@@ -1518,6 +1627,8 @@ fn item_selection(selected: Option<&Range<usize>>, item: &Range<usize>) -> Optio
 /// `el`, a part of the text `text` of `span`, reports presses and drags over it through `select`.
 fn attach_text_select(el: Div, span: u64, text: Rc<str>, at: OffsetAt, select: Option<&TextSelect>) -> Div {
     let Some(sel) = select else { return el };
+    let span = sel.base + span;
+    sel.spans.lines.borrow_mut().insert(span, RenderedSpan { text: text.clone(), ..Default::default() });
     let on_down = sel.on_touch.clone();
     let on_move = sel.on_touch.clone();
     let at_down = at.clone();
@@ -1649,6 +1760,99 @@ fn open_link(url: &str, image: Option<&OpenImage>, window: &mut Window, cx: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext};
+
+    struct Doc {
+        md: Markdown,
+        refs: Option<Rc<Refs>>,
+        spans: RenderedText,
+        anchor: Option<TextPos>,
+        range: Option<TextRange>,
+    }
+
+    impl Render for Doc {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let this = cx.entity();
+            let on_touch: OnTextTouch = Rc::new(move |touch, _, cx| {
+                this.update(cx, |d, cx| {
+                    match touch {
+                        TextTouch::Down { span, offset, .. } => d.anchor = Some(TextPos { span, offset }),
+                        TextTouch::Over { span, offset, .. } => {
+                            d.range = d.anchor.map(|a| TextRange::ordered(a, TextPos { span, offset }));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            let selection = self.range.map(|range| (range, self.spans.clone()));
+            self.spans = RenderedText::default();
+            let select = TextSelect::new(selection, on_touch, self.spans.clone());
+            let style = Style { linked: true, muted: false, refs: self.refs.clone() };
+            div().w(px(320.0)).child(view_selectable(&Theme::build(0), &self.md, style, Some(select), None))
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, src: String) -> (Entity<Doc>, &mut VisualTestContext) {
+        let (doc, vcx) = cx.add_window_view(|_, _| Doc {
+            md: Markdown::new(src),
+            refs: None,
+            spans: RenderedText::default(),
+            anchor: None,
+            range: None,
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        (doc, vcx)
+    }
+
+    fn drag(vcx: &mut VisualTestContext, doc: &Entity<Doc>, from: Point<Pixels>, to: Point<Pixels>) -> String {
+        let none = Modifiers::none();
+        vcx.simulate_mouse_down(from, MouseButton::Left, none);
+        vcx.simulate_mouse_move(to, MouseButton::Left, none);
+        vcx.simulate_mouse_up(to, MouseButton::Left, none);
+        doc.read_with(vcx, |d, _| d.spans.extract(d.range.expect("a drag selects")))
+    }
+
+    #[gpui::test]
+    fn a_long_line_of_code_wraps_and_copies_unbroken(cx: &mut TestAppContext) {
+        let line = format!("curl https://example.com/{}", "a".repeat(200));
+        let (doc, vcx) = open(cx, format!("```sh\n{line}\n\ndone\n```"));
+        let long = vcx.debug_bounds("markdown-code-line-0").expect("the long line");
+        let last = vcx.debug_bounds("markdown-code-line-2").expect("the last line");
+        assert!(long.size.height >= last.size.height * 3.0, "the long line wraps: {long:?} {last:?}");
+        assert!(long.right() <= px(320.0), "inside the document: {long:?}");
+
+        let start = gpui::point(long.left() + px(1.0), long.top() + px(1.0));
+        let into = drag(vcx, &doc, start, gpui::point(long.left() + px(1.0), long.bottom() - px(1.0)));
+        assert!(line.starts_with(&into) && into.len() > 100, "a drag reaches the last row: {into:?}");
+
+        let all = drag(vcx, &doc, start, gpui::point(last.right() - px(1.0), last.center().y));
+        assert_eq!(all, format!("{line}\n\ndone"));
+    }
+
+    #[gpui::test]
+    fn a_long_url_next_to_a_reference_chip_wraps_inside_the_paragraph(cx: &mut TestAppContext) {
+        let (_svc, refs) = refs();
+        let url = format!("https://example.org/{}", "a".repeat(200));
+        let (doc, vcx) = open(cx, format!("#214 {url}"));
+        doc.update(vcx, |d, cx| {
+            d.refs = Some(refs);
+            cx.notify();
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let link = vcx.debug_bounds("markdown-chip-row-link").expect("link beside a chip");
+        assert!(link.right() <= px(320.) && link.size.height > px(60.), "{link:?}");
+        let inset = gpui::point(px(1.), px(1.));
+        assert_eq!(drag(vcx, &doc, link.origin + inset, link.bottom_right() - inset), url);
+    }
+
+    #[gpui::test]
+    fn a_selection_in_a_right_aligned_cell_starts_where_it_is_pressed(cx: &mut TestAppContext) {
+        let (doc, vcx) = open(cx, "| n |\n|--:|\n| abc def |".into());
+        let cell = vcx.debug_bounds("markdown-cell-1-0").expect("the body cell");
+        let from = gpui::point(cell.right() - px(1.0), cell.center().y);
+        let copied = drag(vcx, &doc, from, gpui::point(cell.left() + px(1.0), cell.center().y));
+        assert_eq!(copied, "abc de");
+    }
 
     #[test]
     fn pr_chip_clicks_distinguish_github_from_the_panel() {
@@ -1743,6 +1947,18 @@ mod tests {
         assert!(urls(&p).is_empty());
     }
 
+    fn selected_text(md: &Markdown, linked: bool, refs: Option<&Refs>, range: TextRange) -> String {
+        rendered_text(md, linked, refs).extract(range)
+    }
+
+    #[test]
+    fn copying_a_reply_with_references_preserves_blank_code_lines() {
+        let (_svc, refs) = refs();
+        let md = Markdown::new("```bash\none\n\ntwo\n```");
+        let range = TextRange::ordered(TextPos { span: 2, offset: 0 }, TextPos { span: 4, offset: 3 });
+        assert_eq!(selected_text(&md, true, Some(&refs), range), "one\n\ntwo");
+    }
+
     #[test]
     fn a_selection_over_a_chip_copies_what_the_chip_says() {
         let (_svc, refs) = refs();
@@ -1811,7 +2027,7 @@ mod tests {
         p.link_files();
         let files = p.files.iter().map(|f| (f.label.as_str(), f.path.as_str(), f.line)).collect::<Vec<_>>();
         assert_eq!(files, [("file.rs:12:3", "src/file.rs", 12), ("readme.md:4", "docs/readme.md", 4)]);
-        assert_eq!(p.visible(4..20), "src/file.rs:12:3");
+        assert_eq!(&p.text[4..20], "src/file.rs:12:3");
     }
 
     #[test]

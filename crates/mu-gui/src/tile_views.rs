@@ -19,18 +19,19 @@ use crate::views::document::Doc;
 use crate::views::files::{self, Files};
 use crate::views::jobs::{self, Job, Outcome as JobOutcome};
 use crate::views::line::{Line, LineEvent};
+use crate::views::markdown::{RenderedText, TextDrag, TextTouch};
 use crate::views::memory::{self, MemoryFile, Outcome as MemoryOutcome};
 use crate::views::output::{self, Output};
 use crate::views::plan::{self, Scope};
 use crate::views::pr::pulls;
 use crate::views::review::{self, Branch, FileDiff};
 use crate::views::subagent::{self, Sub};
-use crate::views::transcript::{self, RowId, Toggle, TranscriptState, UnitKey};
+use crate::views::transcript::{self, BlockTextSelection, RowId, TextTarget, Toggle, Touch, TranscriptState, UnitKey};
 use crate::views::{ViewCtx, dim, text};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render, Subscription, Task, WeakEntity,
-    Window, div,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, Render, Subscription, Task, WeakEntity, Window, div,
 };
 use mu_base::config::{JumpCount, OpenSession};
 use mu_base::events::Command;
@@ -104,7 +105,10 @@ pub struct TileView {
     /// The subagent's transcript, and what its job row said when it was read.
     sub: Option<Sub>,
     sub_stamp: Option<String>,
+    /// Output tiles share the transcript's selection state without handling its other actions.
     sub_transcript: TranscriptState,
+    drag: TextDrag,
+    dragged: Option<TextTarget>,
     memory: Option<MemoryState>,
     memory_started: bool,
     /// What the last action or load of this view reported, drawn under the view.
@@ -226,6 +230,12 @@ impl TileView {
         let pr_sub = pr.as_ref().zip(session).map(|(p, session)| {
             cx.subscribe(p, move |_, _, ev: &PrEvent, cx| cx.emit(TileEvent::Pr { session, ev: ev.clone() }))
         });
+        let weak: WeakEntity<Self> = cx.weak_entity();
+        let pointer: transcript::Pointer = Rc::new(move |touch, _, cx: &mut App| {
+            if let Touch::Rendered(target, touch, spans) = touch {
+                ux::gone::update(&weak, cx, |this, cx| this.select(target, touch, spans, cx));
+            }
+        });
         Self {
             kind,
             t,
@@ -246,7 +256,9 @@ impl TileView {
             read_at: None,
             sub: None,
             sub_stamp: None,
-            sub_transcript: TranscriptState::default(),
+            sub_transcript: TranscriptState { selection_only: Some(pointer), ..Default::default() },
+            drag: TextDrag::default(),
+            dragged: None,
             memory: None,
             memory_started: false,
             note: None,
@@ -268,6 +280,41 @@ impl TileView {
             pulls,
             _pulls_sub: pulls_sub,
         }
+    }
+
+    fn select(&mut self, target: TextTarget, touch: TextTouch, spans: RenderedText, cx: &mut Context<Self>) {
+        if matches!(touch, TextTouch::Over { .. }) && self.dragged.as_ref() != Some(&target) {
+            return;
+        }
+        self.drag.update(touch);
+        self.sub_transcript.text_selection =
+            self.drag.range().map(|range| BlockTextSelection { target: target.clone(), range, spans });
+        self.dragged = Some(target);
+        cx.notify();
+    }
+
+    fn selectable(&self, root: Div, cx: &Context<Self>) -> Div {
+        root.capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+            if ev.button == MouseButton::Left {
+                // The text's own handler stops the press before it would focus the view.
+                window.focus(&this.focus, cx);
+                this.drag = TextDrag::default();
+                this.dragged = None;
+                if this.sub_transcript.text_selection.take().is_some() {
+                    cx.notify();
+                }
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &gpui_component::input::Copy, _, cx| {
+            if let Some(selection) = &this.sub_transcript.text_selection {
+                let text = selection.spans.extract(selection.range);
+                if text.is_empty() {
+                    return;
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.stop_propagation();
+            }
+        }))
     }
 
     pub(crate) fn start_usage(
@@ -1210,27 +1257,30 @@ impl TileView {
                     }
                     None => self.empty("Reading the subagent's transcript"),
                 };
-                div()
+                let root = div()
                     .size_full()
                     .min_h_0()
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_scroll_key(ev, cx)))
-                    .child(inner)
-                    .into_any_element()
+                    .child(inner);
+                self.selectable(root, cx).into_any_element()
             }
             ViewKind::ToolOutput { block, .. } => {
                 let out = agent.and_then(|a| a.entry(*block).and_then(|e| Output::of(e, a.home())));
                 let inner = match out {
-                    Some(out) => output::view_with(&c, &out, Some(&self.scroll)),
+                    Some(out) => {
+                        let select = transcript::selection_for(&self.sub_transcript, TextTarget::Output);
+                        output::view_with(&c, &out, Some(&self.scroll), select.as_ref())
+                    }
                     None => self.empty("This output is no longer in the transcript"),
                 };
-                div()
+                let root = div()
                     .size_full()
                     .min_h_0()
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_scroll_key(ev, cx)))
-                    .child(inner)
-                    .into_any_element()
+                    .child(inner);
+                self.selectable(root, cx).into_any_element()
             }
             ViewKind::Memory { .. } => {
                 let inner = match &self.memory {
@@ -1314,5 +1364,110 @@ impl TileView {
             // The shell draws the session tiles.
             ViewKind::Session(_) => div().into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::SessionOut;
+    use crate::shell::SessionKey;
+    use crate::theme::metrics;
+    use gpui::{Bounds, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
+    use mu_base::events::AgentEvent;
+    use mu_base::message::Message;
+    use serde::Deserialize;
+    use serde_json::json;
+
+    fn tile(kind: ViewKind, cx: &mut Context<TileView>) -> TileView {
+        TileView::new(kind, Theme::build(0), Rc::new(Keymap::defaults()), cx)
+    }
+
+    fn bounds(vcx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.debug_bounds(selector).expect(selector)
+    }
+
+    fn copied(vcx: &mut VisualTestContext) -> Option<String> {
+        vcx.update(|window, cx| window.dispatch_action(Box::new(gpui_component::input::Copy), cx));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+    }
+
+    fn drag_copy(vcx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) -> Option<String> {
+        let mods = Modifiers::none();
+        vcx.simulate_mouse_down(from, MouseButton::Left, mods);
+        vcx.simulate_mouse_move(to, MouseButton::Left, mods);
+        vcx.simulate_mouse_up(to, MouseButton::Left, mods);
+        copied(vcx)
+    }
+
+    #[gpui::test]
+    fn a_drag_in_the_live_bash_output_tile_copies_wrapped_command_and_output(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        mu_testutil::home();
+        let command = format!("echo {}word\nprintf done", "word ".repeat(40));
+        let output = format!("{}\nlast line", "word ".repeat(100));
+        let chunk = format!("{output}\n");
+        let (_tile, vcx) = cx.add_window_view(|window, cx| {
+            let session = cx.new(|cx| {
+                SessionView::new(
+                    mu_front::agent_view::AgentView::new(true, false),
+                    Rc::new(Keymap::defaults()),
+                    Theme::build(0),
+                    mu_common::paths::Home::from_env(),
+                    window,
+                    cx,
+                )
+            });
+            session.update(cx, |s, cx| {
+                let start = AgentEvent::ToolStart {
+                    id: "b1".into(),
+                    name: "bash".into(),
+                    builtin: true,
+                    args: json!({"command": command}),
+                };
+                for event in [start, AgentEvent::ToolOutput { id: "b1".into(), chunk }] {
+                    s.on_out(SessionOut::Event(event), window, cx);
+                }
+            });
+            let block = session.read(cx).agent().entries().last().expect("the call").id;
+            let mut tile = tile(ViewKind::ToolOutput { session: SessionKey(1), block }, cx);
+            tile.session = Some(session);
+            tile
+        });
+        vcx.simulate_resize(size(px(600.0), px(600.0)));
+        let target = bounds(vcx, "output-target");
+        assert!(target.size.height > px(2.0 * ty::CODE.line), "the two-line command wraps");
+        let inset = point(px(1.0), px(1.0));
+        assert_eq!(drag_copy(vcx, target.origin + inset, target.bottom_right() - inset), Some(command));
+
+        let lines = bounds(vcx, "output-lines");
+        assert!(lines.size.height > px(4.0 * ty::CODE.line + 2.0 * metrics::PAD), "the long line wraps");
+        let inset = point(px(metrics::PAD + 1.0), px(metrics::PAD + 1.0));
+        assert_eq!(drag_copy(vcx, lines.origin + inset, lines.bottom_right() - inset), Some(output));
+    }
+
+    #[gpui::test]
+    fn a_triple_click_in_a_subagents_transcript_copies_the_line(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let reply = json!({"role":"assistant","content":[{"type":"text","text":"No issues found."}],"api":"a",
+            "provider":"p","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,
+            "cost":{"total":0.0}},"stopReason":"stop","timestamp":2});
+        let (_tile, vcx) = cx.add_window_view(|_, cx| {
+            let mut tile = tile(ViewKind::SubagentTranscript { session: SessionKey(1), job: "Review".into() }, cx);
+            let messages = [Message::deserialize(reply).expect("a reply")];
+            tile.sub = Some(Sub::from_messages("Review", "here", &messages, true));
+            tile
+        });
+        let block = bounds(vcx, "block-reply");
+        vcx.simulate_event(MouseDownEvent {
+            position: point(block.center().x, block.bottom() - px(4.0)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 3,
+            first_mouse: false,
+        });
+        assert_eq!(copied(vcx).as_deref(), Some("No issues found."));
     }
 }

@@ -2,10 +2,13 @@
 
 use crate::keys;
 use crate::views::transcript::{self, RowId, RowKind, TranscriptState, UnitKey, presentation};
+use mu_base::todo::{Phase, Status};
 use mu_front::agent_view::AgentView;
-use mu_front::block::{Block, BlockId, JobBlock, ToolBlock};
+use mu_front::block::parts::todo_mark;
+use mu_front::block::{AskQ, Block, BlockId, JobBlock, LIVE_CAP, ToolBlock};
 use mu_front::keymap::{self as k, Keymap};
 use mu_front::keys::Key;
+use serde_json::Value;
 use std::collections::HashSet;
 
 const PAGE: isize = 10;
@@ -215,8 +218,12 @@ impl Cursor {
             }
             "copy_block" => {
                 let ids: HashSet<_> = key.sources().into_iter().collect();
-                let texts: Vec<_> =
-                    v.entries().iter().filter(|e| ids.contains(&e.id)).filter_map(|e| source_text(&e.block)).collect();
+                let texts: Vec<_> = v
+                    .entries()
+                    .iter()
+                    .filter(|e| ids.contains(&e.id))
+                    .filter_map(|e| source_text(v, &e.block))
+                    .collect();
                 if !texts.is_empty() {
                     return Out::Copy(texts.join("\n\n"));
                 }
@@ -260,7 +267,7 @@ impl Cursor {
 
 pub fn row_text(v: &AgentView, key: &UnitKey) -> Option<String> {
     key.summary().map(str::to_string).or_else(|| {
-        let parts: Vec<_> = key.ids().iter().filter_map(|id| text_of(&v.entry(*id)?.block)).collect();
+        let parts: Vec<_> = key.ids().iter().filter_map(|id| block_text(v, &v.entry(*id)?.block)).collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     })
 }
@@ -269,9 +276,9 @@ fn selected_texts(v: &AgentView, rows: &[UnitKey], selected: &HashSet<RowId>) ->
     rows.iter().filter(|k| k.row().is_some_and(|r| selected.contains(&r))).filter_map(|k| row_text(v, k)).collect()
 }
 
-fn source_text(block: &Block) -> Option<String> {
+fn source_text(v: &AgentView, block: &Block) -> Option<String> {
     let shown = presentation::present(block);
-    match (shown, text_of(block)) {
+    match (shown, block_text(v, block)) {
         (None, text) => text,
         (Some(p), payload) => {
             let head =
@@ -284,19 +291,39 @@ fn source_text(block: &Block) -> Option<String> {
     }
 }
 
-/// A block's text as copied or quoted: what was written, or a command with its output. `None` for a block with
-/// no text of its own (a call's arguments, a fold of results).
+/// Whole-block copy and quote use the active terminal screen or the block's retained source.
+pub fn block_text(v: &AgentView, b: &Block) -> Option<String> {
+    if let Block::Call(c) = b
+        && let Some(pty) = v.pty.as_ref().filter(|p| p.id == c.id)
+    {
+        let command = crate::views::transcript::command_of(&c.args);
+        return Some(bash_text(command, &pty.screen_text()));
+    }
+    text_of(b)
+}
+
 pub fn text_of(b: &Block) -> Option<String> {
+    let said = |line: crate::ux::Sentence| Some(line.as_str().to_string());
     match b {
         Block::Prose { md, .. } | Block::Thinking { md, .. } if !md.src.trim().is_empty() => Some(md.src.clone()),
         Block::UserPrompt { text, .. } => Some(text.clone()),
-        Block::Notice { text, .. } | Block::Error { text } => Some(text.clone()),
+        Block::Notice { text, .. } | Block::Error { text } | Block::Usage { text } => Some(text.clone()),
+        Block::Woken { jobs, notify } => said(transcript::woken_text(*jobs, *notify)),
+        Block::Retry { attempt, max, reason, delay } => said(transcript::retry_history(*attempt, *max, reason, *delay)),
+        Block::Compaction(c) => said(transcript::compaction_text(*c)),
+        Block::ParkedPlan { path, .. } => said(transcript::parked_text(&path.display().to_string())),
+        Block::Answered { summary, host, answer, .. } => said(transcript::answered_text(summary, host, answer)),
+        Block::Call(c) => tool_text(&c.live_block(LIVE_CAP)),
         Block::Result { blocks, .. } => {
             let parts: Vec<String> = blocks.iter().filter_map(tool_text).collect();
             (!parts.is_empty()).then(|| parts.join("\n"))
         }
         Block::Tool(tl) => tool_text(tl),
         Block::Job(JobBlock::BashResult { command, output, .. }) => Some(bash_text(command, &output.join("\n"))),
+        Block::Job(JobBlock::Details { task, last, output_tail, .. }) => {
+            let last = last.as_ref().map(|l| format!("last: {l}"));
+            joined(task.iter().chain(output_tail.iter().flatten()).chain(&last).cloned())
+        }
         _ => None,
     }
 }
@@ -306,8 +333,54 @@ fn tool_text(b: &ToolBlock) -> Option<String> {
         ToolBlock::Bash { command, output, .. } => Some(bash_text(command, &output.join("\n"))),
         ToolBlock::Text { text, .. } | ToolBlock::Error { text } => Some(text.clone()),
         ToolBlock::Diff { diff, .. } => Some(diff.clone()),
+        ToolBlock::Review { md, .. } => Some(md.clone()),
+        ToolBlock::Ask { questions, answers } => ask_text(questions, answers),
+        ToolBlock::Todo { phases } => todo_text(phases),
+        ToolBlock::Diagram(diagram) => Some(diagram.source.clone()),
+        ToolBlock::Presented(shown) => {
+            let items = shown.items.iter().flat_map(|i| [&i.title, &i.caption, &i.path]);
+            joined(items.chain(&shown.notes).filter(|s| !s.is_empty()).cloned())
+        }
+        ToolBlock::Streaming { name, args } => bash_command(name, args).map(|c| bash_text(c, "")),
+        ToolBlock::Running { name, args, tail, .. } => {
+            let output = tail.join("\n");
+            match bash_command(name, args) {
+                Some(command) => Some(bash_text(command, &output)),
+                None => (!output.is_empty()).then_some(output),
+            }
+        }
         _ => None,
     }
+}
+
+fn joined(lines: impl Iterator<Item = String>) -> Option<String> {
+    let lines: Vec<String> = lines.collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn ask_text(questions: &[AskQ], answers: &[Option<String>]) -> Option<String> {
+    joined(questions.iter().enumerate().flat_map(|(i, q)| {
+        let answer = answers.get(i).cloned().flatten();
+        q.context.clone().into_iter().chain([q.title()]).chain(answer)
+    }))
+}
+
+fn todo_text(phases: &[Phase]) -> Option<String> {
+    let multi = phases.len() > 1;
+    joined(phases.iter().flat_map(|p| {
+        let tasks = p.tasks.iter().map(|task| {
+            let line = format!("{} {}", todo_mark(task.status).0, task.content);
+            match (task.status, &task.blocker) {
+                (Status::Blocked, Some(blocker)) => format!("{line} ({blocker})"),
+                _ => line,
+            }
+        });
+        multi.then(|| p.name.clone()).into_iter().chain(tasks)
+    }))
+}
+
+fn bash_command<'a>(name: &str, args: &'a Value) -> Option<&'a str> {
+    args["command"].as_str().filter(|c| name == "bash" && !c.is_empty())
 }
 
 fn bash_text(command: &str, output: &str) -> String {
@@ -419,6 +492,114 @@ mod tests {
         c.run("mark", &v, &st, &closed);
         assert_eq!(c.run("copy", &v, &st, &closed), Out::Copy("2 tool calls\n\nfirst".into()));
         assert_eq!(c.run("copy_block", &v, &st, &closed), Out::Copy("Tool\nfirst\n\nTool\nsecond".into()));
+    }
+
+    #[test]
+    fn status_lines_are_copied_as_they_read() {
+        use mu_front::block::Compaction;
+        let blocks = [
+            (Block::Usage { text: "12 in · 3 out".into() }, "12 in · 3 out"),
+            (Block::Woken { jobs: true, notify: false }, "Turn started without a prompt · a finished job"),
+            (
+                Block::Retry { attempt: 2, max: 5, reason: "timeout".into(), delay: std::time::Duration::from_secs(4) },
+                "Retry delay: 4s (timeout) [attempt 2/5]",
+            ),
+            (Block::Compaction(Compaction::Running), "Compacting context…"),
+            (Block::Compaction(Compaction::Done { before: 100, after: 1 }), "Compacted 100→1 token"),
+            (Block::ParkedPlan { id: "p1".into(), path: "/plans/p1.md".into() }, "Plan parked · /plans/p1.md"),
+            (
+                Block::Answered { approval: true, summary: "bash".into(), host: "mac".into(), answer: "once".into() },
+                "Bash · answered on mac: once",
+            ),
+        ];
+        for (block, text) in blocks {
+            assert_eq!(text_of(&block).as_deref(), Some(text), "{block:?}");
+        }
+    }
+
+    #[test]
+    fn review_ask_todo_and_running_calls_are_copied_with_their_text() {
+        use mu_base::todo::Task;
+        let task = |content: &str, status, blocker: Option<&str>| Task {
+            content: content.into(),
+            status,
+            blocker: blocker.map(Into::into),
+        };
+        let phase = |name: &str, tasks| Phase { name: name.into(), tasks };
+        let question = |context: Option<&str>, question: &str| AskQ {
+            header: None,
+            question: question.into(),
+            context: context.map(Into::into),
+        };
+        let blocks = [
+            (ToolBlock::Review { md: "## Review: PASS".into(), needs_fixes: false }, "## Review: PASS"),
+            (
+                ToolBlock::Ask {
+                    questions: vec![question(Some("Two ways."), "Which?"), question(None, "Sure?")],
+                    answers: vec![Some("the first".into()), None],
+                },
+                "Two ways.\nWhich?\nthe first\nSure?",
+            ),
+            (
+                ToolBlock::Todo {
+                    phases: vec![
+                        phase("Build", vec![task("code", Status::Completed, None)]),
+                        phase("Ship", vec![task("merge", Status::Blocked, Some("review"))]),
+                    ],
+                },
+                "Build\n✓ code\nShip\n! merge (review)",
+            ),
+            (
+                ToolBlock::Running {
+                    name: "bash".into(),
+                    args: serde_json::json!({"command": "make"}),
+                    tail: vec!["ok".into()],
+                    elapsed: 1,
+                },
+                "$ make\nok",
+            ),
+        ];
+        for (block, text) in blocks {
+            let mut v = view(&[]);
+            v.push_block(Block::Tool(block));
+            assert_eq!(press(&mut Cursor::default(), &v, 'y'), Out::Copy(text.into()));
+        }
+    }
+
+    #[test]
+    fn whole_block_copy_and_quote_use_only_the_matching_live_terminal() {
+        use mu_base::events::AgentEvent;
+        let mut v = view(&[]);
+        let mut start = |id: &str, command: &str, pty: bool| {
+            v.on_event(AgentEvent::ToolStart {
+                id: id.into(),
+                name: "bash".into(),
+                args: serde_json::json!({"command": command, "pty": pty}),
+                builtin: true,
+            });
+            v.entries().last().unwrap().id
+        };
+        let other = start("other", "make", false);
+        let terminal = start("screen", "watch build", true);
+        let (input, _keys) = tokio::sync::mpsc::unbounded_channel();
+        let (reply, _size) = tokio::sync::oneshot::channel();
+        v.on_event(AgentEvent::PtyOpen { id: "screen".into(), input, reply });
+        v.pty.as_mut().unwrap().set_size(10, 4);
+        v.on_event(AgentEvent::ToolOutput { id: "screen".into(), chunk: "1234567890AB\r\n\r\nready".into() });
+        v.on_event(AgentEvent::ToolOutput { id: "other".into(), chunk: "done".into() });
+
+        let text = "$ watch build\n1234567890AB\n\nready";
+        let st = TranscriptState::default();
+        let rows = transcript::keys(&v, &st);
+        let row = RowId::block(terminal);
+        assert_eq!(row_text(&v, &rows[index(&rows, row).unwrap()]).as_deref(), Some(text));
+        assert_eq!(block_text(&v, &v.entry(terminal).unwrap().block).as_deref(), Some(text));
+        assert_eq!(block_text(&v, &v.entry(other).unwrap().block).as_deref(), Some("$ make\ndone"));
+        let mut c = Cursor::default();
+        c.point(row);
+        assert_eq!(c.run("copy", &v, &st, &rows), Out::Copy(text.into()));
+        assert_eq!(c.run("quote", &v, &st, &rows), Out::Quote(vec![text.into()]));
+        assert_eq!(c.run("copy_block", &v, &st, &rows), Out::Copy(format!("Run · watch build · Running\n{text}")));
     }
 
     #[test]

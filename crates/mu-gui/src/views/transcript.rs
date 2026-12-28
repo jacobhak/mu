@@ -9,12 +9,14 @@ pub(crate) mod presentations;
 use super::markdown::{self, Style};
 use super::{Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, small, ui};
 use crate::keys::Prim;
-use crate::theme::{Theme, metrics, ty};
+use crate::theme::{Theme, metrics, sans, ty};
 use crate::ux::Sentence;
 use crate::ux::press;
 use crate::zoom::pt;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Div, ElementId, Hsla, MouseButton, Pixels, Point, ScrollHandle, Window, div};
+use gpui::{
+    AnyElement, App, Div, ElementId, Font, Hsla, MouseButton, Pixels, Point, ScrollHandle, TextRun, Window, div, font,
+};
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
 use mu_common::paths::Home;
@@ -48,6 +50,22 @@ type JobToggle = Rc<dyn Fn(&mut Window, &mut App)>;
 pub enum TextTarget {
     Block(BlockId),
     Job(Rc<str>),
+    LiveProse,
+    LiveThinking,
+    Heading(RowId),
+    Output,
+    Program,
+    Todo,
+}
+
+impl TextTarget {
+    pub fn block(&self) -> Option<BlockId> {
+        match self {
+            Self::Block(id) => Some(*id),
+            Self::Heading(row) => Some(row.anchor),
+            _ => None,
+        }
+    }
 }
 
 /// An active character/word selection inside one transcript block or live job card.
@@ -55,6 +73,7 @@ pub enum TextTarget {
 pub struct BlockTextSelection {
     pub target: TextTarget,
     pub range: markdown::TextRange,
+    pub spans: markdown::RenderedText,
 }
 
 /// What the pointer does on a unit, by the entries the unit holds.
@@ -64,10 +83,7 @@ pub enum Touch {
     Down(Vec<BlockId>),
     /// The pointer moved over the unit with the primary button down: the selection reaches here.
     Over(Vec<BlockId>),
-    /// Pointer activity inside one block's selectable text span (character/word selection).
-    Text(BlockId, markdown::TextTouch),
-    /// Pointer activity inside one live job card's selectable text span.
-    JobText(Rc<str>, markdown::TextTouch),
+    Rendered(TextTarget, markdown::TextTouch, markdown::RenderedText),
     /// The header of a live job card was clicked to expand or collapse its details.
     ToggleJob(Rc<str>),
     /// The header of a live-job group (Background jobs or Subagents) was clicked to expand or collapse it.
@@ -124,6 +140,7 @@ pub struct TranscriptState {
     pub marked: Rc<HashSet<RowId>>,
     /// Where the pointer's touches go; a scene draws none.
     pub pointer: Option<Pointer>,
+    pub selection_only: Option<Pointer>,
     /// The pictures drawn whose bytes the view does not hold yet: the caller asks for them.
     pub wanted: RefCell<Vec<(BlockId, usize)>>,
     pub(crate) presented: presentations::State,
@@ -479,6 +496,7 @@ fn outline_head(
     hidden_marks: bool,
 ) -> Div {
     let t = cx.t;
+    let select = key.and_then(|k| k.row).and_then(|row| selection(cx, TextTarget::Heading(row)));
     let ink = if cursor { t.on_selection } else { t.label };
     let muted = if cursor { ink } else { t.secondary };
     let state_glyph = match heading.severity {
@@ -511,11 +529,11 @@ fn outline_head(
     if heading.subject.is_empty() {
         row = row.child(press::truncated(
             here.id("label"),
-            ui(t).flex_1().text_color(ink).child(heading.label.clone()),
+            markdown::selectable_text(t, ui(t).flex_1(), 1, &heading.label, ink, select.as_ref()),
             heading.summary(),
         ));
     } else {
-        let subject = mono(t).flex_1().text_color(ink).child(heading.subject.clone());
+        let subject = markdown::selectable_mono(t, 2, &heading.subject, ink, select.as_ref()).flex_1();
         let subject = if matches!(key.map(|k| &k.what), Some(What::Tool(_, _, p)) if p.activity == Activity::Command) {
             subject.debug_selector(|| "bash-summary".to_string())
         } else {
@@ -524,7 +542,14 @@ fn outline_head(
         row = row
             .child(press::truncated(
                 here.id("label"),
-                ui(t).flex_none().max_w(gpui::relative(0.35)).text_color(ink).child(heading.label.clone()),
+                markdown::selectable_text(
+                    t,
+                    ui(t).flex_none().max_w(gpui::relative(0.35)),
+                    1,
+                    &heading.label,
+                    ink,
+                    select.as_ref(),
+                ),
                 heading.summary(),
             ))
             .child(press::truncated(here.id("subject"), subject, heading.summary()));
@@ -538,7 +563,14 @@ fn outline_head(
     if !heading.facts.is_empty() {
         row = row.child(press::truncated(
             here.id("facts"),
-            meta(t).max_w(gpui::relative(0.45)).text_color(facts_ink).child(heading.facts.clone()),
+            markdown::selectable_text(
+                t,
+                meta(t).max_w(gpui::relative(0.45)),
+                3,
+                &heading.facts,
+                facts_ink,
+                select.as_ref(),
+            ),
             heading.summary(),
         ));
     }
@@ -705,6 +737,7 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
             job.expanded,
             toggle.as_ref(),
             max_height,
+            job_text_select(cx, &job.name).as_ref(),
         ) {
             return card.into_any_element();
         }
@@ -734,30 +767,31 @@ fn job_row(cx: &Cx<'_>, here: &Here, job: &LiveJob) -> AnyElement {
 }
 
 fn tool_detail(cx: &Cx<'_>, here: &Here, e: &Entry) -> Div {
+    let select = text_select(cx, e.id);
     let mut body = div().flex().flex_col().min_w_0().gap(pt(metrics::GRID));
     match &e.block {
         Block::Call(c) => {
             let tail = c.live.tail(cx.st.limits.bash_tail);
             let command = if c.name == "bash" { command_of(&c.args) } else { "" };
             if !command.is_empty() || !tail.is_empty() {
-                body = body.child(command_detail(cx, here, Some(e.id), command, &tail, &[]));
+                body = body.child(command_detail(cx, select.as_ref(), command, &tail, &[]));
             }
             if let Some(text) = argument_preview(&c.name, &c.args) {
-                body = body.child(stream_preview(cx, here, &c.name, text));
+                body = body.child(stream_preview(cx, select.as_ref().map(|s| s.part(1)).as_ref(), &c.name, text));
             }
         }
-        Block::Tool(b) => body = body.children(detail_block(cx, here, e.id, b)),
+        Block::Tool(b) => body = body.children(detail_block(cx, here, select, b)),
         Block::Result { blocks, .. } => {
             body = body.children(blocks.iter().enumerate().filter_map(|(i, b)| {
                 let detail = Here { group: format!("{}-detail-{i}", here.group), on: here.on };
-                detail_block(cx, &detail, e.id, b)
+                detail_block(cx, &detail, select.as_ref().map(|s| s.part(i)), b)
             }));
         }
         Block::Job(JobBlock::BashResult { command, output, facts, .. }) => {
-            body = body.child(command_detail(cx, here, Some(e.id), command, output, facts));
+            body = body.child(command_detail(cx, select.as_ref(), command, output, facts));
         }
         Block::Job(job @ JobBlock::Row { .. }) => {
-            body = body.children(sub_card(cx.t, None, job, true, None, None));
+            body = body.children(sub_card(cx.t, None, job, true, None, None, select.as_ref()));
         }
         _ => {}
     }
@@ -773,44 +807,34 @@ fn argument_preview<'a>(name: &str, args: &'a Value) -> Option<&'a str> {
     args[field].as_str().filter(|s| !s.trim().is_empty())
 }
 
-fn detail_block(cx: &Cx<'_>, here: &Here, id: BlockId, b: &ToolBlock) -> Option<AnyElement> {
+fn detail_block(cx: &Cx<'_>, here: &Here, select: Option<markdown::TextSelect>, b: &ToolBlock) -> Option<AnyElement> {
     let t = cx.t;
+    let sel = select.as_ref();
     Some(match b {
         ToolBlock::Bash { command, output, facts, .. } => {
-            command_detail(cx, here, Some(id), command, output, facts).into_any_element()
+            command_detail(cx, sel, command, output, facts).into_any_element()
         }
-        ToolBlock::Diff { path, lang, diff: text, .. } => diff::view(t, here.id("diff"), path, lang, text, true),
-        ToolBlock::Review { md, .. } => md_div_selectable(t, md, false, true, text_select(cx, id)).into_any_element(),
-        ToolBlock::Ask { questions, answers } => ask(cx, questions, answers, 0.0),
+        ToolBlock::Diff { path, lang, diff: text, .. } => {
+            diff::selectable(t, here.id("diff"), path, lang, text, true, sel)
+        }
+        ToolBlock::Review { md, .. } => md_div_selectable(t, md, false, true, select).into_any_element(),
+        ToolBlock::Ask { questions, answers } => ask(cx, questions, answers, sel),
         ToolBlock::Chart(_) | ToolBlock::Diagram(_) | ToolBlock::Presented(_) => return None,
-        ToolBlock::Todo { phases } => todo_rows(t, phases).into_any_element(),
-        ToolBlock::Text { heading: true, text } => {
-            md_div_selectable(t, text, false, false, text_select(cx, id)).into_any_element()
-        }
-        ToolBlock::Text { text, .. } => meta(t).child(stacked(text)).into_any_element(),
-        ToolBlock::Error { text } => {
-            let mut lines = text.lines();
-            let mut col =
-                meta(t).flex().flex_col().children(lines.by_ref().take(cx.st.limits.error_lines).map(str::to_string));
-            let more = lines.count();
-            if more > 0 {
-                col = col.child(small(t).child(format!("… {} omitted", crate::ux::copy::count(more, "line", "lines"))));
-            }
-            col.into_any_element()
-        }
+        ToolBlock::Todo { phases } => todo_rows(t, phases, sel).into_any_element(),
+        ToolBlock::Text { heading: true, text } => md_div_selectable(t, text, false, false, select).into_any_element(),
+        ToolBlock::Text { text, .. } | ToolBlock::Error { text } => stacked(t, text, sel).into_any_element(),
         ToolBlock::Streaming { name, args } => {
             if name == "bash" {
-                command_detail(cx, here, Some(id), command_of(args), &[], &[]).into_any_element()
+                command_detail(cx, sel, command_of(args), &[], &[]).into_any_element()
             } else {
-                stream_preview(cx, here, name, argument_preview(name, args)?).into_any_element()
+                stream_preview(cx, sel, name, argument_preview(name, args)?).into_any_element()
             }
         }
         ToolBlock::Running { name, args, tail, .. } => {
-            command_detail(cx, here, Some(id), if name == "bash" { command_of(args) } else { "" }, tail, &[])
-                .into_any_element()
+            command_detail(cx, sel, if name == "bash" { command_of(args) } else { "" }, tail, &[]).into_any_element()
         }
         ToolBlock::Pty { args, rows, cursor, elapsed, waiting } => {
-            pty_card(cx, command_of(args), *elapsed, *waiting, rows, *cursor, None)
+            pty::card(&cx.view_ctx(), command_of(args), *elapsed, *waiting, rows, *cursor, None, sel)
         }
         ToolBlock::Header { .. }
         | ToolBlock::BashBackground { .. }
@@ -847,34 +871,14 @@ pub(crate) fn job_output_tail(v: &AgentView, name: &str, max: usize) -> Vec<Stri
     if all.len() <= max { all } else { all[all.len() - max..].to_vec() }
 }
 
-/// Ordered `(span, text)` items for a command and its output lines, shared by rendering and copy extraction.
-pub(crate) fn command_spans(command: &str, lines: &[String], dollar_prefix: bool) -> Vec<(u64, String)> {
-    let mut out = Vec::new();
-    let mut span = 1u64;
-    if !command.is_empty() {
-        for (i, line) in command.lines().enumerate() {
-            let text = if dollar_prefix && i == 0 { format!("$ {line}") } else { line.to_string() };
-            out.push((span, text));
-            span += 1;
-        }
-    }
-    for line in lines {
-        out.push((span, line.clone()));
-        span += 1;
-    }
-    out
-}
-
 fn command_detail(
     cx: &Cx<'_>,
-    _here: &Here,
-    id: Option<BlockId>,
+    select: Option<&markdown::TextSelect>,
     command: &str,
     lines: &[String],
     facts: &[Fact],
 ) -> Div {
     let t = cx.t;
-    let select = id.and_then(|id| text_select(cx, id));
     let mut span = 1u64;
     let cmd_el = (!command.is_empty()).then(|| {
         let mut col = div()
@@ -885,7 +889,7 @@ fn command_detail(
             .py(pt(metrics::STACK))
             .debug_selector(|| "bash-command".to_string());
         for line in command.lines() {
-            col = col.child(markdown::selectable_mono(t, span, line, t.text, select.as_ref()));
+            col = col.child(markdown::selectable_mono(t, span, line, t.text, select));
             span += 1;
         }
         col
@@ -893,7 +897,7 @@ fn command_detail(
     let out_el = (!lines.is_empty()).then(|| {
         let mut col = div().flex().flex_col().min_w_0().px(pt(metrics::PAD)).py(pt(metrics::STACK));
         for line in lines {
-            col = col.child(markdown::selectable_mono(t, span, line, t.secondary, select.as_ref()));
+            col = col.child(markdown::selectable_mono(t, span, line, t.secondary, select));
             span += 1;
         }
         col
@@ -909,7 +913,11 @@ fn command_detail(
         .children(cmd_el)
         .children(out_el)
         .children(
-            facts.iter().filter(|f| matches!(f, Fact::Artifact(_) | Fact::Note(_))).map(|f| meta(t).child(f.label())),
+            facts
+                .iter()
+                .filter(|f| matches!(f, Fact::Artifact(_) | Fact::Note(_)))
+                .enumerate()
+                .map(|(i, f)| markdown::selectable_text(t, meta(t), span + i as u64, &f.label(), t.secondary, select)),
         )
 }
 
@@ -981,18 +989,19 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here, retry_left: Option<Duration>) -> A
         Block::Prose { md, linked } => prose(cx, Some(e.id), md, *linked),
         Block::Thinking { md, secs } => thinking(cx, e, md, *secs, here),
         Block::Notice { text, tone } => notice(cx, e.id, Sentence::new(text), *tone),
-        Block::Usage { text } => {
-            meta(cx.t).child(sentences(Sentence::new(text))).debug_selector(|| "usage-line".into()).into_any_element()
-        }
-        Block::Woken { jobs, notify } => woken(cx, *jobs, *notify),
-        Block::Retry { attempt, max, reason, delay } => retry(cx, *attempt, *max, reason, *delay, retry_left),
-        Block::Compaction(c) => compaction(cx, *c),
+        Block::Usage { text } => meta(cx.t)
+            .child(status_text(cx, e.id, Sentence::new(text)))
+            .debug_selector(|| "usage-line".into())
+            .into_any_element(),
+        Block::Woken { jobs, notify } => woken(cx, e.id, *jobs, *notify),
+        Block::Retry { attempt, max, reason, delay } => retry(cx, e.id, *attempt, *max, reason, *delay, retry_left),
+        Block::Compaction(c) => compaction(cx, e.id, *c),
         // The agent's list is drawn over the tile (`todo_overlay`), not in the column.
         Block::Todo { .. } => div().into_any_element(),
-        Block::ParkedPlan { path, .. } => parked(cx, path),
+        Block::ParkedPlan { path, .. } => parked(cx, e.id, path),
         Block::Error { text } => error(cx, e.id, Sentence::new(text)),
-        Block::Answered { summary: what, host, answer, .. } => answered(cx, what, host, answer),
-        Block::Call(c) => live_terminal(cx, c),
+        Block::Answered { summary: what, host, answer, .. } => answered(cx, e.id, what, host, answer),
+        Block::Call(c) => live_terminal(cx, e.id, c),
         Block::Job(d @ JobBlock::Details { .. }) => details(cx, e.id, here, d),
         Block::Tool(_) | Block::Result { .. } | Block::Job(_) => div().into_any_element(),
         // The live pty is drawn at its call (`call`); the entry marks where the terminal is in the transcript.
@@ -1002,25 +1011,27 @@ fn entry(cx: &Cx<'_>, e: &Entry, here: &Here, retry_left: Option<Duration>) -> A
 
 /// Selection hook for one block's selectable text, when the transcript accepts pointer touches.
 fn text_select(cx: &Cx<'_>, id: BlockId) -> Option<markdown::TextSelect> {
-    let p = cx.st.pointer.clone()?;
-    let range = cx.st.text_selection.as_ref().filter(|s| s.target == TextTarget::Block(id)).map(|s| s.range);
-    Some(markdown::TextSelect { range, on_touch: Rc::new(move |t, window, app| p(Touch::Text(id, t), window, app)) })
+    selection(cx, TextTarget::Block(id))
 }
 
-/// Selection hook for one live job card's selectable text.
 fn job_text_select(cx: &Cx<'_>, name: &str) -> Option<markdown::TextSelect> {
-    let p = cx.st.pointer.clone()?;
-    let target: Rc<str> = Rc::from(name);
-    let range = cx
-        .st
-        .text_selection
-        .as_ref()
-        .filter(|s| matches!(&s.target, TextTarget::Job(n) if n.as_ref() == name))
-        .map(|s| s.range);
-    Some(markdown::TextSelect {
+    selection(cx, TextTarget::Job(Rc::from(name)))
+}
+
+fn selection(cx: &Cx<'_>, target: TextTarget) -> Option<markdown::TextSelect> {
+    selection_for(cx.st, target)
+}
+
+pub(crate) fn selection_for(st: &TranscriptState, target: TextTarget) -> Option<markdown::TextSelect> {
+    let p = st.pointer.as_ref().or(st.selection_only.as_ref())?.clone();
+    let range = st.text_selection.as_ref().filter(|s| s.target == target).map(|s| (s.range, s.spans.clone()));
+    let spans = markdown::RenderedText::default();
+    let source = spans.clone();
+    Some(markdown::TextSelect::new(
         range,
-        on_touch: Rc::new(move |t, window, app| p(Touch::JobText(target.clone(), t), window, app)),
-    })
+        Rc::new(move |t, window, app| p(Touch::Rendered(target.clone(), t, source.clone()), window, app)),
+        spans,
+    ))
 }
 
 /// A quiet left-railed box for thinking prose so reasoning stays visually distinct from the reply.
@@ -1048,14 +1059,14 @@ fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
     let t = cx.t;
     let mut col = div().flex().flex_col().w_full().min_w_0().gap(pt(metrics::GRID));
     if let Some(md) = &l.md {
-        col = col.child(thinking_rail(t, md, None));
+        col = col.child(thinking_rail(t, md, selection(cx, TextTarget::LiveThinking)));
     }
     let secs = crate::ux::copy::duration(Duration::from_secs(l.secs));
     col.child(icon_row(t, Icon::Brain, t.accent, t.secondary, format!("Thinking… {secs}"))).into_any_element()
 }
 
 fn prose(cx: &Cx<'_>, id: Option<BlockId>, md: &Markdown, linked: bool) -> AnyElement {
-    let select = id.and_then(|id| text_select(cx, id));
+    let select = selection(cx, id.map_or(TextTarget::LiveProse, TextTarget::Block));
     let refs = cx.st.refs.clone().filter(|_| linked);
     let image = cx.st.pointer.clone().map(|p| -> markdown::OpenImage {
         Rc::new(move |path, window, app| p(Touch::OpenImagePath(path), window, app))
@@ -1151,25 +1162,50 @@ fn notice(cx: &Cx<'_>, id: BlockId, text: Sentence, tone: NoticeTone) -> AnyElem
     row.into_any_element()
 }
 
-fn woken(cx: &Cx<'_>, jobs: bool, notify: bool) -> AnyElement {
+fn status_text(cx: &Cx<'_>, id: BlockId, text: Sentence) -> Div {
+    let select = text_select(cx, id);
+    let lines = text.as_str().lines().enumerate().map(|(i, line)| {
+        markdown::selectable_text(cx.t, div().min_w_0(), (i + 1) as u64, line, cx.t.secondary, select.as_ref())
+    });
+    div().flex().flex_col().min_w_0().children(lines)
+}
+
+pub(crate) fn woken_text(jobs: bool, notify: bool) -> Sentence {
     let what = match (jobs, notify) {
         (true, true) => " · a finished job and a message",
         (true, false) => " · a finished job",
         (false, true) => " · a message",
         (false, false) => "",
     };
-    icon_row(cx.t, Icon::Sparkles, cx.t.accent, cx.t.secondary, format!("Turn started without a prompt{what}"))
-        .into_any_element()
+    Sentence::new(&format!("Turn started without a prompt{what}"))
 }
 
-fn retry(cx: &Cx<'_>, attempt: u32, max: u32, reason: &str, delay: Duration, left: Option<Duration>) -> AnyElement {
-    use mu_base::events::{retry_notice, wait_text};
+fn woken(cx: &Cx<'_>, id: BlockId, jobs: bool, notify: bool) -> AnyElement {
+    let text = status_text(cx, id, woken_text(jobs, notify));
+    icon_row(cx.t, Icon::Sparkles, cx.t.accent, cx.t.secondary, text).into_any_element()
+}
+
+pub(crate) fn retry_history(attempt: u32, max: u32, reason: &str, delay: Duration) -> Sentence {
+    let delay = mu_base::events::wait_text(delay);
+    Sentence::new(&format!("Retry delay: {delay} ({reason}) [attempt {attempt}/{max}]"))
+}
+
+fn retry(
+    cx: &Cx<'_>,
+    id: BlockId,
+    attempt: u32,
+    max: u32,
+    reason: &str,
+    delay: Duration,
+    left: Option<Duration>,
+) -> AnyElement {
+    use mu_base::events::retry_notice;
     let t = cx.t;
     let text = match left {
         Some(left) => Sentence::new(&retry_notice(attempt, max, left, reason)),
-        None => Sentence::new(&format!("Retry delay: {} ({reason}) [attempt {attempt}/{max}]", wait_text(delay))),
+        None => retry_history(attempt, max, reason, delay),
     };
-    icon_row(t, Icon::Retry, t.tertiary, t.secondary, sentences(text))
+    icon_row(t, Icon::Retry, t.tertiary, t.secondary, status_text(cx, id, text))
         .debug_selector(move || match left {
             Some(left) => format!("retry-countdown-{}", left.as_secs()),
             None => "retry-history".into(),
@@ -1177,25 +1213,33 @@ fn retry(cx: &Cx<'_>, attempt: u32, max: u32, reason: &str, delay: Duration, lef
         .into_any_element()
 }
 
-fn compaction(cx: &Cx<'_>, c: Compaction) -> AnyElement {
-    let t = cx.t;
-    let row = match c {
-        Compaction::Running => icon_row(t, Icon::Loader, t.accent, t.secondary, "Compacting context…"),
-        Compaction::Done { before, after } => icon_row(
-            t,
-            Icon::Fold,
-            t.tertiary,
-            t.secondary,
-            sentences(format!("compacted {before}→{}", crate::ux::copy::count(after as usize, "token", "tokens"))),
-        ),
-    };
-    row.into_any_element()
+pub(crate) fn compaction_text(c: Compaction) -> Sentence {
+    match c {
+        Compaction::Running => Sentence::new("Compacting context…"),
+        Compaction::Done { before, after } => {
+            let after = crate::ux::copy::count(after as usize, "token", "tokens");
+            Sentence::new(&format!("compacted {before}→{after}"))
+        }
+    }
 }
 
-fn parked(cx: &Cx<'_>, path: &std::path::Path) -> AnyElement {
+fn compaction(cx: &Cx<'_>, id: BlockId, c: Compaction) -> AnyElement {
     let t = cx.t;
-    let text = format!("Plan parked · {}", tilde(&path.display().to_string(), cx.v.home()));
-    icon_row(t, Icon::Plan, t.tertiary, t.secondary, sentences(&text)).into_any_element()
+    let (i, fg) = match c {
+        Compaction::Running => (Icon::Loader, t.accent),
+        Compaction::Done { .. } => (Icon::Fold, t.tertiary),
+    };
+    icon_row(t, i, fg, t.secondary, status_text(cx, id, compaction_text(c))).into_any_element()
+}
+
+pub(crate) fn parked_text(path: &str) -> Sentence {
+    Sentence::new(&format!("Plan parked · {path}"))
+}
+
+fn parked(cx: &Cx<'_>, id: BlockId, path: &std::path::Path) -> AnyElement {
+    let t = cx.t;
+    let text = parked_text(&tilde(&path.display().to_string(), cx.v.home()));
+    icon_row(t, Icon::Plan, t.tertiary, t.secondary, status_text(cx, id, text)).into_any_element()
 }
 
 fn error(cx: &Cx<'_>, id: BlockId, text: Sentence) -> AnyElement {
@@ -1215,11 +1259,15 @@ fn error(cx: &Cx<'_>, id: BlockId, text: Sentence) -> AnyElement {
         .into_any_element()
 }
 
-fn answered(cx: &Cx<'_>, what: &str, host: &str, answer: &str) -> AnyElement {
-    let t = cx.t;
+pub(crate) fn answered_text(what: &str, host: &str, answer: &str) -> Sentence {
     let base = format!("answered on {host}: {answer}");
-    let text = if what.is_empty() { base } else { format!("{what} · {base}") };
-    icon_row(t, Icon::Check, t.ok, t.secondary, sentences(&text)).into_any_element()
+    Sentence::new(&if what.is_empty() { base } else { format!("{what} · {base}") })
+}
+
+fn answered(cx: &Cx<'_>, id: BlockId, what: &str, host: &str, answer: &str) -> AnyElement {
+    let t = cx.t;
+    let text = status_text(cx, id, answered_text(what, host, answer));
+    icon_row(t, Icon::Check, t.ok, t.secondary, text).into_any_element()
 }
 
 fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
@@ -1228,19 +1276,31 @@ fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
     let text = if images.is_empty() { text.to_string() } else { without_image_markers(text) };
     let body = match skill_call(&text) {
         Some(call) => {
+            let select = text_select(cx, id);
+            let part = |i| select.as_ref().map(|s| s.part(i));
+            let name = format!("/skill:{}", call.name);
+            let name_run = TextRun {
+                len: name.len(),
+                font: Font { weight: ty::BODY.emphasized, ..font(sans()) },
+                color: t.label,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let path = format!("· {}", tilde(call.path, cx.v.home()));
             let head = ui(t)
                 .flex()
                 .items_center()
                 .gap(pt(metrics::GRID))
-                .child(div().flex_none().font_weight(ty::BODY.emphasized).child(format!("/skill:{}", call.name)))
+                .child(markdown::selectable_styled(t, div().flex_none(), 1, &name, vec![name_run], part(0).as_ref()))
                 .child(press::truncated(
                     press::item_id("skill-path", id.0 as usize),
-                    small(t).child(format!("· {}", tilde(call.path, cx.v.home()))),
-                    format!("· {}", tilde(call.path, cx.v.home())),
+                    markdown::selectable_text(t, small(t), 1, &path, t.secondary, part(1).as_ref()),
+                    path,
                 ));
             let mut body = div().flex().flex_col().gap(pt(metrics::GRID)).child(head);
             if !call.args.is_empty() {
-                body = body.child(md_div_selectable(t, call.args, false, false, text_select(cx, id)));
+                body = body.child(md_div_selectable(t, call.args, false, false, part(2)));
             }
             body
         }
@@ -1267,17 +1327,6 @@ fn user(cx: &Cx<'_>, id: BlockId, text: &str, images: &[ImageRef]) -> Div {
 
 thread_local! {
     static PARSED: memo::Memo<Markdown> = memo::Memo::default();
-}
-
-/// The markdown source rendered for a `Block::UserPrompt`, shared with pointer text-selection extraction.
-pub(crate) fn user_prompt_markdown(text: &str, has_images: bool) -> Option<String> {
-    let cleaned = if has_images { without_image_markers(text) } else { text.to_string() };
-    match skill_call(&cleaned) {
-        Some(call) if !call.args.is_empty() => Some(call.args.to_string()),
-        Some(_) => None,
-        None if cleaned.is_empty() => None,
-        None => Some(end_quotes(&cleaned)),
-    }
 }
 
 /// Markdown source as a block of its own. A prompt or a review is parsed once, not for each frame that draws it.
@@ -1417,23 +1466,35 @@ fn pill_with(c: &ViewCtx, on_click: Option<PillClick>) -> Div {
     div().absolute().bottom(pt(metrics::PAD)).left_0().right_0().flex().justify_center().child(badge)
 }
 
-fn live_terminal(cx: &Cx<'_>, c: &Call) -> AnyElement {
+fn live_terminal(cx: &Cx<'_>, id: BlockId, c: &Call) -> AnyElement {
     let Some(p) = cx.v.pty.as_ref().filter(|p| p.id == c.id) else {
         return div().into_any_element();
     };
     let s = p.screen();
-    pty_card(
-        cx,
-        command_of(&c.args),
+    let command = command_of(&c.args);
+    let select = text_select(cx, id);
+    let card = pty::card(
+        &cx.view_ctx(),
+        command,
         c.started.elapsed().as_secs(),
         p.waiting,
         &s.text_rows(),
         s.cursor,
         cx.st.pty_fit.as_ref(),
-    )
+        select.as_ref(),
+    );
+    if let Some(select) = select {
+        let first = command.lines().count() + 1;
+        for row in 0..s.rows.len() {
+            if p.row_wrapped(row) {
+                select.soft_wrap((first + row) as u64);
+            }
+        }
+    }
+    card
 }
 
-fn stream_preview(cx: &Cx<'_>, here: &Here, name: &str, body: &str) -> Div {
+fn stream_preview(cx: &Cx<'_>, select: Option<&markdown::TextSelect>, name: &str, body: &str) -> Div {
     let t = cx.t;
     let lines: Vec<&str> = body.lines().collect();
     let cut = lines.len().saturating_sub(cx.st.limits.stream_tail);
@@ -1447,12 +1508,7 @@ fn stream_preview(cx: &Cx<'_>, here: &Here, name: &str, body: &str) -> Div {
     }
     for (i, l) in lines[cut..].iter().enumerate() {
         let fg = if name == "edit" { edit_line_color(t, l) } else { t.secondary };
-        let shown = if l.is_empty() { " ".to_string() } else { l.to_string() };
-        rows = rows.child(press::truncated(
-            here.id(format!("line{i}")),
-            div().flex_none().text_color(fg).child(shown.clone()),
-            shown,
-        ));
+        rows = rows.child(markdown::selectable_mono(t, i as u64 + 1, l, fg, select));
     }
     div().w_full().min_w_0().bg(t.well).px(pt(metrics::PAD)).py(pt(metrics::STACK)).child(rows)
 }
@@ -1468,30 +1524,23 @@ fn edit_line_color(t: &Theme, l: &str) -> Hsla {
     }
 }
 
-fn pty_card(
+fn ask(
     cx: &Cx<'_>,
-    command: &str,
-    elapsed: u64,
-    waiting: bool,
-    rows: &[String],
-    cursor: (usize, usize),
-    fit: Option<&pty::Fit>,
+    questions: &[AskQ],
+    answers: &[Option<String>],
+    select: Option<&markdown::TextSelect>,
 ) -> AnyElement {
-    let c = cx.view_ctx();
-    pty::card(&c, command, elapsed, waiting, rows, cursor, fit)
-}
-
-fn ask(cx: &Cx<'_>, questions: &[AskQ], answers: &[Option<String>], indent: f32) -> AnyElement {
     let t = cx.t;
-    let mut col = div().pl(pt(indent)).flex().flex_col().gap(pt(metrics::GRID));
+    let mut col = div().flex().flex_col().gap(pt(metrics::GRID));
     for (i, q) in questions.iter().enumerate() {
         let mut item = div().flex().flex_col().min_w_0();
+        let part = |n| select.map(|s| s.part(3 * i + n));
         if let Some(c) = &q.context {
-            item = item.child(meta(t).child(stacked(c)));
+            item = item.child(stacked(t, c, part(0).as_ref()));
         }
-        item = item.child(ui(t).font_weight(ty::BODY.emphasized).child(q.title()));
+        item = item.child(markdown::selectable_text(t, ui(t), 1, &q.title(), t.label, part(1).as_ref()));
         if let Some(Some(a)) = answers.get(i) {
-            item = item.child(meta(t).child(stacked(a)));
+            item = item.child(stacked(t, a, part(2).as_ref()));
         }
         col = col.child(item);
     }
@@ -1509,7 +1558,14 @@ const TODO_ROWS: f32 = 10.0;
 /// The agent's todo list, over the top right of the tile: a header (the count, and a chevron that folds the list to
 /// it) and the checklist. The list is the agent's current one, not an entry that scrolls away with the transcript.
 /// `None` while the agent has no list. `toggle` folds or unfolds it.
-pub fn todo_overlay(c: &ViewCtx, phases: &[Phase], open: bool, scroll: &ScrollHandle, toggle: TodoFold) -> Option<Div> {
+pub fn todo_overlay(
+    c: &ViewCtx,
+    phases: &[Phase],
+    open: bool,
+    scroll: &ScrollHandle,
+    toggle: TodoFold,
+    select: Option<&markdown::TextSelect>,
+) -> Option<Div> {
     let t = c.t;
     let (done, total) = todo_counts(phases);
     if total == 0 {
@@ -1554,7 +1610,7 @@ pub fn todo_overlay(c: &ViewCtx, phases: &[Phase], open: bool, scroll: &ScrollHa
             .max_h(pt(metrics::ROW_H * TODO_ROWS))
             .px(pt(metrics::GRID))
             .pb(pt(metrics::GRID))
-            .child(todo_rows(t, phases))
+            .child(todo_rows(t, phases, select))
     });
     Some(
         div()
@@ -1568,21 +1624,24 @@ pub fn todo_overlay(c: &ViewCtx, phases: &[Phase], open: bool, scroll: &ScrollHa
 }
 
 /// The checklist: a row per task, the phase's name above each phase when there are several.
-fn todo_rows(t: &Theme, phases: &[Phase]) -> Div {
+fn todo_rows(t: &Theme, phases: &[Phase], select: Option<&markdown::TextSelect>) -> Div {
+    let mut span = 1;
     let multi = phases.len() > 1;
     let mut rows = div().flex().flex_col().gap(pt(metrics::GRID));
     for p in phases {
         if multi {
-            rows = rows.child(small(t).child(p.name.clone()));
+            rows = rows.child(markdown::selectable_text(t, small(t), span, &p.name, t.secondary, select));
+            span += 1;
         }
         for task in &p.tasks {
-            rows = rows.child(todo_row(t, task));
+            rows = rows.child(todo_row(t, task, span, select));
+            span += 1;
         }
     }
     rows
 }
 
-fn todo_row(t: &Theme, task: &Task) -> Div {
+fn todo_row(t: &Theme, task: &Task, span: u64, select: Option<&markdown::TextSelect>) -> Div {
     let (i, fg, tone) = match task.status {
         Status::Completed => (Icon::CircleCheck, t.ok, t.secondary),
         Status::InProgress => (Icon::Loader, t.accent, t.label),
@@ -1596,7 +1655,7 @@ fn todo_row(t: &Theme, task: &Task) -> Div {
     };
     let lead =
         div().flex().flex_none().items_center().justify_center().size(pt(ty::BODY.line)).child(icon(i, ty::BODY, fg));
-    row_of(t, lead, tone, text)
+    row_of(t, lead, tone, markdown::selectable_text(t, div(), span, &text, tone, select))
 }
 
 fn token_count(n: u64) -> String {
@@ -1615,6 +1674,7 @@ fn sub_card(
     expanded: bool,
     toggle: Option<&JobToggle>,
     max_height: Option<f32>,
+    select: Option<&markdown::TextSelect>,
 ) -> Option<Div> {
     let JobBlock::Row { name, state, secs, model, cost, last, result_line, tools, tokens, context, .. } = job else {
         return None;
@@ -1639,7 +1699,10 @@ fn sub_card(
     }
     head_row = head_row
         .child(icon(mark, ty::BODY, color))
-        .child(ui(t).min_w_0().font_weight(ty::BODY.emphasized).child(name.clone()))
+        .child(
+            markdown::selectable_text(t, ui(t).min_w_0(), 1, name, t.label, select)
+                .debug_selector(|| "subagent-job-title".into()),
+        )
         .child(
             small(t)
                 .bg(color.opacity(0.12))
@@ -1656,15 +1719,7 @@ fn sub_card(
         .children(price.map(|s| ui(t).child(s)));
     let title: AnyElement = match (here, toggle) {
         (Some(here), Some(toggle)) => {
-            let toggle = toggle.clone();
-            press::pressable_fill(
-                here.id("sub-toggle"),
-                head_row,
-                Some(t.fill),
-                press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
-                move |_, window, cx| toggle(window, cx),
-            )
-            .into_any_element()
+            density::job_press(here.id("sub-toggle"), head_row, t.fill, toggle.clone()).into_any_element()
         }
         _ => head_row.into_any_element(),
     };
@@ -1682,7 +1737,11 @@ fn sub_card(
         );
     }
     let activity = result_line.as_ref().unwrap_or(last);
-    let activity_style = if result_line.is_some() { ui(t) } else { mono(t) };
+    let activity_text = if result_line.is_some() {
+        markdown::selectable_text(t, ui(t), 3, activity, t.label, select)
+    } else {
+        markdown::selectable_mono(t, 3, activity, t.text, select)
+    };
     let usage = row()
         .border_t_1()
         .border_color(t.separator)
@@ -1699,8 +1758,8 @@ fn sub_card(
         .flex_col()
         .min_w_0()
         .gap(pt(metrics::GRID))
-        .children(model.as_ref().map(|m| meta(t).child(m.clone())))
-        .when(!activity.is_empty(), |d| d.child(activity_style.child(activity.clone())))
+        .children(model.as_ref().map(|m| markdown::selectable_text(t, meta(t), 2, m, t.secondary, select)))
+        .when(!activity.is_empty(), |d| d.child(activity_text))
         .child(usage);
     let body: AnyElement = match (here, max_height) {
         (Some(here), Some(cap)) => details
@@ -1759,7 +1818,10 @@ fn bash_card(
         .rounded(pt(metrics::RADIUS))
         .child(icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, ty::BODY, t.secondary))
         .child(icon(mark, ty::BODY, color))
-        .child(ui(t).min_w_0().font_weight(ty::BODY.emphasized).child(name.to_string()))
+        .child(
+            markdown::selectable_text(t, ui(t).min_w_0(), 0, name, t.label, select)
+                .debug_selector(|| "bash-job-title".into()),
+        )
         .child(
             small(t)
                 .bg(color.opacity(0.12))
@@ -1771,17 +1833,7 @@ fn bash_card(
         .child(div().flex_1())
         .child(meta(t).child(elapsed.to_string()));
     let head: AnyElement = match toggle {
-        Some(toggle) => {
-            let toggle = toggle.clone();
-            press::pressable_fill(
-                here.id("toggle"),
-                head_row,
-                Some(t.fill),
-                press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
-                move |_, window, cx| toggle(window, cx),
-            )
-            .into_any_element()
-        }
+        Some(toggle) => density::job_press(here.id("toggle"), head_row, t.fill, toggle.clone()).into_any_element(),
         None => head_row.into_any_element(),
     };
     let mut span = 1u64;
@@ -1839,7 +1891,7 @@ fn bash_card(
         .when(!cwd.is_empty(), |d| {
             d.child(press::truncated(
                 here.id("cwd"),
-                meta(t).flex_1().min_w_0().child(cwd.to_string()),
+                markdown::selectable_text(t, meta(t).flex_1().min_w_0(), span, cwd, t.secondary, select),
                 cwd.to_string(),
             ))
         });
@@ -1903,14 +1955,28 @@ fn details(cx: &Cx<'_>, id: BlockId, _here: &Here, j: &JobBlock) -> AnyElement {
         }
         col = col.child(well);
     }
-    col = col.child(meta(t).child(format!("{agent} · {} · {cwd}", run_time(*secs))));
+    col = col.child(markdown::selectable_text(
+        t,
+        meta(t),
+        span,
+        &format!("{agent} · {} · {cwd}", run_time(*secs)),
+        t.secondary,
+        select.as_ref(),
+    ));
     if let Some(l) = last {
-        col = col.child(meta(t).child(format!("last: {l}")));
+        col = col.child(markdown::selectable_text(
+            t,
+            meta(t),
+            span + 1,
+            &format!("last: {l}"),
+            t.secondary,
+            select.as_ref(),
+        ));
     }
     col.into_any_element()
 }
 
-fn command_of(args: &Value) -> &str {
+pub(crate) fn command_of(args: &Value) -> &str {
     args["command"].as_str().unwrap_or("")
 }
 
@@ -1986,13 +2052,12 @@ fn icon_row(t: &Theme, i: Icon, icon_fg: Hsla, fg: Hsla, text: impl IntoElement)
 }
 
 /// Text with one row per line of `text`.
-fn stacked(text: &str) -> Div {
-    div().flex().flex_col().min_w_0().children(text.lines().map(|l| div().min_w_0().child(l.to_string())))
-}
-
-/// `stacked` for a notice, a status or an error: the text as a sentence, whoever wrote it.
-fn sentences(text: impl Into<Sentence>) -> Div {
-    stacked(text.into().as_str())
+fn stacked(t: &Theme, text: &str, select: Option<&markdown::TextSelect>) -> Div {
+    div().flex().flex_col().min_w_0().children(
+        text.lines()
+            .enumerate()
+            .map(|(i, l)| markdown::selectable_text(t, meta(t).min_w_0(), i as u64 + 1, l, t.secondary, select)),
+    )
 }
 
 #[cfg(test)]

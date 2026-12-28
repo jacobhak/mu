@@ -205,11 +205,6 @@ fn scene_canvas(
     }
 }
 
-/// Reports whether `source` renders as a native vector diagram rather than falling back to a code card.
-pub fn can_render(t: &Theme, source: &str) -> bool {
-    render_cached(source, t.dark).is_ok()
-}
-
 /// Render a validated `Diagram` tool result natively in GPUI.
 pub fn view(t: &Theme, d: &Diagram) -> AnyElement {
     let scene = render_cached(&d.source, t.dark);

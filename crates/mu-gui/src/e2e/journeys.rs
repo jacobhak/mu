@@ -324,7 +324,8 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
         let s = &v.agent().status;
         assert_eq!(s.model_id, "anthropic/claude-sonnet-5-5", "the chip's model is the agent's");
         assert_eq!(format!("{:?}", s.permissions), "Ask", "the chip's mode is the agent's");
-        assert_eq!(v.transcript_text().matches("hi").count(), 1, "the prompt shows once: {}", v.transcript_text());
+        let transcript = v.transcript_text();
+        assert_eq!(transcript.lines().filter(|line| *line == "hi").count(), 1, "the prompt shows once: {transcript}");
     });
 
     // a call that asks: answered by key

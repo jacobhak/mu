@@ -113,6 +113,22 @@ impl Terminal {
         self.size
     }
 
+    pub fn row_wrapped(&self, row: usize) -> bool {
+        self.parser.screen().row_wrapped(row as u16)
+    }
+
+    /// The visible screen as plain text, with newlines only between logical lines.
+    pub fn screen_text(&self) -> String {
+        let mut text = String::new();
+        for (row, line) in self.screen().text_rows().into_iter().enumerate() {
+            if row > 0 && !self.row_wrapped(row - 1) {
+                text.push('\n');
+            }
+            text.push_str(&line);
+        }
+        text
+    }
+
     pub fn screen(&self) -> Screen {
         let screen = self.parser.screen();
         let (cr, cc) = screen.cursor_position();
@@ -292,6 +308,14 @@ mod tests {
         assert_eq!(encode_key(k(KeyCode::Char('b'), Mods::ALT), false), Some(b"\x1bb".to_vec()));
         assert_eq!(encode_key(k(KeyCode::Enter, n), false), Some(b"\r".to_vec()));
         assert_eq!(encode_key(k(KeyCode::F(5), n), false), Some(b"\x1b[15~".to_vec()));
+    }
+
+    #[test]
+    fn screen_text_joins_soft_wraps_and_keeps_real_newlines_and_screen_edits() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut v = Terminal::new("x".into(), tx, (5, 6));
+        v.feed("ABCDEf\r\n\r\nold\rnew\r\n");
+        assert_eq!(v.screen_text(), "ABCDEf\n\nnew\n");
     }
 
     #[test]

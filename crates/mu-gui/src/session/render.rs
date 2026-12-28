@@ -385,6 +385,7 @@ impl Render for SessionView {
             self.todo_open,
             &self.todo_scroll,
             fold_todo,
+            transcript::selection_for(&self.transcript, transcript::TextTarget::Todo).as_ref(),
         ));
         // The composer floats over the bottom of the body. An invisible copy holds its height in the flow (a hidden
         // element is laid out but not painted, so the field's input is registered once, by the visible copy): the
@@ -443,7 +444,11 @@ impl Render for SessionView {
             .flex_1()
             .min_h_0()
             .child(match self.child_screen() {
-                Some((rows, _)) => program_screen(&c, &rows),
+                Some((rows, _)) => program_screen(
+                    &c,
+                    &rows,
+                    transcript::selection_for(&self.transcript, transcript::TextTarget::Program).as_ref(),
+                ),
                 None if in_tile => div()
                     .flex()
                     .flex_col()
@@ -540,7 +545,7 @@ impl Render for SessionView {
 }
 
 /// A program's screen in the tile: its text rows as the program printed them.
-fn program_screen(c: &ViewCtx, rows: &[String]) -> AnyElement {
+fn program_screen(c: &ViewCtx, rows: &[String], select: Option<&crate::views::markdown::TextSelect>) -> AnyElement {
     let mut screen = mono(c.t)
         .flex()
         .flex_col()
@@ -550,9 +555,12 @@ fn program_screen(c: &ViewCtx, rows: &[String]) -> AnyElement {
         .px(pt(metrics::PAD))
         .py(pt(metrics::PAD))
         .text_color(c.t.secondary);
-    for row in rows {
-        let line = if row.is_empty() { " ".to_string() } else { row.clone() };
-        screen = screen.child(div().flex_none().whitespace_nowrap().child(line));
+    for (i, row) in rows.iter().enumerate() {
+        screen = screen.child(
+            crate::views::markdown::selectable_mono(c.t, i as u64 + 1, row, c.t.secondary, select)
+                .flex_none()
+                .whitespace_nowrap(),
+        );
     }
     dim(c, div().flex().flex_col().flex_1().min_h_0().child(screen)).into_any_element()
 }
