@@ -201,7 +201,7 @@ private final class PullRequestMarkdownCell: UITableViewCell {
                 textViews.append(view)
                 bodyStack.addArrangedSubview(view)
             case .table(let rows):
-                bodyStack.addArrangedSubview(MarkdownGrid(rows, makeCell: makeTextView))
+                bodyStack.addArrangedSubview(MarkdownTableBox(MarkdownGrid(rows, makeCell: makeTextView)))
             case .diagram(let source):
                 bodyStack.addArrangedSubview(DiagramBlockView(source: source))
             }

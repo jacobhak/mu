@@ -121,7 +121,12 @@ private final class ReplyInput: UIView, UITextInput, UITextSelectionDisplayInter
             }
         }
         return gestureRecognizer === press && !layout.isLink(at: point, in: column) && column.arrangedSubviews.contains {
-            !$0.isHidden && ($0 is UITextView || $0 is MarkdownGrid) && $0.frame.contains(point)
+            guard !$0.isHidden else { return false }
+            if $0 is UITextView { return $0.frame.contains(point) }
+            if let box = $0 as? MarkdownTableBox {
+                return box.grid.convert(box.grid.bounds, to: column).contains(point)
+            }
+            return false
         }
     }
 
@@ -162,9 +167,12 @@ private final class ReplyInput: UIView, UITextInput, UITextSelectionDisplayInter
     @objc private func scrollGrid(_ link: CADisplayLink) {
         guard let column = superview as? ReplyColumn, drag.state == .changed else { return }
         let point = drag.location(in: column)
-        for case let grid as MarkdownGrid in column.arrangedSubviews where grid.frame.contains(point) {
+        for case let box as MarkdownTableBox in column.arrangedSubviews {
+            let grid = box.grid
+            let frame = grid.convert(grid.bounds, to: column)
+            guard frame.contains(point) else { continue }
             let edge: CGFloat = 32
-            let speed = max(0, point.x - grid.frame.maxX + edge) - max(0, grid.frame.minX + edge - point.x)
+            let speed = max(0, point.x - frame.maxX + edge) - max(0, frame.minX + edge - point.x)
             let limit = grid.contentSize.width - grid.bounds.width
             let x = max(0, min(limit, grid.contentOffset.x + speed * 14 * (link.targetTimestamp - link.timestamp)))
             guard x != grid.contentOffset.x else { return }

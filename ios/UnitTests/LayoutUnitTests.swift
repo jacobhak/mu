@@ -110,4 +110,123 @@ final class LayoutUnitTests: SampleUnitTestCase {
         let largeHeight = try rowHeight(for: .accessibilityLarge)
         XCTAssertGreaterThan(largeHeight, defaultHeight)
     }
+
+    func testMarkdownTableWidthsFitContent() throws {
+        func layoutCell(markdown: String, width: CGFloat, cell existing: TranscriptCell? = nil) -> (TranscriptCell, [MarkdownGrid], UITextView?) {
+            let cell = existing ?? TranscriptCell(style: .default, reuseIdentifier: TranscriptCell.reuse)
+            let row = Row(role: "assistant", text: markdown, tool: nil, images: [], startedMs: nil, durationMs: nil)
+            cell.configure(row, clock: ElapsedClock())
+            let fitted = cell.contentView.systemLayoutSizeFitting(
+                CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+                withHorizontalFittingPriority: .required,
+                verticalFittingPriority: .fittingSizeLevel
+            )
+            let height = ceil(fitted.height)
+            cell.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            cell.contentView.frame = cell.bounds
+            cell.setNeedsLayout()
+            cell.layoutIfNeeded()
+            func descendants(of view: UIView) -> [UIView] {
+                view.subviews + view.subviews.flatMap(descendants)
+            }
+            let all = descendants(of: cell.contentView)
+            let grids = all.compactMap { $0 as? MarkdownGrid }
+            let prose = all.compactMap { $0 as? UITextView }.first { !($0.superview?.superview?.superview is MarkdownGrid) && !$0.isHidden }
+            return (cell, grids, prose)
+        }
+
+        let narrowMarkdown = """
+        The selective execution's timeline was:
+
+        | Phase | Duration |
+        |---|---:|
+        | Parallel selective preload | 1.12 s |
+        | Mount filesystem | 1.79 s |
+        | Source synchronization | 0.07 s |
+        | Launch to first Cargo activity | 1.85 s |
+        | **Total** | **4.83 s** |
+
+        There's still room for improvement.
+        """
+        let (narrowCell, narrowGrids, narrowProse) = layoutCell(markdown: narrowMarkdown, width: 1194)
+        let narrow = try XCTUnwrap(narrowGrids.first)
+        let narrowFrame = narrow.convert(narrow.bounds, to: narrowCell.contentView)
+        let narrowProseView = try XCTUnwrap(narrowProse)
+        let narrowProseFrame = narrowProseView.convert(narrowProseView.bounds, to: narrowCell.contentView)
+        XCTAssertGreaterThan(narrowFrame.height, 120)
+        XCTAssertLessThan(narrowFrame.width, TranscriptLayout.maxWidth - 100, "narrow table should not stretch to reading column or pane width")
+        XCTAssertEqual(narrowFrame.width, narrow.preferredWidth, accuracy: 1)
+        XCTAssertEqual(narrowFrame.minX, narrowProseFrame.minX, accuracy: 1, "narrow table should left-align with prose")
+        XCTAssertLessThanOrEqual(narrow.contentSize.width, narrow.bounds.width + 1)
+
+        let wideMarkdown = """
+        Comparison across backends:
+
+        | Backend | Cold Start | Warm Cache | Throughput | Memory Overhead |
+        |---|---|---|---|---|
+        | Local disk cache | 0.42 s | 0.08 s | 1.8 GB/s | 120 MB |
+        | S3 lazy mount | 1.85 s | 0.31 s | 640 MB/s | 85 MB |
+        | Selective preload | 1.12 s | 0.14 s | 1.2 GB/s | 96 MB |
+
+        End of comparison.
+        """
+        let (wideCell, wideGrids, wideProse) = layoutCell(markdown: wideMarkdown, width: 1194)
+        let wide = try XCTUnwrap(wideGrids.first)
+        let wideFrame = wide.convert(wide.bounds, to: wideCell.contentView)
+        let wideProseView = try XCTUnwrap(wideProse)
+        let wideProseFrame = wideProseView.convert(wideProseView.bounds, to: wideCell.contentView)
+        XCTAssertGreaterThan(wideFrame.height, 100)
+        XCTAssertGreaterThan(wideFrame.width, TranscriptLayout.maxWidth, "wide table should expand beyond reading column for legibility")
+        XCTAssertLessThan(wideFrame.width, wideCell.contentView.bounds.width - 2 * TranscriptLayout.margin - 40, "wide table should not stretch beyond its needed width")
+        XCTAssertEqual(wideFrame.midX, wideCell.contentView.bounds.midX, accuracy: 1, "wide table should be centered")
+        XCTAssertLessThanOrEqual(wideProseFrame.width, TranscriptLayout.maxWidth + 1)
+
+        // On iPhone width, the wide table clamps to the viewport and scrolls horizontally.
+        let (phoneCell, phoneGrids, _) = layoutCell(markdown: wideMarkdown, width: 393)
+        let phoneWide = try XCTUnwrap(phoneGrids.first)
+        let phoneFrame = phoneWide.convert(phoneWide.bounds, to: phoneCell.contentView)
+        XCTAssertLessThanOrEqual(phoneFrame.width, 393 - 2 * TranscriptLayout.margin + 1)
+        XCTAssertGreaterThan(phoneWide.contentSize.width, phoneWide.bounds.width + 1)
+
+        // A single reply containing both a narrow table and a wide table keeps the narrow one left-aligned with prose.
+        let mixedMarkdown = narrowMarkdown + "\n\n" + wideMarkdown
+        let (mixedCell, mixedGrids, mixedProse) = layoutCell(markdown: mixedMarkdown, width: 1194)
+        XCTAssertEqual(mixedGrids.count, 2)
+        let mixedNarrowFrame = mixedGrids[0].convert(mixedGrids[0].bounds, to: mixedCell.contentView)
+        let mixedWideFrame = mixedGrids[1].convert(mixedGrids[1].bounds, to: mixedCell.contentView)
+        let mixedProseView = try XCTUnwrap(mixedProse)
+        let mixedProseFrame = mixedProseView.convert(mixedProseView.bounds, to: mixedCell.contentView)
+        XCTAssertEqual(mixedNarrowFrame.minX, mixedProseFrame.minX, accuracy: 1)
+        XCTAssertLessThan(mixedNarrowFrame.width, TranscriptLayout.maxWidth - 100)
+        XCTAssertGreaterThan(mixedWideFrame.width, TranscriptLayout.maxWidth)
+        XCTAssertEqual(mixedWideFrame.midX, mixedCell.contentView.bounds.midX, accuracy: 1)
+
+        // A 2-column table with a long description uses the 640 pt reading column without breaking out past it.
+        let longDescMarkdown = """
+        Flags:
+
+        | Flag | Description |
+        |---|---|
+        | `--preload` | Prefetches the predicted startup byte ranges in parallel before mounting the remote filesystem so cold builds start immediately without waiting on serial fetches. |
+        """
+        let (descCell, descGrids, descProse) = layoutCell(markdown: longDescMarkdown, width: 1194)
+        let desc = try XCTUnwrap(descGrids.first)
+        let descFrame = desc.convert(desc.bounds, to: descCell.contentView)
+        let descProseView = try XCTUnwrap(descProse)
+        let descProseFrame = descProseView.convert(descProseView.bounds, to: descCell.contentView)
+        XCTAssertGreaterThan(descFrame.height, 60)
+        XCTAssertEqual(descFrame.width, TranscriptLayout.maxWidth, accuracy: 1)
+        XCTAssertEqual(descFrame.minX, descProseFrame.minX, accuracy: 1)
+
+        // Reusing a cell from a wide-column table for a tiny table must not retain old minimum-width constraints.
+        let tinyMarkdown = """
+        | K | V |
+        |---|---|
+        | a | 1 |
+        """
+        let (_, tinyGrids, _) = layoutCell(markdown: tinyMarkdown, width: 1194, cell: descCell)
+        let tiny = try XCTUnwrap(tinyGrids.first)
+        XCTAssertLessThan(tiny.preferredWidth, 160)
+        XCTAssertLessThanOrEqual(tiny.contentSize.width, tiny.bounds.width + 1)
+    }
 }
