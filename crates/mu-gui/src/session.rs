@@ -243,6 +243,7 @@ async fn remote_dir_worker(
         attend: false,
         host_only,
         history: mu_base::wire::History::None,
+        deferred_tools: false,
     };
     let mut conn = match mu_front::attach::connect(&link, &notice, &who, join).await {
         Ok((conn, _)) => conn,
@@ -490,6 +491,14 @@ pub struct SessionView {
     /// A page of earlier history is being read (`history.rs`).
     paging: bool,
     history_generation: u64,
+    /// How many outputs are being read from the host, whether or not their rows are still there.
+    body_fetches: usize,
+    /// An action waiting for the outputs of stubbed results to be read again (`history.rs`).
+    reading: Option<history::Reading>,
+    /// The output tiles that show one of this session's results (`history.rs`).
+    shown_outputs: Vec<(WeakEntity<crate::tile_views::TileView>, BlockId)>,
+    /// Incremented on every full replay (`Effect::Restarted`) so older output tiles do not bind to new blocks.
+    replay_epoch: u64,
     /// The stored session this tile reads, until an agent is started for it.
     cold: Option<lifecycle::Cold>,
     /// The host's row of the session on screen, as last heard.
@@ -617,6 +626,10 @@ impl SessionView {
             ask_layout: AskLayout::default(),
             paging: false,
             history_generation: 0,
+            body_fetches: 0,
+            reading: None,
+            shown_outputs: Vec::new(),
+            replay_epoch: 0,
             cold: None,
             membership: None,
             focused: false,
@@ -648,11 +661,11 @@ impl SessionView {
         let weak: WeakEntity<Self> = cx.weak_entity();
         this.list.set_scroll_handler(move |_, window, cx| {
             let weak = weak.clone();
-            window.defer(cx, move |_, cx| {
+            window.defer(cx, move |window, cx| {
                 ux::gone::update(&weak, cx, |this, cx| {
                     this.sync_history();
                     let changed = this.sync_units();
-                    this.page_if_needed(cx);
+                    this.page_if_needed(window, cx);
                     let clear_pill = this.list.is_following_tail() && this.transcript.new_output;
                     if clear_pill {
                         this.transcript.new_output = false;
@@ -2919,6 +2932,12 @@ impl SessionView {
         }
     }
 
+    /// A window of `cap` bytes instead of `WINDOW_CAP_BYTES`, for a journey that fills it with little text.
+    #[cfg(test)]
+    pub(crate) fn set_window_cap(&mut self, cap: usize) {
+        self.agent.set_retention(mu_front::agent_view::Retention::Window { cap });
+    }
+
     /// Everything the transcript says, one block per line.
     #[cfg(test)]
     pub(crate) fn transcript_text(&self) -> String {
@@ -3073,7 +3092,8 @@ impl SessionView {
         self.sync_artifacts(cx);
         self.sync_history();
         self.sync_units();
-        self.page_if_needed(cx);
+        self.sync_bodies(window, cx);
+        self.page_if_needed(window, cx);
         self.sync_composer(window, cx);
         self.sync_focus(window, cx);
         self.animate(window, cx);

@@ -405,6 +405,7 @@ where
             history: History::Recent(0),
             snapshot: true,
             history_checkpoint: None,
+            deferred_tools: false,
             codec: Some(CODEC_V1.into()),
         };
         let mut line = to_line(&hello).into_bytes();
@@ -2546,6 +2547,7 @@ impl Model {
             }
             AgentEvent::Notice(_) => {}
             AgentEvent::Replay(_)
+            | AgentEvent::ConnectionWire(_)
             | AgentEvent::HistoryCheckpoint
             | AgentEvent::ReplayRetained
             | AgentEvent::TurnMark { .. }
@@ -2566,6 +2568,7 @@ impl Model {
             AgentEvent::TurnFailed => {}
             // A `rewind_snapshot` follows either.
             AgentEvent::Rewound | AgentEvent::Withdrawn => {}
+            AgentEvent::ToolStored { .. } => {}
             AgentEvent::To { .. } => {}
             // Only a headless subagent run sends these, to its parent.
             AgentEvent::ClaimCacheHead { .. } | AgentEvent::CacheHeadSettled { .. } => {}

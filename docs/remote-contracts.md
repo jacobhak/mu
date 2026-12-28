@@ -22,10 +22,10 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 | C | attach | 1 | - |
 | D | sources | 2 | `MU_SOURCES_CONTRACT` |
 | E | helper | 1 | `MU_ATTACH_HELPER_CONTRACT` |
-| - | wire | 58 | - |
+| - | wire | 59 | - |
 | - | min_wire | 26 | - |
 
-`mu contracts` prints the current numbers as one JSON line: `{"wire":58,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
+`mu contracts` prints the current numbers as one JSON line: `{"wire":59,"min_wire":26,"agents":1,"attach":1,"sources":2,"helper":1}`. mu sets the environment variable in the environment of the program it runs under that contract (D: each session source; E: the attach helper). A program that speaks one number checks it and refuses another, with a message that names both.
 
 **Policy.** A contract's number goes up when a program written for the old number could break: a removed or renamed field, verb or flag, a changed meaning, a new required input. An optional addition keeps the number and gets a line in the contract's history list below. A program may therefore ignore fields and verbs it does not know, and must.
 
@@ -33,6 +33,11 @@ The transport is whatever `COMMAND` runs over: `ssh`, `kubectl exec -i`, a socke
 
 - client to agent: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}` (more fields may follow; wire 21 adds `role` (`control` or `observe`, default `control`) and `attend` (default `true`); wire 27 adds `min_wire`);
 - agent to client: `{"hello":{"wire":N,"min_wire":M,"version":"…", …}}`, where `wire` is the negotiated wire and `min_wire` the oldest the agent speaks, or, when the ranges do not overlap, `{"error":"the agent speaks wire 26..=27, the client wire 29: the agent is behind: update mu on the remote"}` (or `this client is behind: update this mu`) and the agent closes the connection.
+
+Wire 59 adds stored tool results to the stream and to catch-up:
+
+- `AgentEvent::ToolStored {id, entry}` says the result of tool call `id` is stored as session entry `entry`. The agent sends it right after the result is written (so after that call's `ToolEnd`), to wire 59 connections only, and a reconnect's replay of the running turn carries it. Read the full result with `history_page {session, upto: entry, budget, tool: id}`.
+- A hello may set `deferred_tools: true`. The stored history of its catch-up (`history: Recent` or `All`) then comes with ordinary tool results as `ToolEnd` stubs (`output.details.muDeferred` is the result's session entry, as for a `compact` `history_page`), and a `Recent` budget discounts tool output (`conversation_size`: a result counts 64 bytes plus 1/256 of its text). The host clamps the `budget` of a compact `history_page` to 24 KiB of that count, and the page then reads on back to the start of its turn, so a page can hold more. Answers, charts, presentations, todo lists, results with pictures (image reads), background-job launches and results with no output stay whole. Live events are whole and the running turn's replay is not compacted; both carry `ToolStored`. The `history_retained` checkpoint holds for a hello with the same `deferred_tools` as the one that issued it. Agents below wire 59 ignore the field and send results whole.
 
 Wire 58 adds `SetContextLimit` (`true` for max, `false` for reset) for the session's active model.
 
@@ -65,7 +70,7 @@ Wire 53 adds session lifecycle: whether a conversation is Active or Archived, in
 
 An agent that holds a session without publishing lifecycle state reads as `unavailable` (`unsupported`). `session_archive` stays the legacy query over all history, and a client talking to an older host must not substitute stopping an agent for archiving.
 
-Wire 52 lets `session_snapshot` and `history_page` (with `compact: true`) send `ToolEnd` summaries with `output.details.muDeferred` instead of result bodies. Read a `snapshot:` token on the same attachment with `session_snapshot {tool: token}`. For a stored entry use `history_page {session, upto: token, budget, tool: call_id}`. Both return the tool output. Live events are unchanged.
+Wire 52 lets `session_snapshot` and `history_page` (with `compact: true`) send `ToolEnd` summaries with `output.details.muDeferred` instead of result bodies. Read a `snapshot:` token on the same attachment with `session_snapshot {tool: token}`. For a stored entry use `history_page {session, upto: token, budget, tool: call_id}`. Both return the tool output. Live events are unchanged. Since wire 59 the same compaction (`compact_tools`) leaves image reads, todo lists and background-job launches whole, so a `session_snapshot` or compact `history_page` of any client, iOS included, carries those results whole where wire 52 hosts sent stubs for them.
 
 Wire 51 adds optional `pasted` ranges (`[{start, end}]`) to a submitted prompt. Ranges are half-open UTF-8 byte offsets, in order and non-overlapping. The agent may replace large ranges with private session file references; older agents ignore the ranges and keep the text inline.
 

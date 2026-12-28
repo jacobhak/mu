@@ -49,6 +49,11 @@ fn is_boundary(e: &AgentEvent) -> bool {
     matches!(e, AgentEvent::BlockEnd | AgentEvent::ToolEnd { .. })
 }
 
+/// Whether a catch-up line is `AgentEvent::ToolStored`, which a client below `STORED_TOOLS_WIRE` is not sent.
+pub fn is_tool_stored(line: &str) -> bool {
+    line.starts_with(r#"{"event":{"Event":{"ToolStored":"#)
+}
+
 /// What a request waits for. A pseudo-terminal is not one: it waits for a client's size, not a decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
@@ -507,6 +512,16 @@ mod tests {
     fn start(c: &mut Catchup, leaf: &str) {
         c.event(AgentEvent::TurnMark { leaf: Some(leaf.into()) });
         c.event(AgentEvent::TurnStart);
+    }
+
+    #[test]
+    fn a_stored_tool_notice_is_replayed_with_the_running_turn() {
+        let mut c = Catchup::new();
+        start(&mut c, "entry");
+        let line = c.event(AgentEvent::ToolStored { id: "t1".into(), entry: "e1".into() });
+        assert!(is_tool_stored(&line));
+        assert!(c.catch_up(Vec::new()).contains(&line));
+        assert!(!is_tool_stored(&event_line(WireEvent::Event(AgentEvent::Text("ToolStored".into())))));
     }
 
     #[test]

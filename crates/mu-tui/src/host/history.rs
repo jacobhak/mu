@@ -19,11 +19,6 @@ struct Args {
     page: PageArgs,
     #[serde(default)]
     timings: bool,
-    /// Ordinary tool results go as stubs, each naming the entry to ask for.
-    #[serde(default)]
-    compact: bool,
-    /// A call id: answer with the result the entry `upto` stores for it, instead of a page.
-    tool: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -44,7 +39,8 @@ pub(super) fn register(r: &mut Registry) {
 
 fn read(a: &Args, usage: UsageItems) -> Result<Reply, String> {
     let failed = |e| format!("cannot read the session: {e}");
-    let Args { page, timings, compact, tool } = a;
+    let Args { page, timings } = a;
+    let PageArgs { compact, tool, .. } = page;
     if let Some(call) = tool {
         let entry = page.upto.as_deref().ok_or("`tool` needs `upto`")?;
         let mut output = stored_tool_result(&page.session, entry, call)

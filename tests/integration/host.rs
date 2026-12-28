@@ -1039,6 +1039,7 @@ fn deflate_v1_negotiates_and_compresses_host_calls() {
                         history: History::None,
                         snapshot: false,
                         history_checkpoint: None,
+                        deferred_tools: false,
                         codec: offer.clone(),
                     })
                     .await

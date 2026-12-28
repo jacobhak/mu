@@ -10,7 +10,7 @@
 
 use mu_base::events::{AgentEvent, Command};
 use mu_base::wire::{ClientAdapter, History, Role, WireMismatch};
-use mu_front::attach::{Link, Opened, SecretAsk, Who, Wires, drive, open};
+use mu_front::attach::{Join, Link, Opened, SecretAsk, Who, Wires, drive, open};
 use mu_front::host::remote::RemoteHost;
 use mu_front::host::{Answer, Host, HostInfo, Pushed, Reply};
 use serde_json::Value;
@@ -171,7 +171,10 @@ async fn serve(
     // The first connection may ask (a passphrase, for one), so the app hears events and
     // answers them while it is made.
     let (first, info) = {
-        let opening = open(&link, &who, &notice_tx, &events, &secrets, role, history);
+        // The stored part of the catch-up comes with tool output as stubs, read again when a row is opened.
+        let join =
+            Join { reconnect: false, take: false, role, attend: true, host_only: false, history, deferred_tools: true };
+        let opening = open(&link, &who, &notice_tx, &events, &secrets, join);
         tokio::pin!(opening);
         loop {
             tokio::select! {

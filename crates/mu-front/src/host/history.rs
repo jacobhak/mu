@@ -22,6 +22,12 @@ pub struct PageArgs {
     /// Include the usage lines; a client that cannot read them leaves this out.
     #[serde(default)]
     pub usage: bool,
+    /// Ordinary tool results go as stubs, each naming the entry to ask for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
+    /// A call id: answer with the result the entry `upto` stores for it, instead of a page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 /// The events that show the messages of the page, with a `TurnMark` before each turn, and where the history before

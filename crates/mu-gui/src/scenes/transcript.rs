@@ -1,6 +1,6 @@
 //! Scenes of the transcript area (`mu-gui --shots`): the turn at rest, narrow and expanded; a turn in progress; the
-//! arguments streaming; retry and compaction; jobs, a parked plan and an abort; images; the terminal; and every block
-//! kind. The states are built from `AgentEvent`s the way the agent sends them (`fixtures::view`).
+//! arguments streaming; retry and compaction; jobs, a parked plan and an abort; images; the terminal; every block
+//! kind; and tool output being read again. The states are built from `AgentEvent`s the way the agent sends them (`fixtures::view`).
 use super::{Build, Scene, fixtures};
 use crate::theme::{Theme, metrics, ty};
 use crate::views::markdown::{self, Refs, Style};
@@ -177,6 +177,7 @@ pub fn scenes() -> Vec<Scene> {
         scene("terminal running", W, false, terminal),
         scene("terminal taking keys", W, false, terminal_keys),
         scene("every block kind", W, false, every_kind),
+        scene("output read again, narrow", 330.0, false, read_again),
         Scene { area: "Transcript", name: "PR chips", width: 620.0, height: 600.0, light: false, build: chips },
     ]
 }
@@ -292,6 +293,38 @@ fn outline(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
         ],
     );
     let st = TranscriptState { cursor: first_bash(&v).map(transcript::RowId::block), ..Default::default() };
+    draw(t, &v, &st, true)
+}
+
+/// Results whose output was let go of: one open while its output is read, one open whose output could not be read,
+/// and one closed.
+fn read_again(t: &Theme, _: &mut Window, _: &mut App) -> AnyElement {
+    let calls = [("b1", "cargo test -p mu-front"), ("b2", "cargo clippy --all-targets"), ("b3", "git status --short")];
+    let mut events = vec![prompt("Run the checks.")];
+    for (id, command) in calls {
+        events.push(start(id, "bash", json!({ "command": command })));
+        events.push(end(id, "bash", bash_out(&lines(400, "output"), Some(0), Some(12.4))));
+    }
+    mu_base::wire::compact_tools(&mut events, |id, _| format!("e-{id}"));
+    events.push(AgentEvent::Text("The checks pass.".into()));
+    events.push(AgentEvent::BlockEnd);
+    let mut v = fixtures::view(Vec::<AgentEvent>::new())
+        .with_retention(mu_front::agent_view::Retention::Window { cap: mu_front::limits::WINDOW_CAP_BYTES });
+    v.set_thinking_default(false);
+    for e in events {
+        v.on_event(e);
+    }
+    let results: Vec<BlockId> =
+        v.entries().iter().filter(|e| matches!(e.block, Block::Result { .. })).map(|e| e.id).collect();
+    let mut st = TranscriptState::default();
+    for id in &results[..2] {
+        transcript::set_open(&mut v, &mut st, transcript::RowId::block(*id), true);
+    }
+    v.set_pinned(results[..2].iter().copied());
+    for id in &results[..2] {
+        v.want_body(*id);
+    }
+    v.body_failed(results[1], "e-b2", "cannot read the session: the session has no result of b2 at e-b2".into());
     draw(t, &v, &st, true)
 }
 

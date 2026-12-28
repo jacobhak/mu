@@ -381,12 +381,18 @@ impl Env {
     /// reply `kb` KB long), and a detached agent resumed on it: its id. The file is the agent's, so it is what
     /// `history_page` reads.
     pub fn long_session(&self, turns: usize, kb: usize) -> String {
+        self.stored_session(&vec![(1, kb, kb); turns])
+    }
+
+    /// A stored session with a turn `q<n>` for each `(calls, result_kb, reply_kb)`: that many `bash` calls with
+    /// results `result_kb` KB long, then a reply `reply_kb` KB long; and a detached agent resumed on it: its id.
+    pub fn stored_session(&self, turns: &[(usize, usize, usize)]) -> String {
         let file = self.home.path().join("long-session.jsonl");
         let mut out = std::io::BufWriter::new(std::fs::File::create(&file).expect("the session file"));
         let header = json!({"type":"session","version":3,"id":"00000000-0000-4000-8000-000000000001",
             "timestamp":"2026-11-30T00:00:00.000Z","cwd":self.work.path()});
         writeln!(out, "{header}").unwrap();
-        let filler = "x".repeat(kb * 1024);
+        let filler = |kb: usize| "x".repeat(kb * 1024);
         let usage = json!({"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"total":0.0}});
         let (mut parent, mut n) = (Value::Null, 0u64);
         let mut entry = |message: Value| {
@@ -399,13 +405,16 @@ impl Env {
             json!({"role":"assistant","content":blocks,"api":"a","provider":"p","model":"m","usage":usage,
                    "stopReason":stop,"timestamp":2})
         };
-        for i in 1..=turns {
+        for (i, &(calls, result_kb, reply_kb)) in (1..).zip(turns) {
             entry(json!({"role":"user","content":format!("q{i}"),"timestamp":1}));
-            let call = json!([{"type":"toolCall","id":format!("c{i}"),"name":"bash","arguments":{"command":"ls"}}]);
-            entry(assistant(call, "toolUse"));
-            entry(json!({"role":"toolResult","toolCallId":format!("c{i}"),"toolName":"bash",
-                         "content":[{"type":"text","text":filler}],"isError":false,"timestamp":3}));
-            entry(assistant(json!([{"type":"text","text":filler}]), "stop"));
+            for c in 0..calls {
+                let id = format!("c{i}-{c}");
+                let call = json!([{"type":"toolCall","id":id,"name":"bash","arguments":{"command":"ls"}}]);
+                entry(assistant(call, "toolUse"));
+                entry(json!({"role":"toolResult","toolCallId":id,"toolName":"bash",
+                             "content":[{"type":"text","text":filler(result_kb)}],"isError":false,"timestamp":3}));
+            }
+            entry(assistant(json!([{"type":"text","text":filler(reply_kb)}]), "stop"));
         }
         drop(entry);
         out.flush().unwrap();

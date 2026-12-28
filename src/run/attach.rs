@@ -153,6 +153,7 @@ pub fn run(link: Link, pick_session: bool) -> Result<i32> {
             attend: true,
             host_only: false,
             history: mu_base::wire::History::All,
+            deferred_tools: false,
         };
         let (first, info): (_, HostInfo) = match connect_shared(&link, &notice_tx, &who, join).await {
             Ok(c) => c,

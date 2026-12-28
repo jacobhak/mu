@@ -53,6 +53,7 @@ impl Peer {
             attend: false,
             host_only: true,
             history: History::None,
+            deferred_tools: false,
         };
         let (conn, info) = timeout(OPEN_WAIT, connect(&link, &notice, &who, join))
             .await

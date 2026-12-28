@@ -5,6 +5,7 @@ use crate::theme::{metrics, ty};
 use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{AnyElement, ScrollHandle, div};
+use mu_front::agent_view::AgentView;
 use mu_front::block::parts::Fact;
 use mu_front::block::parts::{summary, tilde};
 use mu_front::block::{Block, Call, Entry, JobBlock, ToolBlock};
@@ -18,6 +19,12 @@ pub struct Output {
 }
 
 impl Output {
+    /// Whether the entry is a command's result whose output the view lacks but can read again, to show in a tile.
+    pub fn unread(entry: &Entry, agent: &AgentView) -> bool {
+        agent.needs_body(entry.id)
+            && matches!(&entry.block, Block::Result { blocks, .. } if blocks.iter().any(|b| matches!(b, ToolBlock::Bash { .. })))
+    }
+
     /// The output of a block that has one: a bash command's, or a call still running. `home` shortens paths in
     /// non-bash targets as the transcript does.
     pub fn of(entry: &Entry, home: Option<&str>) -> Option<Output> {

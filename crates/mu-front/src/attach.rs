@@ -75,6 +75,8 @@ pub struct Join {
     pub host_only: bool,
     /// How much conversation the agent sends this connection (`History::None` for one that only follows it).
     pub history: History,
+    /// Ask for the stored part of the catch-up with ordinary tool results as deferred stubs (wire 59).
+    pub deferred_tools: bool,
 }
 
 pub enum Refused {
@@ -174,6 +176,8 @@ pub struct Conn {
     pub asked: Role,
     /// How much conversation it was asked for: a reconnect asks again for the same.
     pub history: History,
+    /// Whether it was asked for deferred tool results: a reconnect asks again.
+    pub deferred_tools: bool,
     /// The wire negotiated with the agent.
     pub wire: u32,
     process_token: Option<String>,
@@ -269,6 +273,7 @@ async fn connect_with_history(
         history: join.history,
         snapshot: false,
         history_checkpoint: checkpoint.map(str::to_owned),
+        deferred_tools: join.deferred_tools,
         codec: Some(CODEC_V1.into()),
     };
     if let Err(e) = wire_out.send_line(&hello).await {
@@ -363,6 +368,7 @@ async fn connect_with_history(
             role: join.role,
             asked: join.role,
             history: join.history,
+            deferred_tools: join.deferred_tools,
             wire,
             process_token,
             history_checkpoint: checkpoint.map(|s| if history_retained { s } else { "" }.to_owned()),
@@ -572,6 +578,9 @@ fn forward_event(conn: &mut Conn, w: &Wires, e: AgentEvent) -> bool {
 async fn connected(conn: &mut Conn, w: &mut Wires, outbox: &mut Outbox) -> End {
     let replay = if conn.history_retained { AgentEvent::ReplayRetained } else { AgentEvent::Replay(true) };
     let _ = w.events.send(replay);
+    if conn.deferred_tools {
+        let _ = w.events.send(AgentEvent::ConnectionWire(conn.wire));
+    }
     loop {
         tokio::select! {
             line = next_line(&mut conn.backlog, &mut conn.lines) => match line {
@@ -828,11 +837,9 @@ pub async fn open(
     notices: &UnboundedSender<String>,
     events: &UnboundedSender<AgentEvent>,
     secrets: &UnboundedSender<SecretAsk>,
-    role: Role,
-    history: History,
+    join: Join,
 ) -> Opened {
-    let join = Join { reconnect: false, take: false, role, attend: true, host_only: false, history };
-    let checkpoint = matches!(history, History::Recent(_)).then_some("");
+    let checkpoint = matches!(join.history, History::Recent(_)).then_some("");
     match connect_shared_with_history(link, notices, who, join, checkpoint).await {
         Ok((mut conn, info)) => {
             let mut term = UiTerminal { notices: notices.clone(), events: events.clone(), secrets: secrets.clone() };
@@ -869,6 +876,7 @@ async fn run_connections(
 ) {
     let role = first.asked;
     let history = first.history;
+    let deferred_tools = first.deferred_tools;
     let mut checkpoint = None;
     let mut next = Some(first);
     let mut pause = Duration::ZERO;
@@ -922,7 +930,15 @@ async fn run_connections(
                         now = false;
                         attempts += 1;
                         pause = longer(pause);
-                        let join = Join { reconnect: true, take: false, role, attend: true, host_only: false, history };
+                        let join = Join {
+                            reconnect: true,
+                            take: false,
+                            role,
+                            attend: true,
+                            host_only: false,
+                            history,
+                            deferred_tools,
+                        };
                         let result =
                             match connect_unless_quit(&link, &notices, &who, join, checkpoint.as_deref(), w, outbox)
                                 .await
@@ -1152,6 +1168,7 @@ mod tests {
                 attend: true,
                 host_only: false,
                 history: History::All,
+                deferred_tools: false,
             },
         )
         .await
@@ -1216,6 +1233,7 @@ mod tests {
             role: Role::Control,
             asked: Role::Control,
             history: History::All,
+            deferred_tools: false,
             wire: WIRE,
             process_token: Some("first".into()),
             history_checkpoint: None,
@@ -1346,6 +1364,7 @@ mod tests {
                 attend: false,
                 host_only: false,
                 history: History::All,
+                deferred_tools: false,
             };
             let Ok((_conn, info)) = connect(&Link::new(&home(), script, None), &tx, &who(), join).await else {
                 panic!("refused")
@@ -1376,6 +1395,7 @@ mod tests {
                 attend: true,
                 host_only: false,
                 history: History::All,
+                deferred_tools: false,
             };
             for wire in MIN_WIRE..=WIRE {
                 let answer = to_line(&hello(wire));
@@ -1399,6 +1419,7 @@ mod tests {
                 attend: true,
                 host_only: false,
                 history: History::All,
+                deferred_tools: false,
             };
             let script = format!(
                 "read _l; printf '%s\\n' '{}'; printf '%s\\n' '{{\"futureLine\":{{\"a\":1}}}}' '{{\"event\":{{\"FutureEvent\":null}}}}' '{}'; exec sleep 30",
@@ -1660,6 +1681,7 @@ mod tests {
             ] {
                 let (mut conn, w, mut rig) = rig();
                 conn.history = History::Recent(123);
+                conn.deferred_tools = true;
                 conn.history_retained = retained;
                 conn.history_checkpoint = Some(if retained { "stored".into() } else { String::new() });
                 let sent = Scratch::new("history-hello");
@@ -1680,6 +1702,9 @@ mod tests {
                     assert!(matches!(within(rig.events.recv()).await, AgentEvent::ReplayRetained));
                 } else {
                     assert!(matches!(within(rig.events.recv()).await, AgentEvent::Replay(true)));
+                }
+                assert!(matches!(within(rig.events.recv()).await, AgentEvent::ConnectionWire(WIRE)));
+                if !retained {
                     rig.lines
                         .send(AgentLine::Pushed { name: HISTORY_CHECKPOINT.into(), data: json!("stored") })
                         .unwrap();
@@ -1697,6 +1722,7 @@ mod tests {
                 } else {
                     assert!(matches!(event, AgentEvent::Replay(true)));
                 }
+                assert!(matches!(within(rig.events.recv()).await, AgentEvent::ConnectionWire(wire) if wire == version));
                 assert!(matches!(within(rig.events.recv()).await, AgentEvent::Exit));
                 within_long(driven).await;
                 let ClientLine::Hello { history_checkpoint, .. } =
@@ -1879,6 +1905,7 @@ mod tests {
             attend: true,
             host_only: false,
             history: History::All,
+            deferred_tools: false,
         }
     }
 

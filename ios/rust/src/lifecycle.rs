@@ -418,6 +418,7 @@ fn hello_line(via: Via) -> ClientLine {
         history: History::None,
         snapshot: false,
         history_checkpoint: None,
+        deferred_tools: false,
         codec: Some(CODEC_V1.into()),
     }
 }

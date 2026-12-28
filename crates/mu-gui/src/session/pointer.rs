@@ -2,6 +2,7 @@
 //! tint over whole blocks, so what is copied does not depend on which part of a block is on screen), Cmd+C copies
 //! them, and a right click opens the context menu (`views::context`).
 
+use super::history::Later;
 use super::{SessionEvent, SessionView};
 use crate::cursor::{self, block_text, row_text};
 use crate::views::context::{Item, Press};
@@ -44,6 +45,7 @@ impl SessionView {
     pub(super) fn touch(&mut self, touch: Touch, window: &mut Window, cx: &mut Context<Self>) {
         match touch {
             Touch::Row(row) => {
+                self.reading = None;
                 if let Some(cursor) = &mut self.cursor {
                     cursor.point(row);
                     self.sync_cursor_style();
@@ -140,6 +142,8 @@ impl SessionView {
                 self.pointer.menu = Some(Menu { at, block });
             }
         }
+        // A click or a drag is the reader's newer intent than an action still waiting for outputs.
+        self.reading = None;
         self.capture_pointer_rows();
         self.sync_cursor_style();
         cx.notify();
@@ -228,6 +232,7 @@ impl SessionView {
 
     /// Lets go of the selection and the menu.
     pub(super) fn clear_pointer(&mut self, cx: &mut Context<Self>) {
+        self.reading = None;
         if self.pointer.anchor.is_none() && self.pointer.text_anchor.is_none() && self.pointer.menu.is_none() {
             return;
         }
@@ -251,6 +256,26 @@ impl SessionView {
             .collect()
     }
 
+    /// The results whose outputs the selected rows would give.
+    fn selected_outputs(&self) -> Vec<BlockId> {
+        if self.transcript.text_selection.is_some() {
+            return Vec::new();
+        }
+        let selected =
+            self.unit_keys.iter().filter(|key| key.row().is_some_and(|row| self.pointer.rows.contains(&row)));
+        cursor::output_rows(&self.agent, selected)
+    }
+
+    /// Cmd+C with blocks selected: their text goes to the clipboard, once the outputs of stubbed results are read.
+    /// `false` when nothing is selected, and the key is the composer's.
+    pub(super) fn copy_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let outputs = self.selected_outputs();
+        if self.after_bodies(outputs, Later::CopySelection, window, cx) {
+            return true;
+        }
+        self.copy_selection(cx)
+    }
+
     /// Cmd+C with blocks selected: their text goes to the clipboard. `false` when nothing is selected, and the key
     /// is the composer's.
     pub(super) fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
@@ -266,8 +291,10 @@ impl SessionView {
     pub(super) fn menu_items(&self) -> Vec<Item> {
         let Some(menu) = &self.pointer.menu else { return Vec::new() };
         let entry = self.agent.entry(menu.block);
-        let has_selection = !self.selected_texts().is_empty();
-        let has_block_text = entry.is_some_and(|e| block_text(&self.agent, &e.block).is_some());
+        let has_selection =
+            !self.selected_texts().is_empty() || cursor::lacks_output(&self.agent, &self.selected_outputs());
+        let has_block_text =
+            entry.is_some_and(|e| block_text(&self.agent, &e.block).is_some()) || self.agent.needs_body(menu.block);
         let mut items = Vec::new();
         if has_selection || has_block_text {
             items.push(Item::Copy);
@@ -286,7 +313,7 @@ impl SessionView {
         {
             items.push(Item::PickReply);
         }
-        if entry.is_some_and(|e| Output::of(e, self.agent.home()).is_some()) {
+        if entry.is_some_and(|e| Output::of(e, self.agent.home()).is_some() || Output::unread(e, &self.agent)) {
             items.push(Item::Open);
         }
         if !self.request_docked() {
@@ -298,6 +325,23 @@ impl SessionView {
     pub(super) fn context_press(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.pointer.menu.take() else { return };
         let block = menu.block;
+        let needs = match press {
+            Press::Item(Item::Copy | Item::QuoteSelection) if self.transcript.text_selection.is_some() => Vec::new(),
+            Press::Item(Item::Copy | Item::QuoteSelection) => {
+                let selected = self.selected_outputs();
+                if selected.is_empty() { cursor::output_sources(&self.agent, &[block]) } else { selected }
+            }
+            Press::Item(Item::CopyBlock | Item::Quote | Item::Open) => cursor::output_sources(&self.agent, &[block]),
+            _ => Vec::new(),
+        };
+        if self.after_bodies(needs, Later::Menu(block, press), window, cx) {
+            return;
+        }
+        self.menu_action(block, press, window, cx);
+    }
+
+    /// What the menu's `press` does for `block`.
+    pub(super) fn menu_action(&mut self, block: BlockId, press: Press, window: &mut Window, cx: &mut Context<Self>) {
         match press {
             Press::Close => {}
             Press::Item(Item::Copy) if self.copy_selection(cx) => {}
@@ -322,7 +366,11 @@ impl SessionView {
             Press::Item(Item::PickReply) => {
                 self.open_reply(Some(block), window, cx);
             }
-            Press::Item(Item::Open) => cx.emit(SessionEvent::OpenBlock(block)),
+            Press::Item(Item::Open) => {
+                if self.agent.entry(block).is_some_and(|e| Output::of(e, self.agent.home()).is_some()) {
+                    cx.emit(SessionEvent::OpenBlock(block));
+                }
+            }
             Press::Item(Item::BrowseTranscript) => {
                 self.clear_pointer(cx);
                 self.enter_cursor();

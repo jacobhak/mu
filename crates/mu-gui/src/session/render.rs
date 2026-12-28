@@ -77,10 +77,11 @@ impl SessionView {
         self.sync_cursor_style();
     }
 
-    pub(super) fn fold_row(&mut self, row: RowId, open: bool) {
+    pub(super) fn fold_row(&mut self, row: RowId, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         transcript::set_open(&mut self.agent, &mut self.transcript, row, open);
         self.transcript.turn_overflows = None;
         self.sync_units();
+        self.sync_bodies(window, cx);
     }
 
     pub(super) fn reveal_cursor(&mut self) {
@@ -303,11 +304,11 @@ impl SessionView {
 
     fn toggle_fn(cx: &mut Context<Self>) -> Toggle {
         let weak: WeakEntity<Self> = cx.weak_entity();
-        Rc::new(move |row, _window, cx: &mut App| {
+        Rc::new(move |row, window, cx: &mut App| {
             ux::gone::update(&weak, cx, |s, cx| {
                 let Some(i) = crate::cursor::index(&s.unit_keys, row) else { return };
                 if let Some(open) = s.unit_keys[i].expanded() {
-                    s.fold_row(row, !open);
+                    s.fold_row(row, !open, window, cx);
                     cx.notify();
                 }
             });
@@ -516,8 +517,8 @@ impl Render for SessionView {
                 cx.defer_in(window, |this, window, cx| this.sync_focus(window, cx));
             }))
             // Cmd+C copies the pointer's selection; with none, the key is the composer's.
-            .capture_action(cx.listener(|this, _: &gpui_component::input::Copy, _, cx| {
-                if this.copy_selection(cx) {
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Copy, window, cx| {
+                if this.copy_selected(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -531,6 +532,7 @@ impl Render for SessionView {
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
                 this.attach_files(paths.paths().to_vec(), window, cx)
             }))
+            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, window, cx| this.cancel_reading(window, cx)))
             .on_action(cx.listener(|this, run: &Run, window, cx| this.on_run(run, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
             .child(content)

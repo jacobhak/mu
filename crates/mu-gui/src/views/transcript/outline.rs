@@ -5,7 +5,7 @@ use super::{FoldDepth, TranscriptState, UnitKey, What, folds, one_line};
 use crate::theme::metrics;
 use crate::ux::copy::{count, duration};
 use mu_base::events::{JobKind, SubagentState};
-use mu_front::agent_view::AgentView;
+use mu_front::agent_view::{AgentView, Body};
 use mu_front::block::parts::{job_secs, run_time};
 use mu_front::block::{Block, BlockId, Entry, JobBlock, Key, NoticeTone, ToolBlock};
 use std::collections::{HashMap, HashSet};
@@ -232,6 +232,8 @@ impl Node {
             {
                 p.job = Some(job.to_string());
             }
+            // A result the view holds as a stub opens to fetch its output.
+            p.detail |= v.body(id).is_some_and(Body::missing);
             p.detail |= match &e.block {
                 Block::Call(c) => super::argument_preview(&c.name, &c.args).is_some(),
                 Block::Tool(ToolBlock::Streaming { name, args }) => {

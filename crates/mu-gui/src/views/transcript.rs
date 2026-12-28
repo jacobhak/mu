@@ -10,8 +10,7 @@ use super::markdown::{self, Style};
 use super::{Glyph, Icon, ViewCtx, card, diff, icon, memo, meta, mono, popover, pty, small, ui};
 use crate::keys::Prim;
 use crate::theme::{Theme, metrics, sans, ty};
-use crate::ux::Sentence;
-use crate::ux::press;
+use crate::ux::{Note, Sentence, copy, press};
 use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{
@@ -20,7 +19,7 @@ use gpui::{
 use mu_base::events::{JobKind, SubagentState};
 use mu_base::todo::{Phase, Status, Task};
 use mu_common::paths::Home;
-use mu_front::agent_view::AgentView;
+use mu_front::agent_view::{AgentView, Body};
 use mu_front::block::parts::{Fact, end_quotes, run_time, skill_call, tilde, todo_counts};
 use mu_front::block::{
     AskQ, Block, BlockId, Call, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, NoticeTone, ToolBlock,
@@ -304,6 +303,13 @@ impl UnitKey {
     }
     pub fn expanded(&self) -> Option<bool> {
         self.expanded
+    }
+    /// The entry of a tool row that is open.
+    pub fn open_tool(&self) -> Option<BlockId> {
+        match &self.what {
+            What::Tool(id, ..) if self.expanded == Some(true) => Some(*id),
+            _ => None,
+        }
     }
     pub fn sources(&self) -> Vec<BlockId> {
         self.sources.to_vec()
@@ -652,10 +658,26 @@ fn tool_row(cx: &Cx<'_>, here: &Here, key: &UnitKey, e: &Entry, p: &Presentation
         col = col.child(thumbs(cx, e.id, images, ty::BODY.line + metrics::STACK));
     }
     if key.expanded == Some(true) {
-        let body = tool_detail(cx, here, e);
+        let mut body = tool_detail(cx, here, e);
+        for note in cx.v.body(e.id).map_or_else(Vec::new, body_notes) {
+            body = body.child(meta(cx.t).text_color(note.color(cx.t)).child(note.text));
+        }
         col = col.child(div().pl(pt(ty::BODY.line + metrics::STACK)).min_w_0().child(body));
     }
     col.into_any_element()
+}
+
+/// What an open row says while the view lacks the result's output: that it is being read, or that it could not be,
+/// how to try again, and the host's reason as the second line.
+fn body_notes(body: &Body) -> Vec<Note> {
+    match body {
+        Body::Held => Vec::new(),
+        Body::Stub | Body::Loading => vec![Note::info("Loading the output…")],
+        Body::Failed(why) => vec![
+            Note::error("The output could not be read. Close the row and open it again to try again."),
+            Note::info(copy::sentence(why).into_owned()),
+        ],
+    }
 }
 
 fn has_command_well(block: &Block) -> bool {
@@ -2106,5 +2128,18 @@ mod tests {
         v.set_thinking_default(true);
         v.set_thinking_default(false);
         assert_eq!(keys(&v, &st)[0].expanded(), Some(false));
+    }
+
+    #[test]
+    fn a_failed_read_of_an_output_says_it_in_plain_words_then_why_and_how_to_try_again() {
+        let why = "cannot read the session: the session has no result of b2 at e-b2";
+        let notes = body_notes(&Body::Failed(why.into()));
+        let [first, second] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!(first.is_error() && !second.is_error(), "{notes:?}");
+        assert!(first.text.starts_with("The output could not be read."), "{}", first.text);
+        assert!(first.text.contains("open it again"), "{}", first.text);
+        assert!(!first.text.contains("e-b2"), "the internal ids are the secondary line: {}", first.text);
+        assert_eq!(second.text, "Cannot read the session: the session has no result of b2 at e-b2");
+        assert!(body_notes(&Body::Held).is_empty());
     }
 }

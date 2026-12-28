@@ -127,6 +127,7 @@ async fn serve(link: Link, input: &mut UnboundedReceiver<SessionIn>, out: &Unbou
             attend: false,
             host_only: true,
             history: mu_base::wire::History::All,
+            deferred_tools: false,
         };
         let why = match connect(&link, &notice_tx, &who, join).await {
             Ok((mut conn, info)) => {
