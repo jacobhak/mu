@@ -254,7 +254,7 @@ private final class PresentedReportBody: UIStackView {
                 for block in Markdown.parts(markdown) {
                     switch block {
                     case .text(let value): addArrangedSubview(prose(textView(value)))
-                    case .table(let rows): addArrangedSubview(MarkdownGrid(rows, makeCell: textView))
+                    case .table(let rows): addArrangedSubview(MarkdownTableBox(MarkdownGrid(rows, makeCell: textView), readingColumn: preview))
                     case .diagram(let source): addArrangedSubview(DiagramBlockView(source: source))
                     }
                 }

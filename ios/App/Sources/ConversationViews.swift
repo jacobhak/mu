@@ -72,7 +72,9 @@ private enum MessageTextViewPool {
 
 final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     private(set) var cells: [UITextView] = []
+    private var cellConstraints: [NSLayoutConstraint] = []
     let columnCount: Int
+    let preferredWidth: CGFloat
     var onSelectionLayout: (() -> Void)?
     var restoredOffset: CGFloat?
     var onScroll: ((CGFloat) -> Void)?
@@ -81,6 +83,29 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
         let _metric = ScrollMetrics.begin("MarkdownGrid.init")
         defer { _metric.end() }
         columnCount = rows[0].count
+        let minLimit = UIFontMetrics.default.scaledValue(for: 210)
+        let expandedLimit = UIFontMetrics.default.scaledValue(for: 260)
+        let naturalWidths = rows[0].indices.map { column in
+            rows.reduce(CGFloat(64)) { max($0, ceil($1[column].size().width) + 26) }
+        }
+        let minWidths = naturalWidths.map { min(minLimit, $0) }
+        let expandedWidths = naturalWidths.map { min(expandedLimit, $0) }
+        let gaps = CGFloat(max(0, naturalWidths.count - 1))
+        let minTotal = minWidths.reduce(0, +) + gaps
+        let naturalTotal = naturalWidths.reduce(0, +) + gaps
+        let expandedTotal = expandedWidths.reduce(0, +) + gaps
+        let preferredWidth = max(expandedTotal, min(naturalTotal, TranscriptLayout.maxWidth))
+        self.preferredWidth = preferredWidth
+        let displayWidths: [CGFloat]
+        if expandedTotal >= preferredWidth {
+            displayWidths = expandedWidths
+        } else {
+            let extra = preferredWidth - expandedTotal
+            let excess = zip(naturalWidths, expandedWidths).map { max(0, $0 - $1) }
+            let totalExcess = excess.reduce(0, +)
+            displayWidths = zip(expandedWidths, excess).map { $0 + extra * ($1 / totalExcess) }
+        }
+        let displayTotal = displayWidths.reduce(0, +)
         super.init(frame: .zero)
         delegate = self
         showsVerticalScrollIndicator = false
@@ -98,15 +123,9 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
             grid.trailingAnchor.constraint(equalTo: contentLayoutGuide.trailingAnchor),
             grid.heightAnchor.constraint(equalTo: frameLayoutGuide.heightAnchor),
         ])
-        let limit = UIFontMetrics.default.scaledValue(for: 210)
-        let widths = rows[0].indices.map { column in
-            min(limit, rows.reduce(CGFloat(64)) { max($0, ceil($1[column].size().width) + 26) })
-        }
-        let total = widths.reduce(0, +)
-        let gaps = CGFloat(widths.count - 1) * grid.spacing
         let fit = grid.widthAnchor.constraint(equalTo: frameLayoutGuide.widthAnchor)
         fit.priority = UILayoutPriority(999)
-        NSLayoutConstraint.activate([grid.widthAnchor.constraint(greaterThanOrEqualToConstant: total + gaps), fit])
+        NSLayoutConstraint.activate([grid.widthAnchor.constraint(greaterThanOrEqualToConstant: minTotal), fit])
         for (index, row) in rows.enumerated() {
             let line = UIStackView()
             line.spacing = 1
@@ -116,9 +135,14 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
                 cell.backgroundColor = if let palette { (index == 0 ? palette.surface : palette.background).color }
                     else { index == 0 ? .themeSurface : .themeBackground }
                 line.addArrangedSubview(cell)
-                if column < widths.count - 1 {
-                    let share = widths[column] / total
-                    cell.widthAnchor.constraint(equalTo: line.widthAnchor, multiplier: share, constant: -gaps * share).isActive = true
+                let minWidthConstraint = cell.widthAnchor.constraint(greaterThanOrEqualToConstant: minWidths[column])
+                minWidthConstraint.isActive = true
+                cellConstraints.append(minWidthConstraint)
+                if column < displayWidths.count - 1 {
+                    let share = displayWidths[column] / displayTotal
+                    let proportional = cell.widthAnchor.constraint(equalTo: line.widthAnchor, multiplier: share, constant: -gaps * share)
+                    proportional.priority = UILayoutPriority(999)
+                    proportional.isActive = true
                 }
                 cells.append(cell)
             }
@@ -141,6 +165,8 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
     }
 
     func recycleCells() {
+        NSLayoutConstraint.deactivate(cellConstraints)
+        cellConstraints.removeAll()
         for cell in cells { MessageTextViewPool.recycle(cell) }
         cells.removeAll()
     }
@@ -157,6 +183,49 @@ final class MarkdownGrid: UIScrollView, UIScrollViewDelegate {
         }
         return nil
     }
+}
+
+/// Sizes a `MarkdownGrid` to its content width, left-aligned in the reading column when narrow
+/// and centered when its columns genuinely need more than `TranscriptLayout.maxWidth`.
+final class MarkdownTableBox: UIView {
+    let grid: MarkdownGrid
+
+    init(_ grid: MarkdownGrid, readingColumn: Bool = false) {
+        self.grid = grid
+        super.init(frame: .zero)
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(grid)
+        let target = grid.widthAnchor.constraint(equalToConstant: grid.preferredWidth)
+        target.priority = UILayoutPriority(999)
+        var constraints = [
+            grid.topAnchor.constraint(equalTo: topAnchor),
+            grid.bottomAnchor.constraint(equalTo: bottomAnchor),
+            grid.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
+            grid.widthAnchor.constraint(lessThanOrEqualToConstant: grid.preferredWidth),
+            target,
+        ]
+        if readingColumn && grid.preferredWidth > TranscriptLayout.maxWidth {
+            constraints.append(grid.centerXAnchor.constraint(equalTo: centerXAnchor))
+        } else if readingColumn {
+            let guide = UILayoutGuide()
+            addLayoutGuide(guide)
+            let fill = guide.widthAnchor.constraint(equalTo: widthAnchor)
+            fill.priority = UILayoutPriority(999)
+            constraints.append(contentsOf: [
+                guide.centerXAnchor.constraint(equalTo: centerXAnchor),
+                guide.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
+                guide.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
+                fill,
+                grid.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+                grid.widthAnchor.constraint(lessThanOrEqualTo: guide.widthAnchor),
+            ])
+        } else {
+            constraints.append(grid.leadingAnchor.constraint(equalTo: leadingAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 }
 
 final class TranscriptImageButton: UIButton {
@@ -199,7 +268,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     var currentMatchRect: CGRect? {
         for block in [body] + extraBlocks {
             if let text = block as? UITextView, let rect = FindMark.rect(in: text, relativeTo: self) { return rect }
-            if let grid = block as? MarkdownGrid, let rect = grid.revealMatch(relativeTo: self) { return rect }
+            if let box = block as? MarkdownTableBox,
+               let rect = box.grid.revealMatch(relativeTo: self) { return rect }
         }
         return nil
     }
@@ -490,9 +560,9 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             return view
         }
         func recycleBlock(_ block: UIView) {
-            if let grid = block as? MarkdownGrid {
-                grid.recycleCells()
-                grid.removeFromSuperview()
+            if let box = block as? MarkdownTableBox {
+                box.grid.recycleCells()
+                box.removeFromSuperview()
             } else if let text = block as? UITextView {
                 MessageTextViewPool.recycle(text)
             } else {
@@ -520,8 +590,8 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         // Rebind scroll closures on retained tables in case the row's key changed during streaming.
         for index in 0..<common {
             let extraIdx = nextBodyUsesPart0 ? index - 1 : index
-            if extraIdx >= 0, extraIdx < extraBlocks.count, let grid = extraBlocks[extraIdx] as? MarkdownGrid {
-                grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
+            if extraIdx >= 0, extraIdx < extraBlocks.count, let box = extraBlocks[extraIdx] as? MarkdownTableBox {
+                box.grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
             }
         }
         let tailExtraIdx = nextBodyUsesPart0 ? common - 1 : common
@@ -558,7 +628,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
                 grid.restoredOffset = tableOffsets[index]
                 grid.onSelectionLayout = { [weak column] in column?.refreshSelection() }
                 grid.onScroll = { [onTableScroll] in onTableScroll?(index, $0) }
-                block = grid
+                block = MarkdownTableBox(grid, readingColumn: true)
             case .diagram(let source):
                 block = DiagramBlockView(source: source)
             }
@@ -568,8 +638,10 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         renderedParts = parts
         renderedMeta = meta
         bodyUsesPart0 = nextBodyUsesPart0
-        column.selectAcrossBlocks([body] + extraBlocks)
-        let wide = !row.images.isEmpty || extraBlocks.contains { $0 is MarkdownGrid }
+        column.selectAcrossBlocks([body] + extraBlocks.map { ($0 as? MarkdownTableBox)?.grid ?? $0 })
+        let wide = !row.images.isEmpty || extraBlocks.contains {
+            ($0 as? MarkdownTableBox).map { $0.grid.preferredWidth > TranscriptLayout.maxWidth } ?? false
+        }
         proseWidth.isActive = !wide
         leading.isActive = !wide && !prompt
         trailing.isActive = !wide
@@ -581,7 +653,7 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
             ]
             for block in column.arrangedSubviews where !imageButtons.contains(where: { $0 === block }) {
                 let fill = block.widthAnchor.constraint(equalTo: column.widthAnchor)
-                if !(block is MarkdownGrid) {
+                if !(block is MarkdownTableBox) {
                     fill.priority = UILayoutPriority(999)
                     wideConstraints.append(block.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth))
                 }
@@ -1640,7 +1712,7 @@ final class RequestDock: UIView {
             for part in Markdown.parts(text) {
                 switch part {
                 case .text(let value): stack.addArrangedSubview(richText(value))
-                case .table(let rows): stack.addArrangedSubview(MarkdownGrid(rows, makeCell: richText))
+                case .table(let rows): stack.addArrangedSubview(MarkdownTableBox(MarkdownGrid(rows, makeCell: richText)))
                 case .diagram(let source): stack.addArrangedSubview(DiagramBlockView(source: source))
                 }
             }
@@ -1672,7 +1744,7 @@ final class RequestDock: UIView {
                 case .text(let value):
                     stack.addArrangedSubview(richText(value))
                 case .table(let rows):
-                    stack.addArrangedSubview(MarkdownGrid(rows, makeCell: richText))
+                    stack.addArrangedSubview(MarkdownTableBox(MarkdownGrid(rows, makeCell: richText)))
                 case .diagram(let source):
                     stack.addArrangedSubview(DiagramBlockView(source: source))
                 }
