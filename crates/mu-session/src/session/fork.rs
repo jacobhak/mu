@@ -50,8 +50,8 @@ fn copy_pastes(local: &Path, src: &Path, dst: &Path, names: HashSet<String>) -> 
     Ok(())
 }
 
-/// Copies the active chain and its referenced pastes into a new session for `cwd` and returns its
-/// session file's path. The new file is closed and unlocked. Nothing is left behind on failure.
+/// Copies the active chain (without context-limit settings) and its referenced pastes into a new
+/// session for `cwd`. Returns the closed, unlocked file's path. Nothing is left behind on failure.
 pub fn fork(src: &Path, cwd: &Path) -> Result<PathBuf> {
     let chain = chain_lines(src)?;
     if chain.is_empty() {
@@ -66,11 +66,19 @@ pub fn fork(src: &Path, cwd: &Path) -> Result<PathBuf> {
         let mut rd = BufReader::new(File::open(src).with_context(|| format!("read {}", src.display()))?);
         let mut line = Vec::new();
         let mut pastes = HashSet::new();
-        for (id, parent, offset) in &chain {
-            rd.seek(SeekFrom::Start(*offset))?;
+        for e in chain {
+            rd.seek(SeekFrom::Start(e.offset))?;
             line.clear();
             rd.read_until(b'\n', &mut line)?;
-            out.copy_entry(&line, id, parent.as_deref()).with_context(|| format!("write {}", path.display()))?;
+            if e.context_limit {
+                // Keep the chain node so messages and rewinds still refer to the same IDs.
+                let mut entry: serde_json::Value = serde_json::from_slice(&line)?;
+                entry["customType"] = "fork_omitted".into();
+                entry["data"] = serde_json::Value::Null;
+                line.clear();
+                serde_json::to_writer(&mut line, &entry)?;
+            }
+            out.copy_entry(&line, &e.id, e.parent.as_deref()).with_context(|| format!("write {}", path.display()))?;
             pastes.extend(paste_names(&line).map(str::to_owned));
         }
         copy_pastes(&local, src, &fork_local, pastes)
@@ -136,6 +144,34 @@ mod tests {
         f.message(&Message::user("only in the fork"));
         assert_eq!(texts(&forked), ["one", "two again", "only in the fork"]);
         assert_eq!(texts(&src), ["one", "two again"]);
+    }
+
+    #[test]
+    fn a_fork_does_not_inherit_context_limits_even_after_rewind() {
+        home();
+        let cwd = Path::new("/opt/fork-context-limit");
+        let mut s = SessionFile::create(cwd, None).unwrap();
+        s.message(&Message::user("one"));
+        s.context_limit_change("a/x", true);
+        s.context_limit_change("b/y", true);
+        let two = s.message(&Message::user("two")).unwrap();
+        s.context_limit_change("a/x", false);
+        s.rewind_after(&two).unwrap();
+
+        let forked = fork(&s.path, cwd).unwrap();
+        let links =
+            |path: &Path| chain_lines(path).unwrap().into_iter().map(|line| (line.id, line.parent)).collect::<Vec<_>>();
+        assert_eq!(links(&forked), links(&s.path));
+        assert_eq!(texts(&forked), ["one", "two"]);
+        assert!(load(&forked).unwrap().max_context_models.is_empty());
+
+        let mut f = SessionFile::open_append(&forked).unwrap();
+        f.rewind_before(&two).unwrap();
+        let loaded = load(&forked).unwrap();
+        assert!(loaded.max_context_models.is_empty());
+        assert!(loaded.warnings.is_empty());
+        assert_eq!(texts(&forked), ["one"]);
+        assert_eq!(load(&s.path).unwrap().max_context_models, HashSet::from(["a/x".into(), "b/y".into()]));
     }
 
     #[test]

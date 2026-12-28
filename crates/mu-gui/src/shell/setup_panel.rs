@@ -275,6 +275,13 @@ impl Shell {
                         });
                     }
                 }
+                Act::SetContextLimit(max) => {
+                    if let Some(v) = view {
+                        v.update(cx, |s, _| {
+                            s.command(Command::SetContextLimit(max));
+                        });
+                    }
+                }
                 Act::RefreshCommands => {
                     if let Some(v) = view {
                         v.update(cx, |s, cx| {

@@ -7,7 +7,7 @@ use mu_base::tool::ToolOutput;
 use mu_base::usage_line::{UsageItems, history_extras};
 use mu_common::time::iso_ms;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -96,6 +96,8 @@ pub struct Loaded {
     pub model_chain: Option<Value>,
     /// The `[experiment] tools` arm a `tool_experiment` entry recorded, e.g. `"shell"`.
     pub tool_arm: Option<String>,
+    /// Model IDs with a maximum-context override on the active branch.
+    pub max_context_models: HashSet<String>,
     /// Problems found (and repaired) while loading.
     pub warnings: Vec<String>,
 }
@@ -162,6 +164,7 @@ struct Index {
     cwd_change: bool,
     model_chain: bool,
     tool_arm: bool,
+    context_limit: bool,
     transcript_extra: bool,
     usage: Option<Box<StoredUsage>>,
 }
@@ -332,6 +335,7 @@ impl Scan {
                 (custom("claude_runtime_v1"), custom("antigravity_runtime_v1"), custom("codex_runtime_v1"));
             let (cwd_change, model_chain) = (custom(super::file::CWD_CHANGE), custom("model_chain"));
             let tool_arm = custom(super::file::TOOL_ARM);
+            let context_limit = custom(super::file::CONTEXT_LIMIT);
             let transcript_extra = custom("muTiming") || custom("muTurnError") || custom("muRequestNote");
             self.by_id.insert(id.clone(), self.index.len());
             self.last = Some(self.index.len());
@@ -349,6 +353,7 @@ impl Scan {
                 cwd_change,
                 model_chain,
                 tool_arm,
+                context_limit,
                 transcript_extra,
                 usage,
             });
@@ -401,14 +406,21 @@ impl Scan {
     }
 }
 
-/// The active chain as `(id, parent id, line offset)`, root first: what a fork copies.
-pub(super) fn chain_lines(path: &Path) -> Result<Vec<(String, Option<String>, u64)>> {
+pub(super) struct ChainLine {
+    pub id: String,
+    pub parent: Option<String>,
+    pub offset: u64,
+    pub context_limit: bool,
+}
+
+/// The active chain, root first: what a fork copies.
+pub(super) fn chain_lines(path: &Path) -> Result<Vec<ChainLine>> {
     let s = scan(path)?;
     Ok(s.chain()
         .into_iter()
         .map(|i| {
             let e = &s.index[i];
-            (e.id.clone(), e.parent.clone(), e.offset)
+            ChainLine { id: e.id.clone(), parent: e.parent.clone(), offset: e.offset, context_limit: e.context_limit }
         })
         .collect())
 }
@@ -759,6 +771,7 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                     || e.cwd_change
                     || e.model_chain
                     || e.tool_arm
+                    || e.context_limit
             }
             _ => false,
         };
@@ -832,6 +845,14 @@ pub(super) fn parse(path: &Path) -> Result<Parsed> {
                     loaded.codex_runtime = Some(data);
                 } else if e.tool_arm {
                     loaded.tool_arm = data["arm"].as_str().map(String::from);
+                } else if e.context_limit {
+                    if let Some(model) = data["model"].as_str() {
+                        if data["max"] == true {
+                            loaded.max_context_models.insert(model.into());
+                        } else {
+                            loaded.max_context_models.remove(model);
+                        }
+                    }
                 } else if e.cwd_change {
                     loaded.cwd = data["cwd"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
                 } else if let (Some(p), Some(c)) = (data["plugin"].as_str(), data["context"].as_str()) {

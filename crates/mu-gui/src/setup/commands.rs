@@ -108,6 +108,7 @@ impl Setup {
             "context" => match context_cmd::parse(arg) {
                 Ok(ContextCmd::Help) => vec![Act::Say(context_cmd::USAGE.into())],
                 Ok(ContextCmd::List) => self.ask(Pending::ContextList, CONTEXT_LIST, json!(null)),
+                Ok(ContextCmd::Limit(max)) => vec![Act::SetContextLimit(max)],
                 Ok(ContextCmd::Trust(dir)) => match dir.map(|d| self.context_dir(&d)).transpose() {
                     Ok(dir) => self.ask(Pending::ContextTrust, CONTEXT_TRUST, json!(dir.map(|d| vec![d]))),
                     Err(e) => self.fail(e),
@@ -228,6 +229,12 @@ mod tests {
 
         let acts = s.start_command("context", "frob", None, cwd);
         assert!(matches!(acts.as_slice(), [Act::Fail(_)]));
+        for (arg, max) in [("limit max", true), ("limit reset", false)] {
+            let acts = s.start_command("context", arg, Some("remote".into()), cwd);
+            assert!(matches!(acts.as_slice(), [Act::SetContextLimit(m)] if *m == max), "{arg}: {acts:?}");
+        }
+        let acts = s.start_command("context", "limit", None, cwd);
+        assert!(matches!(acts.as_slice(), [Act::Fail(_)]), "{acts:?}");
 
         let acts = s.start_command("context", "trust ~/notes", Some("remote".into()), cwd);
         assert!(matches!(acts.as_slice(), [Act::Fail(t)] if t.contains("full path")), "{acts:?}");

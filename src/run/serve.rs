@@ -75,6 +75,8 @@ pub struct Init {
     pub notify: MuNotify,
     /// The model selector that could not be resolved while the state was locked: set once it is open.
     pub deferred_model: Option<String>,
+    /// `--context-limit`, sent after `deferred_model`.
+    pub deferred_context_limit: Option<bool>,
 }
 
 /// Agent and UI channels for a terminal-hosted session.
@@ -201,6 +203,7 @@ struct Server {
     sealed: bool,
     locked: bool,
     deferred_model: Option<String>,
+    deferred_context_limit: Option<bool>,
     /// Connections that cannot present a particular request. Zero is the hosting terminal.
     declined: HashMap<u64, HashSet<u64>>,
     /// The request the agent was last told waits for the user.
@@ -313,6 +316,7 @@ impl Server {
             sealed: false,
             locked: false,
             deferred_model: None,
+            deferred_context_limit: None,
             declined: HashMap::new(),
             asking: None,
         }
@@ -450,6 +454,9 @@ impl Server {
                 self.notify_event(NotifyKind::Locked, "locked: attach to unlock");
             } else if let Some(model) = self.deferred_model.take() {
                 let _ = self.cmd.send(Command::SetModel(model));
+                if let Some(max) = self.deferred_context_limit.take() {
+                    let _ = self.cmd.send(Command::SetContextLimit(max));
+                }
             }
         }
         let waiting = self.catchup.waiting();
@@ -1502,11 +1509,13 @@ async fn connection(id: u64, stream: UnixStream, inbox: UnboundedSender<Inbox>) 
 }
 
 pub async fn run(init: Init) -> i32 {
-    let Init { host, providers, cmd, mut ev, mut notices, resumed, config, notify, deferred_model } = init;
+    let Init { host, providers, cmd, mut ev, mut notices, resumed, config, notify, .. } = init;
+    let (deferred_model, deferred_context_limit) = (init.deferred_model, init.deferred_context_limit);
     let mut server = Server::new(host, cmd, config, notify);
     server.last_cfg = providers.as_ref().map(|p| p.cfg());
     server.providers = providers;
     server.deferred_model = deferred_model;
+    server.deferred_context_limit = deferred_context_limit;
     server.sealed = mu_common::sealed::is_initialised(&paths::profile_home());
     // Before the socket exists: whoever reads the first line may signal at once.
     let (mut term, mut hup, mut int) = {

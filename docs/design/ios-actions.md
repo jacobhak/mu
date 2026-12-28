@@ -247,7 +247,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | /web /dependencies | SessionViewController.openAlias | Open Web Search or Dependencies directly in Settings. |
 | setup.Dependencies | SettingsDependencies.makeDependenciesSettings | Check dependencies, review host plans and confirm installs, activation or removal. |
 | /mcp | SessionViewController.openAlias | Open MCP Servers directly in Settings. |
-| /context | ContextInspection.presentContextInspection | Inspect blocked imports and trusted directories; confirm grants and revocations. |
+| /context | ContextInspection.presentContextInspection | Inspect blocked imports and trusted directories; confirm grants and revocations. The composer sends [`/context limit`](../usage.md#context-limit) to the agent instead of opening the sheet. |
 | /roles /modelset | SessionViewController.openAlias | Open separate model roles and model sets pages directly. |
 | settings.Models | SettingsModels.makeModelsSettings | Manage the profile's roles, fallbacks and model sets without opening a session. |
 | /theme | excluded | Open Appearance from Settings rather than invoking a slash command. |

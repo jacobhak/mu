@@ -488,6 +488,7 @@ fn classify_wire_command(cmd: &Command) -> &'static str {
         | Command::SetCwd(_)
         | Command::NewSession
         | Command::Compact(_)
+        | Command::SetContextLimit(_)
         | Command::Mode { .. }
         | Command::ExitMode
         | Command::Resume(_)

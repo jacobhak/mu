@@ -108,6 +108,8 @@ pub struct AppInit {
     pub notice_rx: UnboundedReceiver<String>,
     pub cwd: PathBuf,
     pub pick_session: bool,
+    /// `--context-limit` for the session selected at startup.
+    pub pick_context_limit: Option<bool>,
     /// A dormant session to show for reading; the first message claims it.
     pub view: Option<PathBuf>,
     pub theme: mu_base::config::MuTheme,
@@ -178,6 +180,8 @@ struct App {
     cold_reads: u64,
     /// The start-up picker is open: `mu --resume` takes the session it picks.
     startup_pick: bool,
+    /// Consumed once, after resume or when launching a local `mu take`.
+    pick_context_limit: Option<bool>,
     /// The first Ctrl-C was pressed: the next one exits, whatever the screen holds.
     ctrl_c_armed: bool,
     /// Copies of host files made by `/open`, removed when mu exits.
@@ -326,6 +330,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
         mut notice_rx,
         cwd,
         pick_session,
+        pick_context_limit,
         view,
         theme,
         keys,
@@ -444,6 +449,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
         cold: None,
         cold_reads: 0,
         startup_pick: false,
+        pick_context_limit,
         ctrl_c_armed: false,
         opened: Default::default(),
         forwards: Default::default(),

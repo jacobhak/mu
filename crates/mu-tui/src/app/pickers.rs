@@ -932,6 +932,21 @@ mod session_tests {
     }
 
     #[test]
+    fn the_start_up_picks_context_limit_follows_its_resume_once() {
+        let cwd = fresh_dir();
+        let path = session_file(&cwd, "free", &cwd, "hi", 0.0);
+        let (mut app, _rx, mut cmds) = app_with(false, cwd);
+        app.startup_pick = true;
+        app.pick_context_limit = Some(true);
+        app.on_overlay_event(OverlayEvent::Resume(path.clone()));
+        assert!(matches!(cmds.try_recv(), Ok(Command::Resume(p)) if p == path));
+        assert!(matches!(cmds.try_recv(), Ok(Command::SetContextLimit(true))));
+        app.resume(path);
+        assert!(matches!(cmds.try_recv(), Ok(Command::Resume(_))));
+        assert!(cmds.try_recv().is_err());
+    }
+
+    #[test]
     fn the_exit_hint_asks_the_host_whether_the_session_file_exists() {
         for deferred in [false, true] {
             let cwd = fresh_dir();

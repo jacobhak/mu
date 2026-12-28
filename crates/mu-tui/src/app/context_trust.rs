@@ -1,5 +1,4 @@
-//! `/context`: the directories context files may `@`-import from, and the offer to trust one when an
-//! import was refused. The list is kept by the host (`host::context`).
+//! `/context`: per-session context limits and host-managed `@`-import trust.
 
 use super::*;
 use crate::host::context::{self as hctx, RefusedImport, Trusted, dirs_of};
@@ -13,6 +12,8 @@ impl App {
             Err(e) => self.error(&e),
             Ok(ContextCmd::Help) => self.notice(context_cmd::USAGE),
             Ok(ContextCmd::List) => self.context_list(),
+            Ok(ContextCmd::Limit(_)) if self.cold.is_some() => self.notice(super::cold::NEEDS_OPEN),
+            Ok(ContextCmd::Limit(max)) => self.send(Command::SetContextLimit(max)),
             Ok(ContextCmd::Trust(dir)) => {
                 let dirs = dir.map(|d| {
                     vec![mu_common::paths::expand_tilde(&d, &paths::home()).unwrap_or_else(|| self.cwd.join(d))]

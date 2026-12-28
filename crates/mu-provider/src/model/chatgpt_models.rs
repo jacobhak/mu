@@ -19,6 +19,8 @@ pub struct Listed {
     pub slug: String,
     pub name: String,
     pub context_window: Option<u32>,
+    /// The opt-in ceiling, or the listed default window. A cached row without it is incomplete.
+    pub max_context_window: Option<u32>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -66,7 +68,7 @@ pub fn cached(subject: &str) -> Vec<Listed> {
 }
 
 fn complete(rows: &[Listed]) -> bool {
-    !rows.is_empty() && rows.iter().all(|m| matches!(m.context_window, Some(1..)))
+    !rows.is_empty() && rows.iter().all(|m| matches!(m.context_window, Some(1..)) && m.max_context_window.is_some())
 }
 
 /// Only complete lists qualify for the daily refresh interval.
@@ -91,10 +93,11 @@ pub fn parse(body: &str) -> Vec<Listed> {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .map_or_else(|| slug.clone(), str::to_string);
+                    let window = |k: &str| m[k].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
                     // max_context_window is an opt-in ceiling, not the account's default.
-                    let context_window =
-                        m["context_window"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
-                    Some(Listed { slug, name, context_window })
+                    let context_window = window("context_window");
+                    let max_context_window = window("max_context_window").or(context_window);
+                    Some(Listed { slug, name, context_window, max_context_window })
                 })
                 .collect()
         })
@@ -168,7 +171,7 @@ mod tests {
     use super::*;
 
     const BODY: &str = r#"{"models":[
-      {"slug":"gpt-6.1-sol","display_name":"GPT-6.1 Sol","visibility":"list","context_window":400000},
+      {"slug":"gpt-6.1-sol","display_name":"GPT-6.1 Sol","visibility":"list","context_window":400000,"max_context_window":900000},
       {"slug":"internal-eval","display_name":"Eval","visibility":"hide"},
       {"slug":"gpt-6-mini","visibility":"list"},
       {"display_name":"no slug","visibility":"list"}]}"#;
@@ -179,8 +182,18 @@ mod tests {
         assert_eq!(
             v,
             vec![
-                Listed { slug: "gpt-6.1-sol".into(), name: "GPT-6.1 Sol".into(), context_window: Some(400_000) },
-                Listed { slug: "gpt-6-mini".into(), name: "gpt-6-mini".into(), context_window: None },
+                Listed {
+                    slug: "gpt-6.1-sol".into(),
+                    name: "GPT-6.1 Sol".into(),
+                    context_window: Some(400_000),
+                    max_context_window: Some(900_000),
+                },
+                Listed {
+                    slug: "gpt-6-mini".into(),
+                    name: "gpt-6-mini".into(),
+                    context_window: None,
+                    max_context_window: None,
+                },
             ]
         );
         assert!(parse("not json").is_empty() && parse("{}").is_empty());
@@ -199,8 +212,11 @@ mod tests {
         assert!(!stale(a), "a partial response backs off instead of polling on every start");
         assert_eq!(cached(a).len(), 2);
         let full = parse(r#"{"models":[{"slug":"astra","visibility":"list","context_window":272000}]}"#);
-        assert!(update(|f| f.record(key(a), full)));
+        assert!(update(|f| f.record(key(a), full.clone())));
         assert!(!stale(a) && stale(b));
+        let old = full.into_iter().map(|m| Listed { max_context_window: None, ..m }).collect();
+        assert!(update(|f| _ = f.models.insert(key(a), old)));
+        assert!(stale(a));
         let text = std::fs::read_to_string(mu_common::paths::profile_home().join("chatgpt-models.json")).unwrap();
         assert!(!text.contains(a), "the file names no account");
     }

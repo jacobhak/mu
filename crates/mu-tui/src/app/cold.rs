@@ -225,6 +225,9 @@ impl App {
         }
         self.cold = None;
         self.send(Command::Resume(path));
+        if let Some(max) = self.pick_context_limit.take() {
+            self.send(Command::SetContextLimit(max));
+        }
         if cold {
             self.deliver_scheduled();
         }
@@ -385,6 +388,22 @@ mod tests {
         let Command::Claim(call) = c else { panic!("not a claim") };
         assert!(commands.try_recv().is_err());
         *call
+    }
+
+    #[test]
+    fn a_context_limit_is_sent_to_the_session_on_screen_only() {
+        let (mut app, _calls, mut commands, _rx) = reading();
+        app.slash("context limit max");
+        assert!(commands.try_recv().is_err(), "the agent holds another session");
+        assert!(transcript_text(&app).contains(NEEDS_OPEN));
+        app.cold = None;
+        app.agent.running = true;
+        app.slash("context limit max");
+        assert!(matches!(commands.try_recv(), Ok(Command::SetContextLimit(true))));
+        app.slash("context limit reset");
+        assert!(matches!(commands.try_recv(), Ok(Command::SetContextLimit(false))));
+        app.slash("context limit 200000");
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

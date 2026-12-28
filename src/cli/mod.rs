@@ -62,6 +62,10 @@ pub struct Cli {
     /// Tool permissions: `ask`, `edits` or `yolo` (default: the config's mode).
     #[arg(long, global = true, value_parser = clap::builder::PossibleValuesParser::new(mu_base::permissions::PermissionMode::NAMES))]
     pub permissions: Option<String>,
+    /// Context limit of the session's model: `max` uses the largest window its provider advertises instead of
+    /// the configured one and the compaction thresholds, `reset` goes back. Kept in the session for that model.
+    #[arg(long, global = true, value_name = "max|reset", value_parser = ["max", "reset"])]
+    pub context_limit: Option<String>,
     /// Resume the latest session for this directory.
     #[arg(short = 'c', long = "continue")]
     pub continue_latest: bool,
@@ -99,7 +103,11 @@ pub struct Cli {
     pub output_schema_mode: Option<SchemaMode>,
     /// Run the UI as a client of the `mu agent` that this shell command's stdin and stdout reach, for example
     /// `ssh host mu attach --stdio ID`. The command is run again when it drops. See docs/remote.md.
-    #[arg(long, value_name = "COMMAND", conflicts_with_all = ["resume", "continue_latest", "print", "headless", "acp"])]
+    #[arg(
+        long,
+        value_name = "COMMAND",
+        conflicts_with_all = ["resume", "continue_latest", "print", "headless", "acp", "context_limit"]
+    )]
     pub attach: Option<String>,
     /// With `--attach`: the SSH ed25519 private key that unlocks a sealed agent (default ~/.ssh/id_ed25519).
     #[arg(long, value_name = "PATH", requires = "attach")]
@@ -379,6 +387,25 @@ mod tests {
         assert!(Cli::try_parse_from(["mu", "--state-key", "/k"]).is_err(), "a key needs --attach");
         assert!(Cli::try_parse_from(["mu", "--attach", "x", "-c"]).is_err());
         assert!(Cli::try_parse_from(["mu", "--attach", "x", "-p", "hi"]).is_err());
+    }
+
+    #[test]
+    fn context_limit_is_max_or_reset_for_any_run_that_owns_its_session() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["mu"].iter().chain(args));
+        for args in [
+            &["--context-limit", "max"][..],
+            &["-p", "hi", "--context-limit", "reset"],
+            &["--headless", "--context-limit", "max"],
+            &["--resume", "abc", "--context-limit", "max"],
+            &["--acp", "--context-limit", "max"],
+            &["agent", "--context-limit", "max"],
+            &["session", "open", "abc", "--context-limit", "max"],
+        ] {
+            assert!(parse(args).is_ok_and(|c| c.context_limit.is_some()), "{args:?}");
+        }
+        assert!(parse(&["--context-limit", "200000"]).is_err());
+        assert!(parse(&["--context-limit"]).is_err());
+        assert!(parse(&["--attach", "x", "--context-limit", "max"]).is_err());
     }
 
     #[test]

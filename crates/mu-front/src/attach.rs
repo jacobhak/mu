@@ -477,6 +477,11 @@ impl Outbox {
 
     fn send(&mut self, c: Command, conn: &Conn, w: &Wires) -> bool {
         let c = match c {
+            Command::SetContextLimit(_) if conn.wire < mu_base::wire::CONTEXT_LIMIT_WIRE => {
+                let notice = "Update and restart the host agent to use /context limit";
+                let _ = w.events.send(AgentEvent::Notice(notice.into()));
+                return true;
+            }
             Command::Handoff if conn.wire < mu_base::wire::HANDOFF_WIRE => {
                 let notice = "Update and restart the host agent to use /handoff --local";
                 let _ = w.events.send(AgentEvent::Notice(notice.into()));

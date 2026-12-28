@@ -1,4 +1,4 @@
-//! Parsing for `/context`: the directories context files may `@`-import from. Pure: no I/O.
+//! Parsing for `/context`: session limits and trusted import directories.
 
 use crate::mcp::cmd::split_words;
 
@@ -8,6 +8,7 @@ pub enum ContextCmd {
     /// A directory, or `None` for the directories of the imports refused now.
     Trust(Option<String>),
     Untrust(String),
+    Limit(bool),
     Help,
 }
 
@@ -16,6 +17,8 @@ pub const USAGE: &str = "\
 /context trust [DIR]          trust DIR (everything under it, symlinks resolved); without one, the
                               directories of the @-imports refused now
 /context untrust DIR          stop trusting DIR
+/context limit max            use this model's full window in this session
+/context limit reset          restore configured limits for this model
 /context help                 show this help
 / and your home directory (or a directory that contains it) cannot be trusted.";
 
@@ -25,6 +28,9 @@ pub fn parse(arg: &str) -> Result<ContextCmd, String> {
     match (sub.as_str(), rest) {
         ("list" | "ls", []) => Ok(ContextCmd::List),
         ("help" | "-h" | "--help" | "?", []) => Ok(ContextCmd::Help),
+        ("limit", [value]) if value == "max" => Ok(ContextCmd::Limit(true)),
+        ("limit", [value]) if value == "reset" => Ok(ContextCmd::Limit(false)),
+        ("limit", _) => Err("usage: /context limit max|reset".into()),
         ("trust", []) => Ok(ContextCmd::Trust(None)),
         ("trust", [dir]) => Ok(ContextCmd::Trust(Some(dir.clone()))),
         ("untrust", [dir]) => Ok(ContextCmd::Untrust(dir.clone())),
@@ -48,6 +54,11 @@ mod tests {
         assert_eq!(p(""), Ok(ContextCmd::List));
         assert_eq!(p("list"), Ok(ContextCmd::List));
         assert_eq!(p("help"), Ok(ContextCmd::Help));
+        assert_eq!(p("limit max"), Ok(ContextCmd::Limit(true)));
+        assert_eq!(p("limit reset"), Ok(ContextCmd::Limit(false)));
+        for bad in ["limit", "limit 270000", "limit max extra"] {
+            assert_eq!(p(bad), Err("usage: /context limit max|reset".into()));
+        }
         assert_eq!(p("trust"), Ok(ContextCmd::Trust(None)));
         assert_eq!(p("trust ~/notes"), Ok(ContextCmd::Trust(Some("~/notes".into()))));
         assert_eq!(p("trust '/a b/c'"), Ok(ContextCmd::Trust(Some("/a b/c".into()))));

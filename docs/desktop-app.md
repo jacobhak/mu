@@ -338,6 +338,8 @@ These run in a panel over the session and use the same host calls as the termina
 
 When a context file's `@`-import was refused for lying outside the allowed directories, the app offers at start, once per host and after the other startup offers, **Allow imports from outside the project?** It lists each file and the import refused; **Trust** trusts every directory listed (one button for all of them) and has the agent read its context files again, **Not now** leaves the imports skipped until the next start. `/context` lists the trusted directories, `/context trust [DIR]` trusts `DIR` (without one, the directories of the imports refused now) and `/context untrust DIR` removes one, on the session's host and as in the terminal UI (see [usage](usage.md#trusted-import-directories)); the agent reads its context files again after a change.
 
+Use [`/context limit max` or `/context limit reset`](usage.md#context-limit) in a tile with a running agent. In a draft tile, send a message to start the agent first.
+
 ### Scheduled prompts
 
 `/schedule 10m <prompt>` sends a prompt after a positive duration in a connected session; combined units such as `1h30m` work too. `/schedule` or `/schedule list` lists pending prompts in deadline order, `/schedule cancel N` cancels the numbered entry, and `/schedule cancel` or `/schedule cancel all` cancels all of them. A prompt due during a turn waits until the turn ends rather than interrupting it. Its text is sent literally as a prompt, not interpreted as a slash or shell command. See [Scheduled prompts](schedule.md) for the duration syntax and delivery behaviour.

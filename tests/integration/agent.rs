@@ -268,6 +268,29 @@ fn fixture() -> (mu_testutil::TempDir, mu_testutil::TempDir) {
 }
 
 #[test]
+fn context_limit_flag_and_live_reset_only_change_the_session() {
+    let (home, cwd) = fixture();
+    let profile =
+        format!("[models.'{MODEL}']\ncontext_window = 150000\n[compaction.thresholds]\n'{MODEL}' = 'f125000'\n");
+    std::fs::write(home.join("models.toml"), &profile).unwrap();
+    let mut agent = Agent::start(&home, &cwd, &["--context-limit", "max"]);
+    let mut c = Client::connect(&agent.socket);
+    c.hello();
+    c.until(caught_up);
+    let path = session_file(&home, &agent.session);
+    assert!(mu_session::session::format::load(&path).unwrap().max_context_models.contains(MODEL));
+    c.command(AgentCommand::SetContextLimit(false));
+    let events = c.until(|v| {
+        event_is(v, "Notice") && v["event"]["Event"]["Notice"].as_str().is_some_and(|s| s.contains("Context limit"))
+    });
+    assert!(events.iter().any(|v| v["event"]["Event"]["Status"]["context_window"] == 150000), "{events:?}");
+    c.command(AgentCommand::Exit);
+    assert!(agent.wait_exit().success());
+    assert!(mu_session::session::format::load(&path).unwrap().max_context_models.is_empty());
+    assert_eq!(std::fs::read_to_string(home.join("models.toml")).unwrap(), profile);
+}
+
+#[test]
 fn an_agent_prints_its_socket_and_serves_a_prompt_then_exits_on_exit() {
     let (home, cwd) = fixture();
     let mut agent = Agent::start(&home, &cwd, &[]);
@@ -1091,7 +1114,7 @@ fn contracts_prints_each_version_on_one_line() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"wire\":57,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
+        "{\"wire\":58,\"min_wire\":26,\"agents\":1,\"attach\":1,\"sources\":2,\"helper\":1}\n"
     );
 }
 

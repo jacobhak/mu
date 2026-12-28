@@ -41,6 +41,8 @@ pub enum Command {
     /// Refresh external Git and gateway quota status without a model turn.
     RefreshStatus,
     SetThinking(Thinking),
+    /// For this session's active model: true uses its maximum, false restores configured limits.
+    SetContextLimit(bool),
     CycleThinking,
     /// `/permissions` or `--permissions`: the mode applies to the next tool call.
     SetPermissionMode(PermissionMode),

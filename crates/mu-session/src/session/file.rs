@@ -43,6 +43,9 @@ const MAX_WRITE_FAILURES: u32 = 3;
 /// `customType` of the entry `record_cwd` writes.
 pub const CWD_CHANGE: &str = "cwd_change";
 
+/// `customType` for per-model limits: `{"model": "provider/id", "max": bool}`.
+pub(super) const CONTEXT_LIMIT: &str = "context_limit";
+
 /// `customType` of the entry that records a session's `[experiment] tools` arm: `{"arm": "shell"}`.
 pub const TOOL_ARM: &str = "tool_experiment";
 
@@ -286,8 +289,7 @@ impl SessionFile {
         Some(id)
     }
 
-    /// Appends an existing entry's line unchanged (a fork copies the active chain), so its id and
-    /// parent keep their meaning.
+    /// Appends a copied entry with its original id and parent link.
     pub(crate) fn copy_entry(&mut self, line: &[u8], id: &str, parent: Option<&str>) -> std::io::Result<()> {
         let file = self.file.as_mut().ok_or_else(|| std::io::Error::other("session file is closed"))?;
         file.write_all(line)?;
@@ -369,6 +371,10 @@ impl SessionFile {
     pub fn model_change(&mut self, model: &str) {
         self.append(EntryKind::ModelChange, json!({"model": model}));
     }
+    /// Records a maximum-context override (`true`) or reset (`false`) on the active branch.
+    pub fn context_limit_change(&mut self, model: &str, max: bool) {
+        self.custom(CONTEXT_LIMIT, json!({"model": model, "max": max}));
+    }
     /// `source`: who named the level, absent for a default.
     pub fn thinking_change(&mut self, level: &str, source: Option<&str>) {
         let mut data = json!({"thinkingLevel": level});
@@ -449,6 +455,7 @@ mod tests {
     use crate::session::format::load;
     use crate::session::list::{latest_for, list_recent};
     use mu_testutil::home;
+    use std::collections::HashSet;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mu-test-{name}-{}", uuid::Uuid::new_v4()));
@@ -542,6 +549,39 @@ mod tests {
         assert_eq!(l.mode.unwrap().0, "plan");
         assert_eq!(l.plugin_context.len(), 1);
         assert_eq!(l.plugin_context["memory"], "ctx");
+    }
+
+    #[test]
+    fn a_context_limit_is_kept_per_model_across_compaction_and_resume_in_its_session_only() {
+        home();
+        let cwd = Path::new("/opt/context-limit");
+        let mut s = SessionFile::create(cwd, None).unwrap();
+        s.context_limit_change("a/x", true);
+        s.context_limit_change("b/y", true);
+        s.message(&Message::user("old"));
+        let kept = s.message(&Message::user("kept")).unwrap();
+        s.compaction("SUMMARY", &kept, 100, 10);
+        let path = s.path.clone();
+        drop(s);
+        let mut r = SessionFile::open_append(&path).unwrap();
+        r.model_change("c/z");
+        assert_eq!(load(&path).unwrap().max_context_models, HashSet::from(["a/x".into(), "b/y".into()]));
+        r.context_limit_change("a/x", false);
+        assert_eq!(load(&path).unwrap().max_context_models, HashSet::from(["b/y".into()]));
+        let new = SessionFile::create(cwd, None).unwrap();
+        assert!(load(&new.path).unwrap().max_context_models.is_empty());
+    }
+
+    #[test]
+    fn a_context_limit_follows_the_active_branch() {
+        home();
+        let mut s = SessionFile::create(Path::new("/opt/context-limit-branch"), None).unwrap();
+        s.context_limit_change("a/x", true);
+        let one = s.message(&Message::user("one")).unwrap();
+        s.context_limit_change("a/x", false);
+        s.context_limit_change("b/y", true);
+        s.rewind_after(&one).unwrap();
+        assert_eq!(load(&s.path).unwrap().max_context_models, HashSet::from(["a/x".into()]));
     }
 
     #[test]

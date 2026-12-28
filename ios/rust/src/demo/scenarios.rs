@@ -373,6 +373,7 @@ struct Session {
     mode: Option<String>,
     thinking: String,
     permissions: PermissionMode,
+    context_max: bool,
     log: Vec<Entry>,
     pending: Vec<Pending>,
     queue: VecDeque<Work>,
@@ -438,6 +439,7 @@ impl Session {
             mode: None,
             thinking: "medium".into(),
             permissions: PermissionMode::default(),
+            context_max: false,
             log: Vec::new(),
             pending: Vec::new(),
             queue: VecDeque::new(),
@@ -555,7 +557,7 @@ impl Session {
             session_path: Some(self.path.clone()),
             local_dir: Some(format!("{HOME}/.mu/local/{}", self.id)),
             context_tokens: Some(self.tokens_in.min(150_000)),
-            context_window: 200_000,
+            context_window: self.context_window(),
             cost: self.cost,
             tokens_in: self.tokens_in,
             tokens_out: self.tokens_out,
@@ -563,6 +565,10 @@ impl Session {
             pr_links: self.pr_links(),
             ..Default::default()
         }
+    }
+
+    fn context_window(&self) -> u32 {
+        if self.context_max { 1_000_000 } else { 200_000 }
     }
 
     /// The lines that describe the agent's current state, by key: a connection resends the ones that changed.
@@ -674,6 +680,14 @@ impl Session {
             }
             Command::RefreshStatus => self.notice("Status refreshed"),
             Command::ReloadConfig => self.notice("Configuration reloaded"),
+            Command::SetContextLimit(max) => {
+                self.context_max = max;
+                let (window, id) = (self.context_window(), model_at(self.model).1);
+                let limit = if max { "max" } else { "reset" };
+                // Match the agent's default reserve for large windows.
+                let threshold = window / 100 * 85;
+                self.notice(&format!("Context limit for {id}: {limit} · {window} tokens · compact at {threshold}"));
+            }
             Command::Compact(focus) => {
                 self.push_event(AgentEvent::Compacting);
                 self.notice(&format!("Context compacted{}", focus.map(|f| format!(": {f}")).unwrap_or_default()));

@@ -276,9 +276,31 @@ fn set_model_queues_in_the_inbox_during_a_turn() {
         let mut q = queue(rx, &inbox, events);
         tx.send(Command::SetModel("openai/first".into())).unwrap();
         tx.send(Command::SetModel("openai/second".into())).unwrap();
+        tx.send(Command::SetContextLimit(true)).unwrap();
+        tx.send(Command::SetModel("openai/third".into())).unwrap();
         drive(crate::testing::long_turn(), &mut q).await;
-        assert_eq!(inbox.borrow().model.as_deref(), Some("openai/second"));
+        assert!(matches!(inbox.borrow().model_changes.as_slice(),
+            [ModelChange::Select(second), ModelChange::ContextLimit(true), ModelChange::Select(third)]
+            if second == "openai/second" && third == "openai/third"));
         assert!(q.backlog.is_empty());
+    });
+}
+
+#[test]
+fn context_limit_during_standalone_work_is_saved_before_new_session() {
+    run(async {
+        let (mut a, _events) = crate::testing::agent(vec![]);
+        assert!(a.ensure_session().await);
+        let path = a.session.as_ref().unwrap().path.clone();
+        let id = a.model.model.id.clone();
+        let (tx, rx) = unbounded_channel();
+        let mut q = queue(rx, &a.ports.inbox, a.ports.events.clone());
+        tx.send(Command::SetContextLimit(true)).unwrap();
+        drive(crate::testing::long_turn(), &mut q).await;
+        tx.send(Command::NewSession).unwrap();
+        tx.send(Command::Exit).unwrap();
+        a.run(q.rx).await;
+        assert!(mu_session::session::format::load(&path).unwrap().max_context_models.contains(&id));
     });
 }
 

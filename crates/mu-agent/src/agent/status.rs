@@ -275,6 +275,50 @@ impl Agent {
         }
     }
 
+    pub(super) fn session_window(&self, spec: &ModelSpec) -> Option<u32> {
+        if !self.model.max_context_models.contains(&spec.id) {
+            return None;
+        }
+        if spec.is_codex() {
+            return self.codex_context_window(spec);
+        }
+        if spec.is_antigravity()
+            && let Some(window) = self.antigravity_context_window(spec)
+        {
+            return Some(window);
+        }
+        self.ports.providers.max_context_window(&spec.id)
+    }
+
+    pub async fn set_context_limit(&mut self, max: bool) {
+        if self.model.model.is_unselected() {
+            return self.error("Choose a model before setting its context limit");
+        }
+        if max && self.on_chatgpt_plan() {
+            self.ports.providers.refresh_chatgpt_models(false).await;
+        }
+        let id = self.model.model.id.clone();
+        let changed = if max {
+            self.model.max_context_models.insert(id.clone())
+        } else {
+            self.model.max_context_models.remove(&id)
+        };
+        if changed && let Some(s) = &mut self.session {
+            s.context_limit_change(&id, max);
+        }
+        self.refresh_model_meta();
+        self.emit_status();
+        let mode = if !max {
+            "reset"
+        } else if self.session_window(&self.model.model).is_some() {
+            "max"
+        } else {
+            "maximum unknown, using current window"
+        };
+        let (window, threshold) = self.thresholds();
+        self.notice(format!("Context limit for {id}: {mode} · {window} tokens · compact at {threshold}"));
+    }
+
     /// Picks up gateway-reported context windows once they are known.
     pub(super) fn refresh_model_meta(&mut self) {
         if let Ok((mut spec, _)) = self.ports.providers.resolve(&self.model.model.id) {
@@ -286,15 +330,15 @@ impl Agent {
             }
             if spec.is_antigravity()
                 && self.ports.providers.cfg().model_limits(&spec.id).and_then(|l| l.context_window).is_none()
-                && let Some(sz) = self.antigravity_context_window()
+                && let Some(sz) = self.antigravity_context_window(&spec)
             {
-                spec.context_window = sz;
+                spec.set_context_window(sz);
             }
             if spec.is_codex()
                 && self.ports.providers.cfg().model_limits(&spec.id).and_then(|l| l.context_window).is_none()
-                && let Some(sz) = self.codex_context_window()
+                && let Some(sz) = self.codex_context_window(&spec)
             {
-                spec.context_window = sz;
+                spec.set_context_window(sz);
             }
             self.model.model = spec;
             self.sync_model_state();
@@ -304,6 +348,9 @@ impl Agent {
     /// Native models pause quota polling. The gateway plugin's price list is read only once a gateway model
     /// is in use, so a native-only session never starts the gateway.
     pub(super) fn sync_model_state(&mut self) {
+        if let Some(window) = self.session_window(&self.model.model) {
+            self.model.model.set_context_window(window);
+        }
         self.model.live_persistent.set(self.model.model.takes_persistent());
         {
             let mut quota = self.costs.quota.borrow_mut();

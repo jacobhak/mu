@@ -1314,6 +1314,9 @@ fn context_lists_and_trusts_the_directory_an_import_was_refused_from(cx: &mut Te
     said(&mut app, "context files may @-import from:");
     send(&mut app, &format!("/context untrust {}", outside.display()));
     said(&mut app, "no longer trusting");
+    // Unlike import trust, a context limit requires a session agent.
+    send(&mut app, "/context limit max");
+    said(&mut app, "This tile has no agent yet");
     assert!(env.agents().is_empty(), "a command on a draft starts no agent");
 }
 
