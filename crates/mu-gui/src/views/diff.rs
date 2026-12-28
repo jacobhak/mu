@@ -36,12 +36,27 @@ struct Piece {
 
 /// The lines of an edit's diff. `expanded`: every row, else the head the terminal shows, then "N more lines".
 pub fn view(t: &Theme, key: ElementId, path: &str, lang: &str, diff: &str, expanded: bool) -> AnyElement {
+    selectable(t, key, path, lang, diff, expanded, None)
+}
+
+/// Span zero is the path; code rows exclude the line-number gutter.
+pub fn selectable(
+    t: &Theme,
+    key: ElementId,
+    path: &str,
+    lang: &str,
+    diff: &str,
+    expanded: bool,
+    select: Option<&markdown::TextSelect>,
+) -> AnyElement {
     let parsed =
         DIFFS.with(|m| m.get(memo::key(&[&lang, &diff, &expanded]), diff.len(), || parse_rows(diff, lang, expanded)));
     let (rows, adds, dels) = (&parsed.0, parsed.1, parsed.2);
     let mut body = mono(t).flex().flex_col().w_full().min_w_0();
-    for (i, r) in rows.iter().enumerate() {
-        body = body.child(row_el(t, &key, r, i));
+    let mut span = 0;
+    for r in rows {
+        span += u64::from(matches!(r, Row::Code { .. }));
+        body = body.child(row_el(t, r, span, select));
     }
     let header = ui(t)
         .flex()
@@ -51,7 +66,7 @@ pub fn view(t: &Theme, key: ElementId, path: &str, lang: &str, diff: &str, expan
         .py(pt(8.0))
         .child(press::truncated(
             press::child_id(key.clone(), "path"),
-            mono(t).flex_1().child(path.to_string()),
+            markdown::selectable_mono(t, 0, path, t.text, select).flex_1(),
             path.to_string(),
         ))
         .child(ui(t).flex_none().text_color(t.ok).child(format!("+{adds}")))
@@ -615,11 +630,10 @@ impl ReviewRows {
         matched: bool,
         action: Option<AnyElement>,
     ) -> AnyElement {
-        let key = press::item_id("review-row", index);
         let ReviewItem::Row { row: r, address: at, .. } = &self.items[index] else {
             return div().into_any_element();
         };
-        let Row::Code { kind, code, .. } = r else { return row_el(t, &key, r, index) };
+        let Row::Code { kind, code, .. } = r else { return row_el(t, r, 0, None) };
         let width = self.width;
         let number = |n: Option<usize>, fg| {
             let digits = n.map_or_else(String::new, |n| n.to_string());
@@ -695,9 +709,8 @@ impl ReviewRows {
         };
         match *split {
             SplitRow::Note(i) => {
-                let key = press::item_id("review-split-note", i);
                 if let ReviewItem::Row { row: r, .. } = &self.items[i] {
-                    row_el(t, &key, r, i)
+                    row_el(t, r, 0, None)
                 } else {
                     div().into_any_element()
                 }
@@ -787,7 +800,7 @@ pub(crate) fn render_comment_body(t: &Theme, body: &str) -> AnyElement {
     div().flex().flex_col().gap(pt(metrics::GRID)).children(parts).into_any_element()
 }
 
-fn row_el(t: &Theme, _key: &ElementId, r: &Row, _at: usize) -> AnyElement {
+fn row_el(t: &Theme, r: &Row, span: u64, select: Option<&markdown::TextSelect>) -> AnyElement {
     match r {
         Row::Note(s) if s.starts_with('…') => {
             small(t).text_color(t.tertiary).px(pt(metrics::PAD)).child(s.clone()).into_any_element()
@@ -807,19 +820,29 @@ fn row_el(t: &Theme, _key: &ElementId, r: &Row, _at: usize) -> AnyElement {
                 _ => t.tertiary,
             };
             let gutter = div().flex_none().px(pt(metrics::GRID)).text_color(gutter_fg).child(gutter.clone());
-            code_row(t, *kind, gutter, code, false).into_any_element()
+            let (text, runs) = code_runs(t, *kind, code, false);
+            let cell = markdown::selectable_styled(t, code_cell(), span, &text, runs, select);
+            banded_row(t, *kind, gutter, cell, false).into_any_element()
         }
     }
 }
 
 fn code_row(t: &Theme, kind: Kind, gutter: Div, code: &[Piece], selected: bool) -> Div {
+    let (text, runs) = code_runs(t, kind, code, selected);
+    banded_row(t, kind, gutter, code_cell().child(StyledText::new(text).with_runs(runs)), selected)
+}
+
+fn code_cell() -> Div {
+    div().flex_1().min_w_0().pr(pt(metrics::GRID))
+}
+
+fn banded_row(t: &Theme, kind: Kind, gutter: Div, cell: Div, selected: bool) -> Div {
     let band = match kind {
         _ if selected => Some(t.selection),
         Kind::Add => Some(t.add_line),
         Kind::Del => Some(t.del_line),
         Kind::Context => None,
     };
-    let span = if kind == Kind::Del { t.del_span } else { t.add_span };
     mono(t)
         .flex()
         .items_start()
@@ -828,15 +851,24 @@ fn code_row(t: &Theme, kind: Kind, gutter: Div, code: &[Piece], selected: bool) 
         .min_w_0()
         .when_some(band, |d, c| d.bg(c))
         .child(gutter)
-        .child(div().flex_1().min_w_0().pr(pt(metrics::GRID)).child(code_text(t, code, span, selected)))
+        .child(cell)
 }
 
 /// A code row's text: each piece in its syntax colour, the changed pieces on the stronger band.
-fn code_text(t: &Theme, code: &[Piece], span: Hsla, selected: bool) -> StyledText {
+fn code_runs(t: &Theme, kind: Kind, code: &[Piece], selected: bool) -> (String, Vec<TextRun>) {
     let s: String = code.iter().map(|p| p.text.as_str()).collect();
     if s.is_empty() {
-        return StyledText::new(" ");
+        let blank = TextRun {
+            len: 1,
+            font: font(mono_family()),
+            color: if selected { t.on_selection } else { t.text },
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        return (" ".into(), vec![blank]);
     }
+    let span = if kind == Kind::Del { t.del_span } else { t.add_span };
     let runs = code
         .iter()
         .filter(|p| !p.text.is_empty())
@@ -855,7 +887,7 @@ fn code_text(t: &Theme, code: &[Piece], span: Hsla, selected: bool) -> StyledTex
             strikethrough: None,
         })
         .collect();
-    StyledText::new(s).with_runs(runs)
+    (s, runs)
 }
 
 /// A piece's colour, as the terminal draws it: a context row's syntax hue, an added or removed row's green or red,
@@ -898,6 +930,26 @@ mod tests {
         assert!(matches!(&rows[1], Row::Code { kind: Kind::Add, gutter, .. } if gutter.starts_with('+')), "{rows:?}");
         let changed = |r: &Row| matches!(r, Row::Code { code, .. } if code.iter().any(|p| p.changed));
         assert!(rows.iter().all(changed), "{rows:?}");
+    }
+
+    #[test]
+    fn a_code_rows_runs_cover_its_text_and_band_the_changed_part() {
+        let t = Theme::build(0);
+        let (rows, _, _) = parse_rows("@@ -1,2 +1,2 @@\n \n-let a = 1;\n+let a = 2;\n", "rust", true);
+        let texts: Vec<String> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Code { kind, code, .. } => {
+                    let (text, runs) = code_runs(&t, *kind, code, false);
+                    assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+                    let banded = runs.iter().any(|r| r.background_color.is_some());
+                    assert_eq!(banded, *kind != Kind::Context, "{text}");
+                    Some(text)
+                }
+                Row::Note(_) => None,
+            })
+            .collect();
+        assert_eq!(texts, [" ", "let a = 1;", "let a = 2;"]);
     }
 
     #[test]

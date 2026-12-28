@@ -1,4 +1,4 @@
-use super::{Cx, Touch};
+use super::{Cx, Touch, text_select};
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::press;
 use crate::views::{Icon, card, icon, markdown, meta, small};
@@ -150,14 +150,24 @@ impl Reader {
     }
 }
 
+/// One line of an item's or the notes' text. `select` is that item's (or the notes') own part of the block's
+/// selection, numbered in drawing order: title, caption, then report pieces.
+fn selectable(t: &Theme, el: Div, section: usize, text: &str, select: Option<&markdown::TextSelect>) -> Div {
+    let select = select.map(|s| s.part(section));
+    markdown::selectable_text(t, el, 1, text, t.secondary, select.as_ref())
+}
+
 pub(super) fn view(cx: &Cx<'_>, id: BlockId, record: &Presented, expanded: bool) -> Div {
     let t = cx.t;
+    let select = text_select(cx, id);
     let mut col = div().min_w_0().flex().flex_col().gap(pt(metrics::GRID));
     let mut gallery = None::<Div>;
     for (i, item) in record.items.iter().enumerate() {
         let address = Picture { item: i, embedded: None };
         match item.kind {
             ItemKind::Image => {
+                let select = select.as_ref().map(|s| s.part(i));
+                let select = select.as_ref();
                 let pic = PictureView::new(cx, id, address);
                 let tile = card(t)
                     .min_w_0()
@@ -166,97 +176,125 @@ pub(super) fn view(cx: &Cx<'_>, id: BlockId, record: &Presented, expanded: bool)
                     .p(pt(metrics::GRID))
                     .gap(pt(metrics::STACK))
                     .child(pic.draw(t, &item.title, 0))
-                    .child(meta(t).child(item.title.clone()))
-                    .when(!item.caption.is_empty(), |d| d.child(small(t).child(item.caption.clone())));
+                    .child(selectable(t, meta(t), 0, &item.title, select))
+                    .when(!item.caption.is_empty(), |d| d.child(selectable(t, small(t), 1, &item.caption, select)));
                 gallery =
                     Some(gallery.take().unwrap_or_else(|| div().flex().flex_wrap().gap(pt(metrics::GRID))).child(tile));
             }
             ItemKind::Report => {
-                col = col.children(gallery.take()).child(report_view(cx, id, i, item, expanded));
+                let select = select.as_ref().map(|s| s.part(i));
+                col = col.children(gallery.take()).child(report_view(cx, id, i, item, expanded, select));
             }
         }
     }
-    col.children(gallery).children(record.notes.iter().map(|note| small(t).child(note.clone())))
+    let notes = select.map(|s| s.part(record.items.len()));
+    col.children(gallery)
+        .children(record.notes.iter().enumerate().map(|(i, note)| selectable(t, small(t), i, note, notes.as_ref())))
 }
 
-fn report_view(cx: &Cx<'_>, block: BlockId, index: usize, item: &Item, expanded: bool) -> Div {
+fn report_view(
+    cx: &Cx<'_>,
+    block: BlockId,
+    index: usize,
+    item: &Item,
+    expanded: bool,
+    select: Option<markdown::TextSelect>,
+) -> Div {
     let t = cx.t;
     let request = Request(block, Asset::Report { item: index, expanded });
     cx.st.presented.want(request);
-    let surface = match cx.st.presented.loaded.get(&request) {
-        Some(Loaded::Report(reader)) => {
-            let visible: Vec<_> = if expanded {
-                (0..item.images.len()).collect()
-            } else {
-                reader
-                    .report
-                    .0
-                    .iter()
-                    .filter_map(|piece| match piece {
-                        Piece::Image { index, .. } => *index,
-                        _ => None,
-                    })
-                    .collect()
-            };
-            let pictures = visible
-                .into_iter()
-                .map(|n| (n, PictureView::new(cx, block, Picture { item: index, embedded: Some(n) })))
-                .collect();
-            if expanded {
-                let (reader, t) = (reader.clone(), t.clone());
-                div()
-                    .min_w_0()
-                    .w_full()
-                    .h(pt(3.0 * metrics::THUMB))
-                    .debug_selector(|| "present-report-reader".into())
-                    .child(
-                        list(reader.list.clone(), move |i, _, _| {
-                            div()
-                                .min_w_0()
-                                .w_full()
-                                .pb(pt(metrics::GRID))
-                                .debug_selector(move || format!("present-report-part-{i}"))
-                                .child(draw_piece(&t, &reader.report.0[i], i, &pictures))
-                                .into_any_element()
+    let surface =
+        match cx.st.presented.loaded.get(&request) {
+            Some(Loaded::Report(reader)) => {
+                let visible: Vec<_> = if expanded {
+                    (0..item.images.len()).collect()
+                } else {
+                    reader
+                        .report
+                        .0
+                        .iter()
+                        .filter_map(|piece| match piece {
+                            Piece::Image { index, .. } => *index,
+                            _ => None,
                         })
-                        .size_full(),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .gap(pt(metrics::GRID))
-                    .debug_selector(|| "present-report-opening".into())
-                    .children(reader.report.0.iter().enumerate().map(|(i, piece)| draw_piece(t, piece, i, &pictures)))
-                    .into_any_element()
+                        .collect()
+                };
+                let pictures = visible
+                    .into_iter()
+                    .map(|n| (n, PictureView::new(cx, block, Picture { item: index, embedded: Some(n) })))
+                    .collect();
+                if expanded {
+                    let (reader, t, select) = (reader.clone(), t.clone(), select.clone());
+                    div()
+                        .min_w_0()
+                        .w_full()
+                        .h(pt(3.0 * metrics::THUMB))
+                        .debug_selector(|| "present-report-reader".into())
+                        .child(
+                            list(reader.list.clone(), move |i, _, _| {
+                                let select = select.as_ref().map(|s| s.part(2 + i));
+                                div()
+                                    .min_w_0()
+                                    .w_full()
+                                    .pb(pt(metrics::GRID))
+                                    .debug_selector(move || format!("present-report-part-{i}"))
+                                    .child(draw_piece(&t, &reader.report.0[i], i, &pictures, select))
+                                    .into_any_element()
+                            })
+                            .size_full(),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(pt(metrics::GRID))
+                        .debug_selector(|| "present-report-opening".into())
+                        .children(reader.report.0.iter().enumerate().map(|(i, piece)| {
+                            draw_piece(t, piece, i, &pictures, select.as_ref().map(|s| s.part(2 + i)))
+                        }))
+                        .into_any_element()
+                }
             }
-        }
-        Some(Loaded::Failed(why)) => small(t).child(format!("Report unavailable: {why}")).into_any_element(),
-        _ => small(t).child("Loading report…").into_any_element(),
-    };
+            Some(Loaded::Failed(why)) => small(t).child(format!("Report unavailable: {why}")).into_any_element(),
+            _ => small(t).child("Loading report…").into_any_element(),
+        };
+    let select = select.as_ref();
     card(t)
         .min_w_0()
         .p(pt(metrics::PAD))
         .gap(pt(metrics::GRID))
-        .child(meta(t).child(item.title.clone()))
-        .when(!item.caption.is_empty(), |d| d.child(small(t).child(item.caption.clone())))
+        .child(selectable(t, meta(t), 0, &item.title, select))
+        .when(!item.caption.is_empty(), |d| d.child(selectable(t, small(t), 1, &item.caption, select)))
         .child(surface)
 }
 
-fn draw_piece(t: &Theme, piece: &Piece, position: usize, pictures: &HashMap<usize, PictureView>) -> AnyElement {
+fn draw_piece(
+    t: &Theme,
+    piece: &Piece,
+    position: usize,
+    pictures: &HashMap<usize, PictureView>,
+    select: Option<markdown::TextSelect>,
+) -> AnyElement {
     match piece {
-        Piece::Markdown(md) => markdown::view(t, md, markdown::Style { linked: false, muted: false, refs: None }),
+        Piece::Markdown(md) => {
+            let style = markdown::Style { linked: false, muted: false, refs: None };
+            markdown::view_selectable(t, md, style, select, None)
+        }
         Piece::Image { index, alt } => {
             let label = if alt.is_empty() { "Report illustration" } else { alt };
             let col = div().flex().flex_col().min_w_0().gap(pt(metrics::STACK));
             match index.and_then(|n| pictures.get(&n)) {
                 Some(pic) => col
                     .child(div().w(pt(2.0 * metrics::THUMB)).max_w_full().child(pic.draw(t, label, position)))
-                    .when(!alt.is_empty(), |d| d.child(small(t).child(alt.clone())))
+                    .when(!alt.is_empty(), |d| {
+                        d.child(markdown::selectable_text(t, small(t), 1, alt, t.secondary, select.as_ref()))
+                    })
                     .into_any_element(),
-                None => col.child(small(t).child(alt.clone())).into_any_element(),
+                None => col
+                    .child(markdown::selectable_text(t, small(t), 1, alt, t.secondary, select.as_ref()))
+                    .into_any_element(),
             }
         }
     }

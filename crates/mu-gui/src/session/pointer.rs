@@ -3,39 +3,15 @@
 //! them, and a right click opens the context menu (`views::context`).
 
 use super::{SessionEvent, SessionView};
-use crate::cursor::{self, row_text, text_of};
+use crate::cursor::{self, block_text, row_text};
 use crate::views::context::{Item, Press};
-use crate::views::markdown::{self, TextPos, TextRange, TextTouch};
+use crate::views::markdown::{self, TextDrag, TextTouch};
 use crate::views::output::Output;
-use crate::views::transcript::{self, BlockTextSelection, RowId, TextTarget, Touch, UnitKey, user_prompt_markdown};
+use crate::views::transcript::{self, BlockTextSelection, RowId, TextTarget, Touch, UnitKey};
 use gpui::{ClipboardItem, Context, Pixels, Point, Window};
-use mu_front::block::{Block, BlockId, ImageRef, JobBlock, ToolBlock};
-use mu_front::text::markdown::Markdown;
+use mu_front::block::{Block, BlockId, ImageRef};
 use std::collections::HashSet;
-use std::ops::Range;
 use std::rc::Rc;
-
-/// What unit a text selection inside a block snaps to while dragging.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SelectUnit {
-    Char,
-    Word(Range<usize>),
-    Span(usize),
-}
-
-struct TextAnchor {
-    target: TextTarget,
-    span: u64,
-    offset: usize,
-    unit: SelectUnit,
-}
-
-struct TextHead {
-    span: u64,
-    offset: usize,
-    word: Range<usize>,
-    len: usize,
-}
 
 /// The selection and the open menu.
 #[derive(Default)]
@@ -45,10 +21,9 @@ pub(super) struct Pointer {
     /// The unit it reached since.
     head: Option<Vec<BlockId>>,
     rows: HashSet<RowId>,
-    /// Character/word selection anchor inside one block.
-    text_anchor: Option<TextAnchor>,
-    /// Character/word selection head inside the same block.
-    text_head: Option<TextHead>,
+    text_anchor: Option<TextTarget>,
+    drag: TextDrag,
+    rendered: markdown::RenderedText,
     pub(super) menu: Option<Menu>,
 }
 
@@ -86,88 +61,40 @@ impl SessionView {
                 self.pointer.anchor = Some(ids);
                 self.pointer.head = None;
                 self.pointer.text_anchor = None;
-                self.pointer.text_head = None;
             }
             Touch::Over(ids) => {
-                if let Some(a) = &self.pointer.text_anchor {
-                    if matches!(a.target, TextTarget::Block(b) if ids.contains(&b)) {
-                        return;
-                    }
-                    self.pointer.text_anchor = None;
-                    self.pointer.text_head = None;
+                if self.pointer.text_anchor.as_ref().and_then(TextTarget::block).is_some_and(|b| ids.contains(&b)) {
+                    return;
                 }
                 if self.pointer.anchor.is_none() || self.pointer.head.as_ref() == Some(&ids) {
                     return;
                 }
+                self.pointer.text_anchor = None;
                 self.pointer.head = Some(ids);
             }
-            Touch::Text(block, text_touch) => {
-                let target = TextTarget::Block(block);
-                match text_touch {
-                    TextTouch::Down { span, offset, click_count, word, len } => {
-                        self.pointer.menu = None;
+            Touch::Rendered(target, touch, spans) => {
+                if matches!(touch, TextTouch::Down { .. }) {
+                    self.pointer.menu = None;
+                    self.pointer.anchor = if let Some(block) = target.block() {
                         if let Some(row) = self.hit_row(&[block])
                             && let Some(cursor) = &mut self.cursor
                         {
                             cursor.point(row);
                         }
-                        self.pointer.anchor = Some(vec![block]);
-                        self.pointer.head = None;
-                        let (unit, head) = match click_count {
-                            0 | 1 => (SelectUnit::Char, None),
-                            2 => (SelectUnit::Word(word.clone()), Some(TextHead { span, offset, word, len })),
-                            _ => (SelectUnit::Span(len), Some(TextHead { span, offset, word, len })),
-                        };
-                        self.pointer.text_anchor = Some(TextAnchor { target, span, offset, unit });
-                        self.pointer.text_head = head;
-                    }
-                    TextTouch::Over { span, offset, word, len } => {
-                        if let Some(a) = &self.pointer.text_anchor {
-                            if a.target == target {
-                                self.pointer.head = None;
-                                self.pointer.text_head = Some(TextHead { span, offset, word, len });
-                            } else {
-                                self.pointer.text_anchor = None;
-                                self.pointer.text_head = None;
-                                self.pointer.head = Some(vec![block]);
-                            }
-                        } else if self.pointer.anchor.is_some() {
-                            let next = vec![block];
-                            if self.pointer.head.as_ref() == Some(&next) {
-                                return;
-                            }
-                            self.pointer.head = Some(next);
-                        } else {
-                            return;
-                        }
-                    }
+                        Some(vec![block])
+                    } else {
+                        None
+                    };
+                    self.pointer.text_anchor = Some(target.clone());
                 }
-            }
-            Touch::JobText(name, text_touch) => {
-                let target = TextTarget::Job(name);
-                match text_touch {
-                    TextTouch::Down { span, offset, click_count, word, len } => {
-                        self.pointer.menu = None;
-                        self.pointer.anchor = None;
-                        self.pointer.head = None;
-                        let (unit, head) = match click_count {
-                            0 | 1 => (SelectUnit::Char, None),
-                            2 => (SelectUnit::Word(word.clone()), Some(TextHead { span, offset, word, len })),
-                            _ => (SelectUnit::Span(len), Some(TextHead { span, offset, word, len })),
-                        };
-                        self.pointer.text_anchor = Some(TextAnchor { target, span, offset, unit });
-                        self.pointer.text_head = head;
-                    }
-                    TextTouch::Over { span, offset, word, len } => {
-                        if let Some(a) = &self.pointer.text_anchor
-                            && a.target == target
-                        {
-                            self.pointer.head = None;
-                            self.pointer.text_head = Some(TextHead { span, offset, word, len });
-                        } else {
-                            return;
-                        }
-                    }
+                if self.pointer.text_anchor.as_ref() == Some(&target) {
+                    self.pointer.head = None;
+                    self.pointer.rendered = spans;
+                    self.pointer.drag.update(touch);
+                } else if let Some(block) = target.block() {
+                    return self.touch(Touch::Over(vec![block]), window, cx);
+                } else {
+                    return;
                 }
             }
             Touch::ToggleJob(name) => {
@@ -204,10 +131,9 @@ impl SessionView {
             Touch::Menu(ids, at) => {
                 let Some(block) = ids.first().copied() else { return };
                 let keep_text =
-                    self.transcript.text_selection.as_ref().is_some_and(|s| s.target == TextTarget::Block(block));
+                    self.transcript.text_selection.as_ref().is_some_and(|s| s.target.block() == Some(block));
                 if !keep_text && !self.transcript.selected.iter().any(|r| r.anchor == block) {
                     self.pointer.text_anchor = None;
-                    self.pointer.text_head = None;
                     self.pointer.anchor = None;
                     self.pointer.head = None;
                 }
@@ -219,31 +145,12 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Active character/word selection inside a single block, if non-empty.
     fn text_selection(&self) -> Option<BlockTextSelection> {
-        let a = self.pointer.text_anchor.as_ref()?;
-        let h = self.pointer.text_head.as_ref()?;
-        let range = match &a.unit {
-            SelectUnit::Char => TextRange::ordered(
-                TextPos { span: a.span, offset: a.offset },
-                TextPos { span: h.span, offset: h.offset },
-            ),
-            SelectUnit::Word(aw) => {
-                let a_start = TextPos { span: a.span, offset: aw.start };
-                let a_end = TextPos { span: a.span, offset: aw.end };
-                let h_start = TextPos { span: h.span, offset: h.word.start };
-                let h_end = TextPos { span: h.span, offset: h.word.end };
-                TextRange { start: a_start.min(h_start), end: a_end.max(h_end) }
-            }
-            SelectUnit::Span(alen) => {
-                let a_start = TextPos { span: a.span, offset: 0 };
-                let a_end = TextPos { span: a.span, offset: *alen };
-                let h_start = TextPos { span: h.span, offset: 0 };
-                let h_end = TextPos { span: h.span, offset: h.len };
-                TextRange { start: a_start.min(h_start), end: a_end.max(h_end) }
-            }
-        };
-        (!range.is_empty()).then_some(BlockTextSelection { target: a.target.clone(), range })
+        Some(BlockTextSelection {
+            target: self.pointer.text_anchor.clone()?,
+            range: self.pointer.drag.range()?,
+            spans: self.pointer.rendered.clone(),
+        })
     }
 
     /// Match a row's own source IDs first; for text within an
@@ -332,57 +239,8 @@ impl SessionView {
     /// The selected text span (when characters/words inside one block or live job are selected), else the selected blocks' texts.
     fn selected_texts(&self) -> Vec<String> {
         if let Some(sel) = self.transcript.text_selection.as_ref() {
-            let text = match &sel.target {
-                TextTarget::Block(block) => self.agent.entry(*block).and_then(|entry| match &entry.block {
-                    Block::Prose { md, linked } => {
-                        Some(markdown::selected_text(md, *linked, self.transcript.refs.as_deref(), sel.range))
-                    }
-                    Block::Thinking { md, .. } => Some(markdown::selected_text(md, false, None, sel.range)),
-                    Block::UserPrompt { text, images, .. } => user_prompt_markdown(text, !images.is_empty())
-                        .map(|src| markdown::selected_text(&Markdown::new(&src), false, None, sel.range)),
-                    Block::Call(c) => {
-                        let cmd = if c.name == "bash" { c.args["command"].as_str().unwrap_or("") } else { "" };
-                        let tail = c.live.tail(self.transcript.limits.bash_tail);
-                        Some(extract_command_spans(cmd, &tail, false, sel.range))
-                    }
-                    Block::Tool(ToolBlock::Bash { command, output, .. }) => {
-                        Some(extract_command_spans(command, output, false, sel.range))
-                    }
-                    Block::Result { blocks, .. } => blocks.iter().find_map(|b| match b {
-                        ToolBlock::Bash { command, output, .. } => {
-                            Some(extract_command_spans(command, output, false, sel.range))
-                        }
-                        ToolBlock::Review { md, .. } => {
-                            Some(markdown::selected_text(&Markdown::new(md), false, None, sel.range))
-                        }
-                        ToolBlock::Text { heading: true, text } => {
-                            Some(markdown::selected_text(&Markdown::new(text), false, None, sel.range))
-                        }
-                        _ => None,
-                    }),
-                    Block::Job(JobBlock::BashResult { command, output, .. }) => {
-                        Some(extract_command_spans(command, output, false, sel.range))
-                    }
-                    Block::Job(JobBlock::Details { task, output_tail, .. }) => {
-                        let cmd = task.join("\n");
-                        Some(extract_command_spans(&cmd, output_tail.as_deref().unwrap_or(&[]), false, sel.range))
-                    }
-                    Block::Notice { text, .. } | Block::Error { text } => {
-                        let s = crate::ux::Sentence::new(text);
-                        let spans: Vec<(u64, &str)> =
-                            s.as_str().lines().enumerate().map(|(i, line)| ((i + 1) as u64, line)).collect();
-                        Some(markdown::extract_plain(&spans, sel.range))
-                    }
-                    _ => None,
-                }),
-                TextTarget::Job(name) => self.agent.jobs.iter().find(|j| j.name.as_str() == name.as_ref()).map(|j| {
-                    let tail = transcript::job_visible_tail(&self.agent, &self.transcript, &j.name);
-                    extract_command_spans(&j.task, &tail, true, sel.range)
-                }),
-            };
-            if let Some(text) = text
-                && !text.is_empty()
-            {
+            let text = sel.spans.extract(sel.range);
+            if !text.is_empty() {
                 return vec![text];
             }
         }
@@ -409,7 +267,7 @@ impl SessionView {
         let Some(menu) = &self.pointer.menu else { return Vec::new() };
         let entry = self.agent.entry(menu.block);
         let has_selection = !self.selected_texts().is_empty();
-        let has_block_text = entry.is_some_and(|e| text_of(&e.block).is_some());
+        let has_block_text = entry.is_some_and(|e| block_text(&self.agent, &e.block).is_some());
         let mut items = Vec::new();
         if has_selection || has_block_text {
             items.push(Item::Copy);
@@ -444,7 +302,7 @@ impl SessionView {
             Press::Close => {}
             Press::Item(Item::Copy) if self.copy_selection(cx) => {}
             Press::Item(Item::Copy | Item::CopyBlock) => {
-                if let Some(text) = self.agent.entry(block).and_then(|e| text_of(&e.block)) {
+                if let Some(text) = self.agent.entry(block).and_then(|e| block_text(&self.agent, &e.block)) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
@@ -456,7 +314,7 @@ impl SessionView {
                 }
             }
             Press::Item(Item::Quote) => {
-                if let Some(text) = self.agent.entry(block).and_then(|e| text_of(&e.block)) {
+                if let Some(text) = self.agent.entry(block).and_then(|e| block_text(&self.agent, &e.block)) {
                     self.clear_pointer(cx);
                     self.quote_transcript(&[text], window, cx);
                 }
@@ -473,10 +331,4 @@ impl SessionView {
         }
         cx.notify();
     }
-}
-
-fn extract_command_spans(command: &str, lines: &[String], dollar_prefix: bool, range: TextRange) -> String {
-    let owned = transcript::command_spans(command, lines, dollar_prefix);
-    let refs: Vec<(u64, &str)> = owned.iter().map(|(span, s)| (*span, s.as_str())).collect();
-    markdown::extract_plain(&refs, range)
 }

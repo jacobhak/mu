@@ -1,4 +1,6 @@
 use super::*;
+use gpui::{ClickEvent, DispatchPhase, HitboxBehavior, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum JobLayout {
@@ -57,6 +59,65 @@ impl JobLayout {
     }
 }
 
+pub(super) fn job_press(id: ElementId, card: Div, hover: Hsla, toggle: JobToggle) -> gpui::Stateful<Div> {
+    type Press = Rc<Cell<Option<Point<Pixels>>>>;
+    const DRAG_SLOP: f64 = 2.;
+
+    // Text consumes the bubbling down event to protect transcript selection. Arm the card in capture instead.
+    let state_id = press::child_id(id.clone(), "mouse-press");
+    let mouse_toggle = toggle.clone();
+    let mouse = gpui::canvas(
+        move |bounds, window, _| {
+            let press = window.with_global_id(state_id, |id, window| {
+                window.with_element_state(id, |press: Option<Press>, _| {
+                    let press = press.unwrap_or_else(|| Rc::new(Cell::new(None)));
+                    (press.clone(), press)
+                })
+            });
+            (window.insert_hitbox(bounds, HitboxBehavior::Normal), press)
+        },
+        move |_, (hitbox, press), window, _| {
+            let (down, up_hitbox) = (press.clone(), hitbox.clone());
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, _| {
+                if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                    down.set((ev.click_count == 1 && hitbox.is_hovered(window)).then_some(ev.position));
+                }
+            });
+            let drag = press.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture
+                    && drag.get().is_some_and(|at| (at - ev.position).magnitude() > DRAG_SLOP)
+                {
+                    drag.set(None);
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && ev.button == MouseButton::Left
+                    && let Some(at) = press.take()
+                    && ev.click_count == 1
+                    && up_hitbox.is_hovered(window)
+                    && (at - ev.position).magnitude() <= DRAG_SLOP
+                {
+                    mouse_toggle(window, cx);
+                    cx.stop_propagation();
+                }
+            });
+        },
+    );
+    press::pressable_fill(
+        id,
+        card.relative().child(mouse.absolute().inset_0()),
+        Some(hover),
+        press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
+        move |ev, window, cx| {
+            if !matches!(ev, ClickEvent::Mouse(_)) {
+                toggle(window, cx);
+            }
+        },
+    )
+}
+
 pub(super) fn compact(
     cx: &Cx<'_>,
     here: &Here,
@@ -67,13 +128,15 @@ pub(super) fn compact(
     let t = cx.t;
     let status = cx.v.jobs.iter().find(|j| j.name == job.name);
     let bash = job.kind == JobKind::Bash;
+    let select = job_text_select(cx, &job.name);
     let task = status.map_or("", |j| if bash || j.last.is_empty() { &j.task } else { &j.last });
     let color = if job.state == SubagentState::Running { t.accent } else { t.secondary };
     let mut head =
         div().flex().min_w_0().items_center().gap(pt(metrics::STACK)).child(icon(Icon::Loader, ty::BODY, color)).child(
             press::truncated(
                 here.id("name"),
-                ui(t).font_weight(ty::BODY.emphasized).child(job.name.clone()),
+                markdown::selectable_text(t, ui(t), 1, &job.name, t.label, select.as_ref())
+                    .debug_selector(|| "compact-job-name".into()),
                 job.name.clone(),
             ),
         );
@@ -89,7 +152,7 @@ pub(super) fn compact(
     if layout == JobLayout::Line {
         head = head.child(press::truncated(
             here.id("activity"),
-            mono(t).flex_1().child(outline::single_line(task)),
+            markdown::selectable_mono(t, 2, &outline::single_line(task), t.text, select.as_ref()).flex_1(),
             task.to_string(),
         ));
     } else {
@@ -108,30 +171,25 @@ pub(super) fn compact(
         .child(head);
     if matches!(layout, JobLayout::Preview(_)) {
         let text = if bash { format!("$ {}", outline::single_line(task)) } else { outline::single_line(task) };
-        let mut well = div()
-            .min_w_0()
-            .bg(t.well)
-            .rounded(pt(metrics::RADIUS))
-            .px(pt(metrics::STACK))
-            .child(press::truncated(here.id("command"), mono(t).child(text), task.to_string()));
+        let mut well =
+            div().min_w_0().bg(t.well).rounded(pt(metrics::RADIUS)).px(pt(metrics::STACK)).child(press::truncated(
+                here.id("command"),
+                markdown::selectable_mono(t, 2, &text, t.text, select.as_ref())
+                    .debug_selector(|| "compact-job-command".into()),
+                task.to_string(),
+            ));
         if bash && let Some(last) = cx.v.job_out.get(&job.name).and_then(|out| out.lines().next_back()) {
             well = well.child(press::truncated(
                 here.id("tail"),
-                mono(t).text_color(t.secondary).child(last.to_string()),
+                markdown::selectable_mono(t, 3, last, t.secondary, select.as_ref())
+                    .debug_selector(|| "compact-job-tail".into()),
                 last.to_string(),
             ));
         }
         card = card.child(well);
     }
     if let Some(toggle) = toggle.filter(|_| bash && matches!(layout, JobLayout::Preview(_))) {
-        return press::pressable_fill(
-            here.id("toggle"),
-            card,
-            Some(t.fill),
-            press::KeyRoute::Bind(&mu_front::keymap::TOGGLE_EXPANDED),
-            move |_, window, cx| toggle(window, cx),
-        )
-        .into_any_element();
+        return job_press(here.id("toggle"), card, t.fill, toggle).into_any_element();
     }
     card.into_any_element()
 }

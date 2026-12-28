@@ -1990,9 +1990,15 @@ fn a_drag_over_a_reply_with_a_chip_selects_and_copies_the_visible_text(cx: &mut 
             word: markdown::word_range(&line, from),
             len: line.len(),
         };
-        v.touch(Touch::Text(id, down), window, cx);
+        let target = crate::views::transcript::TextTarget::Block(id);
+        let spans = markdown::rendered_text(
+            &mu_front::text::markdown::Markdown::new(&line),
+            true,
+            v.transcript.refs.as_deref(),
+        );
+        v.touch(Touch::Rendered(target.clone(), down, spans.clone()), window, cx);
         let over = TextTouch::Over { span: 1, offset: to, word: markdown::word_range(&line, to), len: line.len() };
-        v.touch(Touch::Text(id, over), window, cx);
+        v.touch(Touch::Rendered(target, over, spans), window, cx);
         assert!(v.copy_selection(cx), "the drag selected the chip's text");
     });
     assert_eq!(vcx.read_from_clipboard().and_then(|c| c.text()), Some("#214".into()));
@@ -2866,28 +2872,29 @@ fn pointer_text_selection_copies_characters_words_and_transitions_across_blocks(
     assert!(ids.len() >= 2, "prompt and prose blocks exist");
     let (prompt_id, prose_id) = (ids[0], ids[1]);
     let line = "alpha beta gamma";
+    let prose = |touch| {
+        Touch::Rendered(
+            crate::views::transcript::TextTarget::Block(prose_id),
+            touch,
+            markdown::RenderedText::line(line),
+        )
+    };
 
     // Character drag inside prose: "beta" (bytes 6..10).
     view.update_in(vcx, |v, window, cx| {
         v.touch(
-            Touch::Text(
-                prose_id,
-                TextTouch::Down {
-                    span: 1,
-                    offset: 6,
-                    click_count: 1,
-                    word: markdown::word_range(line, 6),
-                    len: line.len(),
-                },
-            ),
+            prose(TextTouch::Down {
+                span: 1,
+                offset: 6,
+                click_count: 1,
+                word: markdown::word_range(line, 6),
+                len: line.len(),
+            }),
             window,
             cx,
         );
         v.touch(
-            Touch::Text(
-                prose_id,
-                TextTouch::Over { span: 1, offset: 10, word: markdown::word_range(line, 10), len: line.len() },
-            ),
+            prose(TextTouch::Over { span: 1, offset: 10, word: markdown::word_range(line, 10), len: line.len() }),
             window,
             cx,
         );
@@ -2900,16 +2907,13 @@ fn pointer_text_selection_copies_characters_words_and_transitions_across_blocks(
     // Double-click word selection: "gamma" (bytes 11..16).
     view.update_in(vcx, |v, window, cx| {
         v.touch(
-            Touch::Text(
-                prose_id,
-                TextTouch::Down {
-                    span: 1,
-                    offset: 13,
-                    click_count: 2,
-                    word: markdown::word_range(line, 13),
-                    len: line.len(),
-                },
-            ),
+            prose(TextTouch::Down {
+                span: 1,
+                offset: 13,
+                click_count: 2,
+                word: markdown::word_range(line, 13),
+                len: line.len(),
+            }),
             window,
             cx,
         );
@@ -2919,7 +2923,15 @@ fn pointer_text_selection_copies_characters_words_and_transitions_across_blocks(
 
     // Dragging across into the prompt block transitions to whole-block selection.
     view.update_in(vcx, |v, window, cx| {
-        v.touch(Touch::Text(prompt_id, TextTouch::Over { span: 1, offset: 3, word: 0..5, len: 17 }), window, cx);
+        v.touch(
+            Touch::Rendered(
+                crate::views::transcript::TextTarget::Block(prompt_id),
+                TextTouch::Over { span: 1, offset: 3, word: 0..5, len: 17 },
+                markdown::RenderedText::line("first prompt here"),
+            ),
+            window,
+            cx,
+        );
         assert!(v.transcript.text_selection.is_none(), "cross-block drag clears in-block selection");
         assert!([prompt_id, prose_id].iter().all(|id| v.transcript.selected.iter().any(|r| r.anchor == *id)));
         assert!(v.copy_selection(cx), "cross-block selection copies both blocks");
@@ -3022,26 +3034,27 @@ fn pointer_text_selection_copies_from_live_background_command(cx: &mut TestAppCo
     vcx.update(|window, cx| window.draw(cx).clear(cx));
 
     let cmd_line = "$ cargo test -p mu-gui";
+    let job = |touch| {
+        Touch::Rendered(
+            crate::views::transcript::TextTarget::Job(Rc::from("bg-1")),
+            touch,
+            markdown::RenderedText::line(cmd_line),
+        )
+    };
     view.update_in(vcx, |v, window, cx| {
         v.touch(
-            Touch::JobText(
-                Rc::from("bg-1"),
-                TextTouch::Down {
-                    span: 1,
-                    offset: 2,
-                    click_count: 1,
-                    word: markdown::word_range(cmd_line, 2),
-                    len: cmd_line.len(),
-                },
-            ),
+            job(TextTouch::Down {
+                span: 1,
+                offset: 2,
+                click_count: 1,
+                word: markdown::word_range(cmd_line, 2),
+                len: cmd_line.len(),
+            }),
             window,
             cx,
         );
         v.touch(
-            Touch::JobText(
-                Rc::from("bg-1"),
-                TextTouch::Over { span: 1, offset: 12, word: markdown::word_range(cmd_line, 12), len: cmd_line.len() },
-            ),
+            job(TextTouch::Over { span: 1, offset: 12, word: markdown::word_range(cmd_line, 12), len: cmd_line.len() }),
             window,
             cx,
         );
@@ -3154,6 +3167,76 @@ fn live_subagents_group_and_toggle(cx: &mut TestAppContext) {
         assert_eq!(v.transcript.depth, FoldDepth::Expanded);
         assert!(job_expanded(&v.transcript, "subagents"));
     });
+}
+
+#[gpui::test]
+fn selectable_live_job_text_toggles_on_single_click_but_not_selection(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, size};
+    use transcript::{JobLayout, job_expanded};
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(660.), px(720.)));
+    event(vcx, &view, AgentEvent::user_prompt("Which tests are left?"));
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Jobs(many_running_jobs(2)));
+    event(vcx, &view, AgentEvent::JobOutput { id: "job-0".into(), tail: "all tests passed".into() });
+    draw(vcx);
+    let chrome = view.read_with(vcx, |v, _| px(720.) - v.list.viewport_bounds().size.height);
+    vcx.simulate_resize(size(px(660.), chrome + px(440.)));
+    for _ in 0..3 {
+        draw(vcx);
+    }
+    view.read_with(vcx, |v, _| assert!(matches!(v.transcript.job_layout, JobLayout::Preview(_))));
+
+    let none = Modifiers::none();
+    let left = MouseButton::Left;
+    let text_at = |vcx: &mut VisualTestContext, name| {
+        let b = vcx.debug_bounds(name).unwrap_or_else(|| panic!("missing {name}"));
+        point(b.left() + px(5.), b.center().y)
+    };
+    let assert_open = |vcx: &mut VisualTestContext, name, open| {
+        view.read_with(vcx, |v, _| assert_eq!(job_expanded(&v.transcript, name), open, "{name}"));
+    };
+    for field in ["compact-job-name", "compact-job-command", "compact-job-tail"] {
+        let at = text_at(vcx, field);
+        vcx.simulate_click(at, none);
+        draw(vcx);
+        assert_open(vcx, "job-0", true);
+        let title = text_at(vcx, "bash-job-title");
+        vcx.simulate_click(title, none);
+        draw(vcx);
+        assert_open(vcx, "job-0", false);
+    }
+    for open in [true, false] {
+        let title = text_at(vcx, "subagent-job-title");
+        vcx.simulate_click(title, none);
+        draw(vcx);
+        assert_open(vcx, "job-1", open);
+    }
+
+    let at = text_at(vcx, "compact-job-command");
+    vcx.simulate_mouse_down(at, left, none);
+    draw(vcx);
+    vcx.simulate_mouse_move(point(at.x + px(45.), at.y), left, none);
+    view.read_with(vcx, |v, _| assert!(v.transcript.text_selection.is_some()));
+    draw(vcx);
+    vcx.simulate_mouse_move(at, left, none);
+    vcx.simulate_mouse_up(at, left, none);
+    assert_open(vcx, "job-0", false);
+
+    for click_count in [2, 3] {
+        vcx.simulate_event(MouseDownEvent {
+            position: at,
+            button: left,
+            modifiers: none,
+            click_count,
+            first_mouse: false,
+        });
+        draw(vcx);
+        vcx.simulate_event(MouseUpEvent { position: at, button: left, modifiers: none, click_count });
+        assert_open(vcx, "job-0", false);
+        view.read_with(vcx, |v, _| assert!(v.transcript.text_selection.is_some()));
+    }
 }
 
 #[gpui::test]
@@ -4001,32 +4084,33 @@ mod artifacts {
 
         let block_id = view.read_with(vcx, |v, _| v.agent.entries().last().expect("notice entry").id);
         let url_start = msg.find("https://").unwrap();
+        let notice = |touch| {
+            crate::views::transcript::Touch::Rendered(
+                crate::views::transcript::TextTarget::Block(block_id),
+                touch,
+                crate::views::markdown::RenderedText::line(msg),
+            )
+        };
         let url_end = msg.len();
         view.update_in(vcx, |v, window, cx| {
             v.touch(
-                crate::views::transcript::Touch::Text(
-                    block_id,
-                    crate::views::markdown::TextTouch::Down {
-                        span: 1,
-                        offset: url_start,
-                        click_count: 1,
-                        word: url_start..url_end,
-                        len: msg.len(),
-                    },
-                ),
+                notice(crate::views::markdown::TextTouch::Down {
+                    span: 1,
+                    offset: url_start,
+                    click_count: 1,
+                    word: url_start..url_end,
+                    len: msg.len(),
+                }),
                 window,
                 cx,
             );
             v.touch(
-                crate::views::transcript::Touch::Text(
-                    block_id,
-                    crate::views::markdown::TextTouch::Over {
-                        span: 1,
-                        offset: url_end,
-                        word: url_start..url_end,
-                        len: msg.len(),
-                    },
-                ),
+                notice(crate::views::markdown::TextTouch::Over {
+                    span: 1,
+                    offset: url_end,
+                    word: url_start..url_end,
+                    len: msg.len(),
+                }),
                 window,
                 cx,
             );

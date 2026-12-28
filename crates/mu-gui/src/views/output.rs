@@ -1,8 +1,7 @@
 //! A tool's full output in a tile of its own: the call's header, then every
 //! line of its output, uncut, scrolling. The transcript cuts a long output to its head; this shows all of it.
-use super::{ViewCtx, dim, mono, separator, text};
+use super::{ViewCtx, dim, markdown, mono, separator, text};
 use crate::theme::{metrics, ty};
-use crate::ux::press;
 use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{AnyElement, ScrollHandle, div};
@@ -19,8 +18,8 @@ pub struct Output {
 }
 
 impl Output {
-    /// The output of a block that has one: a bash command's, or a call still running. `home` shortens paths in the
-    /// target as the transcript does.
+    /// The output of a block that has one: a bash command's, or a call still running. `home` shortens paths in
+    /// non-bash targets as the transcript does.
     pub fn of(entry: &Entry, home: Option<&str>) -> Option<Output> {
         let bash = |command: &String, output: &Vec<String>, facts: &[Fact]| Output {
             verb: "Bash".into(),
@@ -37,7 +36,11 @@ impl Output {
             Block::Job(JobBlock::BashResult { command, output, facts, .. }) => bash(command, output, facts),
             Block::Call(Call { name, args, live, .. }) => Output {
                 verb: name.clone(),
-                target: tilde(&summary(name, args, None), home),
+                target: if name == "bash" {
+                    super::transcript::command_of(args).to_owned()
+                } else {
+                    tilde(&summary(name, args, None), home)
+                },
                 facts: String::new(),
                 lines: live
                     .lines
@@ -54,24 +57,52 @@ impl Output {
 
 #[cfg(feature = "shots")]
 pub fn view(c: &ViewCtx, out: &Output) -> AnyElement {
-    view_with(c, out, None)
+    view_with(c, out, None, None)
 }
 
-pub fn view_with(c: &ViewCtx, out: &Output, scroll: Option<&ScrollHandle>) -> AnyElement {
+/// `select` numbers one span per line: the target's lines first, then the output's.
+pub fn view_with(
+    c: &ViewCtx,
+    out: &Output,
+    scroll: Option<&ScrollHandle>,
+    select: Option<&markdown::TextSelect>,
+) -> AnyElement {
     let t = c.t;
+    let mut span = 0;
+    let mut target = div()
+        .id("output-target")
+        .debug_selector(|| "output-target".to_string())
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .max_h(pt(ty::CODE.line * 8.0))
+        .overflow_y_scroll();
+    for line in out.target.lines() {
+        span += 1;
+        target = target.child(markdown::selectable_mono(t, span, line, t.text, select).flex_none());
+    }
     let header = text(t, ty::BODY)
+        .line_height(pt(ty::CODE.line))
         .flex()
         .flex_none()
-        .items_center()
+        .items_start()
         .gap(pt(metrics::GRID))
-        .h(pt(metrics::ROW_H))
         .px(pt(metrics::PAD))
+        .py(pt((metrics::ROW_H - ty::CODE.line) / 2.0))
         .child(div().flex_none().font_weight(ty::BODY.emphasized).child(out.verb.clone()))
-        .child(press::truncated("output-target", mono(t).flex_1().child(out.target.clone()), out.target.clone()))
+        .child(target)
         .child(div().flex_none().text_color(t.tertiary).child(out.facts.clone()));
-    let mut lines = mono(t).flex().flex_col().px(pt(metrics::PAD)).py(pt(metrics::PAD)).text_color(t.secondary);
+    let mut lines = mono(t)
+        .debug_selector(|| "output-lines".to_string())
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::PAD));
     for l in &out.lines {
-        lines = lines.child(div().flex_none().child(if l.is_empty() { " ".to_string() } else { l.clone() }));
+        span += 1;
+        lines = lines.child(markdown::selectable_mono(t, span, l, t.secondary, select).flex_none());
     }
     let root = div()
         .debug_selector(|| "tool-output".to_string())

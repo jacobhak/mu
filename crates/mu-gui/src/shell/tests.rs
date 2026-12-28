@@ -1162,6 +1162,79 @@ fn clicking_text_inside_an_unfocused_tile_focuses_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn dragging_across_the_live_terminal_copies_the_visible_prompt(cx: &mut TestAppContext) {
+    let (shell, _, vcx) = app_window(cx);
+    let key = session_tab(&shell, vcx);
+    let (input, _keys) = tokio::sync::mpsc::unbounded_channel();
+    let (reply, _size) = tokio::sync::oneshot::channel();
+    use mu_base::events::AgentEvent;
+    shell.update_in(vcx, |s, window, cx| {
+        s.sessions[&key].update(cx, |v, cx| {
+            for event in [
+                AgentEvent::ToolStart {
+                    id: "p1".into(),
+                    name: "bash".into(),
+                    builtin: true,
+                    args: serde_json::json!({"command":"login", "pty":true}),
+                },
+                AgentEvent::PtyOpen { id: "p1".into(), input, reply },
+            ] {
+                v.on_out(crate::bridge::SessionOut::Event(event), window, cx);
+            }
+        });
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.run_until_parked();
+    let url = shell.update_in(vcx, |s, window, cx| {
+        s.sessions[&key].update(cx, |v, cx| {
+            let width = v.agent().pty.as_ref().unwrap().size().0 as usize;
+            let url = format!("https://example.org/login?code={}", "x".repeat(width));
+            v.on_out(
+                crate::bridge::SessionOut::Event(AgentEvent::ToolOutput {
+                    id: "p1".into(),
+                    chunk: format!("old\rOpen:\r\n{url}\r\nCode: "),
+                }),
+                window,
+                cx,
+            );
+            url
+        })
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let card = vcx.debug_bounds("pty-card").expect("interactive terminal");
+    let bottom = card.bottom() - gpui::px(11.0);
+    let start = gpui::point(
+        card.left() + gpui::px(crate::theme::metrics::PAD + 1.0),
+        bottom - gpui::px(3.5 * crate::theme::ty::CODE.line),
+    );
+    let end = gpui::point(card.center().x, bottom - gpui::px(0.5 * crate::theme::ty::CODE.line));
+    let none = gpui::Modifiers::none();
+    vcx.simulate_mouse_down(start, gpui::MouseButton::Left, none);
+    vcx.simulate_mouse_move(end, gpui::MouseButton::Left, none);
+    vcx.simulate_mouse_up(end, gpui::MouseButton::Left, none);
+    vcx.simulate_keystrokes("cmd-c");
+    let clip = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(clip, Some(format!("Open:\n{url}\nCode: ")));
+
+    shell.update_in(vcx, |s, window, cx| {
+        s.sessions[&key].update(cx, |v, cx| {
+            v.on_out(
+                crate::bridge::SessionOut::Event(AgentEvent::ToolOutput { id: "p1".into(), chunk: "\rNext: ".into() }),
+                window,
+                cx,
+            );
+        });
+    });
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("untouched".into()));
+    });
+    vcx.simulate_keystrokes("cmd-c");
+    let clip = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(clip.as_deref(), Some("untouched"), "a repaint invalidates the old selection");
+}
+
+#[gpui::test]
 fn clicking_a_pty_tile_or_its_composer_forwards_keys_to_the_terminal(cx: &mut TestAppContext) {
     let (shell, vcx) = setup(cx);
     let k0 = session_tab(&shell, vcx);
