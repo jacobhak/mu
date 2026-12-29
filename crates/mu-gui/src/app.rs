@@ -176,6 +176,7 @@ const CASCADE: f32 = 28.0;
 pub fn start(cx: &mut App, launch: Launch) -> Option<(WindowHandle<Root>, gpui::Entity<Shell>)> {
     crate::guard::mark_ui_thread();
     windows::started(cx);
+    cx.on_app_quit(crate::hub::ProjectWrites::finish).detach();
     let Launch { windows: pre, front, problem } = launch;
     let launched = &pre[front].cfg;
     keys::set_keyboard(launched.mu.gui.keyboard);

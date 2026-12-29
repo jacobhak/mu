@@ -52,6 +52,8 @@ pub const HANDOFF_LINE_BYTES: u64 = 4096;
 pub const LIST_POLL: Duration = Duration::from_secs(2);
 /// Minimum interval between scans of the desktop's visible session history.
 pub const RECENT_EVERY: Duration = Duration::from_secs(30);
+/// Recent folders held for each host in the desktop app.
+pub const MAX_RECENT_PROJECTS: usize = 8;
 /// Maximum wait for the local agent watch to return a requested listing.
 pub const LIST_WAIT: Duration = Duration::from_secs(15);
 

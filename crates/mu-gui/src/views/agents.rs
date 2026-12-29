@@ -128,6 +128,7 @@ pub enum Head {
     /// A button of the Updates card: update the remote, or every one the card lists (`None`).
     Update(Option<String>),
     Software,
+    DismissSoftware,
 }
 
 /// A remote with agents on an older build, as the Updates card lists it.
@@ -780,10 +781,43 @@ fn update_button(
 fn software(t: &Theme, listing: &Listing, on_head: Option<&OnHead>) -> Option<Div> {
     let n = listing.software;
     (n > 0).then(|| {
+        let close = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(pt(metrics::CONTROL_H))
+            .rounded(pt(metrics::RADIUS))
+            .child(icon(Icon::X, ty::BODY, t.secondary));
+        let close = if let Some(f) = on_head.cloned() {
+            let button = press::pressable_fill(
+                "dismiss-software",
+                close,
+                Some(t.fill),
+                press::KeyRoute::Command("/remote updates dismiss"),
+                move |_, window, cx| f(Head::DismissSoftware, window, cx),
+            );
+            press::tip(press::swallow_down(button), "Dismiss until the next launch or a new update")
+                .debug_selector(|| "dismiss-software".into())
+                .into_any_element()
+        } else {
+            close.into_any_element()
+        };
         form_row(
             t,
             format!("{n} {} available", if n == 1 { "update" } else { "updates" }),
-            update_button(t, ("software", 0), "software".into(), ("Review…", false, false), Head::Software, on_head),
+            div()
+                .flex()
+                .items_center()
+                .gap(pt(metrics::GRID))
+                .child(update_button(
+                    t,
+                    ("software", 0),
+                    "software".into(),
+                    ("Review…", false, false),
+                    Head::Software,
+                    on_head,
+                ))
+                .child(close),
         )
     })
 }

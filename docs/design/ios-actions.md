@@ -182,6 +182,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.Membership | SessionViewController.refreshRow | Follow the host's lifecycle row for the open session. |
 | session.ResumeRead | SessionViewController.continueSession | Send from a stored conversation to start its agent and deliver the message. |
 | session.CancelStart | excluded | The launch sheet cannot cancel an in-flight start. |
+| session.PickedFolder | DraftAgentViewController.showRecents | Choose a recent folder on the connected host. iOS remembers it when the agent starts successfully. |
 | session.PickedHost | ConnectViewController.fill | Select the host on the connection screen. |
 | session.AddRemote | ConnectViewController.connect | Connect directly to another SSH host and profile. |
 | session.FocusSetup session.SetupStep | Onboarding.rebuild | Set Up Host presents the steps and opens the selected setting. |
