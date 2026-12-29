@@ -23,7 +23,15 @@ const ATTEMPTS: usize = 2;
 /// Failed drains after which a queued session is dropped, with one notice.
 const MAX_FAILED_DRAINS: u32 = 3;
 const MAX_TOKENS: u64 = 2048;
+/// Cap on total `AGENTS.md` text included in the review prompt so huge files do not crowd the transcript.
+const CONTEXT_CAP: usize = 32 * 1024;
 const NO_MODEL: &str = "no model is configured for the memory role (set @smol or @default)";
+
+#[derive(Clone, Debug, Deserialize)]
+struct ContextFile {
+    path: PathBuf,
+    content: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
@@ -55,7 +63,7 @@ pub fn enqueue(job: &Job, cfg: &Config) -> Result<(), String> {
 /// `pre_compaction`: reviews the session in a spawned task; returns at once.
 pub fn spawn_review(job: Job, cfg: Config) {
     tokio::spawn(async move {
-        if let Err(e) = run_job(&memory_root(), &job, &cfg, &complete_rpc).await {
+        if let Err(e) = run_job(&memory_root(), &job, &cfg, &complete_rpc, &context_files_rpc).await {
             report(&notify_ui, &job.session_id, &e);
         }
     });
@@ -67,7 +75,7 @@ pub fn spawn_drain_once(cfg: Config) {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    tokio::spawn(async move { drain(&memory_root(), &cfg, &complete_rpc, &notify_ui).await });
+    tokio::spawn(async move { drain(&memory_root(), &cfg, &complete_rpc, &context_files_rpc, &notify_ui).await });
 }
 
 pub fn queue_len() -> usize {
@@ -96,6 +104,14 @@ async fn complete_rpc(system: String, prompt: String) -> Result<Option<String>, 
     }
 }
 
+/// Loads the `AGENTS.md` context files for `cwd` from the host. Falls back to empty if unavailable.
+async fn context_files_rpc(cwd: PathBuf) -> Vec<ContextFile> {
+    let Ok(r) = mu_common::rpc::request("core/contextFiles", json!({"cwd": cwd})).await else {
+        return Vec::new();
+    };
+    serde_json::from_value(r["files"].clone()).unwrap_or_default()
+}
+
 fn notify_ui(msg: &str) {
     mu_common::rpc::notify("ui/notify", json!({"level": "warning", "message": format!("memory: {msg}")}));
 }
@@ -110,10 +126,18 @@ fn report<N: Fn(&str)>(notify: &N, session_id: &str, err: &str) {
 }
 
 /// Reviews the session's new turns into the memory at `root`. On error the cursor stays where it was.
-async fn run_job<C, Fut>(root: &Path, job: &Job, cfg: &Config, complete: &C) -> Result<Done, String>
+async fn run_job<C, Fut, L, LFut>(
+    root: &Path,
+    job: &Job,
+    cfg: &Config,
+    complete: &C,
+    load_context: &L,
+) -> Result<Done, String>
 where
     C: Fn(String, String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
+    L: Fn(PathBuf) -> LFut,
+    LFut: Future<Output = Vec<ContextFile>>,
 {
     if !cfg.review || !job.session_file.is_file() {
         return Ok(Done::Skipped);
@@ -127,8 +151,9 @@ where
     let Some(t) = transcript::extract(&loaded, cursor.as_deref(), CAP) else {
         return Ok(Done::Skipped);
     };
+    let context_files = load_context(job.cwd.clone()).await;
     let prefix = format!("review {} turns {}-{}", job.session_id, t.first_turn, t.last_turn);
-    let base = user_prompt(&mem.load()?, &mem.cfg.caps, &t.text);
+    let base = user_prompt(&mem.load()?, &mem.cfg.caps, &context_files, &t.text);
     let mut prompt = base.clone();
     let mut attempt = 1;
     loop {
@@ -180,7 +205,7 @@ fn fenced(text: &str) -> Option<&str> {
     Some(inner.trim())
 }
 
-fn user_prompt(state: &State, caps: &Caps, transcript: &str) -> String {
+fn user_prompt(state: &State, caps: &Caps, context_files: &[ContextFile], transcript: &str) -> String {
     let entries = |es: &[String]| -> String {
         if es.is_empty() {
             return "(empty)\n".into();
@@ -206,9 +231,36 @@ fn user_prompt(state: &State, caps: &Caps, transcript: &str) -> String {
     for (slug, n) in &state.notes {
         s.push_str(&format!("- {slug} ({}): {}\n", n.kind.name(), n.description));
     }
+    let ctx = format_context_files(context_files, CONTEXT_CAP);
+    if !ctx.is_empty() {
+        s.push_str("\n## Already loaded instructions (AGENTS.md — do not duplicate)\n\n");
+        s.push_str(&ctx);
+    }
     s.push_str("\n## Session transcript: new turns only\n\n");
     s.push_str(transcript);
     s
+}
+
+fn format_context_files(files: &[ContextFile], cap: usize) -> String {
+    let mut out = String::new();
+    for f in files {
+        let body = f.content.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let chunk = format!("### {}\n{}\n\n", f.path.display(), body);
+        if out.len() + chunk.len() > cap {
+            let mut take = cap.saturating_sub(out.len());
+            while take > 0 && !chunk.is_char_boundary(take) {
+                take -= 1;
+            }
+            out.push_str(&chunk[..take]);
+            out.push_str("\n[... truncated]\n");
+            break;
+        }
+        out.push_str(&chunk);
+    }
+    out
 }
 
 /// `Mem` for `root`, with the repository of `cwd`.
@@ -320,14 +372,16 @@ async fn requeue_failed(root: &Path, cfg: &Config, session_id: &str) -> Result<b
 /// Reviews the first `DRAIN_LIMIT` queued sessions in turn. An entry leaves the queue once its review succeeds,
 /// its session file is gone, or it has failed `MAX_FAILED_DRAINS` drains (one notice); other failures go to the
 /// back of the queue and are reported. A missing model counts for nothing: it is not the session's fault.
-async fn drain<C, Fut, N>(root: &Path, cfg: &Config, complete: &C, notify: &N)
+async fn drain<C, Fut, L, LFut, N>(root: &Path, cfg: &Config, complete: &C, load_context: &L, notify: &N)
 where
     C: Fn(String, String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
+    L: Fn(PathBuf) -> LFut,
+    LFut: Future<Output = Vec<ContextFile>>,
     N: Fn(&str),
 {
     for job in read_queue(root).into_iter().take(DRAIN_LIMIT) {
-        let failure = match run_job(root, &job, cfg, complete).await {
+        let failure = match run_job(root, &job, cfg, complete, load_context).await {
             Ok(_) => dequeue(root, cfg, &job.session_id).await.err(),
             Err(e) => Some(e),
         };
@@ -417,6 +471,10 @@ mod tests {
         Config::default()
     }
 
+    fn no_ctx(_: PathBuf) -> std::future::Ready<Vec<ContextFile>> {
+        std::future::ready(Vec::new())
+    }
+
     #[test]
     fn a_review_applies_its_ops_commits_and_moves_the_cursor() {
         let env = env("ok");
@@ -425,17 +483,49 @@ mod tests {
             Fake::new(&[Some("```json\n[{\"op\": \"add\", \"file\": \"user\", \"text\": \"Prefers tabs\"}]\n```")]);
         let model = |_: String, p: String| std::future::ready(fake.answer(p));
         rt().block_on(async {
-            assert_eq!(run_job(&env.root, &job, &cfg(), &model).await.unwrap(), Done::Reviewed);
+            assert_eq!(run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.unwrap(), Done::Reviewed);
             assert_eq!(at(&env.root, &cfg()).load().unwrap().user, ["Prefers tabs"]);
             let log = gitx::log(&env.root, 5).await.unwrap();
             assert_eq!(log[0].message, "review s1 turns 1-2: add user");
             assert_eq!(read_cursor(&env.root, "s1").as_deref(), Some("e4"));
             let prompt = fake.prompts.borrow()[0].clone();
             assert!(prompt.contains("## user.md") && prompt.contains("Turn 2 instruction"), "{prompt}");
+            assert!(!prompt.contains("Already loaded instructions"), "{prompt}");
             // Nothing after the cursor: skipped without a model call.
-            assert_eq!(run_job(&env.root, &job, &cfg(), &model).await.unwrap(), Done::Skipped);
+            assert_eq!(run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.unwrap(), Done::Skipped);
             assert_eq!(fake.calls(), 1);
         });
+    }
+
+    #[test]
+    fn review_prompt_includes_loaded_context_files_and_truncates_at_cap() {
+        let env = env("ctx");
+        let job = session(&env, "sctx", 2);
+        let fake = Fake::new(&[Some("[]")]);
+        let model = |_: String, p: String| std::future::ready(fake.answer(p));
+        let seen_cwd = RefCell::new(None::<PathBuf>);
+        let ctx = |cwd: PathBuf| {
+            *seen_cwd.borrow_mut() = Some(cwd);
+            std::future::ready(vec![ContextFile {
+                path: PathBuf::from("/repo/AGENTS.md"),
+                content: "Always work in a worktree.".into(),
+            }])
+        };
+        rt().block_on(async {
+            assert_eq!(run_job(&env.root, &job, &cfg(), &model, &ctx).await.unwrap(), Done::Reviewed);
+        });
+        assert_eq!(seen_cwd.borrow().as_deref(), Some(env.cwd.as_path()));
+        let prompt = fake.prompts.borrow()[0].clone();
+        assert!(
+            prompt.contains("## Already loaded instructions")
+                && prompt.contains("### /repo/AGENTS.md")
+                && prompt.contains("Always work in a worktree."),
+            "{prompt}"
+        );
+        let truncated =
+            format_context_files(&[ContextFile { path: PathBuf::from("/a/AGENTS.md"), content: "é".repeat(40) }], 30);
+        assert!(truncated.ends_with("\n[... truncated]\n"), "{truncated}");
+        assert!(truncated.len() < 60, "{truncated}");
     }
 
     #[test]
@@ -445,7 +535,7 @@ mod tests {
         let fake = Fake::new(&[None]);
         let model = |_: String, p: String| std::future::ready(fake.answer(p));
         rt().block_on(async {
-            assert_eq!(run_job(&env.root, &job, &cfg(), &model).await.unwrap(), Done::Skipped);
+            assert_eq!(run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.unwrap(), Done::Skipped);
             assert_eq!(fake.calls(), 0);
             assert!(read_cursor(&env.root, "s2").is_none());
         });
@@ -461,7 +551,7 @@ mod tests {
         ]);
         let model = |_: String, p: String| std::future::ready(fake.answer(p));
         rt().block_on(async {
-            assert_eq!(run_job(&env.root, &job, &cfg(), &model).await.unwrap(), Done::Reviewed);
+            assert_eq!(run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.unwrap(), Done::Reviewed);
             assert_eq!(fake.calls(), 2);
             let retry = fake.prompts.borrow()[1].clone();
             assert!(retry.contains("rejected") && retry.contains("not a JSON array"), "{retry}");
@@ -479,7 +569,7 @@ mod tests {
         let fake = Fake::new(&[Some(r#"[{"op": "remove", "file": "user", "match": "nothing here"}]"#), Some("[]")]);
         let model = |_: String, p: String| std::future::ready(fake.answer(p));
         rt().block_on(async {
-            assert_eq!(run_job(&env.root, &job, &cfg(), &model).await.unwrap(), Done::Reviewed);
+            assert_eq!(run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.unwrap(), Done::Reviewed);
             assert!(fake.prompts.borrow()[1].contains("hits no entry"));
             assert_eq!(read_cursor(&env.root, "s5").as_deref(), Some("e4"));
         });
@@ -492,7 +582,7 @@ mod tests {
         let fake = Fake::new(&[Some("garbage"), Some("still garbage")]);
         let model = |_: String, p: String| std::future::ready(fake.answer(p));
         rt().block_on(async {
-            assert!(run_job(&env.root, &job, &cfg(), &model).await.is_err());
+            assert!(run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.is_err());
             assert_eq!(fake.calls(), 2);
             assert!(read_cursor(&env.root, "s6").is_none());
         });
@@ -505,7 +595,7 @@ mod tests {
         let model =
             |_: String, _: String| std::future::ready(Err::<Option<String>, String>("HTTP 429: rate limited".into()));
         rt().block_on(async {
-            let e = run_job(&env.root, &job, &cfg(), &model).await.unwrap_err();
+            let e = run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.unwrap_err();
             assert!(e.contains("HTTP 429: rate limited"), "{e}");
         });
     }
@@ -519,7 +609,7 @@ mod tests {
         let seen = RefCell::new(Vec::<String>::new());
         let notify = |m: &str| seen.borrow_mut().push(m.to_string());
         rt().block_on(async {
-            let e = run_job(&env.root, &job, &cfg(), &model).await.unwrap_err();
+            let e = run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.unwrap_err();
             assert_eq!(e, NO_MODEL);
             assert_eq!(fake.calls(), 1);
         });
@@ -566,7 +656,7 @@ mod tests {
         let model = |_: String, p: String| std::future::ready(fake.answer(p));
         let seen = RefCell::new(Vec::<String>::new());
         let notify = |m: &str| seen.borrow_mut().push(m.to_string());
-        rt().block_on(drain(&env.root, &cfg(), &model, &notify));
+        rt().block_on(drain(&env.root, &cfg(), &model, &no_ctx, &notify));
         assert_eq!(fake.calls(), 2, "the gone session needs no call");
         let left: Vec<String> = read_queue(&env.root).into_iter().map(|j| j.session_id).collect();
         assert_eq!(left, ["c", "d"]);
@@ -584,12 +674,12 @@ mod tests {
         let model = |_: String, p: String| std::future::ready(bad.answer(p));
         let seen = RefCell::new(Vec::<String>::new());
         let notify = |m: &str| seen.borrow_mut().push(m.to_string());
-        rt().block_on(drain(&env.root, &cfg(), &model, &notify));
+        rt().block_on(drain(&env.root, &cfg(), &model, &no_ctx, &notify));
         assert_eq!(ids(), ["d", "a", "b", "c"]);
         assert!(read_queue(&env.root).iter().skip(1).all(|j| j.failed == 1));
         let good = Fake::new(&[Some("[]")]);
         let model = |_: String, p: String| std::future::ready(good.answer(p));
-        rt().block_on(drain(&env.root, &cfg(), &model, &notify));
+        rt().block_on(drain(&env.root, &cfg(), &model, &no_ctx, &notify));
         assert_eq!(ids(), ["c"], "d was reached on the second drain");
     }
 
@@ -602,7 +692,7 @@ mod tests {
         let seen = RefCell::new(Vec::<String>::new());
         let notify = |m: &str| seen.borrow_mut().push(m.to_string());
         for _ in 0..MAX_FAILED_DRAINS {
-            rt().block_on(drain(&env.root, &cfg(), &model, &notify));
+            rt().block_on(drain(&env.root, &cfg(), &model, &no_ctx, &notify));
         }
         assert_eq!(queue_len_in(&env.root), 0);
         let seen = seen.borrow();
@@ -623,7 +713,7 @@ mod tests {
             std::future::ready(Ok::<_, String>(Some(r#"[{"op": "add", "file": "user", "text": "x"}]"#.to_string())))
         };
         rt().block_on(async {
-            let e = run_job(&env.root, &job, &cfg(), &model).await.unwrap_err();
+            let e = run_job(&env.root, &job, &cfg(), &model, &no_ctx).await.unwrap_err();
             assert!(e.contains("user.md"), "{e}");
             assert!(!e.contains("rejected"), "{e}");
         });

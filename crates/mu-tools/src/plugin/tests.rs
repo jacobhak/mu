@@ -28,6 +28,10 @@ fn group_running(pgid: i32) -> bool {
 
 /// A plugin script: answers `initialize`, then hangs on `tool/call` or exits, per `on_call`.
 fn host(on_call: &str, lifetime: &str) -> (Rc<PluginHost>, std::path::PathBuf) {
+    host_named("t", on_call, lifetime)
+}
+
+fn host_named(name: &str, on_call: &str, lifetime: &str) -> (Rc<PluginHost>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("mu-plug-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = format!(
@@ -43,7 +47,7 @@ done
     );
     std::fs::write(dir.join("p.sh"), script).unwrap();
     let m = Manifest {
-        name: "t".into(),
+        name: name.into(),
         command: vec!["sh".into(), "p.sh".into()],
         lifetime: manifest::Lifetime::parse(lifetime).unwrap(),
         hooks: vec![],
@@ -131,6 +135,39 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"content":"ok"}}\n' "$id""#;
         assert_eq!(std::fs::read(stored).unwrap(), b"hi");
         h.shutdown_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn core_context_files_is_restricted_to_memory_plugin() {
+    run(async {
+        let project = std::env::temp_dir().join(format!("mu-ctx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("AGENTS.md"), "unique-rule-marker").unwrap();
+        let req = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "core/contextFiles",
+            "params": { "cwd": project },
+        }))
+        .unwrap();
+        let on_call = format!(
+            "printf '%s\\n' '{req}'\nread -r r1\nprintf '%s\\n' \"$r1\" > replies.log\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"content\":\"ok\"}}}}\\n' \"$id\""
+        );
+        let (h_mem, dir_mem) = host_named("memory", &on_call, "session");
+        assert_eq!(h_mem.call_tool("slow", &json!({}), &CancellationToken::new()).await.text, "ok");
+        let reply = std::fs::read_to_string(dir_mem.join("replies.log")).unwrap();
+        assert!(reply.contains("unique-rule-marker"), "{reply}");
+        h_mem.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(dir_mem);
+
+        let (h_other, dir_other) = host_named("other", &on_call, "session");
+        assert_eq!(h_other.call_tool("slow", &json!({}), &CancellationToken::new()).await.text, "ok");
+        let denied = std::fs::read_to_string(dir_other.join("replies.log")).unwrap();
+        assert!(denied.contains("only for the memory plugin"), "{denied}");
+        h_other.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(dir_other);
+        let _ = std::fs::remove_dir_all(project);
     });
 }
 

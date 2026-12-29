@@ -411,6 +411,20 @@ async fn handle_plugin_request(proc: Rc<Proc>, slot: Rc<Slot>, shared: Rc<Shared
                 mu_provider::auth::web::plugin_config(&mu_provider::auth::store::Store::new()).await
             }
             "core/webSearch" => Err("core/webSearch is only for the web plugin".into()),
+            "core/contextFiles" if proc.name == "memory" => {
+                let cwd = p["cwd"]
+                    .as_str()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| shared.init.borrow().cwd.clone().into());
+                let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                let agent_dir = mu_common::paths::profile_home();
+                let files: Vec<Value> = crate::context::load(&cwd, &home, &agent_dir)
+                    .into_iter()
+                    .map(|f| json!({ "path": f.path, "content": f.content }))
+                    .collect();
+                Ok(json!({ "files": files }))
+            }
+            "core/contextFiles" => Err("core/contextFiles is only for the memory plugin".into()),
             "core/secrets" => core_secrets(&proc.name, p),
             "ui/notify" => {
                 let level = p["level"].as_str().unwrap_or("info");
@@ -428,7 +442,7 @@ async fn handle_plugin_request(proc: Rc<Proc>, slot: Rc<Slot>, shared: Rc<Shared
             Err(e)
                 if matches!(
                     req.method.as_str(),
-                    "core/mcpSecret" | "core/webSearch" | "core/complete" | "core/secrets"
+                    "core/mcpSecret" | "core/webSearch" | "core/complete" | "core/secrets" | "core/contextFiles"
                 ) && !not_found =>
             {
                 Response::err_kind(id, -32603, e, err_kind)
