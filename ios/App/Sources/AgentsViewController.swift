@@ -613,6 +613,10 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
             reload(refreshPRs: false)
             return
         }
+        // Another client can archive or restore a session without changing any live agent.
+        if isCurrent, !membershipPending, pendingRows.isEmpty, history != .loading, !loadingMore {
+            loadMembership(poll: true)
+        }
         let stale = (tableView.indexPathsForVisibleRows ?? []).filter { path in
             guard let agent = agent(at: path), agent.state == "idle", let age = age(since: agent.modified),
                   let cell = tableView.cellForRow(at: path) as? AgentListCell else { return false }
@@ -646,6 +650,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     /// The host's lifecycle rows; `nil` on a host without them, or until it has answered. The list is then the
     /// live agents and the recent sessions.
     private var members: Membership?
+    var readMembership = HostSessions.membership
     private var membershipPending = false
     private var membershipGeneration = 0
     private var archivedRows: [SessionRow] = []
@@ -899,13 +904,21 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     }
 
     /// Reads which sessions are Active. A failed read keeps the last rows, and hosts without them answer `nil`.
-    private func loadMembership() {
+    private func loadMembership(poll: Bool = false) {
         membershipPending = true
         membershipGeneration += 1
         let mine = membershipGeneration
-        HostSessions.membership(live: full.agents.map(\.id)) { [weak self] result in
+        readMembership(full.agents.map(\.id)) { [weak self] result in
             guard let self, mine == self.membershipGeneration else { return }
             self.membershipPending = false
+            if poll {
+                guard case .success(let found) = result, found != self.members,
+                      !self.loading, !self.tableView.isEditing, self.pendingRows.isEmpty else {
+                    self.loadHistoryIfNeeded()
+                    return
+                }
+                self.history = .unloaded
+            }
             switch result {
             case .success(let found):
                 self.members = found
