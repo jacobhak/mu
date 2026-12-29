@@ -1713,15 +1713,116 @@ fn draft_on(app: &mut App, host: &str, dir: &std::path::Path) {
     let at = rows.iter().position(|r| r == host).unwrap_or_else(|| panic!("no row for {host} in {rows:?}"));
     app.wait_for("the host pop-up", |app| app.bounds(row_id(at)).is_some());
     app.click(row_id(at));
+    choose_draft_folder(app, &view, dir);
+    let want = (crate::places::DraftHost::Remote(host.to_string()), dir.to_path_buf());
+    assert_eq!(app.vcx.read_entity(&view, |v, _| v.draft_place()), Some(want), "the draft is where it was sent");
+}
+
+fn choose_draft_folder(app: &mut App, view: &Entity<SessionView>, dir: &std::path::Path) {
+    use crate::views::session::row_id;
     app.click("place-folder");
-    let last = app.vcx.read_entity(&view, |v, _| v.place_rows()).len() - 1;
+    let last = app.vcx.read_entity(view, |v, _| v.place_rows()).len() - 1;
     app.wait_for("the folder pop-up", |app| app.bounds(row_id(last)).is_some());
     app.click(row_id(last));
     app.vcx.write_to_clipboard(gpui::ClipboardItem::new_string(dir.display().to_string()));
     app.press("ctrl-v");
     app.press("enter");
-    let want = (crate::places::DraftHost::Remote(host.to_string()), dir.to_path_buf());
-    assert_eq!(app.vcx.read_entity(&view, |v, _| v.draft_place()), Some(want), "the draft is where it was sent");
+}
+
+#[gpui::test]
+fn project_picker_remembers_a_confirmed_local_folder_in_a_new_draft(cx: &mut TestAppContext) {
+    use crate::places::DraftHost;
+    use crate::views::session::row_id;
+
+    let env = env();
+    let dir = env.work.path().join("local-project");
+    std::fs::create_dir(&dir).unwrap();
+    let mut app = App::launch(cx);
+    let first = app.session();
+    choose_draft_folder(&mut app, &first, &dir);
+    assert_eq!(app.vcx.read_entity(&first, |v, _| v.draft_place()), Some((DraftHost::Local, dir.clone())));
+
+    app.press("cmd-t");
+    let next = app.newest_session();
+    app.click("place-folder");
+    let rows = app.vcx.read_entity(&next, |v, _| v.place_rows());
+    let at = rows.iter().position(|row| row == "local-project").unwrap_or_else(|| panic!("folder lost: {rows:?}"));
+    app.wait_for("the local project row", |app| app.bounds(row_id(at)).is_some());
+    app.click(row_id(at));
+    assert_eq!(app.vcx.read_entity(&next, |v, _| v.draft_place()), Some((DraftHost::Local, dir)));
+
+    app.drain();
+    let hub = app.shell.read_with(&app.vcx, |s, _| s.hub().downgrade());
+    close_as_quit(&mut app);
+    drop((app, first, next));
+    cx.update(crate::windows::started);
+    cx.run_until_parked();
+    assert!(hub.upgrade().is_none(), "the relaunched app must read the history from disk");
+    let mut app = App::launch(cx);
+    app.press("cmd-t");
+    let view = app.newest_session();
+    app.click("place-folder");
+    app.wait_for("the local folder after restart", |app| {
+        app.vcx.read_entity(&view, |v, _| v.place_rows().iter().any(|row| row == "local-project"))
+    });
+}
+
+#[gpui::test]
+fn project_picker_remembers_confirmed_remote_folders_in_a_new_draft(cx: &mut TestAppContext) {
+    use crate::places::DraftHost;
+    use crate::views::session::row_id;
+
+    let env = remote_env();
+    let dir = env.work.path().join("remote-project");
+    let other = env.work.path().join("another-remote-project");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let mut app = App::launch(cx);
+    draft_on(&mut app, "here", &dir);
+    send(&mut app, &format!("/remote new here {}", other.display()));
+    let explicit = app.newest_session();
+    let host = DraftHost::Remote("here".into());
+    assert_eq!(app.vcx.read_entity(&explicit, |v, _| v.draft_place()), Some((host.clone(), other)));
+
+    app.press("cmd-t");
+    let next = app.newest_session();
+    app.click("place-folder");
+    let rows = app.vcx.read_entity(&next, |v, _| v.place_rows());
+    assert!(rows.iter().any(|row| row == "another-remote-project"), "folder lost: {rows:?}");
+    let at = rows.iter().position(|row| row == "remote-project").unwrap_or_else(|| panic!("folder lost: {rows:?}"));
+    app.wait_for("the remote project row", |app| app.bounds(row_id(at)).is_some());
+    app.click(row_id(at));
+    assert_eq!(app.vcx.read_entity(&next, |v, _| v.draft_place()), Some((host, dir)));
+}
+
+#[gpui::test]
+fn project_picker_remembers_a_remote_folder_after_its_agent_leaves_the_listing(cx: &mut TestAppContext) {
+    use crate::views::session::row_id;
+
+    let env = env();
+    let listing = env.home.join("project-listing");
+    let remote = json!({"remote": "here", "new": ["/bin/false"]});
+    let agent = json!({"id": "previous", "cwd": "/work/previous-project", "started": 1,
+                       "host": "here", "attach": ["/bin/false"]});
+    let sources = json!([["/bin/cat", listing]]);
+    std::fs::write(env.home.join("config.toml"), format!("[sessions]\nsources = {sources}\n")).unwrap();
+    std::fs::write(&listing, format!("{remote}\n{agent}\n")).unwrap();
+    let mut app = App::launch(cx);
+    app.wait_for("the remote agent to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| !s.remote_agent_ids().is_empty())
+    });
+
+    std::fs::write(&listing, format!("{remote}\n")).unwrap();
+    app.refresh_sources("the remote agent to leave the listing", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_agent_ids().is_empty() && s.remote_targets() == ["here"])
+    });
+    let view = app.session();
+    app.click("place-host");
+    app.wait_for("the remote host row", |app| app.bounds(row_id(1)).is_some());
+    app.click(row_id(1));
+    app.click("place-folder");
+    let rows = app.vcx.read_entity(&view, |v, _| v.place_rows());
+    assert_eq!(rows, ["previous-project", "Other Folder…"]);
 }
 
 #[gpui::test]
@@ -2326,6 +2427,16 @@ fn fleet_env() -> Env {
     Env::with_fleet("[permissions]\nmode = \"ask\"\n", model())
 }
 
+#[gpui::test]
+fn dismissing_software_updates_leaves_stale_agent_actions_alone(cx: &mut TestAppContext) {
+    let env = fleet_env();
+    let mut app = App::launch(cx);
+    app.wait_for("Review software updates", |app| app.bounds("software").is_some());
+    app.click("dismiss-software");
+    app.wait_for("the notice to go", |app| app.bounds("software").is_none());
+    assert!(app.bounds("update-0").is_some());
+    assert!(!env.home.join("old-updated").exists());
+}
 #[gpui::test]
 fn a_remote_release_offers_review_without_installing(cx: &mut TestAppContext) {
     let env = fleet_env();

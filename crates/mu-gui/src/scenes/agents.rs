@@ -358,6 +358,7 @@ fn with_updates(running: bool) -> Listing {
     let mut l = listing();
     let update =
         |remote: &str, what: &str, running| agents::Update { remote: remote.into(), what: what.into(), running };
+    l.software = 2;
     l.updates = vec![
         update("buildbox", "1 agent on an older build", false),
         update("devbox", "2 agents on an older build", running),

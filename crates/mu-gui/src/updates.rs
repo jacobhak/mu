@@ -19,11 +19,18 @@ use mu_front::host::sessions::{ACTION_WAIT, MAINTAIN_WAIT, Maintain, run_action}
 use serde_json::Value;
 use std::{collections::BTreeMap, rc::Rc, time::Instant};
 
+type Dismissed = BTreeMap<Option<String>, BTreeMap<&'static str, String>>;
+
+#[derive(Default)]
+struct Dismissals(BTreeMap<std::path::PathBuf, Dismissed>);
+impl gpui::Global for Dismissals {}
+
 #[derive(Default)]
 pub struct Software {
     pub automatic: bool,
     busy: bool,
     machines: BTreeMap<Option<String>, Machine>,
+    dismissed: Dismissed,
 }
 struct Machine {
     checked: Instant,
@@ -34,11 +41,40 @@ struct Row {
     name: &'static str,
     runtime: Option<&'static str>,
     detail: String,
-    available: bool,
+    available: Option<String>,
 }
 impl Software {
+    pub fn for_profile(home: &Home, cx: &App) -> Self {
+        let mut software = Self::default();
+        if let Some(saved) = cx.try_global::<Dismissals>().and_then(|d| d.0.get(&home.profile_home())) {
+            software.dismissed.clone_from(saved);
+        }
+        software
+    }
     pub fn count(&self) -> usize {
-        self.machines.values().flat_map(|m| &m.rows).filter(|r| r.available).count()
+        self.machines.values().flat_map(|m| &m.rows).filter(|r| r.available.is_some()).count()
+    }
+    pub fn notice_count(&self) -> usize {
+        for (host, m) in &self.machines {
+            for r in &m.rows {
+                if let Some(version) = &r.available
+                    && self.dismissed.get(host).and_then(|versions| versions.get(r.name)) != Some(version)
+                {
+                    return self.count();
+                }
+            }
+        }
+        0
+    }
+    fn dismiss(&mut self, home: &Home, cx: &mut App) {
+        for (host, m) in &self.machines {
+            for r in &m.rows {
+                if let Some(version) = &r.available {
+                    self.dismissed.entry(host.clone()).or_default().insert(r.name, version.clone());
+                }
+            }
+        }
+        cx.default_global::<Dismissals>().0.insert(home.profile_home(), self.dismissed.clone());
     }
     fn actions(&self) -> Vec<Action> {
         let mut actions = vec![Action::Check];
@@ -47,7 +83,7 @@ impl Software {
         }
         for (host, m) in &self.machines {
             for r in &m.rows {
-                if r.available {
+                if r.available.is_some() {
                     actions.push(Action::One(host.clone(), r.runtime));
                 }
             }
@@ -82,6 +118,7 @@ fn rows(status: &Value, can_update: bool) -> Vec<Row> {
         let version =
             if runtime.is_some() { &info["version"] } else { &status["version"] }.as_str().unwrap_or("Unknown");
         let latest = info[if runtime.is_some() { "latest" } else { "tag" }].as_str();
+        let available = latest.filter(|_| can_update && info["status"] == "available").map(str::to_owned);
         let (version, latest) = if runtime.is_none() {
             let version = version.split_once(" oh-my-pi crates ").map_or(version, |(mu, _)| mu);
             (release_label(version), latest.map(release_label))
@@ -97,12 +134,7 @@ fn rows(status: &Value, can_update: bool) -> Vec<Row> {
                 info["reason"].as_str().or(status["error"].as_str()).unwrap_or("Could not check for updates").to_owned()
             }
         };
-        rows.push(Row {
-            name,
-            runtime,
-            detail,
-            available: can_update && state == Some("available") && latest.is_some(),
-        });
+        rows.push(Row { name, runtime, detail, available });
     }
     rows
 }
@@ -138,6 +170,10 @@ fn run(home: &Home, argv: &[String], install: bool) -> Result<String, String> {
 }
 
 impl Hub {
+    pub(crate) fn dismiss_updates(&mut self, cx: &mut Context<Self>) {
+        self.software.dismiss(&self.home, cx);
+        cx.emit(HubEvent::Changed);
+    }
     pub fn check_software(&mut self, cx: &mut Context<Self>) {
         if self.software.busy {
             return;
@@ -222,7 +258,7 @@ impl Hub {
             }
             // Replace mu last: the installer can replace the bundled runtime launcher too.
             for (i, r) in m.rows.iter().enumerate().rev() {
-                if !r.available || !(action == Action::All || action == Action::One(host.clone(), r.runtime)) {
+                if r.available.is_none() || !(action == Action::All || action == Action::One(host.clone(), r.runtime)) {
                     continue;
                 }
                 let mut argv = cmd.clone();
@@ -245,7 +281,7 @@ impl Hub {
                 ux::gone::update(&this, cx, |h, cx| {
                     if let Some(m) = h.software.machines.get_mut(&host) {
                         let r = &mut m.rows[i];
-                        r.available = false;
+                        r.available = None;
                         match result {
                             Ok(text)
                                 if host.is_some()
@@ -379,7 +415,7 @@ fn panel(t: &Theme, s: &Software, focus: ButtonFocus, press: Option<&OnPress<Act
                     .py(pt(metrics::GRID))
                     .child(label)
                     .child(detail);
-                if r.available && !s.busy {
+                if r.available.is_some() && !s.busy {
                     row = row.child(controls(vec![i]).flex_none());
                     i += 1;
                 }
@@ -436,11 +472,37 @@ fn available_mu_shows_the_installed_build_and_short_release_without_dependency_v
     let r = rows(&status, true);
     assert_eq!(r[0].detail, "0.1.0 (b3b60b0b80c0) → mu-20261215-92f9e2c");
     assert_eq!(
-        (r[1].name, r[1].runtime, r[1].detail.as_str(), r[1].available),
-        ("Codex", Some("codex"), "0.177.4 → 0.179.0", true)
+        (r[1].name, r[1].runtime, r[1].detail.as_str(), r[1].available.as_deref()),
+        ("Codex", Some("codex"), "0.177.4 → 0.179.0", Some("0.179.0"))
     );
 }
 
+#[gpui::test]
+fn dismissed_updates_stay_reviewable_and_only_new_offers_restore_the_notice(cx: &mut gpui::TestAppContext) {
+    let home = Home::at(std::path::Path::new("/test"));
+    let machine = |tag: &str| Machine {
+        checked: Instant::now(),
+        rows: rows(&serde_json::json!({"update":{"status":"available","tag":tag}}), true),
+        update: None,
+    };
+    let mut s = Software::default();
+    s.machines.insert(None, machine("2"));
+    cx.update(|cx| s.dismiss(&home, cx));
+    let mut other = cx.update(|cx| Software::for_profile(&home.clone().with_profile(Some("work".into())), cx));
+    other.machines.insert(None, machine("2"));
+    assert_eq!(other.notice_count(), 1);
+    let mut s = cx.update(|cx| Software::for_profile(&home, cx));
+    s.machines.insert(None, machine("2"));
+    assert_eq!(s.notice_count(), 0);
+    assert!(s.actions().contains(&Action::All));
+    s.machines.insert(Some("dev".into()), machine("2"));
+    assert_eq!(s.notice_count(), 2);
+    cx.update(|cx| s.dismiss(&home, cx));
+    s.machines.remove(&None);
+    assert_eq!(s.notice_count(), 0);
+    s.machines.insert(Some("dev".into()), machine("3"));
+    assert_eq!(s.notice_count(), 1);
+}
 #[cfg(feature = "shots")]
 pub fn scene(t: &Theme, busy: bool) -> Div {
     let v = serde_json::json!({

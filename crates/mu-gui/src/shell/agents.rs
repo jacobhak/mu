@@ -297,9 +297,9 @@ impl Shell {
         self.session_of_row(row, cx).is_some() || crate::windows::showing(cx, &self.home, row, cx.entity_id()).is_some()
     }
 
-    /// The drafts' host and folder pop-ups offer what the last poll lists.
+    /// Feeds each draft the known hosts and their recent folders.
     pub(super) fn feed_places(&self, cx: &mut Context<Self>) {
-        let places = crate::places::Places::of(&self.roster);
+        let places = crate::places::Places::of(&self.roster, &self.hub.read(cx).recent_projects);
         for (key, view) in &self.sessions {
             let updatable = self.offers_update(view.read(cx).host_name());
             let restartable = self.is_restartable_remote(*key, cx);
@@ -400,7 +400,7 @@ impl Shell {
         let mut listing = Listing::of(rows);
         listing.focused = focused;
         listing.updates = self.update_rows();
-        listing.software = self.hub.read(cx).software.count();
+        listing.software = self.hub.read(cx).software.notice_count();
         listing.shape = AgentShape {
             scope: self.opts.gui.agent_list,
             group: self.opts.gui.agent_group,
@@ -799,6 +799,7 @@ impl Shell {
                 Head::Scope(scope) => self.set_agent_scope(scope, cx),
                 Head::CycleGroup => self.cycle_agent_group(cx),
                 Head::Software => self.software_updates(cx),
+                Head::DismissSoftware => self.hub.update(cx, crate::hub::Hub::dismiss_updates),
                 Head::Update(remote) => {
                     let names = match remote {
                         Some(name) => vec![name],
@@ -952,6 +953,7 @@ impl Shell {
                 self.after_change(window, cx);
             }
             "new" => self.remote_new(key, rest, window, cx),
+            "updates" if rest == "dismiss" => self.hub.update(cx, crate::hub::Hub::dismiss_updates),
             "updates" => self.software_updates(cx),
             "update" => self.remote_update(key, rest, window, cx),
             "stop" | "cancel" => match self.remote_row(rest, verb == "stop") {
@@ -1130,8 +1132,7 @@ impl Shell {
         }
     }
 
-    /// `/remote new <remote> [folder]`: a tab with a draft that starts on `remote`, in `folder` or where an agent
-    /// last ran there. The first message starts it.
+    /// `/remote new <remote> [folder]`: a draft tab on `remote`. The first message starts its agent.
     fn remote_new(&mut self, key: SessionKey, rest: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut words = rest.split_whitespace();
         let (Some(name), folder, None) = (words.next(), words.next(), words.next()) else {
@@ -1144,7 +1145,11 @@ impl Shell {
             return self.tell(key, &format!("No remote named {name} can start an agent here ({known})."), cx);
         }
         let host = DraftHost::Remote(name.to_string());
-        let draft = self.new_draft_on(host, folder.map(PathBuf::from), window, cx);
+        let folder = folder.map(PathBuf::from);
+        if let Some(dir) = &folder {
+            self.hub.update(cx, |h, cx| h.remember_project(host.clone(), dir.clone(), cx));
+        }
+        let draft = self.new_draft_on(host, folder, window, cx);
         self.push_tab(ViewKind::Session(draft));
         self.after_change(window, cx);
     }

@@ -219,6 +219,7 @@ pub fn started(cx: &mut App) {
     windows.quitting = false;
     windows.stopping = 0;
     windows.last = None;
+    windows.front_hub = None;
 }
 
 /// The profile of the window that closed last, while no window is open: where the next one opens.

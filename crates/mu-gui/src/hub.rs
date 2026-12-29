@@ -10,7 +10,7 @@ use crate::guard;
 use crate::launch::{self, AgentRow};
 use crate::lifecycle;
 use crate::notify::{Event, Notifier, Seen};
-use crate::places::DraftHost;
+use crate::places::{DraftHost, RecentProjects};
 use crate::session::SessionView;
 use crate::shell::{Quotas, SessionKey, Shell};
 use crate::ux;
@@ -52,9 +52,13 @@ pub struct Checked {
 pub enum HubEvent {
     /// Part of a poll came back: the roster may have changed. `local` and `remote` say when this machine's listing
     /// and the sources' rows were asked for, when this publication brings them.
-    Polled { local: Option<Instant>, remote: Option<Checked> },
+    Polled {
+        local: Option<Instant>,
+        remote: Option<Checked>,
+    },
     /// A followed agent's status changed: the list reads it again.
     Changed,
+    RecentProjectsChanged,
     /// `config.toml` or `models.toml` changed on disk (or `/reload` ran).
     ConfigReloaded,
     /// `RECENT_EVERY` passed.
@@ -77,6 +81,7 @@ pub struct Hub {
     pub(crate) home: Home,
     pub(crate) software: crate::updates::Software,
     roster: Roster,
+    pub(crate) recent_projects: RecentProjects,
     pub(crate) last_used_host: DraftHost,
     /// `[sessions] sources` in configuration order.
     sources: Vec<Vec<String>>,
@@ -122,6 +127,16 @@ struct Hubs(BTreeMap<PathBuf, WeakEntity<Hub>>);
 
 impl Global for Hubs {}
 
+#[derive(Default)]
+pub(crate) struct ProjectWrites(Option<Task<()>>);
+impl Global for ProjectWrites {}
+
+impl ProjectWrites {
+    pub fn finish(cx: &mut App) -> Task<()> {
+        cx.default_global::<Self>().0.take().unwrap_or_else(|| Task::ready(()))
+    }
+}
+
 impl Hub {
     /// The hub of `home`'s profile, made when no other window of the profile holds one; `shell` is a member of it.
     pub fn join(cx: &mut App, home: &Home, notify: MuNotify, shell: WeakEntity<Shell>) -> Entity<Hub> {
@@ -164,10 +179,11 @@ impl Hub {
         cx.on_release(move |_, cx| crate::history::Store::close(cx, &released)).detach();
         Self {
             stops: Default::default(),
+            software: crate::updates::Software::for_profile(&home, cx),
             home,
             roster: Roster::default(),
+            recent_projects: RecentProjects::default(),
             last_used_host: DraftHost::default(),
-            software: Default::default(),
             sources: Vec::new(),
             remote_history: BTreeMap::new(),
             local: None,
@@ -337,6 +353,7 @@ impl Hub {
             }
         }));
         self.start_config_watch(cx);
+        self.load_recent_projects(cx);
         self.load_stops(cx);
         self.start_sources(cx);
         let (stream, initial) = match restored {
@@ -660,8 +677,46 @@ impl Hub {
         self.roster.maintain = remote.maintain;
     }
 
+    fn load_recent_projects(&self, cx: &mut Context<Self>) {
+        let home = self.home.clone();
+        let read = guard::spawn(cx.background_executor(), move || RecentProjects::load(&home));
+        cx.spawn(async move |this, cx| {
+            ux::best_effort(read.await.map(|saved| {
+                ux::gone::update(&this, cx, |h, cx| {
+                    if h.recent_projects.merge(&saved) {
+                        cx.emit(HubEvent::RecentProjectsChanged);
+                    }
+                });
+            }));
+        })
+        .detach();
+    }
+
+    pub fn remember_project(&mut self, host: DraftHost, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.keep_recent_projects(RecentProjects::picked(host, dir), cx) {
+            cx.emit(HubEvent::RecentProjectsChanged);
+        }
+    }
+
+    fn keep_recent_projects(&mut self, projects: RecentProjects, cx: &mut Context<Self>) -> bool {
+        if !self.recent_projects.merge(&projects) {
+            return false;
+        }
+        let home = self.home.clone();
+        let recent = self.recent_projects.clone();
+        let prior = ProjectWrites::finish(cx);
+        let write = guard::spawn(cx.background_executor(), move || ux::best_effort(recent.save(&home)));
+        let pending = cx.background_executor().spawn(async move {
+            prior.await;
+            write.await;
+        });
+        cx.default_global::<ProjectWrites>().0 = Some(pending);
+        true
+    }
+
     /// Acts on what was just applied and tells the windows: the followers cover the listed agents no window shows.
     fn publish(&mut self, local: Option<Instant>, remote: Option<Checked>, cx: &mut Context<Self>) {
+        self.keep_recent_projects(RecentProjects::observed(&self.roster), cx);
         if let Some(checked) = &remote {
             self.reconcile_stops(checked, cx);
             self.check_software(cx);

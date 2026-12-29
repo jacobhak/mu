@@ -620,8 +620,11 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         menu("Find in Conversation")
         let field = app.textFields["findField"]
         XCTAssertTrue(field.appears(timeout: 5))
-        field.typeText("remotebody")
-        XCTAssertEqual(app.staticTexts["findCount"].label, "1 of 1")
+        let query = "remotebody"
+        field.typeText(query)
+        XCTAssertTrue(field.hasValue(query, timeout: 5))
+        let count = app.staticTexts["findCount"]
+        XCTAssertTrue(count.wait(for: \.label, toEqual: "1 of 1", timeout: 5), count.label)
         let table = app.tables["transcript"]
         func visibleCell(_ value: String) throws -> CGRect {
             let snapshot = try table.snapshot()

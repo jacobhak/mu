@@ -505,6 +505,7 @@ impl Shell {
         let hub = Hub::join(cx, home, notify, weak);
         let sub = cx.subscribe_in(&hub, window, |this, hub, ev: &HubEvent, window, cx| match ev {
             HubEvent::Polled { local, remote } => this.on_polled(*local, remote.as_ref(), window, cx),
+            HubEvent::RecentProjectsChanged => this.feed_places(cx),
             HubEvent::Changed => {
                 this.sync_prs(cx);
                 this.push_listing(cx);
@@ -842,6 +843,7 @@ impl Shell {
             return self.start_remote_draft(key, stamp, name, start, cwd, window, cx);
         }
         let mu = self.mu();
+        let project = cwd.clone();
         cx.spawn_in(window, async move |this, cx| {
             let started = guard::spawn(cx.background_executor(), move || {
                 start_recorded(mu, |mu| launch::start_agent(mu, &cwd, &start))
@@ -857,7 +859,10 @@ impl Shell {
                 }
                 this.starting.remove(&key);
                 match started {
-                    Ok((id, mu)) => this.attach(key, id, true, &mu, window, cx),
+                    Ok((id, mu)) => {
+                        this.hub.update(cx, |h, cx| h.remember_project(DraftHost::Local, project, cx));
+                        this.attach(key, id, true, &mu, window, cx);
+                    }
                     Err(why) => {
                         if let Some(view) = this.sessions.get(&key).cloned() {
                             view.update(cx, |v, cx| v.start_failed_draft(why, window, cx));
@@ -884,6 +889,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let argv = self.roster.targets.get(&name).cloned();
+        let host = DraftHost::Remote(name.clone());
         let mut args = vec!["--dir".to_string(), dir.display().to_string()];
         // The model is the host's own default unless the draft's chip was changed from this machine's, or setup
         // chose it for this session.
@@ -903,7 +909,12 @@ impl Shell {
                     return;
                 }
                 this.starting.remove(&key);
-                let attached = started.and_then(|(row, actions)| this.attach_started(key, row, actions, window, cx));
+                let attached = started.and_then(|(row, actions)| {
+                    let project = row.live.cwd.clone().unwrap_or(dir);
+                    this.attach_started(key, row, actions, window, cx)?;
+                    this.hub.update(cx, |h, cx| h.remember_project(host, project, cx));
+                    Ok(())
+                });
                 if let Err(why) = attached
                     && let Some(view) = this.sessions.get(&key).cloned()
                 {
@@ -1555,6 +1566,9 @@ impl Shell {
                 if let Some(view) = self.sessions.get(&key).cloned() {
                     view.update(cx, |v, cx| v.set_host(proxy, window, cx));
                 }
+            }
+            SessionEvent::PickedFolder(host, dir) => {
+                self.hub.update(cx, |h, cx| h.remember_project(host.clone(), dir.clone(), cx));
             }
             SessionEvent::DraftHostFallback => {
                 let proxy = Some(self.local_host(window, cx));

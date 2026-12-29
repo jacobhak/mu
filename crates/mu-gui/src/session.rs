@@ -134,7 +134,7 @@ struct Draft {
     /// When a click outside last closed a pop-up, and which: the click on its button that follows is the same
     /// gesture.
     place_closed: Option<(Instant, tile::Open)>,
-    /// What the host and folder pop-ups offer: the last poll's remotes and recent folders.
+    /// What the host and folder pop-ups offer.
     places: Places,
     /// The pop-up open under its button, its highlighted row, and the path typed in "Other Folder…".
     open: Option<tile::Open>,
@@ -339,6 +339,7 @@ pub enum SessionEvent {
     CancelStart,
     /// The user confirmed a host in the draft's picker.
     PickedHost(DraftHost),
+    PickedFolder(DraftHost, PathBuf),
     /// A draft's remote disappeared from the roster and fell back to this machine.
     DraftHostFallback,
     /// A narrowed list for the palette (`/resume`, `/plans`, `/rewind`, `/copy`, `/open`).
@@ -970,12 +971,12 @@ impl SessionView {
                 }
                 DraftHost::Remote(_) => PathBuf::from(chosen),
             };
+            cx.emit(SessionEvent::PickedFolder(d.host.clone(), d.dir.clone()));
             self.close_place(window, cx);
         }
     }
 
-    /// A row of the open pop-up: a host (the draft moves there, to the folder an agent last ran in on it), a folder,
-    /// or the last row, which asks for one that is not listed.
+    /// A row of the open pop-up: a host, a folder, or an option to add one.
     fn pick_place(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &mut self.draft else { return };
         match d.open {
@@ -998,6 +999,7 @@ impl SessionView {
                     if d.host == DraftHost::Local {
                         d.local_dir = d.dir.clone();
                     }
+                    cx.emit(SessionEvent::PickedFolder(d.host.clone(), d.dir.clone()));
                     self.close_place(window, cx);
                 } else {
                     d.typing = Some(String::new());
@@ -1108,19 +1110,31 @@ impl SessionView {
         true
     }
 
-    /// The remotes and recent folders a draft's pop-ups offer, from the last poll. A draft on a remote the poll no
-    /// longer lists goes back to this machine.
+    /// A draft on a remote that is no longer listed goes back to this machine.
     pub fn set_places(&mut self, places: Places, cx: &mut Context<Self>) {
         let Some(d) = &mut self.draft else { return };
         if d.places == places {
             return;
         }
+        let folder_selection = (d.open == Some(tile::Open::Folder) && d.typing.is_none())
+            .then(|| d.places.folders(&d.host, &d.dir).get(d.sel).cloned());
         let mut fell_back = false;
         if let DraftHost::Remote(name) = &d.host
             && !places.hosts().contains(&DraftHost::Remote(name.clone()))
         {
             (d.host, d.dir) = (DraftHost::Local, d.local_dir.clone());
             fell_back = true;
+        }
+        if let Some(selected) = folder_selection {
+            let folders = places.folders(&d.host, &d.dir);
+            d.sel = match selected {
+                Some(path) => folders
+                    .iter()
+                    .position(|p| *p == path)
+                    .or_else(|| folders.iter().position(|p| *p == d.dir))
+                    .unwrap_or(0),
+                None => folders.len(),
+            };
         }
         d.places = places;
         if fell_back {
@@ -2496,7 +2510,7 @@ impl SessionView {
         self.draft.as_ref().and_then(|d| d.typing.clone())
     }
 
-    /// Puts a draft on `host`, in `dir` or, when none is given, where an agent last ran on it (`/remote new`).
+    /// Puts a draft on `host`, using its default folder unless `dir` is given (`/remote new`).
     pub fn set_draft_host(&mut self, host: DraftHost, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(d) = &mut self.draft else { return };
         d.dir = dir.unwrap_or_else(|| d.places.dir_on(&host, &d.local_dir));
