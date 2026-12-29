@@ -57,7 +57,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         has_key = "yes" if self.headers.get("x-api-key") else "no"
         with open(LOG, "a") as f:
             f.write(f"{self.command} {self.path} x-api-key={has_key}\n")
@@ -65,6 +65,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        if not any(m["role"] == "user" and "Say hi." in json.dumps(m["content"]) for m in body["messages"]):
+            self.send_error(400, "Missing smoke prompt")
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -92,6 +95,10 @@ printf '#!/bin/sh\necho "$0 $*" >> "%s/omp-calls.log"\nexit 1\n' "$work" > "$wor
 chmod +x "$work/bin/omp"
 
 cd "$work" || exit 1
+# A stored key alone leaves first-run setup in front of the composer.
+profile="$MU_HOME/profiles/$MU_PROFILE"
+mkdir -p "$profile" || exit 1
+printf 'permissions.mode = "ask"\n' > "$profile/config.toml" || exit 1
 key_marker="sk-smoke-native-key"
 printf '%s' "$key_marker" | env -u ANTHROPIC_API_KEY PATH="$work/bin:$PATH" \
   "$mu" auth add anthropic --chat --base-url "http://127.0.0.1:$port" --no-validate >/dev/null || exit 1
@@ -100,7 +107,12 @@ tmux new -d -s "$tm" -x 150 -y 40 \
   "cd $work && env -u ANTHROPIC_API_KEY PATH=$work/bin:\$PATH MU_HOME=$MU_HOME MU_PROFILE=$MU_PROFILE $mu --model anthropic/claude-haiku-5-5; echo EXIT=\$?; sleep 60"
 wait_for "μ" 20 || bad "tui starts"
 tmux send-keys -t "$tm" 'Say hi.' Enter
-check "native reply renders" wait_for "NATIVE-OK" 30
+if wait_for "NATIVE-OK" 30; then
+  pass "native reply renders"
+else
+  bad "native reply renders"
+  screen | sed "s/$key_marker/[redacted]/g" >&2
+fi
 check "the request reached the fake API with a key" grep -q "POST /v1/messages x-api-key=yes" "$work/requests.log"
 check "the key is not echoed on screen" test -z "$(screen | grep -F "$key_marker")"
 check "no omp process was spawned" test ! -e "$work/omp-calls.log"
