@@ -4,6 +4,27 @@ import XCTest
 
 @MainActor
 final class LayoutUnitTests: SampleUnitTestCase {
+    func testArchiveOnAnotherClientWhileLiveAgentsStayUnchanged() throws {
+        let list = try openSampleWorkspace()
+        let stored = SessionRow(id: "stored", path: "/s/stored.jsonl", title: "Diagnose cooling controller",
+                                cwd: "/brewery", modified: 1, group: .idle, live: false, action: nil, offer: nil)
+        let liveID = try XCTUnwrap(list.smokeListed.first)
+        let archived = SessionRow(id: liveID, path: "/s/live.jsonl", title: "Investigate production stall",
+                                  cwd: "/brewery", modified: 2, group: .archived, live: true, action: nil, offer: nil)
+        var members = Membership(active: [stored], liveArchived: [])
+        list.readMembership = { _, done in done(.success(members)) }
+        list.refreshControl?.sendActions(for: .valueChanged)
+        XCTAssertTrue(waitUntil { list.smokeListed.contains(stored.id) })
+        let watch = try XCTUnwrap(list.connectWatch())
+        let before = list.smokeListed
+        members = Membership(active: [], liveArchived: [archived])
+        watch.refresh()
+        XCTAssertTrue(waitUntil { list.smokeListed == before.filter { $0 != stored.id && $0 != liveID } },
+                      "Archived sessions stayed in the active list")
+        members = Membership(active: [stored], liveArchived: [])
+        watch.refresh()
+        XCTAssertTrue(waitUntil { list.smokeListed == before }, "Unarchived sessions did not return")
+    }
     func testHostActionsLeaveRoomForTheListTitle() throws {
         let list = try openSampleWorkspace()
         checkHostActionsLayout(list: list)
