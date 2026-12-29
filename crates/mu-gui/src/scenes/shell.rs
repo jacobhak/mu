@@ -29,6 +29,10 @@ pub fn scenes() -> Vec<Scene> {
             build: default_layout,
         },
         Scene { area: "Shell", name: "tiles only", width: 960.0, height: 600.0, light: false, build: tiles_only },
+        #[cfg(target_os = "linux")]
+        Scene { area: "Shell", name: "Linux menu", width: 960.0, height: 600.0, light: false, build: menu_bar },
+        #[cfg(target_os = "linux")]
+        Scene { area: "Shell", name: "Linux menu narrow", width: 520.0, height: 420.0, light: false, build: menu_bar },
         Scene { area: "Shell", name: "stacked bar", width: 1100.0, height: 700.0, light: false, build: stacked_bar },
         Scene { area: "Shell", name: "tabbed bar", width: 1100.0, height: 640.0, light: false, build: tabbed_bar },
         Scene { area: "Shell", name: "tabs and a request", width: 1100.0, height: 640.0, light: false, build: tabs },
@@ -60,11 +64,12 @@ struct Sessions<'a> {
     shown: Vec<Vec<AgentEvent>>,
     /// Client-side decorations to draw, as a Linux desktop without server-side ones leaves to the app.
     csd: Option<Csd>,
+    menu: bool,
 }
 
 impl<'a> Sessions<'a> {
     fn new(t: &'a Theme) -> Self {
-        Self { t, shown: Vec::new(), csd: None }
+        Self { t, shown: Vec::new(), csd: None, menu: false }
     }
 
     /// A session that has been shown `events`, with no timers so the scene settles.
@@ -95,6 +100,10 @@ impl<'a> Sessions<'a> {
             let mut shell = Shell::scene(km, t, map, tabs, window, cx);
             shell.scene_rows(super::agents::listing(), cx);
             shell.scene_csd = csd;
+            if self.menu {
+                let view = crate::menus::MENUS.iter().position(|m| m.title == "View");
+                shell.open_menu(view, window, cx);
+            }
             shell
         });
         div().size_full().child(shell).into_any_element()
@@ -214,6 +223,14 @@ fn zoomed(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
     let mut tab = pair(a, b);
     tab.toggle_zoom();
     s.shell(vec![tab], window, cx)
+}
+
+#[cfg(target_os = "linux")]
+fn menu_bar(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+    let mut s = Sessions::new(t);
+    s.menu = true;
+    let a = s.add(turn(REPLY), window, cx);
+    s.shell(vec![Tab::new(ViewKind::Session(a))], window, cx)
 }
 
 fn linux_controls(t: &Theme, window: &mut Window, cx: &mut App) -> AnyElement {

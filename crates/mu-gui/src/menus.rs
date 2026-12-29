@@ -10,6 +10,7 @@ use crate::ux::copy::term;
 use gpui::{Action, App, Global, Menu as NativeMenu, MenuItem as NativeItem, OsAction};
 use gpui_component::input;
 use mu_front::keymap::Action as KeyAction;
+use mu_github::MergeMethod;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
@@ -404,13 +405,13 @@ pub fn slash_text(name: &str) -> Option<String> {
     Some(if cmd.needs_arg { format!("/{name} ") } else { format!("/{name}") })
 }
 
+pub(super) const METHODS: [(&str, MergeMethod); 3] = [
+    ("method_squash", MergeMethod::Squash),
+    ("method_merge", MergeMethod::Merge),
+    ("method_rebase", MergeMethod::Rebase),
+];
+
 fn native_item(item: &Item, marks: &Marks) -> Vec<NativeItem> {
-    use mu_github::MergeMethod;
-    const METHODS: [(&str, MergeMethod); 3] = [
-        ("method_squash", MergeMethod::Squash),
-        ("method_merge", MergeMethod::Merge),
-        ("method_rebase", MergeMethod::Rebase),
-    ];
     if let Target::Key("pr", name) = item.target {
         if name == "method_squash" {
             let items = METHODS.into_iter().enumerate().filter_map(|(idx, (name, method))| {
@@ -444,7 +445,7 @@ fn native_item(item: &Item, marks: &Marks) -> Vec<NativeItem> {
 }
 
 /// What an item runs.
-fn action_of(target: Target) -> (Box<dyn Action>, Option<OsAction>) {
+pub(super) fn action_of(target: Target) -> (Box<dyn Action>, Option<OsAction>) {
     match target {
         Target::Key(ctx, name) => (Box::new(Run { ctx, name }), None),
         Target::Text(t) => match t {
