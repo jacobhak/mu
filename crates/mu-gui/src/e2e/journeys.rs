@@ -7,11 +7,44 @@ mod add_remote;
 mod lifecycle;
 mod model_journey;
 mod onboarding;
+mod quotas;
 mod role_failover;
 mod transcript_context;
 
 fn wait_for_reply(app: &mut App, view: &Entity<SessionView>, what: &str, text: &str) {
     app.wait_for(what, |app| app.vcx.read_entity(view, |v, _| !v.running() && v.transcript_text().contains(text)));
+}
+
+#[gpui::test]
+fn status_quotas_collapse_and_reopen_limits_without_a_session(cx: &mut TestAppContext) {
+    let env = Env::new("", model());
+    let now = mu_base::message::now_ms();
+    let accounts = ["anthropic", "openai-codex", "google-gemini-cli"].map(|provider| {
+        json!({
+            "provider": provider, "source": "gateway", "fetched_at": now,
+            "limits": (["5h", "7d"].map(|label| json!({
+                "id": label, "label": label, "window_id": label, "used_fraction": 0.34,
+                "resets_at": now + 13_400_000
+            })))
+        })
+    });
+    std::fs::create_dir_all(env.home.join("usage")).unwrap();
+    std::fs::write(env.home.join("usage/limits.json"), json!({"fetched_at":now,"accounts":accounts}).to_string())
+        .unwrap();
+    let mut app = App::launch(cx);
+    app.vcx.simulate_resize(gpui::size(px(1500.), px(800.)));
+    app.wait_for("all provider quotas", |app| {
+        app.bounds("status-quotas").is_some() && app.bounds("status-more-quotas").is_none()
+    });
+    app.vcx.simulate_resize(gpui::size(px(560.), px(800.)));
+    app.wait_for("extra providers collapsed", |app| app.bounds("status-more-quotas").is_some());
+    assert!(app.bounds("status-more-quotas").unwrap().right() <= px(560.));
+    app.click("status-quotas");
+    app.wait_for("Limits", |app| app.bounds("usage-limits").is_some());
+    app.press("c");
+    app.wait_for("Cost", |app| app.bounds("usage-cost").is_some());
+    app.click("status-quotas");
+    app.wait_for("back to Limits", |app| app.bounds("usage-limits").is_some());
 }
 
 #[gpui::test]
@@ -45,7 +78,7 @@ fn usage_is_operable_by_keyboard_and_shows_a_sessionless_hosts_usage(cx: &mut Te
                     ..Default::default()
                 },
                 limits: None,
-                limits_error: None,
+                limits_error: Some("gateway: could not reach the provider. ".repeat(24)),
             })),
         })
     };
@@ -68,7 +101,7 @@ fn usage_is_operable_by_keyboard_and_shows_a_sessionless_hosts_usage(cx: &mut Te
                 ClientLine::Host { call, args, .. } if call == USAGE => serde_json::from_value::<UsageArgs>(args).ok(),
                 _ => None,
             })
-            .filter(|args| args.range == range && args.refresh_limits)
+            .filter(|args| !args.limits_only && args.range == range && args.refresh_limits)
             .count()
     };
     let mut app = App::launch(cx);
@@ -80,6 +113,8 @@ fn usage_is_operable_by_keyboard_and_shows_a_sessionless_hosts_usage(cx: &mut Te
             && app.bounds("usage-limits").is_some()
             && app.bounds("usage-refreshing").is_none()
     });
+    let notice = app.bounds("limits-note-1").or_else(|| app.bounds("limits-note-0")).expect("refresh error");
+    assert!(notice.size.height <= app.bounds("usage-refresh").unwrap().size.height);
     app.press("tab");
     app.wait_for("Cost table from the sessionless host", |app| {
         app.bounds("usage-cost").is_some() && app.bounds("usage-by-model").is_some()

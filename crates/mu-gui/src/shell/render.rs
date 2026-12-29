@@ -3,8 +3,57 @@
 use super::*;
 use crate::decorations::{self, Csd};
 use crate::ux::press;
-use crate::views::composer::{usage_facts, usage_row};
+use crate::views::composer::{ProviderQuota, provider_quotas, text_width, usage_row};
 use crate::zoom::pt;
+
+fn quota_strip(t: &Theme, quotas: &[ProviderQuota], available: f32, window: &Window) -> Div {
+    let width = |s: &str| text_width(window, s, t.secondary).ceil();
+    let group_width = |q: &ProviderQuota| {
+        width(&q.name)
+            + q.facts
+                .iter()
+                .map(|f| {
+                    width(&f.label)
+                        + width(&format!("{}%", f.percent))
+                        + width(&f.resets)
+                        + metrics::STACK
+                        + 2.0 * metrics::GRID
+                })
+                .sum::<f32>()
+    };
+    let total = quotas.iter().map(group_width).sum::<f32>() + (quotas.len() - 1) as f32 * metrics::PAD;
+    let visible = if total <= available {
+        quotas
+    } else {
+        let primary = quotas.iter().find(|q| q.focused).unwrap_or(&quotas[0]);
+        std::slice::from_ref(primary)
+    };
+    let extra = quotas.len() - visible.len();
+    let more = format!("+{extra}");
+    let room = available - if extra > 0 { width(&more) + metrics::PAD } else { 0.0 };
+    div()
+        .flex()
+        .items_center()
+        .gap(pt(metrics::PAD))
+        .whitespace_nowrap()
+        .children(visible.iter().map(|q| {
+            let mut facts = q.facts.as_slice();
+            if visible.len() == 1 && group_width(q) > room {
+                facts = &facts[..1];
+            }
+            div()
+                .flex()
+                .gap(pt(metrics::STACK))
+                .overflow_hidden()
+                .child(div().text_color(t.label).child(q.name.clone()))
+                .child(usage_row(t, facts))
+        }))
+        .children(
+            (extra > 0).then(|| {
+                div().flex_none().text_color(t.accent).debug_selector(|| "status-more-quotas".into()).child(more)
+            }),
+        )
+}
 
 impl Shell {
     /// What the views the shell draws itself are given: the theme and, with `[gui] shortcut_hints`, the keymap.
@@ -429,15 +478,58 @@ impl Shell {
             .map(|k| k.iter().map(|k| k.unparse(host_os())).collect::<Vec<_>>().join(" "))
             // gate: allow(swallowed-error) no pending keystroke shows nothing: an empty string
             .unwrap_or_default();
-        // The account's quota, from the session the focus has (else the tab's last): it is the same for every session
-        // of one provider.
-        let usage = self
+        let focused = self
             .focused_session()
             .or(self.tab().last_session)
             .and_then(|k| self.sessions.get(&k))
-            .map(|v| usage_facts(v.read(cx).agent()))
-            // gate: allow(swallowed-error) no focused session shows no usage: an empty list
-            .unwrap_or_default();
+            .map(|v| v.read(cx).agent());
+        let sessions = self.sessions.values().map(|v| {
+            let view = v.read(cx);
+            (view.agent(), view.quota_received_at)
+        });
+        let quotas = provider_quotas(self.quota_accounts(cx), sessions, focused, mu_base::message::now_ms());
+        let note = self.note.clone().or_else(|| self.hub.read(cx).stop_error().map(|why| why.to_owned().into()));
+        let quota_button = (!quotas.is_empty()).then(|| {
+            let width = |s: &str| text_width(window, s, t.secondary);
+            let mut reserved =
+                width(&profile) + width(&pending) + 2.0 * metrics::PAD + 6.0 * metrics::STACK + ty::SUBHEADLINE.size;
+            if let Some(keys) = c.hint_label(&mu_front::keymap::WINDOW_SWITCH_PROFILE) {
+                reserved += width(&keys) + metrics::PAD;
+            }
+            if running > 0 {
+                reserved += width(&format!("{running} running")) + metrics::PAD;
+            }
+            if need > 0 {
+                reserved += width(&format!("{need} need you")) + ty::SUBHEADLINE.size + metrics::PAD;
+                if let Some(keys) = c.hint_label(&mu_front::keymap::WINDOW_NEXT_REQUEST) {
+                    reserved += width(&keys) + metrics::PAD;
+                }
+            }
+            if let Some(n) = &note {
+                reserved += width(&n.to_string()) + width("Undo") + metrics::PAD;
+            }
+            let available = f32::from(window.viewport_size().width) / crate::zoom::factor(window) - reserved;
+            press::tip(
+                press::pressable_fill(
+                    "status-quotas",
+                    quota_strip(t, &quotas, available, window)
+                        .rounded(pt(metrics::RADIUS))
+                        .px(pt(metrics::GRID))
+                        .max_w(pt(available.max(0.0)))
+                        .overflow_hidden(),
+                    Some(t.fill),
+                    press::KeyRoute::Command("/usage"),
+                    cx.listener(|this, _, window, cx| {
+                        this.show_usage(window, cx);
+                        if let Some(h) = this.views.iter().find(|h| h.kind == ViewKind::Usage) {
+                            h.view.update(cx, |view, cx| view.show_limits(cx));
+                        }
+                    }),
+                )
+                .debug_selector(|| "status-quotas".into()),
+                "Usage · Limits",
+            )
+        });
         let item = || div().flex().items_center().gap(pt(metrics::GRID));
         let profile_button = press::tip(
             press::pressable_down(
@@ -479,7 +571,6 @@ impl Shell {
                 )
             });
         // With nothing else to say, the right of the bar names the three keys that open everything else.
-        let note = self.note.clone().or_else(|| self.hub.read(cx).stop_error().map(|why| why.to_owned().into()));
         let idle_keys = (note.is_none() && pending.is_empty())
             .then(|| {
                 use mu_front::keymap::{WINDOW_AGENT_PALETTE, WINDOW_FULL_PALETTE, WINDOW_SPLIT};
@@ -525,7 +616,7 @@ impl Shell {
                 .into_any_element(),
                 None => div().flex_1().into_any_element(),
             })
-            .when(!usage.is_empty(), |d| d.child(usage_row(t, &usage)))
+            .children(quota_button)
             .into_any_element()
     }
 

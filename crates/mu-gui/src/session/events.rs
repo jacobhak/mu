@@ -647,6 +647,9 @@ impl SessionView {
         let call_delta = matches!(e, AgentEvent::ToolCallDelta { .. });
         let caught_up = matches!(e, AgentEvent::Replay(false));
         let replay = matches!(e, AgentEvent::Replay(_) | AgentEvent::ReplayRetained);
+        if matches!(&e, AgentEvent::Status(s) if s.usage != self.agent.status.usage) {
+            self.quota_received_at = mu_base::message::now_ms();
+        }
         let new_root = matches!(&e, AgentEvent::Status(s) if s.session_path != self.agent.status.session_path);
         let cleared = new_root && matches!(&e, AgentEvent::Status(s) if s.session_path.is_none());
         if cleared || matches!(e, AgentEvent::Replay(true) | AgentEvent::ReplayRetained) {

@@ -62,7 +62,7 @@ fn targets(remote: sessions::Remote) -> BTreeMap<String, Target> {
 pub async fn query_link(
     home: Home,
     target: Target,
-    range: UsageRange,
+    range: Option<UsageRange>,
     mut report: impl FnMut(Result<UsageReply, Issue>, bool),
 ) {
     let (cmd, key, host_only) = match target {
@@ -102,7 +102,8 @@ pub async fn query_link(
     }
     let mut calls = HostCalls { conn: &mut conn, next: 0 };
     for refresh_limits in [false, true] {
-        let args = UsageArgs { range, refresh_limits };
+        let args =
+            UsageArgs { range: range.unwrap_or(UsageRange::Hours24), refresh_limits, limits_only: range.is_none() };
         let result = decode(calls.call_with_timeout(USAGE, encode(&args), WAIT).await).map_err(Issue::Failed);
         let done = refresh_limits || result.is_err();
         report(result, done);
@@ -141,7 +142,7 @@ mod tests {
             let remote = sessions::Remote { complete_hosts: ["idle".into()].into(), ..Default::default() };
             let target = targets(remote).remove("idle").unwrap();
             let mut reports = Vec::new();
-            query_link(Home::from_env(), target, UsageRange::Days7, |r, final_report| {
+            query_link(Home::from_env(), target, Some(UsageRange::Days7), |r, final_report| {
                 reports.push((r, final_report));
             })
             .await;
@@ -197,7 +198,7 @@ mod tests {
             let found = sessions::remote_rows(&home, &[vec!["printf".into(), "%s\\n".into(), line]]).await;
             let target = targets(found).remove("empty").expect("sessionless source target");
             let (tx, mut rx) = unbounded_channel();
-            query_link(home, target, UsageRange::Days7, move |r, done| {
+            query_link(home, target, Some(UsageRange::Days7), move |r, done| {
                 tx.send((r, done)).unwrap();
             })
             .await;

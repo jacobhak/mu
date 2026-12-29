@@ -276,6 +276,7 @@ pub fn open_main_window(
     ux::gone::window(&handle, cx, |_, window, cx| {
         shell.update(cx, |s, cx| {
             s.start_prs(cfg.mu.github.enabled, window, cx);
+            s.start_quotas(cx);
             let restored = match &workspace {
                 Some((saved, Ok(live))) => s.restore_workspace(saved, live, window, cx),
                 Some((_, Err(_))) => false,

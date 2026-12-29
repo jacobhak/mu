@@ -320,6 +320,12 @@ impl TileView {
         }))
     }
 
+    pub(crate) fn show_limits(&self, cx: &mut App) {
+        if let Some(panel) = &self.usage {
+            panel.update(cx, |p, cx| p.select_tab(crate::views::usage::Tab::Limits, cx));
+        }
+    }
+
     pub(crate) fn start_usage(
         &mut self,
         home: mu_common::paths::Home,

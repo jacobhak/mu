@@ -91,10 +91,11 @@ use tokio::sync::{mpsc, oneshot};
 /// 58: `SetContextLimit` for the active model in one session.
 /// 59: `ToolStored` events name the session entry of each tool result, and a hello may set `deferred_tools` so the
 /// stored part of its catch-up carries ordinary tool results as deferred stubs.
+/// 60: `usage` accepts `limits_only` to skip session statistics.
 ///
 /// Policy: `WIRE` goes up on every additive change, so a capability is told by the number; `MIN_WIRE` goes up only
 /// for a change an older peer cannot ignore (a removed or renamed field, command or event, or a changed meaning).
-pub const WIRE: u32 = 59;
+pub const WIRE: u32 = 60;
 
 pub const CONTEXT_LIMIT_WIRE: u32 = 58;
 /// First wire that sends `AgentEvent::ToolStored` and honours `ClientLine::Hello.deferred_tools`.

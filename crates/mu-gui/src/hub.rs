@@ -12,7 +12,7 @@ use crate::lifecycle;
 use crate::notify::{Event, Notifier, Seen};
 use crate::places::DraftHost;
 use crate::session::SessionView;
-use crate::shell::{SessionKey, Shell};
+use crate::shell::{Quotas, SessionKey, Shell};
 use crate::ux;
 use crate::watch::{self, Roster, Watch, WatchEvent};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task, WeakEntity};
@@ -96,6 +96,7 @@ pub struct Hub {
     /// Sessions a tile reads, while the tile lasts: a listing holds their rows even when it leaves the archived out.
     held: Vec<(WeakEntity<SessionView>, String)>,
     ticker: Option<Task<()>>,
+    quotas: Option<Entity<Quotas>>,
     #[cfg(test)]
     poll_asked: Option<Instant>,
     config_watch: Option<Task<()>>,
@@ -142,6 +143,10 @@ impl Hub {
         hub
     }
 
+    pub(crate) fn quotas(&mut self, cx: &mut Context<Self>) -> Entity<Quotas> {
+        self.quotas.get_or_insert_with(|| cx.new(|cx| Quotas::new(self.home.clone(), cx))).clone()
+    }
+
     /// A window switched profiles but is still alive, so its weak reference would not expire.
     pub(crate) fn leave(&mut self, shell: gpui::EntityId) {
         self.members.retain(|m| m.upgrade().is_some_and(|m| m.entity_id() != shell));
@@ -177,6 +182,7 @@ impl Hub {
             #[cfg(test)]
             poll_asked: None,
             ticker: None,
+            quotas: None,
             config_watch: None,
             reloaded: None,
             watch,
