@@ -24,17 +24,21 @@ use gpui::{
     Subscription, WeakEntity, Window, deferred, div,
 };
 use gpui_component::input::InputEvent;
+use mu_antigravity::usage::Group;
 use mu_base::events::QueueState;
 use mu_base::message::{Image, UserInput};
+use mu_base::models::{ANTIGRAVITY_PROVIDER, CLAUDE_CODE_PROVIDER, CODEX_PROVIDER};
 use mu_front::agent_view::AgentView;
 use mu_front::block::ImageRef;
 use mu_front::composer::route::{self, Route, RouteCx};
 use mu_front::composer::{Action, Composer, Menu, ghost_after};
 use mu_front::host::complete::Entry;
 use mu_front::host::models::ModelRows;
+use mu_front::host::usage::{AccountLimits, LimitsSource};
 use mu_front::keymap::{self, Keymap};
 use mu_front::keys::{Key, Mods};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -1070,9 +1074,7 @@ pub fn bar_facts(agent: &AgentView, now: Instant) -> BarFacts {
     }
 }
 
-/// The provider's subscription windows (the gateway's quota) the agent reports, none for a native key. The status bar
-/// shows them: a quota belongs to the account, not to the session.
-pub fn usage_facts(agent: &AgentView) -> Vec<UsageFact> {
+fn usage_facts(agent: &AgentView, elapsed: Duration) -> Vec<UsageFact> {
     agent
         .status
         .usage
@@ -1081,9 +1083,124 @@ pub fn usage_facts(agent: &AgentView) -> Vec<UsageFact> {
         .map(|w| UsageFact {
             label: w.label.clone(),
             percent: w.used_percent.round() as i64,
-            resets: reset_text(&w.label, w.resets_in),
+            resets: reset_text(&w.label, w.resets_in.saturating_sub(elapsed)),
         })
         .collect()
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ProviderQuota {
+    pub name: String,
+    pub facts: Vec<UsageFact>,
+    pub focused: bool,
+}
+
+fn quota_name(provider: &str, pool: Option<&str>) -> String {
+    match (provider, pool) {
+        ("anthropic", _) => "Claude",
+        (CLAUDE_CODE_PROVIDER, _) => "Claude Code",
+        (CODEX_PROVIDER, _) => "Codex",
+        ("openai-codex", _) => "Codex (gateway)",
+        (ANTIGRAVITY_PROVIDER, Some("gemini")) => "Antigravity Gemini",
+        (ANTIGRAVITY_PROVIDER, Some("3p")) => "Antigravity Claude/GPT",
+        (ANTIGRAVITY_PROVIDER, _) => "Antigravity",
+        ("google-antigravity", _) => "Antigravity (gateway)",
+        ("google-gemini-cli", _) => "Gemini CLI",
+        ("github-copilot", _) => "Copilot",
+        (other, _) => other,
+    }
+    .to_owned()
+}
+
+/// Prefer account-wide windows except for Claude Code, whose live status includes per-model limits.
+fn account_quotas(account: &AccountLimits, now: i64) -> BTreeMap<(&str, Option<&str>), Vec<UsageFact>> {
+    let antigravity = account.source == LimitsSource::Antigravity;
+    let mut pools = BTreeMap::<_, Vec<_>>::new();
+    for limit in &account.limits {
+        let window = match limit.window_id.as_deref() {
+            Some("retry-after") => continue,
+            Some("weekly") => "7d",
+            Some(id @ ("5h" | "7d" | "1d")) => id,
+            _ => limit.window_label.as_deref().unwrap_or(&limit.label),
+        };
+        let Some(used) = limit.used_fraction.filter(|f| f.is_finite()) else { continue };
+        let tier = limit.tier.as_deref();
+        let (pool, model) = if antigravity { (tier, None) } else { (None, tier) };
+        pools.entry((account.provider.as_str(), pool)).or_default().push((window, model, used, limit.resets_at));
+    }
+    pools
+        .into_iter()
+        .map(|(name, windows)| {
+            let per_model =
+                account.provider == CLAUDE_CODE_PROVIDER || windows.iter().all(|(_, model, ..)| model.is_some());
+            let mut facts: Vec<UsageFact> = Vec::new();
+            for (window, model, used, resets_at) in windows {
+                if model.is_some() && !per_model {
+                    continue;
+                }
+                let label = model.map_or_else(|| window.to_owned(), |m| format!("{window} {m}"));
+                if facts.iter().any(|f| f.label == label) {
+                    continue;
+                }
+                let resets = resets_at.map_or_else(String::new, |at| {
+                    reset_text(window, Duration::from_millis(at.saturating_sub(now).max(0) as u64))
+                });
+                facts.push(UsageFact { label, percent: (used * 100.0).round() as i64, resets });
+            }
+            facts.sort_by_key(|f| f.label != "5h");
+            (name, facts)
+        })
+        .collect()
+}
+
+/// The quota the session draws on; `None` with a native key.
+fn quota_key(agent: &AgentView) -> Option<(&str, Option<&str>)> {
+    let status = &agent.status;
+    let key: &str = match &status.usage {
+        Some(usage) => &usage.provider,
+        None if !status.native => &status.model_id,
+        None => return None,
+    };
+    let (provider, rest) = key.split_once('/').unwrap_or((key, ""));
+    let pool = (provider == ANTIGRAVITY_PROVIDER)
+        .then(|| if rest == "3p" || matches!(Group::of_model(rest), Group::ThirdParty) { "3p" } else { "gemini" });
+    Some((provider, pool))
+}
+
+/// One row per provider and quota pool. Live pushes can be newer than the profile's last refresh.
+pub fn provider_quotas<'a>(
+    accounts: &'a [AccountLimits],
+    sessions: impl IntoIterator<Item = (&'a AgentView, i64)>,
+    focused: Option<&AgentView>,
+    now: i64,
+) -> Vec<ProviderQuota> {
+    let mut freshest = BTreeMap::new();
+    for account in accounts {
+        for (key, facts) in account_quotas(account, now) {
+            if freshest.get(&key).is_none_or(|(at, _)| *at < account.fetched_at) {
+                freshest.insert(key, (account.fetched_at, facts));
+            }
+        }
+    }
+    for (agent, at) in sessions {
+        if agent.status.usage.is_some()
+            && let Some(key) = quota_key(agent)
+            && freshest.get(&key).is_none_or(|(prior, _)| *prior < at)
+        {
+            let elapsed = Duration::from_millis(now.saturating_sub(at).max(0) as u64);
+            let facts = usage_facts(agent, elapsed);
+            if !facts.is_empty() {
+                freshest.insert(key, (at, facts));
+            }
+        }
+    }
+    let current = focused.and_then(quota_key);
+    let mut quotas = freshest
+        .into_iter()
+        .map(|(key, (_, facts))| ProviderQuota { focused: current == Some(key), name: quota_name(key.0, key.1), facts })
+        .collect::<Vec<_>>();
+    quotas.sort_by(|a, b| a.name.cmp(&b.name));
+    quotas
 }
 
 /// The quota windows as the TUI's footer writes them: warn from half used, err from 80%.
@@ -1533,7 +1650,7 @@ fn stop_button(c: &ViewCtx, view: &ComposerView) -> AnyElement {
 }
 
 /// The width of `text` in the bar's small text, as the text system shapes it, in points at 100%.
-fn text_width(window: &Window, text: &str, ink: Hsla) -> f32 {
+pub(crate) fn text_width(window: &Window, text: &str, ink: Hsla) -> f32 {
     let run = gpui::TextRun {
         len: text.len(),
         font: gpui::font(crate::theme::sans()),
@@ -1861,7 +1978,7 @@ mod tests {
     fn the_session_bar_lists_the_quota_windows_with_their_resets() {
         use mu_base::events::{ProviderUsage, QuotaWindow};
         let mut agent = AgentView::new(true, false);
-        assert!(usage_facts(&agent).is_empty(), "no quota, nothing to show");
+        assert!(usage_facts(&agent, Duration::ZERO).is_empty(), "no quota, nothing to show");
         let w = |label: &str, used_percent: f64, mins: u64| QuotaWindow {
             label: label.into(),
             used_percent,
@@ -1871,11 +1988,141 @@ mod tests {
             provider: "anthropic".into(),
             windows: vec![w("5h", 33.6, 223), w("7d", 25.2, 4 * 24 * 60 - 240)],
         });
-        let usage = usage_facts(&agent);
+        let usage = usage_facts(&agent, Duration::ZERO);
         assert_eq!(
             usage.iter().map(|u| (u.label.as_str(), u.percent, u.resets.as_str())).collect::<Vec<_>>(),
             [("5h", 34, "3h43m"), ("7d", 25, "3d20h")]
         );
+    }
+
+    const NOW: i64 = 1_798_000_000_000;
+
+    /// `(window id, tier, used fraction, minutes to the reset)`.
+    type Reported<'a> = (&'a str, Option<&'a str>, Option<f64>, i64);
+
+    fn account(provider: &str, source: LimitsSource, fetched_at: i64, windows: &[Reported]) -> AccountLimits {
+        AccountLimits {
+            identity: None,
+            source,
+            fetched_at,
+            provider: provider.into(),
+            account_label: None,
+            plan: None,
+            limits: windows
+                .iter()
+                .map(|&(window, tier, used_fraction, mins)| mu_front::host::usage::UsageLimit {
+                    id: window.into(),
+                    label: window.into(),
+                    window_id: Some(window.into()),
+                    window_label: None,
+                    duration_ms: None,
+                    resets_at: Some(NOW + mins * 60_000),
+                    tier: tier.map(Into::into),
+                    model_id: None,
+                    shared: None,
+                    shared_group: None,
+                    used_fraction,
+                    status: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn summary(quotas: &[ProviderQuota]) -> Vec<(&str, bool, Vec<String>)> {
+        quotas
+            .iter()
+            .map(|q| {
+                let facts = q.facts.iter().map(|f| format!("{} {} {}", f.label, f.percent, f.resets)).collect();
+                (q.name.as_str(), q.focused, facts)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_reporting_provider_is_listed_once_with_its_time_windows() {
+        use LimitsSource::{Antigravity, Cli, Gateway};
+        let accounts = [
+            account("openai-codex", Gateway, 1, &[("5h", None, Some(0.9), 60)]),
+            account(
+                "antigravity",
+                Antigravity,
+                1,
+                &[
+                    ("weekly", Some("gemini"), Some(0.25), 2 * 24 * 60),
+                    ("5h", Some("gemini"), Some(0.5), 30),
+                    ("5h", Some("3p"), Some(0.0), 300),
+                ],
+            ),
+            account(
+                "anthropic",
+                Gateway,
+                1,
+                &[
+                    ("7d", Some("sonnet"), Some(0.7), 60),
+                    ("7d", None, Some(0.2), 24 * 60),
+                    ("5h", None, Some(0.336), 223),
+                    ("retry-after", None, Some(1.0), 1),
+                    ("1d", None, None, 1),
+                ],
+            ),
+            account("claude-code", Cli, 1, &[("weekly", None, Some(0.1), 60), ("weekly", Some("Opus"), Some(0.4), 60)]),
+            account("codex", Cli, 2, &[("5h", None, Some(0.1), 60)]),
+            account("google-gemini-cli", Gateway, 1, &[("1d", Some("Flash"), Some(0.3), 60)]),
+            account("zai", Gateway, 1, &[("primary", None, Some(0.3), 60)]),
+        ];
+        let listed = |name, facts: &[&str]| (name, false, facts.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            summary(&provider_quotas(&accounts, [], None, NOW)),
+            [
+                listed("Antigravity Claude/GPT", &["5h 0 5h"]),
+                listed("Antigravity Gemini", &["5h 50 30m", "7d 25 2d"]),
+                listed("Claude", &["5h 34 3h43m", "7d 20 1d"]),
+                listed("Claude Code", &["7d 10 1h", "7d Opus 40 1h"]),
+                listed("Codex", &["5h 10 1h"]),
+                listed("Codex (gateway)", &["5h 90 1h"]),
+                listed("Gemini CLI", &["1d Flash 30 1h"]),
+                listed("zai", &["primary 30 1h"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_focused_provider_is_marked_and_its_live_windows_fill_a_gap() {
+        use mu_base::events::{ProviderUsage, QuotaWindow};
+        let mut agent = AgentView::new(true, false);
+        agent.status.model_id = "antigravity/claude-opus-5-5-high".into();
+        let accounts = [account(
+            "antigravity",
+            LimitsSource::Antigravity,
+            1,
+            &[("5h", Some("gemini"), Some(0.5), 60), ("5h", Some("3p"), Some(0.1), 60)],
+        )];
+        let focused = |agent: &AgentView, accounts: &[AccountLimits]| {
+            provider_quotas(accounts, [(agent, NOW)], Some(agent), NOW)
+                .into_iter()
+                .filter(|q| q.focused)
+                .map(|q| (q.name, q.facts[0].percent))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(focused(&agent, &accounts), [("Antigravity Claude/GPT".to_string(), 10)]);
+
+        agent.status.model_id = "claude-code/opus".into();
+        agent.status.usage = Some(ProviderUsage {
+            provider: "claude-code/account".into(),
+            windows: vec![QuotaWindow { label: "5h".into(), used_percent: 42.0, resets_in: Duration::from_secs(60) }],
+        });
+        assert_eq!(focused(&agent, &accounts), [("Claude Code".to_string(), 42)]);
+        assert_eq!(provider_quotas(&accounts, [(&agent, NOW)], Some(&agent), NOW).len(), 3);
+        let reported = [account("claude-code", LimitsSource::Cli, 1, &[("5h", None, Some(0.6), 60)])];
+        assert_eq!(focused(&agent, &reported), [("Claude Code".to_string(), 42)]);
+        let later = provider_quotas(&reported, [(&agent, NOW)], None, NOW + 60_000);
+        assert_eq!(summary(&later), [("Claude Code", false, vec!["5h 42 0m".to_string()])]);
+
+        agent.status.usage = None;
+        agent.status.native = true;
+        agent.status.model_id = "anthropic/claude-opus-5-5".into();
+        let anthropic = [account("anthropic", LimitsSource::Gateway, 1, &[("5h", None, Some(0.6), 60)])];
+        assert!(focused(&agent, &anthropic).is_empty(), "a native key draws on no subscription");
     }
 
     #[test]

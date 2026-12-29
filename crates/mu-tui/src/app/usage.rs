@@ -27,7 +27,7 @@ impl App {
             match std::env::current_exe() {
                 Ok(exe) => {
                     let cmd = format!("exec {} host --stdio", mu_common::text::sh_quote(&exe.to_string_lossy()));
-                    tokio::task::spawn_local(query_link(home.clone(), Target::Host(cmd), range, report));
+                    tokio::task::spawn_local(query_link(home.clone(), Target::Host(cmd), Some(range), report));
                 }
                 Err(e) => report(Err(Issue::Failed(e.to_string())), true),
             }
@@ -57,7 +57,7 @@ impl App {
             })));
             for (name, target) in targets {
                 let report = report_to(&tx, request, HostKey::Remote(name));
-                tokio::task::spawn_local(query_link(home.clone(), target, range, report));
+                tokio::task::spawn_local(query_link(home.clone(), target, Some(range), report));
             }
         });
     }
@@ -84,7 +84,7 @@ fn report_to(tx: &UnboundedSender<UiMsg>, request: Uuid, name: HostKey) -> Repor
 
 async fn query_host(host: Rc<dyn Host>, range: UsageRange, mut report: Report) {
     for refresh_limits in [false, true] {
-        let answer = host.call(USAGE, encode(&UsageArgs { range, refresh_limits }));
+        let answer = host.call(USAGE, encode(&UsageArgs { range, refresh_limits, limits_only: false }));
         let reply = match answer {
             Answer::Ready(r) => r,
             Answer::Pending(fut) => {

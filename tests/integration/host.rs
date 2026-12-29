@@ -615,7 +615,7 @@ fn usage_returns_cached_limits_without_a_session_or_gateway() {
     std::fs::write(home.join("usage/limits.json"), br#"{"fetched_at":123,"accounts":[]}"#).unwrap();
     let mut host = HostProc::start(&home, &cwd);
     host.hello(true);
-    let args = UsageArgs { range: UsageRange::Hours24, refresh_limits: false };
+    let args = UsageArgs { range: UsageRange::Hours24, refresh_limits: false, limits_only: true };
     let result = host.call(1, USAGE, serde_json::to_value(args).unwrap());
     let reply: UsageReply = serde_json::from_value(result["Ok"].clone()).unwrap();
     assert_eq!(reply.stats.totals.replies, 0);
@@ -623,7 +623,8 @@ fn usage_returns_cached_limits_without_a_session_or_gateway() {
     assert_eq!(reply.limits_error, None);
     assert!(!reply.host.is_empty());
 
-    let args = UsageArgs { refresh_limits: true, ..args };
+    assert!(!home.join("usage/stats-v2.json").exists());
+    let args = UsageArgs { refresh_limits: true, limits_only: false, ..args };
     let result = host.call(2, USAGE, serde_json::to_value(args).unwrap());
     let reply: UsageReply = serde_json::from_value(result["Ok"].clone()).unwrap();
     assert_eq!(reply.limits.unwrap().fetched_at, 123);

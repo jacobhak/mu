@@ -368,6 +368,7 @@ pub struct Shell {
     home: Home,
     /// The pull requests of the sessions (`shell/prs.rs`).
     prs: prs::Prs,
+    quotas: Option<(Entity<Quotas>, Subscription)>,
     /// Last `[theme] source` applied from `config.toml`, so unrelated config reloads keep `/theme`.
     last_theme_source: String,
     /// Last `[keys]` applied from `config.toml`, to skip rebuilding keymaps on unrelated edits.
@@ -485,6 +486,7 @@ impl Shell {
             profile_generation: 0,
             home,
             prs: prs::Prs::off(),
+            quotas: None,
             last_theme_source,
             last_keys: Default::default(),
         }
@@ -646,6 +648,7 @@ impl Shell {
             profile_generation: 0,
             home: Home::from_env(),
             prs: prs::Prs::off(),
+            quotas: None,
             last_theme_source,
             last_keys: Default::default(),
         };
@@ -2684,6 +2687,7 @@ impl Shell {
         self.persist = false;
         let left = self.home.clone();
         self.start_prs(false, window, cx);
+        let followed_quotas = self.quotas.take().is_some();
         let me = cx.entity_id();
         self.hub.update(cx, |h, _| h.leave(me));
 
@@ -2725,6 +2729,9 @@ impl Shell {
 
         self.home = self.home.clone().with_profile(target.clone());
         (self.hub, self._hub) = Self::join_hub(&self.home, self.opts.notify, window, cx);
+        if followed_quotas {
+            self.start_quotas(cx);
+        }
         crate::windows::set_home(cx, window, &self.home);
         crate::settings::close_unused(cx, &left);
         let claim = crate::windows::claim(cx, &self.home, Some(me));
@@ -2985,6 +2992,8 @@ mod migration;
 mod onboarding;
 mod overlays;
 mod prs;
+mod quotas;
+pub(crate) use quotas::Quotas;
 mod render;
 mod restore;
 mod setup_panel;

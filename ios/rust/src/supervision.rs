@@ -221,7 +221,8 @@ impl MobileClient {
 
     /// Usage for a chosen rolling range; `refresh_limits: false` returns cached limits immediately.
     pub fn usage_for_range(&self, range: MobileUsageRange, refresh_limits: bool) -> Result<UsageSummary, MobileError> {
-        let args = serde_json::to_value(UsageArgs { range: range.into(), refresh_limits }).map_err(failed)?;
+        let args = serde_json::to_value(UsageArgs { range: range.into(), refresh_limits, limits_only: false })
+            .map_err(failed)?;
         let now = now_ms();
         self.host_answer::<UsageReply>(USAGE, args).map(|reply| summarize(reply, range, now))
     }

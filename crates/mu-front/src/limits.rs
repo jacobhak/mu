@@ -66,6 +66,13 @@ pub const PR_POLL_OTHER: Duration = Duration::from_secs(120);
 pub const PR_SEARCH_INTERVAL: Duration = Duration::from_secs(120);
 pub const PR_SEARCH_LIMIT: u32 = 30;
 
+/// How often the desktop reads the account limits for its status bar again, and how often it redraws their reset
+/// countdowns in between.
+pub const QUOTA_REFRESH: Duration = Duration::from_secs(5 * 60);
+pub const QUOTA_TICK: Duration = Duration::from_secs(60);
+/// GPUI tooltips do not wrap long host diagnostics.
+pub const LIMITS_TIP_COLUMNS: usize = 48;
+
 /// How long the PR service waits before it looks for a GitHub token again after finding none (or one GitHub
 /// refused), when it is asked for work.
 pub const TOKEN_RETRY: Duration = Duration::from_secs(60);

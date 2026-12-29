@@ -24,6 +24,8 @@ pub struct UsageArgs {
     pub range: UsageRange,
     #[serde(default)]
     pub refresh_limits: bool,
+    #[serde(default)]
+    pub limits_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -12,22 +12,33 @@ use mu_front::host::usage::{
     remote::{self, Issue},
 };
 use mu_front::host::{decode, encode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
 
 #[derive(Default)]
-struct Reports {
+pub(crate) struct Reports {
     replies: BTreeMap<Option<String>, UsageReply>,
     errors: BTreeMap<Option<String>, Issue>,
-    merged: MergedUsage,
+    pub(crate) merged: MergedUsage,
     busy: bool,
 }
 
 impl Reports {
-    fn receive(&mut self, report: Report) -> bool {
+    pub(crate) fn retain(&mut self, seen: &BTreeSet<Option<String>>) -> bool {
+        let before = self.replies.len();
+        self.replies.retain(|name, _| seen.contains(name));
+        self.errors.retain(|name, _| seen.contains(name));
+        let changed = self.replies.len() != before;
+        if changed {
+            self.merged = merge_usage(self.replies.values().cloned());
+        }
+        changed
+    }
+
+    pub(crate) fn receive(&mut self, report: Report) -> bool {
         match report {
             Some((name, result)) => self.answer(name, result),
             None => std::mem::take(&mut self.busy),
@@ -104,7 +115,7 @@ impl UsagePanel {
         match crate::io::connect(move || async move {
             tokio::select! {
                 _ = tx.closed() => {},
-                () = query_all(home, host, range, tx.clone()) => {},
+                () = query_all(home, Query::Panel(host, range), tx.clone()) => {},
             }
         }) {
             Ok(()) => {
@@ -131,7 +142,7 @@ impl UsagePanel {
         cx.notify();
     }
 
-    fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub(crate) fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
             self.scroll.set_offset(gpui::Point::default());
@@ -212,24 +223,50 @@ impl Render for UsagePanel {
 }
 
 // `None` follows the last report, after every host task has returned.
-type Report = Option<(Option<String>, Result<UsageReply, Issue>)>;
+pub(crate) type Report = Option<(Option<String>, Result<UsageReply, Issue>)>;
 
-async fn query_all(home: Home, host: HostProxy, range: UsageRange, tx: UnboundedSender<Report>) {
+pub(crate) enum Query {
+    Panel(HostProxy, UsageRange),
+    Limits(String),
+}
+
+/// Background limits refreshes never attach to an agent.
+pub(crate) async fn query_all(home: Home, query: Query, tx: UnboundedSender<Report>) {
     let mut tasks = JoinSet::new();
     let local = tx.clone();
-    tasks.spawn_local(async move {
-        for refresh_limits in [false, true] {
-            let args = UsageArgs { range, refresh_limits };
-            let reply = tokio::time::timeout(Duration::from_secs(75), host.call(USAGE, encode(&args))).await;
-            let result = decode(reply.unwrap_or_else(|_| Err("Usage request timed out".into()))).map_err(Issue::Failed);
-            let failed = result.is_err();
-            gone::send(local.send(Some((None, result))));
-            if failed {
-                break;
-            }
+    let range = match query {
+        Query::Panel(host, range) => {
+            tasks.spawn_local(async move {
+                for refresh_limits in [false, true] {
+                    let args = UsageArgs { range, refresh_limits, limits_only: false };
+                    let reply = tokio::time::timeout(Duration::from_secs(75), host.call(USAGE, encode(&args))).await;
+                    let result =
+                        decode(reply.unwrap_or_else(|_| Err("Usage request timed out".into()))).map_err(Issue::Failed);
+                    let failed = result.is_err();
+                    gone::send(local.send(Some((None, result))));
+                    if failed {
+                        break;
+                    }
+                }
+            });
+            Some(range)
         }
-    });
+        Query::Limits(command) => {
+            tasks.spawn_local(remote::query_link(
+                home.clone(),
+                remote::Target::Host(command),
+                None,
+                move |result, _| {
+                    gone::send(local.send(Some((None, result))));
+                },
+            ));
+            None
+        }
+    };
     for (name, target) in remote::discover(&home).await {
+        if range.is_none() && matches!(target, remote::Target::Observer { .. }) {
+            continue;
+        }
         let (tx, home) = (tx.clone(), home.clone());
         tasks.spawn_local(remote::query_link(home, target, range, move |result, _| {
             gone::send(tx.send(Some((Some(name.clone()), result))));

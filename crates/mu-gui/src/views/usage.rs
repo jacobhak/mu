@@ -172,7 +172,26 @@ fn notices(t: &Theme, data: &Data<'_>) -> Option<Div> {
                     .id("usage-refreshing")
                     .debug_selector(|| "usage-refreshing".into())
             }))
-            .children(data.notes.iter().map(|note| note_line(t, &Note::info(note.text.clone()))))
+            .children(data.notes.iter().enumerate().map(|(i, note)| {
+                let line = note_line(t, &Note::info(note.text.clone()));
+                if data.tab == Tab::Limits {
+                    let detail = mu_front::text::markdown::words(
+                        &note.text,
+                        None,
+                        Default::default(),
+                        mu_front::limits::LIMITS_TIP_COLUMNS,
+                    )
+                    .iter()
+                    .map(|row| mu_front::style::line_text(row))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                    press::truncated(press::item_id("limits-note", i), line, detail)
+                        .debug_selector(move || format!("limits-note-{i}"))
+                        .into_any_element()
+                } else {
+                    line.into_any_element()
+                }
+            }))
             .debug_selector(|| "usage-notices".into()),
     )
 }

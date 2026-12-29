@@ -23,7 +23,8 @@ fn query(local: &Rc<Local>, args: Value) -> Answer {
     pending(args, move |args: UsageArgs| async move {
         let now = jiff::Timestamp::now().as_millisecond();
         let stats_home = profile.clone();
-        let stats = tokio::task::spawn_blocking(move || stats::refresh_stats(&stats_home, args.range, now));
+        let stats = (!args.limits_only)
+            .then(|| tokio::task::spawn_blocking(move || stats::refresh_stats(&stats_home, args.range, now)));
         let cache_home = profile.clone();
         let cached =
             tokio::task::spawn_blocking(move || limits::load_limits(&cache_home)).await.map_err(|e| e.to_string())?;
@@ -75,7 +76,10 @@ fn query(local: &Rc<Local>, args: Value) -> Answer {
             }
         }
         Ok(UsageReply {
-            stats: stats.await.map_err(|e| e.to_string())??,
+            stats: match stats {
+                Some(task) => task.await.map_err(|e| e.to_string())??,
+                None => Default::default(),
+            },
             limits,
             limits_error,
             host: mu_common::host::name(),
