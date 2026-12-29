@@ -406,7 +406,6 @@ impl Shell {
             ),
             c.tip("New Tab", &mu_front::keymap::WINDOW_NEW_TAB),
         ));
-        // On macOS the menus are the platform's. Elsewhere there is no menu button until its menu is built (Phase 6).
         if let Some(d) = csd {
             bar = press::secondary_down(bar, move |ev, window, _| {
                 if d.controls.window_menu {
@@ -773,6 +772,7 @@ impl Render for Shell {
                 cx.defer_in(window, |this, window, cx| this.focus_default(window, cx))
             }),
         )
+        .when(cfg!(target_os = "linux"), |root| root.child(self.render_app_menu(window, cx)))
         .child(self.render_tab_bar(csd, cx))
         .child(body)
         .child(self.render_status_bar(window, cx))

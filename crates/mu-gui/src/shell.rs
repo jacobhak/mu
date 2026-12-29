@@ -279,6 +279,7 @@ pub struct Shell {
     /// A message for the status bar, until the next action.
     note: Option<Sentence>,
     palette: Option<Overlay>,
+    app_menu: Option<app_menu::AppMenu>,
     palette_generation: u64,
     /// The `Add Remote…` form, and the draft waiting for the remote it added to be listed.
     add_remote: Option<add_remote::AddRemote>,
@@ -436,6 +437,7 @@ impl Shell {
             focus: cx.focus_handle(),
             note: None,
             palette: None,
+            app_menu: None,
             palette_generation: 0,
             add_remote: None,
             added_remote: None,
@@ -597,6 +599,7 @@ impl Shell {
             focus: cx.focus_handle(),
             note: None,
             palette: None,
+            app_menu: None,
             palette_generation: 0,
             quick_look: None,
             float: None,
@@ -1154,7 +1157,7 @@ impl Shell {
             view.update(cx, |v, cx| {
                 v.set_visible(shown, window, cx);
                 v.set_floating(floating, cx);
-                v.set_tile(on && self.quick_look.is_none(), dimmed, window, cx)
+                v.set_tile(on && self.quick_look.is_none() && self.app_menu.is_none(), dimmed, window, cx)
             });
         }
         self.sync_prs(cx);
@@ -1315,6 +1318,7 @@ impl Shell {
     fn sync_views(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let covered = self.quick_look.is_some()
+            || self.app_menu.is_some()
             || self.palette.is_some()
             || self.float.is_some()
             || self.setup.open()
@@ -1335,6 +1339,9 @@ impl Shell {
     /// The keyboard goes where the focus is: the palette's field, the setup panel, the floating session, the focused
     /// tile's view, or the shell's own keys when no session has them.
     fn focus_now(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app_menu.is_some() {
+            return;
+        }
         if let Some(quick) = &self.quick_look {
             if !quick.focus.contains_focused(window, cx) {
                 window.focus(&quick.focus, cx);
@@ -1390,6 +1397,9 @@ impl Shell {
     /// Nothing has the keys (no focus, or only the shell's own handle, as after a click on blank space): the shown
     /// session's composer takes them, else the view the focus belongs to.
     pub fn focus_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app_menu.is_some() {
+            return;
+        }
         if self.quick_look.is_some() {
             return self.focus_now(window, cx);
         }
@@ -2829,6 +2839,10 @@ impl Shell {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let Some(pressed) = keys::key_of(ks) else { return };
+        if cfg!(target_os = "linux") && keys::is(&pressed, Prim::Menu) && self.quick_look.is_none() {
+            cx.stop_propagation();
+            return self.open_menu((!Self::compact_menu(window)).then_some(0), window, cx);
+        }
         if let Some(float) = self.float
             && self.palette.is_none()
             && self.add_remote.is_none()
@@ -2980,7 +2994,9 @@ fn layout_list(layouts: &Layouts) -> Vec<(String, String)> {
 
 mod add_remote;
 mod agents;
+mod app_menu;
 mod lifecycle;
+mod menu_view;
 mod migration;
 mod onboarding;
 mod overlays;

@@ -323,6 +323,7 @@ pub fn key_of(ks: &Keystroke) -> Option<Key> {
 /// The primitive keys of text fields and lists, which no keymap action names: every view reads them through here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prim {
+    Menu,
     Submit,
     Cancel,
     Backspace,
@@ -342,6 +343,7 @@ pub enum Prim {
 impl Prim {
     fn code(self) -> KeyCode {
         match self {
+            Prim::Menu => KeyCode::F(10),
             Prim::Submit => KeyCode::Enter,
             Prim::Cancel => KeyCode::Esc,
             Prim::Backspace => KeyCode::Backspace,

@@ -1284,6 +1284,8 @@ fn clicking_a_pty_tile_or_its_composer_forwards_keys_to_the_terminal(cx: &mut Te
     assert_eq!(shell.read_with(vcx, |s, _| s.tab().focus), Focus::Tile(0));
     vcx.simulate_keystrokes("a");
     assert_eq!(next_bytes(&mut keys), Some(b"a".to_vec()), "key after clicking pty-card did not reach PTY");
+    vcx.simulate_keystrokes("f10");
+    assert_eq!(next_bytes(&mut keys), Some(b"\x1b[21~".to_vec()), "F10 belongs to the terminal");
 
     // Clicking Tile 0's composer (left tile x, composer y) still keeps keys routed to the PTY.
     let field_y = vcx.debug_bounds("composer-field").expect("composer field").center().y;
@@ -2788,5 +2790,159 @@ mod opening {
 
         let pr_res = shell.update_in(vcx, |s, _, _| s.show_pr());
         assert_eq!(pr_res, Ok(ViewKind::Pr { session: active_key }));
+    }
+}
+
+// ---------------------------------------------------------------- the Linux menu bar
+
+#[cfg(target_os = "linux")]
+mod linux_menu {
+    use super::*;
+
+    const TOGGLE: &str = "linux-menu-item-Toggle Left Sidebar";
+    const SETTINGS: &str = "linux-menu-item-Settings…";
+
+    fn draw(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn drawn(vcx: &mut VisualTestContext, selector: &'static str) -> bool {
+        vcx.debug_bounds(selector).is_some()
+    }
+
+    fn click(vcx: &mut VisualTestContext, selector: &'static str) {
+        let at = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        draw(vcx);
+    }
+
+    fn keys(vcx: &mut VisualTestContext, keystrokes: &str) {
+        for key in keystrokes.split(' ') {
+            vcx.simulate_keystrokes(key);
+            draw(vcx);
+        }
+    }
+
+    /// The app's window with one session, its composer focused, and the left sidebar hidden.
+    fn open(cx: &mut TestAppContext) -> (Entity<Shell>, SessionKey, &mut VisualTestContext) {
+        let (shell, _seen, vcx) = app_window(cx);
+        let key = session_tab(&shell, vcx);
+        shell.update_in(vcx, |s, window, cx| s.focus_default(window, cx));
+        draw(vcx);
+        assert!(!shell.read_with(vcx, |s, _| s.tab().left_on));
+        (shell, key, vcx)
+    }
+
+    fn composer(shell: &Entity<Shell>, vcx: &mut VisualTestContext, key: SessionKey) -> String {
+        session_of(shell, vcx, key).read_with(vcx, |v, cx| v.composer_text(cx))
+    }
+
+    #[gpui::test]
+    fn settings_reaches_the_app_from_the_mu_menu(cx: &mut TestAppContext) {
+        let (shell, seen, vcx) = app_window(cx);
+        session_tab(&shell, vcx);
+        draw(vcx);
+        click(vcx, "linux-menu-mu");
+        click(vcx, SETTINGS);
+        assert_eq!(*seen.borrow(), [("window", "settings")]);
+    }
+
+    #[gpui::test]
+    fn edit_menu_targets_the_field_that_had_focus(cx: &mut TestAppContext) {
+        let (shell, key, vcx) = open(cx);
+        vcx.simulate_input("before");
+        click(vcx, "linux-menu-Edit");
+        click(vcx, "linux-menu-item-Select All");
+        vcx.simulate_input("after");
+        assert_eq!(composer(&shell, vcx, key), "after");
+    }
+
+    #[gpui::test]
+    fn clicking_the_view_menu_shows_and_hides_the_left_sidebar(cx: &mut TestAppContext) {
+        let (shell, _key, vcx) = open(cx);
+        assert!(!drawn(vcx, TOGGLE), "no menu is open at the start");
+
+        click(vcx, "linux-menu-View");
+        click(vcx, TOGGLE);
+        assert!(shell.read_with(vcx, |s, _| s.tab().left_on), "the item opens the hidden sidebar");
+        assert!(!drawn(vcx, TOGGLE), "choosing an item closes the menu");
+
+        click(vcx, "linux-menu-View");
+        click(vcx, TOGGLE);
+        assert!(!shell.read_with(vcx, |s, _| s.tab().left_on));
+
+        click(vcx, "linux-menu-View");
+        assert!(drawn(vcx, TOGGLE));
+        click(vcx, "linux-menu-View");
+        assert!(!drawn(vcx, TOGGLE), "clicking the open menu's title closes it");
+        assert!(!shell.read_with(vcx, |s, _| s.tab().left_on));
+    }
+
+    #[gpui::test]
+    fn f10_opens_the_first_menu_and_escape_gives_the_keys_back(cx: &mut TestAppContext) {
+        let (shell, key, vcx) = open(cx);
+        keys(vcx, "f10");
+        assert!(drawn(vcx, SETTINGS), "F10 opens the first menu");
+
+        keys(vcx, "escape");
+        assert!(!drawn(vcx, SETTINGS), "Esc closes the menu");
+        assert!(!shell.read_with(vcx, |s, _| s.tab().left_on));
+        vcx.simulate_input("hi");
+        assert_eq!(composer(&shell, vcx, key), "hi", "the composer has the keys again");
+    }
+
+    #[gpui::test]
+    fn a_session_update_does_not_send_the_draft_when_choosing_an_item(cx: &mut TestAppContext) {
+        let (shell, key, vcx) = open(cx);
+        vcx.simulate_input("unfinished");
+        click(vcx, "linux-menu-View");
+        keys(vcx, "down down");
+        session_of(&shell, vcx, key).update_in(vcx, |v, window, cx| {
+            v.on_out(SessionOut::Event(AgentEvent::Notice("update".into())), window, cx);
+        });
+        draw(vcx);
+        keys(vcx, "enter");
+        assert_eq!(composer(&shell, vcx, key), "unfinished");
+        assert!(shell.read_with(vcx, |s, _| s.tab().left_on));
+    }
+
+    #[gpui::test]
+    fn the_menu_bar_is_driven_by_arrows_and_enter(cx: &mut TestAppContext) {
+        let (shell, key, vcx) = open(cx);
+        // mu, File, Edit, View.
+        keys(vcx, "f10 right right right");
+        assert!(drawn(vcx, TOGGLE), "Right moves to the next menu");
+        keys(vcx, "left");
+        assert!(!drawn(vcx, TOGGLE), "Left moves to the previous menu");
+        keys(vcx, "right down down enter");
+        assert!(shell.read_with(vcx, |s, _| s.tab().left_on), "Enter runs the selected item");
+        assert!(!drawn(vcx, TOGGLE), "and closes the menu");
+        assert_eq!(composer(&shell, vcx, key), "", "the menu's keys do not reach the composer");
+    }
+
+    #[gpui::test]
+    fn a_narrow_window_has_one_menu_button_that_reaches_the_view_menu(cx: &mut TestAppContext) {
+        let (shell, _key, vcx) = open(cx);
+        vcx.simulate_resize(gpui::size(gpui::px(960.0), gpui::px(800.0)));
+        draw(vcx);
+        assert!(drawn(vcx, "linux-menu-View"));
+        assert!(!drawn(vcx, "linux-menu-Menu"));
+
+        for _ in 0..10 {
+            act(vcx, "window", "zoom_in");
+        }
+        draw(vcx);
+        assert!(!drawn(vcx, "linux-menu-View"), "the bar is collapsed");
+        click(vcx, "linux-menu-Menu");
+        click(vcx, "linux-menu-item-View");
+        click(vcx, TOGGLE);
+        assert!(shell.read_with(vcx, |s, _| s.tab().left_on));
+        assert!(!drawn(vcx, TOGGLE));
+
+        click(vcx, "linux-menu-Menu");
+        assert!(drawn(vcx, "linux-menu-item-View"));
+        keys(vcx, "escape");
+        assert!(!drawn(vcx, "linux-menu-item-View"), "Esc closes the compact menu");
     }
 }
