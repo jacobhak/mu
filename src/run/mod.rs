@@ -368,13 +368,17 @@ fn run_as(cli: &Cli, plan: Option<PlanRun>, agent: bool, open: Option<std::path:
                     context_limit,
                 };
                 let (ui_tx, ui_ev) = tokio::sync::mpsc::unbounded_channel();
+                // The terminal's presence pulses are the server's to count; everything else reaches the agent.
+                let (terminal_cmd, terminal_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (presence_tx, presence_rx) = tokio::sync::mpsc::unbounded_channel();
+                tokio::task::spawn_local(serve::split_presence(terminal_rx, handle.cmd.clone(), presence_tx));
                 let (cmd, ev) = if mu_base::wire::loopback_on() {
-                    mu_base::wire::loopback(handle.cmd.clone(), ui_ev)
+                    mu_base::wire::loopback(terminal_cmd, ui_ev)
                 } else {
-                    (handle.cmd.clone(), ui_ev)
+                    (terminal_cmd, ui_ev)
                 };
                 let agent_cmd = handle.cmd.clone();
-                let outcome = tui(&host, ui, cmd, ev, notice_rx, (handle.cmd, handle.ev, ui_tx)).await;
+                let outcome = tui(&host, ui, cmd, ev, notice_rx, (handle.cmd, handle.ev, ui_tx, presence_rx)).await;
                 // The UI can end without asking the agent to: the terminal closed, or it never opened.
                 let _ = agent_cmd.send(events::Command::Cancel);
                 let _ = agent_cmd.send(events::Command::Exit);
@@ -594,6 +598,7 @@ async fn tui(
         UnboundedSender<events::Command>,
         UnboundedReceiver<events::AgentEvent>,
         UnboundedSender<events::AgentEvent>,
+        UnboundedReceiver<bool>,
     ),
 ) -> RunOutcome {
     host.set_interactive();
@@ -610,6 +615,7 @@ async fn tui(
         cmd: observers.0,
         events: observers.1,
         ui: observers.2,
+        presence: observers.3,
     }));
     mu_tui::app::run(mu_tui::app::AppInit {
         host: host_for_ui,

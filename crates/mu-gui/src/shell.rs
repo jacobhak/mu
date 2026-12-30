@@ -1151,6 +1151,13 @@ impl Shell {
         }
     }
 
+    /// The user acted in the window: the session that has the focus tells its agent the user is there.
+    fn pulse_presence(&self, cx: &mut Context<Self>) {
+        if let Some(view) = self.shown_session().and_then(|k| self.sessions.get(&k)) {
+            view.update(cx, |v, _| v.pulse_presence());
+        }
+    }
+
     /// What the tile views and the sessions are told after anything changed: the dropped entities go, the new ones
     /// are made, and each view learns whether it has the focus.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {

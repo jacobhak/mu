@@ -32,6 +32,7 @@ mod onboarding;
 mod onboarding_tests;
 mod open;
 mod pickers;
+mod presence;
 mod schedule;
 #[cfg(test)]
 mod services;
@@ -184,6 +185,8 @@ struct App {
     pick_context_limit: Option<bool>,
     /// The first Ctrl-C was pressed: the next one exits, whatever the screen holds.
     ctrl_c_armed: bool,
+    /// Whether the user is at this terminal, as last told to the agent.
+    presence: presence::Presence,
     /// Copies of host files made by `/open`, removed when mu exits.
     opened: open::Opened,
     /// Ports forwarded here for the jobs that listen on them; removed with the job or at exit.
@@ -451,6 +454,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
         startup_pick: false,
         pick_context_limit,
         ctrl_c_armed: false,
+        presence: Default::default(),
         opened: Default::default(),
         forwards: Default::default(),
         github: github::Github::new(github),
@@ -539,11 +543,7 @@ pub async fn run(init: AppInit) -> RunOutcome {
         let cache_expiry = app.cache_expires_in();
         tokio::select! {
             inp = reader.next(), if !app.screen.child_busy && app.move_exit.is_none() => match inp {
-                Some(Input::Term(e)) => app.on_terminal(e),
-                Some(Input::PasteText(s)) => app.on_terminal(Event::Paste(s)),
-                Some(Input::PasteImage(img)) => app.on_ui(UiMsg::ClipboardImage(Ok(Some(img)))),
-                Some(Input::Status(s)) => app.notice(&s),
-                Some(Input::Reply(seq)) => term::write_terminal_seq(&seq),
+                Some(input) => app.on_input(input),
                 None => break,
             },
             e = ev_rx.recv() => match e {
@@ -702,6 +702,7 @@ impl App {
             0 => {}
             n => self.notice(&format!("{n} scheduled prompt(s) dropped")),
         }
+        self.clear_presence();
         self.send(Command::Cancel);
         // What this client forwarded is its own to take back.
         transfer::unforward_now(self.forwards.take_all());

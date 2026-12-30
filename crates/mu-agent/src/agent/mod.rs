@@ -861,6 +861,8 @@ impl Agent {
                 unreachable!("queue and stop commands are handled above")
             }
             Command::From { .. } | Command::Submit(_) => unreachable!("split above"),
+            // Consumed by whatever serves the session; one that reaches the agent has nobody to tell.
+            Command::Presence(_) => {}
             Command::AcceptQueuedDraft(_) => {}
             Command::Lifecycle(call) => self.lifecycle.apply(*call),
             Command::Attention(request) => self.lifecycle.attention(request),

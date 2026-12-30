@@ -80,6 +80,17 @@ final class AppModel {
         return created
     }
 
+    /// A client with the device key for work that must not disturb the open connection, such as push enrollment.
+    /// Call it off the main thread; it reads the Keychain.
+    func makeAuxiliaryClient() throws -> MobileClient {
+        if isEphemeral { return try MobileClient() }
+        guard var stored = try IdentityStore.load() else {
+            throw MobileError.Failed(message: "There is no device key yet. Connect once first.")
+        }
+        defer { stored.wipe() }
+        return try MobileClient.fromKey(data: stored, passphrase: nil)
+    }
+
     private func prepareClient(_ completion: @escaping (Result<MobileClient, Error>) -> Void) {
         if let client {
             completion(.success(client))

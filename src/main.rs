@@ -1,4 +1,5 @@
 mod cli;
+mod push;
 mod remote;
 mod run;
 mod update;
@@ -111,6 +112,7 @@ fn subcommand(sub: Sub, context_limit: Option<&str>) -> Result<i32> {
         Sub::Remote { cmd } => remote::run(cmd),
         Sub::Session { cmd } => session(cmd),
         Sub::Attach { session, socket, .. } => cli::attach::run(session.as_deref(), socket),
+        Sub::Push => cli::push::run(),
         Sub::Contracts => {
             println!("{}", mu_base::contracts::json());
             Ok(0)

@@ -125,6 +125,15 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var detached = false
     /// The agent channel is detached while the app is in the background.
     private var suspended = false
+    /// The workspace's focused pane; a single conversation always is.
+    var presenceFocused = true {
+        didSet { if presenceFocused != oldValue { presenceChanged() } }
+    }
+    private var onScreen = false
+    /// The agent was last told the person is here.
+    private var announced = false
+    /// The last snapshot had a connection in control, which is where presence can be sent.
+    private var wasControlling = false
     /// The session has been ready once, so a later catch-up is a reconnect.
     private var opened = false
     /// Back from the background: the reconnect can finish before any not-ready snapshot is polled.
@@ -923,6 +932,12 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             self.scrollBottom()
         })
         observers.append(center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.presenceChanged() })
+        observers.append(center.addObserver(
+            forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.blur() })
+        observers.append(center.addObserver(
             forName: UIScene.didEnterBackgroundNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.backgrounded() })
         observers.append(center.addObserver(
@@ -992,7 +1007,40 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        onScreen = true
+        presenceChanged()
         presentQuestionIfNeeded()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        onScreen = false
+        blur()
+    }
+
+    // MARK: presence
+
+    /// The person is at this pane: focused, on screen, app active, connected. Only a focus change or a real
+    /// interaction says so; polling and incoming messages never do.
+    private var present: Bool {
+        presenceFocused && onScreen && !detached && !suspended && UIApplication.shared.applicationState == .active
+    }
+
+    private func presenceChanged() {
+        if present { pulse() } else { blur() }
+    }
+
+    /// An actual interaction, or focus arriving. The core throttles repeats.
+    func pulse() {
+        guard present else { return }
+        announced = true
+        model.presence(true)
+    }
+
+    private func blur() {
+        guard announced else { return }
+        announced = false
+        model.presence(false)
     }
 
     override func viewDidLayoutSubviews() {
@@ -1011,6 +1059,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     /// Ends this session's attachment and keeps its unsent text; the workspace calls it when the pane goes away.
     func close() {
+        blur()
         saveDraft()
         if let anchor = readingAnchor() { saveReading(anchor) }
         if !rows.isEmpty {
@@ -1244,6 +1293,13 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             let recovered = drafts.recovered.removeValue(forKey: previousKey) ?? []
             drafts.recovered[draftKey, default: []].append(contentsOf: recovered)
             saveDraft()
+        }
+        // Presence belongs to a connection: a new one, or a regained role, announces again.
+        let inControl = s.ready && s.control
+        if inControl != wasControlling || connecting {
+            wasControlling = inControl
+            announced = false
+            if inControl { pulse() }
         }
         snap = s
         if let awaiting = awaitingModel, !s.modelId.isEmpty {
@@ -2262,6 +2318,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     func textViewDidChange(_ textView: UITextView) {
         wake()
+        pulse()
         input.refresh()
         updateSendButtons()
         updateSuggestions()
@@ -2272,6 +2329,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
 
     func textViewDidBeginEditing(_ textView: UITextView) {
         followOnKeyboard = distanceFromLatest <= 40
+        pulse()
         onFocus?()
         updatePending()
     }
@@ -2324,6 +2382,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         draft.literal = draft.literal || original.text.contains(where: \.isNewline)
         let text = draft.text
         guard controlling, !original.trimmed.text.isEmpty || !draft.pasted.isEmpty || !attachments.isEmpty else { return }
+        pulse()
         if draft.pasted.isEmpty, let name = slashName(line: text), suggestions.contains(where: { $0.name == name }) {
             guard attachments.isEmpty else {
                 showNote("Remove attachments before running a slash command")
@@ -2795,6 +2854,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
         ScrollMetrics.shared.beginScroll(table: table)
+        pulse()
         followOnKeyboard = false
         followingCatchUp = false
         pagingStart = snap?.earlier != nil ? table.contentOffset.y : nil
@@ -3791,7 +3851,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     @objc private func keySelect() { selecting ? endSelecting() : beginSelecting() }
     @objc private func keyNextMatch() { stepMatch(1) }
     @objc private func keyPrevMatch() { stepMatch(-1) }
-    @objc private func touched() { onFocus?() }
+    @objc private func touched() {
+        pulse()
+        onFocus?()
+    }
 
     @objc private func keyPrimary() {
         if requestVisible { dock.submit() }

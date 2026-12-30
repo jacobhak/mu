@@ -294,16 +294,30 @@ impl Connection {
 
     /// Runs `command`, returning its stdout; a non-zero exit is an error carrying the start of stderr.
     pub(crate) async fn run(&self, command: &str) -> Result<Vec<u8>> {
-        let out = self.run_status(command).await?;
-        out.exit_result()?;
-        Ok(out.stdout)
+        self.run_with_input(command, None).await
     }
 
     /// Keeps stdout even on a failed exit, for commands that report partial results there.
     pub(crate) async fn run_status(&self, command: &str) -> Result<CommandOutput> {
+        self.run_status_with_input(command, None).await
+    }
+
+    /// `run` with `input` written to the command's stdin, then end of input. The input never appears in the command
+    /// line.
+    pub(crate) async fn run_with_input(&self, command: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
+        let out = self.run_status_with_input(command, input).await?;
+        out.exit_result()?;
+        Ok(out.stdout)
+    }
+
+    async fn run_status_with_input(&self, command: &str, input: Option<&[u8]>) -> Result<CommandOutput> {
         let (mut session, _handle) = self.open().await?;
         let channel = session.0.as_mut().context("open channel")?;
         channel.exec(true, command).await.context("start command")?;
+        if let Some(input) = input {
+            channel.data(input).await.context("write command input")?;
+            channel.eof().await.context("end command input")?;
+        }
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut status = None;
@@ -451,6 +465,11 @@ pub(crate) fn start_command(profile: &str, cwd: &str, resume: Option<&str>) -> R
     in_dir(Some(cwd), command)
 }
 
+/// `mu push`: the one-shot push-enrollment command, which reads one JSON line on stdin.
+pub(crate) fn push_command(profile: &str) -> Result<String> {
+    Ok(format!("{} push", mu(profile)?))
+}
+
 /// `mu agent stop|cancel ID`.
 pub(crate) fn agent_command(profile: &str, verb: &str, id: &str) -> Result<String> {
     anyhow::ensure!(matches!(verb, "stop" | "cancel"), "unsupported agent command");
@@ -536,12 +555,16 @@ mod tests {
         limit: usize,
         /// Set to leave the next channel open unanswered and hand its reply to the test.
         hold: Option<tokio::sync::mpsc::Sender<server::ChannelOpenHandle>>,
+        /// What the `push` command channel read on stdin.
+        stdin: Vec<u8>,
     }
 
     #[derive(Clone)]
     struct Fixture {
         seen: Arc<Mutex<Seen>>,
         open: usize,
+        /// The channel running `mu push`, which collects stdin and answers `{}` at end of input.
+        push: Option<ChannelId>,
     }
 
     impl server::Server for Fixture {
@@ -602,6 +625,10 @@ mod tests {
                 return Ok(());
             }
             session.channel_success(channel)?;
+            if command.ends_with(" push") {
+                self.push = Some(channel);
+                return Ok(());
+            }
             if command.contains("attach") {
                 return Ok(());
             }
@@ -635,6 +662,10 @@ mod tests {
         }
 
         async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+            if self.push == Some(channel) {
+                self.seen.lock().unwrap().stdin.extend_from_slice(data);
+                return Ok(());
+            }
             if data == b"hello\n" {
                 session.channel_success(channel)?;
             }
@@ -643,6 +674,16 @@ mod tests {
         }
 
         async fn channel_eof(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+            if self.push == Some(channel) {
+                session.data(channel, b"{}\n".to_vec())?;
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
             session.eof(channel)?;
             session.close(channel)?;
             Ok(())
@@ -661,7 +702,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let mut fixture = Fixture { seen: seen.clone(), open: 0 };
+        let mut fixture = Fixture { seen: seen.clone(), open: 0, push: None };
         tokio::spawn(async move {
             let _ = fixture.run_on_socket(config, &listener).await;
         });
@@ -925,6 +966,24 @@ mod tests {
         assert_eq!((agents[0].id.as_str(), agents[0].title.as_str(), agents[0].cwd.as_str()), ("a1", "T", "/w"));
         assert_eq!(agents[1].title, "");
         assert_eq!(seen.lock().unwrap().commands, [list_command("w").unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn one_shot_input_reaches_stdin_not_the_command_line() {
+        let (port, pin, seen) = start().await;
+        let conn = connection(port, "smoke", &pin);
+        let command = push_command("w").unwrap();
+        let out = conn.run_with_input(&command, Some(b"{\"op\":\"remove\"}\n")).await.unwrap();
+        assert_eq!(out, b"{}\n");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.stdin, b"{\"op\":\"remove\"}\n");
+        assert_eq!(seen.commands, ["mu --profile 'w' push"]);
+    }
+
+    #[test]
+    fn the_push_command_is_profile_scoped_and_refuses_hostile_profiles() {
+        assert_eq!(push_command("").unwrap(), "mu push");
+        assert!(push_command("-x").is_err());
     }
 
     #[tokio::test]

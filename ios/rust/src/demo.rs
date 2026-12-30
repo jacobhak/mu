@@ -295,6 +295,38 @@ mod tests {
     }
 
     #[test]
+    fn sample_broker_enrolls_resolves_and_never_reuses_a_revoked_registration() {
+        use scenarios::{PUSH_EVENT_FLAKY, PUSH_EVENT_GONE, PUSH_EVENT_ORDERS};
+        const REG: &str = "11111111-2222-4333-8444-555555555555";
+        const TOKEN: &str = "ab01ab01ab01ab01";
+        let client = MobileClient::sample_workspace().unwrap();
+        let unknown = client.push_resolve(REG.into(), PUSH_EVENT_ORDERS.into());
+        assert!(unknown.is_err(), "resolve before enrollment");
+        assert!(client.push_refresh(REG.into(), TOKEN.into()).is_err(), "refresh cannot create a registration");
+
+        client.push_enroll(REG.into(), TOKEN.into()).unwrap();
+        client.push_enroll(REG.into(), TOKEN.into()).expect("idempotent enrollment");
+        client.push_refresh(REG.into(), "cd02cd02".into()).unwrap();
+        let target = client.push_resolve(REG.into(), PUSH_EVENT_ORDERS.into()).unwrap();
+        assert_eq!((target.source.as_str(), target.session.as_str()), ("", "orders-pagination"));
+        assert!(
+            client.agent_overview().unwrap().agents.iter().any(|a| a.id == target.session),
+            "the resolved session is a live agent"
+        );
+        assert!(client.push_resolve(REG.into(), "00000000-0000-4000-8000-000000000000".into()).is_err());
+
+        assert!(client.push_resolve(REG.into(), PUSH_EVENT_FLAKY.into()).is_err(), "first ask fails");
+        assert_eq!(client.push_resolve(REG.into(), PUSH_EVENT_FLAKY.into()).unwrap().session, "orders-pagination");
+        let gone = client.push_resolve(REG.into(), PUSH_EVENT_GONE.into()).unwrap();
+        assert!(!client.agent_overview().unwrap().agents.iter().any(|a| a.id == gone.session));
+
+        client.push_remove(REG.into()).unwrap();
+        assert!(client.push_resolve(REG.into(), PUSH_EVENT_ORDERS.into()).is_err(), "removed");
+        assert!(client.push_refresh(REG.into(), TOKEN.into()).is_err(), "refresh does not revive");
+        assert!(client.push_enroll(REG.into(), TOKEN.into()).is_err(), "a revoked id is never reused");
+    }
+
+    #[test]
     fn sample_lists_every_model_and_command_and_switches_mode() {
         let root = MobileClient::sample_workspace().unwrap();
         let session = root.session_client().unwrap();

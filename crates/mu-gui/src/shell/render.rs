@@ -838,6 +838,8 @@ impl Render for Shell {
                     cx.propagate();
                 }
             }))
+            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| this.pulse_presence(cx)))
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| this.pulse_presence(cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
             .on_modifiers_changed(cx.listener(|this, ev: &gpui::ModifiersChangedEvent, _, cx| {
                 let held = crate::keys::mods_of(&ev.modifiers);

@@ -4,7 +4,7 @@
 //! sessions are made without starting an agent.
 
 use super::*;
-use crate::bridge::SessionOut;
+use crate::bridge::{SessionIn, SessionOut};
 use crate::keys::Run;
 use crate::notify::Badge;
 use crate::palette::{Item, Kind, Mode};
@@ -2049,11 +2049,14 @@ fn the_panels_prompts_reach_the_agents_that_own_the_pr(cx: &mut TestAppContext) 
         })
         .expect("the panel's entity");
 
-    let prompt_of = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIn>| match rx.try_recv() {
-        Ok(SessionIn::Command(mu_base::events::Command::Prompt(input) | mu_base::events::Command::FollowUp(input))) => {
-            Some(input.text)
+    let prompt_of = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIn>| loop {
+        match rx.try_recv() {
+            Ok(SessionIn::Command(mu_base::events::Command::Presence(_))) => {}
+            Ok(SessionIn::Command(
+                mu_base::events::Command::Prompt(input) | mu_base::events::Command::FollowUp(input),
+            )) => return Some(input.text),
+            _ => return None,
         }
-        _ => None,
     };
     shell.update_in(vcx, |s, window, cx| {
         s.pr_event(b, PrEvent::Send("fix the check".into()), window, cx);
@@ -2089,6 +2092,65 @@ fn the_panels_prompts_reach_the_agents_that_own_the_pr(cx: &mut TestAppContext) 
         s.pr_event(b, ev, window, cx);
     });
     assert_eq!(prompt_of(&mut inboxes[1]).as_deref(), Some("rebase the other"), "no owner: the followed session");
+}
+
+fn presence_told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIn>) -> Vec<bool> {
+    let mut told = Vec::new();
+    while let Ok(SessionIn::Command(mu_base::events::Command::Presence(on))) = rx.try_recv() {
+        told.push(on);
+    }
+    told
+}
+
+#[gpui::test]
+fn only_the_focused_tile_tells_its_agent_the_user_is_there(cx: &mut TestAppContext) {
+    let (shell, vcx) = setup(cx);
+    let (a, b) = shell.update_in(vcx, |s, window, cx| {
+        let a = s.new_session(window, cx);
+        let b = s.new_session(window, cx);
+        let mut tab = Tab::new(ViewKind::Session(a));
+        tab.split(None, ViewKind::Session(b));
+        s.tabs.push(tab);
+        s.active = s.tabs.len() - 1;
+        s.after_change(window, cx);
+        (a, b)
+    });
+    let mut inbox = std::collections::HashMap::new();
+    for key in [a, b] {
+        let (session, rx) = Session::channel();
+        session_of(&shell, vcx, key).update_in(vcx, |v, window, cx| v.attach(session, window, cx));
+        inbox.insert(key, rx);
+    }
+    let tile_of = |s: &Shell, key: SessionKey| {
+        s.tab().tiles.iter().find(|(_, k)| **k == ViewKind::Session(key)).map(|(id, _)| *id).expect("a tile")
+    };
+    let focus = |key: SessionKey, vcx: &mut VisualTestContext| {
+        shell.update_in(vcx, |s, window, cx| {
+            let tile = tile_of(s, key);
+            s.focus_view(Focus::Tile(tile), window, cx);
+        });
+    };
+    type Inbox = std::collections::HashMap<SessionKey, tokio::sync::mpsc::UnboundedReceiver<SessionIn>>;
+    let drain = |inbox: &mut Inbox, key: SessionKey| presence_told(inbox.get_mut(&key).unwrap());
+
+    focus(b, vcx);
+    drain(&mut inbox, a);
+    drain(&mut inbox, b);
+
+    focus(a, vcx);
+    assert_eq!(drain(&mut inbox, a), [true], "the tile that gets the focus says the user is there");
+    assert_eq!(drain(&mut inbox, b), [false], "the tile that loses it says the user left");
+
+    shell.update_in(vcx, |s, window, cx| s.on_window_activation(false, window, cx));
+    assert_eq!(drain(&mut inbox, a), [false], "a minimized or deactivated window is not the user's focus");
+    assert!(drain(&mut inbox, b).is_empty(), "a tile the user was not at has nothing to retract");
+
+    shell.update_in(vcx, |s, window, cx| s.on_window_activation(true, window, cx));
+    assert_eq!(drain(&mut inbox, a), [true]);
+    assert!(drain(&mut inbox, b).is_empty());
+
+    shell.update_in(vcx, |s, _, cx| s.pulse_presence(cx));
+    assert!(drain(&mut inbox, b).is_empty(), "the tile without the focus never pulses");
 }
 
 #[gpui::test]

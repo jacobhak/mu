@@ -1,0 +1,32 @@
+[package]
+name = "mu-push"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "mu's self-hosted iOS push broker: a loopback HTTP service behind a TLS proxy that turns publisher events into generic APNs alerts"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes = "1"
+clap.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { workspace = true, features = ["http2", "json"] }
+aws-lc-rs.workspace = true
+subtle = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+toml.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+mu-testutil.workspace = true
+
+[lints]
+workspace = true

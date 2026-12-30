@@ -512,6 +512,8 @@ pub struct SessionView {
     visible: bool,
     /// The window holding this tile is active (an inactive window pauses animations and timers).
     window_active: bool,
+    /// What the agent was last told about the user being at this tile.
+    presence: presence::Presence,
     /// No timers: a scene draws the state as it is.
     pub(crate) still: bool,
     timer: Option<Task<()>>,
@@ -639,6 +641,7 @@ impl SessionView {
             animating: false,
             visible: true,
             window_active: true,
+            presence: presence::Presence::default(),
             still: false,
             timer: None,
             drain_task: None,
@@ -1638,8 +1641,12 @@ impl SessionView {
         if self.tile_focus == focused && self.dimmed == dimmed {
             return;
         }
+        let moved = self.tile_focus != focused;
         self.tile_focus = focused;
         self.dimmed = dimmed;
+        if moved {
+            self.sync_presence();
+        }
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -1695,6 +1702,8 @@ impl SessionView {
         self.lists.reset();
         self.host = Some(session.host());
         self.session = Some(session);
+        self.presence.forget();
+        self.sync_presence();
         self.drain_task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = output.recv().await {
                 // What has already arrived is taken together (a history replay is thousands of messages) and
@@ -3179,6 +3188,7 @@ impl SessionView {
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
+            self.sync_presence();
             if visible {
                 self.tick_reconnect(Instant::now());
             }
@@ -3194,6 +3204,7 @@ impl SessionView {
             return;
         }
         self.window_active = active;
+        self.sync_presence();
         if active && self.visible {
             let now = Instant::now();
             self.agent.tick(now);
@@ -3314,6 +3325,7 @@ pub(crate) use images::is_picture;
 mod input;
 pub(crate) mod open;
 mod pointer;
+mod presence;
 mod presentations;
 mod render;
 mod reply;

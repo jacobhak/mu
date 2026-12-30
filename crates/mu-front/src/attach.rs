@@ -20,8 +20,8 @@ use mu_base::message::UserInput;
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
     AgentLine, CODEC_V1, ClientAdapter, ClientLine, Decoded, HISTORY_CHECKPOINT, HISTORY_CHECKPOINT_WIRE, History,
-    Incoming, MIN_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand, WireMismatch, decode_line, hello_range, negotiate_codec,
-    negotiate_wire,
+    Incoming, MIN_WIRE, PRESENCE_WIRE, RECEIPT_WIRE, Role, WIRE, WireCommand, WireMismatch, decode_line, hello_range,
+    negotiate_codec, negotiate_wire,
 };
 use mu_common::paths::Home;
 use mu_common::rpc::MAX_LINE;
@@ -406,6 +406,7 @@ fn takes_control(c: &Command) -> bool {
             | Command::ListPlans
             | Command::ListRewind
             | Command::OpenPlan(_)
+            | Command::Presence(_)
     )
 }
 
@@ -472,6 +473,10 @@ impl Outbox {
     }
 
     fn offline(&mut self, c: Command, events: &UnboundedSender<AgentEvent>) {
+        // Presence is a pulse about now: it is not worth a notice and never queued.
+        if matches!(c, Command::Presence(_)) {
+            return;
+        }
         let notice = if let Ok(message) = Message::split(c) {
             self.push(message);
             "Message queued until reconnect"
@@ -482,6 +487,9 @@ impl Outbox {
     }
 
     fn send(&mut self, c: Command, conn: &Conn, w: &Wires) -> bool {
+        if matches!(c, Command::Presence(_)) && conn.wire < PRESENCE_WIRE {
+            return true;
+        }
         let c = match c {
             Command::SetContextLimit(_) if conn.wire < mu_base::wire::CONTEXT_LIMIT_WIRE => {
                 let notice = "Update and restart the host agent to use /context limit";
@@ -1627,6 +1635,50 @@ mod tests {
             drop(rig.sent);
             rig.commands.send(Command::Retry).unwrap();
             assert!(matches!(session(&mut conn, &mut w).await, End::Lost), "the writer is gone");
+        });
+    }
+
+    #[test]
+    fn presence_goes_out_as_its_own_command_only_on_wire_40_and_from_a_controller() {
+        local(async {
+            let (mut conn, mut w, mut rig) = rig();
+            let (end, ()) = tokio::join!(session(&mut conn, &mut w), async {
+                rig.commands.send(Command::Presence(true)).unwrap();
+                rig.commands.send(Command::Presence(false)).unwrap();
+                assert!(matches!(within(rig.sent.recv()).await, ClientLine::Command(WireCommand::Presence(true))));
+                assert!(matches!(within(rig.sent.recv()).await, ClientLine::Command(WireCommand::Presence(false))));
+                rig.commands.send(Command::Exit).unwrap();
+                assert!(matches!(
+                    within(rig.sent.recv()).await,
+                    ClientLine::Command(WireCommand::Command(Command::Exit))
+                ));
+                rig.lines.send(AgentLine::Event(WireEvent::Event(AgentEvent::Exit))).unwrap();
+            });
+            assert!(matches!(end, End::Over));
+
+            let (mut conn, mut w, mut rig) = self::rig();
+            conn.wire = PRESENCE_WIRE - 1;
+            let (end, ()) = tokio::join!(session(&mut conn, &mut w), async {
+                rig.commands.send(Command::Presence(true)).unwrap();
+                rig.commands.send(Command::Retry).unwrap();
+                assert!(
+                    matches!(within(rig.sent.recv()).await, ClientLine::Command(WireCommand::Command(Command::Retry))),
+                    "an older agent is sent no presence, only the command after it"
+                );
+                rig.lines.send(AgentLine::Event(WireEvent::Event(AgentEvent::Exit))).unwrap();
+            });
+            assert!(matches!(end, End::Over));
+
+            let (mut conn, mut w, mut rig) = self::rig();
+            conn.role = Role::Observe;
+            rig.commands.send(Command::Presence(true)).unwrap();
+            drop(rig.commands);
+            assert!(matches!(session(&mut conn, &mut w).await, End::Over));
+            assert!(rig.sent.try_recv().is_err(), "an observer sends no presence");
+            assert!(
+                drain(&mut rig.events).iter().all(|e| e == "replay:true" || e == "exit"),
+                "an observer's presence is dropped without a notice"
+            );
         });
     }
 

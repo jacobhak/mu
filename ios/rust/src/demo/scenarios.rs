@@ -82,6 +82,7 @@ struct Shared {
     state: Mutex<State>,
     settings: Mutex<Settings>,
     tick: watch::Sender<u64>,
+    push: Mutex<Broker>,
 }
 
 impl Workspace {
@@ -103,7 +104,66 @@ impl Default for Workspace {
             state: Mutex::new(State::seeded()),
             settings: Mutex::default(),
             tick: watch::channel(0).0,
+            push: Mutex::default(),
         }))
+    }
+}
+
+/// Notification events the simulated broker resolves, for the simulator's tap journeys.
+pub(super) const PUSH_EVENT_ORDERS: &str = "6c3a1e2b-0f4d-4a57-9b1e-3d2f7a8c5e10";
+pub(super) const PUSH_EVENT_NOTES: &str = "7d4b2f3c-1a5e-4b68-8c2f-4e308b9d6f21";
+/// Resolves only on its second ask, as a host that was briefly unreachable would.
+pub(super) const PUSH_EVENT_FLAKY: &str = "8e5c3a4d-2b6f-4c79-9d30-5f419cae7032";
+/// Names a session no agent is running.
+pub(super) const PUSH_EVENT_GONE: &str = "9f6d4b5e-3c70-4d8a-8e41-60520dbf8143";
+
+/// The in-memory push broker of the sample host: registrations, and which of them were revoked.
+#[derive(Default)]
+struct Broker {
+    tokens: BTreeMap<String, String>,
+    revoked: BTreeSet<String>,
+    flaky_asked: bool,
+}
+
+impl Broker {
+    fn handle(&mut self, request: &Value) -> Result<Value> {
+        let text = |key: &str| request.get(key).and_then(Value::as_str).map(str::to_owned);
+        let registration = text("registration").context("missing registration")?;
+        match request.get("op").and_then(Value::as_str) {
+            Some("enroll") => {
+                let token = text("token").context("missing token")?;
+                ensure!(!self.revoked.contains(&registration), "registration was revoked");
+                self.tokens.insert(registration, token);
+                Ok(json!({}))
+            }
+            Some("refresh") => {
+                let token = text("token").context("missing token")?;
+                let slot = self.tokens.get_mut(&registration).context("unknown registration")?;
+                *slot = token;
+                Ok(json!({}))
+            }
+            Some("remove") => {
+                self.tokens.remove(&registration);
+                self.revoked.insert(registration);
+                Ok(json!({}))
+            }
+            Some("resolve") => {
+                ensure!(self.tokens.contains_key(&registration), "unknown registration");
+                let event = text("event").context("missing event")?;
+                let session = match event.as_str() {
+                    PUSH_EVENT_ORDERS => "orders-pagination",
+                    PUSH_EVENT_NOTES => "notes-sync",
+                    PUSH_EVENT_GONE => "finished-long-ago",
+                    PUSH_EVENT_FLAKY => {
+                        ensure!(std::mem::replace(&mut self.flaky_asked, true), "broker unreachable");
+                        "orders-pagination"
+                    }
+                    _ => bail!("unknown event"),
+                };
+                Ok(json!({"source": "", "session": session}))
+            }
+            _ => bail!("unknown op"),
+        }
     }
 }
 
@@ -160,6 +220,7 @@ enum Cmd {
     CheckUpdate,
     InstallUpdate,
     InstallRuntime(String),
+    Push,
 }
 
 enum Tok {
@@ -261,6 +322,7 @@ fn parse(command: &str) -> Result<(Option<String>, Cmd)> {
         ["update", "--check", "--json"] => Cmd::CheckUpdate,
         ["update"] => Cmd::InstallUpdate,
         ["update", "--runtime", name @ ("claude" | "codex" | "antigravity")] => Cmd::InstallRuntime((*name).into()),
+        ["push"] => Cmd::Push,
         _ => bail!("unsupported command"),
     };
     Ok((cwd, cmd))
@@ -2112,11 +2174,20 @@ impl Workspace {
             Cmd::CheckUpdate => self.check_update(&out).await,
             Cmd::InstallUpdate => self.install_update(&out).await,
             Cmd::InstallRuntime(name) => self.install_runtime(&name, &out).await,
+            Cmd::Push => self.push(&mut lines, &out).await,
         };
         match done {
             Err(e) if e.downcast_ref::<Gone>().is_some() => Ok(()),
             other => other,
         }
+    }
+
+    /// `mu push`: one request line in, one reply line out.
+    async fn push(&self, lines: &mut Lines, out: &Out) -> Result<()> {
+        let line = lines.next().await?.context("no request")?;
+        let request: Value = serde_json::from_str(&line).context("the request is not JSON")?;
+        let reply = self.0.push.lock().unwrap().handle(&request)?;
+        out.line(reply.to_string()).await
     }
 
     async fn list(&self, out: &Out, watch: bool, prs: bool) -> Result<()> {

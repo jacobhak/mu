@@ -126,7 +126,7 @@ impl Shell {
 
     /// Tells the shell and its sessions when the window gains or loses focus, so spinners and frame timers pause in
     /// the background and cached panes redraw when focus returns.
-    fn on_window_activation(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_window_activation(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         let views: Vec<Entity<SessionView>> = self.sessions.values().cloned().collect();
         for view in views {
             view.update(cx, |v, cx| v.set_window_active(active, window, cx));

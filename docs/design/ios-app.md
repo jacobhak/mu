@@ -100,6 +100,6 @@ Test long real transcripts, concurrent streams, history paging, bounded caches, 
 
 ### 7 — Extensions and decisions
 
-Independent iPad windows and a share extension can follow v1. Keep session state independent of scene lifetime. Decide full GitHub PR inspection, CI, comments and merge/stack actions separately from mandatory local change review. Before promising background alerts, decide who operates an APNs sender, what leaves the host and how devices are enrolled and revoked. Do not introduce a mandatory service for ordinary use.
+Independent iPad windows and a share extension can follow v1. Keep session state independent of scene lifetime. Decide full GitHub PR inspection, CI, comments and merge/stack actions separately from mandatory local change review. [Background alerts](../ios-push.md) use an optional self-hosted APNs sender. Ordinary use requires no notification service.
 
 Before the relevant live tests, settle the test host/profile, key onboarding and trust, signing team and device access. Before persistence, settle offline retention and backup policy. Manual connection setup must work without importing SSH config. Track every desktop workflow against [the desktop guide](../desktop-app.md) as supported, adapted or explicitly deferred before declaring v1 complete.
