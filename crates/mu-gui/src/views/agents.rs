@@ -6,8 +6,8 @@
 use super::line::Line;
 use super::pr::{self, PrMark};
 use super::{
-    Icon, ViewCtx, button, card, dim, form_row, icon, row, row_fg, scroll_list, separator, shortcut, small, state_icon,
-    tabular, text_field, ui,
+    Icon, PinnedScroll, ViewCtx, button, card, dim, form_row, icon, row, row_fg, scroll_list_pinned, separator,
+    shortcut, small, state_icon, tabular, text_field, ui,
 };
 use crate::theme::{Theme, metrics, ty};
 use crate::ux::{self, Refusal, press};
@@ -617,10 +617,15 @@ pub struct Extras<'a> {
     /// The hover is the view's state, not a style, so the layout makes room for the row's button.
     pub hovered: Option<&'a str>,
     pub on_hover: Option<&'a OnHover>,
+    /// Per-view scroll state so multiple windows do not share viewport height or child bounds.
+    pub scroll: Option<&'a PinnedScroll>,
+    /// Notifies the owning view once when the list's viewport height or scroll offset changes during prepaint.
+    pub on_resize: Option<&'a OnResize>,
 }
 
 pub type OnArchive = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub type OnHover = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
+pub type OnResize = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The row's `Archive` / `Unarchive` while the pointer is over it, in flow after the title, so the title truncates
 /// instead of running under it. A request is answered first, and a draft has nothing to file.
@@ -884,14 +889,22 @@ fn updates_card(t: &Theme, updates: &[Update], on_head: Option<&OnHead>) -> Opti
     Some(card)
 }
 
-/// The list's column: it takes the height left, scrolls, and follows the selected child.
-fn scroll_rows(id: &'static str, selected: Option<usize>) -> gpui::Stateful<Div> {
-    scroll_list(id, selected).flex_1().min_h_0()
+/// The list's column: it takes the height left, scrolls, and follows the selected child, sizing its inner column to at
+/// least the viewport height so bottom-pinned sections stay at the bottom when there is spare vertical space.
+fn scroll_rows(
+    id: &'static str,
+    scroll: Option<&PinnedScroll>,
+    selected: Option<usize>,
+    on_resize: Option<&OnResize>,
+    content: Div,
+) -> gpui::Stateful<Div> {
+    scroll_list_pinned(id, scroll, selected, on_resize.cloned(), content).flex_1().min_h_0()
 }
 
 /// A section or project folder line: its icon, name, row count, and fold chevron. Headings after the first are spaced
-/// from the group above.
-fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnHead>) -> AnyElement {
+/// from the group above; `pin` pushes the bottom-pinned block (`Working` + `Archived` in State, `Archived` in Project)
+/// to the bottom of the list when there is spare vertical space.
+fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, pin: bool, on_head: Option<&OnHead>) -> AnyElement {
     let t = c.t;
     let Item::Head { key, label, kind, folded, count } = item else { return div().into_any_element() };
     let chevron = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
@@ -903,7 +916,7 @@ fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnH
         HeadKind::Archived => (Some(Icon::Clock), t.tertiary, t.tertiary),
     };
     let show_count = folded || kind != HeadKind::Project;
-    let is_recent = kind == HeadKind::Archived;
+    let rule = (pin || kind == HeadKind::Archived) && !first;
     let line = small(t)
         .flex()
         .flex_none()
@@ -912,8 +925,8 @@ fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnH
         .font_weight(ty::SUBHEADLINE.emphasized)
         .text_color(label_color)
         .px(pt(metrics::STACK))
-        .when(is_recent && !first, |d| d.mt_auto().border_t_1().border_color(t.separator).pt(pt(metrics::PARA_GAP)))
-        .when(!is_recent || first, |d| d.pt(pt(if first { metrics::GRID } else { metrics::PARA_GAP })))
+        .when(rule, |d| d.border_t_1().border_color(t.separator).pt(pt(metrics::PARA_GAP)))
+        .when(!rule, |d| d.pt(pt(if first { metrics::GRID } else { metrics::PARA_GAP })))
         .pb(pt(metrics::GRID))
         .children(lead_icon.map(|i| icon(i, ty::SUBHEADLINE, icon_color)))
         .child(press::truncated(("agent-head-label", at), div().child(label.to_string()), label.to_string()))
@@ -921,7 +934,8 @@ fn heading(c: &ViewCtx, item: Item, at: usize, first: bool, on_head: Option<&OnH
         .when(show_count, |d| d.child(small(t).text_color(t.tertiary).child(count.to_string())))
         .children(c.hint(&mu_front::keymap::JOBS_FOLD))
         .child(icon(chevron, ty::SUBHEADLINE, t.tertiary));
-    clickable(line, ("agent-head", at), None, Head::Fold(key.to_string()), on_head, None)
+    let el = clickable(line, ("agent-head", at), None, Head::Fold(key.to_string()), on_head, None);
+    if pin { div().flex_none().mt_auto().child(el).into_any_element() } else { el }
 }
 
 /// The row under a group cut at its limit: how many more it holds, or that they show.
@@ -1040,9 +1054,21 @@ fn body(
     } else {
         listing.focused_index(st)
     };
+    let mut pinned = false;
     for (i, child) in children(listing, st).into_iter().enumerate() {
         let el = match child {
-            Child::Item(h @ Item::Head { .. }) => heading(c, h, i, out.is_empty(), extras.head),
+            Child::Item(h @ Item::Head { kind, .. }) => {
+                let is_bottom = match listing.shape.group {
+                    AgentGroup::State => matches!(kind, HeadKind::Working | HeadKind::Archived),
+                    AgentGroup::Project => kind == HeadKind::Archived,
+                    AgentGroup::None => false,
+                };
+                let pin = is_bottom && !pinned;
+                if pin {
+                    pinned = true;
+                }
+                heading(c, h, i, out.is_empty(), pin, extras.head)
+            }
             Child::Item(Item::More { group, hidden }) => more_row(t, group, hidden, i, extras.head),
             Child::Item(Item::Row(r)) => {
                 let sel = Some(at) == current;
@@ -1086,7 +1112,14 @@ fn narrow_view(
             .child(small(t).text_color(t.tertiary).child("No matching sessions"))
             .into_any_element()
     } else {
-        scroll_rows(NARROW_SCROLL, shown).px(pt(metrics::PAD)).pb(pt(metrics::PAD)).children(rows).into_any_element()
+        scroll_rows(
+            NARROW_SCROLL,
+            extras.scroll,
+            shown,
+            extras.on_resize,
+            div().px(pt(metrics::PAD)).pb(pt(metrics::PAD)).children(rows),
+        )
+        .into_any_element()
     };
     let root = div_col()
         .size_full()
@@ -1295,11 +1328,13 @@ fn wide_view(
 
     let (rows, shown) = body(c, listing, st, line, extras, |r, sel, n, a| table_row(c, listing, r, w, sel, n, a), pick);
     // The header row is the column's first child.
-    let body = scroll_rows(WIDE_SCROLL, shown.map(|s| s + 1))
-        .px(pt(metrics::PAD))
-        .pb(pt(metrics::PAD))
-        .child(header_row(t, w))
-        .children(rows);
+    let body = scroll_rows(
+        WIDE_SCROLL,
+        extras.scroll,
+        shown.map(|s| s + 1),
+        extras.on_resize,
+        div().px(pt(metrics::PAD)).pb(pt(metrics::PAD)).child(header_row(t, w)).children(rows),
+    );
     let footer = div()
         .flex_none()
         .flex()
@@ -1877,5 +1912,154 @@ mod tests {
         assert_eq!(l.focused_index(&filtered), None);
         l.focused = Some("c".into());
         assert_eq!(l.focused_index(&filtered), Some(0));
+    }
+
+    #[gpui::test]
+    fn bottom_pinned_sections_sit_at_the_bottom_when_spare_space_exists(cx: &mut gpui::TestAppContext) {
+        struct Host {
+            listing: Listing,
+            state: State,
+            wide: bool,
+            height: f32,
+            scroll: PinnedScroll,
+        }
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                let t = Theme::build(0);
+                let ctx = ViewCtx { t: &t, focused: true, dimmed: false, hints: None };
+                let weak = cx.entity().downgrade();
+                let on_resize: OnResize = Rc::new(move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                });
+                let extras = Extras { scroll: Some(&self.scroll), on_resize: Some(&on_resize), ..Extras::default() };
+                div().w(gpui::px(760.0)).h(gpui::px(self.height)).child(view(
+                    &ctx,
+                    self.wide,
+                    &self.listing,
+                    &self.state,
+                    None,
+                    None,
+                    &extras,
+                ))
+            }
+        }
+        let draw_settled = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let make = |group: AgentGroup| {
+            let mut arch = row("arch", "/a", AgentState::Idle, 5);
+            arch.archived = true;
+            let mut l = Listing::of(vec![
+                row("wait", "/a", AgentState::NeedsYou, 40),
+                row("idle", "/a", AgentState::Idle, 30),
+                row("work", "/a", AgentState::Running, 20),
+                arch,
+            ]);
+            l.shape.group = group;
+            l
+        };
+
+        for (wide, group, label, gap_after) in [
+            (false, AgentGroup::State, "narrow state", 3usize),
+            (true, AgentGroup::State, "wide state", 4usize),
+            (false, AgentGroup::Project, "narrow project", 3usize),
+            (true, AgentGroup::Project, "wide project", 4usize),
+        ] {
+            let listing = make(group);
+            let scroll = PinnedScroll::new();
+            let (_, vcx) = cx.add_window_view(|_, _| Host {
+                listing,
+                state: State::default(),
+                wide,
+                height: 900.0,
+                scroll: scroll.clone(),
+            });
+            draw_settled(vcx);
+            let kids = scroll.children_bounds();
+            let view_bounds = scroll.bounds();
+            let top_last = kids[gap_after];
+            let bottom_first = kids[gap_after + 1];
+            let last = *kids.last().expect("last child");
+            assert!(
+                bottom_first.top() - top_last.bottom() > gpui::px(200.0),
+                "{label}: expected spare-space gap between top and bottom sections, got top_last={top_last:?} bottom_first={bottom_first:?} view={view_bounds:?}"
+            );
+            assert!(
+                last.bottom() <= view_bounds.bottom() + gpui::px(1.0)
+                    && view_bounds.bottom() - last.bottom() < gpui::px(40.0),
+                "{label}: expected last child pinned inside bottom of {view_bounds:?}, got last={last:?}"
+            );
+        }
+
+        // When only Working and Archived exist (no Needs you / Idle), both still pin to the bottom.
+        let mut arch = row("arch", "/a", AgentState::Idle, 5);
+        arch.archived = true;
+        let mut working_only = Listing::of(vec![row("work", "/a", AgentState::Running, 20), arch]);
+        working_only.shape.group = AgentGroup::State;
+        let scroll = PinnedScroll::new();
+        let (_, vcx) = cx.add_window_view(|_, _| Host {
+            listing: working_only,
+            state: State::default(),
+            wide: false,
+            height: 900.0,
+            scroll: scroll.clone(),
+        });
+        draw_settled(vcx);
+        let kids = scroll.children_bounds();
+        let view_bounds = scroll.bounds();
+        let first = kids[0];
+        let last = *kids.last().expect("last child");
+        assert!(
+            first.top() - view_bounds.top() > gpui::px(400.0),
+            "working-only: expected Working pushed down from top of {view_bounds:?}, got first={first:?}"
+        );
+        assert!(
+            last.bottom() <= view_bounds.bottom() + gpui::px(1.0)
+                && view_bounds.bottom() - last.bottom() < gpui::px(40.0),
+            "working-only: expected Archived pinned inside bottom of {view_bounds:?}, got last={last:?}"
+        );
+
+        // Overflowing content scrolls cleanly and moving selection to the bottom reveals the last row.
+        let many: Vec<Row> = (0..18)
+            .map(|i| {
+                let mut r =
+                    row(&format!("r{i}"), "/a", if i < 12 { AgentState::Idle } else { AgentState::Running }, 100 - i);
+                if i >= 15 {
+                    r.archived = true;
+                }
+                r
+            })
+            .collect();
+        let mut overflow = Listing::of(many);
+        overflow.shape.group = AgentGroup::State;
+        let scroll = PinnedScroll::new();
+        let (host, vcx) = cx.add_window_view(|_, _| Host {
+            listing: overflow,
+            state: State::default(),
+            wide: false,
+            height: 300.0,
+            scroll: scroll.clone(),
+        });
+        draw_settled(vcx);
+        assert!(
+            scroll.max_offset().y > gpui::px(100.0),
+            "overflowing list must remain scrollable, got max_offset={:?}",
+            scroll.max_offset()
+        );
+        host.update(vcx, |h, cx| {
+            let last_idx = h.listing.shown("").len() - 1;
+            h.state.at = last_idx;
+            cx.notify();
+        });
+        draw_settled(vcx);
+        let kids = scroll.children_bounds();
+        let view_bounds = scroll.bounds();
+        let last = *kids.last().expect("last child");
+        assert!(
+            last.top() >= view_bounds.top() - gpui::px(1.0) && last.bottom() <= view_bounds.bottom() + gpui::px(1.0),
+            "selecting the last row must scroll it into view {view_bounds:?}, got last={last:?}"
+        );
     }
 }

@@ -77,6 +77,7 @@ final class UndoBanner: UIView {
     private let row = UIStackView()
     private var hide: DispatchWorkItem?
     private var undo: (() -> Void)?
+    var onVisibilityChange: (() -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -129,6 +130,7 @@ final class UndoBanner: UIView {
         row.alignment = large ? .leading : .center
         isHidden = false
         superview?.bringSubviewToFront(self)
+        onVisibilityChange?()
         UIAccessibility.post(notification: .announcement, argument: message)
         let work = DispatchWorkItem { [weak self] in self?.dismiss() }
         hide = work
@@ -137,7 +139,9 @@ final class UndoBanner: UIView {
 
     func dismiss() {
         hide?.cancel()
+        let wasVisible = !isHidden
         isHidden = true
         undo = nil
+        if wasVisible { onVisibilityChange?() }
     }
 }

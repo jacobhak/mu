@@ -207,6 +207,14 @@ enum AgentGroup: Int, CaseIterable {
         case .other: return "Idle"
         }
     }
+
+    var accessibilityKey: String {
+        switch self {
+        case .waiting: return "needsYou"
+        case .other: return "idle"
+        case .running: return "working"
+        }
+    }
 }
 
 extension AgentStatus {

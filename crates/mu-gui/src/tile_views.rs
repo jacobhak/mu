@@ -132,6 +132,8 @@ pub struct TileView {
     scroll: gpui::ScrollHandle,
     /// Scroll handle for the Jobs detail/output/diff card.
     jobs_scroll: gpui::ScrollHandle,
+    /// Per-view scroll state for the Agents list, indexed by `usize::from(wide)` so a sidebar and a tile never share height.
+    agents_scroll: [crate::views::PinnedScroll; 2],
     /// Selected file index in Review view.
     review_at: usize,
     tasks: Vec<Task<()>>,
@@ -274,6 +276,7 @@ impl TileView {
             _line_sub: None,
             scroll,
             jobs_scroll: gpui::ScrollHandle::new(),
+            agents_scroll: [crate::views::PinnedScroll::new(), crate::views::PinnedScroll::new()],
             review_at: 0,
             tasks: Vec::new(),
             pr,
@@ -454,8 +457,7 @@ impl TileView {
             return shown;
         }
         let children = agents::row_children(&self.listing, &self.agents, self.wide);
-        let id = if self.wide { agents::WIDE_SCROLL } else { agents::NARROW_SCROLL };
-        match crate::views::in_view(id, &children) {
+        match self.agents_scroll[usize::from(self.wide)].in_view(&children) {
             Some(seen) => shown.into_iter().zip(children).filter(|(_, c)| seen.contains(c)).map(|(k, _)| k).collect(),
             None => shown,
         }
@@ -1367,12 +1369,18 @@ impl TileView {
                         }
                     });
                 });
+                let weak_resize = cx.entity().downgrade();
+                let on_resize: agents::OnResize = Rc::new(move |_, cx| {
+                    ux::gone::update(&weak_resize, cx, |_, cx| cx.notify());
+                });
                 let extras = agents::Extras {
                     head: Some(&on_head),
                     numbers,
                     archive: Some(&on_archive),
                     hovered: self.agent_hover.as_deref(),
                     on_hover: Some(&on_hover),
+                    scroll: Some(&self.agents_scroll[usize::from(self.wide)]),
+                    on_resize: Some(&on_resize),
                 };
                 div()
                     .size_full()

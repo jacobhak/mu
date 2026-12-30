@@ -115,11 +115,12 @@ private final class AgentListCell: UITableViewCell {
     }
 }
 
-private final class RecentSectionHeader: UITableViewHeaderFooterView {
-    static let reuse = "recentHeader"
+private final class SectionToggleHeader: UITableViewHeaderFooterView {
+    static let reuse = "sectionToggleHeader"
     private let button = UIButton(type: .system)
     private let title = UILabel.themed()
     private let chevron = UIImageView()
+    private var topSpacerConstraint: NSLayoutConstraint!
     private var onToggle: (() -> Void)?
 
     override init(reuseIdentifier: String?) {
@@ -127,6 +128,7 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
         title.font = MobileStyle.summary
         title.adjustsFontForContentSizeCategory = true
         title.textColor = .themeSecondaryLabel
+        title.numberOfLines = 0
         chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .caption1, scale: .small)
         chevron.tintColor = .themeSecondaryLabel
         chevron.contentMode = .center
@@ -138,35 +140,64 @@ private final class RecentSectionHeader: UITableViewHeaderFooterView {
         row.accessibilityElementsHidden = true
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        button.accessibilityIdentifier = "recentSectionToggle"
         button.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addSubview(row)
         contentView.addSubview(button)
-        let minHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        let minHeight = button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
         minHeight.priority = .defaultHigh
+        topSpacerConstraint = button.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 0)
         NSLayoutConstraint.activate([
             minHeight,
+            topSpacerConstraint,
             button.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             button.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            button.topAnchor.constraint(equalTo: contentView.topAnchor),
             button.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             row.leadingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.leadingAnchor),
             row.trailingAnchor.constraint(lessThanOrEqualTo: contentView.layoutMarginsGuide.trailingAnchor),
-            row.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 14),
-            row.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
+            row.topAnchor.constraint(greaterThanOrEqualTo: button.topAnchor, constant: 14),
+            row.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -6),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(name: String, count: String?, expanded: Bool, onToggle: @escaping () -> Void) {
+    func configure(
+        name: String,
+        count: String?,
+        expanded: Bool,
+        identifier: String,
+        topSpacer: CGFloat = 0,
+        onToggle: @escaping () -> Void
+    ) {
         self.onToggle = onToggle
         let label = count.map { "\(name) · \($0)" } ?? name
         title.text = label
+        chevron.isHidden = false
         chevron.image = UIImage(systemName: expanded ? "chevron.down" : "chevron.right")
+        button.isUserInteractionEnabled = true
+        button.accessibilityTraits = [.header, .button]
+        button.accessibilityIdentifier = identifier
         button.accessibilityLabel = label
         button.accessibilityValue = expanded ? "expanded" : "collapsed"
+        topSpacerConstraint.constant = topSpacer
+    }
+
+    func configureStatic(name: String, count: String?, topSpacer: CGFloat = 0) {
+        self.onToggle = nil
+        let label = count.map { "\(name) · \($0)" } ?? name
+        title.text = label
+        chevron.isHidden = true
+        button.isUserInteractionEnabled = false
+        button.accessibilityTraits = .header
+        button.accessibilityIdentifier = nil
+        button.accessibilityLabel = label
+        button.accessibilityValue = nil
+        topSpacerConstraint.constant = topSpacer
+    }
+
+    func setTopSpacer(_ height: CGFloat) {
+        topSpacerConstraint.constant = height
     }
 }
 
@@ -636,8 +667,12 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     }
     /// The sections on screen: agents by what they need from the reader, then ended sessions; empty ones are absent.
     private var blocks: [Block] = []
+    private var collapsedGroups: Set<AgentGroup> = []
     private var recentExpanded = false
     private var showRecent: Bool { recentExpanded || !query.isEmpty }
+    private var bottomPinSpacer: CGFloat = 0
+    private var pinnedBlock: Block?
+    private var updatingBottomPin = false
     private var query = ""
     private var message: String?
     private var hasOverview: Bool
@@ -723,15 +758,18 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         tableView.register(AgentListCell.self, forCellReuseIdentifier: AgentListCell.reuse)
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "loadMore")
         undoBanner.translatesAutoresizingMaskIntoConstraints = false
+        undoBanner.onVisibilityChange = { [weak self] in self?.view.setNeedsLayout() }
         tableView.addSubview(undoBanner)
         NSLayoutConstraint.activate([
             undoBanner.leadingAnchor.constraint(equalTo: tableView.frameLayoutGuide.leadingAnchor, constant: 16),
             undoBanner.trailingAnchor.constraint(equalTo: tableView.frameLayoutGuide.trailingAnchor, constant: -16),
             undoBanner.bottomAnchor.constraint(equalTo: tableView.safeAreaLayoutGuide.bottomAnchor, constant: -12),
         ])
-        tableView.register(RecentSectionHeader.self, forHeaderFooterViewReuseIdentifier: RecentSectionHeader.reuse)
+        tableView.register(SectionToggleHeader.self, forHeaderFooterViewReuseIdentifier: SectionToggleHeader.reuse)
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 76
+        tableView.sectionHeaderHeight = UITableView.automaticDimension
+        tableView.estimatedSectionHeaderHeight = 48
         relative.unitsStyle = .abbreviated
         let add = UIBarButtonItem(systemItem: .add, primaryAction: UIAction { [weak self] _ in self?.newAgent() })
         add.accessibilityIdentifier = "newAgent"
@@ -826,6 +864,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         layoutAlertBanner()
+        updateBottomPinSpacer()
     }
 
     override func didMove(toParent parent: UIViewController?) {
@@ -1077,6 +1116,54 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
 
     private var showsMore: Bool { members != nil && archivedCursor != nil && query.isEmpty && history == .loaded }
 
+    private var bottomPinSection: Int? {
+        blocks.firstIndex { block in
+            switch block {
+            case .agents(.running), .ended: return true
+            case .agents(.waiting), .agents(.other): return false
+            }
+        }
+    }
+
+    private func isExpanded(_ block: Block) -> Bool {
+        if !query.isEmpty { return true }
+        switch block {
+        case .agents(let group): return !collapsedGroups.contains(group)
+        case .ended: return recentExpanded
+        }
+    }
+
+    private func updateBottomPinSpacer() {
+        guard !updatingBottomPin, tableView.window != nil else { return }
+        guard let pinSection = bottomPinSection else {
+            if bottomPinSpacer != 0 {
+                bottomPinSpacer = 0
+                applyBottomPinSpacer(section: nil)
+            }
+            return
+        }
+        let undoClearance: CGFloat = undoBanner.isHidden ? 0 : (undoBanner.bounds.height + 24)
+        let visibleHeight = tableView.bounds.height - tableView.adjustedContentInset.top - tableView.adjustedContentInset.bottom - undoClearance
+        guard visibleHeight > 0 else { return }
+        let naturalHeight = tableView.contentSize.height - bottomPinSpacer
+        let desired = max(0, floor(visibleHeight - naturalHeight))
+        guard abs(desired - bottomPinSpacer) >= 1 else { return }
+        bottomPinSpacer = desired
+        applyBottomPinSpacer(section: pinSection)
+    }
+
+    private func applyBottomPinSpacer(section: Int?) {
+        updatingBottomPin = true
+        defer { updatingBottomPin = false }
+        if let section, let header = tableView.headerView(forSection: section) as? SectionToggleHeader {
+            header.setTopSpacer(bottomPinSpacer)
+        }
+        UIView.performWithoutAnimation {
+            tableView.beginUpdates()
+            tableView.endUpdates()
+        }
+    }
+
     private func applyFilter() {
         var found = query.isEmpty ? listed : searchOverview(overview: listed, query: query)
         let ordered = found.agents.sorted(by: AgentStatus.listedBefore)
@@ -1084,8 +1171,14 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         shown = found
         blocks = AgentGroup.allCases.filter { group in shown.agents.contains { $0.group == group } }.map(Block.agents)
         if hasOverview, query.isEmpty || !shown.ended.isEmpty { blocks.append(.ended) }
+        let nextPinned = bottomPinSection.map { blocks[$0] }
+        if nextPinned != pinnedBlock {
+            pinnedBlock = nextPinned
+            bottomPinSpacer = 0
+        }
         updateBackground()
         tableView.reloadData()
+        view.setNeedsLayout()
     }
 
     private func agents(_ group: AgentGroup) -> [AgentStatus] { shown.agents.filter { $0.group == group } }
@@ -1184,8 +1277,8 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch blocks[section] {
-        case .agents(let group): return agents(group).count
-        case .ended: return showRecent ? shown.ended.count + (showsMore ? 1 : 0) : 0
+        case .agents(let group): return isExpanded(.agents(group)) ? agents(group).count : 0
+        case .ended: return isExpanded(.ended) ? shown.ended.count + (showsMore ? 1 : 0) : 0
         }
     }
 
@@ -1194,18 +1287,55 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
     }
 
     override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
-        if case .agents(let group) = blocks[section] {
-            return MobileStyle.sectionLabel("\(group.title) · \(agents(group).count)")
+        let header = tableView.dequeueReusableHeaderFooterView(withIdentifier: SectionToggleHeader.reuse) as! SectionToggleHeader
+        let spacer = section == bottomPinSection ? bottomPinSpacer : 0
+        switch blocks[section] {
+        case .agents(let group):
+            let count = "\(agents(group).count)"
+            if !query.isEmpty {
+                header.configureStatic(name: group.title, count: count, topSpacer: spacer)
+            } else {
+                header.configure(
+                    name: group.title,
+                    count: count,
+                    expanded: !collapsedGroups.contains(group),
+                    identifier: "agentSectionToggle-\(group.accessibilityKey)",
+                    topSpacer: spacer
+                ) { [weak self] in
+                    self?.toggleGroup(group)
+                }
+            }
+            return header
+        case .ended:
+            let name = members == nil ? "Recent" : "Archived"
+            if !query.isEmpty {
+                header.configureStatic(name: name, count: "\(shown.ended.count)", topSpacer: spacer)
+            } else {
+                let known = history == .loaded || (members == nil && !shown.ended.isEmpty)
+                let count = known ? "\(shown.ended.count)\(showsMore ? "+" : "")" : nil
+                header.configure(
+                    name: name,
+                    count: count,
+                    expanded: recentExpanded,
+                    identifier: "recentSectionToggle",
+                    topSpacer: spacer
+                ) { [weak self] in
+                    self?.toggleRecent()
+                }
+            }
+            return header
         }
-        let name = members == nil ? "Recent" : "Archived"
-        if !query.isEmpty { return MobileStyle.sectionLabel("\(name) · \(shown.ended.count)") }
-        let header = tableView.dequeueReusableHeaderFooterView(withIdentifier: RecentSectionHeader.reuse) as! RecentSectionHeader
-        let known = history == .loaded || (members == nil && !shown.ended.isEmpty)
-        let count = known ? "\(shown.ended.count)\(showsMore ? "+" : "")" : nil
-        header.configure(name: name, count: count, expanded: recentExpanded) { [weak self] in
-            self?.toggleRecent()
+    }
+
+    private func toggleGroup(_ group: AgentGroup) {
+        if collapsedGroups.contains(group) {
+            collapsedGroups.remove(group)
+        } else {
+            collapsedGroups.insert(group)
         }
-        return header
+        guard let section = blocks.firstIndex(of: .agents(group)) else { return }
+        tableView.reloadSections(IndexSet(integer: section), with: .automatic)
+        view.setNeedsLayout()
     }
 
     private func toggleRecent() {
@@ -1216,6 +1346,7 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
         updateBackground()
         guard let section = blocks.firstIndex(of: .ended) else { return }
         tableView.reloadSections(IndexSet(integer: section), with: .automatic)
+        view.setNeedsLayout()
     }
 
     private var listMessage: String? {
