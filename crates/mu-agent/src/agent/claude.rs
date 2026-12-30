@@ -25,6 +25,8 @@ pub(super) const CLAUDE_CHECKPOINT_TYPE: &str = "claude_runtime_v1";
 // The slash keeps this local source distinct from gateway provider names.
 pub(super) const QUOTA_KEY: &str = "claude-code/account";
 const MCP_PREFIX: &str = "mcp__mu__";
+const CLAUDE_WEB_SEARCH: &str = "WebSearch";
+const WEB_SEARCH: &str = "web_search";
 const HANDOFF_MAX_CHARS: usize = 24_000;
 
 /// Persisted via `SessionFile::custom("claude_runtime_v1", ...)` at settled turn boundaries.
@@ -84,6 +86,7 @@ pub(super) struct ClaudeRuntime {
     session_id: Option<String>,
     model: String,
     effort: Option<&'static str>,
+    native_search: bool,
     cwd: PathBuf,
     mode_name: Option<String>,
     command: PathBuf,
@@ -175,6 +178,27 @@ fn tool_output_to_mcp(out: &ToolOutput) -> Value {
         });
     }
     json!({"content": content, "isError": out.is_error})
+}
+
+fn claude_search_output(block: &Value) -> ToolOutput {
+    let content = &block["content"];
+    let text = if let Some(text) = content.as_str() {
+        text.to_string()
+    } else {
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if block["is_error"] == true {
+        ToolOutput::err(if text.is_empty() { "Claude Code web search failed.".into() } else { text })
+    } else {
+        ToolOutput::ok(text)
+    }
 }
 
 pub(super) fn user_message_to_claude(msg: &Message, session_id: Option<&str>) -> UserMessage {
@@ -367,8 +391,11 @@ impl Agent {
 
     /// Build a bounded, redacted context handoff from prior mu messages when starting a fresh CLI
     /// session without an exact resumable checkpoint.
-    fn build_claude_handoff(&self) -> Option<String> {
-        let prior = self.messages.runtime_prior();
+    fn build_claude_handoff(&self, followup: Option<usize>) -> Option<String> {
+        let prior = match followup {
+            Some(before) => self.messages.iter().take(before).collect(),
+            None => self.messages.runtime_prior(),
+        };
         if prior.is_empty() && self.compaction.state.is_none() {
             return None;
         }
@@ -427,7 +454,12 @@ impl Agent {
     }
 
     /// Look up a valid `claude_runtime_v1` checkpoint matching the active chain's parent entry.
-    fn valid_claude_checkpoint(&self, command: &Path, config_dir: Option<&Path>) -> Option<ClaudeCheckpoint> {
+    fn valid_claude_checkpoint(
+        &self,
+        command: &Path,
+        config_dir: Option<&Path>,
+        followup: Option<usize>,
+    ) -> Option<ClaudeCheckpoint> {
         let ck = self.claude_checkpoint.as_ref()?;
         if ck.command != command.display().to_string() {
             return None;
@@ -435,27 +467,26 @@ impl Agent {
         if ck.config_dir.as_deref() != config_dir.map(|p| p.to_string_lossy()).as_deref() {
             return None;
         }
-        // The checkpoint must match the entry immediately before the newly pushed user message.
-        let prev_id =
-            if self.messages.len() >= 2 { self.messages.id(self.messages.len() - 2).map(String::from) } else { None };
-        if ck.last_entry_id != prev_id {
+        let before = followup.unwrap_or_else(|| self.messages.len().saturating_sub(1));
+        let prev_id = before.checked_sub(1).and_then(|i| self.messages.id(i));
+        if ck.last_entry_id.as_deref() != prev_id {
             return None;
         }
         Some(ck.clone())
     }
 
     /// Build custom native agent definitions from `self.ctx.agents` for Claude-routed agents.
-    fn native_claude_agents(&self) -> Option<Value> {
+    fn native_claude_agents(&self, native_search: bool) -> Option<Value> {
         if self.run.subagent {
             return None;
         }
-        let mut defs = self.tool_defs();
+        let mut defs = self.cli_mcp_defs();
         // Only the session's own agent may archive it.
         defs.retain(|d| d.name != "archive");
         let mcp_tools: Vec<String> = defs.iter().map(|d| format!("{MCP_PREFIX}{}", d.name)).collect();
         let mut map = serde_json::Map::new();
         for a in &self.ctx.agents {
-            let allowed: Vec<String> = match &a.tools {
+            let mut allowed: Vec<String> = match &a.tools {
                 Some(list) => list
                     .iter()
                     .filter(|t| defs.iter().any(|d| d.name == **t))
@@ -463,6 +494,9 @@ impl Agent {
                     .collect(),
                 None => mcp_tools.clone(),
             };
+            if native_search && a.tools.as_ref().is_none_or(|tools| tools.iter().any(|t| t == WEB_SEARCH)) {
+                allowed.push(CLAUDE_WEB_SEARCH.into());
+            }
             map.insert(
                 a.name.clone(),
                 json!({
@@ -484,18 +518,18 @@ impl Agent {
         }
     }
 
-    /// Ensure a warm `ClaudeRuntime` is running for the current model/cwd/mode.
-    /// Returns `(need_handoff, ())` where `need_handoff` is true when a fresh CLI session was
-    /// started without an exact `--resume` checkpoint.
-    async fn ensure_claude_runtime(&mut self, fork: bool) -> Result<bool, String> {
+    /// Returns whether a fresh runtime needs transcript context instead of `--resume`.
+    async fn ensure_claude_runtime(&mut self, fork: bool, followup: Option<usize>) -> Result<bool, String> {
         let (command, config_dir) = self.resolve_claude_env()?;
         let mode_name = self.plan.mode.as_ref().map(|m| m.name.clone());
         let want_model = self.model.model.wire_id.clone();
         let effort = self.claude_effort();
+        let native_search = self.native_web_search();
 
         if let Some(rt) = self.claude.as_mut()
             && rt.matches_config(&self.cwd, mode_name.as_deref(), &command, config_dir.as_deref())
             && rt.effort == effort
+            && rt.native_search == native_search
             && !fork
         {
             if rt.model != want_model {
@@ -513,7 +547,7 @@ impl Agent {
             self.shutdown_claude().await;
         }
 
-        let checkpoint = self.valid_claude_checkpoint(&command, config_dir.as_deref());
+        let checkpoint = self.valid_claude_checkpoint(&command, config_dir.as_deref(), followup);
         let resume_id = checkpoint.as_ref().map(|c| c.session_id.clone());
         let need_handoff = resume_id.is_none();
 
@@ -521,9 +555,10 @@ impl Agent {
         let prompt_file =
             TempPromptFile::create(&prompt_text).map_err(|e| format!("failed to write prompt file: {e}"))?;
 
-        let defs = self.tool_defs();
+        let defs = self.cli_mcp_defs();
         let mut allowed: Vec<String> = defs.iter().map(|d| format!("{MCP_PREFIX}{}", d.name)).collect();
-        let agents = (!self.run.no_tools).then(|| self.native_claude_agents()).flatten();
+        let mut builtins = Vec::new();
+        let agents = (!self.run.no_tools).then(|| self.native_claude_agents(native_search)).flatten();
         let mut opts = SpawnOpts::new(command.clone(), self.cwd.clone(), &want_model);
         if let Some(effort) = effort {
             opts.extra_args.extend(["--effort".into(), effort.into()]);
@@ -532,11 +567,15 @@ impl Agent {
         opts.config_dir = config_dir.clone();
         opts.hooks = Some(default_hooks_json());
         if agents.is_some() {
-            opts.builtin_tools = "Agent".to_string();
+            builtins.push("Agent");
             opts.forward_subagent_text = true;
             opts.agents = agents;
-            allowed.push("Agent".to_string());
         }
+        if native_search {
+            builtins.push(CLAUDE_WEB_SEARCH);
+        }
+        opts.builtin_tools = builtins.join(",");
+        allowed.extend(builtins.into_iter().map(String::from));
         opts.allowed_tools = allowed;
         opts.resume_session_id = resume_id.clone();
         opts.fork_session = fork && resume_id.is_some();
@@ -550,6 +589,7 @@ impl Agent {
             session_id: resume_id,
             model: want_model,
             effort,
+            native_search,
             cwd: self.cwd.clone(),
             mode_name,
             command,
@@ -615,6 +655,29 @@ impl Agent {
         }
     }
 
+    fn flush_claude_reply(&mut self, reply: &mut ClaudeReply) {
+        let blocks = reply.take(String::new());
+        if !blocks.is_empty() {
+            self.push(self.claude_message(blocks, Usage::default(), StopReason::ToolUse));
+        }
+    }
+
+    fn finish_claude_search(&mut self, id: &str, mut out: ToolOutput) {
+        let hits = self.redact_output(&mut out, false);
+        self.log_redaction("tool:web_search", &hits);
+        self.emit_result(id, WEB_SEARCH, &mut out, Instant::now());
+        self.push_result_with_origin(id, WEB_SEARCH, &out, true);
+    }
+
+    fn close_claude_searches(&mut self, reply: &mut ClaudeReply, pending: &mut Vec<String>) {
+        if !pending.is_empty() {
+            self.flush_claude_reply(reply);
+            for id in pending.drain(..) {
+                self.finish_claude_search(&id, ToolOutput::err("Claude Code did not return a web search result."));
+            }
+        }
+    }
+
     /// Only a rate limit yields control to the provider failover loop.
     pub(super) async fn run_claude_loop(&mut self, cancel: &CancellationToken) -> Result<Flow, String> {
         let mut estimate = live_cost::LiveCost::default();
@@ -635,7 +698,7 @@ impl Agent {
             return Ok(Flow::Aborted);
         }
 
-        let need_handoff = match self.ensure_claude_runtime(false).await {
+        let need_handoff = match self.ensure_claude_runtime(false, None).await {
             Ok(h) => h,
             Err(e) => {
                 self.error(format!("error: {e}"));
@@ -653,12 +716,12 @@ impl Agent {
 
         let session_id = self.claude.as_ref().and_then(|r| r.session_id.clone());
         let mut wire_msg = user_message_to_claude(last_msg, session_id.as_deref());
-        if need_handoff && let Some(handoff) = self.build_claude_handoff() {
+        if need_handoff && let Some(handoff) = self.build_claude_handoff(None) {
             self.notice("Continuing in a new Claude Code session with context from this transcript.");
             wire_msg = prepend_handoff(wire_msg, &handoff);
         }
 
-        let handle = match self.claude.as_ref() {
+        let mut handle = match self.claude.as_ref() {
             Some(r) => r.handle.clone(),
             None => return Ok(Flow::Failed),
         };
@@ -670,11 +733,13 @@ impl Agent {
 
         let mut query_started = false;
         let mut interrupt_sent = false;
-        let mut interrupt = std::pin::pin!(handle.interrupt());
+        let interrupt_for = |handle: ClientHandle| async move { handle.interrupt().await };
+        let mut interrupt = std::pin::pin!(interrupt_for(handle.clone()));
         let mut acknowledged = false;
         let steer_notify = self.ports.inbox.borrow().steer_notify.clone();
         let mut reply = ClaudeReply::default();
         let mut seen_tool_ids: HashSet<String> = HashSet::new();
+        let mut pending_searches = Vec::new();
         let mut emitted_any_delta = false;
 
         loop {
@@ -691,6 +756,7 @@ impl Agent {
                     // Keep draining stdout while waiting for the control response.
                     result = &mut interrupt, if interrupt_sent && !acknowledged => {
                         if let Err(e) = result {
+                            self.close_claude_searches(&mut reply, &mut pending_searches);
                             let detail = secrets::redact(&e.to_string(), &self.cwd).text;
                             self.error(format!("error: failed to interrupt Claude Code: {detail}"));
                             self.shutdown_claude().await;
@@ -706,6 +772,7 @@ impl Agent {
             };
 
             let Some(ev) = next_ev else {
+                self.close_claude_searches(&mut reply, &mut pending_searches);
                 self.shutdown_claude().await;
                 self.error("error: Claude Code subprocess closed unexpectedly");
                 return Ok(Flow::Failed);
@@ -797,13 +864,46 @@ impl Agent {
                                     if raw_name.starts_with(MCP_PREFIX) {
                                         continue;
                                     }
-                                    let name = raw_name.to_string();
-                                    let arguments = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                                    let mut arguments = b.get("input").cloned().unwrap_or_else(|| json!({}));
                                     if !id.is_empty() && seen_tool_ids.insert(id.clone()) {
+                                        let name = if raw_name == CLAUDE_WEB_SEARCH {
+                                            self.lifecycle.tool_called();
+                                            secrets::redact_json(&mut arguments, &self.cwd);
+                                            self.emit_tool_start(&id, WEB_SEARCH, arguments.clone(), true);
+                                            pending_searches.push(id.clone());
+                                            WEB_SEARCH.into()
+                                        } else {
+                                            raw_name.into()
+                                        };
                                         reply.blocks.push(Block::ToolCall { id, name, arguments });
                                     }
                                 }
                                 _ => {}
+                            }
+                        }
+                    }
+                }
+                Inbound::Event(StreamFrame::User {
+                    message,
+                    search_urls,
+                    parent_tool_use_id: None,
+                    is_replay: false,
+                    ..
+                }) => {
+                    if let Some(content) = message["content"].as_array() {
+                        for b in content.iter().filter(|b| b["type"] == "tool_result") {
+                            if let Some(id) = b["tool_use_id"].as_str()
+                                && let Some(i) = pending_searches.iter().position(|p| p == id)
+                            {
+                                pending_searches.remove(i);
+                                self.flush_claude_reply(&mut reply);
+                                let out = claude_search_output(b);
+                                if !out.is_error {
+                                    for url in &search_urls {
+                                        self.tools.permissions.note_search_result(url);
+                                    }
+                                }
+                                self.finish_claude_search(id, out);
                             }
                         }
                     }
@@ -836,10 +936,7 @@ impl Agent {
                             let _ = handle.reply(&req.request_id, HostReply::Error("interrupted".into())).await;
                             continue;
                         }
-                        let blocks = reply.take(String::new());
-                        if !blocks.is_empty() {
-                            self.push(self.claude_message(blocks, Usage::default(), StopReason::ToolUse));
-                        }
+                        self.flush_claude_reply(&mut reply);
                     }
                     self.handle_claude_host_request(req, &handle, cancel).await;
                 }
@@ -854,6 +951,7 @@ impl Agent {
                     if emitted_any_delta {
                         self.emit(AgentEvent::BlockEnd);
                     }
+                    self.close_claude_searches(&mut reply, &mut pending_searches);
                     let interrupted = interrupt_sent && res.subtype == "error_during_execution";
                     let result_text = res.result_text.clone().unwrap_or_default();
                     let is_auth_err = classify_auth_error(&result_text);
@@ -951,11 +1049,27 @@ impl Agent {
                     let steered = self.take_steer();
                     let delivered = self.take_jobs() | self.take_notify();
                     if steered || delivered {
-                        let sid = self.claude.as_ref().and_then(|r| r.session_id.clone());
-                        let wires: Vec<_> = (before..self.messages.len())
-                            .map(|i| user_message_to_claude(&self.messages[i], sid.as_deref()))
-                            .collect();
-                        for wire in wires {
+                        let need_handoff = match self.ensure_claude_runtime(false, Some(before)).await {
+                            Ok(h) => h,
+                            Err(e) => {
+                                self.error(format!("error: {e}"));
+                                return Ok(Flow::Failed);
+                            }
+                        };
+                        let Some(rt) = self.claude.as_ref() else { return Ok(Flow::Failed) };
+                        handle = rt.handle.clone();
+                        let sid = rt.session_id.clone();
+                        for i in before..self.messages.len() {
+                            let mut wire = user_message_to_claude(&self.messages[i], sid.as_deref());
+                            if i == before
+                                && need_handoff
+                                && let Some(handoff) = self.build_claude_handoff(Some(before))
+                            {
+                                self.notice(
+                                    "Continuing in a new Claude Code session with context from this transcript.",
+                                );
+                                wire = prepend_handoff(wire, &handoff);
+                            }
                             if let Err(e) = handle.send_user(&wire).await {
                                 self.error(format!("error: failed to send follow-up to Claude Code: {e}"));
                                 self.shutdown_claude().await;
@@ -966,13 +1080,14 @@ impl Agent {
                         emitted_any_delta = false;
                         query_started = false;
                         interrupt_sent = false;
-                        interrupt.set(handle.interrupt());
+                        interrupt.set(interrupt_for(handle.clone()));
                         acknowledged = false;
                         continue;
                     }
                     return Ok(Flow::Done);
                 }
                 Inbound::Exited { stderr_tail, .. } => {
+                    self.close_claude_searches(&mut reply, &mut pending_searches);
                     self.claude = None;
                     if cancel.is_cancelled() {
                         return Ok(Flow::Aborted);
@@ -1007,7 +1122,7 @@ impl Agent {
             }
             HostRequestKind::CanUseTool { tool_name, input, .. } => {
                 if let Some(mu_name) = tool_name.strip_prefix(MCP_PREFIX) {
-                    if self.policy().permits(mu_name) {
+                    if mu_name != WEB_SEARCH && self.policy().permits(mu_name) {
                         HostReply::Success(json!({"behavior": "allow", "updatedInput": input}))
                     } else {
                         HostReply::Success(json!({
@@ -1015,6 +1130,8 @@ impl Agent {
                             "message": format!("Tool `{mu_name}` is not permitted by mu policy")
                         }))
                     }
+                } else if tool_name == CLAUDE_WEB_SEARCH && self.native_web_search() {
+                    HostReply::Success(json!({"behavior": "allow", "updatedInput": input}))
                 } else if tool_name == "Agent" || tool_name == "Task" {
                     let requested = input.get("subagent_type").and_then(Value::as_str).unwrap_or("");
                     let allowed = !self.run.subagent
@@ -1083,7 +1200,7 @@ impl Agent {
             }
             "tools/list" => {
                 let tools: Vec<Value> = self
-                    .tool_defs()
+                    .cli_mcp_defs()
                     .into_iter()
                     .map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.schema}))
                     .collect();
@@ -1105,6 +1222,14 @@ impl Agent {
                     .map(String::from)
                     .unwrap_or_else(|| format!("mcp-{}", rpc_key(&rpc_id)));
 
+                // The CLI can call its MCP server even without a declaration in `tools/list`.
+                if name == WEB_SEARCH {
+                    let out = ToolOutput::err("MCP web_search is not available for this Claude Code call.");
+                    return HostReply::Success(rpc_ok(rpc_id, tool_output_to_mcp(&out)));
+                }
+                let agent_id =
+                    self.claude.as_ref().and_then(|rt| rt.pre_tool_agents.get(&tool_use_id)).cloned().flatten();
+
                 // Return remembered disposition on replay without re-executing `Tools`.
                 if let Some(cached) = self.claude.as_ref().and_then(|rt| rt.dispositions.get(&tool_use_id)).cloned() {
                     return HostReply::Success(rpc_ok(rpc_id, cached));
@@ -1118,10 +1243,6 @@ impl Agent {
                     rt.inflight_cancels.insert(rpc_k.clone(), call_cancel.clone());
                     rt.inflight_cancels.insert(ctl_k.clone(), call_cancel.clone());
                 }
-
-                // Check whether this call belongs to a native subagent (attributed via PreToolUse hook).
-                let agent_id =
-                    self.claude.as_ref().and_then(|rt| rt.pre_tool_agents.get(&tool_use_id).cloned().flatten());
 
                 let out = if let Some(aid) = agent_id {
                     self.run_claude_subagent_tool(&aid, &tool_use_id, &name, args, &call_cancel).await
@@ -1504,6 +1625,72 @@ done
     }
 
     #[test]
+    fn claude_web_search_flags_follow_tool_availability_without_a_plugin() {
+        run(async {
+            let dir = mu_testutil::tmp();
+            let (mut a, _rx) = agent_with_reported_windows(&dir);
+            a.tools.permissions.set_mode(PermissionMode::Ask);
+            let cases = [
+                (RunConfig::default(), true),
+                (RunConfig { allow: Some(vec!["read".into()]), ..Default::default() }, false),
+                (RunConfig { allow: Some(vec![WEB_SEARCH.into()]), ..Default::default() }, true),
+                (RunConfig { excluded: vec![WEB_SEARCH], ..Default::default() }, false),
+                (RunConfig::default(), true),
+                (RunConfig { no_tools: true, ..Default::default() }, false),
+            ];
+            for (run, native) in cases {
+                a.run = run;
+                a.ensure_claude_runtime(false, None).await.unwrap();
+                let args = std::fs::read_to_string(dir.join("claude-args")).unwrap();
+                for flag in ["--tools", "--allowedTools"] {
+                    let has_search = args
+                        .lines()
+                        .skip_while(|line| *line != flag)
+                        .nth(1)
+                        .is_some_and(|tools| tools.split(',').any(|name| name == CLAUDE_WEB_SEARCH));
+                    assert_eq!(has_search, native, "{flag}: {args}");
+                }
+            }
+            a.shutdown_claude().await;
+        });
+    }
+
+    #[test]
+    fn native_claude_search_replaces_mcp_search_and_respects_subagent_tools() {
+        run(async {
+            let (mut a, _rx) = agent_with(vec![], Configs::default());
+            a.memo.base_defs.take();
+            a.memo.base_defs.get_or_init(|| {
+                vec![ToolDef { name: WEB_SEARCH.into(), description: "Search".into(), schema: json!({}) }]
+            });
+            let worker = context::builtin_agent("task").unwrap();
+            let scout = context::builtin_agent("scout").unwrap();
+            let restricted = context::builtin_agent("review-lead").unwrap();
+            a.ctx = Rc::new(Context { agents: vec![worker, scout, restricted], ..Default::default() });
+
+            assert!(a.tool_defs().iter().any(|d| d.name == WEB_SEARCH));
+            assert!(!a.cli_mcp_defs().iter().any(|d| d.name == WEB_SEARCH));
+            let defs = a.native_claude_agents(true).unwrap();
+            let tools = |kind: &str| defs[kind]["tools"].as_array().unwrap();
+            assert!(tools("task").iter().any(|name| name == CLAUDE_WEB_SEARCH));
+            assert!(tools("scout").iter().any(|name| name == CLAUDE_WEB_SEARCH));
+            assert!(!tools("review-lead").iter().any(|name| name == CLAUDE_WEB_SEARCH));
+        });
+    }
+
+    #[test]
+    fn claude_web_search_keeps_result_text_and_errors() {
+        let out = claude_search_output(&json!({"content": [
+            {"type": "text", "text": "First"}, {"type": "text", "text": "Second"}
+        ]}));
+        assert_eq!(out.text, "First\nSecond");
+        assert!(!out.is_error);
+        let out = claude_search_output(&json!({"content": "Search failed", "is_error": true}));
+        assert_eq!(out.text, "Search failed");
+        assert!(out.is_error);
+    }
+
+    #[test]
     fn a_started_or_switched_claude_model_reports_its_own_window() {
         run(async {
             let dir = tmp_dir();
@@ -1533,11 +1720,11 @@ done
             let (mut a, _rx) = agent_with_reported_windows(&dir);
             let args = || std::fs::read_to_string(dir.join("claude-args")).unwrap();
             a.set_model("claude-code/opus:high");
-            a.ensure_claude_runtime(false).await.unwrap();
+            a.ensure_claude_runtime(false, None).await.unwrap();
             let first = args();
             assert!(first.contains("--effort\nhigh\n"), "{first}");
             a.set_model("claude-code/opus");
-            a.ensure_claude_runtime(false).await.unwrap();
+            a.ensure_claude_runtime(false, None).await.unwrap();
             let second = args();
             assert!(!second.contains("--effort\n"), "{second}");
             a.shutdown_claude().await;
@@ -1546,7 +1733,7 @@ done
 
     /// The `--effort` of a runtime started for the agent's current settings.
     async fn started_effort(a: &mut Agent, dir: &Path) -> Option<String> {
-        a.ensure_claude_runtime(false).await.unwrap();
+        a.ensure_claude_runtime(false, None).await.unwrap();
         let args = std::fs::read_to_string(dir.join("claude-args")).unwrap();
         args.lines().skip_while(|l| *l != "--effort").nth(1).map(String::from)
     }
@@ -1662,6 +1849,8 @@ while IFS= read -r line; do
       read_call tu_2
       ;;
     *'"request_id":"call_tu_2"'*)
+      printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_search","name":"WebSearch","input":{"query":"rust"}}]}}'
+      printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_search","content":"Links: [{\"url\":\"https://rust-lang.org\"}]"}]}}'
       say "final answer"
       printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.01,"session_id":"cli-order","result":"final answer"}\n'
       ;;
@@ -1678,7 +1867,7 @@ done
             a.cwd = dir.clone();
             a.tools = Tools::new(dir.clone(), a.ports.plugins.clone());
             a.model.model = ModelSpec::claude_code("haiku");
-            a.turn(Some("read twice".into())).await;
+            a.turn(Some("read twice then search".into())).await;
 
             let file = std::fs::read_to_string(&a.session.as_ref().unwrap().path).unwrap();
             let saved: Vec<String> = file
@@ -1712,6 +1901,8 @@ done
                     "text:between calls",
                     "call:tu_2",
                     "result:tu_2",
+                    "call:tu_search",
+                    "result:tu_search",
                     "text:final answer",
                 ]
             );

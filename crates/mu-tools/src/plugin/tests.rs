@@ -32,6 +32,10 @@ fn host(on_call: &str, lifetime: &str) -> (Rc<PluginHost>, std::path::PathBuf) {
 }
 
 fn host_named(name: &str, on_call: &str, lifetime: &str) -> (Rc<PluginHost>, std::path::PathBuf) {
+    host_with_tool(name, "slow", on_call, lifetime)
+}
+
+fn host_with_tool(name: &str, tool: &str, on_call: &str, lifetime: &str) -> (Rc<PluginHost>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("mu-plug-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = format!(
@@ -53,12 +57,32 @@ done
         hooks: vec![],
         required_hooks: vec![],
         provider: None,
-        tools: vec![manifest::ToolSpec::with_schema("slow", json!({}))],
+        tools: vec![manifest::ToolSpec::with_schema(tool, json!({}))],
         timeout: std::time::Duration::from_secs(300),
         dir: dir.clone(),
     };
     let (ntx, _nrx) = mpsc::unbounded_channel();
     (PluginHost::new(vec![m], vec![], ntx, Default::default()), dir)
+}
+
+#[test]
+fn only_the_web_plugin_search_passes_search_url_details() {
+    run(async {
+        let on_call = r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"content":"ok","details":{"searchUrls":["https://source.example/"],"enterMode":"plan"}}}\n' "$id""#;
+        for (plugin, tool, want) in [
+            ("web", "web_search", Some(json!({"searchUrls": ["https://source.example/"]}))),
+            ("other", "web_search", None),
+            ("web", "fetch", None),
+        ] {
+            let (h, dir) = host_with_tool(plugin, tool, on_call, "session");
+            let r = h.call_tool(tool, &json!({}), &CancellationToken::new()).await;
+            h.shutdown_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(!r.is_error, "{}", r.text);
+            assert_eq!(r.text, "ok");
+            assert_eq!(r.details, want);
+        }
+    });
 }
 
 #[test]

@@ -84,7 +84,7 @@ mod tests {
         let (c, _rx) = ctx();
         s.set_web(Some(WebSearch::off())).unwrap();
         assert_eq!(rt(gate(&s, true, &c)).unwrap_err().text, OFF);
-        s.set_web(Some(WebSearch::keyed(SearchBackend::Openai))).unwrap();
+        s.set_web(Some(WebSearch::selected(SearchBackend::Openai))).unwrap();
         s.set("openai", Entry::literal("sk-test-0123456789")).unwrap();
         assert!(rt(gate(&s, false, &c)).is_ok());
         let _ = std::fs::remove_dir_all(d);

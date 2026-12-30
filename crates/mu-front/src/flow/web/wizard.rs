@@ -34,16 +34,19 @@ pub enum Answer {
     Cancel,
 }
 
+pub const CONTEXT: &str = "Claude Code, Codex CLI and Antigravity use their own search. For other models, mu sends only the query to the backend you choose.";
+
 type Choice = (SearchBackend, bool);
 
 /// The backend rows, in the order they are offered. No row is recommended.
-const CHOICES: [Choice; 7] = [
+const CHOICES: [Choice; 8] = [
     (SearchBackend::Parallel, true),
     (SearchBackend::Parallel, false),
     (SearchBackend::Exa, true),
     (SearchBackend::Exa, false),
     (SearchBackend::Anthropic, false),
     (SearchBackend::Openai, false),
+    (SearchBackend::ClaudeCode, false),
     (SearchBackend::Off, false),
 ];
 
@@ -90,7 +93,7 @@ impl Wizard {
     }
 
     fn backend_step(&self) -> Step {
-        let mut context = "mu sends the query the model writes, never your files or conversation, to the backend you choose. Nothing is contacted until you choose. Change this any time with /web.".to_string();
+        let mut context = CONTEXT.to_string();
         if let Some(c) = &self.current {
             let when = c.approved.as_deref().filter(|_| c.keyless).map(|d| format!(" (approved {d})"));
             context.push_str(&format!("\nNow: {}{}", label(c.backend, c.keyless), when.unwrap_or_default()));
@@ -99,7 +102,8 @@ impl Wizard {
             .iter()
             .map(|&(b, keyless)| {
                 let detail = match (b, keyless) {
-                    (SearchBackend::Off, _) => "nothing is contacted",
+                    (SearchBackend::ClaudeCode, _) => "CLI login",
+                    (SearchBackend::Off, _) => "disable mu search",
                     (_, true) => "approve next",
                     _ if self.keyed_ready(b) => "key saved",
                     _ => "add a key next",
@@ -122,8 +126,8 @@ impl Wizard {
                     self.finish(WebSearch::off())
                 } else if keyless {
                     Phase::Approve((b, keyless))
-                } else if self.keyed_ready(b) {
-                    self.finish(WebSearch::keyed(b))
+                } else if key_id(b).is_none() || self.keyed_ready(b) {
+                    self.finish(WebSearch::selected(b))
                 } else {
                     Phase::NeedKey((b, keyless))
                 };
@@ -131,7 +135,7 @@ impl Wizard {
             (Phase::Approve((b, _)), Answer::Pick(0)) => self.phase = self.finish(WebSearch::keyless(b, now())),
             (Phase::Approve(_), Answer::Pick(1)) => self.phase = Phase::Backend,
             (Phase::Approve(_), Answer::Pick(2)) => self.phase = Phase::Cancelled,
-            (Phase::NeedKey((b, _)), Answer::KeySaved) => self.phase = self.finish(WebSearch::keyed(b)),
+            (Phase::NeedKey((b, _)), Answer::KeySaved) => self.phase = self.finish(WebSearch::selected(b)),
             (Phase::NeedKey(_), Answer::KeyCancelled) => self.phase = Phase::Backend,
             _ => {}
         }
@@ -161,7 +165,7 @@ mod tests {
         let w = wizard(&["exa"]);
         let (title, context, items) = pick(&w);
         assert_eq!(title, "Web search: choose where searches go");
-        assert!(context.contains("Nothing is contacted until you choose") && !context.contains("Now:"));
+        assert!(context.contains("use their own search") && !context.contains("Now:"));
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -172,6 +176,7 @@ mod tests {
                 "Exa (API key)",
                 "Anthropic web search (API key)",
                 "OpenAI web search (API key)",
+                "Claude Code",
                 "Off"
             ]
         );
@@ -185,11 +190,21 @@ mod tests {
                 "key saved",
                 "add a key next",
                 "add a key next",
-                "nothing is contacted"
+                "CLI login",
+                "disable mu search"
             ]
         );
         assert!(items.iter().all(|i| !i.about.is_empty() && !i.label.contains("ecommend")));
         assert_eq!(items[0].about, about(SearchBackend::Parallel, true));
+    }
+
+    #[test]
+    fn claude_code_fits_a_narrow_preview_and_needs_no_key() {
+        let mut w = wizard(&[]);
+        let (_, _, items) = pick(&w);
+        assert!(items[6].about.chars().count() <= 48);
+        w.answer(Answer::Pick(6));
+        assert_eq!(w.step(), Step::Done(WebSearch::selected(SearchBackend::ClaudeCode)));
     }
 
     #[test]
@@ -226,16 +241,16 @@ mod tests {
         assert_eq!(pick(&w).0, "Web search: choose where searches go");
         w.answer(Answer::Pick(4));
         w.answer(Answer::KeySaved);
-        assert_eq!(w.step(), Step::Done(WebSearch::keyed(SearchBackend::Anthropic)));
+        assert_eq!(w.step(), Step::Done(WebSearch::selected(SearchBackend::Anthropic)));
     }
 
     #[test]
     fn a_stored_key_finishes_at_once_and_off_is_a_choice() {
         let mut w = wizard(&["openai"]);
         w.answer(Answer::Pick(5));
-        assert_eq!(w.step(), Step::Done(WebSearch::keyed(SearchBackend::Openai)));
+        assert_eq!(w.step(), Step::Done(WebSearch::selected(SearchBackend::Openai)));
         let mut w = wizard(&[]);
-        w.answer(Answer::Pick(6));
+        w.answer(Answer::Pick(7));
         assert_eq!(w.step(), Step::Done(WebSearch::off()));
     }
 

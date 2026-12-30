@@ -1,21 +1,22 @@
-//! Web search setup: the seven backends in fixed order, the approval of a
+//! Web search setup: the backend picker, the approval of a
 //! keyless one, and the done state. Opened by `/web`, or as the agent's request, in the same panel.
 #[cfg(feature = "shots")]
 use super::{Buttons, Facts, login::row};
 use super::{Common, List, Panel, Row, Status, Tone};
 
 #[cfg(feature = "shots")]
-pub const BACKENDS: [(&str, &str); 7] = [
+pub const BACKENDS: [(&str, &str); 8] = [
     ("Parallel (no key)", "approve next"),
     ("Parallel (API key)", "add a key next"),
     ("Exa (no key)", "approve next"),
     ("Exa (API key)", "key saved"),
     ("Anthropic web search (API key)", "add a key next"),
     ("OpenAI web search (API key)", "add a key next"),
-    ("Off", "nothing is contacted"),
+    ("Claude Code", "CLI login"),
+    ("Off", "disable mu search"),
 ];
 
-pub const CONTEXT: &str = "mu sends the query the model writes, never your files or conversation, to the backend you choose. Nothing is contacted until you choose. Change this any time with /web.";
+pub const CONTEXT: &str = mu_front::flow::web::wizard::CONTEXT;
 
 /// The backend picker: `lead` is the agent's request when it asked, and Esc then cancels the request (else closes).
 pub fn picker(rows: Vec<Row>, selected: usize, lead: Option<&str>, host: Option<String>) -> Panel {

@@ -27,12 +27,14 @@ async fn dispatch(req: Request) -> Result<Value, RpcError> {
         "tool/call" => {
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
             let args = req.params.get("arguments").cloned().unwrap_or(Value::Null);
-            let (content, is_error) = match name {
-                "web_search" => search::search(&args).await,
-                "fetch" => fetch_tool(&args).await,
-                other => return Err(RpcError::new(-32601, format!("unknown tool {other}"))),
-            };
-            Ok(json!({ "content": content, "isError": is_error }))
+            match name {
+                "web_search" => Ok(search::tool_result(search::search(&args).await)),
+                "fetch" => {
+                    let (content, is_error) = fetch_tool(&args).await;
+                    Ok(json!({ "content": content, "isError": is_error }))
+                }
+                other => Err(RpcError::new(-32601, format!("unknown tool {other}"))),
+            }
         }
         other => Err(RpcError::new(-32601, format!("unknown method {other}"))),
     }

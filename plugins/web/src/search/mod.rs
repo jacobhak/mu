@@ -2,6 +2,7 @@
 //! Nothing here picks a backend or falls back to another one.
 
 mod anthropic;
+mod claude;
 mod exa;
 mod mcp;
 mod openai;
@@ -114,28 +115,31 @@ fn civil(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-pub async fn search(args: &Value) -> (String, bool) {
+pub async fn search(args: &Value) -> Result<SearchResponse, String> {
     let Some(query) = args.get("query").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-        return ("query is required".into(), true);
+        return Err("query is required".into());
     };
     let recency = match args.get("recency").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         None => None,
         Some(r @ ("day" | "week" | "month" | "year")) => Some(r),
-        Some(other) => return (format!("recency must be day, week, month or year, not `{other}`"), true),
+        Some(other) => return Err(format!("recency must be day, week, month or year, not `{other}`")),
     };
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
-    let cfg = match mu_common::rpc::request("core/webSearch", json!({})).await {
-        Ok(v) => match Config::from_value(&v) {
-            Some(c) => c,
-            None => return (NOT_SET_UP.into(), true),
-        },
-        Err(e) => return (format!("could not read the web search settings: {e}"), true),
-    };
-    run(&cfg, &Params { query, recency, limit }, None).await
+    let p = Params { query, recency, limit };
+    let value = mu_common::rpc::request("core/webSearch", json!({}))
+        .await
+        .map_err(|e| format!("could not read the web search settings: {e}"))?;
+    if value["backend"] == "claude-code" {
+        return tokio::time::timeout(TIMEOUT, claude::search(&value, &p))
+            .await
+            .map_err(|_| format!("Claude Code search timed out after {}s", TIMEOUT.as_secs()))?;
+    }
+    let cfg = Config::from_value(&value).ok_or(NOT_SET_UP)?;
+    run(&cfg, &p, None).await
 }
 
 /// Runs the search on `cfg`'s backend. `origin` replaces the backend's host (tests).
-pub async fn run(cfg: &Config, p: &Params<'_>, origin: Option<&str>) -> (String, bool) {
+pub async fn run(cfg: &Config, p: &Params<'_>, origin: Option<&str>) -> Result<SearchResponse, String> {
     let work = async {
         match cfg.backend.as_str() {
             "parallel" => parallel::search(cfg, p, origin).await,
@@ -145,20 +149,24 @@ pub async fn run(cfg: &Config, p: &Params<'_>, origin: Option<&str>) -> (String,
             other => Err(format!("unknown web search backend `{other}`")),
         }
     };
-    let result = match tokio::time::timeout(TIMEOUT, work).await {
-        Ok(r) => r,
-        Err(_) => Err(format!("the search timed out after {}s", TIMEOUT.as_secs())),
-    };
+    let mut r = tokio::time::timeout(TIMEOUT, work)
+        .await
+        .map_err(|_| format!("the search timed out after {}s", TIMEOUT.as_secs()))??;
+    let ignores = matches!(cfg.backend.as_str(), "anthropic" | "openai");
+    if ignores && p.recency.is_some() {
+        let who = if cfg.backend == "anthropic" { "Anthropic web search" } else { "OpenAI web search" };
+        r.notes.push(format!("recency is not applied by {who}"));
+    }
+    Ok(r)
+}
+
+pub fn tool_result(result: Result<SearchResponse, String>) -> Value {
     match result {
-        Ok(mut r) => {
-            let ignores = matches!(cfg.backend.as_str(), "anthropic" | "openai");
-            if ignores && p.recency.is_some() {
-                let who = if cfg.backend == "anthropic" { "Anthropic web search" } else { "OpenAI web search" };
-                r.notes.push(format!("recency is not applied by {who}"));
-            }
-            (format_for_llm(&r), false)
+        Ok(r) => {
+            let urls: Vec<_> = r.sources.iter().map(|s| &s.url).chain(r.citations.iter().map(|c| &c.url)).collect();
+            json!({"content": format_for_llm(&r), "isError": false, "details": {"searchUrls": urls}})
         }
-        Err(e) => (e, true),
+        Err(e) => json!({"content": e, "isError": true}),
     }
 }
 
@@ -385,20 +393,39 @@ mod tests {
         assert_eq!(format_for_llm(&SearchResponse::default()), "No results.");
     }
 
+    #[test]
+    fn tool_result_keeps_source_and_citation_urls_separate_from_prose() {
+        let r = SearchResponse {
+            answer: Some("Also see:\nhttps://answer.example/".into()),
+            sources: vec![Source {
+                title: "A source".into(),
+                url: "https://source.example/".into(),
+                snippet: Some("https://snippet.example/".into()),
+                published: None,
+            }],
+            citations: vec![Citation { url: "https://citation.example/".into(), title: None, cited: None }],
+            ..Default::default()
+        };
+        let out = tool_result(Ok(r));
+        let text = out["content"].as_str().unwrap();
+        assert!(text.contains("https://answer.example/") && text.contains("https://snippet.example/"));
+        assert_eq!(out["details"]["searchUrls"], json!(["https://source.example/", "https://citation.example/"]));
+    }
+
     #[tokio::test]
     async fn bad_arguments_are_refused_before_anything_is_asked() {
-        assert_eq!(search(&json!({})).await, ("query is required".into(), true));
-        let (m, err) = search(&json!({"query": "x", "recency": "decade"})).await;
-        assert!(err && m.contains("recency must be"), "{m}");
+        assert_eq!(tool_result(search(&json!({})).await), json!({"content": "query is required", "isError": true}));
+        let m = search(&json!({"query": "x", "recency": "decade"})).await.unwrap_err();
+        assert!(m.contains("recency must be"), "{m}");
         // Outside serve_stdio there is no host to ask.
-        let (m, err) = search(&json!({"query": "x"})).await;
-        assert!(err && m.contains("could not read the web search settings"), "{m}");
+        let m = search(&json!({"query": "x"})).await.unwrap_err();
+        assert!(m.contains("could not read the web search settings"), "{m}");
     }
 
     #[tokio::test]
     async fn an_ignored_recency_is_noted() {
         let cfg = Config { backend: "off".into(), keyless: false, key: None, base_url: None, model: None };
-        let (m, err) = run(&cfg, &Params { query: "q", recency: None, limit: 5 }, None).await;
-        assert!(err && m.contains("unknown web search backend"), "{m}");
+        let m = run(&cfg, &Params { query: "q", recency: None, limit: 5 }, None).await.unwrap_err();
+        assert!(m.contains("unknown web search backend"), "{m}");
     }
 }

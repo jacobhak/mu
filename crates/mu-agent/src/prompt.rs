@@ -47,9 +47,9 @@ const CHANGE_RULE: &str = "NEVER use `sed`, `perl`, `awk`, `python`, `node`, her
 
 const SHELL_CHANGE_RULE: &str = "NEVER use `sed`, `perl`, `awk`, `python`, `node` or `echo >` through `bash` to change existing files, singly or in bulk; MUST use `edit`.";
 
-const SCOUT_TOOLS: &str = "You have exactly `read`, `grep`, `glob`, `web_search` and `fetch`. Rules above that name `bash`, `edit` or `write` do not apply to you. A question only a shell could answer (line counts, git history, build or test output): say so in one line instead of trying the command.";
+const SCOUT_TOOLS: &str = "You have exactly `read`, `grep`, `glob`, web search and `fetch`. Rules above that name `bash`, `edit` or `write` do not apply to you. A question only a shell could answer (line counts, git history, build or test output): say so in one line instead of trying the command.";
 
-const SHELL_SCOUT_TOOLS: &str = "You have exactly `read`, `bash`, `web_search` and `fetch`. Your `bash` runs only read-only commands such as `rg`, `fd`, `ls`, `cat`, `head` and `wc`, with no `cd`, redirects or variable assignments: pass paths instead. Read line ranges with `read`. Rules above that name `edit` or `write` do not apply to you. A question only a build or test run could answer: say so in one line instead of trying the command.";
+const SHELL_SCOUT_TOOLS: &str = "You have exactly `read`, `bash`, web search and `fetch`. Your `bash` runs only read-only commands such as `rg`, `fd`, `ls`, `cat`, `head` and `wc`, with no `cd`, redirects or variable assignments: pass paths instead. Read line ranges with `read`. Rules above that name `edit` or `write` do not apply to you. A question only a build or test run could answer: say so in one line instead of trying the command.";
 
 /// Fills the placeholders whose text depends on the tool set: in `system.md` and in the built-in
 /// agents' prompts (`scout.md`, `task.md`, `review-lead.md`).
@@ -360,16 +360,19 @@ When the `task` tool is available, SHOULD use it instead of doing everything inl
 
 /// System prompt addendum injected via `_meta.antigravity.systemPrompt.append` (1.0x quota).
 ///
-/// Instructs Antigravity to use `mu`'s MCP tools (Option B), inlines `mu`'s core rules, and appends
-/// `mu`'s project context, rules, skills, active mode, plugin context, and workstation metadata.
+/// Instructs Antigravity to use `mu`'s MCP tools and native search when available, and inlines
+/// `mu`'s core rules and context.
 /// Keep tool descriptions in eager MCP declarations: the hashline rules in this field trigger a 429.
-pub fn system_prompt_antigravity(i: &PromptInput<'_>) -> String {
+pub fn system_prompt_antigravity(i: &PromptInput<'_>, native_web_search: bool) -> String {
     let (static_base, workstation_tpl) = split_template(i);
-    let mut s = String::from(
-        "# mu Runtime\n\
-You are running inside `mu`, which provides all tools through the `mu` MCP server.\n\
-- NEVER call Antigravity's built-in tools (`read_file`, `write_file`, `edit_file`, `run_command`, `invoke_subagent`, `ask_question`, `update_steps`, `search_web`, `define_subagent`, `manage_subagents`, `manage_task`, `schedule`, `run_workflow`, `swarm`, etc.) — they are denied.\n\
-- Use ONLY the tools declared with the `mcp_mu_` prefix. The instructions below name them without it: `read` is `mcp_mu_read`.\n\
+    let mut s = String::from("# mu Runtime\nYou are running inside `mu`.\n");
+    s.push_str(if native_web_search {
+        "- Use Antigravity's built-in `search_web` for web search. NEVER call any other Antigravity built-in tool.\n"
+    } else {
+        "- NEVER call Antigravity's built-in tools, including `search_web`.\n"
+    });
+    s.push_str(
+        "- Use the tools declared with the `mcp_mu_` prefix for everything else. The instructions below name them without it: `read` is `mcp_mu_read`.\n\
 - Follow `mu`'s `<context-files>`, `<dir-context>`, and `<skills>` sections below over Antigravity's built-in `<user_rules>` or `<skills>` sections; open skills with `mu`'s `read` tool using `path: \"skill://<name>\"` (never `read_file`).\n",
     );
     if i.bash {
@@ -766,8 +769,10 @@ mod tests {
             roles: &roles,
             template: None,
         };
-        let control = system_prompt_antigravity(&input(false));
+        let control = system_prompt_antigravity(&input(false), true);
         assert!(control.contains("# mu Runtime"), "{control}");
+        assert!(control.contains("Use Antigravity's built-in `search_web` for web search"), "{control}");
+        assert!(control.contains("NEVER call any other Antigravity built-in tool"), "{control}");
         assert!(
             control.contains("# Tools") && control.contains("# Working") && control.contains("# Who is speaking"),
             "{control}"
@@ -776,7 +781,7 @@ mod tests {
         assert!(control.contains("# Delegation") && control.contains("`@review`: Code review"), "{control}");
         assert!(control.contains("Search contents with `grep`"), "{control}");
 
-        let shell = system_prompt_antigravity(&input(true));
+        let shell = system_prompt_antigravity(&input(true), true);
         assert!(!shell.contains("Search contents with `grep`"), "{shell}");
         assert!(shell.contains("`secret: {\"label\": \"...\", \"env\": \"VAR\"}`"), "{shell}");
 
@@ -784,7 +789,11 @@ mod tests {
         no_bash.bash = false;
         no_bash.ask = false;
         no_bash.task = false;
-        let without_bash = system_prompt_antigravity(&no_bash);
+        let without_bash = system_prompt_antigravity(&no_bash, false);
+        assert!(
+            without_bash.contains("NEVER call Antigravity's built-in tools, including `search_web`"),
+            "{without_bash}"
+        );
         assert!(!without_bash.contains("`secret:"), "{without_bash}");
         assert!(!without_bash.contains("# Decisions"), "{without_bash}");
         assert!(!without_bash.contains("# Delegation"), "{without_bash}");

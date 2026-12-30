@@ -119,6 +119,7 @@ pub(super) struct CodexRuntime {
     model: String,
     cwd: PathBuf,
     command: PathBuf,
+    native_web_search: bool,
     /// Latest context occupancy reported by `thread/tokenUsage/updated`, paired with `messages.len()`.
     context_used: Option<(u64, usize)>,
     /// Latest context window size reported by `thread/tokenUsage/updated`.
@@ -290,7 +291,7 @@ impl Agent {
     }
 
     pub(super) fn codex_mcp_tool_defs(&self) -> Vec<Value> {
-        self.tool_defs()
+        self.cli_mcp_defs()
             .into_iter()
             .map(|d| {
                 json!({
@@ -331,7 +332,7 @@ impl Agent {
     pub(super) fn codex_developer_instructions(&self) -> String {
         let prompt = self.system();
         format!(
-            "Use the `mu` MCP server for the tools described below, including file operations, search and shell commands. For live user keyboard input use `mu`'s `bash` with `pty: true`.\n\n{prompt}"
+            "Use the `mu` MCP server for its tools, including file operations, file search and shell commands. For live user keyboard input use `mu`'s `bash` with `pty: true`.\n\n{prompt}"
         )
     }
 
@@ -339,22 +340,26 @@ impl Agent {
         let command = self.resolve_codex_command()?;
         let cwd = self.cwd.clone();
         let desired_model = self.model.model.wire_id.clone();
+        let native_web_search = self.native_web_search();
+        let tool_defs = self.codex_mcp_tool_defs();
 
         if let Some(rt) = self.codex.as_ref()
             && rt.command == command
             && rt.cwd == cwd
+            && rt.native_web_search == native_web_search
         {
-            rt.mcp_server.set_tools(self.codex_mcp_tool_defs());
+            rt.mcp_server.set_tools(tool_defs);
             return Ok(false);
         }
 
+        // A warm thread retains its runtime config even if thread/resume supplies new overrides.
         self.shutdown_codex().await;
 
-        let tool_defs = self.codex_mcp_tool_defs();
         let (mcp_server, mcp_rx) =
             LoopbackMcpServer::start(tool_defs).await.map_err(|e| format!("failed to start loopback MCP: {e:#}"))?;
-        let mcp_config = json!({
+        let thread_config = json!({
             "features": {"shell_tool": false},
+            "web_search": if native_web_search { "live" } else { "disabled" },
             "mcp_servers": {
                 MCP_SERVER_NAME: {
                     "url": mcp_server.url(),
@@ -401,7 +406,7 @@ impl Agent {
                     approval_policy: Some(approval_policy.clone()),
                     sandbox: Some(sandbox.clone()),
                     developer_instructions: Some(dev_instructions.clone()),
-                    config: Some(mcp_config.clone()),
+                    config: Some(thread_config.clone()),
                 })
                 .await
             {
@@ -416,7 +421,7 @@ impl Agent {
                         approval_policy: Some(approval_policy),
                         sandbox: Some(sandbox),
                         developer_instructions: Some(dev_instructions),
-                        config: Some(mcp_config),
+                        config: Some(thread_config),
                     })
                     .await
                     .map_err(|e| format!("codex thread/start failed: {e}"))?,
@@ -429,7 +434,7 @@ impl Agent {
                     approval_policy: Some(approval_policy),
                     sandbox: Some(sandbox),
                     developer_instructions: Some(dev_instructions),
-                    config: Some(mcp_config),
+                    config: Some(thread_config),
                 })
                 .await
                 .map_err(|e| format!("codex thread/start failed: {e}"))?
@@ -445,6 +450,7 @@ impl Agent {
             model: desired_model,
             cwd,
             command,
+            native_web_search,
             context_used: None,
             context_window: None,
         });
@@ -684,6 +690,14 @@ impl Agent {
                 }
                 ev = mcp_rx.recv() => {
                     if let Some(McpHttpEvent::Call { rpc_id, name, args, reply_tx, cancel: call_cancel }) = ev {
+                        if name == "web_search" {
+                            let _ = reply_tx.send(json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "error": { "code": -32602, "message": "Use Codex's native web search." }
+                            }));
+                            continue;
+                        }
                         let tool_use_id = format!("codex_mcp_{rpc_id}");
                         let mut blocks = Vec::new();
                         if !streamed_thinking.is_empty() {
@@ -807,12 +821,35 @@ impl Agent {
                                 if let Some((id, name)) = native_tool(&item) {
                                     // Codex's own tools are work after `archive` too.
                                     self.lifecycle.tool_called();
-                                    let args = if name == "bash" {
-                                        json!({"command": item["command"]})
+                                    if name == "web_search" {
+                                        // Codex can send the query only on item/completed.
+                                        let clock = Clock::start();
+                                        let started_ms = clock.started_ms;
+                                        self.tool_clocks.insert(id.into(), (clock, None));
+                                        self.emit(AgentEvent::ToolCallStart {
+                                            id: id.into(),
+                                            name: name.into(),
+                                            builtin: true,
+                                        });
+                                        self.emit(AgentEvent::Timing(Timing::Tool {
+                                            id: id.into(),
+                                            started_ms,
+                                            duration_ms: None,
+                                        }));
+                                        if let Some(query) = item["query"].as_str().filter(|q| !q.is_empty()) {
+                                            self.emit(AgentEvent::ToolCallDelta {
+                                                id: id.into(),
+                                                json: json!({"query": query}).to_string(),
+                                            });
+                                        }
                                     } else {
-                                        json!({})
-                                    };
-                                    self.emit_tool_start(id, name, args, true);
+                                        let args = if name == "bash" {
+                                            json!({"command": item["command"]})
+                                        } else {
+                                            json!({})
+                                        };
+                                        self.emit_tool_start(id, name, args, true);
+                                    }
                                 }
                             }
                             Notification::CommandOutputDelta { item_id, delta, .. } => {
@@ -823,8 +860,23 @@ impl Agent {
                                     let output = if name == "bash" {
                                         command_output(&item)
                                     } else {
-                                        let summary = item.get("command").or_else(|| item.get("query"))
-                                            .and_then(Value::as_str).unwrap_or_default();
+                                        let summary = if name == "web_search" {
+                                            let query = item["query"].as_str().unwrap_or_default();
+                                            let args = json!({"query": query});
+                                            if matches!(self.tool_clocks.get(id), Some((_, None))) {
+                                                self.emit(AgentEvent::ToolStart {
+                                                    id: id.into(),
+                                                    name: name.into(),
+                                                    args,
+                                                    builtin: true,
+                                                });
+                                            } else {
+                                                self.emit_tool_start(id, name, args, true);
+                                            }
+                                            query
+                                        } else {
+                                            item["command"].as_str().unwrap_or_default()
+                                        };
                                         let mut out = ToolOutput::ok(summary);
                                         out.is_error = item["status"] == "failed"
                                             || item["exitCode"].as_i64().is_some_and(|c| c != 0);
@@ -927,9 +979,11 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mu_base::web_search::WebSearch;
+    use mu_provider::provider::{client::Providers, endpoint::GatewaySource};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    async fn fake_turn(dir: &Path, notifications: &str) -> (Agent, mpsc::UnboundedReceiver<AgentEvent>) {
+    fn fake_agent(dir: &Path, notifications: &str) -> (Agent, mpsc::UnboundedReceiver<AgentEvent>) {
         let codex = dir.join("fake-codex");
         mu_testutil::write_executable(
             &codex,
@@ -941,19 +995,22 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
     *'"method":"model/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[{{"id":"gpt-6.3-astra","supportedReasoningEfforts":[{{"reasoningEffort":"max"}},{{"reasoningEffort":"persistent"}}]}}]}}}}\n' "$id" ;;
-    *'"method":"thread/start"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"t"}}}}}}\n' "$id" ;;
+    *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
+      printf '%s\n' "$line" >> '{threads}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"t"}}}}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
       turns=$((turns + 1))
       turn=turn
       if [ "$turns" -gt 1 ]; then turn=turn$turns; fi
-      printf '%s\n' "$line" > '{}'
+      printf '%s\n' "$line" > '{turn}'
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"%s"}}}}}}\n' "$id" "$turn"
       printf '%s\n' '{notifications}'
       printf '{{"method":"turn/completed","params":{{"threadId":"t","turn":{{"id":"%s","status":"completed"}}}}}}\n' "$turn" ;;
   esac
 done
 "#,
-                dir.join("turn").display()
+                threads = dir.join("threads").display(),
+                turn = dir.join("turn").display(),
             ),
         );
         let mut cfg = Configs::default();
@@ -962,6 +1019,11 @@ done
         let (mut agent, events) = crate::testing::agent_with(Vec::new(), cfg);
         agent.model.model = ModelSpec::codex("gpt-6.3-astra");
         agent.set_thinking(Thinking::Persistent);
+        (agent, events)
+    }
+
+    async fn fake_turn(dir: &Path, notifications: &str) -> (Agent, mpsc::UnboundedReceiver<AgentEvent>) {
+        let (mut agent, events) = fake_agent(dir, notifications);
         agent.turn(Some("hi".into())).await;
         (agent, events)
     }
@@ -977,6 +1039,76 @@ done
             for def in agent.tool_defs() {
                 assert!(tools.iter().any(|t| t["name"] == def.name), "missing {}", def.name);
             }
+        });
+    }
+
+    #[test]
+    fn codex_native_web_search_follows_tool_policy_not_plugin_settings() {
+        mu_testutil::block_on_local(async {
+            let dir = mu_testutil::tmp();
+            let notifications = r#"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"turn","itemId":"msg","delta":"OK"}}"#;
+            let (mut agent, _events) = fake_agent(dir.path(), notifications);
+            agent.ports.providers = Rc::new(Providers::for_tests_with_auth(
+                agent.ports.providers.cfg(),
+                GatewaySource::new(agent.ports.plugins.gateway_start()),
+                dir.path().join("auth.json"),
+            ));
+            agent.turn(Some("native search without plugin or setup".into())).await;
+            agent.ports.providers.store().set_web(Some(WebSearch::off())).unwrap();
+            agent.turn(Some("plugin off does not disable native search".into())).await;
+
+            agent.run.allow = Some(vec!["read".into()]);
+            agent.turn(Some("no search tool in this turn".into())).await;
+            agent.run.allow = None;
+            agent.turn(Some("native search again".into())).await;
+
+            let thread_requests = std::fs::read_to_string(dir.path().join("threads")).unwrap();
+            let requests: Vec<Value> =
+                thread_requests.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0]["method"], "thread/start");
+            for (request, mode) in requests.iter().zip(["live", "disabled", "live"]) {
+                assert_eq!(request["params"]["config"]["web_search"], mode);
+            }
+            for request in &requests[1..] {
+                assert_eq!(request["method"], "thread/resume");
+                assert_eq!(request["params"]["threadId"], "t");
+            }
+            agent.shutdown_codex().await;
+        });
+    }
+
+    #[test]
+    fn codex_web_search_starts_timing_before_the_query_arrives_on_completion() {
+        mu_testutil::block_on_local(async {
+            let dir = mu_testutil::tmp();
+            let notifications = r#"{"method":"item/started","params":{"threadId":"t","turnId":"turn","item":{"id":"w","type":"webSearch","query":"","action":null}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"turn","item":{"id":"w","type":"webSearch","query":"weather seattle","action":{"type":"search","query":"weather seattle"}}}}"#;
+            let (mut agent, mut events) = fake_turn(dir.path(), notifications).await;
+            let calls: Vec<_> = crate::testing::drain(&mut events)
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        AgentEvent::ToolCallStart { .. }
+                            | AgentEvent::Timing(Timing::Tool { .. })
+                            | AgentEvent::ToolStart { .. }
+                            | AgentEvent::ToolEnd { .. }
+                    )
+                })
+                .collect();
+            assert!(matches!(
+                &calls[..],
+                [AgentEvent::ToolCallStart { id, name, builtin: true },
+                 AgentEvent::Timing(Timing::Tool { id: clock, started_ms, duration_ms: None }),
+                 AgentEvent::ToolStart { id: started, args, .. },
+                 AgentEvent::ToolEnd { id: ended, output, .. },
+                 AgentEvent::Timing(Timing::Tool { id: timed, started_ms: finished_start, duration_ms: Some(_) })]
+                    if id == "w" && name == "web_search" && clock == id && started == id && ended == id && timed == id
+                        && started_ms == finished_start && args["query"] == "weather seattle"
+                        && output.text == "weather seattle" && !output.is_error
+            ));
+            agent.shutdown_codex().await;
         });
     }
 

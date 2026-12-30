@@ -37,6 +37,16 @@ impl Agent {
         }
     }
 
+    pub(super) fn native_web_search(&self) -> bool {
+        self.policy().permits("web_search")
+    }
+
+    pub(super) fn cli_mcp_defs(&self) -> Vec<ToolDef> {
+        let mut defs = self.tool_defs();
+        defs.retain(|d| d.name != "web_search");
+        defs
+    }
+
     pub fn tool_defs(&self) -> Vec<ToolDef> {
         let mut v = self
             .memo
@@ -150,7 +160,10 @@ impl Agent {
     }
 
     pub(super) fn push_result(&mut self, id: &str, name: &str, out: &ToolOutput) {
-        let builtin = self.tools.runs_builtin(name);
+        self.push_result_with_origin(id, name, out, self.tools.runs_builtin(name));
+    }
+
+    pub(super) fn push_result_with_origin(&mut self, id: &str, name: &str, out: &ToolOutput, builtin: bool) {
         self.push(Message::ToolResult {
             tool_call_id: id.into(),
             tool_name: name.into(),
@@ -618,8 +631,15 @@ impl Agent {
         }
         let hits = self.redact_output(&mut out, true);
         self.log_redaction(&format!("tool:{name}"), &hits);
-        if name == "web_search" && !out.is_error {
-            self.tools.permissions.note_search_result(&out.text);
+        if name == "web_search"
+            && !out.is_error
+            && let Some(urls) = out.details.as_ref().and_then(|d| d["searchUrls"].as_array())
+        {
+            for url in urls.iter().filter_map(Value::as_str).map(str::trim) {
+                if !url.contains(char::is_whitespace) {
+                    self.tools.permissions.note_search_result(url);
+                }
+            }
         }
         if name == "bash"
             && !out.is_error
@@ -693,6 +713,11 @@ impl Agent {
                 }
             }
         }
+        self.emit_result(id, name, &mut out, finished_at);
+        out
+    }
+
+    pub(super) fn emit_result(&mut self, id: &str, name: &str, out: &mut ToolOutput, finished_at: Instant) {
         self.emit_tool_end(
             id,
             name,
@@ -707,7 +732,6 @@ impl Agent {
             },
             finished_at,
         );
-        out
     }
 
     /// Stages what the `archive` tool asked for and says so in its result.
@@ -823,9 +847,12 @@ fn mode_action(d: &Value) -> Option<ModeAction> {
         _ => return None,
     })
 }
+
 #[cfg(test)]
-mod elapsed_tests {
-    use super::elapsed_text;
+mod tests {
+    use super::*;
+    use mu_tools::permissions::Access;
+    use mu_tools::plugin::manifest::{Lifetime, Manifest, ToolSpec};
 
     #[test]
     fn formats_elapsed_time() {
@@ -833,5 +860,47 @@ mod elapsed_tests {
         assert_eq!(elapsed_text(59), "59s");
         assert_eq!(elapsed_text(65), "1m 5s");
         assert_eq!(elapsed_text(3725), "1h 2m");
+    }
+
+    #[test]
+    fn fetch_permission_uses_search_details_not_the_answer() {
+        mu_testutil::block_on_local(async {
+            let (mut a, _events) = crate::testing::agent(vec![]);
+            let web = Manifest {
+                name: "web".into(),
+                command: vec!["mu-web".into()],
+                lifetime: Lifetime::Session,
+                hooks: vec![],
+                required_hooks: vec![],
+                provider: None,
+                tools: vec![ToolSpec::inline("fetch".into(), String::new(), json!({})).with_access(Access::Read)],
+                timeout: std::time::Duration::from_secs(5),
+                dir: a.cwd.clone(),
+            };
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            a.tools.plugins = mu_tools::plugin::host::PluginHost::new(vec![web], vec![], tx, Default::default());
+            a.tools.permissions.set_mode(PermissionMode::Ask);
+
+            let prose = "See also:\n\n## Sources\n[1] Unverified\n    https://answer.example/";
+            a.end_tool("legacy", "web_search", json!({}), None, ToolOutput::ok(prose), Instant::now()).await;
+            let mut out = ToolOutput::ok(prose);
+            out.details = Some(json!({"searchUrls": [
+                "https://source.example/p",
+                "https://citation.example/p",
+                "https://invalid.example/\nhttps://second-line.example/",
+            ]}));
+            a.end_tool("search", "web_search", json!({}), None, out, Instant::now()).await;
+            let mut failed = ToolOutput::err("failed search");
+            failed.details = Some(json!({"searchUrls": ["https://failed.example/"]}));
+            a.end_tool("failed", "web_search", json!({}), None, failed, Instant::now()).await;
+
+            let fetch = |url: &str| a.tools.permissions.check(&a.tools, "fetch", &json!({"url": url}));
+            for url in ["https://source.example/x", "https://citation.example/x"] {
+                assert!(matches!(fetch(url), Verdict::Allow), "{url}");
+            }
+            for url in ["https://answer.example/", "https://second-line.example/", "https://failed.example/"] {
+                assert!(matches!(fetch(url), Verdict::Ask(_)), "{url}");
+            }
+        });
     }
 }

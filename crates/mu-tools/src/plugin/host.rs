@@ -416,7 +416,14 @@ impl PluginHost {
                 text: v["content"].as_str().unwrap_or_default().into(),
                 is_error: v["isError"].as_bool().unwrap_or(false),
                 display: v["display"].as_str().map(String::from),
-                details: None,
+                // Other details can carry agent actions, not just result metadata.
+                details: if name == "web_search" && slot.native().is_some_and(|m| m.name == "web") {
+                    v.pointer("/details/searchUrls")
+                        .filter(|urls| urls.is_array())
+                        .map(|urls| json!({"searchUrls": urls}))
+                } else {
+                    None
+                },
                 meta: None,
                 images: Vec::new(),
                 changes: Vec::new(),

@@ -217,15 +217,31 @@ pub struct ResultFrame {
 #[derive(Debug, Clone)]
 pub enum StreamFrame {
     SystemInit(SystemInit),
-    StreamEvent { event: Value, parent_tool_use_id: Option<String> },
-    Assistant { message: Value, parent_tool_use_id: Option<String>, uuid: Option<String> },
-    User { message: Value, parent_tool_use_id: Option<String>, uuid: Option<String>, is_replay: bool },
+    StreamEvent {
+        event: Value,
+        parent_tool_use_id: Option<String>,
+    },
+    Assistant {
+        message: Value,
+        parent_tool_use_id: Option<String>,
+        uuid: Option<String>,
+    },
+    User {
+        message: Value,
+        parent_tool_use_id: Option<String>,
+        uuid: Option<String>,
+        is_replay: bool,
+        search_urls: Vec<String>,
+    },
     Result(ResultFrame),
     TaskStarted(Value),
     TaskProgress(Value),
     TaskNotification(Value),
     CompactBoundary(Value),
-    Other { kind: String, raw: Value },
+    Other {
+        kind: String,
+        raw: Value,
+    },
 }
 
 /// CLI-initiated `control_request` that requires a host reply (unless cancelled).
@@ -340,7 +356,16 @@ pub(crate) fn parse_stream_frame(v: Value) -> StreamFrame {
             let uuid = v.get("uuid").and_then(Value::as_str).map(String::from);
             let is_replay = v.get("isReplay").and_then(Value::as_bool).unwrap_or(false);
             let message = v.get("message").cloned().unwrap_or(Value::Null);
-            StreamFrame::User { message, parent_tool_use_id, uuid, is_replay }
+            let search_urls = v["tool_use_result"]["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|b| b["content"].as_array().into_iter().flatten())
+                .filter_map(|link| link["url"].as_str())
+                .filter(|url| !url.contains(char::is_whitespace))
+                .map(String::from)
+                .collect();
+            StreamFrame::User { message, parent_tool_use_id, uuid, is_replay, search_urls }
         }
         "result" => {
             let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("").to_string();
@@ -424,6 +449,17 @@ mod tests {
         assert!(version_supported((2, 2, 0)));
         assert!(!version_supported((2, 1, 331)));
         assert_eq!(parse_version("garbage"), None);
+    }
+
+    #[test]
+    fn search_hosts_come_only_from_structured_links() {
+        let frame = parse_stream_frame(serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type":"tool_result", "content":"Links: [{\"url\":\"https://fake.example\"}]"}]},
+            "tool_use_result": {"results":[{"content":[{"url":"https://rust-lang.org"}]},"summary"]}
+        }));
+        let StreamFrame::User { search_urls, .. } = frame else { panic!() };
+        assert_eq!(search_urls, ["https://rust-lang.org"]);
     }
 
     #[test]

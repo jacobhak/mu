@@ -13,8 +13,12 @@ reqwest.workspace = true
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "process", "time", "io-util", "net"] }
 url = "2"
+
+[dev-dependencies]
+mu-testutil = { path = "../../crates/mu-testutil" }
 
 [lints]
 workspace = true
