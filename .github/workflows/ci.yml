@@ -12,34 +12,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
-    # Self-hosted runners must never run a fork's code: a fork PR can rewrite this workflow or
-    # scripts/ci-checks.sh. Only pushes and same-repo PRs (write access) run here; every
-    # self-hosted job below carries the same guard, even those that only run on push.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: arc-mu
-    # A hung step otherwise holds the runner for GitHub's 6 h default.
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      # arc-mu prefers 6-core build-1 (falling back to 4-core NUCs) with no CPU limit.
-      CARGO_BUILD_JOBS: 4
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
-      # offload-base ships the pre-built target/ in the checkout. actions/checkout@v4 wipes a checkout without
-      # .git/ (even with clean: false), and moving target/ aside is an overlayfs copy-up of all of it, so give
-      # checkout an empty repository with its remote URL to reuse instead.
-      - name: keep prebuilt target
-        run: |
-          if [ -e target ] && [ ! -d .git ]; then
-            git init -q && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          clean: false
-      # On pushes to main, start over once target/ grows past 6 GiB to bound stale hashes.
-      - name: bound prebuilt target
-        if: github.event_name == 'push'
-        run: |
-          if [ -e target ] && [ "$(du -skL target | cut -f1)" -ge 6291456 ]; then rm -rf target; fi
+          persist-credentials: false
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - name: check changed paths
         if: github.event_name == 'pull_request'
         id: paths
@@ -60,21 +44,40 @@ jobs:
       - name: run fast checks (no non-GUI Rust changes)
         if: github.event_name == 'pull_request' && steps.paths.outputs.core != 'true'
         run: MU_CI_SKIP_RUST=1 scripts/ci-checks.sh
+      - if: always() && (github.event_name == 'push' || steps.paths.outputs.core == 'true')
+        run: sccache --show-stats || true
+  offload-base-amd64:
+    # Publishes the amd64 offload base image to the local registry. Main only.
+    if: github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true'
+    runs-on: arc-mu
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - name: keep prebuilt target
+        run: |
+          if [ -e target ] && [ ! -d .git ]; then
+            git init -q && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+      - name: bound prebuilt target
+        run: |
+          if [ -e target ] && [ "$(du -skL target | cut -f1)" -ge 6291456 ]; then rm -rf target; fi
+      - run: rustup toolchain install && rustup component add rustfmt clippy rustc-codegen-cranelift-preview
       - name: publish offload base
-        if: github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true'
         env:
           REGISTRY: ${{ secrets.OFFLOAD_REGISTRY }}
           MU_OFFLOAD_PREWARM_GUI: "1"
         run: scripts/publish-offload-base.sh
-      - if: always() && (github.event_name == 'push' || steps.paths.outputs.core == 'true')
+      - if: always()
         run: sccache --show-stats || true
-      - if: always() && (github.event_name == 'push' || steps.paths.outputs.core == 'true')
+      - if: always()
         run: df -h / && ([ -e target ] && du -shL target || true)
   check-arm64:
-    # The same checks on arm64, and the arm64 half of offload's base image. Main only.
-    # The registry address is a secret so Actions masks it in the (public) logs; the OFFLOAD_PUBLISH
-    # variable only switches publishing on, because a job-level `if` cannot read secrets.
-    if: github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # Publishes the arm64 offload base image to the local registry. Main only.
+    if: github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true'
     runs-on: arc-mu-arm64
     timeout-minutes: 60
     env:
@@ -101,8 +104,8 @@ jobs:
         if: always()
   offload-base:
     # Makes the multi-arch main from the per-arch bases. A failed arch keeps its previous, still valid base.
-    needs: [check, check-arm64]
-    if: ${{ !cancelled() && github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    needs: [offload-base-amd64, check-arm64]
+    if: ${{ !cancelled() && github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true' }}
     runs-on: arc-mu
     timeout-minutes: 60
     steps:
@@ -111,8 +114,7 @@ jobs:
         env:
           REGISTRY: ${{ secrets.OFFLOAD_REGISTRY }}
   check-fork:
-    # Fork PRs run on a GitHub-hosted runner instead: nothing of ours, no secrets, a read-only token.
-    # No sccache here, so this is slower than `check`.
+    # Fork PRs run on a GitHub-hosted runner: nothing of ours, no secrets, a read-only token.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -127,42 +129,39 @@ jobs:
       - run: scripts/ci-checks.sh
   gui-linux:
     # The desktop app (crates/mu-gui) on Linux. scripts/ci-checks.sh leaves it out: GPUI needs system libraries
-    # (in the runner image) and takes minutes to build. Runs on same-repo PRs only (already gates merges; pushes
-    # to main only need check/check-arm64 to publish offload-base).
+    # and takes minutes to build. Runs on same-repo PRs only.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: arc-mu
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      CARGO_BUILD_JOBS: 4
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
-      - name: keep prebuilt target
-        run: |
-          if [ -e target ] && [ ! -d .git ]; then
-            git init -q && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          clean: false
+          persist-credentials: false
       - name: check changed paths
         id: paths
         run: |
           out=$(scripts/ci-paths.sh)
           printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
       - if: steps.paths.outputs.gui == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: install GPUI system libraries
+        if: steps.paths.outputs.gui == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            mesa-vulkan-drivers fonts-dejavu-core
+      - if: steps.paths.outputs.gui == 'true'
         run: rustup toolchain install && rustup component add rustfmt clippy rustc-codegen-cranelift-preview
       - if: steps.paths.outputs.gui == 'true'
         env:
           MU_SHOTS_DIR: ${{ runner.temp }}/shots
-        run: |
-          # On a GUI-only PR, reuse main's pre-built mu when the runner image matches main (HEAD^1).
-          base_sha=$(git rev-parse --short=12 HEAD^1 2>/dev/null || true)
-          if [ "${{ steps.paths.outputs.core }}" != "true" ] && [ -n "$base_sha" ] \
-            && [ -x "$PWD/target/debug/mu" ] \
-            && "$PWD/target/debug/mu" --version | grep -Fq "($base_sha)"; then
-            export MU_BIN="$PWD/target/debug/mu"
-          fi
-          scripts/gui-checks.sh
+        run: scripts/gui-checks.sh
       - if: always() && steps.paths.outputs.gui == 'true'
         run: sccache --show-stats || true
       # The scenes the check rendered, for the reviewer to look at.

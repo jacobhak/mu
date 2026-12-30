@@ -4,11 +4,6 @@ on:
     tags: ['mu-*']
   # Dry run: builds and tests both platforms without publishing a release.
   workflow_dispatch:
-    inputs:
-      release_cache:
-        description: Use the release cache (requires a ref allowed by mu-release-cache)
-        type: boolean
-        default: false
 # Builds only read the repository; the release job below adds what publishing needs.
 permissions:
   contents: read
@@ -17,44 +12,34 @@ concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: false
 jobs:
-  # Dedicated Ubuntu 22.04 runner (.github/runner/Dockerfile.release), so release binaries keep
-  # a glibc 2.35 floor and stay isolated from arc-mu's PR compiler cache and pre-baked target/.
+  # Ubuntu 22.04 keeps a glibc 2.35 floor for release binaries.
   build-linux:
-    runs-on: arc-mu-release
-    # A hung step otherwise holds the runner for GitHub's 6 h default.
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
-    environment: ${{ (github.event_name == 'push' || inputs.release_cache) && 'mu-release-cache' || '' }}
     env:
       MU_REQUIRE_SHELLCHECK: 1
       MU_REQUIRE_NODE: 1
       MU_REQUIRE_JQ: 1
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-      - run: rustup toolchain install && rustup component add rustc-codegen-cranelift-preview
-      - name: Start the Linux release cache
-        if: github.event_name == 'push' || inputs.release_cache
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          SCCACHE_BUCKET: mu-release-sccache
-          SCCACHE_ENDPOINT: https://minio.minio.svc.cluster.local
-          SCCACHE_REGION: us-east-1
-          SCCACHE_S3_USE_SSL: 'true'
-          SCCACHE_IDLE_TIMEOUT: '0'
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: install GPUI system libraries
         run: |
-          test -n "$AWS_ACCESS_KEY_ID" && test -n "$AWS_SECRET_ACCESS_KEY" || exit 1
-          export SSL_CERT_FILE=/tmp/release-ca.crt
-          cat /etc/ssl/certs/ca-certificates.crt /var/run/secrets/kubernetes.io/serviceaccount/ca.crt > "$SSL_CERT_FILE"
-          sccache --start-server
-          echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            mesa-vulkan-drivers fonts-dejavu-core
+      - run: rustup toolchain install && rustup component add rustc-codegen-cranelift-preview
       - run: scripts/ci-checks.sh
-      - if: env.RUSTC_WRAPPER == 'sccache'
-        run: sccache --show-stats && sccache --zero-stats
+      - run: sccache --show-stats && sccache --zero-stats
       - run: cargo build --release --workspace --locked
       - run: scripts/build-mcp-http.sh build
-      - if: always() && env.RUSTC_WRAPPER == 'sccache'
+      - if: always()
         run: sccache --show-stats
       - run: scripts/package.sh linux-x64
       - run: scripts/package-gui.sh
@@ -98,7 +83,7 @@ jobs:
     needs: [build, build-linux]
     # A manual run exercises the matrix without publishing.
     if: github.event_name == 'push'
-    runs-on: arc-mu
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: write
