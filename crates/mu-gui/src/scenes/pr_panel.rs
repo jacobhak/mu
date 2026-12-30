@@ -154,7 +154,7 @@ fn bar(
                 .w(pt(metrics::PR_BAR_W))
                 .h_full()
                 .overflow_hidden()
-                .child(head(t))
+                .child(head(t, |_, _, _| {}))
                 .child(separator(t))
                 .child(div().flex_1().min_h_0().overflow_hidden().child(body(t, &m, None))),
         )

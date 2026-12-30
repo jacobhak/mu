@@ -247,6 +247,11 @@ impl Shell {
     /// Updates the menu or routes a prompt to an agent and tells the panel who got it.
     pub(super) fn pr_event(&mut self, session: SessionKey, ev: PrEvent, window: &mut Window, cx: &mut Context<Self>) {
         let note = match ev {
+            PrEvent::DismissPanel => {
+                self.tab_mut().toggle_pr(session);
+                self.after_change(window, cx);
+                return;
+            }
             PrEvent::Files { repo, detail, target } => {
                 self.open_pr_diff(session, repo, detail, target, window, cx);
                 return;

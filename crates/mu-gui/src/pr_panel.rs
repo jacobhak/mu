@@ -69,6 +69,7 @@ pub enum CheckLogState {
 /// What the panel asks of the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrEvent {
+    DismissPanel,
     MergeOptionsChanged,
     PinChanged(bool),
     /// `prompt` goes to the agent of the session the panel follows.
@@ -1371,7 +1372,7 @@ pub(crate) fn stack_note(merged: &[u64], failed: Option<&(u64, Error)>) -> Note 
 }
 
 impl Render for PrPanel {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.t;
         let c = ViewCtx { t, focused: self.focused, dimmed: self.dimmed, hints: None };
         dim(
@@ -1380,7 +1381,7 @@ impl Render for PrPanel {
                 .flex()
                 .flex_col()
                 .size_full()
-                .child(head(t))
+                .child(head(t, cx.listener(|_, _, _, cx| cx.emit(PrEvent::DismissPanel))))
                 .child(separator(t))
                 .children(self.note.as_ref().map(|n| note_line(t, n).py(pt(metrics::GRID))))
                 .child(Pane::element(&self.pane, StyleRefinement::default().flex_1().min_h_0().w_full())),

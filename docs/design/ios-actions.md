@@ -201,7 +201,7 @@ See [mobile workflows](ios-parity.md). Each ID names one desktop action, command
 | session.UpdateHost | excluded | No remote updater on a wire mismatch. |
 | session.NewAgent | ComposerFlowUITests.testDraftLaunchStartsCleanlyWithoutRedundantControls | Start an agent in a chosen directory from the list or with `/new`; model, thinking and permissions are changed in the session. |
 | session.OpenView | Inspection.showInspection | Open the inspector for the selected session. |
-| session.TogglePr | SessionViewController.openPullRequest | Tap the session's linked PR number to open its detail sheet above the conversation. |
+| session.TogglePr github.DismissPanel | SessionViewController.openPullRequest | Tap the session's linked PR number to open its detail sheet above the conversation. Tap **Done** to dismiss it. |
 | session.OpenPrRef | excluded | The session's linked PR chip opens the sheet, not a PR reference in transcript text. |
 | session.ReloadConfig | excluded | No command reloads desktop configuration on the device. |
 | session.OpenBlock | excluded | A transcript block cannot occupy an independent pane. |
