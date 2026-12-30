@@ -1,10 +1,10 @@
 //! One limits refresh per profile, shared by its windows.
 
 use super::*;
+use crate::limits::{QUOTA_REFRESH, QUOTA_TICK};
 use crate::usage_panel::{Query, Report, Reports, query_all};
 use gpui::Task;
 use mu_front::host::usage::AccountLimits;
-use mu_front::limits::{QUOTA_REFRESH, QUOTA_TICK};
 
 pub(crate) struct Quotas {
     home: Home,

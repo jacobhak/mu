@@ -33,7 +33,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyWindowHandle, ClipboardItem, Context, EventEmitter, ScrollHandle, StyleRefinement, Task, Window, div,
 };
-use mu_front::github::{PrService, PrState, PrSummary, Repo, SessionPrs};
+use mu_front::github::{PrService, PrState, PrSummary, Repo, actions::MergePlan};
 use mu_github::{
     CheckItem, Comment, Error, MergeMethod, PrDetail, ReviewDecision, StackStep, merge_title, rebase_prompt,
 };
@@ -126,17 +126,6 @@ pub(crate) enum Command {
     Back,
 }
 
-/// What a merge will do, as the alert says it and the call is made.
-pub(crate) struct MergePlan {
-    pub(crate) repo: Repo,
-    pub(crate) number: u64,
-    pub(crate) method: MergeMethod,
-    pub(crate) sha: String,
-    pub(crate) title: Option<String>,
-    pub(crate) message: Option<String>,
-    pub(crate) delete: Option<String>,
-}
-
 struct StackPlan {
     repo: Repo,
     base: String,
@@ -153,7 +142,7 @@ pub struct PrPanel {
     /// The PR the session's snapshot features, and the stack it is in.
     cur: Option<PrSummary>,
     stack: Vec<StackRow>,
-    /// The stack's PRs as the snapshot has them, aligned with `stack`.
+    /// The selected PR's stack, as the snapshot has it.
     stack_prs: Vec<PrSummary>,
     pin: Option<(Repo, u64)>,
     detail: Option<PrDetail>,
@@ -191,50 +180,6 @@ fn stale_read(shown: &PrSummary, snap: &PrSummary) -> bool {
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Equal => shown != snap,
     }
-}
-
-fn rows_of(s: &SessionPrs, active: Option<usize>) -> (Vec<StackRow>, Vec<PrSummary>) {
-    if s.prs.len() <= 1 {
-        return (Vec::new(), Vec::new());
-    }
-    let mut chains = mu_github::derive_stacks(&s.prs);
-    chains.sort_by(|a, b| {
-        let key = |c: &[mu_github::StackEntry]| {
-            let live = c.iter().any(|e| s.prs[e.index].state.is_live());
-            let updated = c.iter().map(|e| s.prs[e.index].updated_at.as_str()).max().unwrap_or("");
-            (live, updated)
-        };
-        key(b).cmp(&key(a)).then_with(|| {
-            let pa = &s.prs[a[0].index];
-            let pb = &s.prs[b[0].index];
-            (&pa.repo.name, pa.number).cmp(&(&pb.repo.name, pb.number))
-        })
-    });
-    let show_repo = s.prs.iter().any(|p| !p.repo.same_as(&s.prs[0].repo));
-    let mut rows = Vec::with_capacity(s.prs.len());
-    for chain in chains {
-        for e in chain {
-            let Some(p) = s.prs.get(e.index) else { continue };
-            rows.push(StackRow {
-                repo: p.repo.clone(),
-                number: p.number,
-                show_repo,
-                title: p.title.clone(),
-                state: p.state,
-                mergeable: p.mergeable,
-                checks: p.checks,
-                review: p.review,
-                head: p.head_ref.clone(),
-                base: p.base_ref.clone(),
-                depth: e.depth,
-                current: active == Some(e.index),
-            });
-        }
-    }
-    let stack_prs = active
-        .and_then(|i| s.stack_of(i))
-        .map_or_else(Vec::new, |stack| stack.iter().filter_map(|e| s.prs.get(e.index)).cloned().collect());
-    (rows, stack_prs)
 }
 
 // ---------------------------------------------------------------- the words of the actions
@@ -406,13 +351,13 @@ impl PrPanel {
             let active = snap.as_ref().and_then(|s| s.prs.iter().position(matches));
             match (snap.as_ref(), active) {
                 (Some(s), Some(idx)) => {
-                    let (rows, prs) = rows_of(s, Some(idx));
+                    let (rows, prs) = s.stack_rows(Some(idx));
                     (s.prs.get(idx).cloned(), rows, prs)
                 }
                 _ => (self.detail.as_ref().map(|d| d.summary.clone()).filter(matches), Vec::new(), Vec::new()),
             }
         } else {
-            let (rows, prs) = snap.as_ref().map_or_else(|| (Vec::new(), Vec::new()), |s| rows_of(s, s.current));
+            let (rows, prs) = snap.as_ref().map_or_else(|| (Vec::new(), Vec::new()), |s| s.stack_rows(s.current));
             (snap.as_ref().and_then(|s| s.current()).cloned(), rows, prs)
         };
         let same_pr = match (&self.cur, &cur) {
@@ -1114,11 +1059,11 @@ impl PrPanel {
     }
 
     /// Merges after the alert said yes. A head that moved since the panel read it is refused by the call.
-    fn merge(&mut self, plan: MergePlan, _: Confirmed, cx: &mut Context<Self>) -> Outcome {
+    fn merge(&mut self, plan: MergePlan, yes: Confirmed, cx: &mut Context<Self>) -> Outcome {
         let Some(src) = &self.source else { return Err(Refusal::new("There is no pull request")) };
         let method = plan.method;
         let number = plan.number;
-        let reply = pr_act::merge(&src.service, plan);
+        let reply = pr_act::merge(&src.service, plan, yes);
         self.run(
             "merging",
             reply,
@@ -1148,12 +1093,12 @@ impl PrPanel {
         Ok(())
     }
 
-    fn close(&mut self, _: Confirmed, cx: &mut Context<Self>) -> Outcome {
+    fn close(&mut self, yes: Confirmed, cx: &mut Context<Self>) -> Outcome {
         let (Some(src), Some(cur)) = (&self.source, &self.cur) else {
             return Err(Refusal::new("There is no pull request"));
         };
         let number = cur.number;
-        let reply = pr_act::close(&src.service, cur.repo.clone(), number);
+        let reply = pr_act::close(&src.service, cur.repo.clone(), number, yes);
         self.run("closing", reply, move |()| Note::info(format!("Closed #{number}")), cx)
     }
 
@@ -1227,10 +1172,10 @@ impl PrPanel {
         Ok(())
     }
 
-    fn merge_stack(&mut self, plan: StackPlan, _: Confirmed, cx: &mut Context<Self>) -> Outcome {
+    fn merge_stack(&mut self, plan: StackPlan, yes: Confirmed, cx: &mut Context<Self>) -> Outcome {
         let Some(src) = &self.source else { return Err(Refusal::new("There is no pull request")) };
         let StackPlan { repo, base, method, steps } = plan;
-        let Some(rx) = pr_act::merge_stack(&src.service, repo, steps, method, base) else {
+        let Some(rx) = pr_act::merge_stack(&src.service, repo, steps, method, base, yes) else {
             return Err(Refusal::failed("GitHub cannot be reached: there is no token"));
         };
         self.busy = Some("merging the stack");

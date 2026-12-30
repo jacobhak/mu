@@ -279,7 +279,7 @@ impl PrService {
         }
     }
 
-    /// `fixed`, with `client` for the calls a front end makes (`run`).
+    /// `fixed`, with a client for on-demand PR actions.
     pub fn fixed_with(client: Client) -> PrService {
         let s = Self::fixed();
         *s.client.lock().unwrap_or_else(PoisonError::into_inner) = Some(client);
@@ -289,7 +289,7 @@ impl PrService {
     /// Runs `call` with the service's client on a thread of its own and a runtime of its own, so a front end's UI
     /// thread never waits on GitHub. The receiver gives the result; it errs when the thread could not start. `None`
     /// when there is no client (no token).
-    pub fn run<T, F, Fut>(&self, call: F) -> Option<tokio::sync::oneshot::Receiver<T>>
+    pub(super) fn run<T, F, Fut>(&self, call: F) -> Option<tokio::sync::oneshot::Receiver<T>>
     where
         T: Send + 'static,
         F: FnOnce(Client) -> Fut + Send + 'static,

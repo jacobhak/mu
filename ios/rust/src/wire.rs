@@ -10,18 +10,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus, Timing};
+use mu_base::events::{AgentEvent, Command, StatusSnapshot, SubagentStatus};
 use mu_base::message::{Image, UserInput};
 use mu_base::models::Thinking;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest, ApprovalScope, PermissionMode};
-use mu_base::request::{RequestUpdate, RequestWatch};
+use mu_base::request::RequestUpdate;
 use mu_base::wire::stream::{Direction, ReadFrame, WireReader, WireWriter};
 use mu_base::wire::{
     AgentLine, CODEC_V1, CONTEXT_LIMIT_WIRE, ClientLine, Decoded, History, MIN_WIRE, RECEIPT_WIRE, REQUEST_WIRE,
     Role as WireRole, SNAPSHOT_PAGE, SNAPSHOT_WIRE, SnapshotPage, WIRE, WireCommand, WireEvent, decode_line,
     hello_range, negotiate_codec, negotiate_wire, to_line,
 };
+use mu_front::agent_view::{ABORT_NOTICE, AgentView, Effect, Retention, TimingRowKind};
 use mu_front::block::parts::skill_call;
+use mu_front::block::{Block, CallState, Entry, NoticeTone};
 use mu_front::host::schedule::{self, Request as ScheduleRequest, Row as ScheduleRow};
 use mu_front::host::sessions::{Spend, SubagentRef, TREE_COST, TreeArgs};
 use mu_front::host::work_inspection::{CHILD_TRANSCRIPT, CHILD_TRANSCRIPT_WIRE, ChildArgs};
@@ -33,7 +35,7 @@ use zeroize::Zeroizing;
 use crate::branch::{Branch, Reply as BranchReply, RewindChoice};
 use crate::live_host::{AttachedCall, AttachedRequests};
 use crate::terminal;
-use crate::tools::{Call, ToolRun, ToolStatus};
+use crate::tools::ToolRun;
 use crate::{Approval, Row, SecretPrompt, Snapshot, TranscriptImage};
 
 mod requests;
@@ -170,15 +172,13 @@ impl Retry {
 const WRITE_WAIT: Duration = Duration::from_secs(30);
 const SPEND_POLL: Duration = Duration::from_secs(3);
 const MAX_ROWS: usize = 5000;
-/// Calls whose arguments are kept while they run.
-const MAX_OPEN_CALLS: usize = 256;
 const MAX_ROW_BYTES: usize = 256 << 10;
+const WINDOW_CAP_BYTES: usize = 2 << 20;
 pub const MAX_PROMPT_BYTES: usize = 64 << 10;
 const MAX_PASTE_RANGES: usize = 1024;
 // A single draft must fit back through MAX_FRAME on take-back, including its envelope and image blob references.
 const PASTE_FRAME_OVERHEAD: usize = 512;
 const PASTE_FRAME_ERROR: &str = "message won't fit the 4 MiB connection limit; split the paste or remove attachments";
-const TRANSCRIPT_BYTES: usize = 2 << 20;
 pub(crate) const IMAGE_MAX: usize = 5 << 20;
 /// Every snapshot copies the inline images, so only small ones travel in it, the newest first; the rest are loaded
 /// by hash.
@@ -193,8 +193,6 @@ const JOB_TAIL_BYTES: usize = 16 << 10;
 const MAX_TODO_PHASES: usize = 20;
 const MAX_TODO_TASKS: usize = 50;
 const MAX_QUEUE: usize = 50;
-const OLDER_NOT_SHOWN: &str =
-    "Older history is not shown: this device keeps a bounded transcript. Read it from another client.";
 
 fn validate_prompt_text(text: &str, pasted: &[Range<usize>]) -> Result<(), &'static str> {
     if !pasted.is_empty() && text.len() > MAX_FRAME {
@@ -282,17 +280,17 @@ pub(crate) async fn run_cold(
     let Wait::Done(page) = serving(load, &mut actions, &mut model, &state).await else { return Ok(()) };
     let page = page?;
     model.connected = true;
-    model.cwd = cwd;
-    model.agent_status = Some(StatusSnapshot {
+    model.view.set_source_cwd(std::path::Path::new(&cwd));
+    model.view.on_event(AgentEvent::Status(StatusSnapshot {
         session_path: Some(path),
         title: Some(title).filter(|t| !t.is_empty()),
         ..Default::default()
-    });
-    model.earlier = page.earlier;
+    }));
+    model.view.set_earlier(page.earlier);
     for e in page.events {
         model.event(e);
     }
-    model.open = false;
+    model.view.finish_block();
     model.ready = true;
     model.publish(&state);
     while let Some(action) = actions.recv().await {
@@ -470,7 +468,6 @@ where
         }
     };
     model.finish(result.as_ref().err().map(|e| format!("{e:#}")), &state);
-    model.publish(&state);
     result
 }
 
@@ -513,7 +510,7 @@ async fn drive(
             let token = host["process_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
             model.hello(wire, token);
             if let Some(cwd) = host["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
-                model.cwd = cwd.to_owned();
+                model.view.set_source_cwd(std::path::Path::new(cwd));
             }
             use_deflate
         }
@@ -593,7 +590,7 @@ async fn drive(
                 }
             }
             _ = spend_tick.tick(), if model.has_running_subagent() && model.spend_request.is_none() => {
-                model.spend_dirty = true;
+                model.view.spend.again = true;
                 if let Some(line) = model.request_spend() {
                     send(&mut writer, &line).await.map_err(Failure::Lost)?;
                 }
@@ -688,53 +685,9 @@ enum Link {
     Paused,
 }
 
-enum OpenCall {
-    Preparing { call: Call, json: mu_front::partial_json::Partial, room: usize },
-    Running(Call),
-}
-
-/// The calls whose rows hold back their output, by token (call ids repeat across turns), and the bytes they take
-/// of the transcript's budget.
-#[derive(Default)]
-struct DeferredCalls {
-    calls: BTreeMap<String, Call>,
-    bytes: usize,
-}
-
-impl DeferredCalls {
-    fn weight(token: &str, call: &Call) -> usize {
-        token.len() + call.name.len() + call.args.to_string().len()
-    }
-
-    fn weigh(&self, token: &str) -> usize {
-        self.calls.get(token).map_or(0, |call| Self::weight(token, call))
-    }
-
-    fn insert(&mut self, token: String, call: Call) {
-        self.remove(&token);
-        self.bytes += Self::weight(&token, &call);
-        self.calls.insert(token, call);
-    }
-
-    fn remove(&mut self, token: &str) -> Option<Call> {
-        let call = self.calls.remove(token)?;
-        self.bytes -= Self::weight(token, &call);
-        Some(call)
-    }
-
-    fn append(&mut self, other: Self) {
-        for (token, call) in other.calls {
-            self.insert(token, call);
-        }
-    }
-
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
-
 #[derive(Default)]
 struct Model {
+    view: AgentView,
     /// Stands for this client across connections.
     client: String,
     connection_generation: u64,
@@ -752,30 +705,16 @@ struct Model {
     schedule_request: Option<(u64, ScheduleReply)>,
     child_request: Option<(u64, oneshot::Sender<Result<Value, String>>)>,
     spend_request: Option<u64>,
-    spend_dirty: bool,
     spend_unsupported: bool,
     spend_retries: u8,
-    subagent_cost: f64,
-    child_costs: BTreeMap<PathBuf, f64>,
     attached: AttachedRequests,
     /// Requests answered on a connection that dropped; whether the answer arrived is not known.
     dropped_answers: BTreeSet<u64>,
-    rows: Vec<Row>,
-    /// The last assistant or thinking row is still receiving chunks.
-    open: bool,
-    /// Calls that have started and not ended, for their results.
-    calls: BTreeMap<String, OpenCall>,
-    /// Live events of calls with no row here, which an older snapshot page may still hold as running.
-    missed: BTreeMap<String, Vec<AgentEvent>>,
     connected: bool,
     control: bool,
     ready: bool,
     /// When this connection caught up.
     ready_since: Option<tokio::time::Instant>,
-    running: bool,
-    turn_started_ms: Option<i64>,
-    compacting: bool,
-    bytes: usize,
     ended: Option<String>,
     note: Option<String>,
     /// An older host admits one controller and refused this client: the explanation shown instead of the status.
@@ -783,7 +722,6 @@ struct Model {
     offered: BTreeMap<u64, Offer>,
     /// Asks and reviews, answered through `Action::Respond`.
     requests: BTreeMap<u64, Offered>,
-    queue: Vec<String>,
     discard_pops: usize,
     take_pending: bool,
     last_take: u64,
@@ -792,11 +730,6 @@ struct Model {
     accepted_draft: Option<u64>,
     restored_drafts: Vec<crate::RestoredDraft>,
     last_draft: u64,
-    cwd: String,
-    jobs: Vec<SubagentStatus>,
-    /// The newest lines of output of each running bash job, by name, oldest first.
-    job_tail: BTreeMap<String, Vec<String>>,
-    todo: Vec<mu_base::todo::Phase>,
     /// Approvals and requests this client has answered and the agent has not yet confirmed.
     answering: BTreeSet<u64>,
     /// Messages sent and not yet receipted.
@@ -806,41 +739,38 @@ struct Model {
     session_row: Option<crate::membership::SessionRow>,
     /// Reading stored history: there is no agent.
     cold: bool,
-    /// The newest status the agent sent: model, thinking level and session file.
-    agent_status: Option<StatusSnapshot>,
     branch: Branch,
-    permissions: Option<PermissionMode>,
-    /// The stored conversation goes on before the first row, up to this session entry.
-    earlier: Option<String>,
-    deferred_calls: DeferredCalls,
     history_preview: Option<String>,
-    /// The last turn failed or was aborted and nothing has run since.
-    failed: bool,
-    request_watch: RequestWatch,
-    /// First row of this HTTP attempt; older rows survive a request restart.
-    attempt_start: Option<usize>,
     terminal: terminal::Pane,
 }
 
 impl Model {
     fn new() -> Self {
-        Self { client: uuid::Uuid::new_v4().to_string(), ..Self::default() }
+        let view = AgentView::new(true, false)
+            .with_retention(Retention::Window { cap: WINDOW_CAP_BYTES })
+            .with_block_window(MAX_ROWS, MAX_ROW_BYTES)
+            .with_wire_timing();
+        Self { view, client: uuid::Uuid::new_v4().to_string(), ..Self::default() }
     }
 
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&mut self) -> Snapshot {
+        self.view.refresh_call_args();
+        self.view.limit_inline_images(INLINE_IMAGES_MAX);
+        self.view.take_changes();
         let approval = self.offered.iter().find(|(id, _)| !self.answering.contains(id)).map(|(id, o)| Approval {
             id: *id,
             text: o.text.clone(),
             secret: o.secret.clone(),
         });
         let request = self.requests.iter().find(|(id, _)| !self.answering.contains(id)).map(|(_, o)| o.view.clone());
-        let status = self.agent_status.as_ref();
-        let mut rows = self.rows.clone();
-        let active: BTreeMap<_, _> = self.jobs.iter().filter(|j| j.state.is_active()).map(|j| (&j.name, j)).collect();
+        let status = self.view.status_snapshot();
+        let mut rows = self.transcript_rows();
+        let jobs = if self.ended.is_none() { self.view.jobs.as_slice() } else { &[] };
+        let active: BTreeMap<_, _> = jobs.iter().filter(|j| j.state.is_active()).map(|j| (&j.name, j)).collect();
         for run in rows.iter_mut().filter_map(|row| row.tool.as_mut()) {
             // A requested task name is not necessarily the job ID assigned by the host.
             if run.activity == "delegate" {
-                let mut jobs = self.jobs.iter().filter(|j| j.call.as_deref() == Some(&run.id));
+                let mut jobs = jobs.iter().filter(|j| j.call.as_deref() == Some(&run.id));
                 if let Some(job) = jobs.next()
                     && jobs.next().is_none()
                 {
@@ -854,6 +784,10 @@ impl Model {
                     job.started.duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| d.as_millis().try_into().ok());
             }
         }
+        let history_preview = self.history_preview.clone().filter(|_| {
+            self.view.earlier().is_some()
+                && !rows.iter().any(|r| matches!(r.role.as_str(), "user" | "assistant") && !r.text.trim().is_empty())
+        });
         Snapshot {
             connection_generation: self.connection_generation,
             rows,
@@ -863,11 +797,11 @@ impl Model {
             status: self.status(),
             control: self.control,
             ready: self.ready,
-            running: self.running,
-            turn_started_ms: self.turn_started_ms.filter(|_| self.running),
-            compacting: self.compacting,
+            running: self.ready && self.view.running,
+            turn_started_ms: self.view.turn_started_ms().filter(|_| self.ready && self.view.running),
+            compacting: self.ready && self.view.compacting,
             sending: self.ready && (!self.inflight.is_empty() || !self.answering.is_empty()),
-            queue: self.queue.clone(),
+            queue: if self.ended.is_none() { self.queue_rows() } else { Vec::new() },
             request,
             jobs: self.job_lines(),
             model: status.map(|s| s.model_name.clone()).unwrap_or_default(),
@@ -875,9 +809,14 @@ impl Model {
             reasoning: status.is_some_and(|s| s.reasoning),
             thinking: status.map(|s| s.thinking.clone()).unwrap_or_default(),
             persistent: status.is_some_and(|s| s.persistent),
-            permissions: self.permissions.map(|m| m.as_str().to_owned()).unwrap_or_default(),
+            permissions: self
+                .view
+                .reported_permissions()
+                .filter(|_| !self.cold)
+                .map(|m| m.as_str().to_owned())
+                .unwrap_or_default(),
             mode: status.and_then(|s| s.mode.as_deref()).map(|m| plain(m, 60)).unwrap_or_default(),
-            can_retry: self.failed && !self.running && self.ready && self.control,
+            can_retry: self.view.failed() && !self.view.running && self.ready && self.control,
             request_active: self.request_active(),
             session_path: status.and_then(|s| s.session_path.clone()).unwrap_or_default(),
             session_id: status
@@ -886,11 +825,11 @@ impl Model {
                 .map(mu_base::live::id_of)
                 .unwrap_or_default(),
             title: status.and_then(|s| s.title.clone()).unwrap_or_default(),
-            cwd: self.cwd.clone(),
+            cwd: self.view.source_cwd(None).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             context_tokens: status.and_then(|s| s.context_tokens),
             context_window: status.map_or(0, |s| s.context_window),
             cost: status.map_or(0.0, |s| s.cost),
-            subagent_cost: self.subagent_cost,
+            subagent_cost: self.view.subagent_cost,
             pr_links: status.into_iter().flat_map(|s| &s.pr_links).map(crate::PrLinkRow::from).collect(),
             session_row: self.session_row.clone().filter(|row| {
                 status
@@ -901,34 +840,57 @@ impl Model {
             can_take_queued: self.ready
                 && self.control
                 && self.wire >= 45
-                && !self.queue.is_empty()
+                && self.queue_len() > 0
                 && !self.take_pending
                 && self.discard_pops == 0,
             restored_drafts: self.restored_drafts.clone(),
-            earlier: self.earlier.clone(),
-            history_preview: self.history_preview.clone().filter(|_| {
-                self.earlier.is_some()
-                    && !self
-                        .rows
-                        .iter()
-                        .any(|r| matches!(r.role.as_str(), "user" | "assistant") && !r.text.trim().is_empty())
-            }),
+            earlier: self.view.earlier().map(str::to_owned),
+            history_preview,
             job_details: self.job_details(),
             todo: self.todo_view(),
             terminal: self.terminal.state(self.terminal_live()),
         }
     }
 
-    fn request_active(&self) -> bool {
-        self.ready
-            && self.running
-            && self.wire >= REQUEST_WIRE
-            && self.request_watch.trace.as_ref().is_some_and(|t| t.live())
+    fn transcript_rows(&self) -> Vec<Row> {
+        let mut rows: Vec<_> = self.view.entries().iter().filter_map(|entry| row(&self.view, entry)).collect();
+        if let Some(thinking) = self.view.stream.live_thinking().and_then(|t| t.md) {
+            let mut row = Row::text("thinking", thinking.src);
+            row.started_ms = self.view.thinking_started_ms(None);
+            rows.push(row);
+        }
+        if let Some(Block::Prose { md, .. }) = self.view.stream.live_prose() {
+            let mut row = Row::text("assistant", md.src);
+            row.source_cwd = self.view.source_cwd(None).map(|p| p.to_string_lossy().into_owned());
+            rows.push(row);
+        }
+        rows
     }
 
-    fn clear_request_trace(&mut self) {
-        self.request_watch.trace = None;
-        self.attempt_start = None;
+    fn queue_len(&self) -> usize {
+        (self.view.queued.steer.len() + self.view.queued.follow_up.len()).min(MAX_QUEUE)
+    }
+
+    fn queue_rows(&self) -> Vec<String> {
+        let line = |i: &UserInput| match i.images.len() {
+            0 => plain(&i.text, 200),
+            n => format!("{} [+{n} image(s)]", plain(&i.text, 200)),
+        };
+        let queue = &self.view.queued;
+        queue
+            .steer
+            .iter()
+            .map(|i| format!("Steer: {}", line(i)))
+            .chain(queue.follow_up.iter().map(|i| format!("After turn: {}", line(i))))
+            .take(MAX_QUEUE)
+            .collect()
+    }
+
+    fn request_active(&self) -> bool {
+        self.ready
+            && self.view.running
+            && self.wire >= REQUEST_WIRE
+            && self.view.request.trace.as_ref().is_some_and(|t| t.live())
     }
 
     fn terminal_live(&self) -> terminal::Live {
@@ -946,21 +908,20 @@ impl Model {
         if self.control {
             return;
         }
-        for (id, call) in &self.calls {
-            if let OpenCall::Running(call) = call
-                && call.name == "bash"
-                && call.args["pty"].as_bool() == Some(true)
-                && let Some(run) = self.tool_index(id).and_then(|i| self.rows[i].tool.as_ref())
-            {
-                self.terminal.watch(id, clip(&run.title, 200), &run.output);
+        for (entry, call) in self.view.open_calls() {
+            if call.state == CallState::Running && call.name == "bash" && call.args["pty"].as_bool() == Some(true) {
+                let run = ToolRun::from_call(call, self.view.call_skipped(entry.id));
+                self.terminal.watch(&call.id, clip(&run.title, 200), &run.output);
             }
         }
     }
 
     fn todo_view(&self) -> Vec<crate::TodoPhase> {
         use mu_base::todo::Status;
-        self.todo
+        self.view
+            .todo
             .iter()
+            .filter(|_| self.ended.is_none())
             .take(MAX_TODO_PHASES)
             .map(|p| crate::TodoPhase {
                 name: plain(&p.name, 80),
@@ -993,18 +954,20 @@ impl Model {
     }
 
     fn job_details(&self) -> Vec<crate::JobDetail> {
-        Self::visible_jobs(&self.jobs)
+        Self::visible_jobs(&self.view.jobs)
             .into_iter()
+            .filter(|_| self.ended.is_none())
             .map(|j| {
                 let bash = j.kind == mu_base::events::JobKind::Bash;
-                let tail = self.job_tail.get(&j.name).filter(|t| !t.is_empty());
+                let tail = self.job_tail(&j.name);
                 // Before the first output, a bash job's last line is its shortened command.
                 let preview =
                     bash && (j.last == j.task || j.last.strip_suffix('…').is_some_and(|s| j.task.starts_with(s)));
-                let output = tail.and_then(|t| t.last()).or_else(|| (!preview).then_some(&j.last));
+                let output = tail.last().map(String::as_str).or_else(|| (!preview).then_some(j.last.as_str()));
+                let output = output.map(|line| plain(line, 240)).unwrap_or_default();
                 let since_epoch = j.started.duration_since(std::time::UNIX_EPOCH).ok();
                 crate::JobDetail {
-                    tail: tail.cloned().unwrap_or_default(),
+                    tail,
                     result: j.result_line.as_deref().map(|r| plain(r, 240)).unwrap_or_default(),
                     name: plain(&j.name, 60),
                     kind: if bash { "bash".into() } else { plain(&j.agent, 40) },
@@ -1017,7 +980,7 @@ impl Model {
                     }
                     .into(),
                     task: plain(&j.task, 240),
-                    output: output.map(|line| plain(line, 240)).unwrap_or_default(),
+                    output,
                     note: j.note.as_deref().map(|n| plain(n, 80)).unwrap_or_default(),
                     model: j.model.as_deref().map(|m| plain(m, 240)).unwrap_or_default(),
                     ports: j.ports.clone(),
@@ -1029,28 +992,40 @@ impl Model {
                         .and_then(|end| end.duration_since(j.started).ok())
                         .and_then(|d| d.as_millis().try_into().ok()),
                     cost: (!bash)
-                        .then(|| j.session.as_ref().and_then(|p| self.child_costs.get(p).copied()).filter(|c| *c > 0.0))
+                        .then(|| {
+                            j.session.as_ref().and_then(|p| self.view.child_costs.get(p).copied()).filter(|c| *c > 0.0)
+                        })
                         .flatten(),
                 }
             })
             .collect()
     }
 
+    fn job_tail(&self, name: &str) -> Vec<String> {
+        let Some(tail) = self.view.job_out.get(name) else {
+            return Vec::new();
+        };
+        let from = tail.ceil_char_boundary(tail.len().saturating_sub(JOB_TAIL_BYTES));
+        tail[from..].lines().filter(|l| !l.trim().is_empty()).map(|l| plain(l, 200)).collect()
+    }
+
     fn job_lines(&self) -> Vec<String> {
-        self.jobs
+        self.view
+            .jobs
             .iter()
-            .filter(|j| j.state.is_active())
+            .filter(|j| self.ended.is_none() && j.state.is_active())
             .take(MAX_JOBS)
             .map(|j| {
                 let kind = if j.kind == mu_base::events::JobKind::Bash { "bash".into() } else { plain(&j.agent, 40) };
-                let detail = self.job_tail.get(&j.name).and_then(|t| t.last()).unwrap_or(&j.last);
+                let tail = self.job_tail(&j.name);
+                let detail = tail.last().unwrap_or(&j.last);
                 let detail = if detail.is_empty() { &j.task } else { detail };
                 format!("{kind} {}: {}", plain(&j.name, 60), plain(detail, 160))
             })
             .collect()
     }
 
-    fn publish(&self, state: &watch::Sender<Snapshot>) {
+    fn publish(&mut self, state: &watch::Sender<Snapshot>) {
         if self.ready || self.ended.is_some() {
             state.send_replace(self.snapshot());
             return;
@@ -1091,81 +1066,50 @@ impl Model {
     /// A new connection starts; what the last one showed stays readable until this one has caught up.
     fn begin_connection(&mut self) {
         self.connection_generation += 1;
-        self.clear_request_trace();
+        self.view.clear_conversation();
+        self.view.catching_up = true;
         self.connected = false;
         self.ready = false;
         self.ready_since = None;
         self.control = false;
-        self.running = false;
-        self.turn_started_ms = None;
-        self.compacting = false;
-        self.open = false;
-        self.calls.clear();
-        self.deferred_calls.clear();
-        self.missed.clear();
         self.received_snapshot = false;
-        self.earlier = None;
         self.history_preview = None;
-        self.rows.clear();
-        self.bytes = 0;
-        self.queue.clear();
-        self.jobs.clear();
-        self.job_tail.clear();
-        self.todo.clear();
         self.offered.clear();
         self.requests.clear();
         self.answering.clear();
-        self.agent_status = None;
         self.session_row = None;
-        self.permissions = None;
-        self.failed = false;
         self.token = None;
         self.spend_request = None;
-        self.spend_dirty = false;
         self.spend_unsupported = false;
         self.spend_retries = 0;
-        self.subagent_cost = 0.0;
-        self.child_costs.clear();
     }
 
     fn hello(&mut self, wire: u32, token: Option<String>) {
         self.wire = wire;
         self.token = token;
         self.was_connected = true;
+        // Snapshot attachments do not subscribe to the desktop's ToolStored notices.
+        self.view.on_event(AgentEvent::ConnectionWire(0));
     }
 
     /// The connection is gone. Requests cannot be answered any more and are shown again only if the agent still
     /// has them; messages without a receipt wait for the next connection to decide.
     fn connection_lost(&mut self) {
-        self.clear_request_trace();
+        self.view.clear_conversation();
         self.branch.disconnect();
         self.page_request = None;
         self.schedule_request = None;
         self.child_request = None;
         self.spend_request = None;
-        self.spend_dirty = true;
         self.spend_unsupported = false;
         self.spend_retries = 0;
         self.attached.clear();
-        self.rows.clear();
-        self.bytes = 0;
         self.dropped_answers.extend(std::mem::take(&mut self.answering));
         self.connected = false;
         self.ready = false;
         self.control = false;
-        self.running = false;
-        self.turn_started_ms = None;
-        self.compacting = false;
-        self.open = false;
-        self.calls.clear();
-        self.deferred_calls.clear();
-        self.missed.clear();
         self.offered.clear();
         self.requests.clear();
-        self.queue.clear();
-        self.jobs.clear();
-        self.job_tail.clear();
-        self.todo.clear();
         self.discard_pops = 0;
         self.terminal.connection_lost();
         if std::mem::take(&mut self.take_pending) {
@@ -1183,10 +1127,10 @@ impl Model {
     /// The new connection has everything the agent sent. Decide the fate of each message without a receipt.
     fn caught_up(&mut self) -> Vec<ClientLine> {
         self.ready = true;
-        self.spend_dirty = true;
+        self.view.spend.again = true;
+        self.view.on_event(AgentEvent::Replay(false));
         self.ready_since.get_or_insert_with(tokio::time::Instant::now);
         self.link = Link::Live;
-        self.bytes = self.rows.iter().map(Row::weight).sum();
         for id in std::mem::take(&mut self.dropped_answers) {
             if !self.offered.contains_key(&id) && !self.requests.contains_key(&id) {
                 self.row(
@@ -1198,10 +1142,10 @@ impl Model {
                 );
             }
         }
-        let rows = &self.rows;
+        let view = &self.view;
         self.terminal.caught_up(|id| {
-            let run = rows.iter().rev().find_map(|r| r.tool.as_ref().filter(|t| t.id == id))?;
-            Some((run.status == ToolStatus::Running, run.output.clone()))
+            let run = terminal_seed(view, id)?;
+            Some((run.status == crate::tools::ToolStatus::Running, run.output))
         });
         self.watch_terminals();
         let same_process = self.token.is_some() && self.token == self.caught_up_token;
@@ -1247,7 +1191,7 @@ impl Model {
             "reading".into()
         } else if !self.control {
             "observing".into()
-        } else if self.running {
+        } else if self.view.running {
             "working".into()
         } else {
             "idle".into()
@@ -1262,16 +1206,9 @@ impl Model {
     }
 
     fn row(&mut self, role: &str, text: impl Into<String>) {
-        self.open = false;
-        let mut text = text.into();
-        truncate(&mut text);
-        let mut row = Row::text(role, text);
-        if role == "assistant" && self.cwd.starts_with('/') {
-            row.source_cwd = Some(self.cwd.clone());
-        }
-        self.bytes += row.weight();
-        self.rows.push(row);
-        self.trim();
+        debug_assert_eq!(role, "notice");
+        self.view.finish_block();
+        self.view.local(Block::Notice { text: text.into(), tone: NoticeTone::Info });
     }
 
     fn restore_draft(&mut self, input: UserInput) {
@@ -1293,153 +1230,6 @@ impl Model {
         });
     }
 
-    fn user_row(&mut self, text: String, images: Vec<Image>) {
-        self.row("user", text);
-        if !images.is_empty()
-            && let Some(row) = self.rows.last_mut()
-        {
-            self.bytes -= row.weight();
-            row.images = images.into_iter().take(MAX_ROW_IMAGES).map(transcript_image).collect();
-            self.bytes += row.weight();
-            self.trim_images();
-            self.trim();
-        }
-    }
-
-    fn trim_images(&mut self) {
-        let mut held = 0;
-        for image in self.rows.iter_mut().rev().flat_map(|row| row.images.iter_mut().rev()) {
-            held += image.data.len();
-            if held > INLINE_IMAGES_MAX {
-                image.data = Vec::new();
-            }
-        }
-    }
-
-    fn tool_row(&mut self, run: ToolRun) {
-        self.open = false;
-        let mut row = Row::text("tool", run.line());
-        row.tool = Some(run);
-        self.bytes += row.weight();
-        self.rows.push(row);
-        self.trim();
-    }
-
-    fn tool_index(&self, id: &str) -> Option<usize> {
-        self.rows.iter().rposition(|r| r.tool.as_ref().is_some_and(|t| t.id == id))
-    }
-
-    /// Changes the row of the call `id`, if the transcript still has it; the newest rows are the likely ones.
-    fn tool_update(&mut self, id: &str, change: impl FnOnce(&mut ToolRun)) -> bool {
-        let Some(i) = self.tool_index(id) else {
-            return false;
-        };
-        self.change_row(i, change);
-        true
-    }
-
-    fn change_row(&mut self, i: usize, change: impl FnOnce(&mut ToolRun)) {
-        let row = &mut self.rows[i];
-        self.bytes -= row.weight();
-        if let Some(run) = row.tool.as_mut() {
-            change(run);
-            row.text = run.line();
-        }
-        self.bytes += row.weight();
-        self.trim();
-    }
-
-    fn tool_result(&mut self, id: &str, token: &str, output: &mu_base::tool::ToolOutput) {
-        let waits = |r: &Row| r.tool.as_ref().is_some_and(|t| t.id == id && t.deferred.as_deref() == Some(token));
-        if self.ready
-            && let Some(i) = self.rows.iter().position(waits)
-            && let Some(call) = self.deferred_calls.remove(token)
-        {
-            self.change_row(i, |run| run.finish(&call, output));
-        }
-    }
-
-    fn timing_row(&mut self, role: &str, text: &str, started_ms: i64, duration_ms: u64) {
-        self.row(role, text);
-        if let Some(row) = self.rows.last_mut() {
-            row.started_ms = Some(started_ms);
-            row.duration_ms = Some(duration_ms);
-        }
-    }
-
-    fn timing(&mut self, timing: Timing) {
-        match timing {
-            Timing::Turn { started_ms, duration_ms } => {
-                if let Some(duration_ms) = duration_ms {
-                    self.turn_started_ms = None;
-                    self.timing_row("timing", "Turn", started_ms, duration_ms);
-                } else {
-                    self.turn_started_ms = Some(started_ms);
-                }
-            }
-            Timing::Tool { ref id, started_ms, duration_ms } => {
-                let index = self.tool_index(id);
-                if let Some(i) = index {
-                    self.rows[i].started_ms = Some(started_ms);
-                    self.rows[i].duration_ms = duration_ms;
-                }
-                // An older page can replace the fallback ToolEnd row, so replay its timing too.
-                if index.is_none() || self.missed.contains_key(id) {
-                    self.miss(id.clone(), AgentEvent::Timing(timing));
-                }
-            }
-            Timing::Job { name, started_ms, duration_ms } => {
-                self.timing_row("jobTiming", &name, started_ms, duration_ms)
-            }
-        }
-    }
-
-    fn trim(&mut self) {
-        let mut drop = 0;
-        while self.rows.len() - drop > MAX_ROWS || self.bytes + self.deferred_calls.bytes > TRANSCRIPT_BYTES {
-            self.bytes -= self.rows[drop].weight();
-            if let Some(token) = self.rows[drop].tool.as_ref().and_then(|t| t.deferred.as_deref()) {
-                self.deferred_calls.remove(token);
-            }
-            drop += 1;
-        }
-        self.attempt_start = self.attempt_start.map(|start| start.saturating_sub(drop));
-        for row in self.rows.drain(..drop) {
-            if let Some(run) = row.tool {
-                self.calls.remove(&run.id);
-            }
-        }
-    }
-
-    fn text(&mut self, role: &str, chunk: &str) {
-        if self.open
-            && let Some(last) = self.rows.last_mut()
-            && last.role == role
-        {
-            if last.text.len() <= MAX_ROW_BYTES {
-                self.bytes -= last.text.len();
-                last.text.push_str(chunk);
-                truncate(&mut last.text);
-                self.bytes += last.text.len();
-                self.trim();
-            }
-            return;
-        }
-        if role == "thinking" && chunk.trim().is_empty() {
-            return;
-        }
-        self.row(role, chunk);
-        self.open = true;
-        if role == "thinking"
-            && let Some(row) = self.rows.last_mut()
-        {
-            row.started_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .and_then(|d| d.as_millis().try_into().ok());
-        }
-    }
-
     fn skipped_oversized(&mut self) {
         self.row("notice", "skipped an oversized line from the agent");
     }
@@ -1449,40 +1239,32 @@ impl Model {
     }
 
     fn finish(&mut self, error: Option<String>, state: &watch::Sender<Snapshot>) {
-        self.clear_request_trace();
+        let previous = if self.ready { None } else { Some(state.borrow().rows.clone()) };
+        if previous.is_some() {
+            self.view.clear_conversation();
+        }
         self.branch.disconnect();
         self.ended = Some(error.unwrap_or_else(|| "session ended".into()));
-        if !self.ready {
-            self.rows.clone_from(&state.borrow().rows);
-            self.bytes = self.rows.iter().map(Row::weight).sum();
-            self.agent_status = None;
-            self.permissions = None;
-        }
-        self.earlier = None;
-        self.missed.clear();
+        self.view.give_up_earlier();
         self.page_request = None;
         self.schedule_request = None;
         self.child_request = None;
         self.spend_request = None;
-        self.spend_dirty = true;
-        self.spend_unsupported = false;
-        self.spend_retries = 0;
         self.attached.clear();
         self.link = Link::Live;
         self.ready = false;
         self.control = false;
-        self.running = false;
-        self.compacting = false;
-        self.open = false;
         self.offered.clear();
         self.requests.clear();
         self.answering.clear();
-        self.queue.clear();
-        self.jobs.clear();
-        self.job_tail.clear();
-        self.todo.clear();
         self.terminal.ended_all("The session ended");
         self.uncertain();
+        let mut snapshot = self.snapshot();
+        if let Some(mut rows) = previous {
+            rows.append(&mut snapshot.rows);
+            snapshot.rows = rows;
+        }
+        state.send_replace(snapshot);
     }
 
     fn action(&mut self, action: Action) -> Vec<ClientLine> {
@@ -1506,7 +1288,7 @@ impl Model {
                     || !self.control
                     || self.take_pending
                     || self.discard_pops > 0
-                    || self.queue.is_empty()
+                    || self.queue_len() == 0
                 {
                     Err("No queued message can be taken back now".into())
                 } else {
@@ -1532,9 +1314,9 @@ impl Model {
             Action::SessionCommand { command, reply } => {
                 let result = if !self.ready || !self.control {
                     Err("Not in control of a connected session".into())
-                } else if matches!(command, Command::SetCwd(_)) && (self.running || self.compacting) {
+                } else if matches!(command, Command::SetCwd(_)) && (self.view.running || self.view.compacting) {
                     Err("Finish or interrupt the running turn before changing directory".into())
-                } else if matches!(command, Command::Handoff) && (self.running || self.compacting) {
+                } else if matches!(command, Command::Handoff) && (self.view.running || self.view.compacting) {
                     Err("Finish or interrupt the running turn before handing off".into())
                 } else if matches!(command, Command::Handoff) && self.wire < mu_base::wire::HANDOFF_WIRE {
                     Err("Update and restart the host agent to use /handoff --local".into())
@@ -1564,7 +1346,7 @@ impl Model {
                 } else if self.wire < REQUEST_WIRE {
                     Err("Update and restart the host agent to see request diagnostics".into())
                 } else {
-                    let report = self.request_watch.report(Instant::now());
+                    let report = self.view.request.report(Instant::now());
                     self.row("notice", report);
                     Ok(())
                 };
@@ -1581,7 +1363,7 @@ impl Model {
             Action::SetThinking(level) => self.control_command(Command::SetThinking(level)),
             Action::SetPermissions(mode) => self.control_command(Command::SetPermissionMode(mode)),
             Action::ShowPermissions => {
-                let mode = self.permissions.map_or("not reported yet", PermissionMode::as_str);
+                let mode = self.view.reported_permissions().map_or("not reported yet", PermissionMode::as_str);
                 self.note = Some(format!("permissions: {mode} (ask | edits | yolo)"));
                 None
             }
@@ -1604,17 +1386,18 @@ impl Model {
             }
             Action::Prepend { upto, events, earlier } => {
                 if self.has_earlier(&upto) && !snapshot_token(&upto) {
-                    let mut page = Self::default();
-                    for e in events {
-                        page.event(e);
-                    }
-                    self.prepend(page, earlier);
+                    self.view.prepend(events.into_iter().map(projectable_event).collect(), earlier);
                 }
                 None
             }
             Action::LoadSnapshotPage { upto, reply } => self.request_snapshot(upto, reply),
             Action::ToolResult { id, token, output } => {
-                self.tool_result(&id, &token, &output);
+                if self.ready
+                    && let Some(block) = self.view.deferred_result(&id, &token)
+                    && self.view.install_body(block, &token, &output)
+                {
+                    self.view.set_pinned([block]);
+                }
                 None
             }
             Action::Terminal { op, reply } => return self.terminal_op(op, reply),
@@ -1635,7 +1418,7 @@ impl Model {
     fn branch_ready(&self) -> Result<(), String> {
         if !self.ready || !self.control {
             Err("Not in control of a connected session".into())
-        } else if self.running || self.compacting || !self.inflight.is_empty() {
+        } else if self.view.running || self.view.compacting || !self.inflight.is_empty() {
             Err("Finish or interrupt the running turn first".into())
         } else {
             Ok(())
@@ -1660,7 +1443,7 @@ impl Model {
     }
 
     fn stop_job(&mut self, name: String) -> Option<ClientLine> {
-        if !self.jobs.iter().any(|j| j.name == name && j.state.is_active()) {
+        if !self.view.jobs.iter().any(|j| j.name == name && j.state.is_active()) {
             self.note = Some("that job is not running".into());
             return None;
         }
@@ -1668,7 +1451,7 @@ impl Model {
     }
 
     fn retry(&mut self) -> Option<ClientLine> {
-        if !self.failed || self.running {
+        if !self.view.failed() || self.view.running {
             self.note = Some("nothing to retry: the last turn did not fail or stop".into());
             return None;
         }
@@ -1688,7 +1471,7 @@ impl Model {
         } else if self.child_request.as_ref().is_some_and(|(_, p)| !p.is_closed()) {
             "A child transcript is already being read"
         } else {
-            let mut matching = self.jobs.iter().filter(|j| {
+            let mut matching = self.view.jobs.iter().filter(|j| {
                 j.kind == mu_base::events::JobKind::Subagent
                     && ChildArgs::started_ms(j.started) == Some(started_ms)
                     && plain(&j.name, 60) == name
@@ -1731,13 +1514,13 @@ impl Model {
     }
 
     fn has_earlier(&self, upto: &str) -> bool {
-        self.ready && self.earlier.as_deref() == Some(upto)
+        self.ready && self.view.earlier() == Some(upto)
     }
 
     fn has_running_subagent(&self) -> bool {
         self.ready
             && !self.spend_unsupported
-            && self.jobs.iter().any(|j| {
+            && self.view.jobs.iter().any(|j| {
                 j.kind == mu_base::events::JobKind::Subagent
                     && j.state == mu_base::events::SubagentState::Running
                     && j.session.is_some()
@@ -1745,8 +1528,9 @@ impl Model {
     }
 
     fn spend_args(&self) -> Option<TreeArgs> {
-        let root = self.agent_status.as_ref().and_then(|s| s.session_path.as_deref()).map(PathBuf::from);
+        let root = self.view.status.session_path.as_deref().map(PathBuf::from);
         let children: Vec<_> = self
+            .view
             .jobs
             .iter()
             .filter(|j| j.kind == mu_base::events::JobKind::Subagent)
@@ -1764,11 +1548,11 @@ impl Model {
     }
 
     fn request_spend(&mut self) -> Option<ClientLine> {
-        if !self.ready || self.spend_unsupported || self.spend_request.is_some() || !self.spend_dirty {
+        if !self.ready || self.spend_unsupported || self.spend_request.is_some() || !self.view.spend.again {
             return None;
         }
         let args = self.spend_args()?;
-        self.spend_dirty = false;
+        self.view.spend.again = false;
         self.page_id += 1;
         let id = self.page_id;
         self.spend_request = Some(id);
@@ -1784,10 +1568,10 @@ impl Model {
             Ok(value) => {
                 self.spend_retries = 0;
                 let Ok(spend) = serde_json::from_value::<Spend>(value) else { return false };
-                let costs: BTreeMap<_, _> = spend.costs.into_iter().collect();
-                let changed = self.subagent_cost != spend.total || self.child_costs != costs;
-                self.subagent_cost = spend.total;
-                self.child_costs = costs;
+                let costs = spend.costs.into_iter().collect();
+                let changed = self.view.subagent_cost != spend.total || self.view.child_costs != costs;
+                self.view.subagent_cost = spend.total;
+                self.view.child_costs = costs;
                 changed
             }
             Err(err) => {
@@ -1795,7 +1579,7 @@ impl Model {
                     self.spend_unsupported = true;
                 } else if err.contains("busy") && self.spend_retries < 2 {
                     self.spend_retries += 1;
-                    self.spend_dirty = true;
+                    self.view.spend.again = true;
                 }
                 false
             }
@@ -1826,9 +1610,7 @@ impl Model {
         let result = if self.has_earlier(&pending.upto) {
             result.and_then(|data| {
                 let page: SnapshotPage = serde_json::from_value(data).map_err(|e| e.to_string())?;
-                let mut older = Self::default();
-                older.snapshot_blocks(page.blocks);
-                self.prepend(older, page.earlier);
+                self.view.prepend_snapshot(snapshot_blocks(page.blocks), page.earlier);
                 self.publish(state);
                 Ok(())
             })
@@ -1838,109 +1620,6 @@ impl Model {
         let published = result.is_ok();
         let _ = pending.reply.send(result);
         published
-    }
-
-    fn snapshot_blocks(&mut self, blocks: Vec<Vec<AgentEvent>>) {
-        let live_cwd = self.cwd.clone();
-        for block in blocks {
-            self.open = false;
-            for e in block {
-                self.event(e);
-            }
-        }
-        // A historical cwd can label the page's replies but must not change the live directory.
-        self.open &= self.cwd == live_cwd;
-        self.cwd = live_cwd;
-    }
-
-    /// Keeps a live event of a call that has no row, for the older snapshot page that may hold it.
-    fn miss(&mut self, id: String, event: AgentEvent) {
-        if !self.earlier.as_deref().is_some_and(snapshot_token)
-            || (!self.missed.contains_key(&id) && self.missed.len() >= MAX_OPEN_CALLS)
-        {
-            return;
-        }
-        let events = self.missed.entry(id).or_default();
-        match (events.last_mut(), event) {
-            (Some(AgentEvent::ToolOutput { chunk: held, .. }), AgentEvent::ToolOutput { chunk, .. }) => {
-                held.push_str(&chunk);
-                let cut = held.ceil_char_boundary(held.len().saturating_sub(MAX_ROW_BYTES));
-                held.drain(..cut);
-            }
-            (Some(AgentEvent::ToolCallDelta { json: held, .. }), AgentEvent::ToolCallDelta { json, .. }) => {
-                if held.len() < crate::tools::INPUT_MAX {
-                    held.push_str(&json);
-                }
-            }
-            (_, event) => events.push(event),
-        }
-    }
-
-    /// Puts older rows in front, or says why they cannot fit. A call the page still shows as running is brought up
-    /// to date with what happened to it since the snapshot, and stays one row.
-    fn prepend(&mut self, mut page: Self, earlier: Option<String>) {
-        let running: Vec<String> = page
-            .rows
-            .iter()
-            .filter_map(|r| r.tool.as_ref())
-            .filter(|t| t.status == ToolStatus::Running)
-            .map(|t| t.id.clone())
-            .collect();
-        let mut replaced = BTreeSet::new();
-        for id in running {
-            if let Some(events) = self.missed.remove(&id) {
-                for e in events {
-                    page.event(e);
-                }
-                replaced.insert(id);
-            } else if self.rows.iter().any(|r| r.tool.as_ref().is_some_and(|t| t.id == id)) {
-                // The row here saw the call start again: the page's one is stale.
-                page.calls.remove(&id);
-                page.rows.retain(|r| r.tool.as_ref().is_none_or(|t| t.id != id || t.status != ToolStatus::Running));
-                page.bytes = page.rows.iter().map(Row::weight).sum();
-            }
-        }
-        let stale = |r: &Row| r.tool.as_ref().is_some_and(|t| replaced.contains(&t.id));
-        let (count, bytes, held) = self.rows.iter().filter(|r| stale(r)).fold((0, 0, 0), |(n, b, h), r| {
-            let token = r.tool.as_ref().and_then(|t| t.deferred.as_deref());
-            (n + 1, b + r.weight(), h + token.map_or(0, |t| self.deferred_calls.weigh(t)))
-        });
-        let total = self.bytes + self.deferred_calls.bytes - bytes - held + page.bytes + page.deferred_calls.bytes;
-        if self.rows.len() - count + page.rows.len() >= MAX_ROWS || total > TRANSCRIPT_BYTES {
-            self.earlier = None;
-            self.missed.clear();
-            self.bytes += OLDER_NOT_SHOWN.len();
-            self.rows.insert(0, Row::text("notice", OLDER_NOT_SHOWN));
-            self.attempt_start = self.attempt_start.map(|start| start + 1);
-            return;
-        }
-        let mut i = 0;
-        let mut removed_before_attempt = 0;
-        self.rows.retain(|r| {
-            let keep = !stale(r);
-            if !keep && self.attempt_start.is_some_and(|start| i < start) {
-                removed_before_attempt += 1;
-            }
-            i += 1;
-            if !keep && let Some(token) = r.tool.as_ref().and_then(|t| t.deferred.as_deref()) {
-                self.deferred_calls.remove(token);
-            }
-            keep
-        });
-        self.bytes = self.bytes - bytes + page.bytes;
-        self.attempt_start = self.attempt_start.map(|start| start - removed_before_attempt + page.rows.len());
-        self.rows.splice(0..0, page.rows);
-        self.trim_images();
-        for (id, call) in page.calls {
-            if self.calls.len() < MAX_OPEN_CALLS {
-                self.calls.entry(id).or_insert(call);
-            }
-        }
-        self.deferred_calls.append(page.deferred_calls);
-        self.earlier = earlier;
-        if self.earlier.is_none() {
-            self.missed.clear();
-        }
     }
 
     fn control_command(&mut self, command: Command) -> Option<ClientLine> {
@@ -1953,7 +1632,7 @@ impl Model {
 
     /// The agent refuses a mode switch while a turn runs; say so here instead of dropping it unseen.
     fn mode_command(&mut self, command: Command) -> Option<ClientLine> {
-        if self.running {
+        if self.view.running {
             self.note = Some("not sent: finish or interrupt the running turn before changing mode".into());
             return None;
         }
@@ -1961,7 +1640,7 @@ impl Model {
     }
 
     fn interrupt(&mut self) -> Option<ClientLine> {
-        if !self.running {
+        if !self.view.running {
             self.note = Some("nothing is running".into());
             return None;
         }
@@ -1970,14 +1649,14 @@ impl Model {
     }
 
     fn clear_queue(&mut self) -> Vec<ClientLine> {
-        if self.queue.is_empty() {
+        if self.queue_len() == 0 {
             self.note = Some("the queue is empty".into());
             return Vec::new();
         }
         if self.take_pending || self.discard_pops != 0 {
             return Vec::new();
         }
-        let n = self.queue.len();
+        let n = self.queue_len();
         let lines: Vec<_> = (0..n).filter_map(|_| self.control_command(Command::PopQueue)).collect();
         self.discard_pops = lines.len();
         lines
@@ -2029,7 +1708,7 @@ impl Model {
         self.last_id += 1;
         let id = self.last_id;
         let shown = if text.trim().is_empty() { format!("[{} image(s)]", input.images.len()) } else { text.clone() };
-        let kind = match (self.running, steer) {
+        let kind = match (self.view.running, steer) {
             (false, _) => Kind::Prompt,
             (true, true) => Kind::Steer,
             (true, false) => Kind::FollowUp,
@@ -2105,8 +1784,7 @@ impl Model {
             {
                 let page: SnapshotPage = serde_json::from_value(data).context("reading the transcript snapshot")?;
                 self.history_preview = page.preview.map(|s| plain(&s, 320));
-                self.snapshot_blocks(page.blocks);
-                self.earlier = page.earlier;
+                self.view.append_snapshot(snapshot_blocks(page.blocks), page.earlier);
                 self.received_snapshot = true;
             }
             AgentLine::Pushed { name, data }
@@ -2135,51 +1813,13 @@ impl Model {
         Ok((out, flow))
     }
 
-    fn discard_attempt(&mut self) {
-        let Some(start) = self.attempt_start else { return };
-        let mut i = 0;
-        self.rows.retain(|row| {
-            let in_attempt = i >= start;
-            i += 1;
-            if !in_attempt {
-                return true;
-            }
-            let partial_call =
-                row.tool.as_ref().is_some_and(|t| matches!(self.calls.get(&t.id), Some(OpenCall::Preparing { .. })));
-            let discard = partial_call || matches!(row.role.as_str(), "assistant" | "thinking");
-            if discard {
-                if let Some(t) = &row.tool {
-                    self.calls.remove(&t.id);
-                    self.missed.remove(&t.id);
-                }
-                self.bytes -= row.weight();
-            }
-            !discard
-        });
-        self.attempt_start = Some(self.rows.len());
-        self.open = false;
-    }
-
     fn replace_rewind(&mut self, page: SnapshotPage) {
-        self.clear_request_trace();
         self.branch.invalidate();
         self.page_request = None;
-        self.rows.clear();
-        self.bytes = 0;
-        self.open = false;
-        self.calls.clear();
-        self.deferred_calls.clear();
-        self.missed.clear();
         self.note = None;
-        self.earlier = page.earlier;
         self.history_preview = page.preview.map(|s| plain(&s, 320));
         self.received_snapshot = true;
-        self.snapshot_blocks(page.blocks);
-        self.open = false;
-        self.running = false;
-        self.turn_started_ms = None;
-        self.compacting = false;
-        self.failed = false;
+        self.view.replace_snapshot(snapshot_blocks(page.blocks), page.earlier);
     }
 
     fn receipt(&mut self, id: u64, accepted: bool) {
@@ -2223,15 +1863,11 @@ impl Model {
                     ),
                 ),
             },
-            WireEvent::Answered { id, summary, host, answer, .. } => {
+            WireEvent::Answered { id, approval, summary, host, answer } => {
                 self.offered.remove(&id);
                 self.requests.remove(&id);
                 self.answering.remove(&id);
-                let by = if host.is_empty() { "a client" } else { host.as_str() };
-                self.row(
-                    "notice",
-                    format!("{} answered: {} ({})", clip(by, 60), clip(&answer, 200), clip(&summary, 200)),
-                );
+                self.view.on_event(AgentEvent::Answered { approval, summary, host, answer });
             }
             WireEvent::Ask { id, questions } => match requests::offer_ask(id, questions) {
                 Ok(o) => self.offer_request(id, o),
@@ -2248,11 +1884,8 @@ impl Model {
                 ),
             },
             WireEvent::PtyOpen { id, tool } if self.control && self.wire >= terminal::PTY_WIRE => {
-                let (title, seed) = self
-                    .tool_index(&tool)
-                    .and_then(|i| self.rows[i].tool.as_ref())
-                    .map(|t| (clip(&t.title, 200), t.output.clone()))
-                    .unwrap_or_default();
+                let (title, seed) =
+                    terminal_seed(&self.view, &tool).map(|t| (clip(&t.title, 200), t.output)).unwrap_or_default();
                 out.extend(self.terminal.open(id, tool, title, &seed));
             }
             // Both fall back when the handle is dropped; only the controller may say so.
@@ -2281,41 +1914,51 @@ impl Model {
         self.requests.insert(id, o);
     }
 
-    fn report_permissions(&mut self, mode: PermissionMode) {
-        // Status and PermissionMode can confirm the same change on either side of a /permissions query.
-        if self.permissions.replace(mode) != Some(mode)
-            && self.note.as_deref().is_some_and(|n| n.starts_with("permissions: "))
-        {
-            self.note = None;
-        }
-    }
-
     fn event(&mut self, e: AgentEvent) -> Flow {
         self.event_at(e, Instant::now())
     }
 
     fn event_at(&mut self, e: AgentEvent, now: Instant) -> Flow {
-        self.request_watch.on_event(&e, now);
-        if let Some(compacting) = e.compaction_activity() {
-            self.compacting = compacting;
-        }
-        match e {
-            AgentEvent::Queue(q) => {
-                let line = |i: &UserInput| match i.images.len() {
-                    0 => plain(&i.text, 200),
-                    n => format!("{} [+{n} image(s)]", plain(&i.text, 200)),
-                };
-                self.queue = q
-                    .steer
-                    .iter()
-                    .map(|i| format!("Steer: {}", line(i)))
-                    .chain(q.follow_up.iter().map(|i| format!("After turn: {}", line(i))))
-                    .take(MAX_QUEUE)
-                    .collect();
-                if self.queue.is_empty() {
-                    self.discard_pops = 0;
+        let (old_status, old_mode) = (self.view.status_snapshot(), self.view.reported_permissions());
+        let mut note = None;
+        let mut watch_terminals = false;
+        let mut flow = Flow::Go;
+        match &e {
+            AgentEvent::Queue(q) if q.steer.is_empty() && q.follow_up.is_empty() => self.discard_pops = 0,
+            AgentEvent::Jobs(jobs) if !same_subagents(&self.view.jobs, jobs) => self.view.spend.again = true,
+            AgentEvent::Status(s) => {
+                if old_status.and_then(|old| old.session_path.as_ref()) != s.session_path.as_ref() {
+                    if old_status.is_some() {
+                        self.branch.invalidate();
+                    }
+                    self.view.subagent_cost = 0.0;
+                    self.view.child_costs.clear();
+                    self.spend_request = None;
+                    self.view.spend.again = true;
                 }
             }
+            AgentEvent::ToolStart { .. } => watch_terminals = self.ready,
+            AgentEvent::PtyWaiting { id, waiting } => self.terminal.waiting(id, *waiting),
+            AgentEvent::ToolOutput { id, chunk } => self.terminal.output(id, chunk),
+            AgentEvent::ToolSkipped { id } => self.terminal.ended(id, "The command was skipped"),
+            AgentEvent::ToolEnd { id, .. } => self.terminal.ended(id, "The command finished"),
+            AgentEvent::TurnStart => self.branch.invalidate(),
+            AgentEvent::Role { control, controller } => {
+                if !control {
+                    self.branch.invalidate();
+                    if let Some(c) = controller.as_ref().filter(|_| !self.legacy_busy) {
+                        note = Some(format!("{} controls this session: this device observes", clip(&c.host, 60)));
+                    }
+                }
+                self.control = *control;
+            }
+            AgentEvent::Exit => {
+                note = Some("the agent exited".into());
+                flow = Flow::Done;
+            }
+            _ => {}
+        }
+        let e = match e {
             AgentEvent::QueueTaken { id, input } => {
                 self.take_pending = false;
                 if id > self.received_take {
@@ -2329,251 +1972,39 @@ impl Model {
                         self.note = Some("No queued message was returned; it may already be running".into());
                     }
                 }
+                return flow;
             }
-            AgentEvent::QueuePopped(input) => {
-                if self.discard_pops > 0 {
-                    self.discard_pops -= 1;
-                } else {
+            e => projectable_event(e),
+        };
+        for effect in self.view.on_event_at(e, now) {
+            match effect {
+                Effect::RewindPoints(points) => self.branch.points(points),
+                Effect::Popped(input) if self.discard_pops == 0 => {
                     self.take_pending = false;
                     self.restore_draft(input);
                 }
-            }
-            AgentEvent::QueuedDropped(inputs) => {
-                for input in inputs {
-                    self.restore_draft(input);
-                }
-            }
-            AgentEvent::Cwd(path) => {
-                let cwd = path.to_string_lossy();
-                if self.cwd.as_str() != cwd.as_ref() {
-                    self.open = false;
-                    self.cwd = cwd.into_owned();
-                }
-            }
-            AgentEvent::Jobs(jobs) => {
-                fn subagents(list: &[SubagentStatus]) -> Vec<(&Option<PathBuf>, &mu_base::events::SubagentState)> {
-                    list.iter()
-                        .filter(|j| j.kind == mu_base::events::JobKind::Subagent)
-                        .map(|j| (&j.session, &j.state))
-                        .collect()
-                }
-                if subagents(&self.jobs) != subagents(&jobs) {
-                    self.spend_dirty = true;
-                }
-                // Keep the last output on completion, but not when the agent reuses a job name.
-                let visible = Self::visible_jobs(&jobs);
-                self.job_tail.retain(|name, _| {
-                    visible.iter().any(|j| {
-                        &j.name == name
-                            && self.jobs.iter().find(|old| &old.name == name).is_none_or(|old| old.started == j.started)
-                    })
-                });
-                self.jobs = jobs;
-            }
-            AgentEvent::JobOutput { id, tail } => {
-                let from = tail.ceil_char_boundary(tail.len().saturating_sub(JOB_TAIL_BYTES));
-                let lines = tail[from..].lines().filter(|l| !l.trim().is_empty()).map(|l| plain(l, 200)).collect();
-                if self.job_tail.len() < MAX_JOBS || self.job_tail.contains_key(&id) {
-                    self.job_tail.insert(id, lines);
-                }
-            }
-            AgentEvent::Todo(v) => self.todo = serde_json::from_value(v).unwrap_or_default(),
-            AgentEvent::Earlier { upto } => self.earlier = Some(upto),
-            AgentEvent::RewindPoints(points) => self.branch.points(points),
-            AgentEvent::Status(s) => {
-                if self.agent_status.as_ref().and_then(|old| old.session_path.as_deref()) != s.session_path.as_deref() {
-                    if self.agent_status.is_some() {
-                        self.branch.invalidate();
-                        self.failed = false;
-                    }
-                    self.subagent_cost = 0.0;
-                    self.child_costs.clear();
-                    self.spend_request = None;
-                    self.spend_dirty = true;
-                }
-                self.report_permissions(s.permissions);
-                self.agent_status = Some(s);
-            }
-            AgentEvent::PermissionMode(m) => self.report_permissions(m),
-            AgentEvent::Woken { jobs, notify } => {
-                let why = match (jobs, notify) {
-                    (true, true) => " · a finished job and a message",
-                    (true, false) => " · a finished job",
-                    (false, true) => " · a message",
-                    (false, false) => "",
-                };
-                self.row("woken", format!("Turn started without a prompt{why}"));
-            }
-            AgentEvent::UserPrompt { text, command, images } => {
-                self.failed = false;
-                let shown = command.unwrap_or_else(|| match skill_call(&text) {
-                    Some(call) if call.args.is_empty() => format!("/skill:{}", call.name),
-                    Some(call) => format!("/skill:{} {}", call.name, call.args),
-                    None => text,
-                });
-                self.user_row(shown, images)
-            }
-            AgentEvent::Thinking(t) => self.text("thinking", &crate::tools::strip(&t)),
-            AgentEvent::Text(t) => {
-                self.failed = false;
-                self.text("assistant", &t)
-            }
-            AgentEvent::BlockEnd => self.open = false,
-            AgentEvent::ToolCallStart { id, name, builtin } => {
-                if self.calls.len() < MAX_OPEN_CALLS && id.len() + name.len() <= 1024 {
-                    let call = Call::new(name, builtin, serde_json::Value::Null);
-                    self.tool_row(ToolRun::preparing(id.clone(), &call));
-                    let pending = OpenCall::Preparing { call, json: Default::default(), room: crate::tools::INPUT_MAX };
-                    self.calls.insert(id, pending);
-                }
-            }
-            AgentEvent::ToolCallDelta { id, json: chunk } => {
-                if !self.calls.contains_key(&id) {
-                    self.miss(id.clone(), AgentEvent::ToolCallDelta { id, json: chunk });
-                } else if let Some(OpenCall::Preparing { call, json, room }) = self.calls.get_mut(&id)
-                    && *room > 0
-                {
-                    json.push(&chunk[..chunk.floor_char_boundary((*room).min(chunk.len()))]);
-                    *room = room.saturating_sub(chunk.len());
-                    if let Some(args) = json.value() {
-                        call.args = args;
-                        let run = ToolRun::preparing(id.clone(), call);
-                        self.tool_update(&id, |current| *current = run);
+                Effect::Popped(_) => self.discard_pops -= 1,
+                Effect::Restore { queued } => {
+                    for input in queued {
+                        self.restore_draft(input);
                     }
                 }
+                Effect::TurnEnded { .. } if self.ready => self.terminal.ended_all("The turn ended"),
+                _ => {}
             }
-            AgentEvent::ToolStart { id, name, args, builtin } => {
-                self.failed = false;
-                let call = Call::new(name, builtin, args);
-                let run = ToolRun::start(id.clone(), &call);
-                let streamed = self.calls.remove(&id).is_some();
-                self.missed.remove(&id);
-                if self.calls.len() < MAX_OPEN_CALLS && id.len() + call.name.len() <= 1024 {
-                    self.calls.insert(id.clone(), OpenCall::Running(call.retained(&run)));
-                }
-                if !streamed || !self.tool_update(&id, |current| *current = run.clone()) {
-                    self.tool_row(run);
-                }
-                if self.ready {
-                    self.watch_terminals();
-                }
-            }
-            AgentEvent::PtyWaiting { id, waiting } => self.terminal.waiting(&id, waiting),
-            AgentEvent::ToolOutput { id, chunk } => {
-                self.terminal.output(&id, &chunk);
-                if !self.tool_update(&id, |run| run.append(&chunk)) {
-                    self.miss(id.clone(), AgentEvent::ToolOutput { id, chunk });
-                }
-            }
-            AgentEvent::ToolSkipped { id } => {
-                self.terminal.ended(&id, "The command was skipped");
-                // The agent still sends ToolStart and ToolEnd for the skipped call.
-                if !self.tool_update(&id, ToolRun::skipped) {
-                    self.miss(id.clone(), AgentEvent::ToolSkipped { id });
-                }
-            }
-            AgentEvent::ToolEnd { id, name, output } => {
-                self.terminal.ended(&id, "The command finished");
-                let call = match self.calls.remove(&id) {
-                    Some(OpenCall::Running(call) | OpenCall::Preparing { call, .. }) => call,
-                    None => Call::unseen(&name),
-                };
-                if let Some(token) = mu_base::wire::deferred_tool(&output) {
-                    self.deferred_calls.insert(token.to_owned(), call.clone());
-                }
-                if !self.tool_update(&id, |run| run.finish(&call, &output)) {
-                    let mut run = ToolRun::start(id.clone(), &call);
-                    for e in self.missed.get(&id).into_iter().flatten() {
-                        if let AgentEvent::ToolOutput { chunk, .. } = e {
-                            run.append(chunk);
-                        }
-                    }
-                    run.finish(&call, &output);
-                    self.tool_row(run);
-                    self.miss(id.clone(), AgentEvent::ToolEnd { id, name, output });
-                }
-            }
-            AgentEvent::Request(RequestUpdate::Sent { .. }) => {
-                self.attempt_start = Some(self.rows.len());
-                self.open = false;
-            }
-            AgentEvent::Request(RequestUpdate::Restarted) => self.discard_attempt(),
-            AgentEvent::Request(RequestUpdate::Ended) => self.attempt_start = None,
-            AgentEvent::Request(_) => {}
-            AgentEvent::Notice(n) if !n.is_empty() => self.row("notice", clip(&n, 1000)),
-            AgentEvent::UsageLine { text } => self.row("usage", clip(&text, 1000)),
-            AgentEvent::Error(e) => {
-                self.failed = true;
-                self.row("error", clip(&e, 2000))
-            }
-            AgentEvent::Retry { attempt, max_attempts, reason, .. } => {
-                self.row("notice", format!("retrying ({attempt}/{max_attempts}): {}", clip(&reason, 200)));
-            }
-            AgentEvent::Timing(timing) => self.timing(timing),
-            AgentEvent::TurnStart => {
-                self.branch.invalidate();
-                self.running = true;
-                self.failed = false;
-                // The synthesized running state follows the snapshot, which can include an open prose block.
-                if self.ready || !self.received_snapshot {
-                    self.open = false;
-                }
-            }
-            AgentEvent::TurnEnd { aborted } => {
-                self.attempt_start = None;
-                if self.ready {
-                    self.terminal.ended_all("The turn ended");
-                }
-                self.running = false;
-                self.turn_started_ms = None;
-                self.open = false;
-                if aborted {
-                    self.failed = true;
-                    self.row("notice", "turn aborted");
-                }
-            }
-            AgentEvent::Role { control, controller } => {
-                if !control {
-                    self.branch.invalidate();
-                }
-                self.control = control;
-                if let Some(c) = controller.filter(|_| !control && !self.legacy_busy) {
-                    self.row("notice", format!("{} controls this session: this device observes", clip(&c.host, 60)));
-                }
-            }
-            AgentEvent::Exit => {
-                self.row("notice", "the agent exited");
-                return Flow::Done;
-            }
-            AgentEvent::Notice(_) => {}
-            AgentEvent::Replay(_)
-            | AgentEvent::ConnectionWire(_)
-            | AgentEvent::HistoryCheckpoint
-            | AgentEvent::ReplayRetained
-            | AgentEvent::TurnMark { .. }
-            // In-process only: the server pushes the row instead.
-            | AgentEvent::Lifecycle => {}
-            AgentEvent::ThinkingLevel(_) => {}
-            AgentEvent::PtyOpen { .. } => {}
-            AgentEvent::Failover { .. } | AgentEvent::FailoverEnd { .. } => {}
-            AgentEvent::Thought { .. } => {}
-            AgentEvent::Compacting | AgentEvent::Compacted { .. } => {}
-            AgentEvent::JobsDelivered(_) => {}
-            AgentEvent::Ask { .. }
-            | AgentEvent::Approve { .. }
-            | AgentEvent::WebSetup { .. }
-            | AgentEvent::Review { .. }
-            | AgentEvent::Answered { .. } => {}
-            AgentEvent::PlanParked { .. } | AgentEvent::PlanList(_) => {}
-            AgentEvent::TurnFailed => {}
-            // A `rewind_snapshot` follows either.
-            AgentEvent::Rewound | AgentEvent::Withdrawn => {}
-            AgentEvent::ToolStored { .. } => {}
-            AgentEvent::To { .. } => {}
-            // Only a headless subagent run sends these, to its parent.
-            AgentEvent::ClaimCacheHead { .. } | AgentEvent::CacheHeadSettled { .. } => {}
         }
-        Flow::Go
+        if old_mode != self.view.reported_permissions()
+            && self.note.as_deref().is_some_and(|n| n.starts_with("permissions: "))
+        {
+            self.note = None;
+        }
+        if watch_terminals {
+            self.watch_terminals();
+        }
+        if let Some(note) = note {
+            self.row("notice", note);
+        }
+        flow
     }
 }
 
@@ -2645,20 +2076,161 @@ fn truncate(text: &mut String) {
     }
 }
 
-/// An image of a prompt as the transcript keeps it. The host names a stored image by the SHA-256 of its bytes, so one
-/// that arrives inline can still be asked for once its bytes are dropped here.
-fn transcript_image(image: Image) -> TranscriptImage {
+/// Keep only inline bytes that can go to Swift. Larger attachments still have a host blob name.
+fn prompt_image(mut image: Image) -> Image {
     if let Some(hash) = mu_base::image::blob_hash(&image.data) {
-        return TranscriptImage { blob: hash.to_owned(), data: Vec::new() };
+        image.blob = hash.to_owned();
+        image.data.clear();
+    } else if !image.data.is_empty() {
+        let Some(data) = STANDARD.decode(&image.data).ok().filter(|d| d.len() <= IMAGE_MAX) else {
+            return Image::default();
+        };
+        image.blob = mu_base::image::hash_of(&data);
+        image.bytes = data.len() as u64;
+        if data.len() > INLINE_IMAGE_MAX {
+            image.data = String::new();
+        }
     }
-    if image.data.is_empty() {
-        return TranscriptImage { blob: image.blob, data: Vec::new() };
+    image
+}
+
+fn projectable_event(event: AgentEvent) -> AgentEvent {
+    match event {
+        AgentEvent::UserPrompt { mut text, command, images } => {
+            truncate(&mut text);
+            let command = command.map(|mut c| {
+                truncate(&mut c);
+                c
+            });
+            let images = images.into_iter().take(MAX_ROW_IMAGES).map(prompt_image).collect();
+            AgentEvent::UserPrompt { text, command, images }
+        }
+        AgentEvent::Thinking(text) => AgentEvent::Thinking(crate::tools::strip(&text)),
+        AgentEvent::JobOutput { id, mut tail } => {
+            let from = tail.ceil_char_boundary(tail.len().saturating_sub(JOB_TAIL_BYTES));
+            if from > 0 {
+                tail.drain(..from);
+                tail.shrink_to_fit();
+            }
+            AgentEvent::JobOutput { id, tail }
+        }
+        e => e,
     }
-    let Some(data) = STANDARD.decode(&image.data).ok().filter(|d| d.len() <= IMAGE_MAX) else {
-        return TranscriptImage::default();
-    };
-    let blob = mu_base::image::hash_of(&data);
-    TranscriptImage { blob, data: if data.len() <= INLINE_IMAGE_MAX { data } else { Vec::new() } }
+}
+
+fn snapshot_blocks(blocks: Vec<Vec<AgentEvent>>) -> Vec<Vec<AgentEvent>> {
+    blocks.into_iter().map(|b| b.into_iter().map(projectable_event).collect()).collect()
+}
+
+fn same_subagents(before: &[SubagentStatus], after: &[SubagentStatus]) -> bool {
+    let subagent = |j: &SubagentStatus| j.kind == mu_base::events::JobKind::Subagent;
+    before
+        .iter()
+        .filter(|j| subagent(j))
+        .map(|j| (&j.session, &j.state))
+        .eq(after.iter().filter(|j| subagent(j)).map(|j| (&j.session, &j.state)))
+}
+
+fn terminal_seed(view: &AgentView, id: &str) -> Option<ToolRun> {
+    view.entries().iter().rev().find_map(|e| match &e.block {
+        Block::Call(call) if call.id == id => Some(ToolRun::from_call(call, view.call_skipped(e.id))),
+        Block::Result { .. } if view.tool_details(e.id).is_some_and(|t| t.call == id) => tool_run(view, e),
+        _ => None,
+    })
+}
+
+fn tool_run(view: &AgentView, entry: &Entry) -> Option<ToolRun> {
+    match &entry.block {
+        Block::Call(call) => Some(ToolRun::from_call(call, view.call_skipped(entry.id))),
+        Block::Result { .. } => {
+            let t = view.tool_details(entry.id)?;
+            Some(ToolRun::from_result(
+                t.call,
+                t.name,
+                t.builtin,
+                t.args,
+                t.output,
+                t.fallback,
+                t.deferred,
+                t.loaded_token,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn row(view: &AgentView, entry: &Entry) -> Option<Row> {
+    if let Some(timing) = view.timing_row(entry.id)
+        && let Block::Notice { text, .. } = &entry.block
+    {
+        let role = match timing.kind {
+            TimingRowKind::Turn => "timing",
+            TimingRowKind::Job => "jobTiming",
+        };
+        let mut row = Row::text(role, text);
+        row.started_ms = Some(timing.started_ms);
+        row.duration_ms = Some(timing.duration_ms);
+        return Some(row);
+    }
+    Some(match &entry.block {
+        Block::UserPrompt { text, command, images } => {
+            let shown = command.clone().unwrap_or_else(|| match skill_call(text) {
+                Some(call) if call.args.is_empty() => format!("/skill:{}", call.name),
+                Some(call) => format!("/skill:{} {}", call.name, call.args),
+                None => text.clone(),
+            });
+            let mut row = Row::text("user", shown);
+            row.images = images
+                .iter()
+                .map(|img| TranscriptImage {
+                    blob: img.blob.clone(),
+                    data: STANDARD.decode(&img.data).unwrap_or_default(),
+                })
+                .collect();
+            row
+        }
+        Block::Prose { md, .. } => {
+            let mut row = Row::text("assistant", &md.src);
+            row.source_cwd = entry.source_cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+            row
+        }
+        Block::Thinking { md, .. } => {
+            let mut row = Row::text("thinking", &md.src);
+            row.started_ms = view.thinking_started_ms(Some(entry.id));
+            row
+        }
+        Block::Call(_) | Block::Result { .. } => {
+            let run = tool_run(view, entry)?;
+            let mut row = Row::text("tool", run.line());
+            row.tool = Some(run);
+            if let Some(timing) = view.tool_timing(entry.id) {
+                row.started_ms = Some(timing.started_ms);
+                row.duration_ms = timing.duration_ms;
+            }
+            row
+        }
+        Block::Notice { text, .. } if text == ABORT_NOTICE => Row::text("notice", "turn aborted"),
+        Block::Notice { text, .. } if !text.is_empty() => Row::text("notice", clip(text, 1000)),
+        Block::Error { text } => Row::text("error", clip(text, 2000)),
+        Block::Usage { text } => Row::text("usage", clip(text, 1000)),
+        Block::Retry { attempt, max, reason, .. } => {
+            Row::text("notice", format!("retrying ({attempt}/{max}): {}", clip(reason, 200)))
+        }
+        Block::Woken { jobs, notify } => {
+            let why = match (jobs, notify) {
+                (true, true) => " · a finished job and a message",
+                (true, false) => " · a finished job",
+                (false, true) => " · a message",
+                (false, false) => "",
+            };
+            Row::text("woken", format!("Turn started without a prompt{why}"))
+        }
+        Block::Answered { host, summary, answer, .. } => {
+            let by = if host.is_empty() { "a client" } else { host.as_str() };
+            Row::text("notice", format!("{} answered: {} ({})", clip(by, 60), clip(answer, 200), clip(summary, 200)))
+        }
+        _ => return None,
+    })
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -2671,6 +2243,8 @@ fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::ToolStatus;
+    use mu_base::events::Timing;
     use mu_base::permissions::SecretRequest;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
@@ -3158,6 +2732,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_history_limit_notice_survives_the_row_and_byte_caps() {
+        let empty = Block::UserPrompt { text: String::new(), command: None, images: vec![] }.weight();
+        let near_byte_cap = "x".repeat(WINDOW_CAP_BYTES / 8 - empty - 1);
+        for (count, prompt) in [(MAX_ROWS, "latest"), (8, near_byte_cap.as_str())] {
+            let mut rig = Rig::start(false).await;
+            rig.agent.hello_as(WIRE, None).await;
+            let blocks = (0..count).map(|_| vec![AgentEvent::user_prompt(prompt)]).collect();
+            rig.agent.snapshot(blocks, Some("snapshot:e1")).await;
+            rig.agent.control().await;
+            let before = rig.until(|s| s.ready).await;
+            assert_eq!(before.rows.len(), count);
+            assert_eq!(before.earlier.as_deref(), Some("snapshot:e1"));
+
+            page_back(&mut rig, vec![AgentEvent::user_prompt("older")]).await;
+            let after = rig.state.borrow().clone();
+            assert_eq!(after.rows.len(), count);
+            assert!(after.earlier.is_none());
+            assert!(after.rows[0].text.starts_with("Older history is not shown"));
+            assert_eq!(after.rows[0].role, "notice");
+            assert_eq!(after.rows.last().unwrap().text, prompt);
+        }
+    }
+
+    #[tokio::test]
     async fn a_call_that_ended_before_paging_back_merges_into_its_older_row() {
         let mut rig = attached_before_a_call().await;
         rig.agent.event(command_output("a", "two\n")).await;
@@ -3246,6 +2844,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_deferred_result_survives_publication_under_window_pressure() {
+        let mut rig = Rig::start(false).await;
+        rig.agent.hello_as(WIRE, None).await;
+        let token = "snapshot:t1";
+        let prompt = "x".repeat(WINDOW_CAP_BYTES / 8 - 512);
+        let mut blocks = vec![held_command("a", "make all", token)];
+        blocks.extend((0..8).map(|_| vec![AgentEvent::user_prompt(&prompt)]));
+        rig.agent.snapshot(blocks, None).await;
+        rig.agent.control().await;
+        let s = rig.until(|s| s.ready).await;
+        assert_eq!(s.rows.len(), 9);
+        assert_eq!(s.rows[0].tool.as_ref().unwrap().deferred.as_deref(), Some(token));
+
+        let (reply, result) = oneshot::channel();
+        rig.act(Action::AttachedHost(crate::live_host::AttachedCall::ToolResult { token: token.into(), reply })).await;
+        let ClientLine::Host { id, call, args } = rig.agent.recv().await else { panic!("expected a request") };
+        assert_eq!((call.as_str(), args), (SNAPSHOT_PAGE, json!({ "tool": token })));
+        let output = "command output\n".repeat(1024);
+        let body = mu_base::tool::ToolOutput::ok(&output);
+        rig.agent.send(AgentLine::HostReply { id, result: Ok(serde_json::to_value(&body).unwrap()) }).await;
+        within(result).await.unwrap().unwrap();
+        rig.act(Action::ToolResult { id: "a".into(), token: token.into(), output: Box::new(body) }).await;
+        let s = rig.until(|s| s.rows.len() < 9).await;
+        let tool = only_tool(&s);
+        assert_eq!(tool.loaded_token.as_deref(), Some(token));
+        assert_eq!(tool.output, output.trim_end());
+    }
+
     #[test]
     fn the_arguments_kept_for_held_outputs_count_against_the_transcript() {
         let mut model = Model::new();
@@ -3260,11 +2887,12 @@ mod tests {
                 model.event(e);
             }
         }
-        let held: Vec<_> = model.rows.iter().filter_map(|r| r.tool.as_ref()?.deferred.as_deref()).collect();
-        assert!(held.len() < 600 && held.len() * (5 << 10) <= TRANSCRIPT_BYTES, "{} rows held", held.len());
+        let snapshot = model.snapshot();
+        let held: Vec<_> = snapshot.rows.iter().filter_map(|r| r.tool.as_ref()?.deferred.as_deref()).collect();
+        assert!(held.len() < 600 && held.len() * (5 << 10) <= WINDOW_CAP_BYTES, "{} rows held", held.len());
         assert_eq!(held.last(), Some(&"snapshot:t599"));
-        assert!(model.bytes + model.deferred_calls.bytes <= TRANSCRIPT_BYTES);
-        assert_eq!(held.len(), model.deferred_calls.calls.len(), "a trimmed row's call is dropped with it");
+        assert!(model.view.held_bytes() <= WINDOW_CAP_BYTES);
+        assert!(model.view.deferred_result("a", "snapshot:t0").is_none(), "a trimmed row's call is dropped with it");
     }
 
     #[tokio::test]
@@ -3319,6 +2947,20 @@ mod tests {
     }
 
     #[test]
+    fn command_only_prompts_count_against_the_transcript() {
+        let mut model = Model::new();
+        let command = format!("/check {}", "x".repeat(MAX_ROW_BYTES - 7));
+        let count = WINDOW_CAP_BYTES / MAX_ROW_BYTES;
+        for _ in 0..=count {
+            model.event(AgentEvent::UserPrompt { text: String::new(), command: Some(command.clone()), images: vec![] });
+        }
+        let rows = model.snapshot().rows;
+        assert!(!rows.is_empty() && rows.len() < count);
+        assert!(rows.iter().all(|row| row.role == "user" && row.text == command));
+        assert!(model.view.held_bytes() <= WINDOW_CAP_BYTES);
+    }
+
+    #[test]
     fn inline_image_bytes_are_bounded_across_the_transcript_oldest_dropped_first() {
         let data = STANDARD.encode(vec![1; INLINE_IMAGE_MAX]);
         let mut model = Model::new();
@@ -3335,14 +2977,14 @@ mod tests {
 
     #[test]
     fn bounds_long_rows_and_keeps_recent_text_on_character_boundaries() {
-        let mut model = Model::default();
+        let mut model = Model::new();
         for _ in 0..10 {
-            model.row("user", "🚀".repeat(MAX_ROW_BYTES / 4));
+            model.event(AgentEvent::user_prompt("🚀".repeat(MAX_ROW_BYTES / 4)));
         }
-        model.text("assistant", "hi");
-        model.text("assistant", &"🚀".repeat(MAX_ROW_BYTES / 4));
+        model.event(AgentEvent::Text("hi".into()));
+        model.event(AgentEvent::Text("🚀".repeat(MAX_ROW_BYTES / 4)));
         let view = model.snapshot();
-        assert!(view.rows.iter().map(|r| r.text.len()).sum::<usize>() <= TRANSCRIPT_BYTES);
+        assert!(view.rows.iter().map(|r| r.text.len()).sum::<usize>() <= WINDOW_CAP_BYTES);
         assert!(view.rows.last().unwrap().text.ends_with("[truncated]"));
     }
 
@@ -3536,7 +3178,7 @@ mod tests {
 
     #[test]
     fn a_usage_line_is_a_row_under_the_reply() {
-        let mut model = Model::default();
+        let mut model = Model::new();
         model.event(AgentEvent::Text("done".into()));
         model.event(AgentEvent::UsageLine { text: "4.0s · 3K tok this turn".into() });
         let rows = model.snapshot().rows;
@@ -3546,7 +3188,7 @@ mod tests {
 
     #[test]
     fn a_long_running_tool_finishes_in_place_after_other_work() {
-        let mut model = Model::default();
+        let mut model = Model::new();
         model.event(AgentEvent::ToolStart {
             id: "long".into(),
             name: "bash".into(),
@@ -4589,7 +4231,8 @@ mod tests {
 
     #[test]
     fn a_context_limit_is_sent_mid_turn_and_only_to_a_host_that_knows_it() {
-        let mut model = Model { wire: 58, ready: true, control: true, running: true, ..Default::default() };
+        let mut model = Model { wire: 58, ready: true, control: true, ..Model::new() };
+        model.event(AgentEvent::TurnStart);
         let send = |model: &mut Model| {
             let (reply, result) = oneshot::channel();
             let lines = model.action(Action::SessionCommand { command: Command::SetContextLimit(true), reply });
@@ -4606,7 +4249,8 @@ mod tests {
 
     #[test]
     fn debug_request_reports_the_latest_request_and_only_a_controller_on_a_new_host_restarts_it() {
-        let mut model = Model { wire: REQUEST_WIRE, ready: true, control: true, running: true, ..Default::default() };
+        let mut model = Model { wire: REQUEST_WIRE, ready: true, control: true, ..Model::new() };
+        model.event(AgentEvent::TurnStart);
         let t = Instant::now();
         model.event_at(AgentEvent::Request(RequestUpdate::Sent { model: "m".into() }), t);
         model.event_at(AgentEvent::Request(RequestUpdate::Headers { status: 200 }), t);
@@ -4674,7 +4318,7 @@ mod tests {
 
     #[test]
     fn permissions_query_survives_confirmation_of_the_mode_already_shown_by_status() {
-        let mut model = Model::default();
+        let mut model = Model::new();
         model.event(AgentEvent::Status(StatusSnapshot { permissions: PermissionMode::Edits, ..Default::default() }));
         model.action(Action::ShowPermissions);
         model.event(AgentEvent::PermissionMode(PermissionMode::Edits));

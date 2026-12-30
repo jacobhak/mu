@@ -1,7 +1,7 @@
 //! Argument-bearing slash commands shared with the setup panel.
 use super::*;
 use gpui::ClipboardItem;
-use mu_front::text::markdown;
+use mu_front::commands::{CopyTarget, copied_text_notice, copy_target};
 
 impl SessionView {
     /// Handles the argument forms before the ordinary slash-command match.
@@ -15,31 +15,15 @@ impl SessionView {
             return false;
         }
         if name == "copy" {
-            if arg == "local" {
-                self.copy_local(cx);
-                return true;
-            }
-            let text = match arg {
-                "code" => {
-                    self.agent.replies().iter().rev().find_map(|r| markdown::code_blocks(r).pop().map(|(_, b)| b))
+            match copy_target(&self.agent, arg, self.is_remote()) {
+                CopyTarget::Text(text) => {
+                    let notice = copied_text_notice(&text);
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.notice(&notice);
                 }
-                "cmd" | "command" => self.agent.bash_cmds.last().cloned(),
-                "link" | "url" => self.agent.replies().iter().rev().find_map(|r| markdown::links(r).pop()),
-                _ => {
-                    self.error("Usage: /copy [code|cmd|link|local]");
-                    return true;
-                }
-            };
-            if let Some(text) = text {
-                let count = text.chars().count();
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.notice(&format!("Copied {}", ux::copy::count(count, "char", "chars")));
-            } else {
-                self.notice(match arg {
-                    "code" => "No code block to copy.",
-                    "cmd" | "command" => "No command to copy.",
-                    _ => "No link to copy.",
-                });
+                CopyTarget::CreateLocalDir(dir) => self.copy_local(dir, cx),
+                CopyTarget::Notice(why) => self.notice(why),
+                CopyTarget::Usage(usage) => self.error(usage),
             }
         } else {
             cx.emit(SessionEvent::SetupCommand { name: name.to_string(), arg: arg.to_string() });
@@ -47,13 +31,7 @@ impl SessionView {
         true
     }
 
-    fn copy_local(&mut self, cx: &mut Context<Self>) {
-        let Some(dir) = self.agent.status.local_dir.clone() else {
-            return self.notice("No session yet, so there is no session directory.");
-        };
-        if self.host_name != mu_common::host::name() {
-            return self.notice("Cannot create the session directory on a remote host.");
-        }
+    fn copy_local(&mut self, dir: String, cx: &mut Context<Self>) {
         let path = dir.clone();
         let create = guard::spawn(cx.background_executor(), move || {
             guard::blocking("creating the session's local directory");

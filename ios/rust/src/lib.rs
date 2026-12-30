@@ -106,14 +106,6 @@ impl Row {
             source_cwd: None,
         }
     }
-
-    /// Bytes this row holds, for the transcript's bound. Image bytes have their own (`INLINE_IMAGES_MAX`).
-    pub(crate) fn weight(&self) -> usize {
-        self.text.len()
-            + self.source_cwd.as_ref().map_or(0, String::len)
-            + self.tool.as_ref().map_or(0, tools::ToolRun::weight)
-            + self.images.iter().map(|i| i.blob.len() + std::mem::size_of::<TranscriptImage>()).sum::<usize>()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

@@ -1,5 +1,6 @@
-//! The built-in slash commands: name, description and flags. What a command does, and the argument
-//! completions that need the host's state, stay with the front end, keyed by name.
+//! The built-in slash commands and shared argument policy. Front ends handle the resulting actions.
+
+use crate::{agent_view::AgentView, text::markdown};
 
 pub struct Command {
     pub name: &'static str,
@@ -145,9 +146,94 @@ pub fn is_builtin(name: &str) -> bool {
     find(name).is_some()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum CopyTarget {
+    Text(String),
+    CreateLocalDir(String),
+    Notice(&'static str),
+    Usage(&'static str),
+}
+
+/// Resolves an argument to `/copy` without touching the filesystem or clipboard. A bare `/copy` opens the picker.
+pub fn copy_target(agent: &AgentView, arg: &str, is_remote: bool) -> CopyTarget {
+    let (text, empty) = match arg {
+        "code" => (
+            agent.replies().iter().rev().find_map(|r| markdown::code_blocks(r).pop().map(|(_, body)| body)),
+            "No code block to copy.",
+        ),
+        "cmd" | "command" => (agent.bash_cmds.last().cloned(), "No command to copy."),
+        "link" | "url" => (agent.replies().iter().rev().find_map(|r| markdown::links(r).pop()), "No link to copy."),
+        "local" => {
+            return match &agent.status.local_dir {
+                None => CopyTarget::Notice("No session yet, so there is no session directory."),
+                Some(_) if is_remote => CopyTarget::Notice("Cannot create the session directory on a remote host."),
+                Some(dir) => CopyTarget::CreateLocalDir(dir.clone()),
+            };
+        }
+        _ => return CopyTarget::Usage("Usage: /copy [code|cmd|link|local]"),
+    };
+    text.map_or(CopyTarget::Notice(empty), CopyTarget::Text)
+}
+
+pub fn copied_text_notice(text: &str) -> String {
+    let count = text.chars().count();
+    let unit = if count == 1 { "char" } else { "chars" };
+    format!("Copied {count} {unit}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mu_base::events::AgentEvent;
+
+    #[test]
+    fn copy_uses_the_last_code_block_command_or_link() {
+        let mut agent = AgentView::new(false, false);
+        for reply in [
+            "```sh\nold\n```\nhttps://example.test/old",
+            "```sh\nfirst\n```\n\n```sh\nlast\n```\n\nhttps://example.test/first and https://example.test/last.",
+            "No code or links here.",
+        ] {
+            agent.on_event(AgentEvent::Text(reply.into()));
+            agent.on_event(AgentEvent::BlockEnd);
+        }
+        agent.bash_cmds = vec!["old command".into(), "last command".into()];
+        for (arg, want) in [
+            ("code", "last\n"),
+            ("cmd", "last command"),
+            ("command", "last command"),
+            ("link", "https://example.test/last"),
+            ("url", "https://example.test/last"),
+        ] {
+            assert_eq!(copy_target(&agent, arg, true), CopyTarget::Text(want.into()), "{arg}");
+        }
+    }
+
+    #[test]
+    fn copy_reports_missing_content_and_invalid_arguments() {
+        let agent = AgentView::new(false, false);
+        for (arg, notice) in [
+            ("code", "No code block to copy."),
+            ("command", "No command to copy."),
+            ("url", "No link to copy."),
+            ("local", "No session yet, so there is no session directory."),
+        ] {
+            assert_eq!(copy_target(&agent, arg, false), CopyTarget::Notice(notice), "{arg}");
+        }
+        assert_eq!(copy_target(&agent, "other", false), CopyTarget::Usage("Usage: /copy [code|cmd|link|local]"));
+    }
+
+    #[test]
+    fn copy_local_only_offers_to_create_a_directory_on_this_host() {
+        let mut agent = AgentView::new(false, false);
+        let dir = "/home/tester/session data";
+        agent.status.local_dir = Some(dir.into());
+        assert_eq!(copy_target(&agent, "local", false), CopyTarget::CreateLocalDir(dir.into()));
+        assert_eq!(
+            copy_target(&agent, "local", true),
+            CopyTarget::Notice("Cannot create the session directory on a remote host.")
+        );
+    }
 
     #[test]
     fn names_are_unique() {

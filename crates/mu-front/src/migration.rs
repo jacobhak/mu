@@ -1,9 +1,16 @@
 //! Relay session snapshots between host streams without a host-to-host connection.
+#[cfg(feature = "local-host")]
 mod link;
+#[cfg(feature = "local-host")]
 use crate::host::sessions::{LiveRow, NewAgentArgs, start_on_remote};
-use anyhow::{Context, Result, ensure};
+#[cfg(feature = "local-host")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
+#[cfg(feature = "local-host")]
 use link::Peer;
+#[cfg(feature = "local-host")]
 use mu_common::paths::Home;
+#[cfg(feature = "local-host")]
 use serde_json::json;
 
 pub const METHOD: &str = "session_move";
@@ -24,6 +31,7 @@ pub fn validate(source: &str, id: &str, destination: &str) -> Result<()> {
 }
 
 /// The caller releases its source session before entering here. Run on a Tokio LocalSet.
+#[cfg(feature = "local-host")]
 pub async fn relocate(home: Home, source: String, id: String, destination: String) -> Result<LiveRow> {
     validate(&source, &id, &destination)?;
     let launch = if destination == "local" { None } else { Some(link::target(&home, &destination).await?) };
@@ -76,6 +84,7 @@ pub async fn relocate(home: Home, source: String, id: String, destination: Strin
 
 /// Check that a named destination advertises both a trusted host stream and an agent start command.
 /// Does not connect to the host stream or reserve the destination.
+#[cfg(feature = "local-host")]
 pub async fn check_destination(home: &Home, name: &str) -> Result<()> {
     if name != "local" {
         link::target(home, name).await?;

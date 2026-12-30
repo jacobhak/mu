@@ -6,7 +6,7 @@
 use crate::bell::{self, WokenBell};
 use crate::block::{
     Block, BlockId, Call, CallState, Compaction, CostState, Entry, Fold, ImageRef, JobBlock, Key, LiveOutput,
-    NoticeTone, Origin, State, ToolBlock, ToolKind,
+    NoticeTone, Origin, State, ToolBlock, ToolKind, args_weight,
 };
 use crate::limits;
 use crate::partial_json::Partial;
@@ -17,7 +17,7 @@ use mu_base::config::{MuNotify, NotifyKind};
 use mu_base::events::{
     ActionChoice, AgentEvent, Answer, AskQuestion, PlanMeta, QueueState, ReviewRequest, RewindPoint, StatusSnapshot,
 };
-use mu_base::events::{JobKind, SubagentStatus};
+use mu_base::events::{JobKind, SubagentStatus, Timing};
 use mu_base::message::UserInput;
 use mu_base::permissions::{ApprovalDecision, ApprovalRequest};
 use mu_base::request::{RequestUpdate, RequestWatch};
@@ -31,10 +31,59 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
 
 mod deferred;
-pub use deferred::{Body, Fetch};
+pub use deferred::{Body, Fetch, ToolDetails};
 
 /// Bash commands kept for `/copy`.
 const BASH_CMDS_MAX: usize = 50;
+
+const OPEN_CALLS_MAX: usize = 256;
+/// Prefix retained for a streaming tool's argument preview in a bounded window.
+pub const STREAMING_ARGS_MAX: usize = 6 << 10;
+const OLDER_NOT_SHOWN: &str =
+    "Older history is not shown: the transcript is full. Reconnect to load earlier history again";
+
+#[derive(Clone, Copy)]
+struct BlockWindow {
+    entries: usize,
+    text: usize,
+}
+
+/// Text of the shared abort notice. A client can project its own wording when the turn ends.
+pub const ABORT_NOTICE: &str = "[aborted]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolTiming {
+    pub started_ms: i64,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimingRowKind {
+    Turn,
+    Job,
+}
+
+/// The wire timing of a notice block; the notice text is its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimingRow {
+    pub kind: TimingRowKind,
+    pub started_ms: i64,
+    pub duration_ms: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct WireTiming {
+    turn_started_ms: Option<i64>,
+    pub(crate) tools: BTreeMap<BlockId, ToolTiming>,
+    pub(crate) rows: BTreeMap<BlockId, TimingRow>,
+}
+
+impl WireTiming {
+    fn forget(&mut self, id: BlockId) {
+        self.tools.remove(&id);
+        self.rows.remove(&id);
+    }
+}
 
 /// A model retry and the most recent sample of its remaining wait.
 pub struct RetryWait {
@@ -46,8 +95,48 @@ pub struct RetryWait {
 /// The arguments of a streaming call as they arrive.
 struct StreamingArgs {
     json: Partial,
+    remaining: Option<usize>,
     /// New bytes arrived since the entry's `args` were last computed.
     stale: bool,
+}
+
+impl StreamingArgs {
+    fn push(&mut self, delta: &str) {
+        let delta = if let Some(remaining) = &mut self.remaining {
+            let end = delta.floor_char_boundary((*remaining).min(delta.len()));
+            *remaining = remaining.saturating_sub(delta.len());
+            &delta[..end]
+        } else {
+            delta
+        };
+        if !delta.is_empty() {
+            self.json.push(delta);
+            self.stale = true;
+        }
+    }
+}
+
+fn bounded_call_args(mut args: Value, cap: usize) -> Value {
+    if args_weight(&args) <= cap {
+        return args;
+    }
+    let Value::Object(fields) = &mut args else { return Value::Null };
+    let mut remaining = cap.saturating_sub(size_of::<Value>());
+    fields.retain(|key, value| {
+        if let Value::String(text) = value
+            && text.len() > STREAMING_ARGS_MAX
+        {
+            text.truncate(text.floor_char_boundary(STREAMING_ARGS_MAX));
+            text.shrink_to_fit();
+        }
+        let weight = size_of::<String>() + key.len() + args_weight(value);
+        if weight > remaining {
+            return false;
+        }
+        remaining -= weight;
+        true
+    });
+    args
 }
 
 #[derive(Clone, Copy, Default)]
@@ -116,7 +205,7 @@ pub enum Change {
     Opened(BlockId),
     Changed(BlockId),
     Closed(BlockId),
-    /// An open entry went without closing (a call the turn left behind, or a retried attempt's).
+    /// One entry was removed without discarding the transcript before it.
     Removed(BlockId),
     /// The view started afresh: every entry is gone.
     Reset,
@@ -196,6 +285,11 @@ pub struct AgentView {
     low_id: u64,
     changes: Vec<Change>,
     retention: Retention,
+    // Snapshot pages contain individual blocks, not necessarily whole turns.
+    block_window: Option<BlockWindow>,
+    unmatched: HashMap<String, Vec<AgentEvent>>,
+    skipped: HashSet<BlockId>,
+    thinking_started: HashMap<BlockId, i64>,
     /// The turns whose entries the view holds, oldest first (not kept under `Retention::Open`).
     turns: VecDeque<TurnStart>,
     /// The entries the last batch of changes reported closed (`Retention::Open`).
@@ -232,6 +326,8 @@ pub struct AgentView {
     pub job_focus: Option<String>,
     pub todo: Vec<Phase>,
     pub status: StatusSnapshot,
+    pub(crate) seen_status: bool,
+    seen_permissions: bool,
     pub failover_candidate: Option<String>,
     /// Bash commands run, for `/copy`.
     pub bash_cmds: Vec<String>,
@@ -244,6 +340,7 @@ pub struct AgentView {
     /// Embedded terminal of a running `bash` call with `pty: true`.
     pub pty: Option<Terminal>,
     pub running: bool,
+    failed: bool,
     /// The most recent user prompt in the running turn.
     turn_prompt: Option<BlockId>,
     /// A withdrawal ends the turn without an abort notice.
@@ -261,12 +358,13 @@ pub struct AgentView {
     /// First block id that can belong to the current model request's attempt.
     attempt_start: Option<BlockId>,
     pub turn_started: Option<Instant>,
+    pub(crate) wire_timing: Option<WireTiming>,
     /// The fold of blocks opened from now on (Ctrl+O); each block folds on its own after that.
     pub default_fold: Fold,
     /// The fold a view starts with: the configured one.
     start_fold: Fold,
     pub queued: QueueState,
-    /// The last turn was aborted: input it leaves queued goes back to the composer without a notice.
+    /// Set by clients handling `Effect::TurnEnded`, to suppress the notice when restoring queued input.
     pub turn_aborted: bool,
     bell: WokenBell,
     notify_cfg: MuNotify,
@@ -285,6 +383,12 @@ pub struct AgentView {
     term_size: (usize, usize),
     /// Whose blob store the images are read from and kept in.
     blobs: Home,
+}
+
+impl Default for AgentView {
+    fn default() -> Self {
+        Self::new(true, false)
+    }
 }
 
 impl AgentView {
@@ -318,9 +422,56 @@ impl AgentView {
         self
     }
 
+    /// Bounds a row-oriented transcript whose pages may split turns and even open tool calls.
+    pub fn with_block_window(mut self, entries: usize, text: usize) -> Self {
+        self.block_window = Some(BlockWindow { entries, text });
+        self.stream.set_block_limit(text);
+        self
+    }
+
+    pub fn status_snapshot(&self) -> Option<&StatusSnapshot> {
+        self.seen_status.then_some(&self.status)
+    }
+
+    pub fn reported_permissions(&self) -> Option<mu_base::permissions::PermissionMode> {
+        self.seen_permissions.then_some(self.status.permissions)
+    }
+
+    pub fn call_skipped(&self, id: BlockId) -> bool {
+        self.skipped.contains(&id)
+    }
+
+    pub fn thinking_started_ms(&self, id: Option<BlockId>) -> Option<i64> {
+        match id {
+            Some(id) => self.thinking_started.get(&id).copied(),
+            None => self.stream.live_thinking_started().and_then(unix_started_ms),
+        }
+    }
+
+    /// Releases the oldest inline prompt bytes after their blob names have been resolved.
+    pub fn limit_inline_images(&mut self, cap: usize) {
+        let mut held = 0;
+        for entry in self.entries.iter_mut().rev() {
+            if let Block::UserPrompt { images, .. } = &mut entry.block {
+                for image in images.iter_mut().rev().filter(|i| !i.data.is_empty() && !i.blob.is_empty()) {
+                    held += image.bytes as usize;
+                    if held > cap {
+                        image.data = String::new();
+                    }
+                }
+            }
+        }
+    }
+
     /// `with_retention` for a view that exists: what it keeps from the next `take_changes` on.
     pub fn set_retention(&mut self, retention: Retention) {
         self.retention = retention;
+    }
+
+    /// Keep host timestamps and insert transcript rows for completed turns and background jobs.
+    pub fn with_wire_timing(mut self) -> Self {
+        self.wire_timing.get_or_insert_with(WireTiming::default);
+        self
     }
 
     pub fn with_notify(mut self, cfg: MuNotify) -> Self {
@@ -353,6 +504,10 @@ impl AgentView {
             low_id: FIRST_ID,
             changes: Vec::new(),
             retention: Retention::All,
+            block_window: None,
+            unmatched: HashMap::new(),
+            skipped: HashSet::new(),
+            thinking_started: HashMap::new(),
             turns: VecDeque::new(),
             reported: HashSet::new(),
             tools: BTreeMap::new(),
@@ -374,6 +529,8 @@ impl AgentView {
             job_focus: None,
             todo: Vec::new(),
             status: StatusSnapshot::default(),
+            seen_status: false,
+            seen_permissions: false,
             failover_candidate: None,
             bash_cmds: Vec::new(),
             recent_files: Default::default(),
@@ -382,6 +539,7 @@ impl AgentView {
             reply_blocks: VecDeque::new(),
             pty: None,
             running: false,
+            failed: false,
             turn_prompt: None,
             withdrew: false,
             observing: false,
@@ -392,6 +550,7 @@ impl AgentView {
             request: RequestWatch::default(),
             attempt_start: None,
             turn_started: None,
+            wire_timing: None,
             default_fold: Fold::Folded,
             start_fold: Fold::Folded,
             queued: QueueState::default(),
@@ -418,7 +577,9 @@ impl AgentView {
     pub fn set_source_cwd(&mut self, cwd: &std::path::Path) {
         let cwd = cwd.is_absolute().then(|| cwd.to_path_buf());
         if self.source_cwd != cwd {
-            if !self.reply_text.is_empty() {
+            if self.block_window.is_some() {
+                self.finish_block();
+            } else if !self.reply_text.is_empty() {
                 self.stream.flush_reveal();
                 self.end_text_block();
             }
@@ -604,6 +765,9 @@ impl AgentView {
             && let Some(i) = self.index_of(id)
         {
             self.entries.remove(i);
+            if let Some(timing) = &mut self.wire_timing {
+                timing.forget(id);
+            }
             self.changes.push(Change::Removed(id));
         }
     }
@@ -646,6 +810,24 @@ impl AgentView {
         }
     }
 
+    /// A turn failed or was aborted, and no new work has superseded that failure.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// The current turn's start on the host's clock, in Unix milliseconds.
+    pub fn turn_started_ms(&self) -> Option<i64> {
+        self.wire_timing.as_ref()?.turn_started_ms
+    }
+
+    pub fn tool_timing(&self, id: BlockId) -> Option<ToolTiming> {
+        self.wire_timing.as_ref()?.tools.get(&id).copied()
+    }
+
+    pub fn timing_row(&self, id: BlockId) -> Option<TimingRow> {
+        self.wire_timing.as_ref()?.rows.get(&id).copied()
+    }
+
     /// The retained blocks, oldest first.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -661,6 +843,12 @@ impl AgentView {
                 let gone = std::mem::take(&mut self.reported);
                 if !gone.is_empty() {
                     self.entries.retain(|e| e.state == State::Open || !gone.contains(&e.id));
+                    if let Some(timing) = &mut self.wire_timing {
+                        for id in &gone {
+                            timing.forget(*id);
+                        }
+                        self.last_results.retain(|_, id| !gone.contains(id));
+                    }
                 }
                 self.reported = self
                     .changes
@@ -674,7 +862,11 @@ impl AgentView {
             Retention::Window { cap } => {
                 self.stub_to(cap);
                 if self.awaiting_stored.is_none() {
-                    self.evict_to(cap);
+                    if let Some(window) = self.block_window {
+                        self.evict_blocks(cap, window.entries);
+                    } else {
+                        self.evict_to(cap);
+                    }
                 }
             }
         }
@@ -689,7 +881,14 @@ impl AgentView {
 
     /// A page could not be read: the view stops asking for earlier history.
     pub fn give_up_earlier(&mut self) {
-        self.earlier = None;
+        self.set_earlier(None);
+    }
+
+    pub fn set_earlier(&mut self, earlier: Option<String>) {
+        self.earlier = earlier;
+        if self.earlier.is_none() {
+            self.unmatched.clear();
+        }
     }
 
     /// The user is browsing history (the view is not at its end): the window may be `BROWSING_FACTOR` times as big
@@ -702,14 +901,25 @@ impl AgentView {
         self.browsing
     }
 
-    /// The text and source path metadata held by the closed entries.
+    /// Retained transcript payload, including open entries in a row-oriented window.
     pub fn held_bytes(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.state == State::Closed)
-            .map(|e| e.block.weight() + e.source_cwd.as_ref().map_or(0, |p| p.as_os_str().len()))
-            .sum::<usize>()
-            + self.argument_bytes()
+        self.entries.iter().map(|e| self.entry_bytes(e)).sum()
+    }
+
+    fn entry_bytes(&self, entry: &Entry) -> usize {
+        if entry.state == State::Open && self.block_window.is_none() {
+            return 0;
+        }
+        let streaming = match &entry.block {
+            Block::Call(c) if self.open_calls.get(&c.id) == Some(&entry.id) => {
+                self.streaming.get(&c.id).map_or(0, |s| s.json.len())
+            }
+            _ => 0,
+        };
+        entry.block.weight()
+            + self.result_bytes(entry.id)
+            + entry.source_cwd.as_ref().map_or(0, |p| p.as_os_str().len())
+            + streaming
     }
 
     /// What the closed entries may hold: `cap`, and `BROWSING_FACTOR` times as much while browsing.
@@ -739,7 +949,13 @@ impl AgentView {
                 break;
             }
             let before = self.entries.len();
-            self.entries.retain(|e| e.id >= cut || e.state == State::Open);
+            self.entries.retain(|e| {
+                let keep = e.id >= cut || e.state == State::Open;
+                if !keep && let Some(timing) = &mut self.wire_timing {
+                    timing.forget(e.id);
+                }
+                keep
+            });
             self.tools = self.tools.split_off(&cut);
             self.pinned.retain(|id| *id >= cut);
             self.last_results.retain(|_, id| *id >= cut);
@@ -756,6 +972,186 @@ impl AgentView {
         }
     }
 
+    fn forget_entry(&mut self, entry: &Entry) {
+        self.pinned.remove(&entry.id);
+        self.tools.remove(&entry.id);
+        self.thinking_started.remove(&entry.id);
+        self.skipped.remove(&entry.id);
+        self.images_asked.retain(|(id, _)| *id != entry.id);
+        if let Some(trace) = &mut self.wire_timing {
+            trace.tools.remove(&entry.id);
+            trace.rows.remove(&entry.id);
+        }
+        if let Some(Key::Call(call)) = &entry.key {
+            if self.open_calls.get(call) == Some(&entry.id) {
+                self.open_calls.remove(call);
+                self.streaming.remove(call);
+            }
+            if self.last_results.get(call) == Some(&entry.id) {
+                self.last_results.remove(call);
+            }
+        }
+    }
+
+    fn evict_blocks(&mut self, cap: usize, count: usize) {
+        let mut held = self.held_bytes() + self.stream.live_bytes();
+        let mut rows = self.entries.len() + usize::from(self.stream.live_open() || self.stream.thinking_active());
+        if held <= cap && rows <= count {
+            return;
+        }
+        let mut entries = std::mem::take(&mut self.entries);
+        let mut first_kept = None;
+        let mut removed = false;
+        let mut prefix = false;
+        entries.retain(|entry| {
+            if (held <= cap && rows <= count)
+                || self.pinned.contains(&entry.id)
+                || (entry.origin == Origin::Client
+                    && matches!(&entry.block, Block::Notice { text, .. } if text == OLDER_NOT_SHOWN))
+            {
+                first_kept.get_or_insert(entry.id);
+                return true;
+            }
+            held -= self.entry_bytes(entry);
+            self.forget_entry(entry);
+            rows -= 1;
+            removed = true;
+            if first_kept.is_some() {
+                self.changes.push(Change::Removed(entry.id));
+            } else {
+                prefix = true;
+            }
+            false
+        });
+        if removed {
+            self.turns.retain(|start| {
+                start.first >= BlockId(self.next_id) || entries.binary_search_by_key(&start.first, |e| e.id).is_ok()
+            });
+        }
+        if prefix {
+            self.changes.push(Change::Evicted(first_kept.unwrap_or(BlockId(self.next_id))));
+        }
+        self.entries = entries;
+    }
+
+    /// The start of a call may be on an unfetched snapshot page. Retain the bounded suffix that can still
+    /// be matched to that start, separately from calls already known to the view.
+    fn remember_tool_event(&mut self, id: &str, e: AgentEvent) {
+        let Some(window) = self.block_window else { return };
+        if self.earlier.is_none()
+            || id.len() > 1024
+            || (!self.unmatched.contains_key(id) && self.unmatched.len() >= OPEN_CALLS_MAX)
+        {
+            return;
+        }
+        let events = self.unmatched.entry(id.to_owned()).or_default();
+        let room = events.len() < 8;
+        let e = match e {
+            AgentEvent::ToolOutput { id, mut chunk } => {
+                chunk.truncate(chunk.floor_char_boundary(window.text.min(chunk.len())));
+                chunk.shrink_to_fit();
+                AgentEvent::ToolOutput { id, chunk }
+            }
+            AgentEvent::ToolCallDelta { id, mut json } => {
+                json.truncate(json.floor_char_boundary(STREAMING_ARGS_MAX.min(json.len())));
+                json.shrink_to_fit();
+                AgentEvent::ToolCallDelta { id, json }
+            }
+            e => e,
+        };
+        match (events.last_mut(), e) {
+            (Some(AgentEvent::ToolOutput { chunk: held, .. }), AgentEvent::ToolOutput { chunk, .. }) => {
+                crate::stream::push_bounded(held, &chunk, window.text);
+            }
+            (Some(AgentEvent::ToolCallDelta { json: held, .. }), AgentEvent::ToolCallDelta { json, .. }) => {
+                let end = json.floor_char_boundary((STREAMING_ARGS_MAX.saturating_sub(held.len())).min(json.len()));
+                held.push_str(&json[..end]);
+            }
+            (_, e) if room => events.push(e),
+            _ => {}
+        }
+    }
+
+    pub fn finish_block(&mut self) {
+        self.stream.flush_reveal();
+        self.finish_thinking();
+        self.end_text_block();
+    }
+
+    /// The snapshot protocol groups tool events separately from prose, with source directories local to the page.
+    pub fn append_snapshot(&mut self, blocks: Vec<Vec<AgentEvent>>, earlier: Option<String>) {
+        let cwd = self.source_cwd.clone();
+        for events in blocks {
+            self.finish_block();
+            for e in events {
+                self.on_event(e);
+            }
+        }
+        // The last block can be live; only commit it here if restoring the live cwd would relabel it.
+        if self.source_cwd != cwd {
+            self.finish_block();
+        }
+        self.source_cwd = cwd;
+        self.set_earlier(earlier);
+    }
+
+    pub fn replace_snapshot(&mut self, blocks: Vec<Vec<AgentEvent>>, earlier: Option<String>) {
+        let mut next = self.fresh_replay();
+        next.catching_up = self.catching_up;
+        next.observing = self.observing;
+        next.next_id = self.next_id;
+        next.low_id = self.low_id;
+        next.append_snapshot(blocks, earlier);
+        next.finish_block();
+        next.status = std::mem::take(&mut self.status);
+        next.seen_status = self.seen_status;
+        next.seen_permissions = self.seen_permissions;
+        next.queued = std::mem::take(&mut self.queued);
+        next.jobs = std::mem::take(&mut self.jobs);
+        next.job_out = std::mem::take(&mut self.job_out);
+        next.todo = std::mem::take(&mut self.todo);
+        next.spend = std::mem::take(&mut self.spend);
+        next.subagent_cost = self.subagent_cost;
+        next.child_costs = std::mem::take(&mut self.child_costs);
+        next.failed = false;
+        next.changes.push(Change::Reset);
+        *self = next;
+    }
+
+    fn earlier_does_not_fit(&mut self) {
+        self.give_up_earlier();
+        self.low_id -= 1;
+        let id = BlockId(self.low_id);
+        let block = Block::Notice { text: OLDER_NOT_SHOWN.into(), tone: NoticeTone::Info };
+        self.entries.insert(
+            0,
+            Entry {
+                id,
+                origin: Origin::Client,
+                state: State::Closed,
+                key: None,
+                fold: Fold::Folded,
+                block,
+                source_cwd: None,
+                generation: 0,
+            },
+        );
+        self.changes.push(Change::Prepended { first: id, last: id });
+    }
+
+    pub fn prepend_snapshot(&mut self, blocks: Vec<Vec<AgentEvent>>, earlier: Option<String>) {
+        self.prepend(
+            blocks
+                .into_iter()
+                .flat_map(|mut events| {
+                    events.push(AgentEvent::BlockEnd);
+                    events
+                })
+                .collect(),
+            earlier,
+        );
+    }
+
     /// Entries for an earlier page of the stored conversation (`history_page`: its events and the entry the history
     /// before it ends at) go in front of the ones held. The page is read as a conversation would be and its entries
     /// take ids below the first, so every id keeps its meaning.
@@ -764,15 +1160,52 @@ impl AgentView {
             .with_fold(self.default_fold)
             .with_blobs(self.blobs.clone())
             .with_home(self.home.clone());
+        if let Some(window) = self.block_window {
+            page = page.with_block_window(window.entries, window.text);
+        }
+        if self.wire_timing.is_some() {
+            page = page.with_wire_timing();
+        }
         for e in events {
             page.on_event(e);
         }
-        page.stream.flush_reveal();
-        page.drain();
-        page.finish_thinking();
-        // A call the page ends before the result of is not running.
-        page.remove_open_calls(false);
+        page.finish_block();
         page.drop_compaction();
+        let mut replaced = HashSet::new();
+        if let Some(window) = self.block_window {
+            let open: Vec<_> = page.open_calls.keys().cloned().collect();
+            for call in open {
+                if let Some(events) = self.unmatched.remove(&call) {
+                    for e in events {
+                        page.on_event(e);
+                    }
+                    if let Some(&id) = self.last_results.get(&call) {
+                        replaced.insert(id);
+                    }
+                } else if self.open_calls.contains_key(&call) || self.last_results.contains_key(&call) {
+                    page.remove_open_call(&call);
+                }
+            }
+            let replaced_bytes: usize =
+                replaced.iter().filter_map(|&id| self.entry(id)).map(|e| self.entry_bytes(e)).sum();
+            if let Retention::Window { cap } = self.retention
+                && (self.held_bytes() + self.stream.live_bytes() + page.held_bytes() - replaced_bytes > cap
+                    || self.entries.len() + page.entries.len() - replaced.len() > window.entries)
+            {
+                self.earlier_does_not_fit();
+                return;
+            }
+        } else {
+            // Turn-oriented pages contain no running calls.
+            page.remove_open_calls(false);
+        }
+        for id in replaced {
+            if let Some(i) = self.index_of(id) {
+                let entry = self.entries.remove(i);
+                self.forget_entry(&entry);
+                self.changes.push(Change::Removed(id));
+            }
+        }
         let span = page.next_id - FIRST_ID;
         let base = self.low_id - span;
         let moved = |id: BlockId| BlockId(base + (id.0 - FIRST_ID));
@@ -785,18 +1218,70 @@ impl AgentView {
         entries.append(&mut self.entries);
         self.entries = entries;
         self.tools.extend(std::mem::take(&mut page.tools).into_iter().map(|(id, source)| (moved(id), source)));
+        if let (Some(trace), Some(older)) = (&mut self.wire_timing, page.wire_timing.take()) {
+            trace.tools.extend(older.tools.into_iter().map(|(id, timing)| (moved(id), timing)));
+            trace.rows.extend(older.rows.into_iter().map(|(id, timing)| (moved(id), timing)));
+        }
+        self.thinking_started.extend(page.thinking_started.drain().map(|(id, start)| (moved(id), start)));
+        self.skipped.extend(page.skipped.drain().map(moved));
+        for (call, id) in page.open_calls.drain() {
+            self.open_calls.entry(call).or_insert_with(|| moved(id));
+        }
+        self.streaming.extend(page.streaming.drain());
+        if self.block_window.is_some() {
+            for (call, id) in page.last_results.drain() {
+                self.last_results.entry(call).or_insert_with(|| moved(id));
+            }
+        }
         let mut turns: VecDeque<TurnStart> =
             page.turns.drain(..).map(|t| TurnStart { first: moved(t.first), leaf: t.leaf }).collect();
         turns.append(&mut self.turns);
         self.turns = turns;
         self.low_id = base;
-        self.earlier = earlier;
+        self.set_earlier(earlier);
         if let (Some(first), Some(last)) = (first, last) {
             self.changes.push(Change::Prepended { first, last });
         }
     }
 
+    fn record_wire_timing(&mut self, timing: Timing) {
+        let Some(trace) = &mut self.wire_timing else { return };
+        match timing {
+            Timing::Turn { started_ms, duration_ms: None } => trace.turn_started_ms = Some(started_ms),
+            Timing::Turn { started_ms, duration_ms: Some(duration_ms) } => {
+                trace.turn_started_ms = None;
+                self.push_timing_row("Turn".into(), TimingRow { kind: TimingRowKind::Turn, started_ms, duration_ms });
+            }
+            Timing::Job { name, started_ms, duration_ms } => {
+                self.push_timing_row(name, TimingRow { kind: TimingRowKind::Job, started_ms, duration_ms });
+            }
+            Timing::Tool { id, started_ms, duration_ms } => {
+                let Some(block) = self.open_calls.get(&id).into_iter().chain(self.last_results.get(&id)).max() else {
+                    return;
+                };
+                if let Ok(i) = self.entries.binary_search_by_key(block, |e| e.id) {
+                    let timing = ToolTiming { started_ms, duration_ms };
+                    if trace.tools.insert(*block, timing) != Some(timing) {
+                        self.touch(i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_timing_row(&mut self, label: String, row: TimingRow) {
+        self.finish_thinking();
+        self.end_text_block();
+        let id = self.push_block(Block::Notice { text: label, tone: NoticeTone::Info });
+        if let Some(trace) = &mut self.wire_timing {
+            trace.rows.insert(id, row);
+        }
+    }
+
     fn notice(&mut self, text: &str) {
+        if self.block_window.is_some() && !text.is_empty() {
+            self.finish_block();
+        }
         self.push_block(Block::Notice { text: text.to_string(), tone: NoticeTone::Info });
     }
 
@@ -919,6 +1404,12 @@ impl AgentView {
             .with_fold(self.start_fold)
             .with_retention(self.retention)
             .with_home(self.home.take());
+        if self.wire_timing.is_some() {
+            next = next.with_wire_timing();
+        }
+        if let Some(window) = self.block_window {
+            next = next.with_block_window(window.entries, window.text);
+        }
         next.browsing = self.browsing;
         next.stored_notices = self.stored_notices;
         next.term_size = self.term_size;
@@ -945,7 +1436,17 @@ impl AgentView {
         let mut next = self.fresh_replay();
         next.replaying_retained = true;
         next.status = std::mem::take(&mut self.status);
+        next.seen_status = self.seen_status;
+        next.seen_permissions = self.seen_permissions;
         next.earlier = self.earlier.take();
+        if let (Some(older), Some(current)) = (&mut next.wire_timing, &mut self.wire_timing) {
+            older.tools = std::mem::take(&mut current.tools);
+            older.tools.retain(|id, _| *id < checkpoint.end);
+            older.rows = std::mem::take(&mut current.rows);
+            older.rows.retain(|id, _| *id < checkpoint.end);
+        }
+        next.thinking_started = std::mem::take(&mut self.thinking_started);
+        next.thinking_started.retain(|id, _| *id < checkpoint.end);
         next.next_id = self.next_id;
         next.low_id = self.low_id;
         next.changes = std::mem::take(&mut self.changes);
@@ -1059,23 +1560,31 @@ impl AgentView {
                 self.awaiting_stored = None;
             }
             AgentEvent::ConnectionWire(wire) => self.stored_notices = wire >= mu_base::wire::STORED_TOOLS_WIRE,
-            AgentEvent::Earlier { upto } => self.earlier = Some(upto),
+            AgentEvent::Earlier { upto } => self.set_earlier(Some(upto)),
             AgentEvent::Withdrawn => {
                 self.withdrew = true;
                 self.withdraw_prompt();
             }
             AgentEvent::TurnStart => {
+                if self.block_window.is_some() && !self.catching_up {
+                    self.finish_block();
+                }
                 self.turn_prompt = None;
                 self.withdrew = false;
+                self.failed = false;
                 self.running = true;
                 self.turn_started = Some(now);
                 self.bell.on_turn_start();
             }
             AgentEvent::Woken { jobs, notify } => {
+                if self.block_window.is_some() {
+                    self.finish_block();
+                }
                 self.bell.on_woken();
                 self.push_block(Block::Woken { jobs, notify });
             }
             AgentEvent::UserPrompt { text, images, command } => {
+                self.failed = false;
                 self.finish_thinking();
                 self.end_text_block();
                 let images = images.iter().map(|i| ImageRef::of(&self.blobs, i)).collect();
@@ -1085,10 +1594,15 @@ impl AgentView {
                 }
             }
             AgentEvent::Text(s) => {
+                self.failed = false;
                 if self.reply_text.is_empty() {
                     self.reply_start = self.next_id;
                 }
-                self.reply_text.push_str(&s);
+                if self.block_window.is_some() {
+                    self.finish_thinking();
+                } else {
+                    self.reply_text.push_str(&s);
+                }
                 self.stream.queue_reveal(Kind::Text, s);
                 self.drain();
             }
@@ -1099,27 +1613,48 @@ impl AgentView {
                 self.push_block(Block::Usage { text });
             }
             AgentEvent::Thinking(s) => {
+                if self.block_window.is_some() && self.stream.live_open() {
+                    self.end_text_block();
+                }
                 self.stream.queue_reveal(Kind::Thinking, s);
                 self.drain();
             }
             AgentEvent::ToolCallStart { id, name, builtin } => {
                 self.finish_thinking();
                 self.end_text_block();
-                self.open_call_entry(id.clone(), name, json!({}), CallState::Streaming, builtin);
-                self.streaming.insert(id, StreamingArgs { json: Default::default(), stale: false });
+                if self.block_window.is_none()
+                    || (self.open_calls.len() < OPEN_CALLS_MAX && id.len() + name.len() <= 1024 && !self.open_calls.contains_key(&id))
+                {
+                    let bounded = self.block_window.is_some() || matches!(self.retention, Retention::Window { .. });
+                    let remaining = bounded.then_some(STREAMING_ARGS_MAX);
+                    self.open_call_entry(id.clone(), name, json!({}), CallState::Streaming, builtin);
+                    self.streaming.insert(id, StreamingArgs { json: Default::default(), remaining, stale: false });
+                }
             }
             AgentEvent::ToolCallDelta { id, json } => {
                 if let Some(s) = self.streaming.get_mut(&id) {
-                    s.json.push(&json);
-                    s.stale = true;
+                    s.push(&json);
+                } else if !self.open_calls.contains_key(&id) {
+                    self.remember_tool_event(&id, AgentEvent::ToolCallDelta { id: id.clone(), json });
                 }
             }
-            AgentEvent::BlockEnd => self.end_text_block(),
+            AgentEvent::BlockEnd => self.finish_block(),
             AgentEvent::ToolStart { id, name, args, builtin } => {
+                self.failed = false;
                 self.streaming.remove(&id);
+                self.unmatched.remove(&id);
                 self.finish_thinking();
                 self.end_text_block();
-                if name == "bash"
+                let args = if let Some(window) = self.block_window {
+                    if id.len() + name.len() > 1024 {
+                        self.remove_open_call(&id);
+                        return fx;
+                    }
+                    bounded_call_args(args, window.text)
+                } else {
+                    args
+                };
+                if self.block_window.is_none() && name == "bash"
                     && let Some(c) = args["command"].as_str()
                 {
                     push_capped(&mut self.bash_cmds, c.to_string());
@@ -1137,9 +1672,10 @@ impl AgentView {
                         }
                         self.touch(i);
                     }
-                    None => {
+                    None if self.block_window.is_none() || self.open_calls.len() < OPEN_CALLS_MAX => {
                         self.open_call_entry(id, name, args, CallState::Running, builtin);
                     }
+                    None => {}
                 }
             }
             AgentEvent::PtyOpen { id, input, reply } => {
@@ -1163,9 +1699,15 @@ impl AgentView {
                     p.feed(&chunk);
                 } else if let Some(i) = self.open_call(&id) {
                     if let Block::Call(c) = &mut self.entries[i].block {
-                        c.live.push(&chunk);
+                        if let Some(window) = self.block_window {
+                            c.live.push_bounded(&chunk, window.text);
+                        } else {
+                            c.live.push(&chunk);
+                        }
                     }
                     self.touch(i);
+                } else {
+                    self.remember_tool_event(&id, AgentEvent::ToolOutput { id: id.clone(), chunk });
                 }
             }
             AgentEvent::ToolEnd { id, name, output } => {
@@ -1178,9 +1720,33 @@ impl AgentView {
                     Some(Block::Call(c)) => c.args.clone(),
                     _ => Value::Null,
                 };
-                self.finish_tool_result(open, &id, &name, &args, &output);
+                let fallback = if self.block_window.is_some() && output.text.is_empty() && output.display.is_none() && output.meta.is_none() {
+                    let mut text = match open.map(|i| &self.entries[i].block) {
+                        Some(Block::Call(c)) => c.live.text(),
+                        _ => String::new(),
+                    };
+                    if let Some(events) = self.unmatched.get(&id) {
+                        for e in events {
+                            if let AgentEvent::ToolOutput { chunk, .. } = e {
+                                text.push_str(chunk);
+                            }
+                        }
+                    }
+                    (!text.is_empty()).then_some(text)
+                } else {
+                    None
+                };
+                self.finish_tool_result(open, &id, &name, &args, &output, fallback);
+                if open.is_none() && self.block_window.is_some() && self.earlier.is_some() {
+                    self.remember_tool_event(&id, AgentEvent::ToolEnd {
+                        id: id.clone(), name, output: deferred::copy_output(&output),
+                    });
+                }
             }
             AgentEvent::Request(RequestUpdate::Sent { .. }) => {
+                if self.block_window.is_some() {
+                    self.finish_block();
+                }
                 self.attempt_start = Some(BlockId(self.next_id));
             }
             AgentEvent::Request(RequestUpdate::Restarted) => {
@@ -1201,12 +1767,17 @@ impl AgentView {
                     }
                 }
                 self.attempt_start = Some(BlockId(self.next_id));
-                self.notice("Restarted model request; partial output abandoned");
+                if self.block_window.is_none() {
+                    self.notice("Restarted model request; partial output abandoned");
+                }
             }
             AgentEvent::Request(RequestUpdate::Ended) => self.attempt_start = None,
             AgentEvent::Request(_) => {}
             AgentEvent::Retry { attempt, max_attempts, delay, reason } => {
                 self.reply_text.clear();
+                if self.block_window.is_some() {
+                    self.finish_block();
+                }
                 self.stream.reset_stream();
                 self.remove_open_calls(true);
                 let block = self.push_block(Block::Retry { attempt, max: max_attempts, reason, delay });
@@ -1240,10 +1811,17 @@ impl AgentView {
             }
             AgentEvent::Notice(s) => self.notice(&s),
             AgentEvent::Answered { approval, summary, host, answer } => {
+                if self.block_window.is_some() {
+                    self.finish_block();
+                }
                 self.push_block(Block::Answered { approval, summary, host, answer });
             }
             AgentEvent::Role { control, .. } => self.observing = !control,
             AgentEvent::Error(text) => {
+                if self.block_window.is_some() {
+                    self.finish_block();
+                }
+                self.failed = true;
                 if AgentEvent::Error(text.clone()).compaction_activity() == Some(false) {
                     self.compacting = false;
                     self.drop_compaction();
@@ -1288,7 +1866,8 @@ impl AgentView {
                             })
                     })
                 });
-                for r in v.iter().filter(|r| !r.state.is_active()) {
+                let show_cards = self.block_window.is_none();
+                for r in v.iter().filter(|r| show_cards && !r.state.is_active()) {
                     if self.jobs_committed.insert(r.name.clone()) {
                         self.notify(&mut fx, NotifyKind::JobDone);
                         // The periodic read may not have seen the end of the session.
@@ -1332,7 +1911,8 @@ impl AgentView {
                     }
                 }
                 self.child_usage.retain(|name, _| v.iter().any(|j| &j.name == name && j.state.is_active()));
-                self.job_out.retain(|id, _| v.iter().any(|j| &j.name == id));
+                self.job_out.retain(|id, _| v.iter().any(|j| &j.name == id
+                    && self.jobs.iter().find(|old| &old.name == id).is_none_or(|old| old.started == j.started)));
                 self.jobs = v;
                 if !self.job_focus.as_ref().is_some_and(|f| self.running_names().contains(f)) {
                     self.job_focus = None;
@@ -1367,9 +1947,19 @@ impl AgentView {
             }
             AgentEvent::PlanList(list) => fx.push(Effect::PlanList(list)),
             AgentEvent::RewindPoints(list) => fx.push(Effect::RewindPoints(list)),
-            AgentEvent::Status(s) => self.status = s,
+            AgentEvent::Status(s) => {
+                if self.seen_status && self.status.session_path != s.session_path {
+                    self.failed = false;
+                }
+                self.seen_status = true;
+                self.seen_permissions = true;
+                self.status = s;
+            }
             AgentEvent::ThinkingLevel(t) => self.status.thinking = t.as_str().into(),
-            AgentEvent::PermissionMode(m) => self.status.permissions = m,
+            AgentEvent::PermissionMode(m) => {
+                self.seen_permissions = true;
+                self.status.permissions = m;
+            }
             AgentEvent::Todo(v) => {
                 self.todo = serde_json::from_value(v).unwrap_or_default();
                 self.sync_todo();
@@ -1379,6 +1969,7 @@ impl AgentView {
                 note_mentioned(&mut self.recent_files, &self.reply_text);
                 self.reply_text.clear();
                 self.pty = None;
+                self.finish_thinking();
                 self.stream.end_turn();
                 self.drain();
                 self.remove_open_calls(false);
@@ -1388,13 +1979,19 @@ impl AgentView {
                 self.failover_candidate = None;
                 self.running = false;
                 self.turn_started = None;
+                if let Some(timing) = &mut self.wire_timing {
+                    timing.turn_started_ms = None;
+                }
                 let jobs_running = self.jobs.iter().any(|j| j.state.is_active());
                 if let Some(kind) = self.bell.on_turn_end(aborted, jobs_running) {
                     self.notify(&mut fx, bell::finished_as(kind, &self.notify_cfg));
                 }
                 let withdrew = std::mem::take(&mut self.withdrew);
-                if aborted && !withdrew {
-                    self.notice("[aborted]");
+                if aborted {
+                    self.failed = true;
+                    if !withdrew {
+                        self.notice(ABORT_NOTICE);
+                    }
                 }
                 fx.push(Effect::TurnEnded { aborted });
             }
@@ -1402,11 +1999,26 @@ impl AgentView {
             AgentEvent::Queue(q) => self.queued = q,
             AgentEvent::QueuedDropped(queued) => fx.push(Effect::Restore { queued }),
             AgentEvent::QueuePopped(p) => fx.push(Effect::Popped(p)),
-            AgentEvent::TurnFailed => self.bell.on_turn_failed(),
-            AgentEvent::Exit
-            | AgentEvent::ToolSkipped { .. }
-            | AgentEvent::To { .. }
-            | AgentEvent::Timing(_)
+            AgentEvent::TurnFailed => {
+                self.failed = true;
+                self.bell.on_turn_failed();
+            }
+            AgentEvent::Timing(timing) => {
+                if let Timing::Tool { id, .. } = &timing
+                    && (self.unmatched.contains_key(id) || (!self.open_calls.contains_key(id) && !self.last_results.contains_key(id)))
+                {
+                    self.remember_tool_event(id, AgentEvent::Timing(timing.clone()));
+                }
+                self.record_wire_timing(timing);
+            }
+            AgentEvent::ToolSkipped { id } if self.block_window.is_some() => {
+                if let Some(&block) = self.open_calls.get(&id) {
+                    self.skipped.insert(block);
+                } else {
+                    self.remember_tool_event(&id, AgentEvent::ToolSkipped { id: id.clone() });
+                }
+            }
+            AgentEvent::Exit | AgentEvent::ToolSkipped { .. } | AgentEvent::To { .. }
             | AgentEvent::Rewound
             | AgentEvent::QueueTaken { .. }
             // The server turns it into a pushed row.
@@ -1419,8 +2031,15 @@ impl AgentView {
     }
 
     fn finish_thinking(&mut self) {
+        let start = if self.block_window.is_some() { self.thinking_started_ms(None) } else { None };
+        let next = self.next_id;
         self.stream.finish_thinking();
         self.drain();
+        if let Some(start) = start
+            && next != self.next_id
+        {
+            self.thinking_started.insert(BlockId(next), start);
+        }
     }
 
     /// The text before this point is complete: a message's blocks come one after another, so what a model says
@@ -1506,7 +2125,15 @@ impl AgentView {
     }
 
     /// The call ended: its entry (or a new one) becomes the result and closes.
-    fn finish_tool_result(&mut self, open: Option<usize>, call: &str, name: &str, args: &Value, output: &ToolOutput) {
+    fn finish_tool_result(
+        &mut self,
+        open: Option<usize>,
+        call: &str,
+        name: &str,
+        args: &Value,
+        output: &ToolOutput,
+        fallback: Option<String>,
+    ) {
         let builtin = match open.map(|i| &self.entries[i].block) {
             Some(Block::Call(c)) => c.builtin,
             _ => true,
@@ -1528,10 +2155,32 @@ impl AgentView {
                 self.changes.push(Change::Closed(e.id));
                 e.id
             }
-            None => self.push_folded(block, fold),
+            None => {
+                let id = self.push_folded(block, fold);
+                if self.block_window.is_some()
+                    && let Some(entry) = self.entries.last_mut()
+                {
+                    entry.key = Some(Key::Call(call.to_owned()));
+                }
+                id
+            }
         };
-        self.note_result(id, call, name, args, builtin, output);
+        self.skipped.remove(&id);
+        if self.wire_timing.is_some() && self.retention == Retention::Open {
+            self.last_results.insert(call.to_string(), id);
+        }
+        self.note_result(deferred::ResultNote { id, call, name, args, builtin, output, fallback });
     }
+}
+
+fn unix_started_ms(start: Instant) -> Option<i64> {
+    SystemTime::now()
+        .checked_sub(start.elapsed())?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
 }
 
 /// Newest entries win once the list holds `BASH_CMDS_MAX`.
@@ -2003,6 +2652,83 @@ mod tests {
         let shown = pending(&v);
         assert!(shown.contains("the output"), "{shown}");
         assert!(shown.contains("artifact://2") && shown.contains("Exit: 3"), "{shown}");
+    }
+
+    #[test]
+    fn a_streaming_write_keeps_only_a_bounded_utf8_prefix() {
+        let mut v = view().with_retention(Retention::Window { cap: 64 << 10 }).with_block_window(50, 64 << 10);
+        v.on_event(call_start("a", "write"));
+        let delta = |json: String| AgentEvent::ToolCallDelta { id: "a".into(), json };
+        let prefix = r#"{"path":"note.md","content":""#;
+        v.on_event(delta(prefix.into()));
+        v.on_event(delta("🚀".repeat(STREAMING_ARGS_MAX)));
+        v.refresh_call_args();
+        let (entry, call) = v.open_calls()[0];
+        let expected = "🚀".repeat((STREAMING_ARGS_MAX - prefix.len()) / 4);
+        assert_eq!(call.args["path"], "note.md");
+        assert_eq!(call.args["content"], expected);
+        assert!(v.held_bytes() <= 3 * STREAMING_ARGS_MAX);
+        let generation = entry.generation;
+        v.on_event(delta(r#"more"}"#.into()));
+        v.refresh_call_args();
+        assert_eq!(v.open_calls()[0].0.generation, generation, "no new preview once the prefix is full");
+    }
+
+    #[test]
+    fn a_row_window_counts_running_arguments_and_output() {
+        let cap = 24 << 10;
+        let mut v = view().with_retention(Retention::Window { cap }).with_block_window(50, cap);
+        let content = "x".repeat(1 << 20);
+        for id in ["a", "b", "c"] {
+            v.on_event(start(id, "write", json!({"path":"note.md", "content": content})));
+            v.on_event(AgentEvent::ToolOutput { id: id.into(), chunk: "x".repeat(8 << 10) });
+        }
+        v.take_changes();
+        let calls = v.open_calls();
+        assert_eq!(calls.len(), 1);
+        let (_, call) = calls[0];
+        assert_eq!(call.id, "c");
+        assert_eq!(call.args["path"], "note.md");
+        assert_eq!(call.args["content"].as_str().unwrap(), &content[..STREAMING_ARGS_MAX]);
+        assert!(v.held_bytes() >= STREAMING_ARGS_MAX + (8 << 10) && v.held_bytes() <= cap);
+    }
+
+    #[test]
+    fn tool_images_count_against_the_row_window() {
+        let mut v = view().with_block_window(50, 4096);
+        let data = "YWFh".repeat(128);
+        let mime = "image/png";
+        let result = |id: &str, output| AgentEvent::ToolEnd { id: id.into(), name: "read".into(), output };
+        v.on_event(result("c0", ToolOutput::ok("")));
+        let without_image = v.held_bytes();
+        let image_output = || {
+            let mut output = ToolOutput::ok("");
+            output.images.push(mu_base::message::Image {
+                data: data.clone(),
+                mime_type: mime.into(),
+                ..Default::default()
+            });
+            output
+        };
+        v.on_event(result("c1", image_output()));
+        let with_image = v.held_bytes() - without_image;
+        let Block::Result { images, .. } = &v.entries()[1].block else { panic!("expected a result") };
+        let expected_img_bytes = images[0].data.len() + images[0].blob.len() + images[0].mime.len();
+        assert!(expected_img_bytes > mime.len());
+        assert!(with_image >= without_image + expected_img_bytes);
+        v.set_retention(Retention::Window { cap: with_image + without_image });
+        v.on_event(result("c2", image_output()));
+        v.take_changes();
+        assert_eq!(v.entries().len(), 1);
+        let entry = &v.entries()[0];
+        let Block::Result { images, .. } = &entry.block else { panic!("expected a result") };
+        if mu_base::wire::loopback_on() {
+            assert!(!images[0].blob.is_empty());
+        } else {
+            assert_eq!(images[0].data, data);
+        }
+        assert_eq!(v.tool_details(entry.id).unwrap().call, "c2");
+        assert_eq!(v.held_bytes(), with_image);
     }
 
     #[test]
@@ -2855,6 +3581,154 @@ mod tests {
             matches!(fx.as_slice(), [Effect::Notify(NotifyKind::TurnFailed), Effect::TurnEnded { aborted: false }]),
             "one ring for the failure"
         );
+    }
+
+    #[test]
+    fn failure_survives_turn_end_but_not_new_work() {
+        let mut v = view();
+        for resumes in [
+            AgentEvent::TurnStart,
+            AgentEvent::Text("working".into()),
+            start("tool", "bash", json!({"command": "true"})),
+            AgentEvent::user_prompt("try again"),
+        ] {
+            v.on_event(AgentEvent::TurnStart);
+            v.on_event(AgentEvent::Error("provider unavailable".into()));
+            v.on_event(AgentEvent::TurnEnd { aborted: false });
+            assert!(v.failed());
+            v.on_event(resumes);
+            assert!(!v.failed());
+        }
+        v.on_event(AgentEvent::TurnFailed);
+        v.on_event(AgentEvent::TurnEnd { aborted: false });
+        assert!(v.failed(), "an explicit failure does not need an error row");
+    }
+
+    #[test]
+    fn failure_survives_status_updates_until_the_session_changes() {
+        let mut v = view();
+        let status =
+            |session_path: &str| StatusSnapshot { session_path: Some(session_path.into()), ..Default::default() };
+        v.on_event(AgentEvent::Error("failed before status".into()));
+        v.on_event(AgentEvent::Status(status("one")));
+        assert!(v.failed(), "the first status does not establish a session change");
+        v.on_event(AgentEvent::Status(StatusSnapshot { model_name: "another model".into(), ..status("one") }));
+        assert!(v.failed());
+        v.on_event(AgentEvent::Status(status("two")));
+        assert!(!v.failed());
+    }
+
+    #[test]
+    fn an_abort_is_retryable_without_changing_client_owned_restore_state() {
+        let mut v = view();
+        v.on_event(AgentEvent::TurnStart);
+        let fx = v.on_event(AgentEvent::TurnEnd { aborted: true });
+        assert!(v.failed());
+        assert!(!v.turn_aborted);
+        assert!(matches!(fx.as_slice(), [Effect::TurnEnded { aborted: true }]));
+        assert!(matches!(&v.entries()[0].block, Block::Notice { text, .. } if text == ABORT_NOTICE));
+    }
+
+    #[test]
+    fn snapshot_pages_reconcile_a_result_and_its_timing_at_the_start_of_the_call() {
+        let mut v = view().with_block_window(50, 4096).with_wire_timing();
+        v.append_snapshot(vec![vec![AgentEvent::user_prompt("recent")]], Some("snapshot:older".into()));
+        v.on_event(AgentEvent::ToolOutput { id: "a".into(), chunk: "after\n".into() });
+        v.on_event(AgentEvent::ToolEnd { id: "a".into(), name: "bash".into(), output: output("") });
+        v.on_event(AgentEvent::Timing(Timing::Tool { id: "a".into(), started_ms: 10, duration_ms: Some(5) }));
+        v.prepend_snapshot(
+            vec![vec![
+                start("a", "bash", json!({"command":"make"})),
+                AgentEvent::ToolOutput { id: "a".into(), chunk: "before\n".into() },
+            ]],
+            None,
+        );
+        assert_eq!(v.entries().len(), 2);
+        let id = v.entries()[0].id;
+        let tool = v.tool_details(id).unwrap();
+        assert_eq!(tool.args["command"], "make");
+        assert_eq!(tool.fallback, Some("before\nafter\n"));
+        assert_eq!(v.tool_timing(id), Some(ToolTiming { started_ms: 10, duration_ms: Some(5) }));
+        assert_eq!(v.earlier(), None);
+    }
+
+    #[test]
+    fn wire_timing_rows_are_opt_in_and_follow_committed_prose() {
+        for enabled in [false, true] {
+            let mut v = if enabled { view().with_wire_timing() } else { view() };
+            v.on_event(AgentEvent::Timing(Timing::Turn { started_ms: 100, duration_ms: None }));
+            v.on_event(AgentEvent::TurnStart);
+            assert_eq!(v.turn_started_ms(), enabled.then_some(100), "a synthesized start can follow its timing");
+            v.on_event(AgentEvent::Text("reply".into()));
+            v.on_event(AgentEvent::Timing(Timing::Turn { started_ms: 100, duration_ms: Some(50) }));
+            v.on_event(AgentEvent::Timing(Timing::Job { name: "job".into(), started_ms: 95, duration_ms: 60 }));
+            v.on_event(AgentEvent::TurnEnd { aborted: false });
+            assert!(matches!(&v.entries()[0].block, Block::Prose { md, .. } if md.src == "reply"));
+            assert_eq!(v.turn_started_ms(), None);
+            if enabled {
+                for (n, kind, label, started_ms, duration_ms) in
+                    [(1, TimingRowKind::Turn, "Turn", 100, 50), (2, TimingRowKind::Job, "job", 95, 60)]
+                {
+                    assert!(matches!(&v.entries()[n].block, Block::Notice { text, .. } if text == label));
+                    assert_eq!(v.timing_row(v.entries()[n].id), Some(TimingRow { kind, started_ms, duration_ms }));
+                }
+            } else {
+                assert_eq!(v.entries().len(), 1);
+            }
+        }
+    }
+
+    fn tool_clock(id: &str, started_ms: i64, duration_ms: Option<u64>) -> AgentEvent {
+        AgentEvent::Timing(Timing::Tool { id: id.into(), started_ms, duration_ms })
+    }
+
+    #[test]
+    fn tool_timing_follows_the_call_into_its_result_and_not_into_a_reused_call_id() {
+        let mut v = view().with_wire_timing().with_retention(Retention::Open);
+        v.on_event(start("same", "bash", json!({"command": "true"})));
+        let first = v.entries()[0].id;
+        v.on_event(tool_clock("same", 100, None));
+        assert_eq!(v.tool_timing(first), Some(ToolTiming { started_ms: 100, duration_ms: None }));
+        v.on_event(AgentEvent::ToolEnd { id: "same".into(), name: "bash".into(), output: output("ok") });
+        v.on_event(tool_clock("same", 100, Some(50)));
+        v.on_event(start("same", "bash", json!({"command": "true"})));
+        let second = v.entries()[1].id;
+        v.on_event(tool_clock("same", 200, None));
+        assert_eq!(v.tool_timing(first), Some(ToolTiming { started_ms: 100, duration_ms: Some(50) }));
+        assert_eq!(v.tool_timing(second), Some(ToolTiming { started_ms: 200, duration_ms: None }));
+
+        let changes = v.take_changes();
+        assert!(changes.contains(&Change::Changed(first)));
+        assert!(v.tool_timing(first).is_some(), "closed rows are kept until reported");
+        v.take_changes();
+        assert!(v.entry(first).is_none());
+        assert_eq!(v.tool_timing(first), None);
+        v.on_event(AgentEvent::TurnEnd { aborted: true });
+        assert!(v.entry(second).is_none());
+        assert_eq!(v.tool_timing(second), None);
+    }
+
+    #[test]
+    fn timing_rows_leave_with_evicted_entries_and_timing_stays_enabled_after_reset() {
+        let mut v = view().with_wire_timing().with_retention(Retention::Window { cap: 0 });
+        v.on_event(AgentEvent::TurnMark { leaf: None });
+        v.on_event(AgentEvent::Timing(Timing::Job { name: "job".into(), started_ms: 7, duration_ms: 20 }));
+        let old = v.entries()[0].id;
+        v.on_event(AgentEvent::TurnMark { leaf: Some("next".into()) });
+        v.on_event(AgentEvent::Notice("new turn".into()));
+        v.take_changes();
+        assert!(v.entry(old).is_none());
+        assert_eq!(v.timing_row(old), None);
+
+        v.on_event(AgentEvent::Timing(Timing::Turn { started_ms: 50, duration_ms: None }));
+        v.on_event(AgentEvent::Error("old failure".into()));
+        v.clear_conversation();
+        assert!(!v.failed());
+        assert_eq!(v.turn_started_ms(), None);
+        v.on_event(AgentEvent::Timing(Timing::Turn { started_ms: 100, duration_ms: None }));
+        assert_eq!(v.turn_started_ms(), Some(100));
+        v.on_event(AgentEvent::TurnEnd { aborted: false });
+        assert_eq!(v.turn_started_ms(), None);
     }
 
     #[test]

@@ -81,6 +81,7 @@ pub fn never_opened(path: &str) -> Option<String> {
 
 /// The path to hand to the opener for a file on this machine: `path` with its symlinks resolved, refused when its own
 /// extension or the resolved one is in `NEVER_OPEN`. Reads the file system.
+#[cfg(feature = "local-host")]
 pub fn resolve_for_open(path: &str) -> Result<std::path::PathBuf, String> {
     if let Some(ext) = never_opened(path) {
         return Err(format!("Refusing to open a {ext} file; it would run"));
@@ -118,6 +119,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "local-host")]
     #[test]
     fn a_symlink_is_judged_by_the_file_it_points_to() {
         let dir = std::env::temp_dir().join(format!("mu-open-link-{}", std::process::id()));

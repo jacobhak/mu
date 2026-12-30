@@ -4,6 +4,7 @@
 //! five-hour bucket. A bucket without `remaining_fraction` has no data and is left out.
 
 use anyhow::{Context, Result, bail};
+pub use mu_common::usage::AntigravityGroup as Group;
 use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
@@ -12,30 +13,6 @@ use tokio::process::Command;
 
 /// `agy usage` asks the account backend, which takes seconds.
 const TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Which quota group serves a model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
-    /// Gemini and orchestrator models.
-    Gemini,
-    /// Claude and GPT models.
-    ThirdParty,
-}
-
-impl Group {
-    /// The group a model's wire id (`gemini-4-neon-low`, `claude-opus-5-5-high`) bills against.
-    pub fn of_model(wire_id: &str) -> Self {
-        let id = wire_id.to_ascii_lowercase();
-        if id.starts_with("claude") || id.starts_with("gpt") { Self::ThirdParty } else { Self::Gemini }
-    }
-
-    fn bucket_prefix(self) -> &'static str {
-        match self {
-            Self::Gemini => "gemini-",
-            Self::ThirdParty => "3p-",
-        }
-    }
-}
 
 /// One limit of a group.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,8 +61,12 @@ struct ReportBucket {
 /// The buckets of `group` in the JSON `agy usage --json` printed.
 pub fn parse(json: &str, group: Group) -> Option<Vec<Bucket>> {
     let out: Vec<_> =
-        report_buckets(json)?.filter(|b| b.id.starts_with(group.bucket_prefix())).filter_map(to_bucket).collect();
+        report_buckets(json)?.filter(|b| bucket_group(&b.id) == Some(group)).filter_map(to_bucket).collect();
     (!out.is_empty()).then_some(out)
+}
+
+fn bucket_group(id: &str) -> Option<Group> {
+    Group::from_id(id.split_once('-')?.0)
 }
 
 fn report_buckets(json: &str) -> Option<impl Iterator<Item = ReportBucket>> {
@@ -115,7 +96,7 @@ pub async fn fetch_all(command: &Path) -> Result<Option<Vec<(Group, Bucket)>>> {
 fn parse_all(json: &str) -> Option<Vec<(Group, Bucket)>> {
     let out: Vec<_> = report_buckets(json)?
         .filter_map(|b| {
-            let group = [Group::Gemini, Group::ThirdParty].into_iter().find(|g| b.id.starts_with(g.bucket_prefix()))?;
+            let group = bucket_group(&b.id)?;
             Some((group, to_bucket(b)?))
         })
         .collect();

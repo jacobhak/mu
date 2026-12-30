@@ -1,17 +1,30 @@
 //! Discover remote usage hosts and query them over host or observer streams.
 
+#[cfg(feature = "local-host")]
 use super::{USAGE, UsageArgs, UsageRange, UsageReply, wire_error};
-use crate::attach::{HostCalls, Join, Link, Refused, Who, connect};
-use crate::host::{decode, encode, sessions};
-use mu_base::config::Configs;
-use mu_base::wire::{History, Role};
+#[cfg(feature = "local-host")]
+use crate::{
+    attach::{HostCalls, Join, Link, Refused, Who, connect},
+    host::{decode, encode, sessions},
+};
+#[cfg(feature = "local-host")]
+use mu_base::{
+    config::Configs,
+    wire::{History, Role},
+};
+#[cfg(feature = "local-host")]
 use mu_common::paths::Home;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+#[cfg(feature = "local-host")]
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime},
+};
+#[cfg(feature = "local-host")]
 use tokio::sync::mpsc::unbounded_channel;
 
+#[cfg(feature = "local-host")]
 const WAIT: Duration = Duration::from_secs(75);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +34,7 @@ pub enum Issue {
 }
 
 pub const NEEDS_AGENT_OR_REMOTE: &str = "Usage needs a running agent or a newer mu on the remote.";
+#[cfg(feature = "local-host")]
 const NEEDS_UPDATE: &str = "Update mu on this host to see its usage.";
 
 pub enum Target {
@@ -29,6 +43,7 @@ pub enum Target {
     Unavailable(Issue),
 }
 
+#[cfg(feature = "local-host")]
 pub async fn discover(home: &Home) -> BTreeMap<String, Target> {
     let config_home = home.clone();
     let sources = tokio::task::spawn_blocking(move || Configs::load_in(&config_home).mu.session_sources()).await;
@@ -38,6 +53,7 @@ pub async fn discover(home: &Home) -> BTreeMap<String, Target> {
     }
 }
 
+#[cfg(feature = "local-host")]
 fn targets(remote: sessions::Remote) -> BTreeMap<String, Target> {
     let mut targets: BTreeMap<_, _> =
         remote.host_commands.into_iter().map(|(name, cmd)| (name, Target::Host(cmd))).collect();
@@ -59,6 +75,7 @@ fn targets(remote: sessions::Remote) -> BTreeMap<String, Target> {
 }
 
 /// Requires a `LocalSet`. Reports cached limits before requesting a refresh. The callback's boolean marks the final result, including an early failure.
+#[cfg(feature = "local-host")]
 pub async fn query_link(
     home: Home,
     target: Target,
@@ -113,6 +130,7 @@ pub async fn query_link(
     }
 }
 
+#[cfg(feature = "local-host")]
 fn refusal(refused: Refused, host_only: bool) -> Issue {
     match refused {
         Refused::Failed(why)
@@ -127,7 +145,7 @@ fn refusal(refused: Refused, host_only: bool) -> Issue {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-host"))]
 mod tests {
     use super::*;
     use crate::host::HostInfo;

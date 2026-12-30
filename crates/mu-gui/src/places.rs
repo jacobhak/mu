@@ -1,8 +1,8 @@
 //! Where a draft can start, and the profile's recent folders on each host.
 
+use crate::limits::MAX_RECENT_PROJECTS;
 use crate::watch::Roster;
 use mu_common::paths::Home;
-use mu_front::limits::MAX_RECENT_PROJECTS;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;

@@ -5,7 +5,8 @@ use crate::limits;
 use mu_base::config::NotifyKind;
 use mu_base::prlink::PrLink;
 use mu_github::{
-    ChecksRollup, PrState, PrSummary, Repo, ReviewDecision, StackEntry, badge_state, current_pr, derive_stacks,
+    ChecksRollup, Mergeable, PrState, PrSummary, Repo, ReviewDecision, StackEntry, badge_state, current_pr,
+    derive_stacks,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -35,6 +36,23 @@ pub struct SessionPrInput {
     pub focused: bool,
 }
 
+/// A PR in the session's pull request list (stacked PRs are indented by `depth`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackRow {
+    pub repo: Repo,
+    pub number: u64,
+    pub show_repo: bool,
+    pub title: String,
+    pub state: PrState,
+    pub mergeable: Mergeable,
+    pub checks: ChecksRollup,
+    pub review: ReviewDecision,
+    pub head: String,
+    pub base: String,
+    pub depth: usize,
+    pub current: bool,
+}
+
 /// A session's pull requests: the linked ones and the open ones of its branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionPrs {
@@ -62,6 +80,51 @@ impl SessionPrs {
     /// The stack `prs[index]` belongs to, if it is in a chain of more than one PR.
     pub fn stack_of(&self, index: usize) -> Option<&[StackEntry]> {
         self.stacks.iter().find(|s| s.iter().any(|e| e.index == index)).map(Vec::as_slice)
+    }
+
+    /// Rows for all PRs when there is more than one, and the active PR's stack, root first.
+    pub fn stack_rows(&self, active: Option<usize>) -> (Vec<StackRow>, Vec<PrSummary>) {
+        if self.prs.len() <= 1 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut chains = derive_stacks(&self.prs);
+        chains.sort_by(|a, b| {
+            let key = |c: &[StackEntry]| {
+                let live = c.iter().any(|e| self.prs[e.index].state.is_live());
+                let updated = c.iter().map(|e| self.prs[e.index].updated_at.as_str()).max().unwrap_or("");
+                (live, updated)
+            };
+            key(b).cmp(&key(a)).then_with(|| {
+                let pa = &self.prs[a[0].index];
+                let pb = &self.prs[b[0].index];
+                (&pa.repo.name, pa.number).cmp(&(&pb.repo.name, pb.number))
+            })
+        });
+        let show_repo = self.prs.iter().any(|p| !p.repo.same_as(&self.prs[0].repo));
+        let mut rows = Vec::with_capacity(self.prs.len());
+        for chain in chains {
+            for e in chain {
+                let Some(p) = self.prs.get(e.index) else { continue };
+                rows.push(StackRow {
+                    repo: p.repo.clone(),
+                    number: p.number,
+                    show_repo,
+                    title: p.title.clone(),
+                    state: p.state,
+                    mergeable: p.mergeable,
+                    checks: p.checks,
+                    review: p.review,
+                    head: p.head_ref.clone(),
+                    base: p.base_ref.clone(),
+                    depth: e.depth,
+                    current: active == Some(e.index),
+                });
+            }
+        }
+        let stack_prs = active
+            .and_then(|i| self.stack_of(i))
+            .map_or_else(Vec::new, |stack| stack.iter().filter_map(|e| self.prs.get(e.index)).cloned().collect());
+        (rows, stack_prs)
     }
 
     /// The stack the current PR belongs to.

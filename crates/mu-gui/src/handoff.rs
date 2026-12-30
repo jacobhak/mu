@@ -7,8 +7,8 @@
 //! which passes each request to the UI through a channel. The socket's folder is the user's alone.
 
 use crate::guard;
+use crate::limits::{HANDOFF_LINE_BYTES, HANDOFF_WAIT};
 use crate::ux;
-use mu_front::limits::{HANDOFF_LINE_BYTES, HANDOFF_WAIT};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};

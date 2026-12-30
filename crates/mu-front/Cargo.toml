@@ -8,14 +8,14 @@ license.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 jiff.workspace = true
-libc.workspace = true
+libc = { workspace = true, optional = true }
 mu-base.workspace = true
 mu-common.workspace = true
 mu-github.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "process", "io-util", "time", "net"] }
+tokio = { workspace = true, features = ["rt", "sync", "io-util", "time"] }
 toml.workspace = true
 tree-sitter = { workspace = true, optional = true }
 tree-sitter-highlight = { workspace = true, optional = true }
@@ -42,6 +42,7 @@ vt100.workspace = true
 zeroize.workspace = true
 
 [features]
+local-host = ["dep:libc", "tokio/process", "tokio/net"]
 # Syntax highlighting of code (tree-sitter grammars); without it nothing is highlighted.
 syntax = [
     "dep:tree-sitter",
@@ -68,7 +69,7 @@ syntax = [
 [dev-dependencies]
 mu-github = { workspace = true, features = ["fake"] }
 mu-testutil.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "process", "io-util", "time", "net", "macros", "test-util"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 
 [lints]
 workspace = true

@@ -4,15 +4,19 @@
 
 use mu_base::live::{ClientInfo, LiveSession, id_of};
 use mu_base::message::Message;
+#[cfg(feature = "local-host")]
 use mu_common::paths::Home;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "local-host")]
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "local-host")]
 mod sources;
+#[cfg(feature = "local-host")]
 pub use sources::follow_sources;
 
 pub const RECENT_SESSIONS: &str = "recent_sessions";
@@ -56,6 +60,7 @@ const ARCHIVE_PAGE_SIZE: usize = 40;
 const ARCHIVE_PATH_BYTES: usize = 8192;
 
 /// Looks in every project of this profile. Active files are eligible too: resume resolves their holder.
+#[cfg(feature = "local-host")]
 pub fn session_archive(
     home: &Home,
     args: ArchiveArgs,
@@ -473,6 +478,7 @@ pub struct SourceRow {
 }
 
 /// A line of a source that says agents can be started on a remote: no `id`, a `remote` and a `new` command.
+#[cfg(any(feature = "local-host", test))]
 #[derive(Deserialize)]
 struct SourceTarget {
     remote: String,
@@ -495,6 +501,7 @@ pub struct Maintain {
     pub stale_agents: usize,
 }
 
+#[cfg(any(feature = "local-host", test))]
 impl Maintain {
     fn argv(&self, verb: &str) -> Option<&Vec<String>> {
         match verb {
@@ -543,6 +550,7 @@ impl SourceRow {
     }
 }
 
+#[cfg(any(feature = "local-host", test))]
 #[derive(Clone, Default, PartialEq)]
 struct SourceListing {
     rows: Vec<(LiveRow, Actions, bool)>,
@@ -553,6 +561,7 @@ struct SourceListing {
     host_commands: Vec<(String, String)>,
 }
 
+#[cfg(any(feature = "local-host", test))]
 impl SourceListing {
     fn record(&mut self, source: &str, v: serde_json::Value) -> Option<()> {
         if v.get("id").is_some() {
@@ -588,6 +597,7 @@ impl SourceListing {
     }
 }
 
+#[cfg(any(feature = "local-host", test))]
 fn source_listing(source: &str, out: &str) -> SourceListing {
     let mut listing = SourceListing::default();
     let mut rejected = false;
@@ -611,6 +621,7 @@ pub struct ClientEvidence {
 }
 
 impl ClientEvidence {
+    #[cfg(feature = "local-host")]
     fn of(row: &LiveRow, listed: bool) -> Self {
         let mut evidence = Self { ids: HashSet::new(), complete: listed };
         for client in &row.live.clients {
@@ -633,6 +644,7 @@ impl ClientEvidence {
         evidence
     }
 
+    #[cfg(feature = "local-host")]
     fn merge(&mut self, other: Self) {
         // Missing IDs are negative evidence only when every row supplies the same complete set.
         self.complete &= other.complete && self.ids == other.ids;
@@ -668,6 +680,7 @@ pub struct SourcePoll {
     pub failed_hosts: HashSet<String>,
 }
 
+#[cfg(feature = "local-host")]
 impl Remote {
     fn add_source<'a>(&mut self, argv: &[String], listings: Option<impl Iterator<Item = &'a SourceListing>>) {
         let Some(listings) = listings else {
@@ -705,6 +718,7 @@ impl Remote {
 }
 
 /// Runs every source at once and collects what they print. A source that fails or is slow adds none.
+#[cfg(feature = "local-host")]
 pub async fn remote_rows(home: &Home, sources: &[Vec<String>]) -> Remote {
     let mut runs = tokio::task::JoinSet::new();
     for (index, argv) in sources.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
@@ -733,6 +747,7 @@ pub async fn remote_rows(home: &Home, sources: &[Vec<String>]) -> Remote {
 
 /// Runs a row action's command in `dir` (else mu's own); `stdin` is fed to it (else it reads nothing). Ok is
 /// the first line it prints, Err the first line it complains with.
+#[cfg(feature = "local-host")]
 pub async fn run_action(
     home: &Home,
     argv: &[String],
@@ -745,6 +760,7 @@ pub async fn run_action(
 }
 
 /// How a command ended: whether it succeeded, and the first line of each stream.
+#[cfg(feature = "local-host")]
 struct Ran {
     ok: bool,
     status: std::process::ExitStatus,
@@ -752,12 +768,14 @@ struct Ran {
     stderr: Option<String>,
 }
 
+#[cfg(feature = "local-host")]
 impl Ran {
     fn error(&self) -> String {
         self.stderr.clone().unwrap_or_else(|| format!("exited with {}", self.status))
     }
 }
 
+#[cfg(feature = "local-host")]
 async fn run_command(
     home: &Home,
     argv: &[String],
@@ -860,6 +878,7 @@ pub fn describe_maintain(verb: &str, line: &str) -> String {
 
 /// Runs the `update` or `status` command of remote `a.remote` (every remote that offers it, in parallel, for
 /// `None`) with `a.args` and `--json` appended, and describes what each printed.
+#[cfg(feature = "local-host")]
 pub async fn maintain(
     home: &Home,
     known: HashMap<String, Maintain>,
@@ -903,6 +922,7 @@ pub async fn maintain(
 }
 
 /// Starts an agent in the standalone host process's working directory and profile.
+#[cfg(feature = "local-host")]
 pub async fn start_local_agent(args: serde_json::Value, wire: u32) -> Result<serde_json::Value, String> {
     let options = NewLocalAgentArgs::parse(args, wire)?.local;
     let exe = mu_common::paths::self_exe().map_err(|e| format!("cannot locate mu: {e}"))?;
@@ -912,6 +932,7 @@ pub async fn start_local_agent(args: serde_json::Value, wire: u32) -> Result<ser
     serde_json::to_value(started).map_err(|e| e.to_string())
 }
 
+#[cfg(feature = "local-host")]
 async fn run_local_agent(
     home: &Home,
     exe: &str,
@@ -936,6 +957,7 @@ async fn run_local_agent(
 /// Starts an agent on remote `a.remote` with the source's `new` command `argv` (run in `cwd`, with `a.args`
 /// appended). The first line it prints is a source row for the new agent: the row comes back with the
 /// commands for acting on it.
+#[cfg(feature = "local-host")]
 pub async fn start_on_remote(
     home: &Home,
     argv: Option<Vec<String>>,
@@ -956,11 +978,13 @@ pub async fn start_on_remote(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "local-host")]
     fn home() -> Home {
         Home::from_env()
     }
 
     /// A script in `dir`, run with `sh`.
+    #[cfg(feature = "local-host")]
     fn script(dir: &Path, body: &str) -> PathBuf {
         let s = dir.join("act.sh");
         mu_testutil::write_executable(&s, format!("#!/bin/sh\n{body}\n"));
@@ -1000,10 +1024,12 @@ mod tests {
         assert!(rows[0].0.live.clients[0].observer && rows[0].0.live.clients[0].host == "laptop");
     }
 
+    #[cfg(feature = "local-host")]
     fn printing_source(out: &str) -> Vec<String> {
         vec!["/usr/bin/printf".into(), "%s\n".into(), out.into()]
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test]
     async fn only_an_explicit_marker_from_a_successful_source_counts_as_a_complete_host() {
         let out = r#"{"remote":"empty","new":["new"],"list_complete":true}
@@ -1023,6 +1049,7 @@ mod tests {
         assert!(found.maintain.contains_key("maintenance"));
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test]
     async fn a_rejected_agent_row_cancels_only_its_sources_markers() {
         let bad = concat!(
@@ -1049,6 +1076,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test]
     async fn duplicate_agent_rows_require_consistent_complete_identity_lists_to_rule_out_a_client() {
         let first = r#"{"host":"far","id":"partial","clients":[]}
@@ -1127,6 +1155,7 @@ mod tests {
         assert_eq!(rows[0].0.host.as_deref(), Some("prog"));
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test]
     async fn a_local_launch_passes_options_as_arguments_and_omits_host_defaults() {
         use serde_json::json;
@@ -1165,6 +1194,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test]
     async fn a_new_agents_command_runs_in_the_given_directory_and_its_first_line_is_a_row() {
         let dir = mu_testutil::tmp();
@@ -1187,6 +1217,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("cwd")).unwrap().trim(), cwd.display().to_string());
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test]
     async fn maintain_runs_each_remotes_command_with_json_and_the_words_appended() {
         let dir = mu_testutil::tmp();
@@ -1252,6 +1283,7 @@ mod tests {
         assert_eq!(describe_maintain("update", "plain text"), "plain text");
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test]
     async fn starting_on_a_remote_without_a_target_or_a_row_says_why() {
         let dir = mu_testutil::tmp();
@@ -1264,6 +1296,7 @@ mod tests {
         assert_eq!(err, "/bin/sh printed no agent row: not a row");
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test]
     async fn an_action_gets_its_words_and_text_unchanged_and_reports_how_it_ended() {
         let dir = mu_testutil::tmp();

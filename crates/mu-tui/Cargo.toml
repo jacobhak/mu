@@ -13,7 +13,7 @@ mu-codex.workspace = true
 mu-deps.workspace = true
 mu-github.workspace = true
 mu-claude.workspace = true
-mu-front = { workspace = true, features = ["syntax"] }
+mu-front = { workspace = true, features = ["local-host", "syntax"] }
 mu-provider.workspace = true
 mu-session.workspace = true
 mu-tools.workspace = true

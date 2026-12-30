@@ -179,7 +179,7 @@ fn notices(t: &Theme, data: &Data<'_>) -> Option<Div> {
                         &note.text,
                         None,
                         Default::default(),
-                        mu_front::limits::LIMITS_TIP_COLUMNS,
+                        crate::limits::LIMITS_TIP_COLUMNS,
                     )
                     .iter()
                     .map(|row| mu_front::style::line_text(row))

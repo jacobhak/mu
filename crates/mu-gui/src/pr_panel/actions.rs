@@ -7,7 +7,7 @@ use crate::views::{
 };
 use gpui::{App, Entity, FocusHandle, Global, Subscription};
 use mu_front::composer::Field;
-use mu_github::{AutoMerge, Mergeable, PrEdit, Review, ReviewVerdict, Thread};
+use mu_github::{Mergeable, PrEdit, Review, ReviewVerdict, Thread};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -184,7 +184,7 @@ impl PrPanel {
                 return self.perform(
                     "updating the branch",
                     "Requested a branch update",
-                    move |c| async move { c.update_branch(&repo, n, &sha).await },
+                    move |service| pr_act::update_branch(service, repo, n, sha),
                     cx,
                 );
             }
@@ -193,7 +193,7 @@ impl PrPanel {
                 return self.perform(
                     "reopening",
                     "Reopened the pull request",
-                    move |c| async move { c.reopen(&repo, n).await },
+                    move |service| pr_act::reopen(service, repo, n),
                     cx,
                 );
             }
@@ -202,7 +202,7 @@ impl PrPanel {
                 return self.perform(
                     "converting to draft",
                     "Converted to draft",
-                    move |c| async move { c.convert_to_draft(&id).await },
+                    move |service| pr_act::draft(service, id),
                     cx,
                 );
             }
@@ -469,13 +469,13 @@ impl PrPanel {
         &mut self,
         review: u64,
         message: String,
-        _: Confirmed,
+        yes: Confirmed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Outcome {
         Self::check_dismiss(self.loaded_detail()?, review)?;
-        self.review_write(
-            pr_act::ReviewWrite::Dismiss { review, message },
+        self.review_action(
+            move |service, repo, number| pr_act::dismiss_review(service, repo, number, review, message, yes),
             "dismissing the review",
             "Dismissed the review",
             true,
@@ -493,12 +493,31 @@ impl PrPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Outcome {
+        self.review_action(
+            move |service, repo, number| pr_act::review_write(service, repo, number, write),
+            busy,
+            success,
+            close_text,
+            window,
+            cx,
+        )
+    }
+
+    fn review_action(
+        &mut self,
+        start: impl FnOnce(&PrService, Repo, u64) -> pr_act::Reply<PrDetail>,
+        busy: &'static str,
+        success: &'static str,
+        close_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
         if self.busy.is_some() {
             return Err(Refusal::new("Wait for the action that is running"));
         }
         let d = self.loaded_detail()?;
         let src = self.source.as_ref().ok_or_else(|| Refusal::new("There is no pull request"))?;
-        let rx = pr_act::review_write(&src.service, d.summary.repo.clone(), d.summary.number, write)
+        let rx = start(&src.service, d.summary.repo.clone(), d.summary.number)
             .ok_or_else(|| Refusal::failed("GitHub cannot be reached: there is no token"))?;
         let followed = self.followed;
         self.busy = Some(busy);
@@ -567,13 +586,15 @@ impl PrPanel {
         Ok(())
     }
 
-    fn perform<F, Fut>(&mut self, busy: &'static str, success: &'static str, f: F, cx: &mut Context<Self>) -> Outcome
-    where
-        F: FnOnce(mu_github::Client) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = mu_github::Result<()>> + 'static,
-    {
+    fn perform(
+        &mut self,
+        busy: &'static str,
+        success: &'static str,
+        start: impl FnOnce(&PrService) -> pr_act::Reply<()>,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
         let src = self.source.as_ref().ok_or_else(|| Refusal::new("There is no pull request"))?;
-        self.run(busy, src.service.run(f), move |()| Note::info(success), cx)
+        self.run(busy, start(&src.service), move |()| Note::info(success), cx)
     }
 
     fn delete_branch(
@@ -581,11 +602,11 @@ impl PrPanel {
         repo: Repo,
         branch: String,
         sha: String,
-        _: Confirmed,
+        yes: Confirmed,
         cx: &mut Context<Self>,
     ) -> Outcome {
         let src = self.source.as_ref().ok_or_else(|| Refusal::new("There is no pull request"))?;
-        let reply = pr_act::delete_branch(&src.service, repo, branch, sha);
+        let reply = pr_act::delete_branch(&src.service, repo, branch, sha, yes);
         self.run("deleting the branch", reply, |()| Note::info("Deleted the branch"), cx)
     }
 
@@ -598,7 +619,7 @@ impl PrPanel {
         self.perform(
             "adding to the merge queue",
             "Added to the merge queue",
-            move |c| async move { c.enqueue(&id, &sha).await },
+            move |service| pr_act::enqueue(service, id, sha),
             cx,
         )
     }
@@ -609,23 +630,7 @@ impl PrPanel {
         let plan = if d.auto_merge.is_some() { None } else { Some(self.plan_merge(cx)?.0) };
         let success = if plan.is_some() { "Enabled auto-merge" } else { "Disabled auto-merge" };
         self.actions.menu = false;
-        self.perform(
-            "changing auto-merge",
-            success,
-            move |c| async move {
-                c.set_auto_merge(
-                    &id,
-                    plan.as_ref().map(|p| AutoMerge {
-                        method: p.method,
-                        title: p.title.as_deref(),
-                        message: p.message.as_deref(),
-                        head_sha: &p.sha,
-                    }),
-                )
-                .await
-            },
-            cx,
-        )
+        self.perform("changing auto-merge", success, move |service| pr_act::set_auto_merge(service, id, plan), cx)
     }
 
     fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
@@ -652,7 +657,7 @@ impl PrPanel {
         }));
         self.actions.editor = Some(editor.clone());
         editor.update(cx, |e, cx| e.focus(window, cx));
-        if let Some(rx) = service.run(move |c| async move { c.edit_choices(&choices_repo).await }) {
+        if let Some(rx) = pr_act::edit_choices(&service, choices_repo) {
             let weak = editor.downgrade();
             cx.spawn(async move |this, cx| {
                 let result = rx.await;
@@ -703,9 +708,7 @@ impl PrPanel {
             return Ok(());
         }
         let src = self.source.as_ref().ok_or_else(|| Refusal::new("There is no pull request"))?;
-        let rx = src
-            .service
-            .run(move |c| async move { c.edit_pr(&repo, number, &before, &after).await })
+        let rx = pr_act::edit_pr(&src.service, repo, number, before, after)
             .ok_or_else(|| Refusal::failed("GitHub cannot be reached: there is no token"))?;
         let handle = window.window_handle();
         self.busy = Some("saving the pull request");

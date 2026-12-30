@@ -1,6 +1,6 @@
 //! Markdown to styled transcript lines in the active theme (mu-front lays them out).
 
-pub use mu_front::text::markdown::{code_blocks, links};
+pub use mu_front::text::markdown::code_blocks;
 
 use crate::text::highlight::syntax;
 use crate::text::line::{Line, to_lines};

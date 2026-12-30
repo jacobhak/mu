@@ -2280,7 +2280,6 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "jiff",
- "libc",
  "mu-base",
  "mu-common",
  "mu-github",

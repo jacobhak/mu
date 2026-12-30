@@ -1,5 +1,6 @@
 //! Workspace restore uses the first frame of the local watch so discovery can continue without relisting.
 use crate::launch::{self, AgentRow};
+use crate::limits::LIST_WAIT;
 use mu_common::paths::Home;
 use serde::Deserialize;
 use std::io;
@@ -131,7 +132,7 @@ pub(super) async fn follow(
     let mut lines = output.lines();
     let mut first = true;
     let mut refresh = None;
-    let mut deadline = Timer::from_std(asked) + mu_front::limits::LIST_WAIT;
+    let mut deadline = Timer::from_std(asked) + LIST_WAIT;
     loop {
         let line = tokio::select! {
             biased;
@@ -140,7 +141,7 @@ pub(super) async fn follow(
                 if request.is_none() { return Ok(()); }
                 let requested = Instant::now();
                 refresh = Some(requested);
-                deadline = Timer::from_std(requested) + mu_front::limits::LIST_WAIT;
+                deadline = Timer::from_std(requested) + LIST_WAIT;
                 timeout_at(deadline, input.write_all(b"refresh\n")).await.map_err(|_| timed_out())??;
                 continue;
             }

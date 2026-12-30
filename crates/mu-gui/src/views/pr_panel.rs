@@ -10,6 +10,7 @@ use crate::ux::{buttons, copy, press};
 use crate::zoom::pt;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Bounds, Div, ElementId, Pixels, Window, div};
+pub(crate) use mu_front::github::StackRow;
 use mu_front::keymap;
 use mu_front::text::markdown::Markdown;
 use mu_github::{
@@ -179,23 +180,6 @@ impl List {
 pub type Reveal = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
 
 pub type Press = Rc<dyn Fn(Act, &mut Window, &mut App)>;
-
-/// A PR in the session's pull requests list (stacked PRs are indented by `depth`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StackRow {
-    pub repo: Repo,
-    pub number: u64,
-    pub show_repo: bool,
-    pub title: String,
-    pub state: PrState,
-    pub mergeable: Mergeable,
-    pub checks: ChecksRollup,
-    pub review: ReviewDecision,
-    pub head: String,
-    pub base: String,
-    pub depth: usize,
-    pub current: bool,
-}
 
 /// What the panel has of its PR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

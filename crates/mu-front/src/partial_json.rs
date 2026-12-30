@@ -81,6 +81,10 @@ pub fn parse(s: &str) -> Option<Value> {
 }
 
 impl Partial {
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
     pub fn push(&mut self, delta: &str) {
         self.buf.push_str(delta);
         self.scan();

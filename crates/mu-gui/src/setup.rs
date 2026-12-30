@@ -19,7 +19,7 @@ use mu_front::host::context::{CONTEXT_TRUST, RefusedImport, Trusted, dirs_of};
 use mu_front::host::gateway_login::{GATEWAY_LOGINS, GATEWAY_STEP, GatewayStep, LoginRow};
 use mu_front::host::keys::{KEY_ROWS, KEY_TARGET, KeyFacts, KeyInfo, LoginTarget};
 use mu_front::host::mcp::MCP_TRUST;
-use mu_front::host::models::{ANTIGRAVITY_PROBE, CLAUDE_PROBE, CODEX_PROBE, IMPORT_MODELS, Imported};
+use mu_front::host::models::{IMPORT_MODELS, Imported, RuntimeProbe};
 use mu_front::host::startup::{self, ImportOffer, Startup, UntrustedFile};
 use mu_front::host::web::{WEB_STATE, WebState};
 use mu_front::host::{Pushed, decode};
@@ -249,8 +249,8 @@ enum Pending {
     Login,
     /// The gateway's sign-ins, which the picker's rows wait for (the key facts are in `held`).
     Gateways,
-    /// A local runtime's readiness (Claude Code, Antigravity), said once it is known.
-    Probe(LoginTarget),
+    /// A local runtime's readiness, said once it is known.
+    Probe(RuntimeProbe),
     /// An import of `source`'s setup.
     Import(String),
     /// Trusting the offered project files.
@@ -1249,17 +1249,10 @@ impl Setup {
                 Ok(_) => self.mcp_apply("trusted the project's MCP servers".into(), true),
                 Err(e) => self.fail(e),
             },
-            Pending::Probe(target) => {
-                let report = match target {
-                    LoginTarget::ClaudeCode => decode::<mu_claude::Readiness>(r).and_then(|r| r.report()),
-                    LoginTarget::Codex => decode::<mu_codex::Readiness>(r).and_then(|r| r.report()),
-                    _ => decode::<mu_antigravity::Readiness>(r).and_then(|r| r.report()),
-                };
-                match report {
-                    Ok(text) => vec![Act::Say(text), Act::RefreshCommands],
-                    Err(e) => self.fail(e),
-                }
-            }
+            Pending::Probe(probe) => match probe.report(r) {
+                Ok(text) => vec![Act::Say(text), Act::RefreshCommands],
+                Err(e) => self.fail(e),
+            },
             Pending::Target(then) => match decode::<Option<KeyInfo>>(r) {
                 Ok(Some(target)) => match then {
                     Then::Open | Then::CommandLogin(_) => self.open_key(target),
@@ -1634,17 +1627,16 @@ impl Setup {
             }
             LoginTarget::ChatGpt => self.begin_chatgpt(),
             LoginTarget::Setup => self.start_dependencies(dependency_flow::Flow::new(dependency_flow::Entry::Setup)),
-            t @ (LoginTarget::ClaudeCode | LoginTarget::Antigravity | LoginTarget::Codex) => {
-                let (name, what) = match t {
-                    LoginTarget::ClaudeCode => (CLAUDE_PROBE, "Claude Code CLI"),
-                    LoginTarget::Codex => (CODEX_PROBE, "Codex app-server"),
-                    _ => (ANTIGRAVITY_PROBE, "Antigravity ACP"),
-                };
-                let mut acts = vec![Act::Say(format!("Checking {what} readiness…"))];
-                acts.extend(self.ask(Pending::Probe(t), name, Value::Null));
-                acts
-            }
+            LoginTarget::ClaudeCode => self.probe_runtime(RuntimeProbe::ClaudeCode),
+            LoginTarget::Antigravity => self.probe_runtime(RuntimeProbe::Antigravity),
+            LoginTarget::Codex => self.probe_runtime(RuntimeProbe::Codex),
         }
+    }
+
+    fn probe_runtime(&mut self, probe: RuntimeProbe) -> Vec<Act> {
+        let mut acts = vec![Act::Say(probe.checking())];
+        acts.extend(self.ask(Pending::Probe(probe), probe.method(), Value::Null));
+        acts
     }
 
     fn next(&mut self) -> u64 {

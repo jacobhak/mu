@@ -1,5 +1,5 @@
 use super::*;
-use mu_front::limits::{QUOTA_REFRESH, QUOTA_TICK};
+use crate::limits::{QUOTA_REFRESH, QUOTA_TICK};
 
 #[gpui::test]
 fn status_quotas_include_remote_hosts_and_are_read_again(cx: &mut TestAppContext) {
