@@ -304,6 +304,9 @@ thread_local! {
     /// window draws on one thread.
     static SCROLLS: std::cell::RefCell<std::collections::HashMap<&'static str, (ScrollHandle, Option<usize>)>> =
         std::cell::RefCell::default();
+    /// Fallback per-id state for stateless scene renders of `scroll_list_pinned`.
+    static SCENE_PINNED_SCROLLS: std::cell::RefCell<std::collections::HashMap<&'static str, PinnedScroll>> =
+        std::cell::RefCell::default();
 }
 
 /// A scrolling column for a list the keys move a selection through: when `selected` (the index of the selected
@@ -321,24 +324,132 @@ pub fn scroll_list(id: &'static str, selected: Option<usize>) -> Stateful<Div> {
     div().id(id).flex().flex_col().overflow_y_scroll().track_scroll(&handle)
 }
 
-/// Which of `children` (indices among the list `id`'s children) its last frame drew at least partly in view, in
-/// their order. `None` when the list has not been drawn.
-pub fn in_view(id: &'static str, children: &[usize]) -> Option<Vec<usize>> {
-    let handle = SCROLLS.with(|s| s.borrow().get(id).map(|(h, _)| h.clone()))?;
-    let view = handle.bounds();
-    if view.size.height <= px(0.0) {
-        return None;
+/// Per-view scroll state for `scroll_list_pinned`, keeping independent windows' scroll offsets, viewport heights,
+/// and child bounds isolated from each other.
+#[derive(Clone, Default)]
+pub struct PinnedScroll {
+    handle: ScrollHandle,
+    last: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    applied_h: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
+    prev_h: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
+    children: std::rc::Rc<std::cell::RefCell<Vec<Bounds<gpui::Pixels>>>>,
+}
+
+impl PinnedScroll {
+    pub fn new() -> Self {
+        Self::default()
     }
-    let shown = children
-        .iter()
-        .copied()
-        .filter(|&i| {
-            handle
-                .bounds_for_item(i)
-                .is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom() && b.size.height > px(0.0))
-        })
-        .collect();
-    Some(shown)
+
+    /// Which of `children` (indices among the inner column's children) its last frame drew at least partly in view.
+    pub fn in_view(&self, children: &[usize]) -> Option<Vec<usize>> {
+        let view = self.handle.bounds();
+        if view.size.height <= px(0.0) {
+            return None;
+        }
+        let inner = self.children.borrow();
+        let shown = children
+            .iter()
+            .copied()
+            .filter(|&i| {
+                inner
+                    .get(i)
+                    .is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom() && b.size.height > px(0.0))
+            })
+            .collect();
+        Some(shown)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bounds(&self) -> Bounds<gpui::Pixels> {
+        self.handle.bounds()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_offset(&self) -> gpui::Point<gpui::Pixels> {
+        self.handle.max_offset()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn children_bounds(&self) -> Vec<Bounds<gpui::Pixels>> {
+        self.children.borrow().clone()
+    }
+}
+
+/// Callback invoked once when a pinned scroll list's viewport height or scroll offset changes during prepaint.
+pub type OnScrollResize = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Like `scroll_list`, but places `content` inside a non-shrinking inner flex column whose `min_h` matches the
+/// viewport height so `mt_auto()` pins trailing sections to the bottom when there is spare space while overflowing
+/// content still scrolls as one list. Uses per-view `scroll` state when provided, falling back to a scene-scoped
+/// entry by `id`.
+pub fn scroll_list_pinned(
+    id: &'static str,
+    scroll: Option<&PinnedScroll>,
+    selected: Option<usize>,
+    on_relayout: Option<OnScrollResize>,
+    content: Div,
+) -> Stateful<Div> {
+    let state = match scroll {
+        Some(s) => s.clone(),
+        None => SCENE_PINNED_SCROLLS.with(|m| m.borrow_mut().entry(id).or_default().clone()),
+    };
+    let prev_selected = state.last.get();
+    let scroll_to = (selected.is_some() && prev_selected != selected).then_some(selected).flatten();
+    state.last.set(selected);
+    let view_h = state.applied_h.get();
+    let track = state.handle.clone();
+    let applied_h = state.applied_h.clone();
+    let prev_h = state.prev_h.clone();
+    let children_cell = state.children.clone();
+    let inner = content
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .when(view_h > px(0.0), |d| d.min_h(view_h))
+        .on_children_prepainted(move |kids, window, cx| {
+            *children_cell.borrow_mut() = kids.clone();
+            let view = track.bounds();
+            if view.size.height > px(0.0) {
+                let actual = view.size.height;
+                let cur = applied_h.get();
+                let mut needs_relayout = false;
+                if (actual - cur).abs() <= px(1.0) {
+                    if (prev_h.get() - cur).abs() > px(1.0) && (actual - view_h).abs() <= px(1.0) {
+                        prev_h.set(cur);
+                    }
+                } else if (actual - prev_h.get()).abs() > px(1.0) {
+                    prev_h.set(cur);
+                    applied_h.set(actual);
+                    needs_relayout = true;
+                }
+                if let Some(ix) = scroll_to
+                    && let Some(item) = kids.get(ix)
+                {
+                    let offset = track.offset();
+                    let next_y = if item.top() < view.top() {
+                        Some(offset.y + (view.top() - item.top()))
+                    } else if item.bottom() > view.bottom() {
+                        Some(offset.y - (item.bottom() - view.bottom()))
+                    } else {
+                        None
+                    };
+                    if let Some(y) = next_y {
+                        let min_y = -track.max_offset().y;
+                        let clamped = y.clamp(min_y, px(0.0));
+                        if (clamped - offset.y).abs() > px(0.5) {
+                            track.set_offset(gpui::point(offset.x, clamped));
+                            needs_relayout = true;
+                        }
+                    }
+                }
+                if needs_relayout && let Some(on_relayout) = &on_relayout {
+                    let on_relayout = on_relayout.clone();
+                    window.defer(cx, move |window, cx| on_relayout(window, cx));
+                }
+            }
+        });
+    div().id(id).flex().flex_col().overflow_y_scroll().track_scroll(&state.handle).child(inner)
 }
 
 /// Digits of one width (`tnum`), for a number that changes in place (a running timer), so its neighbours stay put.

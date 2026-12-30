@@ -250,4 +250,70 @@ final class LayoutUnitTests: SampleUnitTestCase {
         XCTAssertLessThan(tiny.preferredWidth, 160)
         XCTAssertLessThanOrEqual(tiny.contentSize.width, tiny.bounds.width + 1)
     }
+
+    func testAgentSectionsAreCollapsibleAndPinWorkingAndArchivedToBottom() throws {
+        // Sample workspace has waiting (Needs you), idle (Idle), running (Working), and Archived.
+        // Use a tall iPad viewport so all sections fit with spare vertical space.
+        let list = try openSampleWorkspace(width: 400, height: 1100)
+        list.view.layoutIfNeeded()
+        list.tableView.layoutIfNeeded()
+        XCTAssertTrue(waitUntil(timeout: 2) {
+            list.view.layoutIfNeeded()
+            list.tableView.layoutIfNeeded()
+            guard let recent = self.findButton(id: "recentSectionToggle", in: list.tableView) else { return false }
+            let recentFrame = self.frameInWindow(recent)
+            let tableFrame = self.frameInWindow(list.tableView)
+            let visibleBottom = tableFrame.maxY - list.tableView.adjustedContentInset.bottom
+            return recentFrame.maxY <= visibleBottom + 1 && visibleBottom - recentFrame.maxY < 80
+        }, "Archived header did not pin inside the visible bottom")
+
+        let needsYou = try XCTUnwrap(findButton(id: "agentSectionToggle-needsYou", in: list.tableView))
+        let idle = try XCTUnwrap(findButton(id: "agentSectionToggle-idle", in: list.tableView))
+        let working = try XCTUnwrap(findButton(id: "agentSectionToggle-working", in: list.tableView))
+        let recent = try XCTUnwrap(findButton(id: "recentSectionToggle", in: list.tableView))
+
+        let tableFrame = frameInWindow(list.tableView)
+        let visibleTop = tableFrame.minY + list.tableView.adjustedContentInset.top
+        let visibleBottom = tableFrame.maxY - list.tableView.adjustedContentInset.bottom
+
+        // Top group flows from the top; bottom group (Working + Archived) is pinned to the bottom.
+        XCTAssertLessThan(frameInWindow(needsYou).minY - visibleTop, 60, "Needs you should sit near the top")
+        XCTAssertGreaterThan(frameInWindow(idle).minY, frameInWindow(needsYou).maxY)
+        XCTAssertGreaterThan(frameInWindow(working).minY - frameInWindow(idle).maxY, 80, "Spare space should separate Idle from bottom-pinned Working")
+        XCTAssertGreaterThan(frameInWindow(recent).minY, frameInWindow(working).maxY)
+        XCTAssertLessThanOrEqual(frameInWindow(recent).maxY, visibleBottom + 1, "Archived must stay above the bottom toolbar")
+        XCTAssertLessThan(visibleBottom - frameInWindow(recent).maxY, 80, "Archived should be pinned near the bottom")
+
+        // Collapsing Working hides its rows; tapping again expands them.
+        let workingSection = (0..<list.tableView.numberOfSections).first { section in
+            list.tableView.headerView(forSection: section).flatMap { findButton(id: "agentSectionToggle-working", in: $0) } != nil
+        }
+        let sec = try XCTUnwrap(workingSection)
+        let rowsBefore = list.tableView.numberOfRows(inSection: sec)
+        XCTAssertGreaterThan(rowsBefore, 0)
+        tap(working)
+        XCTAssertEqual(list.tableView.numberOfRows(inSection: sec), 0, "Collapsing Working should hide its rows")
+        tap(try XCTUnwrap(findButton(id: "agentSectionToggle-working", in: list.tableView)))
+        XCTAssertEqual(list.tableView.numberOfRows(inSection: sec), rowsBefore, "Expanding Working should restore its rows")
+
+        // Collapsing Needs you and Idle also works.
+        tap(needsYou)
+        XCTAssertEqual(list.tableView.numberOfRows(inSection: 0), 0, "Collapsing Needs you should hide its rows")
+        tap(idle)
+        XCTAssertEqual(list.tableView.numberOfRows(inSection: 1), 0, "Collapsing Idle should hide its rows")
+
+        // When the Undo banner appears, bottom-pinned Archived stays clear above it so it remains tappable.
+        let archivedRow = SessionRow(id: "done", path: "/s/done.jsonl", title: "Done session",
+                                     cwd: "/brewery", modified: 1, group: .archived, live: false, action: nil, offer: nil)
+        list.archived(archivedRow)
+        let banner = try XCTUnwrap(findView(id: "undoBanner", in: list.tableView))
+        XCTAssertTrue(waitUntil(timeout: 2) {
+            list.view.layoutIfNeeded()
+            list.tableView.layoutIfNeeded()
+            guard !banner.isHidden, let recentBtn = self.findButton(id: "recentSectionToggle", in: list.tableView) else {
+                return false
+            }
+            return self.frameInWindow(recentBtn).maxY <= self.frameInWindow(banner).minY + 1
+        }, "Archived toggle must clear the visible Undo banner")
+    }
 }
