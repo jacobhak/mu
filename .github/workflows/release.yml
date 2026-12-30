@@ -20,6 +20,8 @@ jobs:
       MU_REQUIRE_SHELLCHECK: 1
       MU_REQUIRE_NODE: 1
       MU_REQUIRE_JQ: 1
+      # ubuntu-22.04 ships libpcre2-dev 10.39, older than omp-builtins requires.
+      PCRE2_SYS_STATIC: "1"
     steps:
       - uses: actions/checkout@v4
         with:
