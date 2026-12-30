@@ -253,9 +253,32 @@ fn dot() -> Div {
 }
 
 /// The panel's top line: its name and who it follows.
-pub fn head(t: &Theme) -> Div {
+pub fn head(t: &Theme, dismiss: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static) -> Div {
     let heading = super::plan::heading(t, "Pull request", &super::plan::Scope::Following);
-    div().flex().flex_none().items_center().p(pt(metrics::PAD)).child(heading)
+    let close = press::pressable_fill(
+        "pr-panel-close",
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(pt(metrics::CONTROL_H_SM))
+            .rounded(pt(metrics::RADIUS))
+            .debug_selector(|| "pr-panel-close".into())
+            .child(icon(Icon::X, ty::BODY, t.secondary)),
+        Some(t.fill),
+        press::KeyRoute::Bind(&keymap::WINDOW_CLOSE_TILE),
+        dismiss,
+    );
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .px(pt(metrics::PAD))
+        .py(pt(metrics::STACK))
+        .child(heading)
+        .child(press::tip(close, "Close pull request panel"))
 }
 
 fn pill(t: &Theme, label: impl Into<gpui::SharedString>, ink: gpui::Hsla, fill: gpui::Hsla) -> Div {
@@ -364,7 +387,7 @@ pub fn header_actions(d: &PrDetail) -> impl Iterator<Item = (Command, &'static s
             Act::Extra(Command::DeleteBranch),
         )),
         Some((Command::Edit, "pr-edit", "Edit…", Act::Extra(Command::Edit))),
-        live.then_some((Command::Close, "pr-close", "Close", Act::Close)),
+        live.then_some((Command::Close, "pr-close", "Close PR", Act::Close)),
         (d.summary.state == PrState::Draft).then_some((Command::Ready, "pr-ready", "Ready for review", Act::Ready)),
         (live && d.checks.iter().any(|c| c.conclusion.is_failure())).then_some((
             Command::Rerun,

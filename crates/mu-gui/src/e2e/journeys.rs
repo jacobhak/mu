@@ -3462,6 +3462,17 @@ fn next_window_brings_the_following_window_forward_and_wraps(cx: &mut TestAppCon
     });
 }
 
+#[gpui::test]
+fn the_pr_panel_can_be_closed_without_a_pull_request(cx: &mut TestAppContext) {
+    let _env = env();
+    let mut app = App::launch(cx);
+    app.press("ctrl-x ctrl-p");
+    app.click("pr-panel-close");
+    assert!(app.bounds("pr-panel-close").is_none());
+    app.press("ctrl-x ctrl-p");
+    assert!(app.bounds("pr-panel-close").is_some());
+}
+
 /// A failing check from a local GitHub fixture reaches the real agent as a user message.
 #[gpui::test]
 fn the_pr_panel_sends_a_failing_check_to_the_agent_as_a_message(cx: &mut TestAppContext) {

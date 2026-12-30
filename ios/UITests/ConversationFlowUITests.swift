@@ -16,23 +16,27 @@ class ConversationFlowTestCase: XCTestCase {
             XCTAssertTrue(docs.waitForNonExistence(timeout: 5))
         }
     }
+
+    fileprivate func readingArea(in table: XCUIElement) -> CGRect {
+        var frame = table.frame
+        let dock = app.otherElements["sessionDock"]
+        if dock.exists, let bounds = try? dock.snapshot().frame, !bounds.isEmpty {
+            frame.size.height = max(0, min(frame.maxY, bounds.minY) - frame.minY)
+        }
+        return frame
+    }
+
+    fileprivate func shown(_ element: XCUIElement, in table: XCUIElement) -> Bool {
+        // XCTest can fail an isHittable query before UIKit assigns a new row its activation point.
+        guard element.exists, let frame = try? element.snapshot().frame, !frame.isEmpty else { return false }
+        return readingArea(in: table).contains(CGPoint(x: frame.midX, y: frame.midY))
+    }
 }
 
 /// History loading and boundary scrolling; kept in its own XCTestCase for parallel simulator execution.
 final class HistoryScrollingUITests: ConversationFlowTestCase {
-    private func readingArea(in table: XCUIElement) -> CGRect {
-        var frame = table.frame
-        let dock = app.otherElements["sessionDock"]
-        if dock.exists { frame.size.height = min(frame.maxY, dock.frame.minY) - frame.minY }
-        return frame
-    }
-
     private func waitForArchivedReply(_ reply: XCUIElement, in table: XCUIElement) {
-        // A newly inserted row can exist before UIKit has given its text a hit target.
-        let visible = NSPredicate { [self] _, _ in
-            guard reply.exists, let frame = try? reply.snapshot().frame, !frame.isEmpty else { return false }
-            return readingArea(in: table).contains(CGPoint(x: frame.midX, y: frame.midY))
-        }
+        let visible = NSPredicate { [self] _, _ in shown(reply, in: table) }
         let ready = XCTNSPredicateExpectation(predicate: visible, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, "loading history skipped the nearest reply")
     }
@@ -678,28 +682,19 @@ private extension ConversationFlowTestCase {
 
     func reveal(_ element: XCUIElement, in table: XCUIElement, olderFirst: Bool = true,
                 file: StaticString = #filePath, line: UInt = #line) {
-        // The dock can cover most of the table while an approval is pending.
-        var visible = table.frame
-        let dock = app.otherElements["sessionDock"]
-        let bottom = dock.exists && !dock.frame.isEmpty ? min(dock.frame.minY, visible.maxY) : visible.maxY
-        let height = max(0, bottom - visible.minY) / visible.height
-        visible.size.height *= height
-        func shown() -> Bool {
-            guard let frame = try? element.snapshot().frame else { return false }
-            return !frame.isEmpty && visible.contains(CGPoint(x: frame.midX, y: frame.midY)) && element.isHittable
-        }
         func step(older: Bool) {
+            let height = readingArea(in: table).height / table.frame.height
             let from = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: height * (older ? 0.15 : 0.85)))
             let to = table.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: height * (older ? 0.85 : 0.15)))
             from.press(forDuration: 0.01, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.1)
         }
         for older in [olderFirst, !olderFirst] {
             for _ in 0..<5 {
-                if shown() { return }
+                if shown(element, in: table) { return }
                 step(older: older)
             }
         }
-        if shown() { return }
+        if shown(element, in: table) { return }
         shot("99-not-found", onFailure: true)
         XCTFail("could not scroll to \(element)", file: file, line: line)
     }
