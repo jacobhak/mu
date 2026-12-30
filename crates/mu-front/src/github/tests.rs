@@ -1,9 +1,14 @@
+use super::actions::{self, MergePlan, ReviewWrite};
 use super::service::{Backend, pump};
 use super::state::Core;
 use super::*;
 use crate::limits;
 use mu_base::prlink::{LinkSource, PrLink};
-use mu_github::{Error, IssueLite, IssueState, Mergeable, PrLite, Resolved};
+use mu_github::fake::{Fake as Github, Resp};
+use mu_github::{
+    Client, DiffSide, Error, IssueLite, IssueState, MergeMethod, Mergeable, PrLite, Resolved, ReviewLine, Token,
+};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -29,6 +34,102 @@ fn summary(n: u64, head: &str, state: PrState) -> PrSummary {
         mergeable: Mergeable::Clean,
         updated_at: format!("2026-01-{n:02}T00:00:00Z"),
     }
+}
+
+fn github_data(data: Value) -> Resp {
+    Resp::ok(&json!({"data": data}).to_string())
+}
+
+fn action_service(fake: &Github) -> PrService {
+    PrService::fixed_with(Client::with_api(Token::new("tok").unwrap(), &fake.url).unwrap())
+}
+
+#[tokio::test]
+async fn merging_returns_branch_cleanup_failure_separately_and_never_cleans_up_after_a_failed_merge() {
+    for (head, expected) in [
+        ("abc", Ok(Some(Error::Refused("branch topic is the base of an open pull request".into())))),
+        ("moved", Err(Error::HeadMoved { expected: "abc".into(), actual: Some("moved".into()) })),
+    ] {
+        let fake = Github::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/graphql") if req.json()["variables"]["base"] == "topic" => {
+                github_data(json!({"repository":{"ref":{"target":{"oid":"abc"}},"pullRequests":{"totalCount":1}}}))
+            }
+            ("POST", "/graphql") => {
+                github_data(json!({"repository":{"p0":{"number":7,"state":"OPEN","headRefOid":head}}}))
+            }
+            ("PUT", "/repos/acme/mu/pulls/7/merge") => Resp::ok(r#"{"merged":true,"sha":"merge-tip"}"#),
+            _ => Resp::new(500, "unexpected request"),
+        })
+        .await;
+        let plan = MergePlan {
+            repo: repo(),
+            number: 7,
+            method: MergeMethod::Squash,
+            sha: "abc".into(),
+            title: Some("Reviewed title".into()),
+            message: Some("Reviewed message".into()),
+            delete: Some("topic".into()),
+        };
+        assert_eq!(actions::merge(&action_service(&fake), plan).unwrap().await.unwrap(), expected);
+        let reqs = fake.requests();
+        if head == "abc" {
+            assert_eq!(reqs.len(), 3);
+            assert_eq!(reqs[1].path, "/repos/acme/mu/pulls/7/merge");
+            assert_eq!(
+                reqs[1].json(),
+                json!({"merge_method":"squash","sha":"abc","commit_title":"Reviewed title","commit_message":"Reviewed message"})
+            );
+            assert_eq!(reqs[2].json()["variables"]["ref"], "refs/heads/topic");
+        } else {
+            assert_eq!(reqs.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_line_and_file_reviews_only_read_the_head() {
+    let fake = Github::start(|req| {
+        if req.path == "/graphql" && req.json()["variables"]["k"] == 7 {
+            github_data(json!({"repository":{"pullRequest":{"number":7,"state":"OPEN","headRefOid":"moved"}}}))
+        } else {
+            Resp::new(500, "unexpected request")
+        }
+    })
+    .await;
+    let service = action_service(&fake);
+    for write in [
+        ReviewWrite::Line {
+            anchor: ReviewLine { path: "file.rs".into(), line: 1, side: DiffSide::Right, start: None },
+            body: "line comment".into(),
+            head: "old".into(),
+            pending: true,
+        },
+        ReviewWrite::File { path: "file.rs".into(), body: "file comment".into(), head: "old".into(), pending: false },
+    ] {
+        let error = actions::review_write(&service, repo(), 7, write).unwrap().await.unwrap().unwrap_err();
+        assert_eq!(error, Error::Refused("The branch changed. Reopen Files Changed before commenting.".into()));
+    }
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn posting_a_comment_returns_detail_with_the_new_comment() {
+    let comment = Mutex::new(None);
+    let fake = Github::start(move |req| match req.path.as_str() {
+        "/repos/acme/mu/issues/7/comments" if req.method == "POST" => {
+            *comment.lock().unwrap() = req.json()["body"].as_str().map(str::to_owned);
+            Resp::new(201, "{}")
+        }
+        "/graphql" => {
+            let comments = comment.lock().unwrap().iter().map(|body| json!({"body":body})).collect::<Vec<_>>();
+            github_data(json!({"repository":{"pullRequest":{"number":7,"state":"OPEN","comments":{"nodes":comments}}}}))
+        }
+        _ => Resp::new(500, "unexpected request"),
+    })
+    .await;
+    let write = ReviewWrite::Conversation("Looks good".into());
+    let detail = actions::review_write(&action_service(&fake), repo(), 7, write).unwrap().await.unwrap().unwrap();
+    assert_eq!(detail.comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>(), ["Looks good"]);
 }
 
 #[test]
@@ -273,6 +374,46 @@ fn a_stack_is_derived_from_the_pull_requests() {
     run(&core, &fake, t0, 0);
     let s = core.snapshot("s").unwrap();
     assert_eq!((s.stacks.len(), s.stack_extra()), (1, 1));
+}
+
+#[test]
+fn stack_rows_order_live_chains_and_keep_the_selected_stack_separate() {
+    let root = summary(1, "a", PrState::Merged);
+    let mut child = summary(4, "b", PrState::Open);
+    child.base_ref = "a".into();
+    let mut cross = summary(4, "c", PrState::Open);
+    cross.repo = Repo::github("acme", "aardvark");
+    cross.base_ref = "a".into();
+    let mut tied = summary(2, "tied", PrState::Open);
+    tied.updated_at = child.updated_at.clone();
+    let older = summary(3, "older", PrState::Draft);
+    let closed = summary(6, "closed", PrState::Closed);
+    let s = SessionPrs::new(vec![older, tied, cross, root.clone(), closed, child.clone()]);
+    let (rows, selected) = s.stack_rows(Some(5));
+    assert!(rows.iter().all(|r| r.show_repo));
+    assert_eq!(
+        rows.iter().map(|r| (r.repo.name.as_str(), r.number, r.depth, r.current)).collect::<Vec<_>>(),
+        [
+            ("aardvark", 4, 0, false),
+            ("mu", 1, 0, false),
+            ("mu", 4, 1, true),
+            ("mu", 2, 0, false),
+            ("mu", 3, 0, false),
+            ("mu", 6, 0, false),
+        ]
+    );
+    assert!(s.stack_rows(Some(2)).1.is_empty());
+    assert_eq!(selected, [root, child]);
+}
+
+#[test]
+fn stack_rows_hide_a_lone_pr_and_skip_repo_labels_in_a_single_repo() {
+    let a = summary(1, "a", PrState::Open);
+    assert!(SessionPrs::new(vec![a.clone()]).stack_rows(Some(0)).0.is_empty());
+    let (rows, selected) = SessionPrs::new(vec![a, summary(2, "b", PrState::Open)]).stack_rows(None);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| !r.show_repo && !r.current));
+    assert!(selected.is_empty());
 }
 
 #[test]

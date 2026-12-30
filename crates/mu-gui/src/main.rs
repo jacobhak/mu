@@ -25,6 +25,7 @@ mod keys;
 mod launch;
 mod layouts;
 mod lifecycle;
+mod limits;
 mod menus;
 mod notify;
 mod palette;
@@ -112,7 +113,7 @@ fn main() {
     // `MU_PROFILE` may come from the shell's startup files, and they decide which app and which profile this is.
     let socket = home.gui_socket();
     let request = handoff::Request::open(chosen_profile.then(|| home.profile().map(str::to_string)).flatten());
-    let launches = match handoff::start(&socket, &request, mu_front::limits::HANDOFF_WAIT) {
+    let launches = match handoff::start(&socket, &request, limits::HANDOFF_WAIT) {
         Ok(handoff::Start::Handed) => return,
         Ok(handoff::Start::Serving(bound)) => {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

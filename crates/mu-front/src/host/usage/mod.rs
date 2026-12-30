@@ -6,6 +6,7 @@ mod stats;
 pub mod view;
 
 pub use limits::{AccountId, AccountKey, AccountLimits, LimitsSnapshot, LimitsSource, UsageLimit};
+pub use mu_common::usage::AntigravityGroup;
 pub use stats::{UsageBucket, UsageModel, UsageRange, UsageStats, UsageStatsBuilder, UsageTotals};
 
 use serde::{Deserialize, Serialize};

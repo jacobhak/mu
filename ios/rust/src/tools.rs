@@ -2,12 +2,11 @@
 //! hidden characters removed and noisy JSON folded into short `key: value` lines.
 
 use mu_base::tool::ToolOutput;
-use mu_base::wire::deferred_tool;
+use mu_front::agent_view::STREAMING_ARGS_MAX as INPUT_MAX;
 use mu_front::block::kind::{strip_file_tag, strip_model_notes};
 use mu_front::block::present::{Activity, Severity, one_line as safe_line, present};
-use mu_front::block::{Block, Call as LiveCall, CallState, LiveOutput, ToolKind};
+use mu_front::block::{Block, Call, LiveOutput, ToolKind};
 use serde_json::Value;
-use std::time::Instant;
 
 use crate::presentations::{NativeChart, NativeDiagram, RichResult};
 use crate::wire::hides;
@@ -15,7 +14,6 @@ use crate::wire::hides;
 /// What one tool run keeps, in bytes. Output beyond it keeps its start and its end.
 const OUTPUT_HEAD: usize = 12 << 10;
 const OUTPUT_TAIL: usize = 24 << 10;
-pub(crate) const INPUT_MAX: usize = 6 << 10;
 const STRING_MAX: usize = 240;
 const TITLE_MAX: usize = 120;
 const FACTS_MAX: usize = 200;
@@ -64,76 +62,42 @@ pub struct ToolRun {
     pub loaded_token: Option<String>,
 }
 
-/// A call as it started, kept until its result arrives.
-#[derive(Clone, Debug)]
-pub(crate) struct Call {
-    pub name: String,
-    pub builtin: bool,
-    pub args: Value,
-    chart: Option<NativeChart>,
-    diagram: Option<NativeDiagram>,
-}
-
-impl Call {
-    pub(crate) fn new(name: String, builtin: bool, args: Value) -> Self {
-        Self { name, builtin, args, chart: None, diagram: None }
-    }
-
-    /// A result without a start: nothing is known about its arguments.
-    pub(crate) fn unseen(name: &str) -> Self {
-        Self::new(name.to_owned(), true, Value::Null)
-    }
-
-    /// A frame can be larger than the entire retained transcript. Keep only the subject of oversized calls;
-    /// for charts and diagrams, keep their validated, bounded data rather than the argument envelope.
-    pub(crate) fn retained(mut self, run: &ToolRun) -> Self {
-        if self.builtin && self.name == "chart" {
-            self.chart = mu_base::chart::parse(&self.args).ok().map(NativeChart::from);
-        }
-        if self.builtin && self.name == "diagram" {
-            self.diagram = mu_base::diagram::parse(&self.args).ok().map(NativeDiagram::from);
-        }
-        if self.args.to_string().len() > INPUT_MAX {
-            self.args = match self.name.as_str() {
-                "bash" => serde_json::json!({"command": run.title, "async": self.args["async"] == true}),
-                "edit" => serde_json::json!({"input": format!("@@:open {}", run.title)}),
-                _ => serde_json::json!({"path": run.title}),
-            };
-        }
-        self
-    }
-
-    fn barrier(&self) -> bool {
-        self.name == "ask" || (self.name == "bash" && self.args["pty"].as_bool() == Some(true))
-    }
-}
-
 impl ToolRun {
-    pub(crate) fn start(id: String, call: &Call) -> Self {
-        Self::new(id, call, CallState::Running)
-    }
-
-    pub(crate) fn preparing(id: String, call: &Call) -> Self {
-        Self::new(id, call, CallState::Streaming)
-    }
-
-    fn new(id: String, call: &Call, state: CallState) -> Self {
-        let kind = ToolKind::from_call(&call.name, call.builtin, &call.args);
-        let block = Block::Call(LiveCall {
-            id: id.clone(),
+    pub(crate) fn from_call(call: &Call, skipped: bool) -> Self {
+        let mut run = Self::new(&call.id, &call.name, &call.args);
+        run.input = input(&call.name, &call.args);
+        // Base disclosure on the output that survives mobile sanitization.
+        run.present(&Block::Call(Call {
+            id: call.id.clone(),
             name: call.name.clone(),
             args: call.args.clone(),
             builtin: call.builtin,
-            kind,
-            state,
-            started: Instant::now(),
+            kind: call.kind.clone(),
+            state: call.state,
+            started: call.started,
             live: LiveOutput::default(),
-        });
-        let mut run = Self {
-            id,
-            name: safe_line(&call.name),
+        }));
+        let mut streamed = String::new();
+        for line in &call.live.lines {
+            streamed.push_str(line);
+            streamed.push('\n');
+        }
+        streamed.push_str(&call.live.partial);
+        run.output = streamed_output(&streamed);
+        run.detail |= !run.output.is_empty();
+        if skipped {
+            run.status = ToolStatus::Skipped;
+            run.facts = "Skipped".into();
+        }
+        run
+    }
+
+    fn new(id: &str, name: &str, args: &Value) -> Self {
+        Self {
+            id: id.to_owned(),
+            name: safe_line(name),
             title: String::new(),
-            input: input(&call.name, &call.args),
+            input: String::new(),
             detail: false,
             output: String::new(),
             status: ToolStatus::Running,
@@ -144,14 +108,12 @@ impl ToolRun {
             live_job: None,
             live_job_started_ms: None,
             warning: false,
-            barrier: call.barrier(),
+            barrier: name == "ask" || (name == "bash" && args["pty"].as_bool() == Some(true)),
             rich: None,
             file: None,
             deferred: None,
             loaded_token: None,
-        };
-        run.present(&block);
-        run
+        }
     }
 
     /// Takes the compact row from the shared presentation and returns its severity.
@@ -173,40 +135,24 @@ impl ToolRun {
         if self.title.is_empty() { label.clone() } else { format!("{label} {}", self.title) }
     }
 
-    pub(crate) fn weight(&self) -> usize {
-        self.id.len()
-            + self.name.len()
-            + self.title.len()
-            + self.input.len()
-            + self.output.len()
-            + self.label.len()
-            + self.facts.len()
-            + self.activity.len()
-            + self.job.as_ref().map_or(0, String::len)
-            + self.rich.as_ref().map_or(0, RichResult::weight)
-            + self.file.as_ref().map_or(0, String::len)
-            + self.deferred.as_ref().map_or(0, String::len)
-            + self.loaded_token.as_ref().map_or(0, String::len)
-    }
-
-    pub(crate) fn skipped(&mut self) {
-        self.status = ToolStatus::Skipped;
-        self.facts = "Skipped".into();
-    }
-
-    pub(crate) fn append(&mut self, chunk: &str) {
-        let clean = strip(chunk);
-        self.output.push_str(&clean);
-        self.detail |= !clean.is_empty();
-        if self.output.len() > OUTPUT_HEAD + OUTPUT_TAIL {
-            self.output = fold(std::mem::take(&mut self.output));
+    /// `fallback` is raw streamed text; the view supplies the deferred and loaded tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_result(
+        id: &str,
+        name: &str,
+        builtin: bool,
+        args: &Value,
+        output: &ToolOutput,
+        fallback: Option<&str>,
+        deferred: Option<&str>,
+        loaded_token: Option<&str>,
+    ) -> Self {
+        let mut run = Self::new(id, name, args);
+        if name == "bash" {
+            run.input = input(name, args);
         }
-    }
-
-    pub(crate) fn finish(&mut self, call: &Call, result: &ToolOutput) {
-        let args = &call.args;
         let mut legacy;
-        let result = if let Some(id) = legacy_background(call, result) {
+        let result = if let Some(id) = legacy_background(name, builtin, args, output) {
             legacy = ToolOutput::ok("");
             legacy.meta = Some(mu_base::tool::ToolMeta::Bash(mu_base::tool::BashMeta {
                 background: Some(id),
@@ -214,20 +160,21 @@ impl ToolRun {
             }));
             &legacy
         } else {
-            result
+            output
         };
-        let kind = ToolKind::from_call(&call.name, call.builtin, args).from_result(args, result);
-        let blocks = kind.blocks(&call.name, args, result);
+        let kind = ToolKind::from_call(name, builtin, args).from_result(args, result);
+        let blocks = kind.blocks(name, args, result);
         let shown = body(&kind, result);
         let block = Block::Result { kind, blocks, images: Vec::new() };
-        let severity = self.present(&block);
+        let severity = run.present(&block);
         let mut out = readable_output(&shown);
-        if result.text.is_empty() && result.display.is_none() && result.meta.is_none() && !self.output.is_empty() {
-            out = std::mem::take(&mut self.output);
-            self.detail = true;
-        }
-        if call.name != "bash" {
-            self.input.clear();
+        if result.text.is_empty()
+            && result.display.is_none()
+            && result.meta.is_none()
+            && let Some(raw) = fallback
+        {
+            out = streamed_output(raw);
+            run.detail |= !out.is_empty();
         }
         let images = result.images.len();
         if images > 0 {
@@ -236,46 +183,40 @@ impl ToolRun {
             }
             out.push_str(&format!("[{images} image(s) not shown here]"));
         }
-        let held = self.deferred.take();
-        self.deferred = deferred_tool(result).map(str::to_owned);
-        if self.deferred.is_some() {
+        run.deferred = deferred.map(str::to_owned);
+        run.loaded_token = loaded_token.map(str::to_owned);
+        if deferred.is_some() {
             out.clear();
-            self.detail = true;
-        } else if held.is_some() {
+            run.detail = true;
+        } else if loaded_token.is_some() {
             // The person unfolded the row to load this: a count-only presentation must not fold it away.
-            self.detail |= !out.is_empty();
-            self.loaded_token = held;
+            run.detail |= !out.is_empty();
         }
-        self.output = out;
-        if call.builtin && call.name == "read" {
-            self.detail |= !self.output.is_empty();
+        run.output = out;
+        if builtin && name == "read" {
+            run.detail |= !run.output.is_empty();
         }
-        self.status = if result.is_error || severity != Severity::Ok { ToolStatus::Failed } else { ToolStatus::Done };
-        self.rich = match (self.status, call.builtin, call.name.as_str()) {
-            (ToolStatus::Done, true, "present") => result.presented().and_then(RichResult::presentation),
-            (ToolStatus::Done, true, "chart") => call
-                .chart
-                .clone()
-                .or_else(|| mu_base::chart::parse(args).ok().map(NativeChart::from))
-                .map(|value| RichResult::Chart { value }),
-            (ToolStatus::Done, true, "diagram") => call
-                .diagram
-                .clone()
-                .or_else(|| mu_base::diagram::parse(args).ok().map(NativeDiagram::from))
-                .map(|value| RichResult::Diagram { value }),
-            _ => None,
-        };
-        self.file = match &result.meta {
-            Some(mu_base::tool::ToolMeta::File(meta))
-                if self.status == ToolStatus::Done
-                    && !meta.path.is_empty()
-                    && call.builtin
-                    && matches!(call.name.as_str(), "read" | "write" | "edit") =>
+        run.status = if result.is_error || severity != Severity::Ok { ToolStatus::Failed } else { ToolStatus::Done };
+        if run.status == ToolStatus::Done {
+            run.rich = match block {
+                Block::Result { kind: ToolKind::Present, .. } => result.presented().and_then(RichResult::presentation),
+                Block::Result { kind: ToolKind::Chart(chart), .. } => {
+                    Some(RichResult::Chart { value: NativeChart::from(chart) })
+                }
+                Block::Result { kind: ToolKind::Diagram(diagram), .. } => {
+                    Some(RichResult::Diagram { value: NativeDiagram::from(diagram) })
+                }
+                _ => None,
+            };
+            if let Some(mu_base::tool::ToolMeta::File(meta)) = &result.meta
+                && !meta.path.is_empty()
+                && builtin
+                && matches!(name, "read" | "write" | "edit")
             {
-                Some(meta.path.clone())
+                run.file = Some(meta.path.clone());
             }
-            _ => None,
-        };
+        }
+        run
     }
 }
 
@@ -293,12 +234,12 @@ fn activity(a: Activity) -> &'static str {
 }
 
 /// The job id of a background `bash` whose result has only the model's note.
-fn legacy_background(call: &Call, result: &ToolOutput) -> Option<String> {
-    if !call.builtin || call.name != "bash" || result.meta.is_some() || result.is_error {
+fn legacy_background(name: &str, builtin: bool, args: &Value, result: &ToolOutput) -> Option<String> {
+    if !builtin || name != "bash" || result.meta.is_some() || result.is_error {
         return None;
     }
-    if call.args["async"] != true
-        && !(call.args.is_null() && result.text.contains("\nWhen it finishes, mu automatically starts your next turn"))
+    if args["async"] != true
+        && !(args.is_null() && result.text.contains("\nWhen it finishes, mu automatically starts your next turn"))
     {
         return None;
     }
@@ -378,6 +319,10 @@ fn fold(text: String) -> String {
     let head = text.floor_char_boundary(OUTPUT_HEAD);
     let tail = text.ceil_char_boundary(text.len() - OUTPUT_TAIL);
     format!("{}\n… {} bytes omitted …\n{}", &text[..head], tail - head, &text[tail..])
+}
+
+fn streamed_output(text: &str) -> String {
+    fold(strip(text))
 }
 
 fn readable_output(text: &str) -> String {
@@ -494,7 +439,9 @@ fn clip_bytes(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use mu_base::tool::{BashMeta, ToolMeta};
+    use mu_front::block::CallState;
     use serde_json::json;
+    use std::time::Instant;
 
     use super::*;
 
@@ -502,14 +449,20 @@ mod tests {
         "When it finishes, mu automatically starts your next turn with its result; use `wait` when you need it now.";
 
     fn call(name: &str, args: Value) -> Call {
-        Call::new(name.into(), true, args)
+        Call {
+            id: "1".into(),
+            name: name.into(),
+            kind: ToolKind::from_call(name, true, &args),
+            args,
+            builtin: true,
+            state: CallState::Running,
+            started: Instant::now(),
+            live: LiveOutput::default(),
+        }
     }
 
     fn run(name: &str, args: Value, out: ToolOutput) -> ToolRun {
-        let call = call(name, args);
-        let mut run = ToolRun::start("1".into(), &call);
-        run.finish(&call, &out);
-        run
+        ToolRun::from_result("1", name, true, &args, &out, None, None, None)
     }
 
     fn bash_meta(output_end: usize) -> BashMeta {
@@ -519,15 +472,13 @@ mod tests {
     #[test]
     fn full_chart_data_waits_for_a_successful_result() {
         let points: Vec<_> = (0..2000).map(|i| (i, f64::from(i) * 0.25)).collect();
-        let chart = call("chart", json!({"kind":"line", "series":[{"points":points}]}));
-        assert!(chart.args.to_string().len() > INPUT_MAX);
-        let mut run = ToolRun::start("large".into(), &chart);
-        assert!(run.rich.is_none());
-        let chart = chart.retained(&run);
-        run.finish(&chart, &ToolOutput::err("failed"));
-        assert!(run.rich.is_none());
-        run.finish(&chart, &ToolOutput::ok("shown"));
-        let Some(RichResult::Chart { value }) = run.rich else { panic!("chart was lost") };
+        let args = json!({"kind":"line", "series":[{"points":points}]});
+        assert!(args.to_string().len() > INPUT_MAX);
+        assert!(ToolRun::from_call(&call("chart", args.clone()), false).rich.is_none());
+        assert!(run("chart", args.clone(), ToolOutput::err("failed")).rich.is_none());
+        let Some(RichResult::Chart { value }) = run("chart", args, ToolOutput::ok("shown")).rich else {
+            panic!("chart was lost")
+        };
         assert_eq!(value.series[0].points.len(), points.len());
     }
 
@@ -537,15 +488,13 @@ mod tests {
         for i in 0..600 {
             source.push_str(&format!("  N{i}[Node {i}] --> N{}[Node {}]\n", i + 1, i + 1));
         }
-        let diagram = call("diagram", json!({"title": "Flow", "source": source}));
-        assert!(diagram.args.to_string().len() > INPUT_MAX);
-        let mut run = ToolRun::start("large-diagram".into(), &diagram);
-        assert!(run.rich.is_none());
-        let diagram = diagram.retained(&run);
-        run.finish(&diagram, &ToolOutput::err("failed"));
-        assert!(run.rich.is_none());
-        run.finish(&diagram, &ToolOutput::ok("shown"));
-        let Some(RichResult::Diagram { value }) = run.rich else { panic!("diagram was lost") };
+        let args = json!({"title": "Flow", "source": source});
+        assert!(args.to_string().len() > INPUT_MAX);
+        assert!(ToolRun::from_call(&call("diagram", args.clone()), false).rich.is_none());
+        assert!(run("diagram", args.clone(), ToolOutput::err("failed")).rich.is_none());
+        let Some(RichResult::Diagram { value }) = run("diagram", args, ToolOutput::ok("shown")).rich else {
+            panic!("diagram was lost")
+        };
         assert_eq!(value.source, source.trim());
     }
 
@@ -597,21 +546,23 @@ mod tests {
 
     #[test]
     fn a_live_command_is_a_running_row_with_the_whole_command_as_input() {
-        let args = json!({"command": "cd app\ncargo test -q"});
-        let r = ToolRun::start("1".into(), &call("bash", args));
+        let mut call = call("bash", json!({"command": "cd app\ncargo test -q"}));
+        let r = ToolRun::from_call(&call, false);
         assert_eq!((r.label.as_str(), r.title.as_str(), r.facts.as_str()), ("Run", "cd app", "Running"));
         assert_eq!((r.input.as_str(), r.line().as_str()), ("cd app\ncargo test -q", "Run cd app"));
         assert_eq!(
             (r.activity.as_str(), r.status, r.warning, r.barrier),
             ("command", ToolStatus::Running, false, false)
         );
+        call.state = CallState::Streaming;
+        assert_eq!(ToolRun::from_call(&call, false).facts, "Preparing");
     }
 
     #[test]
     fn ask_and_terminal_calls_are_barriers() {
-        assert!(ToolRun::start("1".into(), &call("ask", json!({"questions": []}))).barrier);
-        assert!(ToolRun::start("2".into(), &call("bash", json!({"command": "vim", "pty": true}))).barrier);
-        assert!(!ToolRun::start("3".into(), &call("bash", json!({"command": "ls"}))).barrier);
+        assert!(ToolRun::from_call(&call("ask", json!({"questions": []})), false).barrier);
+        assert!(ToolRun::from_call(&call("bash", json!({"command": "vim", "pty": true})), false).barrier);
+        assert!(!ToolRun::from_call(&call("bash", json!({"command": "ls"})), false).barrier);
     }
 
     #[test]
@@ -638,7 +589,7 @@ mod tests {
     #[test]
     fn an_unknown_tool_has_a_safe_name_and_never_shows_its_raw_arguments() {
         let name = "ext\u{202e}_query\nnever a second row";
-        let r = ToolRun::start("1".into(), &call(name, json!({"payload": "do not summarise raw args"})));
+        let r = ToolRun::from_call(&call(name, json!({"payload": "do not summarise raw args"})), false);
         assert_eq!((r.name.as_str(), r.label.as_str(), r.activity.as_str()), ("ext_query", "ext_query", "other"));
         assert!(!r.title.contains("payload"), "{}", r.title);
     }
@@ -650,7 +601,7 @@ mod tests {
         assert_eq!((r.label.as_str(), r.title.as_str(), r.facts.as_str()), ("Edit", "main.rs", "+2 −1"));
         assert_eq!(r.output, "-1|old\n+1|new\n+2|extra");
         assert!(r.detail && r.input.is_empty());
-        let live = ToolRun::start("1".into(), &call("edit", args.clone()));
+        let live = ToolRun::from_call(&call("edit", args.clone()), false);
         assert_eq!(live.title, "main.rs");
         assert!(!live.line().contains("@@:open"));
         // Without a diff, the file's hash tag line is the model's, not the person's.
@@ -714,13 +665,16 @@ mod tests {
 
     #[test]
     fn streamed_output_is_kept_when_the_result_is_empty_and_failures_say_so() {
-        let call = call("bash", json!({"command": "x"}));
-        let mut r = ToolRun::start("1".into(), &call);
-        r.append("\u{1b}[32mok\u{1b}[0m\npart");
-        assert_eq!(r.output, "ok\npart");
-        r.finish(&call, &ToolOutput::err(""));
-        assert_eq!(r.output, "ok\npart");
+        let mut call = call("bash", json!({"command": "x"}));
+        let raw = "\u{1b}[32mok\u{1b}[0m\npart  ";
+        call.live.push(raw);
+        assert_eq!(ToolRun::from_call(&call, false).output, "ok\npart  ");
+        let finish = |output| ToolRun::from_result("1", "bash", true, &call.args, &output, Some(raw), None, None);
+        let r = finish(ToolOutput::err(""));
+        assert_eq!(r.output, "ok\npart  ");
+        assert!(r.detail);
         assert_eq!(r.status, ToolStatus::Failed);
+        assert!(finish(ToolOutput::ok("").with_display("")).output.is_empty());
     }
 
     #[test]
@@ -740,28 +694,24 @@ mod tests {
     fn a_loaded_search_stays_unfoldable_though_a_live_one_has_only_its_count() {
         for name in ["grep", "glob"] {
             let args = json!({"pattern": "x"});
-            assert!(!run(name, args.clone(), ToolOutput::ok("a.rs:1: x")).detail);
+            let out = ToolOutput::ok("a.rs:1: x");
+            let project = |deferred, loaded| ToolRun::from_result("1", name, true, &args, &out, None, deferred, loaded);
+            assert!(!project(None, None).detail);
 
-            let mut events = vec![mu_base::events::AgentEvent::ToolEnd {
-                id: "1".into(),
-                name: name.into(),
-                output: ToolOutput::ok("a.rs:1: x"),
-            }];
-            mu_base::wire::compact_tools(&mut events, |_, _| "snapshot:t1".into());
-            let Some(mu_base::events::AgentEvent::ToolEnd { output: stub, .. }) = events.pop() else { unreachable!() };
-            let mut held = run(name, args.clone(), stub);
+            let token = Some("snapshot:t1");
+            let held = project(token, None);
             assert!(held.detail && held.output.is_empty() && held.loaded_token.is_none());
-            held.finish(&call(name, args), &ToolOutput::ok("a.rs:1: x"));
-            assert!(held.detail);
-            assert_eq!((held.output.as_str(), held.deferred), ("a.rs:1: x", None));
-            assert_eq!(held.loaded_token.as_deref(), Some("snapshot:t1"));
+            assert_eq!(held.deferred.as_deref(), token);
+            let loaded = project(None, token);
+            assert!(loaded.detail);
+            assert_eq!((loaded.output.as_str(), loaded.deferred), ("a.rs:1: x", None));
+            assert_eq!(loaded.loaded_token.as_deref(), token);
         }
     }
 
     #[test]
     fn a_skipped_call_says_so() {
-        let mut r = ToolRun::start("1".into(), &call("bash", json!({"command": "x"})));
-        r.skipped();
+        let r = ToolRun::from_call(&call("bash", json!({"command": "x"})), true);
         assert_eq!((r.status, r.facts.as_str()), (ToolStatus::Skipped, "Skipped"));
     }
 }

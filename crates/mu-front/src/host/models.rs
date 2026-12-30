@@ -4,8 +4,11 @@
 use mu_base::custom::KeyState;
 use mu_base::model_config::RoleMeta;
 use mu_base::roles::RoleView;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+use super::{Reply, decode};
 
 pub const MODEL_ROWS: &str = "model_rows";
 pub const SET_MODEL_EXCLUDED: &str = "set_model_excluded";
@@ -29,6 +32,142 @@ pub const DELETE_SET: &str = "delete_set";
 pub const RENAME_SET: &str = "rename_set";
 pub const IMPORT_MODELS: &str = "import_models";
 pub const IMPORT_OFFERS: &str = "import_offers";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeProbe {
+    ClaudeCode,
+    Antigravity,
+    Codex,
+}
+
+impl RuntimeProbe {
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => CLAUDE_PROBE,
+            Self::Antigravity => ANTIGRAVITY_PROBE,
+            Self::Codex => CODEX_PROBE,
+        }
+    }
+
+    pub fn checking(self) -> String {
+        let what = match self {
+            Self::ClaudeCode => "Claude Code CLI",
+            Self::Antigravity => "Antigravity ACP",
+            Self::Codex => "Codex app-server",
+        };
+        format!("Checking {what} readiness…")
+    }
+
+    pub fn report(self, reply: Reply) -> Result<String, String> {
+        match self {
+            Self::ClaudeCode => decode::<ProbeReply<ClaudeReady>>(reply)?.report(self, |r| {
+                let config = r.config_dir.map(|dir| format!(" · config {}", dir.display())).unwrap_or_default();
+                format!(", auth: {}{config}", r.auth_method)
+            }),
+            Self::Antigravity => decode::<ProbeReply<AntigravityReady>>(reply)?
+                .report(self, |r| r.tier.map(|tier| format!(" · {}", tier.name)).unwrap_or_default()),
+            Self::Codex => decode::<ProbeReply<CodexReady>>(reply)?.report(self, |r| {
+                r.account.and_then(|a| a.email.or(a.plan_type)).map(|a| format!(" · {a}")).unwrap_or_default()
+            }),
+        }
+    }
+}
+
+// Decode the provider wire shape without importing their model types.
+#[derive(Deserialize)]
+enum ProbeReply<T> {
+    NotInstalled {
+        command: String,
+    },
+    UnsupportedVersion {
+        path: PathBuf,
+        version: String,
+        minimum: String,
+    },
+    NotAuthenticated {
+        path: PathBuf,
+        version: String,
+        config_dir: Option<PathBuf>,
+        detail: String,
+    },
+    Ready {
+        path: PathBuf,
+        version: String,
+        models: Vec<IgnoredAny>,
+        #[serde(flatten)]
+        details: T,
+    },
+    Error {
+        path: Option<PathBuf>,
+        message: String,
+    },
+}
+
+impl<T> ProbeReply<T> {
+    fn report(self, probe: RuntimeProbe, note: impl FnOnce(T) -> String) -> Result<String, String> {
+        let (name, config, install, pick) = match probe {
+            RuntimeProbe::ClaudeCode => ("Claude Code", "claude", "Claude Code", "a `claude-code/…`"),
+            RuntimeProbe::Antigravity => ("Antigravity", "antigravity", "Antigravity", "an `antigravity/…`"),
+            RuntimeProbe::Codex => ("Codex", "codex", "`@openai/codex`", "a `codex/…`"),
+        };
+        match self {
+            Self::Ready { path, version, models, details } => Ok(format!(
+                "{name} ready ({version} at {}{}, {} models). Pick {pick} model in /model.",
+                path.display(),
+                note(details),
+                models.len()
+            )),
+            Self::NotInstalled { command } => Err(format!(
+                "{name} CLI `{command}` not found. Install {install} or set `[{config}] command` in config.toml."
+            )),
+            Self::UnsupportedVersion { path, version, minimum } if probe == RuntimeProbe::ClaudeCode => {
+                Err(format!("{name} at {} is {version}; upgrade to >= {minimum}.", path.display()))
+            }
+            Self::UnsupportedVersion { .. } => {
+                Err("unreadable reply from the host: unexpected UnsupportedVersion".into())
+            }
+            Self::NotAuthenticated { path, version, config_dir, detail } => {
+                let config = config_dir
+                    .filter(|_| probe == RuntimeProbe::ClaudeCode)
+                    .map(|dir| format!(" (config {})", dir.display()))
+                    .unwrap_or_default();
+                Err(format!("{name} {version} at {}{config}: {detail}", path.display()))
+            }
+            Self::Error { path, message } => {
+                let location = path.map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                Err(format!("{name} probe failed{location}: {message}"))
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaudeReady {
+    config_dir: Option<PathBuf>,
+    auth_method: String,
+}
+
+#[derive(Deserialize)]
+struct AntigravityReady {
+    tier: Option<ProbeTier>,
+}
+
+#[derive(Deserialize)]
+struct ProbeTier {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct CodexReady {
+    account: Option<ProbeAccount>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeAccount {
+    email: Option<String>,
+    plan_type: Option<String>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ImportOffersArgs {
@@ -198,6 +337,89 @@ pub struct Rename {
 mod tests {
     use super::*;
     use mu_base::roles;
+    use serde_json::json;
+
+    #[test]
+    fn claude_probe_reports_legacy_replies() {
+        let report = |value| RuntimeProbe::ClaudeCode.report(Ok(value));
+        let ready = json!({"Ready": {
+            "path": "/bin/claude", "version": "2.1.0", "config_dir": "/cfg",
+            "auth_method": "claude.ai", "models": [{"value": "sonnet", "display_name": "Sonnet"}]
+        }});
+        assert_eq!(
+            report(ready).unwrap(),
+            "Claude Code ready (2.1.0 at /bin/claude, auth: claude.ai · config /cfg, 1 models). Pick a `claude-code/…` model in /model."
+        );
+        assert_eq!(
+            report(json!({"UnsupportedVersion": {"path": "/bin/claude", "version": "1.0", "minimum": "2.0"}}))
+                .unwrap_err(),
+            "Claude Code at /bin/claude is 1.0; upgrade to >= 2.0."
+        );
+        assert_eq!(
+            report(json!({"NotAuthenticated": {
+                "path": "/bin/claude", "version": "2.1.0", "config_dir": "/cfg", "detail": "not logged in"
+            }}))
+            .unwrap_err(),
+            "Claude Code 2.1.0 at /bin/claude (config /cfg): not logged in"
+        );
+        assert_eq!(
+            report(json!({"NotInstalled": {"command": "claude"}})).unwrap_err(),
+            "Claude Code CLI `claude` not found. Install Claude Code or set `[claude] command` in config.toml."
+        );
+    }
+
+    #[test]
+    fn codex_probe_prefers_the_email_and_falls_back_to_the_plan() {
+        let report = |account| {
+            RuntimeProbe::Codex
+                .report(Ok(json!({"Ready": {
+                    "path": "/bin/codex", "version": "0.177.4", "account": account,
+                    "models": [{"id": "one", "displayName": "One"}, {"id": "two"}]
+                }})))
+                .unwrap()
+        };
+        assert_eq!(
+            report(json!({"type": "chatgpt", "email": "dev@example.com", "planType": "pro"})),
+            "Codex ready (0.177.4 at /bin/codex · dev@example.com, 2 models). Pick a `codex/…` model in /model."
+        );
+        assert_eq!(
+            report(json!({"type": "chatgpt", "email": null, "planType": "pro"})),
+            "Codex ready (0.177.4 at /bin/codex · pro, 2 models). Pick a `codex/…` model in /model."
+        );
+        assert_eq!(
+            report(json!(null)),
+            "Codex ready (0.177.4 at /bin/codex, 2 models). Pick a `codex/…` model in /model."
+        );
+        assert_eq!(
+            RuntimeProbe::Codex
+                .report(Ok(json!({"Error": {"path": null, "message": "runtime disabled"}})))
+                .unwrap_err(),
+            "Codex probe failed: runtime disabled"
+        );
+    }
+
+    #[test]
+    fn antigravity_probe_reports_legacy_tier_and_errors() {
+        let report = |value| RuntimeProbe::Antigravity.report(Ok(value));
+        assert_eq!(
+            report(json!({"Ready": {
+                "path": "/bin/agy", "version": "1.2", "tier": {"name": "Pro", "id": "pro", "upgrade_uri": null},
+                "models": [{"id": "gemini", "name": "Gemini", "description": null}]
+            }}))
+            .unwrap(),
+            "Antigravity ready (1.2 at /bin/agy · Pro, 1 models). Pick an `antigravity/…` model in /model."
+        );
+        assert_eq!(
+            report(json!({"NotAuthenticated": {"path": "/bin/agy", "version": "1.2", "detail": "sign in"}}))
+                .unwrap_err(),
+            "Antigravity 1.2 at /bin/agy: sign in"
+        );
+        assert_eq!(
+            report(json!({"Error": {"path": "/bin/agy", "message": "boom"}})).unwrap_err(),
+            "Antigravity probe failed (/bin/agy): boom"
+        );
+        assert_eq!(RuntimeProbe::Antigravity.report(Err("connection lost".into())).unwrap_err(), "connection lost");
+    }
 
     fn round<T: Serialize + serde::de::DeserializeOwned>(v: &T) -> T {
         serde_json::from_value(serde_json::to_value(v).unwrap()).unwrap()

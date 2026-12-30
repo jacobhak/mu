@@ -37,6 +37,16 @@ fn reveal_step(backlog: usize) -> usize {
     backlog.div_ceil(REVEAL_CATCHUP_FRAMES).max(REVEAL_MIN_STEP)
 }
 
+pub(crate) fn push_bounded(text: &mut String, chunk: &str, cap: usize) {
+    if text.len() <= cap {
+        let end = chunk.floor_char_boundary((cap - text.len()).min(chunk.len()));
+        text.push_str(&chunk[..end]);
+        if end < chunk.len() {
+            text.push_str("… [truncated]");
+        }
+    }
+}
+
 pub struct Stream {
     /// `Prose`, or `Thinking` (a chunk of thinking, or with `secs` the marker of thinking that is hidden).
     out: Vec<Block>,
@@ -47,6 +57,7 @@ pub struct Stream {
     /// the block ends with one blank row.
     thinking_shown: bool,
     block_text: String,
+    block_limit: Option<usize>,
     /// Reference definitions (`[x]: url`) from text already committed in this block, prepended
     /// when later chunks are laid out so their `[x]` links still resolve.
     md_refs: String,
@@ -74,6 +85,7 @@ impl Stream {
             thinking: None,
             thinking_shown: false,
             block_text: String::new(),
+            block_limit: None,
             md_refs: String::new(),
             live_gen: 0,
             thinking_gen: 0,
@@ -127,13 +139,14 @@ impl Stream {
 
     pub fn live_thinking(&self) -> Option<LiveThinking> {
         let (start, text) = self.thinking.as_ref()?;
-        let md = (self.show_thinking && !text.trim().is_empty()).then(|| Markdown::new(text.trim()));
+        let md = (self.show_thinking && !text.trim().is_empty())
+            .then(|| Markdown::new(if self.block_limit.is_some() { text.as_str() } else { text.trim() }));
         Some(LiveThinking { continued: self.thinking_shown, md, secs: start.elapsed().as_secs() })
     }
 
     /// One thinking chunk; later chunks of the same thinking follow it as blocks of their own.
     fn thinking_chunk(&mut self, text: &str) {
-        self.out.push(Block::thinking(text.trim(), None));
+        self.out.push(Block::thinking(if self.block_limit.is_some() { text } else { text.trim() }, None));
     }
 
     /// The thinking being read took `secs`, not the time since its text began to arrive: a history
@@ -166,12 +179,28 @@ impl Stream {
         self.live_gen += 1;
     }
 
+    pub(crate) fn set_block_limit(&mut self, limit: usize) {
+        self.block_limit = Some(limit);
+    }
+
+    pub(crate) fn live_bytes(&self) -> usize {
+        self.live_text.len() + self.thinking.as_ref().map_or(0, |(_, t)| t.len())
+    }
+
+    pub(crate) fn live_thinking_started(&self) -> Option<Instant> {
+        self.thinking.as_ref().map(|(start, _)| *start)
+    }
+
     fn ingest_text(&mut self, raw: &str) {
         // What is shown is made harmless here, once; `/copy` keeps what the model wrote.
         let s = &*mu_base::text::sanitize(raw);
         self.finish_thinking();
-        self.live_text.push_str(s);
         self.live_gen += 1;
+        if let Some(cap) = self.block_limit {
+            push_bounded(&mut self.live_text, s, cap);
+            return;
+        }
+        self.live_text.push_str(s);
         self.block_text.push_str(raw);
         // A block can only become complete at a line end; skip the parse for mid-line deltas.
         if !s.contains('\n') {
@@ -185,6 +214,14 @@ impl Stream {
     }
 
     fn ingest_thinking(&mut self, s: &str) {
+        if let Some(cap) = self.block_limit {
+            if self.thinking.is_some() || !s.trim().is_empty() {
+                let (_, text) = self.thinking.get_or_insert_with(|| (Instant::now(), String::new()));
+                push_bounded(text, s, cap);
+                self.thinking_gen += 1;
+            }
+            return;
+        }
         match self.thinking.as_mut() {
             Some((_, t)) => t.push_str(s),
             None => self.thinking = Some((Instant::now(), s.to_string())),
@@ -284,7 +321,7 @@ impl Stream {
         self.finish_thinking();
         if !self.live_text.trim().is_empty() {
             let t = std::mem::take(&mut self.live_text);
-            self.commit_text(t.trim_end());
+            self.commit_text(if self.block_limit.is_some() { &t } else { t.trim_end() });
         }
         self.live_text.clear();
         self.md_refs.clear();
@@ -303,7 +340,7 @@ impl Stream {
         self.finish_thinking();
         if !self.live_text.trim().is_empty() {
             let t = std::mem::take(&mut self.live_text);
-            self.commit_text(t.trim_end());
+            self.commit_text(if self.block_limit.is_some() { &t } else { t.trim_end() });
         }
         self.live_text.clear();
         self.live_gen += 1;

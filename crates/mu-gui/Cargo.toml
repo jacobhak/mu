@@ -14,11 +14,8 @@ gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui-component = "=0.11.0"
 base64.workspace = true
 mu-base = { workspace = true, features = ["diagram-draw"] }
-mu-antigravity.workspace = true
-mu-codex.workspace = true
-mu-claude.workspace = true
 mu-common.workspace = true
-mu-front = { workspace = true, features = ["syntax"] }
+mu-front = { workspace = true, features = ["local-host", "syntax"] }
 mu-github.workspace = true
 mu-session.workspace = true
 notify-rust = { version = "4.19", features = ["preview-macos-un"] }

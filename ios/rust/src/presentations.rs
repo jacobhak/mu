@@ -57,14 +57,6 @@ impl RichResult {
             .collect();
         Some(Self::Presentation { items, notes: value.notes.iter().map(|n| strip(n)).collect() })
     }
-
-    pub(crate) fn weight(&self) -> usize {
-        match self {
-            Self::Presentation { .. } => present::MAX_RECORD_BYTES,
-            Self::Chart { value } => value.weight(),
-            Self::Diagram { value } => value.weight(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -266,15 +258,6 @@ impl From<Chart> for NativeChart {
     }
 }
 
-impl NativeChart {
-    pub(crate) fn weight(&self) -> usize {
-        self.title.len()
-            + self.values.len() * size_of::<f64>()
-            + self.series.iter().map(|s| s.name.len() + s.points.len() * size_of::<ChartPoint>()).sum::<usize>()
-            + self.bars.iter().map(|b| b.label.len() + size_of::<ChartBar>()).sum::<usize>()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct NativeDiagram {
     pub title: String,
@@ -285,12 +268,6 @@ pub struct NativeDiagram {
 impl From<Diagram> for NativeDiagram {
     fn from(d: Diagram) -> Self {
         Self { title: d.title.map(|t| strip(&t)).unwrap_or_default(), kind: d.kind, source: d.source }
-    }
-}
-
-impl NativeDiagram {
-    pub(crate) fn weight(&self) -> usize {
-        self.title.len() + self.kind.len() + self.source.len()
     }
 }
 

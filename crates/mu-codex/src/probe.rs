@@ -17,36 +17,6 @@ pub enum Readiness {
     Error { path: Option<PathBuf>, message: String },
 }
 
-impl Readiness {
-    /// What `/login codex` tells the user: `Ok` is the notice, `Err` the error.
-    pub fn report(&self) -> Result<String, String> {
-        match self {
-            Self::Ready { path, version, account, models } => {
-                let acct = account
-                    .as_ref()
-                    .and_then(|a| a.email.as_deref().or(a.plan_type.as_deref()))
-                    .map(|s| format!(" · {s}"))
-                    .unwrap_or_default();
-                Ok(format!(
-                    "Codex ready ({version} at {}{acct}, {} models). Pick a `codex/…` model in /model.",
-                    path.display(),
-                    models.len()
-                ))
-            }
-            Self::NotInstalled { command } => Err(format!(
-                "Codex CLI `{command}` not found. Install `@openai/codex` or set `[codex] command` in config.toml."
-            )),
-            Self::NotAuthenticated { path, version, detail } => {
-                Err(format!("Codex {version} at {}: {detail}", path.display()))
-            }
-            Self::Error { path, message } => {
-                let where_ = path.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default();
-                Err(format!("Codex probe failed{where_}: {message}"))
-            }
-        }
-    }
-}
-
 /// Resolve the Codex CLI executable path.
 pub fn resolve_command(configured: Option<&str>, config_base_dir: &Path) -> Option<PathBuf> {
     if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
@@ -133,30 +103,6 @@ pub async fn probe_readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn report_formats_each_state() {
-        let path = PathBuf::from("/bin/codex");
-        let acct = AccountInfo {
-            account_type: "chatgpt".into(),
-            email: Some("a@b.com".into()),
-            plan_type: Some("pro".into()),
-            workspace_name: None,
-        };
-        let ready =
-            Readiness::Ready { path: path.clone(), version: "0.177.4".into(), account: Some(acct), models: Vec::new() };
-        assert_eq!(
-            ready.report(),
-            Ok("Codex ready (0.177.4 at /bin/codex · a@b.com, 0 models). Pick a `codex/…` model in /model.".into())
-        );
-        assert!(Readiness::NotInstalled { command: "codex".into() }.report().is_err());
-        assert!(
-            Readiness::NotAuthenticated { path: path.clone(), version: "0.177.4".into(), detail: "sign in".into() }
-                .report()
-                .is_err()
-        );
-        assert!(Readiness::Error { path: Some(path), message: "boom".into() }.report().is_err());
-    }
 
     #[test]
     fn resolve_missing_absolute_returns_none() {

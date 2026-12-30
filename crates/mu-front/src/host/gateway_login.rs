@@ -5,12 +5,11 @@
 
 use mu_base::pty::Cleaner;
 use mu_common::secret::Secret;
-use mu_common::text::sh_quote;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "local-host")]
 use std::path::Path;
-use std::time::Duration;
-use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::oneshot;
+#[cfg(feature = "local-host")]
+use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
 
 pub const GATEWAY_LOGINS: &str = "gateway_logins";
 /// `Option<provider>` -> `()`: starts the program; its steps are pushed as `GATEWAY_STEP`.
@@ -33,9 +32,6 @@ pub struct LoginRow {
 pub struct Input {
     pub text: Secret,
 }
-
-/// How long the output stays quiet after an open line ending in `:` before it is taken for a question.
-const PROMPT_IDLE: Duration = Duration::from_millis(100);
 
 /// What a running sign-in shows: a link to open, a question, a line of status, or the end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,6 +142,7 @@ fn prompt(text: &str) -> Option<GatewayStep> {
 /// Runs `argv` in a hidden pty in `cwd` with `env` added, and reports its steps through `push`. Lines
 /// from `input` are its answers; a message on `cancel` (or dropping its sender) kills it. Returns how the
 /// sign-in went, before the plugin seals what it wrote.
+#[cfg(feature = "local-host")]
 pub async fn drive(
     argv: &[String],
     env: &[(String, String)],
@@ -154,6 +151,11 @@ pub async fn drive(
     mut cancel: oneshot::Receiver<()>,
     mut push: impl FnMut(GatewayStep),
 ) -> Result<(), String> {
+    use mu_common::text::sh_quote;
+    use std::time::Duration;
+
+    // How long an open line ending in `:` stays quiet before it is taken for a question.
+    const PROMPT_IDLE: Duration = Duration::from_millis(100);
     if argv.is_empty() {
         return Err("the gateway plugin named no program".into());
     }
@@ -366,11 +368,13 @@ mod tests {
         assert!(!format!("{:?}", input.text).contains("sk-123"));
     }
 
+    #[cfg(feature = "local-host")]
     fn sh(script: &str) -> Vec<String> {
         vec!["sh".into(), "-c".into(), script.into()]
     }
 
     /// Runs a fake program that asks for a code and then logs in with it.
+    #[cfg(feature = "local-host")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_program_is_driven_through_its_pty_and_answered() {
         let dir = std::env::temp_dir();
@@ -394,6 +398,7 @@ mod tests {
         assert!(steps.contains(&notice("Logged in to abc")), "{steps:?}");
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_failing_program_says_why() {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -403,6 +408,7 @@ mod tests {
         assert_eq!(r, Err("Login failed: nope".into()));
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test(flavor = "current_thread")]
     async fn cancelling_stops_the_program_and_says_so() {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -412,6 +418,7 @@ mod tests {
         assert_eq!(r, Err("the sign-in was cancelled".into()));
     }
 
+    #[cfg(feature = "local-host")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_program_that_is_not_there_is_reported() {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();

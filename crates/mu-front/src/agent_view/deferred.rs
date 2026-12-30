@@ -36,6 +36,45 @@ pub struct Fetch {
     pub token: String,
 }
 
+/// Original result data for clients whose tool cards show output beyond the shared layout's facts.
+pub struct ToolDetails<'a> {
+    pub call: &'a str,
+    pub name: &'a str,
+    pub args: &'a Value,
+    pub builtin: bool,
+    pub output: &'a ToolOutput,
+    pub fallback: Option<&'a str>,
+    pub deferred: Option<&'a str>,
+    pub loaded_token: Option<&'a str>,
+}
+
+struct Original {
+    output: ToolOutput,
+    fallback: Option<String>,
+    bytes: usize,
+    loaded: bool,
+}
+
+impl Original {
+    fn new(output: &ToolOutput, fallback: Option<String>, loaded: bool) -> Self {
+        let output = copy_output(output);
+        let bytes = serde_json::to_string(&output).map_or(0, |s| s.len()) + fallback.as_ref().map_or(0, String::len);
+        Self { output, fallback, bytes, loaded }
+    }
+}
+
+pub(super) fn copy_output(output: &ToolOutput) -> ToolOutput {
+    ToolOutput {
+        text: output.text.clone(),
+        display: output.display.clone(),
+        is_error: output.is_error,
+        details: output.details.clone(),
+        meta: output.meta.clone(),
+        images: output.images.iter().map(|_| Default::default()).collect(),
+        changes: Vec::new(),
+    }
+}
+
 /// What a closed result was, to build it again with or without its body.
 pub(super) struct Source {
     call: String,
@@ -51,6 +90,7 @@ pub(super) struct Source {
     /// Where the body is stored; a live result learns it from `ToolStored`.
     token: Option<String>,
     body: Body,
+    original: Option<Original>,
 }
 
 /// A body the GUI can show when the tool's blocks carry it: reads, searches and the like show their facts only.
@@ -75,23 +115,27 @@ fn blocks_of(source: &Source, output: &ToolOutput) -> (ToolKind, Vec<crate::bloc
     (kind, blocks)
 }
 
+pub(super) struct ResultNote<'a> {
+    pub id: BlockId,
+    pub call: &'a str,
+    pub name: &'a str,
+    pub args: &'a Value,
+    pub builtin: bool,
+    pub output: &'a ToolOutput,
+    pub fallback: Option<String>,
+}
+
 impl AgentView {
     /// Notes the closed result `id` of call `call` when its body can be let go of: a stub that names where its body is
     /// stored, or a result `tool_stub` would reduce to one.
-    pub(super) fn note_result(
-        &mut self,
-        id: BlockId,
-        call: &str,
-        name: &str,
-        args: &Value,
-        builtin: bool,
-        output: &ToolOutput,
-    ) {
+    pub(super) fn note_result(&mut self, note: ResultNote<'_>) {
+        let ResultNote { id, call, name, args, builtin, output, fallback } = note;
         if self.retention == super::Retention::Open {
             return;
         }
         self.last_results.insert(call.to_string(), id);
         self.awaiting_stored = None;
+        let original = self.block_window.is_some();
         let (stub, token, body) = match deferred_tool(output) {
             Some(token) if !token.is_empty() => {
                 let stub = ToolOutput {
@@ -105,17 +149,17 @@ impl AgentView {
                 };
                 (stub, Some(token.to_string()), Body::Stub)
             }
-            Some(_) => return,
-            None => match tool_stub(name, output) {
+            _ => match tool_stub(name, output) {
                 Some(stub) => (stub, None, Body::Held),
+                None if original => (ToolOutput::ok(""), None, Body::Held),
                 None => return,
             },
         };
         let kind = ToolKind::from_call(name, builtin, args).from_result(args, &stub);
-        if !holds_body(&kind, &stub) {
+        if !original && !holds_body(&kind, &stub) {
             return;
         }
-        let waits = token.is_none() && self.stored_notices && !self.catching_up;
+        let waits = token.is_none() && self.stored_notices && !self.catching_up && tool_stub(name, output).is_some();
         let source = Source {
             call: call.into(),
             name: name.into(),
@@ -126,6 +170,7 @@ impl AgentView {
             stub,
             token,
             body,
+            original: original.then(|| Original::new(output, fallback, false)),
         };
         self.tools.insert(id, source);
         if waits {
@@ -133,9 +178,8 @@ impl AgentView {
         }
     }
 
-    /// What the copies of the arguments of the results that can be let go of weigh: held on top of the entries.
-    pub(super) fn argument_bytes(&self) -> usize {
-        self.tools.values().map(|s| s.args_bytes).sum()
+    pub(super) fn result_bytes(&self, id: BlockId) -> usize {
+        self.tools.get(&id).map_or(0, |s| s.args_bytes + s.original.as_ref().map_or(0, |o| o.bytes))
     }
 
     /// The newest result of call `call` is stored as session entry `entry`. A call id may repeat: an earlier result of
@@ -169,6 +213,28 @@ impl AgentView {
     /// Where the body of the result `id` is, for a result whose body the view can let go of and ask for again.
     pub fn body(&self, id: BlockId) -> Option<&Body> {
         self.tools.get(&id).map(|s| &s.body)
+    }
+
+    pub fn tool_details(&self, id: BlockId) -> Option<ToolDetails<'_>> {
+        let source = self.tools.get(&id)?;
+        let original = source.original.as_ref()?;
+        Some(ToolDetails {
+            call: &source.call,
+            name: &source.name,
+            args: &source.args,
+            builtin: source.builtin,
+            output: &original.output,
+            fallback: original.fallback.as_deref(),
+            deferred: source.body.missing().then_some(source.token.as_deref()).flatten(),
+            loaded_token: original.loaded.then_some(source.token.as_deref()).flatten(),
+        })
+    }
+
+    /// Finds the retained result awaiting this body, even when a call ID repeated in another turn.
+    pub fn deferred_result(&self, call: &str, token: &str) -> Option<BlockId> {
+        self.tools.iter().rev().find_map(|(&id, source)| {
+            (source.call == call && source.token.as_deref() == Some(token) && source.body.missing()).then_some(id)
+        })
     }
 
     /// How many bodies are being asked for.
@@ -228,6 +294,9 @@ impl AgentView {
         }
         if let Some(source) = self.tools.get_mut(&id) {
             source.body = Body::Held;
+            if source.original.is_some() {
+                source.original = Some(Original::new(output, None, true));
+            }
         }
         self.touch_block(id);
         true
@@ -278,17 +347,17 @@ impl AgentView {
     fn stub_entry(&mut self, id: BlockId) -> usize {
         let (Some(i), Some(source)) = (self.index_of(id), self.tools.get(&id)) else { return 0 };
         // A background launch's row becomes its job's card (`AgentEvent::Jobs`).
-        if !matches!(self.entries[i].block, Block::Result { .. }) {
+        let Block::Result { images, .. } = &self.entries[i].block else {
             if let Some(source) = self.tools.get_mut(&id) {
                 source.keeps = true;
             }
             return 0;
-        }
+        };
         let (kind, blocks) = blocks_of(source, &source.stub);
         let mut lighter = Block::Result { kind, blocks, images: Vec::new() };
         let before = self.entries[i].block.weight();
-        let after = lighter.weight();
-        if after >= before {
+        let after = lighter.weight() + images.iter().map(ImageRef::weight).sum::<usize>();
+        if after >= before && source.original.is_none() {
             if let Some(source) = self.tools.get_mut(&id) {
                 source.keeps = true;
             }
@@ -300,10 +369,16 @@ impl AgentView {
         }
         e.block = lighter;
         self.touch(i);
+        let mut freed = before.saturating_sub(after);
         if let Some(source) = self.tools.get_mut(&id) {
             source.body = Body::Stub;
+            if let Some(original) = &mut source.original {
+                let stub = Original::new(&source.stub, None, false);
+                freed = freed.saturating_add(original.bytes.saturating_sub(stub.bytes));
+                *original = stub;
+            }
         }
-        before - after
+        freed
     }
 }
 

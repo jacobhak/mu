@@ -425,7 +425,7 @@ fn live_windows_and_palettes_share_one_watch_and_only_all_loads_ended_sessions(c
     let list = app.shell.read_with(&app.vcx, |s, _| s.agent_list()).unwrap();
     app.wait_for("the new agent in Live", |app| app.vcx.read_entity(&list, |v, _| v.agents_shown() == [id.clone()]));
     second.press("escape");
-    app.vcx.executor().advance_clock(mu_front::limits::RECENT_EVERY * 2);
+    app.vcx.executor().advance_clock(crate::limits::RECENT_EVERY * 2);
     app.drain();
     let archived =
         |h: &crate::hub::Hub| h.roster().stored.iter().any(|r| r.group == mu_base::lifecycle::Group::Archived);

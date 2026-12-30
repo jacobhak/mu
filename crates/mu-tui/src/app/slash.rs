@@ -4,7 +4,6 @@
 use super::*;
 use crate::host::sessions::{self, AttachTarget, Live, LiveArgs, LiveRow};
 use crate::term::clipboard;
-use crate::text::markdown;
 use crate::widgets::complete::SubArgs;
 use crate::widgets::overlay::OverlayEvent;
 use crate::widgets::select::{Item, Select};
@@ -12,6 +11,7 @@ use mu_base::image;
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
 use mu_common::text::sh_quote as quote;
+use mu_front::commands::{CopyTarget, copied_text_notice, copy_target};
 use mu_front::composer::route::{Delivery, Route, RouteCx, delivery, route};
 use mu_provider::provider::client::Providers;
 use mu_tools::tools::todo::Status;
@@ -721,52 +721,46 @@ impl App {
     }
 
     pub(super) fn copy_cmd(&mut self, arg: &str) {
-        match arg {
-            "" => self.open_copy_picker(),
-            "code" => {
-                let t = self.agent.replies().iter().rev().find_map(|r| markdown::code_blocks(r).pop().map(|(_, b)| b));
-                self.copy_text(t, "No code block to copy.");
+        if arg.is_empty() {
+            return self.open_copy_picker();
+        }
+        // A wire attachment can still be local when the launcher recognizes its source.
+        let is_remote = self.host.is_remote() && self.move_source.as_deref() != Some("local");
+        match copy_target(&self.agent, arg, is_remote) {
+            CopyTarget::Text(text) => {
+                let done = copied_text_notice(&text);
+                self.copy_async(text, done);
             }
-            "cmd" | "command" => {
-                let t = self.agent.bash_cmds.last().cloned();
-                self.copy_text(t, "No command to copy.");
-            }
-            "link" | "url" => {
-                let t = self.agent.replies().iter().rev().find_map(|r| markdown::links(r).pop());
-                self.copy_text(t, "No link to copy.");
-            }
-            "local" => match self.agent.status.local_dir.clone() {
-                None => self.notice("No session yet, so no local:// directory."),
-                Some(dir) => match std::fs::create_dir_all(&dir) {
-                    Ok(()) => self.copy_async(dir.clone(), format!("copied {dir}")),
-                    Err(e) => self.error(&format!("cannot create {dir}: {e}")),
-                },
-            },
-            _ => self.error("usage: /copy [code|cmd|link|local]"),
+            CopyTarget::CreateLocalDir(dir) => self.copy_on_worker(move || {
+                std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
+                clipboard::copy(&dir)?;
+                Ok(format!("Copied {dir}"))
+            }),
+            CopyTarget::Notice(why) => self.notice(why),
+            CopyTarget::Usage(usage) => self.error(usage),
         }
     }
 
     pub(super) fn copy_text(&mut self, text: Option<String>, none: &str) {
         let Some(t) = text else { return self.notice(none) };
-        let done = format!("copied {} chars", t.chars().count());
+        let done = copied_text_notice(&t);
         self.copy_async(t, done);
     }
 
-    /// Copies on a blocking thread with a 2 s limit, so a stuck clipboard helper cannot freeze the UI.
     pub(super) fn copy_async(&mut self, text: String, done: String) {
+        self.copy_on_worker(move || clipboard::copy(&text).map(|()| done));
+    }
+
+    /// Copies on a blocking thread with a 2 s limit, so a stuck clipboard helper cannot freeze the UI.
+    fn copy_on_worker(&self, copy: impl FnOnce() -> Result<String, String> + Send + 'static) {
         let tx = self.ui_tx.clone();
         tokio::task::spawn_local(async move {
-            let r = match tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::task::spawn_blocking(move || clipboard::copy(&text)),
-            )
-            .await
-            {
+            let result = match tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(copy)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err("the clipboard helper did not answer in 2 s".into()),
+                Err(_) => Err("copy did not finish in 2 s".into()),
             };
-            let _ = tx.send(UiMsg::Copied(r.map(|()| done)));
+            let _ = tx.send(UiMsg::Copied(result));
         });
     }
 

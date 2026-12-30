@@ -7458,6 +7458,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "jiff 0.2.46",
+ "mu-common",
  "mu-testutil",
  "serde",
  "serde_json",
@@ -7649,10 +7650,7 @@ dependencies = [
  "image",
  "jiff 0.2.46",
  "libc",
- "mu-antigravity",
  "mu-base",
- "mu-claude",
- "mu-codex",
  "mu-common",
  "mu-front",
  "mu-github",

@@ -8,7 +8,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mu_base::models::Thinking;
 use mu_base::permissions::PermissionMode;
 use mu_base::tool::ToolOutput;
-use mu_front::commands::{COMMANDS, is_builtin};
+use mu_front::commands::{COMMANDS, busy_refusal, is_builtin};
 use mu_front::context_cmd::{self, ContextCmd};
 use mu_front::host::complete::score;
 use mu_front::host::completion::{COMPLETIONS, Completions, EXPAND, Expanded};
@@ -59,8 +59,12 @@ impl MobileClient {
         STANDARD.decode(reply.data_b64).map_err(|e| failed(format!("bad artifact data: {e}")))
     }
 
+    fn turn_running(&self) -> bool {
+        self.state.lock().unwrap().session.as_ref().is_some_and(|session| session.view.borrow().running)
+    }
+
     fn require_idle(&self, what: &str) -> Result<(), MobileError> {
-        if self.snapshot().running {
+        if self.turn_running() {
             Err(failed(format!("Finish or interrupt the running turn to {what}")))
         } else {
             Ok(())
@@ -427,15 +431,16 @@ impl MobileClient {
         if name.is_empty() {
             return Err(failed("Type a command after the slash"));
         }
-        if name == "context" && arg.split_whitespace().next() == Some("limit") {
-            return self.session_command(&name, arg);
-        }
-        if native_command(&name).is_some() {
+        let context_limit = name == "context" && arg.split_whitespace().next() == Some("limit");
+        if !context_limit && native_command(&name).is_some() {
             return Err(failed(format!("/{name} opens a native control")));
         }
         if is_builtin(&name) {
-            if !AGENT_COMMANDS.contains(&name.as_str()) {
+            if !context_limit && !AGENT_COMMANDS.contains(&name.as_str()) {
                 return Err(failed(format!("/{name}: {}", unavailable(&name))));
+            }
+            if let Some(why) = busy_refusal(&name, &arg, self.turn_running()) {
+                return Err(failed(why));
             }
             return match name.as_str() {
                 "retry" => self.retry(),
@@ -461,7 +466,7 @@ impl MobileClient {
         let cwd = Some(cwd.as_str()).filter(|c| !c.trim().is_empty());
         match self.host_answer_in::<Expanded>(cwd, EXPAND, json!((&name, arg)))? {
             Expanded::Prompt(text) => {
-                let steer = self.snapshot().running;
+                let steer = self.turn_running();
                 // The typed invocation travels with the prompt: the host trusts its own skill and command files to
                 // grant what they declare.
                 self.submit_invocation(text, line.trim().to_owned(), steer)
@@ -1239,6 +1244,30 @@ mod tests {
         client.clear_queue().unwrap();
         let cleared = until(&client, |s| s.queue.is_empty());
         assert_eq!(cleared.restored_drafts, taken.restored_drafts, "clearing discards, it does not restore");
+    }
+
+    #[test]
+    fn busy_slash_commands_follow_the_shared_policy_after_mobile_refusals() {
+        use tokio::sync::watch;
+
+        let client = MobileClient::new().unwrap();
+        let (_state, view) =
+            watch::channel(Snapshot { ready: true, control: true, running: true, ..Default::default() });
+        let (input, mut actions) = mpsc::channel(1);
+        let task = client.runtime.spawn(std::future::pending());
+        client.state.lock().unwrap().session = Some(crate::Session { task, input, view });
+        let run = |line: &str| client.run_slash(line.into(), String::new());
+        let refusal = |line: &str| run(line).unwrap_err().to_string();
+        for (name, arg) in [("cd", "/tmp"), ("handoff", "--local"), ("retry", ""), ("fork", "")] {
+            assert_eq!(refusal(&format!("/{name} {arg}")), busy_refusal(name, arg, true).unwrap());
+        }
+        assert_eq!(refusal("/cd"), "usage: /cd <directory>");
+        assert_eq!(refusal("/new"), "/new opens a native control");
+        assert_eq!(refusal("/review"), format!("/review: {}", unavailable("review")));
+        assert!(actions.try_recv().is_err(), "refused commands must not reach the agent");
+
+        run("/model @review").unwrap();
+        assert!(matches!(actions.try_recv().unwrap(), Action::SetModel(role) if role == "@review"));
     }
 
     #[test]

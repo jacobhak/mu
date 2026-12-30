@@ -16,6 +16,7 @@ use crate::widgets::select::{Item, Select};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mu_front::block::Fold;
 use mu_front::flow::key as keyflow;
+use mu_front::host::models::RuntimeProbe;
 use mu_provider::auth::chatgpt::PROVIDER_ID;
 
 /// What a key flow resumes when it ends.
@@ -397,36 +398,24 @@ impl App {
 
     /// `/login claude-code` or the `Claude Code` row: probes readiness on the agent host.
     pub(super) fn claude_code_login(&mut self) {
-        self.notice("Checking Claude Code CLI readiness…");
-        self.host_call(host::models::CLAUDE_PROBE, &(), move |app, r: Result<mu_claude::Readiness, String>| {
-            match r.and_then(|ready| ready.report()) {
-                Ok(note) => app.notice(&note),
-                Err(e) => app.error(&e),
-            }
-        });
+        self.probe_runtime(RuntimeProbe::ClaudeCode);
     }
 
     /// `/login antigravity` or the `Antigravity` row: probes ACP readiness on the agent host.
     pub(super) fn antigravity_login(&mut self) {
-        self.notice("Checking Antigravity ACP readiness…");
-        self.host_call(
-            host::models::ANTIGRAVITY_PROBE,
-            &(),
-            move |app, r: Result<mu_antigravity::Readiness, String>| match r.and_then(|ready| ready.report()) {
-                Ok(note) => app.notice(&note),
-                Err(e) => app.error(&e),
-            },
-        );
+        self.probe_runtime(RuntimeProbe::Antigravity);
     }
 
     /// `/login codex` or the `Codex` row: probes app-server readiness on the agent host.
     pub(super) fn codex_login(&mut self) {
-        self.notice("Checking Codex app-server readiness…");
-        self.host_call(host::models::CODEX_PROBE, &(), move |app, r: Result<mu_codex::Readiness, String>| {
-            match r.and_then(|ready| ready.report()) {
-                Ok(note) => app.notice(&note),
-                Err(e) => app.error(&e),
-            }
+        self.probe_runtime(RuntimeProbe::Codex);
+    }
+
+    fn probe_runtime(&mut self, probe: RuntimeProbe) {
+        self.notice(&probe.checking());
+        self.host_call(probe.method(), &(), move |app, r| match probe.report(r) {
+            Ok(note) => app.notice(&note),
+            Err(e) => app.error(&e),
         });
     }
 
@@ -1701,6 +1690,22 @@ pub(super) mod tests {
         app.submit(UserInput::from("/model @default"), false);
         assert!(matches!(commands.try_recv(), Ok(Command::SetModel(id)) if id == "@default"));
         assert!(transcript_text(&app).contains("switching to @default at the next step"));
+    }
+
+    #[test]
+    fn copy_local_on_a_remote_attachment_does_not_create_a_directory_here() {
+        let tmp = mu_testutil::tmp();
+        let mut app = test_app(tmp.join("history.jsonl"));
+        app.host = crate::host::remote::RemoteHost::new(crate::host::HostInfo::default());
+        app.move_source = None;
+        let dir = tmp.join("remote session directory");
+        app.agent.status.local_dir = Some(dir.display().to_string());
+
+        in_local(async {
+            app.submit(UserInput::from("/copy local"), false);
+            assert!(transcript_text(&app).contains("Cannot create the session directory on a remote host."));
+            assert!(!dir.exists());
+        });
     }
 
     #[test]

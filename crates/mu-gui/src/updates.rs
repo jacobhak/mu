@@ -208,7 +208,7 @@ impl Hub {
                         .software
                         .machines
                         .get(h)
-                        .is_none_or(|m| m.checked.elapsed() >= mu_front::limits::UPDATE_INTERVAL)
+                        .is_none_or(|m| m.checked.elapsed() >= crate::limits::UPDATE_INTERVAL)
             })
             .map(|(h, m)| (h, commands(m)))
             .collect();

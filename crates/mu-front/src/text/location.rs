@@ -1,9 +1,9 @@
 //! Source locations in prose and their local file links.
 use crate::{open, style};
 use std::ops::Range;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+#[cfg(feature = "local-host")]
+use std::{os::unix::fs::PermissionsExt, sync::Arc};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileRef<'a> {
@@ -89,6 +89,7 @@ fn has_extension(name: &str) -> bool {
         && ext.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+#[cfg(feature = "local-host")]
 impl FileRef<'_> {
     /// A link to an existing regular file on this host. The location stays in the label: general
     /// terminal file openers expect the URI to contain only the path.

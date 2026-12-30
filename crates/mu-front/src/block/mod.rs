@@ -117,6 +117,25 @@ impl LiveOutput {
         }
     }
 
+    pub(crate) fn push_bounded(&mut self, chunk: &str, cap: usize) {
+        let end = chunk.floor_char_boundary(cap.saturating_sub(self.weight()).min(chunk.len()));
+        self.push(&chunk[..end]);
+    }
+
+    fn weight(&self) -> usize {
+        self.lines.iter().map(|s| s.len() + 1).sum::<usize>() + self.partial.len()
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let mut text = String::new();
+        for line in &self.lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(&self.partial);
+        text
+    }
+
     /// The newest `n` rows, the unfinished line last.
     pub fn tail(&self, n: usize) -> Vec<String> {
         let all = self.lines.len() + usize::from(!self.partial.is_empty());
@@ -209,6 +228,10 @@ impl ImageRef {
             data: img.data.clone(),
             blob: if img.blob.is_empty() { meta.blob } else { img.blob.clone() },
         }
+    }
+
+    pub(crate) fn weight(&self) -> usize {
+        size_of::<Self>() + self.mime.len() + self.data.len() + self.blob.len()
     }
 
     /// Whether the bytes are held here.
@@ -511,6 +534,16 @@ fn lines_weight(lines: &[String]) -> usize {
     lines.iter().map(|l| l.len() + 1).sum()
 }
 
+pub(crate) fn args_weight(args: &Value) -> usize {
+    size_of::<Value>()
+        + match args {
+            Value::String(s) => s.len(),
+            Value::Array(values) => values.iter().map(args_weight).sum(),
+            Value::Object(fields) => fields.iter().map(|(k, v)| size_of::<String>() + k.len() + args_weight(v)).sum(),
+            _ => 0,
+        }
+}
+
 impl ToolBlock {
     /// About how many bytes of raw text the block holds (`Block::weight`).
     fn weight(&self) -> usize {
@@ -527,16 +560,23 @@ impl ToolBlock {
 }
 
 impl Block {
-    /// About how many bytes of raw text the block holds, for the limit on what a view keeps (`limits::WINDOW_CAP_BYTES`).
-    /// An estimate: it counts the text that grows, not each field.
+    /// Estimate of retained payload bytes for the transcript's window budget.
     pub fn weight(&self) -> usize {
         BASE_WEIGHT
             + match self {
-                Block::UserPrompt { text, .. } => text.len(),
+                Block::UserPrompt { text, command, images } => {
+                    text.len()
+                        + command.as_ref().map_or(0, String::len)
+                        + images.iter().map(ImageRef::weight).sum::<usize>()
+                }
                 Block::Prose { md, .. } | Block::Thinking { md, .. } => md.src.len(),
                 Block::Notice { text, .. } | Block::Error { text } | Block::Usage { text } => text.len(),
                 Block::Tool(b) => b.weight(),
-                Block::Result { blocks, .. } => blocks.iter().map(ToolBlock::weight).sum(),
+                Block::Call(c) => c.id.len() + c.name.len() + args_weight(&c.args) + c.live.weight(),
+                Block::Result { blocks, images, .. } => {
+                    blocks.iter().map(ToolBlock::weight).sum::<usize>()
+                        + images.iter().map(ImageRef::weight).sum::<usize>()
+                }
                 Block::Job(JobBlock::BashResult { command, output, .. }) => command.len() + lines_weight(output),
                 _ => 0,
             }

@@ -760,23 +760,6 @@ fn mixed_stack_and_unstacked_pr_toggles_stack_buttons_by_selection(cx: &mut Test
 }
 
 #[test]
-fn rows_of_marks_cross_repo_prs_and_keeps_active_stack_separate() {
-    let mut a = kit::summary(10, "Base", "a", "main", PrState::Open);
-    a.updated_at = "2026-01-01T00:00:00Z".into();
-    let mut b = kit::summary(11, "Top", "b", "a", PrState::Open);
-    b.updated_at = "2026-01-02T00:00:00Z".into();
-    let mut cross = kit::summary(10, "Other repo", "c", "main", PrState::Open);
-    cross.repo = Repo::github("acme", "widget");
-    cross.updated_at = "2026-01-03T00:00:00Z".into();
-    let snap = SessionPrs::new(vec![a, b, cross]);
-    let (rows, stack_prs) = rows_of(&snap, Some(1));
-    assert_eq!(rows.len(), 3);
-    assert!(rows.iter().all(|r| r.show_repo), "cross-repo PRs show repo names");
-    assert_eq!(stack_prs.iter().map(|p| p.number).collect::<Vec<_>>(), [10, 11]);
-    let (_, unstacked) = rows_of(&snap, Some(2));
-    assert!(unstacked.is_empty(), "the cross-repo PR is not in a stack");
-}
-#[test]
 fn the_merge_title_and_warning_follow_the_method_and_the_state() {
     let s = kit::summary(7, "Add x", "feat", "main", PrState::Open);
     assert_eq!(merge_title(&s, MergeMethod::Squash).as_deref(), Some("Add x (#7)"));

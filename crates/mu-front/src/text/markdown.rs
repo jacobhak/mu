@@ -1,6 +1,7 @@
 //! Markdown to styled transcript lines. Tolerates incomplete input (streaming).
 
 use std::ops::Range;
+#[cfg(feature = "local-host")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -132,6 +133,7 @@ fn layout(md: &str, doc: &Doc, cx: &LayoutCx, linked: bool) -> Vec<Line> {
         syntax: cx.syntax,
         diagram: cx.diagram,
         refs: cx.refs,
+        #[cfg(feature = "local-host")]
         home: cx.home.map(Path::new),
     };
     let w = cx.width.max(1);
@@ -296,6 +298,7 @@ struct R<'a> {
     diagram: Option<DiagramFn<'a>>,
     /// What references are resolved against (`LayoutCx::refs`); only used when `linked`.
     refs: Option<&'a dyn RefSource>,
+    #[cfg(feature = "local-host")]
     home: Option<&'a Path>,
 }
 
@@ -361,6 +364,7 @@ impl<'a> R<'a> {
         }
         let files = file_references(&text);
         if !files.is_empty() {
+            #[cfg(feature = "local-host")]
             let cwd = self.refs.and_then(RefSource::dir);
             for f in files {
                 let r = chars(&f.range);
@@ -371,8 +375,10 @@ impl<'a> R<'a> {
                 {
                     continue;
                 }
-                let url = cwd.as_deref().and_then(|cwd| f.local_link(cwd, self.home));
-                let id = url.map_or(0, |url| self.intern(url));
+                #[cfg(feature = "local-host")]
+                let id = cwd.as_deref().and_then(|cwd| f.local_link(cwd, self.home)).map_or(0, |url| self.intern(url));
+                #[cfg(not(feature = "local-host"))]
+                let id = 0;
                 let role = if id == 0 { Role::Code } else { Role::Link };
                 edits.push((r.clone(), reference_chip('▤', role, &out[r], None, id)));
             }
@@ -1392,6 +1398,7 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "local-host")]
         #[test]
         fn file_location_chips_preserve_style_and_only_link_existing_safe_files() {
             use std::fs;

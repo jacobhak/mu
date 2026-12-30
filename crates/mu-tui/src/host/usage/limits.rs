@@ -138,9 +138,10 @@ async fn fetch_antigravity(agy: Option<&Path>, now: i64) -> Result<Option<Vec<Ac
     let limits = buckets
         .into_iter()
         .map(|(group, bucket)| {
-            let (tier, group_label) = match group {
-                Group::Gemini => ("gemini", "Gemini Models"),
-                Group::ThirdParty => ("3p", "Claude and GPT models"),
+            let tier = group.id();
+            let group_label = match group {
+                Group::Gemini => "Gemini Models",
+                Group::ThirdParty => "Claude and GPT models",
             };
             let duration_ms = match bucket.window.as_str() {
                 "5h" => Some(18_000_000),

@@ -43,7 +43,7 @@ New drafts start on the host last chosen or used to start a session in this prof
 
 **One I/O thread.** Every connection the app makes (a session, an observer, the host) is a task on one I/O thread, so the thread count does not grow with the number of agents listed.
 
-**Memory.** A tile never holds a whole conversation. The limits are fixed (they are not settings, so they cannot be loosened by accident) and live in `crates/mu-front/src/limits.rs`:
+**Memory.** Tiles keep a bounded transcript. Desktop-specific limits are in `crates/mu-gui/src/limits.rs`; shared limits are in `crates/mu-front/src/limits.rs`:
 
 | Limit | Value | Meaning |
 |---|---|---|

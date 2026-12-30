@@ -24,7 +24,6 @@ use gpui::{
     Subscription, WeakEntity, Window, deferred, div,
 };
 use gpui_component::input::InputEvent;
-use mu_antigravity::usage::Group;
 use mu_base::events::QueueState;
 use mu_base::message::{Image, UserInput};
 use mu_base::models::{ANTIGRAVITY_PROVIDER, CLAUDE_CODE_PROVIDER, CODEX_PROVIDER};
@@ -34,7 +33,7 @@ use mu_front::composer::route::{self, Route, RouteCx};
 use mu_front::composer::{Action, Composer, Menu, ghost_after};
 use mu_front::host::complete::Entry;
 use mu_front::host::models::ModelRows;
-use mu_front::host::usage::{AccountLimits, LimitsSource};
+use mu_front::host::usage::{AccountLimits, AntigravityGroup, LimitsSource};
 use mu_front::keymap::{self, Keymap};
 use mu_front::keys::{Key, Mods};
 use std::cell::Cell;
@@ -1163,7 +1162,7 @@ fn quota_key(agent: &AgentView) -> Option<(&str, Option<&str>)> {
     };
     let (provider, rest) = key.split_once('/').unwrap_or((key, ""));
     let pool = (provider == ANTIGRAVITY_PROVIDER)
-        .then(|| if rest == "3p" || matches!(Group::of_model(rest), Group::ThirdParty) { "3p" } else { "gemini" });
+        .then(|| AntigravityGroup::from_id(rest).unwrap_or_else(|| AntigravityGroup::of_model(rest)).id());
     Some((provider, pool))
 }
 
@@ -2105,6 +2104,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(focused(&agent, &accounts), [("Antigravity Claude/GPT".to_string(), 10)]);
+        agent.status.usage = Some(ProviderUsage {
+            provider: "antigravity/3p".into(),
+            windows: vec![QuotaWindow { label: "5h".into(), used_percent: 30.0, resets_in: Duration::from_secs(60) }],
+        });
+        assert_eq!(focused(&agent, &accounts), [("Antigravity Claude/GPT".to_string(), 30)]);
 
         agent.status.model_id = "claude-code/opus".into();
         agent.status.usage = Some(ProviderUsage {

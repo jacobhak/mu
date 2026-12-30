@@ -1,16 +1,18 @@
-//! What a mu front end shares: the client side of the wire, the reducer, dialogs, semantic blocks, the keymap
-//! and the flows that own input. It depends on `mu-base` and `mu-common` only (checked by
-//! `scripts/check-front-deps.sh`) and draws nothing.
+//! Shared front-end wire types, reducers, dialogs, semantic blocks, keymaps and input flows. Of the workspace
+//! crates, it may depend only on `mu-base`, `mu-common` and `mu-github` (`scripts/check-front-deps.sh`).
+//! Local process and Unix-socket helpers require the opt-in `local-host` feature.
 
 pub mod agent_view;
 pub mod approve;
 pub mod artifact;
 pub mod ask;
+#[cfg(feature = "local-host")]
 pub mod attach;
 pub mod bell;
 pub mod block;
 pub mod cache;
 pub mod capability;
+#[cfg(feature = "local-host")]
 pub mod child;
 pub mod commands;
 pub mod composer;

@@ -234,7 +234,7 @@ fn a_subagents_host_usage_updates_while_running_and_is_read_again_at_finish(cx: 
         );
     });
 
-    vcx.executor().advance_clock(mu_front::limits::CHILD_USAGE_POLL);
+    vcx.executor().advance_clock(crate::limits::CHILD_USAGE_POLL);
     vcx.run_until_parked();
     let unfinished_read = next_read(100, true);
     row.state = SubagentState::Done;
@@ -1477,7 +1477,7 @@ fn idle_sessions_read_tree_spend_once_without_polling(cx: &mut TestAppContext) {
     reply.send(Ok(json!(Spend::default()))).unwrap();
     vcx.run_until_parked();
 
-    vcx.executor().advance_clock(mu_front::limits::CHILD_USAGE_POLL * 3);
+    vcx.executor().advance_clock(crate::limits::CHILD_USAGE_POLL * 3);
     vcx.run_until_parked();
     assert!(calls.try_recv().is_err(), "an idle session with no running subagents must not keep polling tree_cost");
 }

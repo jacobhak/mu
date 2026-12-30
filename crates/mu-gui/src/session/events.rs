@@ -1,11 +1,11 @@
 //! What the agent and the bridge send, applied to the session: the bridge's messages, the agent's events through the
 //! reducer, and what the reducer leaves for the window (requests, images, the working directory, lists).
 use super::*;
+use crate::limits::{CHILD_USAGE_FINAL_READS, CHILD_USAGE_POLL};
 use crate::ux::secret::Secret;
 use mu_base::events::{JobKind, SubagentState, SubagentStatus};
 use mu_base::lifecycle::{SESSION_CHANGED, SessionRow};
 use mu_front::host::sessions::{SESSION_COST, Spend, SubagentRef, TAIL_READ, TREE_COST, TailArgs, TailDelta, TreeArgs};
-use mu_front::limits::{CHILD_USAGE_FINAL_READS, CHILD_USAGE_POLL};
 
 #[derive(Clone, Copy, Default)]
 struct UsageTail {
