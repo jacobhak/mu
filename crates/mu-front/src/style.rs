@@ -173,14 +173,19 @@ pub fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
     decode_path(rest)
 }
 
-/// A relative Markdown destination, not a URL with a scheme or authority.
-pub fn relative_link_path(url: &str) -> Option<std::path::PathBuf> {
-    if url.len() > LINK_MAX || url.chars().any(char::is_control) {
+/// A filesystem path written as a Markdown destination (absolute, `~/…`, or relative), not a URL with a scheme or
+/// authority.
+pub fn local_link_path(url: &str) -> Option<std::path::PathBuf> {
+    if url.len() > LINK_MAX || url.starts_with("//") || url.chars().any(char::is_control) {
         return None;
     }
     let path = decode_path(url)?;
     let text = path.to_str()?;
-    (path.is_relative() && !text.contains([':', '\\']) && !text.chars().any(char::is_control)).then_some(path)
+    if text.is_empty() || text.contains('\\') || text.chars().any(char::is_control) || path.file_name().is_none() {
+        return None;
+    }
+    let ok = if url.starts_with('/') { path.is_absolute() } else { path.is_relative() && !text.contains(':') };
+    ok.then_some(path)
 }
 
 fn decode_path(rest: &str) -> Option<std::path::PathBuf> {
