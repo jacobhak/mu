@@ -289,6 +289,25 @@ impl Shell {
         }
         self.onboarding.hosts.insert(host.clone(), r);
         self.apply_saved_mode(&host, window, cx);
+        self.show_default_models(window, cx);
+    }
+
+    /// A draft whose model was not chosen shows what it will start with: this machine's default, or the default its
+    /// remote reported (`default` until it has).
+    pub(super) fn show_default_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let views: Vec<(SessionKey, Entity<SessionView>)> =
+            self.sessions.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (key, view) in views {
+            let Some((start, host)) = view.read(cx).draft_start() else { continue };
+            if self.onboarding.pinned.contains(&key) || start.model != self.opts.draft.start.model {
+                continue;
+            }
+            let spec = match &host {
+                DraftHost::Local => start.model,
+                remote => self.onboarding.hosts.get(remote).and_then(|r| r.default_model.clone()),
+            };
+            view.update(cx, |v, cx| v.show_default_model(spec.as_deref(), window, cx));
+        }
     }
 
     /// The checklist a draft on `host` shows: a new profile's, or what stops a held message.

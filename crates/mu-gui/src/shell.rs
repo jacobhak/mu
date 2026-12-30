@@ -733,6 +733,7 @@ impl Shell {
         {
             view.update(cx, |v, cx| v.set_draft_host(host, dir, cx));
         }
+        self.show_default_models(window, cx);
         key
     }
 
@@ -1573,6 +1574,7 @@ impl Shell {
                 if let Some(view) = self.sessions.get(&key).cloned() {
                     view.update(cx, |v, cx| v.set_host(proxy, window, cx));
                 }
+                self.show_default_models(window, cx);
             }
             SessionEvent::PickedFolder(host, dir) => {
                 self.hub.update(cx, |h, cx| h.remember_project(host.clone(), dir.clone(), cx));
@@ -1582,6 +1584,7 @@ impl Shell {
                 if let Some(view) = self.sessions.get(&key).cloned() {
                     view.update(cx, |v, cx| v.set_host(proxy, window, cx));
                 }
+                self.show_default_models(window, cx);
             }
             SessionEvent::Picker { kind, items } => {
                 self.open_palette(Mode::Narrow(*kind), items.clone(), Some(key), window, cx);
