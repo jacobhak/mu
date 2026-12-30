@@ -167,7 +167,7 @@ pub enum Sub {
         #[command(subcommand)]
         cmd: providers::Cmd,
     },
-    /// Where `web_search` sends queries: `mu web status|use|reset`. Nothing is contacted until you choose.
+    /// Configure mu’s search plugin: `mu web status|use|reset`. Does not affect native CLI search.
     Web {
         #[command(subcommand)]
         cmd: web::Cmd,

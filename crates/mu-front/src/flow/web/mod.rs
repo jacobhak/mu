@@ -92,9 +92,9 @@ impl Flow {
         match r {
             Ok(_) => {
                 let notice = if w.backend == SearchBackend::Off {
-                    "web search is off".to_string()
+                    "mu web search is off".to_string()
                 } else {
-                    format!("web search: {}", label(w.backend, w.keyless))
+                    format!("set web search to {}", label(w.backend, w.keyless))
                 };
                 vec![Effect::Notice(notice), Effect::WebSetupDone(w.backend != SearchBackend::Off)]
             }
@@ -125,10 +125,10 @@ mod tests {
     fn choosing_off_saves_and_tells_the_waiting_call_no() {
         let mut f = flow();
         f.show();
-        let tag = saving(&f.pick(Some(6)));
+        let tag = saving(&f.pick(Some(7)));
         assert!(!f.ended(), "the flow waits for the host's answer");
         let fx = f.reply(tag, Ok(json!(null)));
-        assert_eq!(fx, [Effect::Notice("web search is off".into()), Effect::WebSetupDone(false)]);
+        assert_eq!(fx, [Effect::Notice("mu web search is off".into()), Effect::WebSetupDone(false)]);
         assert!(f.ended());
     }
 
@@ -138,7 +138,7 @@ mod tests {
         f.show();
         let tag = saving(&f.pick(Some(3)));
         let fx = f.reply(tag, Ok(json!(null)));
-        assert_eq!(fx, [Effect::Notice("web search: Exa (API key)".into()), Effect::WebSetupDone(true)]);
+        assert_eq!(fx, [Effect::Notice("set web search to Exa (API key)".into()), Effect::WebSetupDone(true)]);
     }
 
     #[test]

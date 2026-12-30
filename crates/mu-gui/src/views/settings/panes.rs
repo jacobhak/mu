@@ -502,11 +502,11 @@ fn web_search_pane(t: &Theme, m: &Model, ask: &Ask, cur: &mut RowCursor) -> Div 
     loaded(t, &m.facts.web, |w| {
         let (backend, approved) = match &w.current {
             Some(c) => (web_search::label(c.backend, c.keyless).to_string(), c.approved.clone()),
-            None => ("Off".to_string(), None),
+            None => ("Not configured".to_string(), None),
         };
         let mut out = column()
             .child(group(t, vec![open(t, ask, m, Row::WebBackend, "Backend", &backend, cur.next_selected())]))
-            .child(note(t, "Nothing is contacted until you choose."));
+            .child(note(t, "Claude Code, Codex CLI and Antigravity use their own search regardless of this setting."));
         if let Some(a) = approved {
             out = out.child(group(t, vec![fact(t, "Approved", a.get(..10).unwrap_or(a.as_str()))]));
         }

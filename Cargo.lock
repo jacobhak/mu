@@ -7843,10 +7843,12 @@ dependencies = [
  "html-to-markdown-rs",
  "httpdate",
  "mu-common",
+ "mu-testutil",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "url",
 ]

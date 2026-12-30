@@ -408,7 +408,10 @@ async fn handle_plugin_request(proc: Rc<Proc>, slot: Rc<Slot>, shared: Rc<Shared
                 }
             }
             "core/webSearch" if proc.name == "web" => {
-                mu_provider::auth::web::plugin_config(&mu_provider::auth::store::Store::new()).await
+                let providers = shared.providers.borrow().upgrade();
+                let cfg = providers.as_ref().map(|p| p.cfg());
+                let store = providers.as_ref().map(|p| p.store().clone()).unwrap_or_default();
+                mu_provider::auth::web::plugin_config(&store, cfg.as_ref().map(|c| &c.mu)).await
             }
             "core/webSearch" => Err("core/webSearch is only for the web plugin".into()),
             "core/contextFiles" if proc.name == "memory" => {

@@ -22,6 +22,7 @@ pub fn status(store: &Store) -> WebStatus {
                 WebStatus::NotSetUp
             }
         }
+        SearchBackend::ClaudeCode => WebStatus::Ready(w),
         b => match key_id(b) {
             Some(id) if store.has(id) => WebStatus::Ready(w),
             _ => WebStatus::NotSetUp,
@@ -29,12 +30,24 @@ pub fn status(store: &Store) -> WebStatus {
     }
 }
 
-/// What the web plugin needs to search, as `core/webSearch` answers it: the backend, whether it
-/// is keyless, the resolved key and base URL, and the model. `{"backend": null}` when web search
-/// is off or not set up. `Err` is a message already free of key text.
-pub async fn plugin_config(store: &Store) -> Result<serde_json::Value, String> {
+/// `core/webSearch` supplies only the chosen backend's credentials or CLI settings.
+/// Errors must not include key text.
+pub async fn plugin_config(
+    store: &Store,
+    cfg: Option<&mu_base::config::MuConfig>,
+) -> Result<serde_json::Value, String> {
     use serde_json::json;
     let WebStatus::Ready(w) = status(store) else { return Ok(json!({ "backend": null })) };
+    if w.backend == SearchBackend::ClaudeCode {
+        let claude = &cfg.ok_or("Claude Code settings unavailable")?.claude;
+        if !claude.enabled {
+            return Err("Claude Code is disabled in config.toml".into());
+        }
+        let home = store.path().parent().ok_or("Missing profile directory")?;
+        let command = mu_claude::resolve_command(claude.command.as_deref(), home)
+            .ok_or("Claude Code not found. Install claude or set [claude] command in config.toml.")?;
+        return Ok(json!({"backend": w.backend, "command": command, "configDir": claude.config_dir}));
+    }
     let (mut key, mut base_url) = (None, None);
     if !w.keyless {
         let id = key_id(w.backend).ok_or("web search has no key to resolve")?;
@@ -73,7 +86,7 @@ mod tests {
         let ok = WebSearch::keyless(SearchBackend::Parallel, "2026-01-01T00:00:00Z".into());
         s.set_web(Some(ok.clone())).unwrap();
         assert_eq!(status(&s), WebStatus::Ready(ok));
-        let keyed = WebSearch::keyed(SearchBackend::Openai);
+        let keyed = WebSearch::selected(SearchBackend::Openai);
         s.set_web(Some(keyed.clone())).unwrap();
         assert_eq!(status(&s), WebStatus::NotSetUp);
         s.set("openai", Entry::literal("sk-test-0123456789")).unwrap();
@@ -100,23 +113,42 @@ mod tests {
     }
 
     #[test]
+    fn cli_search_respects_runtime_settings_and_never_resolves_a_key() {
+        use mu_testutil::block_on as rt;
+        let (s, d) = store("cli");
+        let mut cfg = mu_base::config::MuConfig::default();
+        s.set_web(Some(WebSearch::selected(SearchBackend::ClaudeCode))).unwrap();
+        cfg.claude.command = Some("./test-claude".into());
+        cfg.claude.config_dir = Some(d.join("account"));
+        std::fs::write(d.join("test-claude"), "").unwrap();
+        let c = rt(plugin_config(&s, Some(&cfg))).unwrap();
+        assert_eq!(c["backend"], "claude-code");
+        assert_eq!(c["command"], d.join("./test-claude").to_str().unwrap());
+        assert_eq!(c["configDir"], d.join("account").to_str().unwrap());
+        assert!(c.get("key").is_none());
+        cfg.claude.enabled = false;
+        assert!(rt(plugin_config(&s, Some(&cfg))).unwrap_err().contains("disabled"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn plugin_config_carries_the_resolved_key_and_model() {
         use mu_testutil::block_on as rt;
         let (s, d) = store("config");
-        assert_eq!(rt(plugin_config(&s)).unwrap()["backend"], serde_json::Value::Null);
+        assert_eq!(rt(plugin_config(&s, None)).unwrap()["backend"], serde_json::Value::Null);
         s.set_web(Some(WebSearch::keyless(SearchBackend::Exa, "2026-01-01T00:00:00Z".into()))).unwrap();
-        let c = rt(plugin_config(&s)).unwrap();
+        let c = rt(plugin_config(&s, None)).unwrap();
         assert_eq!(
             (c["backend"].as_str(), c["keyless"].as_bool(), c["key"].is_null()),
             (Some("exa"), Some(true), true)
         );
-        s.set_web(Some(WebSearch::keyed(SearchBackend::Openai))).unwrap();
+        s.set_web(Some(WebSearch::selected(SearchBackend::Openai))).unwrap();
         s.set("openai", Entry::literal("sk-test-0123456789")).unwrap();
-        let c = rt(plugin_config(&s)).unwrap();
+        let c = rt(plugin_config(&s, None)).unwrap();
         assert_eq!(c["key"], "sk-test-0123456789");
         assert_eq!(c["model"], "gpt-5.5");
         s.set("openai", Entry::reference("$MU_TEST_SURELY_UNSET_VAR").unwrap()).unwrap();
-        assert!(rt(plugin_config(&s)).unwrap_err().contains("not set"));
+        assert!(rt(plugin_config(&s, None)).unwrap_err().contains("not set"));
         let _ = std::fs::remove_dir_all(d);
     }
 }

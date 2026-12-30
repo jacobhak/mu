@@ -9,6 +9,8 @@ pub enum SearchBackend {
     Exa,
     Anthropic,
     Openai,
+    #[serde(rename = "claude-code")]
+    ClaudeCode,
     Off,
 }
 
@@ -28,7 +30,7 @@ pub struct WebSearch {
 }
 
 impl WebSearch {
-    pub fn keyed(backend: SearchBackend) -> Self {
+    pub fn selected(backend: SearchBackend) -> Self {
         Self { backend, keyless: false, approved: None, model: None }
     }
 
@@ -37,7 +39,7 @@ impl WebSearch {
     }
 
     pub fn off() -> Self {
-        Self::keyed(SearchBackend::Off)
+        Self::selected(SearchBackend::Off)
     }
 }
 
@@ -48,7 +50,7 @@ pub fn key_id(b: SearchBackend) -> Option<&'static str> {
         SearchBackend::Exa => Some("exa"),
         SearchBackend::Anthropic => Some("anthropic"),
         SearchBackend::Openai => Some("openai"),
-        SearchBackend::Off => None,
+        SearchBackend::ClaudeCode | SearchBackend::Off => None,
     }
 }
 
@@ -66,6 +68,7 @@ pub fn parse_backend(s: &str) -> Option<SearchBackend> {
         "exa" => Some(SearchBackend::Exa),
         "anthropic" => Some(SearchBackend::Anthropic),
         "openai" => Some(SearchBackend::Openai),
+        "claude-code" => Some(SearchBackend::ClaudeCode),
         "off" => Some(SearchBackend::Off),
         _ => None,
     }
@@ -92,7 +95,8 @@ pub fn about(b: SearchBackend, keyless: bool) -> &'static str {
         (SearchBackend::Openai, _) => {
             "Searches run OpenAI's web search tool with gpt-5.5 on your OpenAI API key, billed per search call and per token by OpenAI. The key is not used for chat models unless you turn that on in /login."
         }
-        (SearchBackend::Off, _) => "web_search returns an error and nothing is contacted.",
+        (SearchBackend::ClaudeCode, _) => "Haiku searches using your Claude Code quota.",
+        (SearchBackend::Off, _) => "mu’s web search is off. Native CLI search is unchanged.",
     }
 }
 
@@ -104,6 +108,7 @@ pub fn label(b: SearchBackend, keyless: bool) -> &'static str {
         (SearchBackend::Exa, false) => "Exa (API key)",
         (SearchBackend::Anthropic, _) => "Anthropic web search (API key)",
         (SearchBackend::Openai, _) => "OpenAI web search (API key)",
+        (SearchBackend::ClaudeCode, _) => "Claude Code",
         (SearchBackend::Off, _) => "Off",
     }
 }

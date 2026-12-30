@@ -1355,7 +1355,7 @@ pub(super) mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         app.start_web_wizard(Some(tx));
         assert!(matches!(app.dialogs.shown, Some(Overlay::Web { .. })));
-        app.on_web_pick(Some(6));
+        app.on_web_pick(Some(7));
         assert_eq!(rx.try_recv(), Ok(false));
         assert_eq!(store.web(), Some(mu_provider::auth::web::WebSearch::off()));
         assert!(app.flows.web().is_none());
@@ -1547,7 +1547,7 @@ pub(super) mod tests {
             assert!(app.dialogs.shown.is_none() && app.flows.web().is_none());
             pump(&mut app, &mut rx).await;
             assert!(matches!(app.dialogs.shown, Some(Overlay::Web { .. })));
-            app.on_web_pick(Some(6)); // Off
+            app.on_web_pick(Some(7)); // Off
             assert_eq!(reply.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
             pump(&mut app, &mut rx).await;
             assert_eq!(reply.try_recv(), Ok(false));

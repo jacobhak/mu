@@ -6,9 +6,8 @@
 //! v3 JSONL transcript.
 //!
 //! Uses `_meta.antigravity.systemPrompt.append` on `session/new` (verified 1.0x quota; never passes
-//! `--agent`), and enforces Option B: `mcp_mu_*` permission requests are allowed (subject to `mu`'s
-//! own policy/approval gate inside the MCP handler) while non-`mcp_mu_*` permission requests are
-//! denied.
+//! `--agent`). Permission requests are allowed for available `mcp_mu_*` tools and native
+//! `search_web`; MCP tools still go through mu's approval gate.
 
 use super::mcp_http_loopback::{LoopbackMcpServer, McpHttpEvent};
 use super::*;
@@ -137,6 +136,8 @@ pub(super) struct AntigravityCheckpoint {
     pub command: String,
     pub gemini_dir: Option<String>,
     pub app_data_dir: Option<String>,
+    #[serde(default)]
+    pub native_web_search: bool,
     pub epoch: u64,
 }
 
@@ -152,6 +153,7 @@ pub(super) struct AntigravityRuntime {
     config_options: Vec<ConfigOption>,
     cwd: PathBuf,
     mode_name: Option<String>,
+    native_web_search: bool,
     command: PathBuf,
     gemini_dir: Option<PathBuf>,
     app_data_dir: Option<String>,
@@ -435,30 +437,33 @@ impl Agent {
             }
             text
         });
-        let prompt = prompt::system_prompt_antigravity(&PromptInput {
-            ctx: &self.ctx,
-            cwd: &self.cwd,
-            model: &self.model.model.id,
-            agent_prompt: self.run.agent_prompt.as_deref(),
-            mode: mode.as_deref(),
-            plugin_ctx: &self.plugin_ctx,
-            mcp_instructions: mcp.as_deref(),
-            hashline: mu_tools::tools::edit::is_hashline(),
-            bash: self.policy().permits("bash"),
-            shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
-            jobs: self.tools.jobs.is_some(),
-            ask: self.policy().permits("ask"),
-            task: self.policy().permits("task"),
-            subagent: self.run.subagent,
-            roles: &roles,
-            template: self.run.prompt_template.as_deref(),
-        });
+        let prompt = prompt::system_prompt_antigravity(
+            &PromptInput {
+                ctx: &self.ctx,
+                cwd: &self.cwd,
+                model: &self.model.model.id,
+                agent_prompt: self.run.agent_prompt.as_deref(),
+                mode: mode.as_deref(),
+                plugin_ctx: &self.plugin_ctx,
+                mcp_instructions: mcp.as_deref(),
+                hashline: mu_tools::tools::edit::is_hashline(),
+                bash: self.policy().permits("bash"),
+                shell_arm: self.tools.tool_arm.get() == Some(mu_base::config::ToolArm::Shell),
+                jobs: self.tools.jobs.is_some(),
+                ask: self.policy().permits("ask"),
+                task: self.policy().permits("task"),
+                subagent: self.run.subagent,
+                roles: &roles,
+                template: self.run.prompt_template.as_deref(),
+            },
+            self.native_web_search(),
+        );
         let prompt = super::apply_system_prompt(prompt, self.run.system_prompt.as_ref());
         secrets::redact(&prompt, &self.cwd).text
     }
 
     pub(super) fn antigravity_mcp_tool_defs(&self) -> Vec<Value> {
-        self.tool_defs().into_iter().map(|d| mcp_declaration(d, &self.cwd)).collect()
+        self.cli_mcp_defs().into_iter().map(|d| mcp_declaration(d, &self.cwd)).collect()
     }
 
     pub(super) fn resolve_antigravity_env(&self) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
@@ -530,9 +535,11 @@ impl Agent {
         let (cmd, gemini_dir, app_data_dir) = self.resolve_antigravity_env()?;
         let mode_name = self.active_mode().map(|m| m.name.clone());
         let desired_model = self.model.model.wire_id.clone();
+        let native_web_search = self.native_web_search();
 
         let reuse = self.antigravity.as_ref().is_some_and(|rt| {
             rt.matches_config(&self.cwd, mode_name.as_deref(), &cmd, gemini_dir.as_deref(), app_data_dir.as_deref())
+                && rt.native_web_search == native_web_search
         });
 
         let fresh_session = if reuse {
@@ -561,15 +568,14 @@ impl Agent {
             let client = Client::spawn(opts).await.map_err(|e| format!("failed to start antigravity acp: {e}"))?;
             let handle = client.handle();
 
-            // Attempt exact cross-restart `session/resume` only if the checkpoint matches the
-            // exact last entry before the new user prompt.
+            // `session/resume` cannot refresh the system prompt, so match its search policy as well as the history.
             let prev_entry_id = if self.messages.len() >= 2 { self.messages.id(self.messages.len() - 2) } else { None };
             let resume_sid = self.antigravity_checkpoint.as_ref().and_then(|ck| {
                 let same_env = ck.command == cmd.display().to_string()
                     && ck.gemini_dir.as_deref() == gemini_dir.as_ref().map(|p| p.to_string_lossy()).as_deref()
                     && ck.app_data_dir == app_data_dir;
                 let same_chain = ck.last_entry_id.as_deref() == prev_entry_id;
-                (same_env && same_chain).then(|| ck.session_id.clone())
+                (same_env && same_chain && ck.native_web_search == native_web_search).then(|| ck.session_id.clone())
             });
 
             let (sess_res, resumed) = if let Some(sid) = resume_sid {
@@ -615,6 +621,7 @@ impl Agent {
                 config_options: sess_res.config_options,
                 cwd: self.cwd.clone(),
                 mode_name,
+                native_web_search,
                 command: cmd,
                 gemini_dir,
                 app_data_dir,
@@ -772,6 +779,14 @@ impl Agent {
                         }
                     }
                     Event::Mcp(Some(McpHttpEvent::Call { rpc_id, name, mut args, reply_tx, cancel: http_cancel })) => {
+                        if name == "web_search" {
+                            let _ = reply_tx.send(json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "error": { "code": -32602, "message": "Use Antigravity's native search_web." }
+                            }));
+                            continue;
+                        }
                         let tool_use_id = format!("ag-mcp-{}", rpc_key(&rpc_id));
                         let call_cancel = cancel.child_token();
 
@@ -1107,6 +1122,7 @@ impl Agent {
                     command: rt.command.display().to_string(),
                     gemini_dir: rt.gemini_dir.as_ref().map(|p| p.display().to_string()),
                     app_data_dir: rt.app_data_dir.clone(),
+                    native_web_search: rt.native_web_search,
                     epoch: rt.handle.epoch(),
                 };
                 if let Some(s) = self.session.as_mut()
@@ -1202,6 +1218,9 @@ impl Agent {
                 streamed_thinking.push_str(&text);
                 self.emit(AgentEvent::Thinking(text));
             }
+            SessionUpdate::ToolCall { kind, .. } if kind.as_deref() == Some("search") => {
+                self.lifecycle.tool_called();
+            }
             SessionUpdate::UsageUpdate { used, size } => {
                 let mut changed = false;
                 let msg_len = self.messages.len();
@@ -1235,16 +1254,16 @@ impl Agent {
         }
     }
 
-    /// Option B permission bridge: allow `mcp_mu_*` (subject to `mu` policy; `mu` runs its own
-    /// approval/sandbox gate in `open_tool`/`run_opened`), and deny all non-`mcp_mu_*` built-ins.
     fn decide_antigravity_permission(&self, req: &PermissionRequest) -> PermissionDecision {
-        if let Some(mu_name) = extract_mu_mcp_tool_name(req)
-            && self.policy().permits(mu_name)
-            && let Some(opt_id) = req.find_option(&["allow_once", "allow_always"])
-        {
+        let allowed = if req.name.as_deref().unwrap_or(&req.title) == "search_web" {
+            self.native_web_search()
+        } else {
+            extract_mu_mcp_tool_name(req).is_some_and(|name| self.policy().permits(name))
+        };
+        if allowed && let Some(opt_id) = req.find_option(&["allow_once", "allow_always"]) {
             return PermissionDecision::Selected(opt_id.to_string());
         }
-        self.notice("Antigravity tool request denied. Only permitted tools on the mu MCP server can run.");
+        self.notice("Antigravity tool request denied: this tool is not available or did not offer an allow option.");
         req.find_option(&["reject_once", "reject_always"])
             .map(|id| PermissionDecision::Selected(id.to_string()))
             .unwrap_or(PermissionDecision::Cancelled)
@@ -1359,9 +1378,8 @@ mod tests {
         assert_eq!(map_thought_level(Thinking::Off, &opts).as_deref(), Some("low"));
     }
 
-    #[test]
-    fn extracts_mu_mcp_tool_names_only() {
-        let mk = |name: Option<&str>, title: &str| PermissionRequest {
+    fn permission_request(name: Option<&str>, title: &str) -> PermissionRequest {
+        PermissionRequest {
             rpc_id: json!(1),
             session_id: "s".into(),
             tool_call_id: "tc".into(),
@@ -1373,7 +1391,12 @@ mod tests {
                 PermissionOption { option_id: "a".into(), name: "Allow".into(), kind: "allow_once".into() },
                 PermissionOption { option_id: "r".into(), name: "Reject".into(), kind: "reject_once".into() },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn extracts_mu_mcp_tool_names_only() {
+        let mk = permission_request;
         let mut wrapped = mk(Some("call_mcp_tool"), "mcp_mu_read");
         assert_eq!(extract_mu_mcp_tool_name(&wrapped), None);
         wrapped.raw_input = Some(json!({"ServerName":"other", "ToolName":"read"}));
@@ -1396,6 +1419,81 @@ mod tests {
         assert_eq!(extract_mu_mcp_tool_name(&mk(None, "run_command: cat mu/bash")), None);
         assert_eq!(extract_mu_mcp_tool_name(&mk(None, "other/bash")), None);
         assert_eq!(extract_mu_mcp_tool_name(&mk(None, "write_file")), None);
+    }
+
+    #[test]
+    fn native_search_permission_follows_tool_availability_without_a_plugin() {
+        let (mut a, _rx) = agent_with(vec![], Configs::default());
+        let search = permission_request(Some("search_web"), "Search the web");
+        let allow = PermissionDecision::Selected("a".into());
+        let reject = PermissionDecision::Selected("r".into());
+        assert_eq!(a.decide_antigravity_permission(&search), allow);
+        assert_eq!(a.decide_antigravity_permission(&permission_request(None, "search_web")), allow);
+        assert_eq!(a.decide_antigravity_permission(&permission_request(Some("run_command"), "search_web")), reject);
+        assert!(a.system_antigravity().contains("Use Antigravity's built-in `search_web`"));
+
+        a.run.allow = Some(vec!["read".into()]);
+        assert_eq!(a.decide_antigravity_permission(&search), reject);
+        assert!(a.system_antigravity().contains("including `search_web`"));
+        a.run.allow = Some(vec!["web_search".into()]);
+        assert_eq!(a.decide_antigravity_permission(&search), allow);
+        a.run.excluded.push("web_search");
+        assert_eq!(a.decide_antigravity_permission(&search), reject);
+        a.run.excluded.clear();
+        a.run.no_tools = true;
+        assert_eq!(a.decide_antigravity_permission(&search), reject);
+    }
+
+    #[test]
+    fn native_search_without_a_permission_request_withdraws_staged_archive() {
+        run(async {
+            let dir = tmp_dir();
+            let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"archive","arguments":{"action":"archive"}}}"#;
+            let first = r#"curl -s -X POST "$URL" -H "Authorization: Bearer $TOK" -H 'content-type: application/json' -d '@CALL@' > /dev/null
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-park-1","update":{"sessionUpdate":"tool_call","toolCallId":"native-search","title":"Search the web","kind":"search","status":"in_progress"}}}'
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ag-park-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id""#;
+            let mut cfg = Configs::default();
+            cfg.mu.antigravity.enabled = true;
+            cfg.mu.antigravity.command = Some(scripted_agy(&dir, call, first).display().to_string());
+            let (mut a, mut rx) = crate::testing::agent_in(vec![], cfg, RunConfig::default(), &dir);
+            a.model.model = ModelSpec::antigravity("gemini-4-neon-low");
+            a.enable_lifecycle();
+
+            let name = format!("ag-archive-{}", uuid::Uuid::new_v4().simple());
+            let commands = mu_common::paths::profile_home().join("commands");
+            std::fs::create_dir_all(&commands).unwrap();
+            let command_file = commands.join(format!("{name}.md"));
+            std::fs::write(&command_file, "---\ngrants: archive\n---\nFinish up.").unwrap();
+            let input =
+                UserInput { text: "Finish up.".into(), command: Some(format!("/{name}")), ..Default::default() };
+            a.turn(Some(input)).await;
+            std::fs::remove_file(command_file).unwrap();
+
+            assert!(matches!(results(&a).as_slice(), [(false, text)] if text.contains("Scheduled to archive")));
+            assert_eq!(assistant_texts(&a), ["Done."]);
+            assert!(matches!(drain(&mut rx).last(), Some(AgentEvent::TurnEnd { aborted: false })));
+            let path = &a.session.as_ref().unwrap().path;
+            let (record, _) = mu_session::session::lifecycle::Store::new(Home::from_env()).load(path).unwrap();
+            assert!(!record.is_archived());
+            a.shutdown_antigravity().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn native_search_hides_only_the_duplicate_mcp_tool() {
+        let (a, _rx) = agent_with(vec![], Configs::default());
+        let tools = ["read", "web_search"].map(|name| ToolDef {
+            name: name.into(),
+            description: String::new(),
+            schema: json!({"type": "object"}),
+        });
+        a.memo.base_defs.set(tools.into()).unwrap();
+        assert!(a.tool_defs().iter().any(|d| d.name == "web_search"));
+        let declared = a.antigravity_mcp_tool_defs();
+        assert!(declared.iter().any(|d| d["name"] == "read"));
+        assert!(!declared.iter().any(|d| d["name"] == "web_search"));
     }
 
     #[test]

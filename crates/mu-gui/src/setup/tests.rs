@@ -385,11 +385,12 @@ fn web_search_lists_its_backends_and_saves_the_one_chosen() {
     let acts = s.reply(tag, Ok(serde_json::to_value(WebState::default()).unwrap()));
     assert!(acts.is_empty(), "{acts:?}");
     let Some(Panel::List(l)) = s.panel() else { panic!("the backends") };
-    assert_eq!(l.rows.len(), 7, "the seven backends in fixed order");
     assert_eq!(l.rows.last().unwrap().label, "Off");
-    let acts = s.choose(Some(6));
-    let (_, name, _) = only_call(&acts);
+    let claude = l.rows.iter().position(|row| row.label == "Claude Code").unwrap();
+    let acts = s.choose(Some(claude));
+    let (_, name, args) = only_call(&acts);
     assert_eq!(name, SET_WEB);
+    assert_eq!(args["backend"], "claude-code");
 }
 
 #[test]
