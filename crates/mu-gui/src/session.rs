@@ -1186,6 +1186,32 @@ impl SessionView {
         }
     }
 
+    /// Shows `spec` (a model with an optional level; none is the host's unnamed default) in a draft's chips without
+    /// choosing it: the agent still starts with its host's default.
+    pub(crate) fn show_default_model(&mut self, spec: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_ref() else { return };
+        let (id, level) = spec.map_or(("default".to_string(), None), mu_base::models::split_level);
+        let status = &mut self.agent.status;
+        let thinking = match (&draft.settings.start.thinking, level) {
+            (Some(_), _) => status.thinking.clone(),
+            (None, Some(level)) => level.as_str().to_string(),
+            (None, None) => "default".to_string(),
+        };
+        let name = id.trim_start_matches('@').to_string();
+        if (&status.model_id, &status.model_name, &status.thinking) == (&id, &name, &thinking) {
+            return;
+        }
+        status.persistent = self.composer.read(cx).model_takes_persistent(&id);
+        (status.model_id, status.model_name, status.thinking) = (id, name, thinking);
+        self.composer.update(cx, |c, cx| c.sync(&self.agent, false, None, None, window, cx));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model_chip(&self) -> (String, String) {
+        (self.agent.status.model_name.clone(), self.agent.status.thinking.clone())
+    }
+
     /// The profile's saved mode, for a draft that did not choose its own.
     pub(crate) fn inherit_draft_permissions(
         &mut self,

@@ -2260,6 +2260,55 @@ fn remote_new_refreshes_the_model_picker(cx: &mut TestAppContext) {
     });
 }
 
+/// A draft on a remote shows the remote's default model, not this machine's, and this machine's again once it is
+/// moved back.
+#[gpui::test]
+fn a_remote_draft_shows_the_remote_default_model(cx: &mut TestAppContext) {
+    use crate::views::session::row_id;
+
+    let far_home = mu_testutil::tmp();
+    std::fs::write(far_home.path().join("models.toml"), "[sets.main]\ndefault = \"remote/remote-only:high\"\n")
+        .expect("remote models.toml");
+    let far_row = json!({
+        "remote": "far",
+        "new": ["true"],
+        "host": [
+            "env",
+            format!("MU_TEST_HOME={}", far_home.path().display()),
+            format!("MU_HOME={}", far_home.path().display()),
+            format!("HOME={}", far_home.path().display()),
+            mu_bin().display().to_string(),
+            "host",
+            "--stdio",
+        ],
+    });
+    let sources = json!([["/usr/bin/printf", "%s\\n", far_row.to_string()]]);
+    let _env = Env::new(&format!("[sessions]\nsources = {sources}\n"), model());
+
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let chip = |app: &App| app.vcx.read_entity(&view, |v, _| v.model_chip());
+    let local = ("anthropic/claude-sonnet-5-5".to_string(), "default".to_string());
+    assert_eq!(chip(&app), local);
+    app.wait_for("the remote to be listed", |app| {
+        app.shell.read_with(&app.vcx, |s, _| s.remote_targets().iter().any(|n| n == "far"))
+    });
+
+    app.click("place-host");
+    let rows = app.vcx.read_entity(&view, |v, _| v.place_rows());
+    let at = rows.iter().position(|r| r == "far").unwrap_or_else(|| panic!("no row for far in {rows:?}"));
+    app.wait_for("the host pop-up", |app| app.bounds(row_id(at)).is_some());
+    app.click(row_id(at));
+    app.wait_for("the remote's default in the chip", |app| {
+        chip(app) == ("remote/remote-only".to_string(), "high".to_string())
+    });
+
+    app.click("place-host");
+    app.wait_for("the host pop-up", |app| app.bounds(row_id(0)).is_some());
+    app.click(row_id(0));
+    app.wait_for("this machine's default in the chip", |app| chip(app) == local);
+}
+
 /// Models hidden in the picker are written to the host's `models.toml`, leave the picker without the session
 /// switching, and can all be shown again.
 #[gpui::test]
