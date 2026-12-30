@@ -64,7 +64,7 @@ impl Refs {
             key: 0,
             para: 0,
             select: None,
-            image: None,
+            path: None,
             file: None,
         };
         let mut spans = Vec::new();
@@ -301,7 +301,7 @@ impl TextSelect {
     }
 }
 
-pub type OpenImage = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+pub type OpenPath = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 pub type OpenFile = Rc<dyn Fn(&str, u32, &mut Window, &mut App)>;
 
 /// The word (or punctuation/whitespace run) containing `offset` in `s`.
@@ -548,9 +548,9 @@ pub fn view_selectable(
     md: &Markdown,
     style: Style,
     select: Option<TextSelect>,
-    image: Option<OpenImage>,
+    path: Option<OpenPath>,
 ) -> AnyElement {
-    build(t, md, style, select, image, None, false)
+    build(t, md, style, select, path, None, false)
 }
 
 pub fn view_reply(
@@ -558,10 +558,10 @@ pub fn view_reply(
     md: &Markdown,
     style: Style,
     select: Option<TextSelect>,
-    image: Option<OpenImage>,
+    path: Option<OpenPath>,
     file: Option<OpenFile>,
 ) -> AnyElement {
-    build(t, md, style, select, image, file, false)
+    build(t, md, style, select, path, file, false)
 }
 
 fn build(
@@ -569,7 +569,7 @@ fn build(
     md: &Markdown,
     style: Style,
     select: Option<TextSelect>,
-    image: Option<OpenImage>,
+    path: Option<OpenPath>,
     file: Option<OpenFile>,
     web_only: bool,
 ) -> AnyElement {
@@ -584,7 +584,7 @@ fn build(
         key: key(&md.src),
         para: 0,
         select,
-        image,
+        path,
         file,
     };
     let mut blocks = Vec::new();
@@ -614,7 +614,7 @@ struct Cur<'a> {
     para: u64,
     /// Optional character/word selection state and pointer hook for this block.
     select: Option<TextSelect>,
-    image: Option<OpenImage>,
+    path: Option<OpenPath>,
     file: Option<OpenFile>,
 }
 
@@ -953,7 +953,7 @@ impl<'a> Cur<'a> {
                     sty.link = true;
                     if self.linked
                         && let Some(u) =
-                            if self.web_only { web_link(url) } else { markdown_link(url, self.image.is_some()) }
+                            if self.web_only { web_link(url) } else { markdown_link(url, self.path.is_some()) }
                     {
                         sty.url = out.intern(u);
                     }
@@ -1038,9 +1038,9 @@ impl<'a> Cur<'a> {
         } else {
             let (ranges, urls): (Vec<_>, Vec<_>) = clicks.into_iter().unzip();
             let id = crate::ux::press::item_id2("md-text", self.key as usize, span as usize);
-            let image = self.image.clone();
+            let open_path = self.path.clone();
             let clickable = crate::ux::press::link_text(id, styled, ranges, move |i, window, cx| {
-                open_link(&urls[i], image.as_ref(), window, cx);
+                open_link(&urls[i], open_path.as_ref(), window, cx);
             });
             div().min_w_0().child(clickable).debug_selector(|| "markdown-link-text".to_string())
         };
@@ -1111,9 +1111,9 @@ impl<'a> Cur<'a> {
                         let id = crate::ux::press::child_id(base.clone(), n.to_string());
                         let url = p.urls[u as usize - 1].clone();
                         let whole = std::iter::once(0..word.len()).collect();
-                        let image = self.image.clone();
+                        let open_path = self.path.clone();
                         let link = crate::ux::press::link_text(id, styled, whole, move |_, window, cx| {
-                            open_link(&url, image.as_ref(), window, cx);
+                            open_link(&url, open_path.as_ref(), window, cx);
                         });
                         div().flex_none().max_w_full().child(link).debug_selector(|| "markdown-chip-row-link".into())
                     }
@@ -1718,7 +1718,7 @@ fn key(src: &str) -> u64 {
 }
 
 fn markdown_link(url: &str, in_session: bool) -> Option<Arc<str>> {
-    (style::link_ok(url) || file_url_path(url).is_some() || (in_session && relative_image(url).is_some()))
+    (style::link_ok(url) || file_url_path(url).is_some() || (in_session && session_file_path(url).is_some()))
         .then(|| Arc::from(url))
 }
 
@@ -1727,29 +1727,30 @@ fn web_link(url: &str) -> Option<Arc<str>> {
     (mu_front::open::web_page(url) && style::link_ok(url)).then(|| Arc::from(url))
 }
 
+fn allow_file_path(path: PathBuf) -> Option<PathBuf> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    (!crate::session::open::NEVER_OPEN.contains(&ext.as_str())).then_some(path)
+}
+
 /// The local path of a `file:///` or `file://localhost/` URL, refusing executable extensions.
 fn file_url_path(url: &str) -> Option<PathBuf> {
-    let path = style::file_url_path(url)?;
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if crate::session::open::NEVER_OPEN.contains(&ext.as_str()) {
-        return None;
-    }
-    Some(path)
+    style::file_url_path(url).and_then(allow_file_path)
 }
 
-fn relative_image(url: &str) -> Option<PathBuf> {
-    style::relative_link_path(url).filter(|path| crate::session::is_picture(path))
+/// A bare filesystem path (absolute, `~/…`, or relative) in a session reply, refusing executable extensions.
+fn session_file_path(url: &str) -> Option<PathBuf> {
+    style::local_link_path(url).and_then(allow_file_path)
 }
 
-fn open_link(url: &str, image: Option<&OpenImage>, window: &mut Window, cx: &mut App) {
+fn open_link(url: &str, open_path: Option<&OpenPath>, window: &mut Window, cx: &mut App) {
     if let Some(path) = file_url_path(url) {
-        if let Some(open) = image.filter(|_| crate::session::is_picture(&path)) {
+        if let Some(open) = open_path {
             open(path, window, cx);
         } else {
             cx.open_with_system(&path);
         }
-    } else if let Some(open) = image
-        && let Some(path) = relative_image(url)
+    } else if let Some(open) = open_path
+        && let Some(path) = session_file_path(url)
     {
         open(path, window, cx);
     } else {
@@ -1885,7 +1886,7 @@ mod tests {
             key: 0,
             para: 0,
             select: None,
-            image: None,
+            path: None,
             file: None,
         };
         cur.inline()
@@ -2080,13 +2081,59 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_links_in_replies_but_not_web_only_documents() {
-        let src = "[View screenshot](ios/build/screenshots/iphone.png) [iPad](file:///tmp/ipad.png)";
-        assert_eq!(relative_image("shots/my%20image.PNG?raw#x"), Some(PathBuf::from("shots/my image.PNG")));
-        for bad in ["javascript:x.png", "//host/x.png", "%2Fetc/x.png", "a%00.png", "x.sh", "x.png.command"] {
-            assert!(relative_image(bad).is_none(), "{bad}");
+    fn file_links_in_replies_but_not_web_only_documents() {
+        let src = "[View screenshot](ios/build/screenshots/iphone.png) [Rack](</home/user/G3-v3.stl>) [iPad](file:///tmp/ipad.png)";
+        assert_eq!(session_file_path("shots/my%20image.PNG?raw#x"), Some(PathBuf::from("shots/my image.PNG")));
+        assert_eq!(
+            session_file_path("/home/user/models/rack-v3.stl"),
+            Some(PathBuf::from("/home/user/models/rack-v3.stl"))
+        );
+        assert_eq!(session_file_path("~/models/rack-v3.step"), Some(PathBuf::from("~/models/rack-v3.step")));
+        assert_eq!(
+            session_file_path("/tmp/2026-12-30T19:30:00.png"),
+            Some(PathBuf::from("/tmp/2026-12-30T19:30:00.png"))
+        );
+        for bad in [
+            "",
+            "#overview",
+            "?tab=1",
+            "/",
+            ".",
+            "..",
+            "javascript:x.png",
+            "mailto:a@b.com",
+            "//host/x.png",
+            "%2Fetc/x.png",
+            "a%00.png",
+            "a%0ab.png",
+            "x.sh",
+            "/tmp/run.sh",
+            "x.png.command",
+            "/Applications/Evil.app",
+        ] {
+            assert!(session_file_path(bad).is_none(), "{bad:?}");
         }
         assert!(urls(&inline_with(src, true, true, None)).is_empty());
+        let t = Theme::build(0);
+        let md = Markdown::new(src);
+        let mut cur = Cur {
+            t: &t,
+            ev: &md.doc.0,
+            pos: 1,
+            linked: true,
+            web_only: false,
+            refs: None,
+            look: Look::body(&t, false),
+            key: 0,
+            para: 0,
+            select: None,
+            path: Some(Rc::new(|_, _, _| {})),
+            file: None,
+        };
+        assert_eq!(
+            urls(&cur.inline()),
+            ["ios/build/screenshots/iphone.png", "/home/user/G3-v3.stl", "file:///tmp/ipad.png"]
+        );
     }
 
     #[test]

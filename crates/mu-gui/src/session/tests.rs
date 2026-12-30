@@ -3675,6 +3675,34 @@ fn file_screenshot_link_in_list_reads_from_agent(cx: &mut TestAppContext) {
     click_screenshot_link(cx, "- [iPad](file:///some/remote/ipad.png)", "/some/remote/ipad.png");
 }
 
+#[gpui::test]
+fn bare_absolute_and_file_model_links_read_from_remote_agent(cx: &mut TestAppContext) {
+    click_screenshot_link(cx, "- [Full rack STL](</home/user/models/rack-v3.stl>)", "/home/user/models/rack-v3.stl");
+    click_screenshot_link(cx, "- [STEP file](file:///some/remote/rack-v3.step)", "/some/remote/rack-v3.step");
+    click_screenshot_link(cx, "- [Editable model](~/models/rack-v3.sc)", "/Users/me/models/rack-v3.sc");
+}
+
+#[gpui::test]
+fn bare_absolute_file_link_opens_directly_when_local(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    let dir = mu_testutil::tmp();
+    let target = dir.path().join("rack-v3.stl");
+    std::fs::write(&target, b"solid test\nendsolid test\n").unwrap();
+    let (view, vcx) = setup(cx);
+    let md = format!("- [Full rack STL](<{}>)", target.display());
+    event(vcx, &view, AgentEvent::Replay(true));
+    event(vcx, &view, AgentEvent::TurnStart);
+    event(vcx, &view, AgentEvent::Text(md));
+    event(vcx, &view, AgentEvent::TurnEnd { aborted: false });
+    event(vcx, &view, AgentEvent::Replay(false));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    artifacts::handed();
+    let link = vcx.debug_bounds("markdown-link-text").expect("a clickable link");
+    vcx.simulate_click(gpui::point(link.left() + gpui::px(10.0), link.center().y), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(artifacts::handed(), [std::fs::canonicalize(&target).unwrap()]);
+}
+
 // ---------------------------------------------------------------------------------------------------- ask artifacts
 
 mod artifacts {

@@ -121,8 +121,9 @@ impl SessionView {
                 self.preview_presented(block, address, cx);
                 return;
             }
-            Touch::OpenImagePath(path) => {
-                self.open_image_path(&path, cx);
+            Touch::OpenFilePath { block, path } => {
+                let cwd = self.agent.source_cwd(block).map(std::path::Path::to_path_buf);
+                self.open_file_path(&path, cwd.as_deref(), cx);
                 return;
             }
             Touch::OpenFileAt { block, path, line } => {

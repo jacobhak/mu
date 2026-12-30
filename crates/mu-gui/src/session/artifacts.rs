@@ -249,8 +249,13 @@ impl SessionView {
         self.open_file_target(a.target, true, cx);
     }
 
-    pub(super) fn open_image_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.open_file_target(self.cwd.join(path).to_string_lossy().into_owned(), false, cx);
+    pub(super) fn open_file_path(&mut self, path: &Path, source_cwd: Option<&Path>, cx: &mut Context<Self>) {
+        let resolved = self
+            .agent
+            .home()
+            .and_then(|home| path.to_str().and_then(|s| mu_common::paths::expand_tilde(s, Path::new(home))))
+            .unwrap_or_else(|| source_cwd.unwrap_or(&self.cwd).join(path));
+        self.open_file_target(resolved.to_string_lossy().into_owned(), false, cx);
     }
 
     fn open_file_target(&mut self, target: String, track: bool, cx: &mut Context<Self>) {

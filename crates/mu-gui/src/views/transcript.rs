@@ -92,7 +92,10 @@ pub enum Touch {
     /// A thumbnail was clicked: the entry's image by index.
     Image(BlockId, usize),
     PresentImage(BlockId, presentations::Picture),
-    OpenImagePath(std::path::PathBuf),
+    OpenFilePath {
+        block: Option<BlockId>,
+        path: std::path::PathBuf,
+    },
     OpenFileAt {
         block: Option<BlockId>,
         path: String,
@@ -1090,13 +1093,13 @@ fn live_thinking(cx: &Cx<'_>, l: &LiveThinking) -> AnyElement {
 fn prose(cx: &Cx<'_>, id: Option<BlockId>, md: &Markdown, linked: bool) -> AnyElement {
     let select = selection(cx, id.map_or(TextTarget::LiveProse, TextTarget::Block));
     let refs = cx.st.refs.clone().filter(|_| linked);
-    let image = cx.st.pointer.clone().map(|p| -> markdown::OpenImage {
-        Rc::new(move |path, window, app| p(Touch::OpenImagePath(path), window, app))
+    let path = cx.st.pointer.clone().map(|p| -> markdown::OpenPath {
+        Rc::new(move |path, window, app| p(Touch::OpenFilePath { block: id, path }, window, app))
     });
     let file = cx.st.pointer.clone().map(|p| -> markdown::OpenFile {
         Rc::new(move |path, line, window, app| p(Touch::OpenFileAt { block: id, path: path.into(), line }, window, app))
     });
-    let el = markdown::view_reply(cx.t, md, Style { linked, muted: false, refs: refs.clone() }, select, image, file);
+    let el = markdown::view_reply(cx.t, md, Style { linked, muted: false, refs: refs.clone() }, select, path, file);
     if let Some(refs) = refs {
         let waiting = refs.take_waiting();
         if let Some(id) = id {
