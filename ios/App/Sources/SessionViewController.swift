@@ -177,6 +177,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private let prChip: PullRequestChip
     private lazy var terminalEntry = TerminalEntry(model: model) { [weak self] in self }
     private weak var todoSheet: TodoViewController?
+    private weak var subagentSheet: SubagentTranscriptViewController?
     private let emptyLabel = UILabel.themed()
     private let table = TranscriptTable(frame: .zero, style: .plain)
     private let latest = UIButton(type: .system)
@@ -2632,6 +2633,24 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             progressButton.accessibilityLabel = "Progress, \(counts.done) of \(counts.total) tasks done\(current)"
         }
         todoSheet?.update(s)
+        subagentSheet?.update(s)
+    }
+
+    /// The subagent job named `name`, the latest when a finished one shares the name.
+    private func subagentJob(named name: String) -> JobDetail? {
+        snap?.jobDetails.filter { $0.isSubagent && $0.name == name && $0.startedMs != nil }
+            .max { ($0.startedMs ?? 0) < ($1.startedMs ?? 0) }
+    }
+
+    private func openSubagentTranscript(_ job: JobDetail) {
+        guard let started = job.startedMs, snap?.ready == true else { return }
+        let transcript = SubagentTranscriptViewController(client: model.client, job: job, started: started)
+        transcript.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak transcript] _ in
+            transcript?.dismiss(animated: true)
+        })
+        transcript.navigationItem.leftBarButtonItem?.accessibilityIdentifier = "closeSubagentTranscript"
+        subagentSheet = transcript
+        presentSheet(transcript, from: self)
     }
 
     func showProgress() {
@@ -3938,6 +3957,9 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
                         FileDownloadFlow.preview(text: run.output, from: self)
                     }
                 }
+                if run.activity == "delegate", let job = run.job.flatMap(subagentJob(named:)) {
+                    tool.onSubagentTranscript = { [weak self] in self?.openSubagentTranscript(job) }
+                }
                 cell = tool
             }
         default:
@@ -3975,6 +3997,10 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
             }
             plain.configure(row, clock: model.elapsedClock, find: mark, disclosure: disclosure, indent: item.indent, jobTitle: jobTitle,
                             jobCost: jobCost, tableOffsets: tableOffsets[key] ?? [:])
+            if case .liveJob(_, _, command: false) = item.kind, item.open == true,
+               let job = liveJobs.first(where: { $0.isSubagent && liveJobKey(name: $0.name) == key }) {
+                plain.onOpenTranscript = { [weak self] in self?.openSubagentTranscript(job) }
+            }
             plain.configureImages(row.images, load: loadImage)
             plain.onToggle = { [weak self] in self?.toggleFold(key) }
             plain.onQuote = { [weak self] text in self?.quote(text) }

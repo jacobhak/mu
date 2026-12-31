@@ -565,6 +565,19 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         XCTAssertEqual(second.value as? String, "collapsed")
         first.tap()
         XCTAssertFalse(output.exists)
+        let last = jobs.matching(NSPredicate(format: "label BEGINSWITH 'bg_44'")).firstMatch
+        last.tap()
+        XCTAssertTrue(output.appears(timeout: 5))
+        let diagnostic = output.value as? String ?? ""
+        XCTAssertTrue(diagnostic.contains("\n   --> crates/mu-agent/src/agent/queue.rs:412:17\n"), "Indentation was lost")
+        XCTAssertTrue(diagnostic.contains("p.command.is_none()).collect::<Vec<_>>();"), "A long line was cut")
+        XCTAssertTrue(diagnostic.contains("`_pending`\n\nProcessing targets"), "The blank line was dropped")
+        table.swipeUp()
+        shot("background-jobs-4-diagnostic")
+        XCTAssertTrue(last.appears(timeout: 5))
+        if !last.isHittable { table.swipeDown() }
+        last.tap()
+        XCTAssertFalse(output.exists)
         summary.tap()
         let input = app.textViews["input"]
         input.tap()
@@ -613,10 +626,37 @@ final class ConversationFlowUITests: ConversationFlowTestCase {
         XCTAssertTrue(detail.contains("bash offload run --help"))
         shot("subagents-3-detail")
 
+        let openTranscript = table.buttons["liveJobTranscript"]
+        XCTAssertTrue(openTranscript.appears(timeout: 5))
+        openTranscript.tap()
+        let lines = app.tables["subagentTranscript"].cells.matching(identifier: "subagentTranscriptLine")
+        XCTAssertTrue(lines.firstMatch.appears(timeout: 10))
+        shot("subagents-4-transcript")
+        app.buttons["closeSubagentTranscript"].tap()
+        XCTAssertTrue(summary.appears(timeout: 5))
+
         summary.tap()
         XCTAssertEqual(summary.value as? String, "collapsed")
         XCTAssertEqual(jobs.count, 0)
         XCTAssertFalse(output.exists)
+    }
+
+    func testSubagentTranscriptOpensAtLargeText() {
+        app.launchArguments = ["-MuSampleAgent", "work-inspection", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        app.launch()
+        let table = app.tables["transcript"]
+        let call = table.buttons.matching(NSPredicate(format: "identifier == 'toolHeader' AND label CONTAINS 'scan-cache'")).firstMatch
+        XCTAssertTrue(call.appears(timeout: 20))
+        table.buttons["subagentsToggle"].tap()
+        table.buttons.matching(NSPredicate(format: "label BEGINSWITH 'scan-cache'")).firstMatch.tap()
+        let open = table.buttons["liveJobTranscript"]
+        XCTAssertTrue(open.appears(timeout: 5))
+        XCTAssertTrue(open.isHittable)
+        shot("subagent-large-1-row")
+        call.tap()
+        let lines = app.tables["subagentTranscript"].cells.matching(identifier: "subagentTranscriptLine")
+        XCTAssertTrue(lines.firstMatch.appears(timeout: 10))
+        shot("subagent-large-2-transcript")
     }
 
 

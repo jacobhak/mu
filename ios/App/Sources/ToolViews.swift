@@ -53,8 +53,22 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     var onPreviewOutput: (() -> Void)? {
         didSet { updateActions() }
     }
+    /// Set on a task call whose subagent is still listed. With no detail to unfold, the header opens the transcript.
+    var onSubagentTranscript: (() -> Void)? {
+        didSet {
+            transcriptButton.isHidden = !expanded || onSubagentTranscript == nil
+            if let run, !run.detail {
+                let opens = onSubagentTranscript != nil
+                chevron.image = opens ? UIImage(systemName: "chevron.forward") : nil
+                header.accessibilityTraits = opens ? .button : .staticText
+                header.accessibilityHint = opens ? "Opens the subagent transcript" : nil
+            }
+            updateActions()
+        }
+    }
 
     private(set) var run: ToolRun?
+    private var expanded = false
     private let header = UIControl()
     private let statusIcon = UIImageView()
     private let titleLabel = UILabel.themed()
@@ -75,6 +89,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
     }
     private let moreButton = UIButton(type: .system)
     private let copyButton = UIButton(type: .system)
+    private let transcriptButton = UIButton(type: .system)
     private let empty = UILabel.themed()
     private let progress = UIActivityIndicatorView(style: .medium)
 
@@ -122,7 +137,10 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         header.isAccessibilityElement = true
         header.accessibilityTraits = .button
         header.accessibilityIdentifier = "toolHeader"
-        header.addAction(UIAction { [weak self] _ in self?.onToggle?() }, for: .touchUpInside)
+        header.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            if run?.detail == false, let open = onSubagentTranscript { open() } else { onToggle?() }
+        }, for: .touchUpInside)
         header.addInteraction(UIContextMenuInteraction(delegate: self))
 
         for caption in [inputCaption, outputCaption] {
@@ -176,6 +194,14 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
             guard let run = self?.run else { return }
             self?.onCopy?(run.output.isEmpty ? run.input : run.output)
         }, for: .touchUpInside)
+        var transcript = copy
+        transcript.image = UIImage(systemName: "text.alignleft")
+        transcript.title = "Subagent transcript"
+        transcriptButton.configuration = transcript
+        transcriptButton.contentHorizontalAlignment = .leading
+        transcriptButton.accessibilityIdentifier = "toolSubagentTranscript"
+        transcriptButton.isHidden = true
+        transcriptButton.addAction(UIAction { [weak self] _ in self?.onSubagentTranscript?() }, for: .touchUpInside)
 
         body.axis = .vertical
         body.spacing = 6
@@ -184,11 +210,11 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         body.backgroundColor = .themeFill
         body.layer.cornerRadius = 8
         body.layer.cornerCurve = .continuous
-        for view in [inputCaption, inputText, outputCaption, outputText, progress, empty, moreButton, copyButton] {
+        for view in [inputCaption, inputText, outputCaption, outputText, progress, empty, moreButton, transcriptButton, copyButton] {
             body.addArrangedSubview(view)
         }
         body.setCustomSpacing(10, after: inputText)
-        for button in [moreButton, copyButton] {
+        for button in [moreButton, transcriptButton, copyButton] {
             let height = button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
             height.priority = UILayoutPriority(999)
             height.isActive = true
@@ -246,6 +272,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         inputText.isUserInteractionEnabled = !editing
         outputText.isUserInteractionEnabled = !editing
         moreButton.isEnabled = !editing
+        transcriptButton.isEnabled = !editing
         copyButton.isEnabled = !editing
     }
 
@@ -254,6 +281,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         let _metric = ScrollMetrics.begin("ToolCell.configure")
         defer { _metric.end() }
         self.run = run
+        self.expanded = expanded
         let palette = DeviceAppearance.customPalette
         let textColor = palette?.text.color ?? .themeLabel
         let secondary = palette?.text.color ?? .themeSecondaryLabel
@@ -348,6 +376,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         outputText.lineFills = lineFills
         filePreview = nil
         onPreviewOutput = nil
+        onSubagentTranscript = nil
         moreButton.isHidden = !expanded || shown.hidden == 0
         moreButton.configuration?.title = "Show all \(Self.previewLines + shown.hidden) lines"
         copyButton.isHidden = !expanded || (!hasOutput && input.isEmpty)
@@ -365,6 +394,7 @@ final class ToolCell: UITableViewCell, UITextViewDelegate, UIContextMenuInteract
         var actions: [(title: String, symbol: String, run: () -> Void)] = []
         if let filePreview { actions.append(("Quick Look \(filePreview.name)", "eye", filePreview.open)) }
         if let onPreviewOutput { actions.append(("Preview Output", "doc.text.magnifyingglass", onPreviewOutput)) }
+        if let onSubagentTranscript { actions.append(("Subagent Transcript", "text.alignleft", onSubagentTranscript)) }
         return actions
     }
 
