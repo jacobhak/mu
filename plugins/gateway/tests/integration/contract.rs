@@ -1,5 +1,5 @@
-//! Contract tests against the real pinned omp, under a scratch HOME. Run by `scripts/ci-checks.sh` and the
-//! maintenance bot with `-- --ignored contract_`; the binary comes from `MU_GATEWAY_OMP`.
+//! Contract tests against the real pinned omp, under a scratch HOME. Run by `scripts/upstream-checks.sh` with
+//! `-- --ignored contract_`; the binary comes from `MU_GATEWAY_OMP`.
 #![allow(clippy::unwrap_used)] // integration-test helpers outside any #[test] fn
 
 use std::io::{BufRead, BufReader, Read, Write};

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # The checks CI runs, in order: formatting, shellcheck, cargo-deny, the pi gateway's translation tests, clippy,
 # the workspace's tests, the MCP bridge's tests and release selection tests.
-# ci.yml, release.yml, ship.sh, the maintenance bot's check.sh and AGENTS.md
-# all run this one list. The catalog generator's test is not here: it guards a bump-time transform that
-# no runner touches, so `scripts/maint/check.sh` runs it.
+# ci.yml, release.yml, ship.sh and AGENTS.md all run this one list. Checks against the pinned omp and pi
+# releases are in scripts/upstream-checks.sh, which CI runs only when their inputs change.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -93,7 +92,6 @@ if [ "${MU_CI_SKIP_RUST:-0}" != "1" ]; then
       MU_WIRE_LOOPBACK=1 run_cargo_test -p mu-tui -p mu-front --lib --locked
     fi
   fi
-  if command -v jq > /dev/null 2>&1; then scripts/maint/check.test.sh; fi
 fi
 scripts/install.test.sh
 scripts/ci-paths.test.sh

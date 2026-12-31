@@ -32,7 +32,6 @@ git -C "$CLONE" remote set-url origin "https://github.com/$REPO.git"
 [ -f "$MAINT/digest-last" ] || sed -n 's/^omp = "\(.*\)"/\1/p' "$here/../../upstream.toml" > "$MAINT/digest-last"
 
 mklabel() { gh label create --force "$1" -R "$REPO" -d "$2" -c "$3" >/dev/null; }
-mklabel maint:s0 "main is broken" B60205
 mklabel maint:bump "oh-my-pi version bump" 0E8A16
 mklabel maint:auto "merged automatically by the bot" C2E0C6
 mklabel maint:needs-review "needs a human look" FBCA04

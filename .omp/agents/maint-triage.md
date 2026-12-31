@@ -16,7 +16,7 @@ Your prompt names a material directory containing: `changelog.diff` (omp package
 
 Only review upstreams whose versions changed. For pi, read `pi-release-notes.md` and check `plugins/gateway-pi` against the affected APIs. On a pi-only bump there are no omp diffs; skip the omp checklist.
 
-Decide whether the upgrade leaves something mu owns wrong. `behaviour_change` is `true` only when BOTH hold: (a) a person using mu would notice the change after upgrading, and (b) because of it, something in mu's own code, prompts, tool descriptions, docs, README or tests is now wrong, stale or incomplete. It is NOT about whether mu needs code changes to build or pass its checks; the bump has already been built and tested, and that work is handled separately.
+Decide whether the upgrade leaves something mu owns wrong. `behaviour_change` is `true` only when BOTH hold: (a) a person using mu would notice the change after upgrading, and (b) because of it, something in mu's own code, prompts, tool descriptions, docs, README or tests is now wrong, stale or incomplete. It is NOT about whether mu needs code changes to build or pass its checks; the bump PR's CI checks that, and that work is handled separately.
 
 (b) holds if, for example:
 - mu parses or matches output whose shape or wording changed (error classification in the provider code)
