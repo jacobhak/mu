@@ -455,6 +455,8 @@ mod tests {
         let snapshot = until(&session, |s| s.ready && !s.job_details.is_empty());
         assert!(!snapshot.running);
         assert!(snapshot.job_details.iter().any(|j| j.is_subagent && j.state == "running"));
+        let delegate = snapshot.rows.iter().filter_map(|r| r.tool.as_ref()).find(|t| t.activity == "delegate").unwrap();
+        assert_eq!(delegate.job.as_deref(), Some("scan-cache"), "the task call links to its subagent");
         let parent = root.workspace_agents().unwrap().into_iter().find(|a| a.id == "work-inspection").unwrap();
         assert_eq!(parent.state, "background");
     }

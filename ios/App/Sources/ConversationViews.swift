@@ -253,8 +253,34 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
     var onTableScroll: ((Int, CGFloat) -> Void)?
     var onFileReference: ((Markdown.FileReference) -> Void)?
     var onPullRequest: ((PrLinkRow) -> Void)?
+    /// Set on an open live subagent row; shows a button under its activity.
+    var onOpenTranscript: (() -> Void)? {
+        didSet {
+            openTranscript.removeFromSuperview()
+            if onOpenTranscript != nil { column.addArrangedSubview(openTranscript) }
+        }
+    }
 
     private let column = ReplyColumn()
+    private lazy var openTranscript: UIButton = {
+        var config = UIButton.Configuration.plain()
+        config.contentInsets = .zero
+        config.image = UIImage(systemName: "text.alignleft")
+        config.title = "Subagent transcript"
+        config.imagePadding = 6
+        config.baseForegroundColor = .themeLabel
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = MobileStyle.summary
+            return attrs
+        }
+        let button = UIButton(configuration: config)
+        button.contentHorizontalAlignment = .leading
+        button.accessibilityIdentifier = "liveJobTranscript"
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        button.addAction(UIAction { [weak self] _ in self?.onOpenTranscript?() }, for: .touchUpInside)
+        return button
+    }()
     private let foldLine = UIStackView()
     private let foldButton = UIButton(type: .system)
     private let roleLabel = UILabel.themed()
@@ -420,12 +446,14 @@ final class TranscriptCell: UITableViewCell, UITextViewDelegate {
         super.setEditing(editing, animated: animated)
         column.isUserInteractionEnabled = !editing
         foldButton.isUserInteractionEnabled = !editing
+        openTranscript.isEnabled = !editing
     }
 
     func configure(_ row: Row, clock: ElapsedClock, find: FindHighlight? = nil, disclosure: Disclosure? = nil,
                    indent: Int = 0, jobTitle: String? = nil, jobCost: Double? = nil, tableOffsets: [Int: CGFloat] = [:]) {
         let _metric = ScrollMetrics.begin("TranscriptCell.configure")
         defer { _metric.end() }
+        onOpenTranscript = nil
         let palette = DeviceAppearance.customPalette
         self.palette = palette
         let foreground = palette?.text.color

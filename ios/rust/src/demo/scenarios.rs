@@ -2087,6 +2087,8 @@ fn history_session() -> Seed {
     (s, Vec::new())
 }
 
+const JOB_DIAGNOSTIC: &str = "warning: unused variable: `pending`\n   --> crates/mu-agent/src/agent/queue.rs:412:17\n    |\n412 |         let pending: Vec<QueuedPrompt> = self.queue.drain(..).filter(|p| !p.steer && p.images.is_empty() && p.command.is_none()).collect::<Vec<_>>();\n    |             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_pending`\n\n";
+
 fn jobs_session() -> Seed {
     let s =
         Session::new("background-checks", "Check the release in parallel", TOOLBOX, "release/checks", 260, Topic::Open);
@@ -2110,9 +2112,13 @@ fn jobs_session() -> Seed {
     {
         let name = format!("bg_{}", 41 + i);
         steps.push(Step::Job(job(&name, task, TOOLBOX, SubagentState::Running, Vec::new(), 4, None)));
+        // A compiler diagnostic: indentation, a blank line and a line far wider than the phone.
+        let diagnostic = if i == 3 { JOB_DIAGNOSTIC } else { "" };
         steps.push(Step::Tail(
             name,
-            format!("{first}\nLoading workspace\nChecking dependencies\nStarting workers\nProcessing targets"),
+            format!(
+                "{first}\nLoading workspace\nChecking dependencies\nStarting workers\n{diagnostic}Processing targets"
+            ),
         ));
     }
     (s, steps)
@@ -2122,8 +2128,24 @@ fn work_inspection_session() -> Seed {
     let mut s =
         Session::new("work-inspection", "Verify cache and compile checks", TOOLBOX, "checks/cache", 270, Topic::Open);
     s.cost = 1.31;
-    let (child, long_child, job, output) = work_inspection::seed(&s.cwd);
-    (s, vec![Step::Job(child), Step::Job(long_child), Step::Job(job), Step::Tail("compile-checks".into(), output)])
+    let (mut child, long_child, job, output) = work_inspection::seed(&s.cwd);
+    // `run_tool` names the call after the log length when it runs.
+    child.call = Some(format!("call-{}", s.log.len()));
+    let delegate = tool(
+        "task",
+        json!({"tasks": [{"name": child.name, "agent": child.agent, "task": child.task}], "async": true}),
+        &format!("Started 1 background job(s): {} ({})", child.name, child.agent),
+    );
+    (
+        s,
+        vec![
+            delegate,
+            Step::Job(child),
+            Step::Job(long_child),
+            Step::Job(job),
+            Step::Tail("compile-checks".into(), output),
+        ],
+    )
 }
 
 // ---------------------------------------------------------------- the host

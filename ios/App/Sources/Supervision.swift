@@ -221,6 +221,8 @@ final class JobOutputViewController: UIViewController {
             text = [job.result, job.output].first { !$0.isEmpty }
                 ?? (job.isActive ? "No output yet." : "No output was kept.")
         }
+        // A command can run to thousands of characters, so it scrolls with the output rather than sitting in the header.
+        if !job.isSubagent, !job.task.isEmpty { text = "$ \(job.task)\n\n\(text)" }
         if output.text != text {
             let offset = output.contentOffset
             output.text = text
@@ -337,6 +339,6 @@ private func jobFacts(_ job: JobDetail) -> String {
     if job.tools > 0 { parts.append("\(job.tools) tool call\(job.tools == 1 ? "" : "s")") }
     if !job.ports.isEmpty { parts.append("port " + job.ports.map(String.init).joined(separator: ", ")) }
     var text = parts.joined(separator: " · ")
-    if !job.task.isEmpty { text += "\n" + job.task }
+    if job.isSubagent, !job.task.isEmpty { text += "\n" + job.task }
     return text
 }

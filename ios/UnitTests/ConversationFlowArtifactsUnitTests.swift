@@ -491,8 +491,30 @@ final class ConversationFlowArtifactsUnitTests: SampleUnitTestCase {
         XCTAssertEqual(secondExpanded.accessibilityValue, "expanded")
         let output = try XCTUnwrap(findView(id: "transcriptJobOutput", in: table) as? UITextView)
         XCTAssertTrue((output.text ?? "").contains("bash offload run --help"))
+        XCTAssertEqual(findViews(id: "liveJobTranscript", in: table).count, 1, "Only the open subagent offers its transcript")
 
-        tap(try XCTUnwrap(findButton(id: "subagentsToggle", in: table)))
+        tap(try XCTUnwrap(findButton(id: "liveJobTranscript", in: table)))
+        XCTAssertTrue(waitUntil(timeout: 10) {
+            self.topPresentedViewController.map { self.findViews(id: "subagentTranscriptLine", in: $0.view).count >= 3 } ?? false
+        }, "The live subagent row did not open its transcript")
+        let transcript = try XCTUnwrap(topPresentedViewController)
+        XCTAssertNotNil(findView(id: "subagentTranscript", in: transcript.view))
+        XCTAssertTrue(triggerBarButton(id: "closeSubagentTranscript"))
+        XCTAssertTrue(waitUntil(timeout: 5) { self.topPresentedViewController == nil })
+
+        let call = try XCTUnwrap(scrollTable(table) {
+            self.findViews(id: "toolHeader", in: table).compactMap { $0 as? UIControl }
+                .first { $0.accessibilityLabel?.contains("scan-cache") == true }
+        }, "The task call is missing")
+        XCTAssertEqual(call.accessibilityHint, "Opens the subagent transcript")
+        tap(call)
+        XCTAssertTrue(waitUntil(timeout: 10) {
+            self.topPresentedViewController.map { self.findViews(id: "subagentTranscriptLine", in: $0.view).count >= 3 } ?? false
+        }, "The task call did not open its subagent's transcript")
+        XCTAssertTrue(triggerBarButton(id: "closeSubagentTranscript"))
+        XCTAssertTrue(waitUntil(timeout: 5) { self.topPresentedViewController == nil })
+
+        tap(try XCTUnwrap(scrollTable(table) { self.findButton(id: "subagentsToggle", in: table) }))
         XCTAssertTrue(waitUntil(timeout: 5) {
             self.findViews(id: "liveJobToggle", in: table).isEmpty
                 && self.findButton(id: "subagentsToggle", in: table)?.accessibilityValue == "collapsed"

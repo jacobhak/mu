@@ -192,6 +192,8 @@ const CLIENT_MIN: u32 = if MIN_WIRE > RECEIPT_WIRE { MIN_WIRE } else { RECEIPT_W
 const MAX_APPROVAL_BYTES: usize = 16 << 10;
 const MAX_JOBS: usize = 50;
 const JOB_TAIL_BYTES: usize = 16 << 10;
+/// The agent keeps a bash job's command up to 4000 characters (`COMMAND_KEEP` in mu-tools).
+const JOB_TASK_CHARS: usize = 4000;
 const MAX_TODO_PHASES: usize = 20;
 const MAX_TODO_TASKS: usize = 50;
 const MAX_QUEUE: usize = 50;
@@ -981,7 +983,7 @@ impl Model {
                         mu_base::events::SubagentState::Failed => "failed",
                     }
                     .into(),
-                    task: plain(&j.task, 240),
+                    task: plain(&j.task, JOB_TASK_CHARS),
                     output,
                     note: j.note.as_deref().map(|n| plain(n, 80)).unwrap_or_default(),
                     model: j.model.as_deref().map(|m| plain(m, 240)).unwrap_or_default(),
@@ -1003,12 +1005,19 @@ impl Model {
             .collect()
     }
 
+    /// The output's last lines as written: indentation, long lines and inner blank lines are kept.
     fn job_tail(&self, name: &str) -> Vec<String> {
         let Some(tail) = self.view.job_out.get(name) else {
             return Vec::new();
         };
         let from = tail.ceil_char_boundary(tail.len().saturating_sub(JOB_TAIL_BYTES));
-        tail[from..].lines().filter(|l| !l.trim().is_empty()).map(|l| plain(l, 200)).collect()
+        let text = crate::tools::strip(&tail[from..]);
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        let Some(first) = lines.iter().position(|l| !l.is_empty()) else {
+            return Vec::new();
+        };
+        let last = lines.iter().rposition(|l| !l.is_empty()).unwrap_or(first);
+        lines[first..=last].iter().map(|l| (*l).to_owned()).collect()
     }
 
     fn job_lines(&self) -> Vec<String> {
@@ -3946,8 +3955,8 @@ mod tests {
         };
         rig.agent.event(AgentEvent::Jobs(vec![job])).await;
         rig.agent.event(AgentEvent::JobOutput { id: "j1".into(), tail: "one\n\ntwo\nthree\n".into() }).await;
-        let s = rig.until(|s| s.job_details.first().is_some_and(|j| j.tail.len() == 3)).await;
-        assert_eq!(s.job_details[0].tail, ["one", "two", "three"]);
+        let s = rig.until(|s| s.job_details.first().is_some_and(|j| !j.tail.is_empty())).await;
+        assert_eq!(s.job_details[0].tail, ["one", "", "two", "three"]);
         assert_eq!(s.job_details[0].result, "done");
         rig.act(Action::StopJob("j1".into())).await;
         assert!(matches!(
@@ -4075,7 +4084,7 @@ mod tests {
         let output = lines.join("\n") + "\n\n";
         rig.agent.event(AgentEvent::JobOutput { id: "j1".into(), tail: output }).await;
         let s = rig.until(|s| s.jobs.first().is_some_and(|j| j.contains("last line"))).await;
-        assert_eq!(s.jobs, ["bash j1: [2Jlast line", "worker j2: starting"]);
+        assert_eq!(s.jobs, ["bash j1: last line", "worker j2: starting"]);
         build.state = SubagentState::Done;
         build.ended = Some(build.started + Duration::from_millis(451));
         worker.state = SubagentState::Failed;
@@ -4086,7 +4095,7 @@ mod tests {
             .await;
         let s = rig.until(|s| s.rows.last().is_some_and(|r| r.role == "jobTiming")).await;
         assert!(s.jobs.is_empty());
-        *lines.last_mut().unwrap() = "[2Jlast line".into();
+        *lines.last_mut().unwrap() = "last line".into();
         assert_eq!(s.job_details[0].tail, lines);
         assert_eq!(s.job_details[0].duration_ms, Some(451));
         assert_eq!(s.job_details[1].duration_ms, Some(1690));
@@ -4097,10 +4106,18 @@ mod tests {
         next.started += std::time::Duration::from_secs(1);
         next.task = format!("cargo test {}", "very_long_test_name".repeat(10));
         next.last = mu_base::text::truncate_text(&next.task, 120);
+        let command = next.task.clone();
         rig.agent.event(AgentEvent::Jobs(vec![next])).await;
         let s = rig.until(|s| !s.jobs.is_empty()).await;
         assert!(s.job_details[0].tail.is_empty());
         assert!(s.job_details[0].output.is_empty(), "the initial command preview is not output");
+        assert_eq!(s.job_details[0].task, command, "a long command is shown whole");
+        let long = "x".repeat(500);
+        let output = format!("\n\nerror[E0308]: mismatched types\n  --> src/main.rs:3:5\n\n    {long}\n\n");
+        rig.agent.event(AgentEvent::JobOutput { id: "j1".into(), tail: output }).await;
+        let s = rig.until(|s| !s.job_details[0].tail.is_empty()).await;
+        let expected = ["error[E0308]: mismatched types", "  --> src/main.rs:3:5", "", &format!("    {long}")];
+        assert_eq!(s.job_details[0].tail, expected, "output keeps indentation, long lines and inner blank lines");
     }
 
     #[tokio::test]
