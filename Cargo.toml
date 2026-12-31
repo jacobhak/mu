@@ -32,10 +32,10 @@ mu-tui = { path = "crates/mu-tui" }
 omp-edit = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.9.1" }
 omp-shell = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.9.1" }
 omp-builtins = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.9.1", default-features = false }
-omp-diff = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.9.1" }
 omp-xfs = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.9.1" }
 omp-predict = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.9.1" }
 omp-vcs = { git = "https://github.com/can1357/oh-my-pi", tag = "v19.9.1" }
+stencil-diff = { git = "https://github.com/stencil-hq/tern", branch = "main" }
 encoding_rs = "0.8"
 httpdate = "1"
 tokio = "1"

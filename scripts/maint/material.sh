@@ -36,13 +36,13 @@ GW=(packages/ai/src/auth-broker packages/ai/src/auth-gateway)
 GWCLI=(packages/coding-agent/src/commands)
 DEST=changelog.diff; d 'packages/*/CHANGELOG.md'
 DEST=cli.diff; d packages/coding-agent/src/cli
-DEST=crates.diff; d crates/edit crates/shell crates/diff crates/xfs crates/predict crates/vendor
+DEST=crates.diff; d crates/edit crates/shell crates/xfs crates/predict crates/vendor
 DEST=gateway.diff; d "${GW[@]}"
 DEST=gateway-cli.diff; d "${GWCLI[@]}"
 # stat files: a short index of every changed file
 stat() { git -C "$OMPSRC" diff --stat=200 "v$old" "v$new" -- "${@:2}" > "$out/$1"; }
 stat cli.stat packages/coding-agent/src/cli
-stat crates.stat crates/edit crates/shell crates/diff crates/xfs crates/predict crates/vcs crates/vendor
+stat crates.stat crates/edit crates/shell crates/xfs crates/predict crates/vcs crates/vendor
 stat gateway.stat "${GW[@]}"
 stat gateway-cli.stat "${GWCLI[@]}"
 }
@@ -51,7 +51,7 @@ if [ "$old" != "$new" ]; then omp_material; fi
 cat > "$out/touchpoints.md" <<'TP'
 # omp touchpoints in mu
 
-- Rust crates pinned in Cargo.toml by tag: `omp-edit`, `omp-shell`, `omp-diff`, `omp-xfs`, `omp-vcs`, `omp-predict` (the predict plugin), plus the patched `tree-sitter-go`, `grep-searcher`, `jaq-core`, `jaq-json`, `jaq-std` (`[patch.crates-io]`).
+- Rust crates pinned in Cargo.toml by tag: `omp-edit`, `omp-shell`, `omp-xfs`, `omp-vcs`, `omp-predict` (the predict plugin), plus the patched `tree-sitter-go`, `grep-searcher`, `jaq-core`, `jaq-json`, `jaq-std` (`[patch.crates-io]`). mu's write tool shares `stencil-diff` from `stencil-hq/tern` with `omp-edit`.
 - The gateway plugin (`plugins/gateway`, binary `mu-gateway`) runs the pinned omp CLI (`~/.mu/bin/omp`, or `MU_GATEWAY_OMP`) as a subprocess. mu itself runs no omp binary. Commands it runs:
   - `omp auth-broker serve --bind=127.0.0.1:0`: prints the URL it listens on (any `http://…` in its output).
   - `omp auth-gateway token`: creates `auth-broker.token` and `auth-gateway.token` in omp's config root.

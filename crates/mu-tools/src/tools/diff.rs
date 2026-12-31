@@ -1,8 +1,8 @@
 /// Unified diff with 3 lines of context; empty when the texts are equal.
 pub fn unified(old: &str, new: &str) -> String {
     const CTX: usize = 3;
-    let (ot, nt) = (omp_diff::line_tokens_str(old), omp_diff::line_tokens_str(new));
-    let runs = omp_diff::line_runs_str(old, new);
+    let (ot, nt) = (stencil_diff::line_tokens(old), stencil_diff::line_tokens(new));
+    let runs = stencil_diff::diff_line_tokens(&ot, &nt);
     // (marker, line, old line no, new line no)
     let mut rows: Vec<(char, &str, usize, usize)> = Vec::new();
     let (mut o, mut n) = (0usize, 0usize);
@@ -52,6 +52,11 @@ pub fn unified(old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_only_a_final_newline_still_shows_a_change() {
+        assert_eq!(unified("a\nb", "a\nb\n"), "@@ -1,2 +1,2 @@\n a\n-b\n+b\n");
+    }
 
     #[test]
     fn hunks_with_context() {
