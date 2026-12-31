@@ -235,8 +235,12 @@ mod tests {
         assert_eq!(k.api, Api::OpenAiCompletions);
         assert_eq!(k.thinking.mode, ThinkingMode::Effort);
         let c = k.compat.unwrap();
-        assert!(c.requires_reasoning_content_for_tool_calls);
+        assert!(c.replay_reasoning_content);
+        assert!(!c.requires_reasoning_content_for_tool_calls && !c.requires_assistant_content_for_tool_calls);
         assert_eq!(c.reasoning_content_field.as_deref(), Some("reasoning_content"));
+
+        let d = row("baseten", "deepseek-ai/DeepSeek-V4-Pro-0813").unwrap().spec("baseten", 1, 1).unwrap();
+        assert!(d.compat.unwrap().requires_reasoning_content_for_tool_calls);
     }
 
     #[test]
