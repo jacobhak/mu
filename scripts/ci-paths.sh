@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Decides which CI checks a PR needs based on files changed between HEAD^1 and HEAD.
-# Prints key=value lines for $GITHUB_OUTPUT: core, gui, gui_ui, bundle, scripts, iphone, iphone_rust.
+# Prints key=value lines for $GITHUB_OUTPUT: core, gui, gui_ui, bundle, scripts, iphone, iphone_rust, upstream.
 # Fails safe (all true) whenever a diff cannot be computed. Pass --stdin to classify paths from stdin (tests).
 set -euo pipefail
 
@@ -12,7 +12,7 @@ else
 fi
 
 if [ -z "$changed" ]; then
-  printf 'core=true\ngui=true\ngui_ui=true\nbundle=true\nscripts=true\niphone=true\niphone_rust=true\n'
+  printf 'core=true\ngui=true\ngui_ui=true\nbundle=true\nscripts=true\niphone=true\niphone_rust=true\nupstream=true\n'
   exit 0
 fi
 
@@ -23,6 +23,7 @@ bundle=false
 scripts=false
 iphone=false
 iphone_rust=false
+upstream=false
 
 while IFS= read -r f; do
   [ -n "$f" ] || continue
@@ -98,7 +99,17 @@ while IFS= read -r f; do
       iphone_rust=true
       ;;
   esac
+
+  # scripts/upstream-checks.sh: the pinned omp and pi releases against the catalog, the gateways and the bot.
+  case "$f" in
+    */README.md|*/AGENTS.md) ;;
+    upstream.toml|Cargo.toml|Cargo.lock|crates/mu-provider/src/model/catalog.json|\
+    plugins/gateway/*|plugins/gateway-pi/*|scripts/maint/*|\
+    scripts/fetch-omp.sh|scripts/fetch-pi.sh|scripts/upstream-checks.sh|scripts/ci-paths.sh|.github/workflows/ci.yml)
+      upstream=true
+      ;;
+  esac
 done <<< "$changed"
 
-printf 'core=%s\ngui=%s\ngui_ui=%s\nbundle=%s\nscripts=%s\niphone=%s\niphone_rust=%s\n' \
-  "$core" "$gui" "$gui_ui" "$bundle" "$scripts" "$iphone" "$iphone_rust"
+printf 'core=%s\ngui=%s\ngui_ui=%s\nbundle=%s\nscripts=%s\niphone=%s\niphone_rust=%s\nupstream=%s\n' \
+  "$core" "$gui" "$gui_ui" "$bundle" "$scripts" "$iphone" "$iphone_rust" "$upstream"

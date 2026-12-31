@@ -2,7 +2,7 @@
 
 Rust coding agent. Toolchain (with rustfmt and clippy) is pinned in `rust-toolchain.toml`; formatting in `rustfmt.toml`.
 
-`.github/workflows/ci.yml` runs `scripts/ci-checks.sh` (and `scripts/gui-checks.sh` for `mu-gui`) on PRs across Linux and macOS; do not run the full check scripts before pushing a PR. During development, run `cargo fmt --all` and focused checks for the crates or tests you touched (via `offload run -- …`), and let PR CI run the full suite. `scripts/ci-checks.sh` is the single gate list shared by CI, `release.yml`, `scripts/ship.sh` and `scripts/maint/check.sh` (`MU_REQUIRE_SHELLCHECK=1`, `MU_REQUIRE_CARGO_DENY=1`, `MU_REQUIRE_NODE=1` and `MU_REQUIRE_JQ=1` turn skipped tools into failures; run `cargo deny check advisories` by hand now and then).
+`.github/workflows/ci.yml` runs `scripts/ci-checks.sh` (and `scripts/gui-checks.sh` for `mu-gui`) on PRs across Linux and macOS; do not run the full check scripts before pushing a PR. During development, run `cargo fmt --all` and focused checks for the crates or tests you touched (via `offload run -- …`), and let PR CI run the full suite. `scripts/ci-checks.sh` is the single gate list shared by CI, `release.yml` and `scripts/ship.sh` (`MU_REQUIRE_SHELLCHECK=1`, `MU_REQUIRE_CARGO_DENY=1`, `MU_REQUIRE_NODE=1` and `MU_REQUIRE_JQ=1` turn skipped tools into failures; run `cargo deny check advisories` by hand now and then). CI adds `scripts/upstream-checks.sh` when the omp or pi pins, the gateways or `scripts/maint` change.
 
 Never report a `-p <crate>` failure as pre-existing without verifying or fixing it.
 

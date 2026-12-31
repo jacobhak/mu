@@ -102,8 +102,8 @@ build_offloaded() {
   for b in mu mu-gateway mu-web mu-mcp-http mu-predict mu-memory; do fetch+=(--fetch "target/release/$b"); done
   [ "$want_gui" = 0 ] || fetch+=(--fetch target/release/mu-gui)
   echo "install: building on an offload node ($arch)"
-  # The job's checkout is a snapshot commit, so build.rs gets the sha from MU_BUILD_SHA. Two jobs, as
-  # scripts/maint/check.sh: x86_64 nodes peak near their 6 GiB limit at four.
+  # The job's checkout is a snapshot commit, so build.rs gets the sha from MU_BUILD_SHA. Two jobs:
+  # x86_64 nodes peak near their 6 GiB limit at four.
   if (cd "$src" && quietly offload run --os linux --arch "$arch" "${fetch[@]}" -- env CARGO_BUILD_JOBS=2 MU_BUILD_SHA="$sha" \
     sh -c 'cargo build --release --workspace --locked && scripts/build-mcp-http.sh build'); then
     return 0

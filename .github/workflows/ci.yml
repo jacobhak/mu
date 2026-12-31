@@ -40,6 +40,9 @@ jobs:
       - name: run fast checks (no non-GUI Rust changes)
         if: github.event_name == 'pull_request' && steps.paths.outputs.core != 'true'
         run: MU_CI_SKIP_RUST=1 scripts/ci-checks.sh
+      - name: run upstream checks
+        if: github.event_name == 'push' || steps.paths.outputs.upstream == 'true'
+        run: scripts/upstream-checks.sh
   offload-base-amd64:
     # Publishes the amd64 offload base image to the local registry. Main only.
     if: github.event_name == 'push' && vars.OFFLOAD_PUBLISH == 'true'

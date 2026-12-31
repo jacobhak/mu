@@ -4,17 +4,11 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 : "${RUN:?run via scripts/maint/run.sh}" "${BASE:?}" "${MODE:?}"
 step=${1:?missing step}
-case "$MODE:$step" in nightly:baseline|nightly:bump|nightly:verify|digest:digest) ;; *) exit 2 ;; esac
+round=${ROUND:-0}
+case "$MODE:$round:$step" in nightly:0:bump|nightly:*:commit|digest:0:digest) ;; *) exit 2 ;; esac
 out="$RUN/$step"
+if [ "$round" != 0 ]; then out="$RUN/$step-$round"; fi
 mkdir "$out"
-
-check() {
-  local rc=0
-  git rev-parse HEAD > "$out/commit"
-  "$here/check.sh" "$PWD" "$out" || rc=$?
-  echo "$rc" > "$out/status"
-  return "$rc"
-}
 
 latest() {
   local tag
@@ -32,6 +26,7 @@ target() {
 }
 
 pin() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" upstream.toml; }
+# Exit 1 with `bump FAILED` in status.txt when cargo cannot resolve the new pin; the fixer repairs Cargo.toml.
 apply_bump() {
   local rc=0
   "$here/bump.sh" "$PWD" "${args[@]}" > "$out/bump.log" 2>&1 || rc=$?
@@ -42,18 +37,13 @@ apply_bump() {
       git add -A
       git commit -qm 'Record unresolved dependency pin'
       git rev-parse HEAD > "$out/commit"
-      echo 'bump FAILED' | tee "$out/check.txt"
-      echo 1 > "$out/status"
+      echo 'bump FAILED' | tee "$out/status.txt"
       exit 1 ;;
     *) echo "bump failed; see $out/bump.log"; exit "$rc" ;;
   esac
 }
 
 case "$step" in
-  baseline)
-    test "$(git rev-parse HEAD)" = "$BASE"
-    test -z "$(git status --porcelain)"
-    check ;;
   digest)
     from=$(cat "$MAINT/digest-last")
     to=$(latest "$OMP_REPO")
@@ -61,7 +51,6 @@ case "$step" in
     if [ "$from" != "$to" ]; then "$here/material.sh" "$from" "$to" "$RUN/material"; fi
     echo "$to" > "$out/version" ;;
   bump)
-    test "$(cat "$RUN/baseline/status")" = 0
     test "$(git rev-parse HEAD)" = "$BASE"
     test -z "$(git status --porcelain)"
     omp=$(pin omp); pi=$(pin pi)
@@ -87,19 +76,18 @@ case "$step" in
     apply_bump
     git add -A
     git commit -q -F "$out/title"
-    check ;;
-  verify)
-    source_dir="$RUN/baseline"
-    if [ -d "$RUN/bump" ]; then source_dir="$RUN/bump"; fi
-    test -f "$source_dir/status"
+    git rev-parse HEAD > "$out/commit"
+    echo 'bump ok' > "$out/status.txt" ;;
+  commit)
+    test -f "$RUN/bump/commit"
     test -n "$(git status --porcelain)"
-    if grep -qx 'bump FAILED' "$source_dir/check.txt"; then
-      mapfile -t args < "$source_dir/args"
+    if grep -qx 'bump FAILED' "$RUN/bump/status.txt" && [ ! -f "$RUN/commit/commit" ]; then
+      mapfile -t args < "$RUN/bump/args"
       apply_bump
     fi
     git add -A
     git diff --cached --quiet -- .github
     if "$here/test-only.sh" "$PWD" 2> "$out/test-only.log"; then touch "$out/test-only"; fi
     git commit -qm 'Apply maintenance fix'
-    check ;;
+    git rev-parse HEAD > "$out/commit" ;;
 esac
