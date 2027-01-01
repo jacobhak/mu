@@ -119,7 +119,7 @@ fn mobile_status(cap: Capability) -> MobileStatus {
             Deferred { gap: "Entering plan mode does not offer per-role model overrides (`entry_models`)." }
         }
         Capability::DraftAndHistoryPersistence => Deferred {
-            gap: "Unsent drafts, attachments and prompt history stay in memory and do not survive app termination.",
+            gap: "Unsent drafts and attachments survive app termination; prompt history stays in memory and does not.",
         },
 
         // Transcript & Inspection

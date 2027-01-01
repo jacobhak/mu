@@ -2193,6 +2193,9 @@ final class ArtifactViewController: UIViewController, UIScrollViewDelegate {
                 zoomView.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
                 zoomView.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
             ])
+        } else if content.mimeType == "text/markdown", let source = content.text {
+            scroll.accessibilityIdentifier = "artifactMarkdown"
+            layoutReportReader(PresentedReportBody([.markdown(text: source)], preview: false, access: .none), in: scroll, of: view)
         } else {
             let text = UITextView.themed()
             text.isEditable = false
